@@ -131,7 +131,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
     let owner =
         PaperSubscriptionOwner::attach(&mut sources, settings.api.subscription_owner, || {
-            finance_ib::IbConfig::from_layers(&dir, profile, |name| std::env::var(name).ok())
+            finance_ib::IbConfig::from_environment(&dir, profile)
         })?;
     let listener =
         tokio::net::TcpListener::bind((settings.api.bind_host, settings.api.port)).await?;
@@ -167,7 +167,7 @@ async fn serve(
     let owner = owner.map(|owner| {
         tokio::spawn(async move {
             if let Err(error) = owner.run(owner_shutdown).await {
-                eprintln!("paper subscription owner stopped: {error}");
+                eprintln!("IB subscription owner stopped: {error}");
             }
         })
     });

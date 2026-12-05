@@ -1,4 +1,4 @@
-//! Bounded historical stock minutes and option tick pages via read-only paper sessions.
+//! Bounded historical stock minutes and option tick pages via read-only sessions.
 pub mod option_ticks;
 mod pacing;
 
@@ -110,7 +110,7 @@ pub struct OptionMinuteBar {
 }
 
 impl ConnectionManager<IbTransport> {
-    /// The probe client role is reserved for short, read-only paper requests.
+    /// The probe client role is reserved for short, read-only requests.
     pub async fn historical_minute(
         &self,
         request: MinuteRequest,
@@ -204,7 +204,7 @@ pub(crate) fn read_bars(
             "historical-minute notice {}",
             notice.code
         ))),
-        Err(error) => Err(Error::Gateway(format!("historical-minute: {error}"))),
+        Err(error) => Err(Error::from(error)),
     }
 }
 

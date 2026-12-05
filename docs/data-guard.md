@@ -4,7 +4,7 @@
 
 ## 目录与开发检查
 
-将 `FERTILE_DATA_ROOT`、`FERTILE_RESEARCH_ROOT` 和原始数据归档设置在工作树之外。回放与 paper 数据使用各自的根目录。临时测试可为每次运行分配独立的 `/tmp` 子目录。截图、日志、崩溃转储和备份也存放在工作树外，归档和备份按产品许可处理。部署目录和回放配置见 [运行手册](../RUNBOOK.md) 与 [catalog 约定](../catalog/README.md)。
+将 `FERTILE_DATA_ROOT`、`FERTILE_RESEARCH_ROOT` 和原始数据归档设置在工作树之外。为回放、IBKR paper 和 IBKR live 数据分别设置数据根。临时测试可为每次运行分配独立的 `/tmp` 子目录。截图、日志、崩溃转储和备份也存放在工作树外，归档和备份按产品许可处理。部署目录和回放配置见 [运行手册](../RUNBOOK.md) 与 [catalog 约定](../catalog/README.md)。
 
 在检出含防护脚本的分支后，从仓库根目录安装钩子。需 Git 2.36 或更新版和 Python 3.10 或更新版，检查器只使用 Python 标准库。
 

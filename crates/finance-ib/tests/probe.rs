@@ -5,26 +5,72 @@ use std::{
     time::{Duration, Instant},
 };
 
+const PRIVATE_USERNAME: &str = "SYNTHETIC-IB-USERNAME";
+const PRIVATE_PASSWORD: &str = "SYNTHETIC-IB-PASSWORD";
+
+fn probe_command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_finance-ib"));
+    command
+        .arg("probe")
+        .env_clear()
+        .env("IBKR_USERNAME", PRIVATE_USERNAME)
+        .env("IBKR_PASSWORD", PRIVATE_PASSWORD)
+        .env(
+            "FINANCE_CONFIG_DIR",
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config"),
+        );
+    command
+}
+
 #[test]
 fn silent_tcp_peer_cannot_block_probe() {
     // A listening socket that neither accepts nor speaks the IB handshake.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let start = Instant::now();
-    let output = Command::new(env!("CARGO_BIN_EXE_finance-ib"))
-        .arg("probe")
+    let output = probe_command()
+        .env("IB_LIVE_TEST", "1")
         .env(
             "IB_GATEWAY_ADDRESS",
             listener.local_addr().unwrap().to_string(),
         )
         .env("IB_CONNECT_TIMEOUT_MS", "80")
         .env("FERTILE_PROFILE", "cloudbox")
-        .env(
-            "FINANCE_CONFIG_DIR",
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config"),
-        )
         .output()
         .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("timed out"));
     assert!(start.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
+fn connection_probe_requires_explicit_opt_in_before_loading_config() {
+    let output = probe_command()
+        .env("IB_ACCOUNT_MODE", "live")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("IB_PROBE_OPT_IN_REQUIRED"));
+    assert!(!stderr.contains(PRIVATE_USERNAME));
+    assert!(!stderr.contains(PRIVATE_PASSWORD));
+}
+
+#[test]
+fn connection_probe_reports_fixed_error_for_wrong_live_account_type() {
+    // Seeded fake paper account, intentionally configured in live mode.
+    let account = format!("DU{}", 7_654_321);
+    let output = probe_command()
+        .env("IB_LIVE_TEST", "1")
+        .env("IB_ACCOUNT_MODE", "live")
+        .env("IB_ALLOWED_ACCOUNT", &account)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("IB_ALLOWED_ACCOUNT_INVALID"));
+    for private_value in [account.as_str(), PRIVATE_USERNAME, PRIVATE_PASSWORD] {
+        assert!(!stderr.contains(private_value));
+    }
 }

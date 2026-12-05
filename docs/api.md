@@ -1,6 +1,6 @@
 # 面向 web 的 HTTP API
 
-finance-api 是独立的 Rust / axum 进程。web 通过 HTTP 调用，frontend 只调用 web。默认关闭 IBKR 连接。部署显式配置 `api.subscription_owner` 后，API 在同一进程运行 paper 只读行情所有者。API 启动无需 Nautilus、trader 或独立 collector，回测作业由 worker 执行。服务部署由 fertile deploy/ 管理，本仓库 service.yaml 记录组件接口。[行情订阅需求](#行情订阅需求)
+finance-api 是独立的 Rust / axum 进程。web 通过 HTTP 调用，frontend 只调用 web。默认关闭 IBKR 连接。部署显式配置 `api.subscription_owner` 后，API 在同一进程运行 IBKR 只读行情所有者，沿用默认 paper 或显式的 live 白名单配置。API 启动无需 Nautilus、trader 或独立 collector，回测作业由 worker 执行。服务部署由 fertile deploy/ 管理，本仓库 service.yaml 记录组件接口。[行情订阅需求](#行情订阅需求)
 
 用于接口测试和文档的行情样本须来自已登记的合成 fixture。API 的 PR 作业以 PR 基分支 SHA 的硬规则检查 Git 对象，样本来源和 SHA-256 由候选树的清单提供。防护启用前已发布分支的合成样本也须通过该检查。将实际 API 响应、运行日志和数据库留在工作树之外，目录和样本准入方式见 [数据入仓防护](data-guard.md)。
 
@@ -197,11 +197,11 @@ Binance profile 状态是配置意图。启用后的采集进程状态仍由 F4 
 
 IBKR 响应的 `access` 是 API 的显示用途许可，来源为 `ibkr`，产品为 `opra` 或 `nasdaq-totalview`，含所有者提供的 `license`、`display_live: true`、`record_local: false`、`derive_non_display: false`、`backup_personal_drive: false`。深度仅在三项权限已确认且 `state=receiving` 时提供行；`market_data_type` 为 `null`，时间为本地 `received_at`。链分页基于当前候选集，继续请求需保留筛选条件；一轮分页期间确认集可能变化。`discovery_complete` 是调度器自选范围的发现状态。覆盖始于合格的本地观察，止于取消或中断；`end` 须不晚于调度器当前时间。敞口的 `as_of` 缺省取最近快照，指定时查询完全相同的估值时点，见 [模型和覆盖口径](option-exposure.md)。
 
-历史请求只查所有者已取得的精确 `[start, end)` 窗口，完整 bar 可在 `end` 处闭合。`as_of` 表示该批次的取得时间；换批后应从第一页开始。失败只返回状态，省略供应商错误详情。时间戳及已有流序号沿用 `U64Text`，价格、数量、乘数和敞口沿用 `DecimalText`。接口不会触发 paper 历史请求或 Databento 下载。[F12 窗口与限制](option-history.md)
+历史请求只查所有者已取得的精确 `[start, end)` 窗口，完整 bar 可在 `end` 处闭合。`as_of` 表示该批次的取得时间；换批后应从第一页开始。失败只返回状态，省略供应商错误详情。时间戳及已有流序号沿用 `U64Text`，价格、数量、乘数和敞口沿用 `DecimalText`。接口不会触发 IBKR 历史请求或 Databento 下载。[F12 窗口与限制](option-history.md)
 
 ### 行情所有者接入
 
-独立 `finance-api` 进程提供本地 bars、Binance profile 和 F3 记录查询。期权链、预算、覆盖和深度可由 [paper 行情所有者](#行情订阅需求)提供。嵌入 API 的已授权接入方也可以通过 `router_with_market_reads` 提供 `MarketReadSources`。
+独立 `finance-api` 进程提供本地 bars、Binance profile 和 F3 记录查询。期权链、预算、覆盖和深度可由 [IBKR 只读行情所有者](#行情订阅需求)提供。嵌入 API 的已授权接入方也可以通过 `router_with_market_reads` 提供 `MarketReadSources`。
 
 - 期权链和预算接入现有 `LineHandle`（实现 `OptionLineSource`），GET 不分配行情行。
 - 场所深度将 `run_depth` 的显示回调交给 `DepthFrames::publish`，包括 reset、inactive 和冷启动空簿。
@@ -262,7 +262,7 @@ GET 和合法 PUT 返回 200。未接入或已移除接收端时为 `state: disa
 
 `budget` 复用原行数接口的实际使用量、额度、调度状态和 OPRA 展示策略，未接入对应读源时为 `null`。`depth_budget` 的 `pinned_slots` 与 `page_focus_slots` 分别为 2 和 1，`access` 是已接入的 TotalView 私有展示策略，未接入时为 `null`。产品权限确认及簿新鲜度见 `GET /api/v1/market/book`。需求响应不带价量、金额或流序号。预算、期权链和覆盖继续使用原有 GET 路径和响应格式。
 
-缺省或设置 `api.subscription_owner: null` 时，独立 `finance-api` 不加载 IB 连接设置。已核实纸账户、只读 API 及 L1、OPRA 展示许可的部署可在现有 API profile 中配置以下字段。示例中的许可标识和 client ID 由部署方确定。
+缺省或设置 `api.subscription_owner: null` 时，独立 `finance-api` 不加载 IB 连接设置。已核实 IBKR 账户、只读 API 及 L1、OPRA 展示许可的部署可在现有 API profile 中配置以下字段。示例中的许可标识和 client ID 由部署方确定。
 
 ```yaml
 api:
@@ -275,9 +275,9 @@ api:
 
 `client_id` 必须为正整数，且与 collector、probe、trader 及同一 Gateway 上运行的客户端不同。只有同时核实股票 L1、TotalView-OpenView 和 EDS 权限才填 `nasdaq_totalview_license`。省略该字段时，只运行 L1 和 OPRA 调度，合法 focus 仍可随需求提交，`depth_budget.access` 为 `null`。
 
-启用后，API 在同一进程运行 F9b 行数调度器，复用 finance-ib 的 paper 账户校验、重连与只读会话。自选股票优先获得首次确认，其期权发现和轮换也可优先。确认超时的股票退到重试队尾，其余股票先完成首次尝试。九只基础股票及各池额度仍按 F9b 配置分配。此 IBKR 所有者接收已登记的加密标的 ID，公共加密采集按自身 profile 运行。启用 TotalView 时，同一 paper 会话运行 F9c 深度循环，固定 QQQ 与 AAPL，动态更新第三个名额。深度与 L1、OPRA 共用请求间隔和节流冷却。深度所有者在取得每个合约确认、订阅或重订阅的时隙后复查最新需求。等待期间清空 focus 会释放页面名额，连续替换时只为最新选择发起后续请求。已发出的请求等到结果返回，再按最新需求处理。断线清除现有深度帧，重连使用最后一次收到的需求。
+启用后，API 在同一进程运行 F9b 行数调度器，复用 finance-ib 的账户模式校验、重连与只读会话。自选股票优先获得首次确认，其期权发现和轮换也可优先。确认超时的股票退到重试队尾，其余股票先完成首次尝试。九只基础股票及各池额度仍按 F9b 配置分配。此 IBKR 所有者接收已登记的加密标的 ID，公共加密采集按自身 profile 运行。启用 TotalView 时，同一 IBKR 会话运行 F9c 深度循环，固定 QQQ 与 AAPL，动态更新第三个名额。深度与 L1、OPRA 共用请求间隔和节流冷却。深度所有者在取得每个合约确认、订阅或重订阅的时隙后复查最新需求。等待期间清空 focus 会释放页面名额，连续替换时只为最新选择发起后续请求。已发出的请求等到结果返回，再按最新需求处理。断线清除现有深度帧，重连使用最后一次收到的需求。
 
-嵌入 API 的接入方可用 `LineScheduler::with_subscription_demand` 创建同一调度接收端，并通过 `MarketReadSources.subscription_demand` 和 `subscription_registry` 注入句柄及完整注册表。需求通道可合并连续更新，所有者按最新快照处理。所有者停止时先关闭 paper 连接，再释放含页面 focus 在内的活动订阅。所有者退出后，API 报告 `disabled`。需求随进程消失，重启后由 web 重送。
+嵌入 API 的接入方可用 `LineScheduler::with_subscription_demand` 创建同一调度接收端，并通过 `MarketReadSources.subscription_demand` 和 `subscription_registry` 注入句柄及完整注册表。需求通道可合并连续更新，所有者按最新快照处理。所有者停止时先关闭 IBKR 连接，再释放含页面 focus 在内的活动订阅。所有者退出后，API 报告 `disabled`。需求随进程消失，重启后由 web 重送。
 
 ## 示例批任务
 

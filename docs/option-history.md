@@ -15,7 +15,7 @@
 - `Available` 含一根或多根有效 bar。`NoBars` 表示成功查询后该区间没有闭合 bar。权限、连接和数据错误作为单合约错误返回，其余合约仍按输入顺序处理。重复合约标识、重复 `con_id` 或非法窗口在发起任何请求前拒绝。
 - bar 使用 F1 `ClosedBar`，由 `TradeBar.close_ts` 补充闭合时刻。JSON 序列化保留时间戳和 OHLCV 的十进制字符串。
 
-每页通过 SMART/USD 请求常规交易时段的一分钟 `TRADES`，使用 `1 D` 历史请求并裁剪至该页完整分钟。单页超时取自 paper 会话的读超时配置。F12 与 F11 使用同一绝对路径 `data_root`，共用 `finance-state/historical/ibkr-pacing.*` 的跨进程锁和预约。供应商明确返回无数据时，该页为空。权限失败、断线和不完整的响应作为错误返回。
+每页通过 SMART/USD 请求常规交易时段的一分钟 `TRADES`，使用 `1 D` 历史请求并裁剪至该页完整分钟。单页超时取自 IBKR 会话的读超时配置。F12 与 F11 使用同一绝对路径 `data_root`，共用 `finance-state/historical/ibkr-pacing.*` 的跨进程锁和预约。供应商明确返回无数据时，该页为空。权限失败、断线和不完整的响应作为错误返回。
 
 SDK 将历史价量字段解码为 binary64。适配器立即转换为最短可往返的十进制文本，并拒绝超出 F1 `DecimalText` 表示范围的值。SDK 转换前丢失的精度无法恢复。真实数据留在获准的本地用途和数据根内。[IB 接入](integrations/ib.md) · [数据入仓防护](data-guard.md)
 

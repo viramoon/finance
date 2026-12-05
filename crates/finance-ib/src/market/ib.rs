@@ -9,7 +9,7 @@ use super::{
     MarketDataType, MarketError, MarketEvent, MarketNotice, MarketRequest, MarketSubscription,
     OptionContract, OptionGreeks, OptionRight, Product, QuoteField,
 };
-use crate::{PaperPeer, Session};
+use crate::{PaperPeer, Session, market_connection_error};
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, Utc};
 use finance_market_protocol::DecimalText;
@@ -37,7 +37,7 @@ use tokio::{
 mod depth_transport;
 pub use depth_transport::PaperDepthSubscription;
 
-/// A verified paper session for L1, Nasdaq venue depth and option history.
+/// A verified read-only session for L1, Nasdaq venue depth and option history.
 /// The connection manager verifies the account before creating this handle.
 pub struct PaperMarket {
     peer: Arc<PaperPeer>,
@@ -46,7 +46,7 @@ pub struct PaperMarket {
 }
 
 impl PaperMarket {
-    /// Historical option pages use the same paper verification and contract
+    /// Historical option pages use the same account verification and contract
     /// cache, with the caller's external data root for the shared pacing lock.
     pub fn option_history(
         &self,
@@ -83,8 +83,7 @@ impl PaperMarket {
     /// The session owner can select on this alongside its market requests.
     /// Global farm notices are separate from request-scoped data and notices.
     pub async fn disconnected(&self) -> MarketError {
-        self.peer.disconnected().await;
-        MarketError::Disconnected
+        market_connection_error(self.peer.disconnected().await)
     }
 
     /// The latest observed global pacing notice, including notices received
@@ -104,12 +103,16 @@ impl PaperPeer {
     ) -> Result<T, MarketError> {
         let result = tokio::select! {
             biased;
-            _ = self.disconnected() => return Err(MarketError::Disconnected),
+            error = self.disconnected() => return Err(market_connection_error(error)),
             result = operation => result,
         };
         if matches!(result, Err(MarketError::Disconnected)) || !self.is_active() {
             self.invalidate();
-            return Err(MarketError::Disconnected);
+            return Err(if self.client.writable_api_detected() {
+                MarketError::WritableApi
+            } else {
+                MarketError::Disconnected
+            });
         }
         result
     }
@@ -155,6 +158,7 @@ fn sdk_query(query: &ContractQuery) -> Result<Contract, MarketError> {
 
 fn transport_error(error: ibapi::Error) -> MarketError {
     match error {
+        ibapi::Error::WritableApi => MarketError::WritableApi,
         error if crate::is_disconnect(&error) => MarketError::Disconnected,
         ibapi::Error::ResponseLagged(_) => MarketError::IncompleteResponse,
         ibapi::Error::Io(io)
@@ -483,7 +487,7 @@ fn liquid_hours_row(row: &str, tz: &Tz) -> Option<Vec<LiquidHours>> {
     Some(hours)
 }
 
-/// A single cancellable request. `request_id` is unique within the paper session.
+/// A single cancellable request. `request_id` is unique within the session.
 pub struct PaperSubscription {
     subscription: Option<Subscription<ExactTickTypes>>,
     peer: Arc<PaperPeer>,

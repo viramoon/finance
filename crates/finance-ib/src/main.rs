@@ -1,6 +1,6 @@
 use finance_ib::{
-    ConnectionManager, IbConfig, IbTransport,
-    entitlements::{ProbeOptions, USAGE, probe_paper},
+    ConnectionManager, IbConfig, IbTransport, Transport,
+    entitlements::{ProbeOptions, USAGE, probe_entitlements},
     historical::{MINUTE_DECIMAL_POLICY, MinuteRequest},
 };
 use std::{env, ffi::OsStr, path::PathBuf, process::ExitCode, time::Instant};
@@ -14,14 +14,14 @@ async fn main() -> ExitCode {
         // The private probe emits only its allowlisted report. Leave SDK logging disabled.
         return entitlement_probe(rest).await;
     }
-    tracing_subscriber::fmt()
-        .json()
-        .with_writer(std::io::stderr)
-        .init();
     let args: Option<Vec<_>> = args.iter().map(|arg| arg.to_str()).collect();
     match args.as_deref() {
         Some(["probe"]) => connection_probe().await,
         Some(["historical-minute", "--allow-download", symbol, start, end]) => {
+            tracing_subscriber::fmt()
+                .json()
+                .with_writer(std::io::stderr)
+                .init();
             historical_minute(symbol, start, end).await
         }
         _ => {
@@ -33,20 +33,27 @@ async fn main() -> ExitCode {
     }
 }
 
+fn probe_opted_in() -> bool {
+    if env::var_os("IB_LIVE_TEST").as_deref() == Some(OsStr::new("1")) {
+        return true;
+    }
+    eprintln!("IB_PROBE_OPT_IN_REQUIRED: the private IBKR probe requires IB_LIVE_TEST=1");
+    false
+}
+
 async fn entitlement_probe(args: &[std::ffi::OsString]) -> ExitCode {
     if args == ["--help"] {
-        println!("usage: {USAGE}\nRequires IB_LIVE_TEST=1 and a read-only paper Gateway.");
+        println!("usage: {USAGE}\nRequires IB_LIVE_TEST=1 and a read-only IB Gateway.");
         return ExitCode::SUCCESS;
     }
     let Some(options) = ProbeOptions::parse(args) else {
         eprintln!("usage: {USAGE}");
         return ExitCode::FAILURE;
     };
-    if env::var_os("IB_LIVE_TEST").as_deref() != Some(OsStr::new("1")) {
-        eprintln!("the private paper probe requires IB_LIVE_TEST=1");
+    if !probe_opted_in() {
         return ExitCode::FAILURE;
     }
-    let report = probe_paper(options).await;
+    let report = probe_entitlements(options).await;
     println!(
         "{}",
         serde_json::to_string(&report).expect("serializable report")
@@ -59,29 +66,40 @@ async fn entitlement_probe(args: &[std::ffi::OsString]) -> ExitCode {
 }
 
 async fn connection_probe() -> ExitCode {
+    if !probe_opted_in() {
+        return ExitCode::FAILURE;
+    }
     let start = Instant::now();
     let result = async {
-        ConnectionManager::new(IbConfig::load()?, IbTransport)?
-            .probe()
-            .await
+        let manager = ConnectionManager::new(IbConfig::load()?, IbTransport)?;
+        connection_probe_report(&manager, start).await
     }
     .await;
     match result {
-        Ok((time, accounts)) => {
-            println!(
-                "{}",
-                serde_json::json!({"server_time_unix":time,"paper_accounts":accounts,"elapsed_ms":start.elapsed().as_millis()})
-            );
+        Ok(report) => {
+            println!("{report}");
             ExitCode::SUCCESS
         }
         Err(e) => {
             eprintln!(
-                "IB paper probe failed after {} ms: {e}",
+                "IBKR probe failed after {} ms: {e}",
                 start.elapsed().as_millis()
             );
             ExitCode::FAILURE
         }
     }
+}
+
+async fn connection_probe_report(
+    manager: &ConnectionManager<impl Transport>,
+    start: Instant,
+) -> finance_ib::Result<serde_json::Value> {
+    let (time, accounts) = manager.probe().await?;
+    Ok(serde_json::json!({
+        "server_time_unix": time,
+        "managed_accounts": accounts,
+        "elapsed_ms": start.elapsed().as_millis(),
+    }))
 }
 
 async fn historical_minute(symbol: &str, start: &str, end: &str) -> ExitCode {
@@ -104,8 +122,75 @@ async fn historical_minute(symbol: &str, start: &str, end: &str) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(error) => {
-            eprintln!("IB paper historical-minute failed: {error}");
+            eprintln!("IBKR historical-minute failed: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use finance_ib::Session;
+    use std::path::Path;
+
+    struct SyntheticGateway {
+        accounts: Vec<String>,
+    }
+
+    #[async_trait]
+    impl Session for SyntheticGateway {
+        async fn accounts(&self) -> finance_ib::Result<Vec<String>> {
+            Ok(self.accounts.clone())
+        }
+
+        async fn server_time(&self) -> finance_ib::Result<i64> {
+            Ok(42)
+        }
+
+        async fn close(&self) {}
+    }
+
+    #[async_trait]
+    impl Transport for SyntheticGateway {
+        type S = Self;
+
+        async fn connect(&self, _: &str, _: i32) -> finance_ib::Result<Self::S> {
+            Ok(Self {
+                accounts: self.accounts.clone(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn connection_probe_prints_only_masked_selected_account_under_managed_accounts() {
+        // Fixed seeds for two synthetic accounts, never connected to a Gateway.
+        let selected = format!("U{}", 7_654_321);
+        let extra = format!("U{}", 8_765_432);
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config");
+        let config = IbConfig::from_layers(&dir, "cloudbox", |key| match key {
+            "IB_ACCOUNT_MODE" => Some("live".into()),
+            "IB_ALLOWED_ACCOUNT" => Some(selected.clone()),
+            _ => None,
+        })
+        .unwrap();
+        let manager = ConnectionManager::new(
+            config,
+            SyntheticGateway {
+                accounts: vec![selected.clone(), extra.clone()],
+            },
+        )
+        .unwrap();
+        let result = connection_probe_report(&manager, Instant::now())
+            .await
+            .unwrap();
+        assert_eq!(result["managed_accounts"], serde_json::json!(["U***321"]));
+        assert_eq!(result["server_time_unix"], 42);
+        assert!(result["elapsed_ms"].as_u64().is_some());
+        assert!(result.get("paper_accounts").is_none());
+        let output = result.to_string();
+        assert!(!output.contains(&selected));
+        assert!(!output.contains(&extra));
     }
 }

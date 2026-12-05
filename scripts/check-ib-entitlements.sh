@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [[ ${1:-} != --help && ${IB_LIVE_TEST:-} != 1 ]]; then
-  printf '%s\n' 'The private paper probe requires IB_LIVE_TEST=1.' >&2
+  printf '%s\n' 'IB_PROBE_OPT_IN_REQUIRED: the private IBKR probe requires IB_LIVE_TEST=1.' >&2
   exit 1
 fi
 

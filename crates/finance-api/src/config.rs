@@ -14,7 +14,7 @@ use std::{
 pub struct Settings {
     pub api: Api,
     pub paths: Paths,
-    /// Parsed by finance-ib if its paper market owner is enabled.
+    /// Parsed by finance-ib if its IB market owner is enabled.
     #[serde(rename = "ib", default)]
     pub _ib: Option<serde_yaml::Mapping>,
 }

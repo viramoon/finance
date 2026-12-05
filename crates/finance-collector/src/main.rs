@@ -144,6 +144,13 @@ impl Collector<'_> {
         while !*stop.borrow() {
             self.health.live.write().expect("progress lock").phase = "recovering";
             if let Err(e) = self.session(&mut stop).await {
+                if matches!(
+                    e.downcast_ref::<finance_ib::Error>(),
+                    Some(finance_ib::Error::UnsafeAccount | finance_ib::Error::WritableApi)
+                ) {
+                    self.store.close().await?;
+                    return Err(e);
+                }
                 eprintln!("collector recovery: {e:#}");
                 self.store.check_process()?;
                 let mut progress = self.health.live.write().expect("progress lock");

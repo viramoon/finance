@@ -149,6 +149,7 @@ pub enum Reason {
     TransportFailure,
     GatewayDisconnected,
     UnsafeAccount,
+    ApiNotReadOnly,
     InvalidConfiguration,
     CancelFailed,
     SweepStopped,
@@ -168,6 +169,7 @@ impl From<MarketError> for Reason {
             | MarketError::IncompleteResponse
             | MarketError::HandshakeFailed => Self::TransportFailure,
             MarketError::UnsafeAccount => Self::UnsafeAccount,
+            MarketError::WritableApi => Self::ApiNotReadOnly,
             MarketError::InvalidConfiguration => Self::InvalidConfiguration,
         }
     }
@@ -351,8 +353,8 @@ impl ProbeReport {
     }
 }
 
-/// Run a bounded, one-line-at-a-time permission test through the paper account guard.
-pub async fn probe_paper(options: ProbeOptions) -> ProbeReport {
+/// Run a bounded, one-line-at-a-time permission test on the verified read-only session.
+pub async fn probe_entitlements(options: ProbeOptions) -> ProbeReport {
     let config = match IbConfig::load() {
         Ok(config) => config,
         Err(_) => return ProbeReport::unavailable(options, Reason::InvalidConfiguration),
@@ -374,7 +376,7 @@ pub(crate) async fn probe_open_market(
     options: ProbeOptions,
     read_timeout: Duration,
 ) -> ProbeReport {
-    // Each paper operation observes session loss. Finish the current row and
+    // Each market operation observes session loss. Finish the current row and
     // retain earlier evidence even when a global connectivity notice wins.
     let report = probe_products(market, options, read_timeout).await;
     market.close().await;

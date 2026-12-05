@@ -12,7 +12,7 @@ F9e 为已确认的 SMART USD 美股期权提供进程内接口。观察结果�
 
 ## 历史逐笔核验
 
-1. 接入方沿用 `ConnectionManager` 开立经 paper 守卫验证的只读 `PaperMarket`，在该会话确认期权 conId，使用 `PaperMarket::option_history(data_root)` 取得历史源。若与行情调度器同时运行，由接入方分配独占的已审核 client ID。复用 F11 历史 pacing 状态，单次请求超时 45 秒，请求之间至少间隔 16 秒。核验同批候选可用 `prioritize_history(contracts, market_date)` 将当日可查的 0DTE 和最近到期日排在前面。
+1. 接入方沿用 `ConnectionManager` 开立经账户模式核验的只读 `PaperMarket`，在该会话确认期权 conId，使用 `PaperMarket::option_history(data_root)` 取得历史源。若与行情调度器同时运行，由接入方分配独占的已审核 client ID。复用 F11 历史 pacing 状态，单次请求超时 45 秒，请求之间至少间隔 16 秒。核验同批候选可用 `prioritize_history(contracts, market_date)` 将当日可查的 0DTE 和最近到期日排在前面。
 2. 用 `HistoricalWindow::new(start, end, quote_start, max_pages_per_kind)` 给出同一美东交易日期的常规交易时段 `[start, end)`。三项时间均为 UTC 整秒。查询可给报价留同日的前置窗口。每个种类最多 64 页，单次请求 1,000 条，供应商可返齐末秒而超过 1,000。
 3. `OptionHistoryIngress::verify` 接受经确认的合约、F1 标的、核验策略及可选的 F9b 覆盖。标的须为 USD 期权，实际合约乘数一致，并带 `ibkr/opra-history` 对应的十进制 conId。归档保留 `TRADES` 和 `BID_ASK` 各自的请求起点、页号、请求 ID、接收时间、源秒和秒内出现序号。
 4. 分页接受带完成回调的批次，下一页从已完整处理的末秒后一秒开始。收到覆盖已处理秒的重复行时比较各行的多重集合，相同价和数量的两笔保留两个出现位置，重叠不一致标为待核验。无权限、限流、超时、未完整和达到页数上限保留具体未完成区间。已过期的合约在请求前标记不可回补。无历史与不支持由来源返回明确原因。历史窗内缺失的逐笔由历史证据说明，分钟 bar 和 L2 各有自己的覆盖。

@@ -4,13 +4,13 @@
 
 ## 数据目录与 Git 检查
 
-把行情根目录、研究目录、数据库、截图、日志、崩溃转储和备份放在 Git 工作树之外。IBKR paper 与回放各用独立数据根。开发克隆运行 `sh scripts/install-data-guard-hooks.sh` 安装暂存区和推送检查。处理阻断时先用 `python3 -B scripts/data_guard.py --show-paths range origin/main HEAD` 定位 PR 范围内的问题。清理尚未发布的违规历史。防护启用前已发布的提交可经单独评审登记历史豁免，再追加提交移除仍留在目标树中的违规文件或补齐合成 fixture 来源。合成样本复现和登记流程见 [数据入仓防护](docs/data-guard.md)。
+把行情根目录、研究目录、数据库、截图、日志、崩溃转储和备份放在 Git 工作树之外。为 IBKR paper、live 与回放各配置独立数据根。开发克隆运行 `sh scripts/install-data-guard-hooks.sh` 安装暂存区和推送检查。处理阻断时先用 `python3 -B scripts/data_guard.py --show-paths range origin/main HEAD` 定位 PR 范围内的问题。清理尚未发布的违规历史。防护启用前已发布的提交可经单独评审登记历史豁免，再追加提交移除仍留在目标树中的违规文件或补齐合成 fixture 来源。合成样本复现和登记流程见 [数据入仓防护](docs/data-guard.md)。
 
 `range` 的第一个参数同时确定差异基准和硬规则版本。复现 CI 时，使用 PR 事件中的基分支 SHA 与合并提交 SHA。推送遇到 `missing-trusted-ref` 时，先获取目标远端的默认分支，更新本地跟踪引用，再重试。
 
 ## 部署、启停与回滚
 
-按 fertile tag 获取 finance 指针与配置；确认 cloudbox / stable profile 和运行模式独立，当前只使用 IBKR paper；检查配置化持久目录、备份、Gateway 与权限。先启动依赖和采集，恢复交易状态并对账，再满足 ready 后启用策略，最后开放查询 API。TBD：具体命令和对账核对表。
+按 fertile tag 获取 finance 指针与配置；确认 cloudbox / stable profile 和运行模式独立。IBKR 默认 paper。启用 live 时，核对单账户白名单和 Gateway 的 `ReadOnlyApi=yes`。检查配置化持久目录、备份与权限。先启动依赖和采集，恢复交易状态并对账，再满足 ready 后启用策略，最后开放查询 API。TBD：具体命令和对账核对表。
 
 停止前暂停开新仓，确认未决订单与持仓，保存恢复状态及采集水位，再按依赖顺序停止；撤单仍须唯一 ID 与先查后试。回滚使用上一个经过验证的 fertile tag，同时核对 catalog 和状态格式兼容，不能只换可执行文件。
 
@@ -135,7 +135,7 @@ cargo test --locked --offline -p finance-collector --lib line_budget::session::t
 cargo test --locked --offline -p finance-ib --lib depth::focus::tests
 ```
 
-验收使用进程内路由和合成 paper 会话。在 Linux x86_64 或 aarch64 上，关闭态回归会检测 `socket` 或 `connect` 调用。调度测试用虚拟时钟在旧订阅待取消、新 focus 待确认和待开流时分别更新需求，核对已被替换的请求次数和两个固定席位。SDK 内存回放核对冷却中停止或断线后的实际写入。仅在已经核实 paper 只读账户及产品权限的部署中配置 `api.subscription_owner`。给所有者分配独占的 IB client ID，核对预算阶段和场所簿数据状态。API 退出时先关闭 paper 连接，再释放活动订阅。所有者进程重启后，由 web 重发已保存的自选和 focus。遇到 `400 / subscription_demand_invalid`，检查完整的 F1 ID、深度资格和 JSON 字段。出现 `enabled` 后，通过预算和场所簿状态判断实际覆盖。[配置与接入](docs/api.md#行情订阅需求)
+验收使用进程内路由和合成 paper 会话。在 Linux x86_64 或 aarch64 上，关闭态回归会检测 `socket` 或 `connect` 调用。调度测试用虚拟时钟在旧订阅待取消、新 focus 待确认和待开流时分别更新需求，核对已被替换的请求次数和两个固定席位。SDK 内存回放核对冷却中停止或断线后的实际写入。在已经核实 IBKR 账户模式、只读设置及产品权限的部署中配置 `api.subscription_owner`。给所有者分配独占的 IB client ID，核对预算阶段和场所簿数据状态。API 退出时先关闭 IBKR 连接，再释放活动订阅。所有者进程重启后，由 web 重发已保存的自选和 focus。遇到 `400 / subscription_demand_invalid`，检查完整的 F1 ID、深度资格和 JSON 字段。出现 `enabled` 后，通过预算和场所簿状态判断实际覆盖。[配置与接入](docs/api.md#行情订阅需求)
 
 ## 离线因子研究验收
 
@@ -164,7 +164,7 @@ cargo test --locked --offline -p finance-collector --test option_exposure
 
 ```sh
 cargo build --release --locked --workspace
-cargo run --release --locked -p finance-ib -- probe
+IB_LIVE_TEST=1 cargo run --release --locked -p finance-ib -- probe
 cargo run --release --locked -p finance-collector
 # 另一个终端
 curl --fail http://127.0.0.1:8082/healthz/ready
@@ -172,7 +172,7 @@ curl --fail http://127.0.0.1:8081/api/v1/market/status
 scripts/finance-backtest-worker
 ```
 
-Replay 可单独运行。paper 模式下 probe 用 client ID 91，collector 用 92，93 预留给 trader，凭据由盒子上的 Gateway 读取。连接、补数、权限与 pacing 故障定位见 [IB 接入](docs/integrations/ib.md)，水位、精度和杀进程恢复见 [catalog](catalog/README.md)，worker 的资源限制、队列恢复及幂等请求见 [作业说明](docs/backtest-jobs.md)。部署守护从 fertile 的 runbook 进入。
+Replay 可单独运行。probe 默认用 client ID 91，collector 用 92，93 预留。获授权的部署由 fertile 加载账户模式和白名单，登录凭据交给 IBC。连接、补数、权限与 pacing 故障定位见 [IB 接入](docs/integrations/ib.md)，水位、精度和杀进程恢复见 [catalog](catalog/README.md)，worker 的资源限制、队列恢复及幂等请求见 [作业说明](docs/backtest-jobs.md)。部署守护从 fertile 的 runbook 进入。
 
 ### 离线验收期权流观察与核验
 
@@ -183,11 +183,11 @@ cargo test --locked --offline -p finance-market-protocol option_history
 PYTHONPATH=python "$FINANCE_PYTHON" -m unittest discover -s tests -p 'test_market_projector.py' -v
 ```
 
-测试用固定合成合约、逐笔和时钟，在临时目录检查观察与核验计数、同秒重复成交、方向估计、权限分流和 F3 回放。调用方在经授权的私有运行中提供 OPRA L1 与历史逐笔各自的许可策略。历史源按 paper 只读配置显式接入。记录模式用 `finance-market-wal` 的 `watermarks` 和 `quality` 对 `ibkr/opra-history` 核对持久位置及逐笔缺口。遇到 pacing 或权限问题，按原因处理并保留未核验区间。到期不可回补的区间保留覆盖状态。相关接口、字段和上下游边界见 [期权流观察与历史核验](docs/option-flow.md)。
+测试用固定合成合约、逐笔和时钟，在临时目录检查观察与核验计数、同秒重复成交、方向估计、权限分流和 F3 回放。调用方在经授权的私有运行中提供 OPRA L1 与历史逐笔各自的许可策略。历史源按 IBKR 只读配置显式接入。记录模式用 `finance-market-wal` 的 `watermarks` 和 `quality` 对 `ibkr/opra-history` 核对持久位置及逐笔缺口。遇到 pacing 或权限问题，按原因处理并保留未核验区间。到期不可回补的区间保留覆盖状态。相关接口、字段和上下游边界见 [期权流观察与历史核验](docs/option-flow.md)。
 
 ### 私有验证美股 L1 与 OPRA
 
-经授权后，在美股常规交易时段使用已登录的本机 paper Gateway，确认 Gateway 的 API 设置为只读。选择一份已知活跃的 SMART USD 美股期权，使用该合约的 `conId`，按 [产品权限验收](docs/integrations/ib.md#美股-l1-和-opra-权限验收) 运行 `scripts/check-ib-entitlements.sh`。权限探针占用现有 probe client ID 91，逐标的开一条流并在进入下一项前取消。`pending` 保留具体原因。遇到 `gateway_disconnected` 时，先恢复只读 paper 会话再重新运行探针。遇到 `cancel_failed` 时，本轮行数回收结果未知，探针关闭连接并保留已完成标的的证据。发现休市、无回调或报价不完整时，于常规交易时段复测。探针只输出脱敏摘要，原始行情和账户资料留在私有环境。
+经授权后，在美股常规交易时段使用该部署已登录的 IBKR Gateway，确认 Gateway 的 API 设置为只读。选择一份已知活跃的 SMART USD 美股期权，使用该合约的 `conId`，按 [产品权限验收](docs/integrations/ib.md#美股-l1-和-opra-权限验收) 运行 `scripts/check-ib-entitlements.sh`。权限探针占用现有 probe client ID 91，逐标的开一条流并在进入下一项前取消。`pending` 保留具体原因。遇到 `gateway_disconnected` 时，先恢复通过模式核验的只读会话，再重新运行探针。遇到 `cancel_failed` 时，本轮行数回收结果未知，探针关闭连接并保留已完成标的的证据。发现休市、无回调或报价不完整时，于常规交易时段复测。探针只输出脱敏摘要，原始行情和账户资料留在私有环境。
 
 ### 离线验收 IBKR 行情线预算
 
@@ -312,11 +312,11 @@ FINANCE_STRATEGY_BIN="$PWD/target/debug/finance-strategy" \
 
 ### 历史价量补拉
 
-在获准采集并落盘的部署上，使用 [历史价量批任务](docs/historical-pull.md) 拉取九只美股日线和 IBKR paper 只读分钟线、BTC/ETH/SOL 公共 K 线及 Binance Spot 逐笔归档。命令需显式授权，Binance 默认关闭。使用独立于工作树的配置数据根，记录 JSON 的水位和缺口，失败后用同一参数续拉。与 Gateway 的其他历史请求错开。来源口径、命令、退出状态和耗时估算见批任务文档。
+在获准采集并落盘的部署上，使用 [历史价量批任务](docs/historical-pull.md) 拉取九只美股日线和 IBKR 只读分钟线、BTC/ETH/SOL 公共 K 线及 Binance Spot 逐笔归档。命令需显式授权，Binance 默认关闭。使用独立于工作树的配置数据根，记录 JSON 的水位和缺口，失败后用同一参数续拉。与 Gateway 的其他历史请求错开。来源口径、命令、退出状态和耗时估算见批任务文档。
 
 ### 离线验证历史期权链
 
-在已准备好锁定的 Rust 工具链和依赖缓存后运行 `cargo test -p finance-collector --test option_history --locked --offline`。测试通过 F9a 接口的合成替身核对合约确认、历史请求和到期行为。真实读取仅使用已验证的只读 paper 会话，并与 F11 使用同一数据根以共用历史请求节流。权限或连接错误按单合约返回。
+在已准备好锁定的 Rust 工具链和依赖缓存后运行 `cargo test -p finance-collector --test option_history --locked --offline`。测试通过 F9a 接口的合成替身核对合约确认、历史请求和到期行为。真实读取使用经过账户模式核验的 IBKR 只读会话，并与 F11 使用同一数据根以共用历史请求节流。权限或连接错误按单合约返回。
 
 运行 `cargo test -p finance-ib --lib verified_paper_option_history_requests_and_decodes_synthetic_bars --locked --offline`，在内存传输上验证生产历史请求的发出、解码与到期阻断。
 

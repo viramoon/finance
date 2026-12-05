@@ -29,5 +29,6 @@ issue #1 只写中文文档和仓库组织结构，允许最小文档检查 CI�
 
 - Nautilus 以 vendor/nautilus_trader 源码 submodule 引入，按 ADR-0003 从源码构建。不得直接在 submodule 内改代码并提交 finance；补丁必须先提交并推送私有镜像的 fertile/main，再通过 PR 更新 URL / 指针。改动前仍先查现成组件和扩展点。
 - 价格、数量、金额必须用定点 / Decimal / Nautilus 精确领域类型，不用浮点；序列化也保留精度。
+- IBKR 默认 `IB_ACCOUNT_MODE=paper`。`live` 仅用于只读访问，必须配置单账户 `IB_ALLOWED_ACCOUNT`，并由 fertile 校验 Gateway 的 `ReadOnlyApi=yes`。账户号、凭据和原始报文不得入仓，操作输出须脱敏。
 - 测试不得依赖真实账户环境变量、实盘账户或真实下单；使用隔离配置和可控替身，当前联调仅限另行授权的 paper 环境。
 - 先阅读 [Nautilus 边界](docs/nautilus.md)、[连接职责](docs/connectivity.md) 及 [依赖 ADR](docs/adr/ADR-0002-nautilus-dependency.md)。本 issue 不新增任何交易实现或自研核心 crate。

@@ -1,8 +1,28 @@
-# IB Gateway paper 接入
+# IB Gateway 只读接入
 
-finance-ib 使用 Rust ibapi 3.2.0 的本地源码补丁，保留 Nautilus 锁定的 SDK 版本。独立 Rust 采集进程可直接消费 session 和恢复钩子，不需要在 Python TradingNode 中运行适配器。Nautilus 仍负责回测和 Parquet catalog。当前连接层仅请求账户清单、server time 及只读行情，trader 尚未实现。补丁边界及来源见 [ADR-0038](../adr/ADR-0038-ibapi-market-data.md)。
+finance-ib 使用 Rust ibapi 3.2.0 的本地源码补丁，保留 Nautilus 锁定的 SDK 版本。独立 Rust 采集进程直接使用连接和恢复钩子。Nautilus 负责回测和 Parquet catalog。IBKR 连接层提供账户清单验证、Gateway 配置读取、server time 和行情读取。服务只有只读 IBKR 接口。[SDK 补丁](../adr/ADR-0038-ibapi-market-data.md)
 
-启动时按 base → FERTILE_PROFILE（cloudbox / stable）→ 环境变量合并 ib 段。client_id 分别为 probe 91、collector 92、预留 trader 93；多客户端同机运行时须使用不同 ID。可用 IB_GATEWAY_ADDRESS、IB_PROBE_CLIENT_ID、IB_COLLECTOR_CLIENT_ID、IB_TRADER_CLIENT_ID 和 IB_PAPER_ACCOUNT_PREFIX 覆盖。默认端点 127.0.0.1:4002。4001 和 TWS live 7496 在网络连接前拒绝。所有受管账户都必须匹配 DU 开头的 paper 前缀，未取到账户时不可订阅。probe 在终端输出完整账户列表用于人工核验，保存或分享证据前须脱敏。
+## 模式与账户校验
+
+启动时按 base → `FERTILE_PROFILE`（cloudbox / stable）→ 环境变量合并 `ib` 段。`IB_ACCOUNT_MODE` 默认 `paper`，缺省地址为 `127.0.0.1:4002`。paper 保留旧端口规则，拒绝 `4001` 和 TWS live `7496`。`live` 只能连接 `4001`，缺省地址为 `127.0.0.1:4001`。两种模式均可用 `IB_GATEWAY_ADDRESS` 配置地址。probe 和 collector 的 client ID 分别默认 91 和 92，另预留 93；可用 `IB_PROBE_CLIENT_ID`、`IB_COLLECTOR_CLIENT_ID` 和 `IB_TRADER_CLIENT_ID` 覆盖。同一 Gateway 上的客户端须使用不同 ID。
+
+`IB_ALLOWED_ACCOUNT` 对应 `ib.allowed_account`，为一个账户号。live 必填，格式为 `^U[0-9]+$`。paper 可选，配置时须以 `DU` 开头并接 ASCII 字母或数字。连接后须收到非空的受管账户清单，且清单包含该账户。额外账户从身份核验结果中丢弃。未配置白名单的 paper 会话继续要求清单内的每个账户均符合纸账户前缀。已有 `ib.account_prefix` 或 `IB_PAPER_ACCOUNT_PREFIX` 仍可缩窄 paper 的匹配前缀。当前应用只读取受管账户清单用于验证，行情、行情深度与历史按合约请求。账户摘要、持仓和盈亏均没有应用请求入口。
+
+账户配置由 fertile 从 `$FERTILE_ROOT/secrets/ibkr.env`（`0600`）加载，`IBKR_USERNAME` 和 `IBKR_PASSWORD` 用于 IBC 登录。live 使用独立的第二用户名（Robot 账户）。paper 可以继续使用只含用户名和密码的 `secrets/ibkr-paper.env`。finance 消费环境变量中的模式和白名单，文件加载、权限检查、凭据和 Gateway 启动归 fertile。[配置与模板](../../config/README.md#ibkr-只读配置)
+
+Gateway 的握手与受管账户清单没有只读状态。支持配置查询的协议版本（服务器版本 219 起）上，SDK 在建立会话时读取 API 配置。收到 `readOnlyApi=false` 时拒绝建立会话，运行期收到明确的非只读状态时关闭会话。配置查询超时或响应无法解析时连接失败。旧协议、Gateway 明确拒绝配置读取或响应中缺少状态时，由 Gateway 配置 `ReadOnlyApi=yes` 保证，fertile 侧脚本在部署时强制并核对。此处的 fertile 改动由其接入 issue 交付。finance 会话屏蔽 SDK 的原始报文记录和日志中的供应商报文内容。
+
+配置和账户检查失败使用固定错误码，输出不含完整账户号和登录凭据。
+
+| 错误码 | 条件 |
+| --- | --- |
+| `IB_ACCOUNT_MODE_INVALID` | 模式未知。 |
+| `IB_ALLOWED_ACCOUNT_REQUIRED` | live 缺少白名单。 |
+| `IB_ALLOWED_ACCOUNT_INVALID` | 白名单与模式不符或格式无效。 |
+| `IB_GATEWAY_ADDRESS_INVALID` | Gateway 地址格式无效。 |
+| `IB_GATEWAY_PORT_MODE_MISMATCH` | Gateway 端口与账户模式不符。 |
+| `IB_MANAGED_ACCOUNT_REJECTED` | 没有收到有效清单，或清单未通过账户检查。 |
+| `IB_API_NOT_READ_ONLY` | Gateway 明确报告 API 未启用只读。 |
 
 | 配置字段 | 环境覆盖 | 单位 |
 | --- | --- | --- |
@@ -10,29 +30,33 @@ finance-ib 使用 Rust ibapi 3.2.0 的本地源码补丁，保留 Nautilus 锁�
 | heartbeat_ms、read_timeout_ms | IB_HEARTBEAT_MS、IB_READ_TIMEOUT_MS | 毫秒，应用层请求 server time |
 | backoff_initial_ms、backoff_max_ms、jitter_ms | IB_BACKOFF_INITIAL_MS、IB_BACKOFF_MAX_MS、IB_JITTER_MS | 毫秒，指数增长加随机抖动后的总间隔有上限 |
 
-Gateway 可能仍能响应 server time，但交易所行情连接已经中断。连接管理器从握手前订阅 IB 系统通知，收到 1100/1101/1102、1300、2103、2105 或 2110 就关闭旧会话并重走账户校验、订阅、补数与对账；正常的 2104 行情场连接成功通知不会触发重连。Finance 的 paper 客户端禁用 SDK 内部自动重连，TCP 断开即结束该连接的账户核验和订阅。SDK 在握手和运行期分发时识别这些故障码，全局通知、带请求 ID 的通知以及空闲时到达的通知都能结束旧连接。collector 由连接管理器按退避策略新建连接，每次先重新校验受管账户。新连接返回空清单、混合账户或实盘账户时，管理器关闭连接并停止恢复。
+Gateway 可能仍能响应 server time，但交易所行情连接已经中断。连接管理器从握手前订阅 IB 系统通知，收到 1100/1101/1102、1300、2103、2105 或 2110 就关闭旧会话并重走账户校验、订阅、补数与对账；正常的 2104 行情场连接成功通知不会触发重连。finance 的客户端禁用 SDK 内部自动重连，TCP 断开即结束该连接的账户核验和订阅。SDK 在握手和运行期分发时识别这些故障码，全局通知、带请求 ID 的通知以及空闲时到达的通知都能结束旧连接。collector 由连接管理器按退避策略新建连接，每次先重新校验受管账户。新连接未通过账户检查时，管理器关闭连接并停止恢复。
+
+### 只读请求边界回归
+
+finance 私有会话在 SDK 发送层仅允许账户清单、只读配置、心跳、合约和行情所需的报文。`workspace_sources_have_no_ib_trading_or_account_query_entrypoints` 检查 Rust workspace 各 crate 的 `src` 和权限探针 shell 脚本中是否新增已知的 IBKR 交易、无范围账户查询或低层发送接口引用。扫描依赖已知标识符，覆盖应用源码，SDK 通用接口和动态调用不在静态证明范围内。`protected_transport_rejects_unscoped_account_reads` 在合成传输中验证发送层禁用无范围账户查询。`PaperPeer` 的编译失败示例验证应用调用方无法取出底层 SDK 客户端。
 
 ## 手工核验
 
-以下命令仅用于获授权的私有部署，Gateway 须已登录 paper 并开启只读 API。登录和凭据归 fertile 管理，探针不加载账户环境文件。真实探针测试须显式设置 `IB_LIVE_TEST=1`。
+以下命令用于获授权的私有部署，使用该部署已登录且开启只读 API 的 Gateway。运行探针须显式设置 `IB_LIVE_TEST=1`。
 
 ```sh
-cargo run --locked -p finance-ib -- probe
+IB_LIVE_TEST=1 cargo run --locked -p finance-ib -- probe
 IB_LIVE_TEST=1 cargo test --locked -p finance-ib --test paper opt_in_paper_probe -- --ignored --exact --nocapture
 ```
 
-`--test paper` 只运行探针。分钟线的真实 Gateway 验证使用独立测试目标 `paper_historical_minute`，须另行确认数据拉取与本地记录授权。运行参数见 [历史价量拉取](../historical-pull.md)。
+`--test paper` 运行需单独授权的既有 paper 验证。分钟线的真实 Gateway 验证使用独立测试目标 `paper_historical_minute`，须另行确认数据拉取与本地记录授权。[历史价量拉取](../historical-pull.md)
 
-无法连接时检查 TCP 端点和 Gateway 日志；认证或双因素未完成时完成 paper 登录后重试。混合/实盘账户立即退出，修复 Gateway 会话后重新启动，不能以更换 profile 替代账户校验。连接超时和 server time 读超时均产生非零退出码。成功 probe 只表示当前连接与身份检查成功；订阅权限、连续采集、补数以及真实交易时段的数据新鲜度须另行验证。
+连接探针输出 `managed_accounts`，字段只包含白名单账户的脱敏标识，兼容的无白名单 paper 模式显示已核验的 paper 账户。脱敏保留账户类型前缀和末 3 位，例如 `DU***123` 或 `U***123`。后缀太短或无法安全保留时只显示前缀与掩码。旧字段 `paper_accounts` 在此版本移除，fertile 的探针读取脚本随接入同步切换。连接、server time 读取或账户核验失败时，探针返回非零退出码。成功表示当前连接和身份检查成功，订阅权限、连续采集、补数以及数据新鲜度仍须另行验证。
 
 ## 美股 L1 和 OPRA 权限验收
 
-探针用现有 paper 配置和 probe client ID。Gateway 须已登录 paper 并启用只读 API。程序拒绝标准 live 端口，确认所有受管账户符合 paper 前缀后才请求合约详情和行情。它逐标的确认 SMART USD 合约并开启一条顶档流，在最多 8 秒的观察窗后写入取消请求。只有本地写入成功才开始下一项。观察窗之外的连接、合约确认和开始订阅使用现有配置的连接或读超时。IB 请求延迟模式以允许回退，SDK 补丁按 `reqId` 把 Gateway 的 Protobuf `marketDataType` 回调送到对应订阅。
+探针使用共享的 `ib` 配置和 probe client ID。通过只读会话的配置与账户核验后，探针逐标的确认 SMART USD 合约并开启一条顶档流，在最多 8 秒的观察窗后写入取消请求。只有本地写入成功才开始下一项。观察窗之外的连接、合约确认和开始订阅使用现有配置的连接或读超时。IB 请求延迟模式以允许回退，SDK 补丁按 `reqId` 把 Gateway 的 Protobuf `marketDataType` 回调送到对应订阅。
 
-`equity_l1` 覆盖 QQQ、SPY、AAPL、MSFT、NVDA、AMZN、GOOGL、META、TSLA。`opra` 使用操作者选定的、尚未到期且活跃的 SMART USD 美股期权。操作者须在账户产品清单核实 A/B/C 股票网络持续行情或 OPRA 的 API 产品权限及 paper 数据共享，再分别传入相应的 `--confirm-...-permission`。免费美股实时报价和回调 `1` 本身不足以确认综合覆盖。
+`equity_l1` 覆盖 QQQ、SPY、AAPL、MSFT、NVDA、AMZN、GOOGL、META、TSLA。`opra` 使用操作者选定的、尚未到期且活跃的 SMART USD 美股期权。操作者须在账户产品清单核实 A/B/C 股票网络持续行情或 OPRA 的 API 产品权限。paper 模式还要核实数据共享。核实后分别传入相应的 `--confirm-...-permission`。免费美股实时报价和回调 `1` 本身不足以确认综合覆盖。
 
 ```sh
-# 在已获授权的 paper 盒子上，设 OPRA_CON_ID 为选定合约的正整数 conId。
+# 在已获授权的私有部署上，设 OPRA_CON_ID 为选定合约的正整数 conId。
 IB_LIVE_TEST=1 scripts/check-ib-entitlements.sh \
   --opra-con-id "$OPRA_CON_ID" \
   --confirm-equity-l1-permission --confirm-opra-permission
@@ -65,7 +89,7 @@ IB_LIVE_TEST=1 cargo test --locked -p finance-ib --test paper opt_in_paper_entit
 
 ### 行情请求接口
 
-`finance_ib::market` 提供 `MarketDataSource::confirm` 和 `subscribe`。实时实现通过 `ConnectionManager::open_market` 打开已验证的专用 paper 会话，并固定该会话的请求档位以允许 IB 回退。订阅只接受本会话内已确认的合约。`MarketRequest::key()` 提供 `(con_id, product, parameters)`，其中参数包含是否请求期权 OI。`MarketSubscription` 提供请求 ID、事件读取和显式取消。取消成功表示报文已在本地写完且返回时会话仍可用，Gateway 不提供取消回执。成功后可重复取消，读取返回流结束。订阅或取消写入失败、超时、被调用方中断，或调用方直接释放活动订阅，都会使整个会话失效，唤醒等待中的读取并拒绝新请求。要继续复用会话，调用方须显式等待 `cancel` 成功。会话拥有者可通过 `PaperMarket::disconnected` 等待失效，通过 `close` 结束分发并释放底层连接。断线后须重新调用 `open_market` 核验账户，再在新会话中确认合约。
+`finance_ib::market` 提供 `MarketDataSource::confirm` 和 `subscribe`。实时实现通过 `ConnectionManager::open_market` 打开已验证的专用 IBKR 只读会话，并固定该会话的请求档位以允许 IB 回退。订阅只接受本会话内已确认的合约。`MarketRequest::key()` 提供 `(con_id, product, parameters)`，其中参数包含是否请求期权 OI。`MarketSubscription` 提供请求 ID、事件读取和显式取消。取消成功表示报文已在本地写完且返回时会话仍可用，Gateway 不提供取消回执。成功后可重复取消，读取返回流结束。订阅或取消写入失败、超时、被调用方中断，或调用方直接释放活动订阅，都会使整个会话失效，唤醒等待中的读取并拒绝新请求。要继续复用会话，调用方须显式等待 `cancel` 成功。会话拥有者可通过 `PaperMarket::disconnected` 等待失效，通过 `close` 结束分发并释放底层连接。断线后须重新调用 `open_market` 核验账户，再在新会话中确认合约。
 
 `OptionChainSource::option_series` 查找已经确认的标的对应的 SMART 期权系列，`confirm_series` 按到期日、交易类和乘数确认合约详情。元数据请求检测到缓冲区丢帧时返回 `MarketError::IncompleteResponse`，该次响应的部分结果不能用于确认。调度器调用 `ConnectionManager::open_market_with_pacing`，用跨尝试保留的 watch 接收全局节流时刻，包括账户验证和行情类型选择期间收到的通知。SDK 未能完成初始连接时，该入口返回 `MarketError::HandshakeFailed`，调度器按保守冷却处理。已取得 `PaperMarket` 的调用方也可通过 `PaperMarket::pacing_notices` 读取它的节流状态。限速、行数分配、去重和轮询由进程内调度器提供。[IBKR 行情线预算](ib-line-budget.md)
 
@@ -75,9 +99,9 @@ F9a 的行情和报告驻于会话内存，私有脚本只输出摘要。共享�
 
 ## Nasdaq TotalView 场所深度
 
-深度自选为 QQQ、AAPL、MSFT、NVDA、AMZN、GOOGL、META、TSLA。SPY 页面继续使用综合股票顶档。深度使用同一 paper 会话确认过的 USD 股票或 ETF 合约，向 IBKR `ISLAND` 直订 Nasdaq 深度，关闭 SMART 聚合。深度只覆盖 Nasdaq 场所公开返回的挂单。挂单和成交分开显示。
+深度自选为 QQQ、AAPL、MSFT、NVDA、AMZN、GOOGL、META、TSLA。SPY 页面继续使用综合股票顶档。深度使用同一 IBKR 只读会话确认过的 USD 股票或 ETF 合约，向 IBKR `ISLAND` 直订 Nasdaq 深度，关闭 SMART 聚合。深度只覆盖 Nasdaq 场所公开返回的挂单。挂单和成交分开显示。
 
-启用前检查股票 A/B/C 网络持续 L1、Nasdaq TotalView-OpenView 及 TotalView-OpenView EDS，并核实纸账户的数据共享。调用方通过 `DepthPermissions` 中的 `equity_l1_confirmed`、`totalview_confirmed` 和 `eds_confirmed` 逐项声明经核实的产品权限，默认待验证，三项全部确认才可请求。F9a 的综合股票 L1 验收仍基于各顶档请求的实际回调。深度的实际接收状态单独判断。回调中的订单簿行可证明收到场所数据，深度的 `market_data_type()` 仍为未知。纸账户的实际产品权限尚待获授权的私有环境核验。[F9a 顶档权限验收](#美股-l1-和-opra-权限验收)
+启用前检查股票 A/B/C 网络持续 L1、Nasdaq TotalView-OpenView 及 TotalView-OpenView EDS。paper 模式还须核实数据共享。调用方通过 `DepthPermissions` 中的 `equity_l1_confirmed`、`totalview_confirmed` 和 `eds_confirmed` 逐项声明经核实的产品权限，默认待验证，三项全部确认才可请求。F9a 的综合股票 L1 验收仍基于各顶档请求的实际回调。深度的实际接收状态单独判断。回调中的订单簿行可证明收到场所数据，深度的 `market_data_type()` 仍为未知。各账户的实际产品权限尚待获授权的私有环境核验。[F9a 顶档权限验收](#美股-l1-和-opra-权限验收)
 
 ### 深度请求与焦点
 
@@ -85,13 +109,13 @@ F9a 的行情和报告驻于会话内存，私有脚本只输出摘要。共享�
 
 `DepthFrame` 提供标的、`NASDAQ` 场所、已接收的买卖行、数据状态与接收时间。展示标签可用 `AAPL · Nasdaq 场所深度 · 已返回 N 档`，其中 `N` 取 `returned_rows()`，即当前买卖两侧实际行数的较大值。逐侧展示时使用各自实际行数。IBKR 深度是按位置传输的，多个位置可以有相同价格，因此档数按返回位置计。`is_stale()` 使用本地最近一次深度观察和调用方的时限计算陈旧。场所依据请求路由确定，独立于做市商标识。
 
-源端 insert、update、delete 分别按该买卖侧的返回位置插入、替换或删除。数量沿用 Protobuf 的原始十进制字符串，价格在 IBKR 的 binary64 边界转换一次，进入 `DecimalText` 时保留可往返的十进制表示。Gateway 的 316（深度暂停）、317（重置）、本地队列溢出或其他回调失同步都会先发布空簿，再取消旧请求并尝试重订一次。重订后、收到首条有效更新前再次重置时，该标的保持空簿并报告 `Failed(InvalidCallback)`。调用方可在重新选择标的或建立新会话后重试。会话失效后，由所有者在新 paper 会话完成账户与合约核验，再恢复焦点。`DepthState` 分别表示权限待确认、等首笔、正在接收、清簿、退出焦点和失败。失败原因区分供应商无权限、额度已满、竞争会话、限频和连接故障。[SDK 补丁决策](../adr/ADR-0038-ibapi-market-data.md#f9c-的-nasdaq-场所深度扩展)
+源端 insert、update、delete 分别按该买卖侧的返回位置插入、替换或删除。数量沿用 Protobuf 的原始十进制字符串，价格在 IBKR 的 binary64 边界转换一次，进入 `DecimalText` 时保留可往返的十进制表示。Gateway 的 316（深度暂停）、317（重置）、本地队列溢出或其他回调失同步都会先发布空簿，再取消旧请求并尝试重订一次。重订后、收到首条有效更新前再次重置时，该标的保持空簿并报告 `Failed(InvalidCallback)`。调用方可在重新选择标的或建立新会话后重试。会话失效后，由所有者在新会话完成账户与合约核验，再恢复焦点。`DepthState` 分别表示权限待确认、等首笔、正在接收、清簿、退出焦点和失败。失败原因区分供应商无权限、额度已满、竞争会话、限频和连接故障。[SDK 补丁决策](../adr/ADR-0038-ibapi-market-data.md#f9c-的-nasdaq-场所深度扩展)
 
-深度只用于获准的私有会话内存展示。`ibkr/nasdaq-totalview` 产品禁止本地记录、非展示派生与个人 Drive 备份，项目禁用再分发。`open_market` 在检测到 SDK 原始报文记录已启用时拒绝打开会话。启用 API 内的 paper 行情所有者及 TotalView 后，所有者在同一会话应用页面 focus 并发布最新场所簿。[WAL 产品许可](../market-wal.md#生产者与许可) · [行情订阅需求](../api.md#行情订阅需求)
+深度只用于获准的私有会话内存展示。`ibkr/nasdaq-totalview` 产品禁止本地记录、非展示派生与个人 Drive 备份，项目禁用再分发。`open_market` 在检测到 SDK 原始报文记录已启用时拒绝打开会话。启用 API 内的 IBKR 只读行情所有者及 TotalView 后，所有者在同一会话应用页面 focus 并发布最新场所簿。[WAL 产品许可](../market-wal.md#生产者与许可) · [行情订阅需求](../api.md#行情订阅需求)
 
 ## 采集模式与数据目录
 
-在已加载环境、从源码构建 Nautilus 的盒子上运行。Gateway 由 fertile 托管，只开启 paper 的只读 API。collector 使用独立持久目录；finance-api 读取同一目录。请为 replay、ib、ib-delayed 分别分配目录，否则 writer 会拒绝来源或水位不匹配的启动。
+在已加载环境、从源码构建 Nautilus 的盒子上运行。Gateway 由 fertile 托管并启用只读 API。默认使用 paper，live 须通过单账户白名单核验。collector 使用独立持久目录；finance-api 读取同一目录。为 replay、实时、延迟以及不同 IBKR 账户模式分别使用配置化数据根。writer 在数据源或水位不匹配时拒绝启动。
 
 ```sh
 source /home/box/fertile/env.sh

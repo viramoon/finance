@@ -18,7 +18,7 @@
 
 依赖成熟连接、对账、风险与回测基础，减少维护面；代价是需要锁定上游版本、验证兼容和接受扩展边界。collector 与 trader 分进程，保留迁移边界，API 不成为交易主循环依赖。
 
-当前 IBKR 只用 paper，所有路径配置化，部署环境与运行模式独立。环境证据与迁移规则引用 [fertile ADR-001](https://github.com/viramoon/fertile/blob/main/docs/adr/ADR-001-cloud-box-network-constraints.md)。依赖许可和替换触发条件见 [ADR-0002](ADR-0002-nautilus-dependency.md)。
+初始方案采用 IBKR paper，所有路径配置化，部署环境与运行模式独立。当前账户模式沿用 paper 默认值，并支持带单账户白名单的 live 只读接入。[IBKR 接入](../integrations/ib.md) · [fertile ADR-001](https://github.com/viramoon/fertile/blob/main/docs/adr/ADR-001-cloud-box-network-constraints.md) · [依赖许可与替换](ADR-0002-nautilus-dependency.md)
 
 ## 后续
 

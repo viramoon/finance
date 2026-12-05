@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use finance_ib::{
-    ConnectionManager, Error, IbConfig, Phase, Recovery, RecoveryStage, Result, Session, Transport,
+    ConnectionManager, Error, IbAccountMode, IbConfig, Phase, Recovery, RecoveryStage, Result,
+    Session, Transport,
 };
 use std::sync::{
     Arc, Mutex,
@@ -12,6 +13,8 @@ use tokio::sync::Notify;
 fn config() -> IbConfig {
     IbConfig {
         address: "127.0.0.1:4002".into(),
+        account_mode: IbAccountMode::Paper,
+        allowed_account: None,
         collector_client_id: 92,
         probe_client_id: 91,
         trader_client_id: 93,
@@ -176,6 +179,140 @@ fn bounded_backoff_and_configuration() {
         (n == "IB_GATEWAY_ADDRESS").then(|| "127.0.0.1:4001".into())
     });
     assert!(port.is_err());
+}
+
+// Synthetic account identifiers use a zero-filled body and small serial suffix.
+const LIVE_ACCOUNT: &str = "U000000123";
+const PAPER_ACCOUNT: &str = "DU000000456";
+
+#[test]
+fn account_mode_defaults_and_environment_override_yaml() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config");
+    let paper = IbConfig::from_layers(&dir, "cloudbox", |_| None).unwrap();
+    assert_eq!(paper.account_mode, IbAccountMode::Paper);
+    assert_eq!(paper.address, "127.0.0.1:4002");
+    assert_eq!(paper.account_prefix, "DU");
+    assert_eq!(paper.allowed_account, None);
+    let live = IbConfig::from_layers(&dir, "cloudbox", |name| match name {
+        "IB_ACCOUNT_MODE" => Some("live".into()),
+        "IB_ALLOWED_ACCOUNT" => Some(LIVE_ACCOUNT.into()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(live.account_mode, IbAccountMode::Live);
+    assert_eq!(live.address, "127.0.0.1:4001");
+    assert_eq!(live.allowed_account.as_deref(), Some(LIVE_ACCOUNT));
+    assert!(!format!("{live:?}").contains(LIVE_ACCOUNT));
+
+    let overrides = tempfile::tempdir().unwrap();
+    std::fs::copy(dir.join("base.yaml"), overrides.path().join("base.yaml")).unwrap();
+    std::fs::write(
+        overrides.path().join("cloudbox.yaml"),
+        format!(
+            "ib:\n  account_mode: live\n  allowed_account: {LIVE_ACCOUNT}\n  address: 127.0.0.2:4001\n"
+        ),
+    )
+    .unwrap();
+    let yaml = IbConfig::from_layers(overrides.path(), "cloudbox", |_| None).unwrap();
+    assert_eq!(yaml.account_mode, IbAccountMode::Live);
+    assert_eq!(yaml.address, "127.0.0.2:4001");
+    assert_eq!(yaml.allowed_account.as_deref(), Some(LIVE_ACCOUNT));
+    let paper = IbConfig::from_layers(overrides.path(), "cloudbox", |name| match name {
+        "IB_ACCOUNT_MODE" => Some("paper".into()),
+        "IB_ALLOWED_ACCOUNT" => Some(PAPER_ACCOUNT.into()),
+        "IB_GATEWAY_ADDRESS" => Some("127.0.0.1:7497".into()),
+        "IB_PAPER_ACCOUNT_PREFIX" => Some("DU000".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(paper.account_mode, IbAccountMode::Paper);
+    assert_eq!(paper.address, "127.0.0.1:7497");
+    assert_eq!(paper.allowed_account.as_deref(), Some(PAPER_ACCOUNT));
+    assert_eq!(paper.account_prefix, "DU000");
+}
+
+#[test]
+fn invalid_account_mode_configuration_fails_closed_with_safe_codes() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config");
+    let cases = [
+        ("live", None, None, "IB_ALLOWED_ACCOUNT_REQUIRED"),
+        ("live", Some(""), None, "IB_ALLOWED_ACCOUNT_INVALID"),
+        ("live", Some("U"), None, "IB_ALLOWED_ACCOUNT_INVALID"),
+        ("live", Some("U１２３"), None, "IB_ALLOWED_ACCOUNT_INVALID"),
+        ("live", Some("U000A123"), None, "IB_ALLOWED_ACCOUNT_INVALID"),
+        (
+            "live",
+            Some(PAPER_ACCOUNT),
+            None,
+            "IB_ALLOWED_ACCOUNT_INVALID",
+        ),
+        (
+            "paper",
+            Some(LIVE_ACCOUNT),
+            None,
+            "IB_ALLOWED_ACCOUNT_INVALID",
+        ),
+        (
+            "paper",
+            Some("DU000000456,DU000000789"),
+            None,
+            "IB_ALLOWED_ACCOUNT_INVALID",
+        ),
+        (
+            "live",
+            Some(LIVE_ACCOUNT),
+            Some("local:4002"),
+            "IB_GATEWAY_PORT_MODE_MISMATCH",
+        ),
+        (
+            "live",
+            Some(LIVE_ACCOUNT),
+            Some("local:7496"),
+            "IB_GATEWAY_PORT_MODE_MISMATCH",
+        ),
+        (
+            "live",
+            Some(LIVE_ACCOUNT),
+            Some("local:7497"),
+            "IB_GATEWAY_PORT_MODE_MISMATCH",
+        ),
+        (
+            "paper",
+            None,
+            Some("local:4001"),
+            "IB_GATEWAY_PORT_MODE_MISMATCH",
+        ),
+        (
+            "paper",
+            None,
+            Some("local:7496"),
+            "IB_GATEWAY_PORT_MODE_MISMATCH",
+        ),
+        (
+            "paper",
+            None,
+            Some("synthetic-address-secret"),
+            "IB_GATEWAY_ADDRESS_INVALID",
+        ),
+        (
+            "synthetic-mode-secret",
+            None,
+            None,
+            "IB_ACCOUNT_MODE_INVALID",
+        ),
+        ("", None, None, "IB_ACCOUNT_MODE_INVALID"),
+    ];
+    for (mode, account, address, code) in cases {
+        let error = IbConfig::from_layers(&dir, "cloudbox", |name| match name {
+            "IB_ACCOUNT_MODE" => Some(mode.into()),
+            "IB_ALLOWED_ACCOUNT" => account.map(str::to_owned),
+            "IB_GATEWAY_ADDRESS" => address.map(str::to_owned),
+            _ => None,
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), format!("configuration: {code}"));
+        assert!(!format!("{error:?}").contains("secret"));
+    }
 }
 
 #[tokio::test(start_paused = true)]

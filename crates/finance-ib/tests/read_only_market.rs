@@ -4,6 +4,8 @@ use std::{fs, path::Path};
 // client used for market data. Check production sources for both entry paths.
 const TRADING_OR_RAW_WIRE: &[&str] = &[
     "place_order",
+    "modify_order",
+    "replace_order",
     "submit_order",
     "submit_oca_orders",
     "submit_all",
@@ -15,6 +17,7 @@ const TRADING_OR_RAW_WIRE: &[&str] = &[
     "auto_open_orders",
     "OrderBuilder",
     "PlaceOrder",
+    "CancelOrder",
     "OrderRequestBuilder",
     "RequestBuilder",
     "SharedRequestBuilder",
@@ -25,7 +28,18 @@ const TRADING_OR_RAW_WIRE: &[&str] = &[
     "send_raw",
     "send_with_request_id",
     "send_shared",
+    "update_config",
     "TcpStream",
+];
+
+const ACCOUNT_REQUESTS: &[&str] = &[
+    "account_summary",
+    "account_updates",
+    "account_updates_multi",
+    "pnl",
+    "pnl_single",
+    "positions",
+    "positions_multi",
 ];
 
 fn check_source(path: &Path) {
@@ -39,13 +53,43 @@ fn check_source(path: &Path) {
     {
         let source = fs::read_to_string(path).unwrap();
         for identifier in source.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+            // The API's existing backtest submission is unrelated to IB.
+            let backtest_submit = identifier == "submit"
+                && (path.ends_with("finance-api/src/lib.rs")
+                    || path.ends_with("finance-api/src/jobs.rs"));
             assert!(
-                !TRADING_OR_RAW_WIRE.contains(&identifier),
+                backtest_submit || !TRADING_OR_RAW_WIRE.contains(&identifier),
                 "{} references {identifier}",
                 path.display()
             );
         }
+        let compact: String = source.chars().filter(|ch| !ch.is_whitespace()).collect();
+        for request in ACCOUNT_REQUESTS {
+            assert!(
+                !compact.contains(&format!(".{request}("))
+                    && !compact.contains(&format!("::{request}(")),
+                "{} calls IB account query {request}",
+                path.display()
+            );
+        }
+        assert!(
+            !compact.contains("pubuseibapi"),
+            "{} publicly re-exports the SDK",
+            path.display()
+        );
     }
+}
+
+#[test]
+fn workspace_sources_have_no_ib_trading_or_account_query_entrypoints() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    for entry in fs::read_dir(root).unwrap() {
+        let src = entry.unwrap().path().join("src");
+        if src.is_dir() {
+            check_source(&src);
+        }
+    }
+    check_source(&root.join("../scripts/check-ib-entitlements.sh"));
 }
 
 #[test]

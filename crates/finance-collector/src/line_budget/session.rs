@@ -52,7 +52,7 @@ async fn stop_requested(stop: &mut watch::Receiver<bool>) {
 fn fatal(error: MarketError) -> bool {
     matches!(
         error,
-        MarketError::UnsafeAccount | MarketError::InvalidConfiguration
+        MarketError::UnsafeAccount | MarketError::InvalidConfiguration | MarketError::WritableApi
     )
 }
 
@@ -74,7 +74,7 @@ fn incomplete_metadata(error: MarketError) -> bool {
 }
 
 impl LineScheduler {
-    /// The caller owns the designated paper market client ID and runs one scheduler.
+    /// The caller owns the designated IB market client ID and runs one scheduler.
     /// Dropping the stop sender or setting it to true ends the session.
     pub async fn run_paper(
         self,

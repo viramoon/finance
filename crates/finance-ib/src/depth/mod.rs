@@ -159,6 +159,7 @@ impl From<MarketError> for DepthError {
             MarketError::Pacing => Self::Pacing,
             MarketError::InvalidRequest
             | MarketError::UnsafeAccount
+            | MarketError::WritableApi
             | MarketError::InvalidConfiguration => Self::InvalidRequest,
         }
     }

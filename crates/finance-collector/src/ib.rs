@@ -1,11 +1,11 @@
-//! Paper market data. Session recovery queues the live stream before the collector
+//! Read-only IB market data. Session recovery queues the live stream before the collector
 //! reads its durable watermarks and publishes recovered files.
 use crate::source::{Bar, BarSource, SourceStatus, now_ns};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use async_trait::async_trait;
 use finance_ib::{
-    ConnectionManager, Error as SessionError, IbConfig, IbTransport, PaperPeer, Recovery,
-    RecoveryStage,
+    ConnectionManager, Error as SessionError, IbAccountMode, IbConfig, IbTransport, PaperPeer,
+    Recovery, RecoveryStage,
 };
 use ibapi::{
     contracts::Contract,
@@ -130,6 +130,16 @@ where
 fn pacing(e: &ibapi::Error) -> bool {
     matches!(e, ibapi::Error::Notice(n) if matches!(n.code,100|420) || (n.code==162 && n.message.to_lowercase().contains("pac")))
 }
+
+fn market_error(error: ibapi::Error) -> anyhow::Error {
+    match error {
+        ibapi::Error::Notice(notice) => {
+            anyhow!("IB market data request failed (code {})", notice.code)
+        }
+        ibapi::Error::WritableApi => SessionError::WritableApi.into(),
+        _ => anyhow!("IB market data request failed"),
+    }
+}
 type Batch = BTreeMap<i64, Bar>;
 fn insert_bar(batch: &mut Batch, b: Bar, from: i64, to: i64) -> Result<()> {
     if b.ts_ns > from && b.ts_ns <= to {
@@ -172,7 +182,10 @@ impl History for IbHistory {
             Err(e) if matches!(e.downcast_ref::<ibapi::Error>(),Some(ibapi::Error::Notice(n)) if n.code == 162 && n.message.to_lowercase().contains("no data")) => {
                 Ok(Vec::new())
             }
-            Err(e) => Err(e),
+            Err(e) => match e.downcast::<ibapi::Error>() {
+                Ok(error) => Err(market_error(error)),
+                Err(error) => Err(error),
+            },
         }
     }
 }
@@ -286,7 +299,11 @@ impl Hooks {
                     .duration(historical::Duration::seconds(300))
                     .stream()
             })
-            .await?;
+            .await
+            .map_err(|error| match error.downcast::<ibapi::Error>() {
+                Ok(error) => market_error(error),
+                Err(error) => error,
+            })?;
             let mut stream = feed.filter_data();
             let first = timeout(REQUEST_TIMEOUT, stream.next())
                 .await
@@ -295,9 +312,9 @@ impl Hooks {
             let first = match first {
                 Err(e) if pacing(&e) => {
                     self.pacer.penalize(0).await;
-                    return Err(e.into());
+                    return Err(market_error(e));
                 }
-                other => other?,
+                other => other.map_err(market_error)?,
             };
             let mut current = None;
             market_update(&id, &mut current, first)?;
@@ -310,7 +327,9 @@ impl Hooks {
                         {
                             pacer.penalize(0).await;
                         }
-                        if let Some(bar) = market_update(&id, &mut current, item?)? {
+                        if let Some(bar) =
+                            market_update(&id, &mut current, item.map_err(market_error)?)?
+                        {
                             tx.send(Ok(bar))
                                 .await
                                 .context("closed collector generation")?;
@@ -427,20 +446,21 @@ impl BarSource for IbBarSource {
             let manager = ConnectionManager::new(self.config.clone(), IbTransport)?;
             self.manager = Some(tokio::spawn(async move { manager.run(&mut hooks).await }));
         }
-        let rx = self.plans.as_mut().context("no paper session")?;
-        self.generation = Some(
-            timeout(Duration::from_secs(2), rx.recv())
-                .await
-                .context("paper connection/subscription pending")?
-                .context("paper manager stopped (verify DU account and Gateway)")?,
-        );
+        let rx = self.plans.as_mut().context("no IB session")?;
+        let generation = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .context("IB connection/subscription pending")?;
+        let Some(generation) = generation else {
+            if let Some(manager) = self.manager.take() {
+                manager.await??;
+            }
+            bail!("IB connection manager stopped");
+        };
+        self.generation = Some(generation);
         Ok(())
     }
     async fn backfill(&mut self, id: &str, from: i64, to: i64) -> Result<Vec<Bar>> {
-        let generation = self
-            .generation
-            .as_mut()
-            .context("no verified paper session")?;
+        let generation = self.generation.as_mut().context("no verified IB session")?;
         let history = IbHistory {
             peer: generation.peer.clone(),
             pacer: self.pacer.clone(),
@@ -461,7 +481,10 @@ impl BarSource for IbBarSource {
         }
     }
     async fn next_bar(&mut self) -> Result<Option<Bar>> {
-        let gen_ = self.generation.as_mut().context("no paper generation")?;
+        let gen_ = self
+            .generation
+            .as_mut()
+            .context("no IB session generation")?;
         if let Some(done) = gen_.recovered.take() {
             done.send(())
                 .map_err(|_| anyhow!("IB session lost during backfill"))?;
@@ -485,7 +508,11 @@ impl BarSource for IbBarSource {
                 "ib-realtime"
             }
             .into(),
-            detail: "paper; one-minute TRADES".into(),
+            detail: match self.config.account_mode {
+                IbAccountMode::Paper => "paper; one-minute TRADES",
+                IbAccountMode::Live => "live; one-minute TRADES",
+            }
+            .into(),
         }
     }
 }

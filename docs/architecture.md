@@ -18,7 +18,7 @@ collector、finance-projector、回测 worker、finance-decision 和 finance-api
 
 回测 worker 通过本地作业队列租约横向扩展。实时决策从持久断点重启，与 `SmaCrossover` 和 `StrategyBundle` 回测共用对应的闭合行情求值器。配置策略的会话输入包含点时成分及只读组合快照。模拟执行留在回测进程。输入与数据目录见 [实时决策接口](decision-process.md)。
 
-当前云电脑只用 paper。迁移时 IB Gateway、实时数据、交易和订单状态可搬到稳定服务器，研究回测留云电脑，边界遵守 [fertile ADR-001](https://github.com/viramoon/fertile/blob/main/docs/adr/ADR-001-cloud-box-network-constraints.md)。部署环境与运行模式独立，见 [配置](../config/README.md)。
+IBKR 行情默认用 paper。live 只允许通过经单账户白名单校验的只读 Gateway 接入。迁移时 IB Gateway 和实时数据可搬到稳定服务器，研究回测留云电脑。部署环境与运行模式独立。[fertile ADR-001](https://github.com/viramoon/fertile/blob/main/docs/adr/ADR-001-cloud-box-network-constraints.md) · [配置](../config/README.md)
 
 旧 collector 将闭合 bar 直接写入 Nautilus Parquet。允许落盘的 F1 事件先提交到本地 WAL，再投影为事件 Parquet 与 SQLite 索引。封段备份和恢复、四条水位及许可规则见 [本地行情 WAL](market-wal.md)。
 

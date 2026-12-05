@@ -8,7 +8,7 @@ use crate::config::SubscriptionOwnerConfig;
 
 use super::{DepthFrames, Licensed, MarketReadSources};
 
-/// Runtime owner of the API's optional read-only paper subscriptions.
+/// Runtime owner of the API's optional read-only IB subscriptions.
 pub struct PaperSubscriptionOwner {
     scheduler: LineScheduler,
     manager: ConnectionManager<IbTransport>,
@@ -24,7 +24,7 @@ impl PaperSubscriptionOwner {
             return Ok(None);
         };
         if !config.equity_l1_confirmed {
-            return Err("subscription owner requires confirmed paper equity L1 permissions".into());
+            return Err("subscription owner requires confirmed IB equity L1 permissions".into());
         }
         let mut ib = load_ib()?;
         if [
