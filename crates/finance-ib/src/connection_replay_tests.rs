@@ -8,7 +8,14 @@ use crate::market::{
 use finance_market_protocol::U64Text;
 use ibapi::contracts::{Contract, ContractDetails, OptionRight, SecurityType};
 use ibapi::replay::{MarketReplay, MarketWrite, ReplayHistoricalBar};
-use std::{collections::VecDeque, path::Path, sync::Mutex};
+use std::{
+    collections::VecDeque,
+    path::Path,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use time::macros::datetime;
 
 struct ReplayTransport(Mutex<VecDeque<PaperPeer>>);
@@ -152,7 +159,7 @@ fn sdk_diagnostics_never_include_broker_notice_text() {
         (500, "gateway: IB notice 500"),
     ];
     for (code, message) in expected {
-        let error = Error::from(ibapi::Error::Notice(ibapi::Notice {
+        let error = Error::from_sdk(ibapi::Error::Notice(ibapi::Notice {
             code,
             message: private_text.clone(),
             error_time: None,
@@ -469,7 +476,7 @@ async fn initial_connect_failure_or_timeout_is_classified_without_a_peer() {
                 Self::Silent => std::future::pending().await,
                 Self::InvalidConfiguration => Err(Error::Config("synthetic invalid setup".into())),
                 Self::UnsafeAccount => Err(Error::UnsafeAccount),
-                Self::WritableApi => Err(ibapi::Error::WritableApi.into()),
+                Self::WritableApi => Err(Error::from_sdk(ibapi::Error::WritableApi)),
             }
         }
     }
@@ -576,6 +583,82 @@ async fn connection_probe_closes_after_heartbeat_loss_or_either_deadline() {
         );
         assert!(replay.is_closed());
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn connection_probe_rejects_writable_api_reported_during_teardown_after_heartbeat() {
+    #[derive(Clone)]
+    struct ClosingReplay {
+        peer: Arc<PaperPeer>,
+        replay: Arc<MarketReplay>,
+        heartbeat_succeeded: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl Session for ClosingReplay {
+        async fn accounts(&self) -> Result<Vec<String>> {
+            self.peer.accounts().await
+        }
+
+        async fn server_time(&self) -> Result<i64> {
+            let time = self.peer.server_time().await?;
+            self.heartbeat_succeeded.store(true, Ordering::Relaxed);
+            Ok(time)
+        }
+
+        async fn close(&self) {
+            assert!(self.heartbeat_succeeded.load(Ordering::Relaxed));
+            assert!(!self.peer.writable_api_detected());
+            // Hold teardown at the point where the accepted heartbeat and a
+            // final configuration response can cross on different tasks.
+            self.replay.read_only_config(Some(false)).await.unwrap();
+            assert!(matches!(self.peer.disconnected().await, Error::WritableApi));
+            self.peer.close().await;
+        }
+
+        fn writable_api_detected(&self) -> bool {
+            self.peer.writable_api_detected()
+        }
+    }
+
+    #[async_trait]
+    impl Transport for ClosingReplay {
+        type S = Self;
+
+        async fn connect(&self, _: &str, _: i32) -> Result<Self::S> {
+            Ok(self.clone())
+        }
+    }
+
+    let (replay, client) =
+        MarketReplay::open_with_builder(IbTransport::paper_client_builder()).unwrap();
+    let notices = client.notice_stream().unwrap();
+    let replay = Arc::new(replay);
+    let (fixture, []) = manager();
+    let manager = ConnectionManager::new(
+        fixture.config,
+        ClosingReplay {
+            peer: Arc::new(PaperPeer::new(client, notices)),
+            replay: replay.clone(),
+            heartbeat_succeeded: Arc::new(AtomicBool::new(false)),
+        },
+    )
+    .unwrap();
+    let (result, ()) = timeout(Duration::from_secs(1), async {
+        tokio::join!(manager.probe(), async {
+            answer_accounts(&replay, "DU-SYNTH").await;
+            replay.wait_for_writes(2).await;
+            replay.server_time(1000).await.unwrap();
+        })
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(Error::WritableApi)));
+    assert!(replay.is_closed());
+    assert_eq!(
+        replay.writes(),
+        [MarketWrite::Accounts, MarketWrite::ServerTime]
+    );
 }
 
 #[tokio::test(start_paused = true)]

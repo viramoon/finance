@@ -80,8 +80,11 @@ impl PaperMarket {
         self.peer.close().await;
     }
 
-    pub(crate) fn writable_api_detected(&self) -> bool {
-        self.peer.client.writable_api_detected()
+    /// Close the market session and report a writable API observation from its dispatcher.
+    pub async fn close_read_only(&self) -> Result<(), MarketError> {
+        crate::close_read_only(self.peer.as_ref())
+            .await
+            .map_err(market_connection_error)
     }
 
     /// The session owner can select on this alongside its market requests.

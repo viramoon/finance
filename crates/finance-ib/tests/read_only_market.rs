@@ -1,4 +1,31 @@
-use std::{fs, path::Path};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+};
+
+// The only workspace Rust sources permitted to name the SDK. Production
+// adapters and the existing synthetic wire fixtures have exact file entries.
+const SDK_SOURCE_FILES: &[&str] = &[
+    "finance-ib/src/depth/transport.rs",
+    "finance-ib/src/historical.rs",
+    "finance-ib/src/historical/option_ticks/paper.rs",
+    "finance-ib/src/historical/stock_minutes.rs",
+    "finance-ib/src/lib.rs",
+    "finance-ib/src/market/chain.rs",
+    "finance-ib/src/market/ib.rs",
+    "finance-ib/src/market/ib/option_minutes.rs",
+    "finance-ib/src/test_support.rs",
+    "finance-ib/src/connection_replay_tests.rs",
+    "finance-ib/src/depth/transport_tests.rs",
+    "finance-ib/src/historical/option_ticks/paper/tests.rs",
+    "finance-ib/src/market/chain_tests.rs",
+    "finance-ib/src/market/lifecycle_tests.rs",
+    "finance-ib/src/market/replay_tests.rs",
+    "finance-ib/tests/private_session.rs",
+    "finance-ib/tests/public_sdk_boundary.rs",
+    "finance-ib/tests/read_only_market.rs",
+];
 
 // ibapi 3.2.0 exposes order APIs and low-level message builders on the same
 // client used for market data. Check production sources for both entry paths.
@@ -67,6 +94,69 @@ fn source_tokens(source: &str) -> impl Iterator<Item = &str> {
         remaining = tail;
         Some(token)
     })
+}
+
+fn has_sdk_identifier(source: &str) -> bool {
+    source_tokens(source).any(|token| token == "ibapi")
+}
+
+fn scan_sdk_sources(root: &Path, path: &Path, sources: &mut BTreeSet<PathBuf>) {
+    if path.is_dir() {
+        for entry in fs::read_dir(path).unwrap() {
+            scan_sdk_sources(root, &entry.unwrap().path(), sources);
+        }
+    } else if path.is_file()
+        && path.extension().is_some_and(|ext| ext == "rs")
+        && has_sdk_identifier(&fs::read_to_string(path).unwrap())
+    {
+        sources.insert(path.strip_prefix(root).unwrap().to_path_buf());
+    }
+}
+
+#[test]
+fn workspace_ibapi_identifiers_are_confined_to_fixed_internal_files() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut observed = BTreeSet::new();
+    for entry in fs::read_dir(root).unwrap() {
+        let package = entry.unwrap().path();
+        if !package
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("finance-")
+            || !package.join("Cargo.toml").is_file()
+        {
+            continue;
+        }
+        if !package.ends_with("finance-ib") {
+            let manifest = package.join("Cargo.toml");
+            assert!(
+                !has_sdk_identifier(&fs::read_to_string(&manifest).unwrap()),
+                "{} directly declares the SDK",
+                manifest.display()
+            );
+        }
+        for source in ["src", "tests", "examples", "benches", "build.rs"] {
+            scan_sdk_sources(root, &package.join(source), &mut observed);
+        }
+    }
+    let approved: BTreeSet<_> = SDK_SOURCE_FILES.iter().map(PathBuf::from).collect();
+    assert_eq!(observed, approved, "the SDK source boundary changed");
+}
+
+#[test]
+fn sdk_identifier_guard_recognizes_paths_independent_of_declaration_form() {
+    for source in [
+        "pub type Broker = ::ibapi::Client;",
+        "use r#ibapi::client as broker; pub use broker::Client;",
+        "pub /* comment */ extern crate ibapi as broker;",
+        "macro_rules! sdk_type { () => { ibapi::Client } }",
+        "broker = { package = \"ibapi\", version = \"3\" }",
+    ] {
+        assert!(has_sdk_identifier(source), "{source}");
+    }
+    assert!(!has_sdk_identifier("pub struct IbApiSource;"));
 }
 
 fn known_backtest_reference(path: &Path, before: &[&str], after: &[&str]) -> bool {

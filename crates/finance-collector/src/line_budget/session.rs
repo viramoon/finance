@@ -31,7 +31,7 @@ mod tests;
 #[async_trait]
 trait Session: OptionChainSource + DepthSource {
     async fn disconnected(&self) -> MarketError;
-    async fn close(&self);
+    async fn close(&self) -> Result<(), MarketError>;
 }
 
 #[async_trait]
@@ -40,8 +40,8 @@ impl Session for PaperMarket {
         PaperMarket::disconnected(self).await
     }
 
-    async fn close(&self) {
-        PaperMarket::close(self).await;
+    async fn close(&self) -> Result<(), MarketError> {
+        self.close_read_only().await
     }
 }
 
@@ -136,8 +136,7 @@ impl LineScheduler {
                         for key in live {
                             self.shared.closed(key);
                         }
-                        session.close().await;
-                        result
+                        session.close().await.and(result)
                     };
                     for worker in online.active.values_mut() {
                         worker.abort().await;

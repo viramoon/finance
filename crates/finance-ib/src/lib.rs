@@ -3,6 +3,8 @@ pub mod depth;
 pub mod entitlements;
 pub mod historical;
 pub mod market;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 pub use config::{IbAccountMode, IbConfig};
@@ -59,7 +61,22 @@ pub trait Session: Send + Sync + 'static {
         std::future::pending().await
     }
     async fn close(&self);
+    /// A writable API observation remains available after the session closes.
+    fn writable_api_detected(&self) -> bool {
+        false
+    }
 }
+
+async fn close_read_only(session: &impl Session) -> Result<()> {
+    session.close().await;
+    // The transport may have processed a final configuration response after
+    // the last read returned and before the dispatcher joined.
+    if session.writable_api_detected() {
+        return Err(Error::WritableApi);
+    }
+    Ok(())
+}
+
 /// The Gateway handle exposes only the read operations used by finance.
 ///
 /// ```compile_fail
@@ -104,7 +121,7 @@ impl PaperPeer {
         if self.client.writable_api_detected() {
             Err(Error::WritableApi)
         } else if self.is_active() {
-            reply.map_err(Error::from)
+            reply.map_err(Error::from_sdk)
         } else {
             Err(Error::Disconnected(
                 "connection closed during request".into(),
@@ -112,19 +129,12 @@ impl PaperPeer {
         }
     }
 
-    pub fn historical_data<'a>(
+    fn historical_data<'a>(
         &'a self,
         contract: &'a ibapi::contracts::Contract,
         bar_size: ibapi::market_data::historical::BarSize,
     ) -> ibapi::market_data::historical::HistoricalDataBuilder<'a, Client> {
         self.client.historical_data(contract, bar_size)
-    }
-
-    pub async fn switch_market_data_type(
-        &self,
-        mode: ibapi::market_data::MarketDataType,
-    ) -> std::result::Result<(), ibapi::Error> {
-        self.client.switch_market_data_type(mode).await
     }
 }
 pub fn invalidates_market_session(code: i32) -> bool {
@@ -146,8 +156,8 @@ fn is_disconnect(error: &ibapi::Error) -> bool {
         || matches!(error, SdkError::Notice(notice) if invalidates_market_session(notice.code))
 }
 
-impl From<ibapi::Error> for Error {
-    fn from(error: ibapi::Error) -> Self {
+impl Error {
+    fn from_sdk(error: ibapi::Error) -> Self {
         match error {
             ibapi::Error::WritableApi => Self::WritableApi,
             ibapi::Error::Notice(notice) if invalidates_market_session(notice.code) => {
@@ -206,6 +216,9 @@ impl Session for PaperPeer {
         self.invalidate();
         self.client.disconnect().await
     }
+    fn writable_api_detected(&self) -> bool {
+        self.client.writable_api_detected()
+    }
 }
 #[async_trait]
 pub trait Transport: Send + Sync {
@@ -232,7 +245,7 @@ impl Transport for IbTransport {
             .client_id(id)
             .connect_with_notice_stream()
             .await
-            .map_err(Error::from)?;
+            .map_err(Error::from_sdk)?;
         Ok(PaperPeer::new(client, notices))
     }
 }
@@ -333,7 +346,9 @@ impl<T: Transport<S = PaperPeer>> ConnectionManager<T> {
         {
             Ok(market) => Ok(market),
             Err(error) => {
-                peer.close().await;
+                close_read_only(peer.as_ref())
+                    .await
+                    .map_err(market_connection_error)?;
                 Err(error)
             }
         }
@@ -399,7 +414,7 @@ impl<T: Transport> ConnectionManager<T> {
         match accounts.and_then(|accounts| self.config.verified_account_masks(&accounts)) {
             Ok(masked) => Ok((session, masked)),
             Err(error) => {
-                session.close().await;
+                close_read_only(session.as_ref()).await?;
                 Err(error)
             }
         }
@@ -426,7 +441,7 @@ impl<T: Transport> ConnectionManager<T> {
             result = tokio::time::timeout_at(deadline, self.heartbeat(&session)) =>
                 result.unwrap_or(Err(Error::Timeout(timeout_label))),
         };
-        session.close().await;
+        close_read_only(session.as_ref()).await?;
         Ok((time?, accounts))
     }
     /// Run until the caller cancels this future or session verification fails. Each
@@ -475,9 +490,8 @@ impl<T: Transport> ConnectionManager<T> {
                     outage = Instant::now();
                     self.status.send_modify(|s| s.disconnects += 1);
                     recovery.offline().await;
-                    session.close().await;
-                    match result {
-                        Err(e) => e,
+                    match close_read_only(session.as_ref()).await.and(result) {
+                        Err(error) => error,
                         Ok(()) => unreachable!(),
                     }
                 }

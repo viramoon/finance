@@ -8,7 +8,7 @@
 
 在获准读取的环境中，由调用者通过 `ConnectionManager::open_market()` 打开已验证的只读 `PaperMarket` 会话，将 `IbkrOptionHistory::new(&market, data_root)` 传给 `fetch_ibkr_chain`。读取完成后调用 `market.close().await` 关闭专用会话。该会话使用 probe client ID，须与占用该 ID 的权限探针和 F11 批任务错开。
 
-每个 `ConfirmedOption` 包含 F1 `InstrumentId`、正整数 IBKR `con_id` 及权威合约元数据提供的 UTC 到期时刻 `expires_at`。调用者提供返回 UTC Unix 纳秒的请求时钟 `now`。对于尚未到期的合约，适配器先在同一会话通过 F9a `ContractQuery::Option` 确认合约，再经 `PaperPeer::historical_data` 读取。F9a 提供的美东到期日期另作校验，精确截止时刻取自 `expires_at`。
+每个 `ConfirmedOption` 包含 F1 `InstrumentId`、正整数 IBKR `con_id` 及权威合约元数据提供的 UTC 到期时刻 `expires_at`。调用者提供返回 UTC Unix 纳秒的请求时钟 `now`。对于尚未到期的合约，适配器先在同一会话通过 F9a `ContractQuery::Option` 确认合约，再通过 `OptionMinuteSource` 读取分钟线。SDK 历史请求由 `finance-ib` 内部构建。F9a 提供的美东到期日期另作校验，精确截止时刻取自 `expires_at`。
 
 - `BarWindow` 用 UTC Unix 纳秒表示 `[start, end)`，要求 `start < end <= now()`。保留开始时间不早于 `start` 且收盘时间不晚于 `end` 的完整 bar。结果按收盘时间排序，合并完全相同的重复 bar。矛盾的重复值或非法价量使对应合约查询失败。
 - `now() >= expires_at` 时返回 `Expired`（不可得），并跳过确认和历史请求，即使查询区间完全早于到期。每页实际请求前在节流等待结束后重查准确时刻，排队期间到期也返回 `Expired`。F9a 返回的到期错误归入同一状态。

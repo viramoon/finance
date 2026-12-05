@@ -7,6 +7,8 @@ use std::{
 
 const PRIVATE_USERNAME: &str = "SYNTHETIC-IB-USERNAME";
 const PRIVATE_PASSWORD: &str = "SYNTHETIC-IB-PASSWORD";
+// The loopback broadcast address has no TCP peer even if validation regresses.
+const NO_GATEWAY_HOST: &str = "127.255.255.255";
 
 fn probe_command(subcommand: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_finance-ib"));
@@ -64,6 +66,7 @@ fn connection_probe_reports_fixed_error_for_wrong_live_account_type() {
         .env("IB_LIVE_TEST", "1")
         .env("IB_ACCOUNT_MODE", "live")
         .env("IB_ALLOWED_ACCOUNT", &account)
+        .env("IB_GATEWAY_ADDRESS", format!("{NO_GATEWAY_HOST}:4001"))
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -88,7 +91,7 @@ fn entitlements_cli_groups_account_configuration_errors_in_json() {
         command
             .env("IB_LIVE_TEST", "1")
             .env("IB_ACCOUNT_MODE", mode)
-            .env("IB_GATEWAY_ADDRESS", format!("127.0.0.1:{port}"));
+            .env("IB_GATEWAY_ADDRESS", format!("{NO_GATEWAY_HOST}:{port}"));
         if let Some(account) = allowed_account {
             command.env("IB_ALLOWED_ACCOUNT", account);
         }

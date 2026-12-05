@@ -88,16 +88,27 @@ async fn connection_probe() -> ExitCode {
         connection_probe_report(&manager, start).await
     }
     .await;
+    write_connection_probe_result(result, start, io::stdout().lock(), io::stderr().lock())
+}
+
+fn write_connection_probe_result(
+    result: finance_ib::Result<serde_json::Value>,
+    start: Instant,
+    mut output: impl Write,
+    mut errors: impl Write,
+) -> ExitCode {
     match result {
         Ok(report) => {
-            println!("{report}");
+            writeln!(output, "{report}").expect("write connection probe report");
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!(
+            writeln!(
+                errors,
                 "IBKR probe failed after {} ms: {e}",
                 start.elapsed().as_millis()
-            );
+            )
+            .expect("write connection probe error");
             ExitCode::FAILURE
         }
     }
@@ -153,7 +164,14 @@ mod tests {
             PaperMarket,
         },
     };
-    use std::{path::Path, time::Duration};
+    use std::{
+        path::Path,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::Duration,
+    };
 
     struct SyntheticWritableMarket;
 
@@ -190,8 +208,11 @@ mod tests {
         assert_eq!(json["products"][0]["probes"][1]["reason"], "sweep_stopped");
     }
 
+    #[derive(Clone, Default)]
     struct SyntheticGateway {
         accounts: Vec<String>,
+        writable_during_close: bool,
+        writable_detected: Arc<AtomicBool>,
     }
 
     #[async_trait]
@@ -204,7 +225,14 @@ mod tests {
             Ok(42)
         }
 
-        async fn close(&self) {}
+        async fn close(&self) {
+            self.writable_detected
+                .store(self.writable_during_close, Ordering::Relaxed);
+        }
+
+        fn writable_api_detected(&self) -> bool {
+            self.writable_detected.load(Ordering::Relaxed)
+        }
     }
 
     #[async_trait]
@@ -212,9 +240,7 @@ mod tests {
         type S = Self;
 
         async fn connect(&self, _: &str, _: i32) -> finance_ib::Result<Self::S> {
-            Ok(Self {
-                accounts: self.accounts.clone(),
-            })
+            Ok(self.clone())
         }
     }
 
@@ -234,6 +260,7 @@ mod tests {
             config,
             SyntheticGateway {
                 accounts: vec![selected.clone(), extra.clone()],
+                ..SyntheticGateway::default()
             },
         )
         .unwrap();
@@ -247,5 +274,32 @@ mod tests {
         let output = result.to_string();
         assert!(!output.contains(&selected));
         assert!(!output.contains(&extra));
+    }
+
+    #[tokio::test]
+    async fn connection_probe_cli_fails_for_writable_api_recorded_during_shutdown() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config");
+        let config = IbConfig::from_layers(&dir, "cloudbox", |_| None).unwrap();
+        let manager = ConnectionManager::new(
+            config,
+            SyntheticGateway {
+                accounts: vec!["DU-SYNTH".into()],
+                writable_during_close: true,
+                ..SyntheticGateway::default()
+            },
+        )
+        .unwrap();
+        let start = Instant::now();
+        let result = connection_probe_report(&manager, start).await;
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let status = write_connection_probe_result(result, start, &mut stdout, &mut stderr);
+        assert_eq!(status, ExitCode::FAILURE);
+        assert!(stdout.is_empty());
+        assert!(
+            String::from_utf8(stderr)
+                .unwrap()
+                .contains("IB_API_NOT_READ_ONLY")
+        );
     }
 }

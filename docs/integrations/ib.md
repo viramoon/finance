@@ -36,7 +36,9 @@ Gateway 可能仍能响应 server time，但交易所行情连接已经中断。
 
 ### 只读请求边界回归
 
-finance 私有会话在 SDK 发送层仅允许账户清单、只读配置、心跳、合约和行情所需的报文。`workspace_sources_have_no_ib_trading_or_account_query_entrypoints` 对 Rust workspace 各 crate 的 `src` 和权限探针 shell 脚本做词法扫描，检查已知的 IBKR 交易接口、无范围账户查询、低层发送接口和 SDK 公开导出。`source_guard_detects_order_builders_and_sdk_reexports_in_api_files` 验证扫描能识别 API 文件中出现的订单构建器和 SDK 公开导出，且仅放行既有回测提交引用的形式。扫描范围限于已知的应用源码形式。`protected_transport_rejects_unscoped_account_reads` 使用内存传输验证无范围账户查询会被拒绝，`protected_transport_rejects_trading_request_headers_before_write` 仅构造合成报文头并验证交易请求在写出前被拒绝。`PaperPeer` 的编译失败示例验证应用调用方无法取出底层 SDK 客户端。
+`workspace_ibapi_identifiers_are_confined_to_fixed_internal_files` 检查 Rust workspace 中 `finance-*` crate 的源码、测试和构建入口。SDK 标识符仅允许出现在列明的 `finance-ib` 适配文件和合成测试中。直接导入、别名、再导出和宏路径统一受该限制，workspace 的其他 crate 也不能声明 SDK 直依赖。`finance_ib_public_api_has_no_sdk_types` 检查锁定工具链为默认和全特性构建生成的公开 API JSON，覆盖隐藏文档项，并通过编译器解析的类型标识检查签名、别名、再导出和 trait 实现。`public_api_guard_rejects_resolved_sdk_aliases_and_traits` 验证检查器能识别这些间接暴露。collector 通过 finance 自有的只读接口和数据类型读取行情和历史。
+
+`workspace_sources_have_no_ib_trading_or_account_query_entrypoints` 对各 crate 的 `src` 和权限探针脚本检查已知的交易、无范围账户查询和低层发送入口。`source_guard_detects_order_builders_and_sdk_reexports_in_api_files` 覆盖订单构建器和 SDK 导出，并保留既有回测提交引用的精确例外。SDK 发送层仅允许私有会话所需的账户清单、只读配置、心跳、合约和行情报文。`protected_transport_rejects_unscoped_account_reads` 和 `protected_transport_rejects_trading_request_headers_before_write` 用内存传输验证拒绝时无任何写入。`PaperPeer` 的编译失败示例验证调用方无法取出底层 SDK 客户端。
 
 ## 手工核验
 
@@ -49,7 +51,9 @@ IB_LIVE_TEST=1 cargo test --locked -p finance-ib --test paper opt_in_paper_probe
 
 `--test paper` 运行需单独授权的既有 paper 验证。分钟线的真实 Gateway 验证使用独立测试目标 `paper_historical_minute`，须另行确认数据拉取与本地记录授权。三个 opt-in 测试都会在连接前校验账户模式为 `paper`，检测到 `live` 时报告 `IB_TEST_REQUIRES_PAPER`。[历史价量拉取](../historical-pull.md)
 
-连接探针输出 `managed_accounts`，字段只包含白名单账户的脱敏标识，兼容的无白名单 paper 模式显示已核验的 paper 账户。脱敏保留账户类型前缀和末 3 位，例如 `DU***123` 或 `U***123`。后缀太短或无法安全保留时只显示前缀与掩码。旧字段 `paper_accounts` 在此版本移除，fertile 的探针读取脚本随接入同步切换。连接、server time 读取或账户核验失败时，探针返回非零退出码。成功表示当前连接和身份检查成功，订阅权限、连续采集、补数以及数据新鲜度仍须另行验证。
+连接探针输出 `managed_accounts`，字段只包含白名单账户的脱敏标识，兼容的无白名单 paper 模式显示已核验的 paper 账户。脱敏保留账户类型前缀和末 3 位，例如 `DU***123` 或 `U***123`。后缀太短或无法安全保留时只显示前缀与掩码。旧字段 `paper_accounts` 在此版本移除，fertile 的探针读取脚本随接入同步切换。连接、server time 读取或账户核验失败时，探针返回非零退出码。连接探针等待会话关闭和 SDK 分发任务退出后复查可写状态。即使心跳成功，只要 SDK 在关闭完成前记录了可写状态，探针也返回 `IB_API_NOT_READ_ONLY` 和非零退出码。订阅权限、连续采集、补数以及数据新鲜度仍须另行验证。
+
+`connection_probe_rejects_writable_api_reported_during_teardown_after_heartbeat` 用内存回放先完成心跳，再在关闭期间注入可写状态。`connection_probe_cli_fails_for_writable_api_recorded_during_shutdown` 验证这一终态对应退出码 `1`、空的标准输出和固定错误码。
 
 ## 美股 L1 和 OPRA 权限验收
 
@@ -130,7 +134,7 @@ cargo run --locked -p finance-collector
 
 在配置中填写一至三个美股或 ETF 的完整标识，如 SPY.ARCA、AAPL.NASDAQ。collector 通过 SMART 路由，标识后缀指定 primary exchange，币种 USD。当前支持 1-MINUTE-LAST。实时模式请求 IB keepUpToDate 的一分钟 TRADES，包括扩展时段，重复的当前分钟更新替换累积值。收到下一分钟的更新后交付前一根完整 bar。持久化时间戳是收盘时刻 UTC 纳秒；休市、无成交或权限不足时不会写入模拟数据。单分钟的最后一根可能在下一笔或重连历史查询时确认。
 
-ibapi 3.2.0 的公开历史 / 流式 OHLCV 字段为 binary64。适配器按可往返的最短十进制表示转换并验证，无法用精确 Decimal 表示时拒绝入库。writer 以后续定点格式校验及写入。上游已丢失的原始精度无法从 SDK 恢复。
+ibapi 3.2.0 的历史和流式 OHLCV 字段为 binary64。`finance-ib` 内部按可往返的最短十进制表示转换并验证，拒绝超出 Decimal 表示范围的值。collector 通过 `PaperPeer::fetch_stock_minutes` 和 `PaperPeer::stream_stock_minutes` 接收精确价量，writer 再校验定点格式并写入。精度以 SDK 解码结果为上限。
 
 [历史价量批任务](../historical-pull.md) 另提供常规交易时段的一分钟 `TRADES`。命令复用 Gateway 端点和受管账户校验，使用 probe client ID。使用同一个已配置的外部数据根维持批任务跨进程和重启的 pacing 状态。
 

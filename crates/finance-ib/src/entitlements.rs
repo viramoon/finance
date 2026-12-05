@@ -382,11 +382,8 @@ pub(crate) async fn probe_open_market(
     // Each market operation observes session loss. Finish the current row and
     // retain earlier evidence even when a global connectivity notice wins.
     let mut report = probe_products(market, options, read_timeout).await;
-    market.close().await;
-    // A configuration response can arrive after the final operation and
-    // before the SDK dispatcher finishes shutting down.
-    if market.writable_api_detected() {
-        report.failure = Some(Reason::ApiNotReadOnly);
+    if let Err(error) = market.close_read_only().await {
+        report.failure = Some(error.into());
     }
     report
 }
