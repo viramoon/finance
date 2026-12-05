@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
 
 use log::{debug, info};
+use prost::Message;
 use tokio::sync::{broadcast, Mutex};
 
 use super::common::{
@@ -12,13 +13,63 @@ use super::common::{
 };
 use super::ConnectionMetadata;
 use crate::errors::Error;
-use crate::messages::{encode_raw_length, Notice, ResponseMessage};
+use crate::messages::{encode_protobuf_message, encode_raw_length, IncomingMessages, Notice, OutgoingMessages, ResponseMessage, PROTOBUF_MSG_ID};
+use crate::proto::{ConfigRequest, ConfigResponse, ErrorMessage};
 use crate::trace;
 use crate::transport::common::{FibonacciBackoff, MAX_RECONNECT_ATTEMPTS};
 use crate::transport::r#async::{AsyncStream, AsyncTcpSocket};
 use crate::transport::recorder::MessageRecorder;
 
 type Response = Result<ResponseMessage, Error>;
+
+#[derive(Default)]
+pub(crate) struct SessionPolicy {
+    pub(crate) terminal_notice: Option<fn(i32) -> bool>,
+    pub(crate) private: bool,
+}
+
+// Reserved for the handshake, before the client starts allocating request IDs.
+const READ_ONLY_CONFIG_REQUEST_ID: i32 = 0;
+
+fn private_request_allowed(data: &[u8]) -> bool {
+    use OutgoingMessages::*;
+    const ALLOWED: &[OutgoingMessages] = &[
+        ReqConfig,
+        RequestManagedAccounts,
+        RequestCurrentTime,
+        RequestMarketDataType,
+        RequestContractData,
+        CancelContractData,
+        RequestSecurityDefinitionOptionalParameters,
+        RequestMarketData,
+        CancelMarketData,
+        RequestMarketDepth,
+        CancelMarketDepth,
+        RequestHistoricalData,
+        CancelHistoricalData,
+        RequestHistoricalTicks,
+        CancelHistoricalTicks,
+    ];
+    data.first_chunk::<4>().is_some_and(|header| {
+        let code = i32::from_be_bytes(*header);
+        ALLOWED.iter().any(|kind| *kind as i32 + PROTOBUF_MSG_ID == code)
+    })
+}
+
+fn private_notice(message: ResponseMessage) -> Result<ResponseMessage, Error> {
+    let mut notice = ErrorMessage::decode(message.require_proto()?)?;
+    // These overloaded codes need more than the numeric code for finance's
+    // historical request classifications. Emit only fixed descriptions.
+    let text = notice.error_msg.take().unwrap_or_default().to_ascii_lowercase();
+    let known = ["pacing", "expired", "permission", "not subscribed", "query returned no data", "no data"];
+    notice.error_msg = if matches!(notice.error_code, Some(162 | 165 | 166)) {
+        Some(known.into_iter().filter(|kind| text.contains(kind)).collect::<Vec<_>>().join(", "))
+    } else {
+        None
+    };
+    notice.advanced_order_reject_json = None;
+    Ok(ResponseMessage::from_protobuf(IncomingMessages::Error as i32, notice.encode_to_vec()))
+}
 
 /// Asynchronous connection to TWS, generic over the underlying `AsyncStream`.
 /// The default `AsyncTcpSocket` is the production wiring; tests can substitute
@@ -37,7 +88,7 @@ pub struct AsyncConnection<S: AsyncStream = AsyncTcpSocket> {
     /// `self.connection.notice_sender`) and any pre-bound `NoticeStream` the
     /// user obtained from `ClientBuilder::connect_with_notice_stream`.
     pub(crate) notice_sender: broadcast::Sender<Notice>,
-    pub(crate) terminal_notice: Option<fn(i32) -> bool>,
+    pub(crate) session_policy: SessionPolicy,
 }
 
 impl<S: AsyncStream> std::fmt::Debug for AsyncConnection<S> {
@@ -60,13 +111,18 @@ impl AsyncConnection<AsyncTcpSocket> {
         address: &str,
         client_id: i32,
         tcp_no_delay: bool,
-        terminal_notice: Option<fn(i32) -> bool>,
+        session_policy: SessionPolicy,
         startup_callback: Option<Arc<dyn Fn(StartupMessage) + Send + Sync>>,
         notice_sender: broadcast::Sender<Notice>,
     ) -> Result<Self, Error> {
         let socket = AsyncTcpSocket::connect(address, tcp_no_delay).await?;
-        let mut connection = Self::with_socket(socket, client_id, startup_callback, notice_sender, MessageRecorder::from_env());
-        connection.terminal_notice = terminal_notice;
+        let recorder = if session_policy.private {
+            MessageRecorder::new(false, String::new())
+        } else {
+            MessageRecorder::from_env()
+        };
+        let mut connection = Self::with_socket(socket, client_id, startup_callback, notice_sender, recorder);
+        connection.session_policy = session_policy;
         connection.establish_connection().await?;
         Ok(connection)
     }
@@ -92,7 +148,7 @@ impl<S: AsyncStream> AsyncConnection<S> {
             connection_handler: ConnectionHandler::default(),
             startup_callback,
             notice_sender,
-            terminal_notice: None,
+            session_policy: SessionPolicy::default(),
         }
     }
 
@@ -183,13 +239,54 @@ impl<S: AsyncStream> AsyncConnection<S> {
         require_protobuf_support(self.server_version())?;
         self.start_api().await?;
         self.receive_account_info().await?;
+        if self.session_policy.private && self.server_version() >= crate::server_versions::CONFIG {
+            self.check_read_only_config().await?;
+        }
         Ok(())
+    }
+
+    async fn check_read_only_config(&self) -> Result<(), Error> {
+        let request = ConfigRequest {
+            req_id: Some(READ_ONLY_CONFIG_REQUEST_ID),
+        };
+        let data = encode_protobuf_message(OutgoingMessages::ReqConfig as i32, &request.encode_to_vec());
+        self.write_message(&data).await?;
+        loop {
+            let message = self.read_message().await?;
+            match message.message_type() {
+                IncomingMessages::ConfigResponse => {
+                    let config = ConfigResponse::decode(message.require_proto()?)?;
+                    if config.req_id == Some(READ_ONLY_CONFIG_REQUEST_ID) {
+                        return Ok(());
+                    }
+                }
+                IncomingMessages::Error => {
+                    let notice = Notice::from(&message);
+                    if self.session_policy.terminal_notice.is_some_and(|matches| matches(notice.code)) {
+                        return Err(Error::Notice(notice));
+                    }
+                    let error = ErrorMessage::decode(message.require_proto()?)?;
+                    if error.id == Some(READ_ONLY_CONFIG_REQUEST_ID) {
+                        // This gateway does not expose its setting to this client.
+                        return Ok(());
+                    }
+                    self.handshake_context().notice_sink.deliver(notice);
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Write a protobuf message to the connection
     pub(crate) async fn write_message(&self, data: &[u8]) -> Result<(), Error> {
-        self.recorder.record_request(data);
-        debug!("-> {:?}", data);
+        if self.session_policy.private {
+            if !private_request_allowed(data) {
+                return Err(Error::InvalidArgument("IB_PRIVATE_REQUEST_REJECTED".into()));
+            }
+        } else {
+            self.recorder.record_request(data);
+            debug!("-> {:?}", data);
+        }
 
         self.write_raw(data).await
     }
@@ -198,7 +295,29 @@ impl<S: AsyncStream> AsyncConnection<S> {
     pub(crate) async fn read_message(&self) -> Response {
         let data = self.socket.read_message().await?;
 
-        let (message, trace_str) = parse_raw_message(&data);
+        let (message, trace_str) = parse_raw_message(&data, !self.session_policy.private)?;
+
+        if self.session_policy.private {
+            match message.message_type() {
+                IncomingMessages::Error => return private_notice(message),
+                IncomingMessages::ConfigResponse => {
+                    let config = ConfigResponse::decode(message.require_proto()?)?;
+                    if config.api.and_then(|api| api.settings).and_then(|settings| settings.read_only_api) == Some(false) {
+                        return Err(Error::WritableApi);
+                    }
+                    let response = ConfigResponse {
+                        req_id: config.req_id,
+                        ..Default::default()
+                    };
+                    return Ok(ResponseMessage::from_protobuf(
+                        IncomingMessages::ConfigResponse as i32,
+                        response.encode_to_vec(),
+                    ));
+                }
+                _ => {}
+            }
+            return Ok(message);
+        }
 
         if let Some(raw_string) = trace_str {
             if log::log_enabled!(log::Level::Debug) {
@@ -277,7 +396,7 @@ impl<S: AsyncStream> AsyncConnection<S> {
         loop {
             let mut message = self.read_message().await?;
             if message.message_type() == crate::messages::IncomingMessages::Error {
-                if let Some(matches) = self.terminal_notice {
+                if let Some(matches) = self.session_policy.terminal_notice {
                     let notice = Notice::from(&message);
                     if matches(notice.code) {
                         return Err(Error::Notice(notice));

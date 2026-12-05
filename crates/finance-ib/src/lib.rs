@@ -3,9 +3,11 @@ pub mod depth;
 pub mod entitlements;
 pub mod historical;
 pub mod market;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-pub use config::IbConfig;
+pub use config::{IbAccountMode, IbConfig};
 use ibapi::Client;
 use serde::Serialize;
 use std::{sync::Arc, time::Duration};
@@ -18,8 +20,10 @@ use tokio::{
 pub enum Error {
     #[error("configuration: {0}")]
     Config(String),
-    #[error("paper account verification failed")]
+    #[error("IB_MANAGED_ACCOUNT_REJECTED: managed account verification failed")]
     UnsafeAccount,
+    #[error("IB_API_NOT_READ_ONLY: Gateway API must be read-only")]
+    WritableApi,
     #[error("{0} timed out")]
     Timeout(&'static str),
     #[error("gateway: {0}")]
@@ -57,7 +61,22 @@ pub trait Session: Send + Sync + 'static {
         std::future::pending().await
     }
     async fn close(&self);
+    /// A writable API observation remains available after the session closes.
+    fn writable_api_detected(&self) -> bool {
+        false
+    }
 }
+
+async fn close_read_only(session: &impl Session) -> Result<()> {
+    session.close().await;
+    // The transport may have processed a final configuration response after
+    // the last read returned and before the dispatcher joined.
+    if session.writable_api_detected() {
+        return Err(Error::WritableApi);
+    }
+    Ok(())
+}
+
 /// The Gateway handle exposes only the read operations used by finance.
 ///
 /// ```compile_fail
@@ -89,7 +108,7 @@ impl PaperPeer {
         if *self.invalidated.borrow() {
             return false;
         }
-        if self.client.is_connected() {
+        if self.client.is_connected() && !self.client.writable_api_detected() {
             return true;
         }
         self.invalidate();
@@ -99,8 +118,10 @@ impl PaperPeer {
     fn checked_reply<T>(&self, reply: std::result::Result<T, ibapi::Error>) -> Result<T> {
         // SDK one-shot helpers can yield buffered data (or an empty account
         // list) after the dispatcher has already torn down the connection.
-        if self.is_active() {
-            reply.map_err(Error::from)
+        if self.client.writable_api_detected() {
+            Err(Error::WritableApi)
+        } else if self.is_active() {
+            reply.map_err(Error::from_sdk)
         } else {
             Err(Error::Disconnected(
                 "connection closed during request".into(),
@@ -108,19 +129,12 @@ impl PaperPeer {
         }
     }
 
-    pub fn historical_data<'a>(
+    fn historical_data<'a>(
         &'a self,
         contract: &'a ibapi::contracts::Contract,
         bar_size: ibapi::market_data::historical::BarSize,
     ) -> ibapi::market_data::historical::HistoricalDataBuilder<'a, Client> {
         self.client.historical_data(contract, bar_size)
-    }
-
-    pub async fn switch_market_data_type(
-        &self,
-        mode: ibapi::market_data::MarketDataType,
-    ) -> std::result::Result<(), ibapi::Error> {
-        self.client.switch_market_data_type(mode).await
     }
 }
 pub fn invalidates_market_session(code: i32) -> bool {
@@ -142,14 +156,16 @@ fn is_disconnect(error: &ibapi::Error) -> bool {
         || matches!(error, SdkError::Notice(notice) if invalidates_market_session(notice.code))
 }
 
-impl From<ibapi::Error> for Error {
-    fn from(error: ibapi::Error) -> Self {
+impl Error {
+    fn from_sdk(error: ibapi::Error) -> Self {
         match error {
+            ibapi::Error::WritableApi => Self::WritableApi,
             ibapi::Error::Notice(notice) if invalidates_market_session(notice.code) => {
                 Self::Disconnected(format!("IB connectivity notice {}", notice.code))
             }
-            error if is_disconnect(&error) => Self::Disconnected(error.to_string()),
-            error => Self::Gateway(error.to_string()),
+            ibapi::Error::Notice(notice) => Self::Gateway(format!("IB notice {}", notice.code)),
+            error if is_disconnect(&error) => Self::Disconnected("IB transport closed".into()),
+            _ => Self::Gateway("IB request failed".into()),
         }
     }
 }
@@ -185,18 +201,23 @@ impl Session for PaperPeer {
         };
         let reason = tokio::select! {
             biased;
-            _ = invalidated.wait_for(|closed| *closed) => {
-                return Error::Disconnected("session closed".into());
-            }
+            _ = invalidated.wait_for(|closed| *closed) => "session closed".into(),
             reason = notice => reason,
             _ = socket => "socket closed".into(),
         };
         self.invalidate();
-        Error::Disconnected(reason)
+        if self.client.writable_api_detected() {
+            Error::WritableApi
+        } else {
+            Error::Disconnected(reason)
+        }
     }
     async fn close(&self) {
         self.invalidate();
         self.client.disconnect().await
+    }
+    fn writable_api_detected(&self) -> bool {
+        self.client.writable_api_detected()
     }
 }
 #[async_trait]
@@ -212,6 +233,7 @@ impl IbTransport {
         Client::builder()
             .auto_reconnect(false)
             .disconnect_on_notice(invalidates_market_session)
+            .protect_private_session()
     }
 }
 #[async_trait]
@@ -223,7 +245,7 @@ impl Transport for IbTransport {
             .client_id(id)
             .connect_with_notice_stream()
             .await
-            .map_err(Error::from)?;
+            .map_err(Error::from_sdk)?;
         Ok(PaperPeer::new(client, notices))
     }
 }
@@ -257,7 +279,7 @@ impl ConnectionManager<IbTransport> {
         self.open_verified_market().await
     }
 
-    /// Open a verified paper session and report observed global pacing notices
+    /// Open a verified read-only session and report observed global pacing notices
     /// through a channel owned by the caller. The channel remains available
     /// after failures during account verification or market type selection.
     /// An SDK connect failure or timeout before a peer is available returns
@@ -303,7 +325,9 @@ impl<T: Transport<S = PaperPeer>> ConnectionManager<T> {
             .map_err(|error| match error {
                 // A caller tracking cooldowns needs to know when the SDK
                 // could not hand us the startup notices.
-                Error::UnsafeAccount | Error::Config(_) => market_connection_error(error),
+                Error::UnsafeAccount | Error::WritableApi | Error::Config(_) => {
+                    market_connection_error(error)
+                }
                 _ if pacing.is_some() => market::MarketError::HandshakeFailed,
                 _ => market_connection_error(error),
             })?;
@@ -322,7 +346,9 @@ impl<T: Transport<S = PaperPeer>> ConnectionManager<T> {
         {
             Ok(market) => Ok(market),
             Err(error) => {
-                peer.close().await;
+                close_read_only(peer.as_ref())
+                    .await
+                    .map_err(market_connection_error)?;
                 Err(error)
             }
         }
@@ -332,6 +358,7 @@ impl<T: Transport<S = PaperPeer>> ConnectionManager<T> {
 fn market_connection_error(error: Error) -> market::MarketError {
     match error {
         Error::UnsafeAccount => market::MarketError::UnsafeAccount,
+        Error::WritableApi => market::MarketError::WritableApi,
         Error::Config(_) => market::MarketError::InvalidConfiguration,
         Error::Timeout(_) => market::MarketError::Timeout,
         Error::Disconnected(_) => market::MarketError::Disconnected,
@@ -384,18 +411,11 @@ impl<T: Transport> ConnectionManager<T> {
             result = tokio::time::timeout_at(deadline, session.accounts()) =>
                 result.unwrap_or(Err(Error::Timeout("managed_accounts"))),
         };
-        match accounts {
-            Ok(accounts)
-                if !accounts.is_empty()
-                    && accounts
-                        .iter()
-                        .all(|s| s.starts_with(&self.config.account_prefix)) =>
-            {
-                Ok((session, accounts))
-            }
-            other => {
-                session.close().await;
-                Err(other.err().unwrap_or(Error::UnsafeAccount))
+        match accounts.and_then(|accounts| self.config.verified_account_masks(&accounts)) {
+            Ok(masked) => Ok((session, masked)),
+            Err(error) => {
+                close_read_only(session.as_ref()).await?;
+                Err(error)
             }
         }
     }
@@ -407,19 +427,24 @@ impl<T: Transport> ConnectionManager<T> {
         .await
         .map_err(|_| Error::Timeout("server_time"))?
     }
+    /// Check account membership and server time. The returned IDs are masked.
     pub async fn probe(&self) -> Result<(i64, Vec<String>)> {
         let deadline = Instant::now() + Duration::from_millis(self.config.connect_timeout_ms);
         let (session, accounts) = self.open(self.config.probe_client_id).await?;
+        let timeout_label = match self.config.account_mode {
+            IbAccountMode::Paper => "paper probe",
+            IbAccountMode::Live => "connection probe",
+        };
         let time = tokio::select! {
             biased;
             error = session.disconnected() => Err(error),
             result = tokio::time::timeout_at(deadline, self.heartbeat(&session)) =>
-                result.unwrap_or(Err(Error::Timeout("paper probe"))),
+                result.unwrap_or(Err(Error::Timeout(timeout_label))),
         };
-        session.close().await;
+        close_read_only(session.as_ref()).await?;
         Ok((time?, accounts))
     }
-    /// Run until the caller cancels this future or paper validation fails. Each live
+    /// Run until the caller cancels this future or session verification fails. Each
     /// session is disconnected before retry. Only a verified session reaches hooks.
     pub async fn run(&self, recovery: &mut impl Recovery<T::S>) -> Result<()> {
         let mut attempts = 0u32;
@@ -427,12 +452,6 @@ impl<T: Transport> ConnectionManager<T> {
         loop {
             self.phase(Phase::Connecting);
             let failure = match self.open(self.config.collector_client_id).await {
-                Err(Error::UnsafeAccount) => {
-                    self.status
-                        .send_modify(|s| s.last_error = Some(Error::UnsafeAccount.to_string()));
-                    self.phase(Phase::Disconnected);
-                    return Err(Error::UnsafeAccount);
-                }
                 Err(e) => e,
                 Ok((session, _)) => {
                     let serving = async {
@@ -471,9 +490,8 @@ impl<T: Transport> ConnectionManager<T> {
                     outage = Instant::now();
                     self.status.send_modify(|s| s.disconnects += 1);
                     recovery.offline().await;
-                    session.close().await;
-                    match result {
-                        Err(e) => e,
+                    match close_read_only(session.as_ref()).await.and(result) {
+                        Err(error) => error,
                         Ok(()) => unreachable!(),
                     }
                 }
@@ -485,6 +503,10 @@ impl<T: Transport> ConnectionManager<T> {
             };
             self.status
                 .send_modify(|s| s.last_error = Some(failure.to_string()));
+            if matches!(failure, Error::UnsafeAccount | Error::WritableApi) {
+                self.phase(Phase::Disconnected);
+                return Err(failure);
+            }
             let wait = self
                 .config
                 .backoff(attempts, rand::random_range(0..=self.config.jitter_ms));

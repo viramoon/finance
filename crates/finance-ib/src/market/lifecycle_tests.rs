@@ -148,6 +148,47 @@ async fn global_and_request_scoped_disconnects_preserve_completed_rows() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn writable_gateway_response_stops_the_probe_and_prevents_another_line() {
+    use crate::entitlements::Reason;
+
+    for during_read in [false, true] {
+        let (replay, market) = dispatcher_market(crate::IbTransport::paper_client_builder()).await;
+        let report_writable_api = async {
+            if during_read {
+                answer_qqq(&replay).await;
+            } else {
+                confirm_id(&replay, 2).await;
+            }
+            replay.read_only_config(Some(false)).await.unwrap();
+        };
+        let (report, ()) = timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                probe_open_market(&market, ProbeOptions::default(), WAIT),
+                report_writable_api,
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(report.failure, Some(Reason::ApiNotReadOnly));
+        let rows = &report.products[0].probes;
+        assert_eq!(rows[0].reason, Reason::ApiNotReadOnly);
+        assert_eq!(rows[0].contract_confirmed, during_read);
+        assert!(
+            rows[1..]
+                .iter()
+                .all(|row| row.reason == Reason::SweepStopped)
+        );
+        let cached = request(&market, 91001, ContractKind::Equity).await;
+        assert!(matches!(
+            market.subscribe(&cached).await,
+            Err(MarketError::WritableApi)
+        ));
+        assert_eq!(replay.writes().len(), if during_read { 3 } else { 2 });
+        assert!(replay.is_closed());
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn write_errors_classify_the_operation_and_latch_uncertain_lines() {
     use std::io::ErrorKind;
     let query = ContractQuery::Equity {

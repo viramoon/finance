@@ -11,13 +11,7 @@ use finance_ib::market::{
     MarketDataSource, MarketDataType, MarketEvent, MarketNotice, MarketSubscription,
     OptionContract, OptionRight, QuoteField,
 };
-use ibapi::{
-    Client,
-    contracts::{Contract, SecurityType},
-    market_data::realtime::ExactMarketDepth,
-    replay::{MarketReplay, MarketWrite},
-    subscriptions::Subscription,
-};
+use finance_ib::test_support::{ReplayDepth, ReplayDepthSubscription, ReplayDepthWrite};
 use tokio::{sync::oneshot, task::JoinHandle, time::advance};
 
 use super::*;
@@ -59,7 +53,7 @@ struct GatewayState {
     disconnect: Option<watch::Sender<bool>>,
     global_pacing: Option<watch::Sender<Option<Instant>>>,
     depth_pacing: Option<oneshot::Sender<(DepthSymbol, Instant, usize)>>,
-    depth_client: Option<Arc<Client>>,
+    depth_replay: Option<Arc<ReplayDepth>>,
     depth_confirmations: Vec<DepthSymbol>,
     failed_opens: usize,
     pace_on_failed_open: bool,
@@ -69,6 +63,7 @@ struct GatewayState {
     first_equity_timeout_delay: Option<Duration>,
     option_underlying: Option<i32>,
     incomplete_next_series: bool,
+    writable_during_close: bool,
 }
 
 #[derive(Clone)]
@@ -173,19 +168,23 @@ impl Session for FakeSession {
         MarketError::Disconnected
     }
 
-    async fn close(&self) {
-        let client = self.gateway.state.lock().unwrap().depth_client.take();
-        if let Some(client) = client {
+    async fn close(&self) -> Result<(), MarketError> {
+        let replay = self.gateway.state.lock().unwrap().depth_replay.take();
+        if let Some(replay) = replay {
             // With paused time, ready SDK Drop tasks run before this timer. This
             // reproduces a second executor thread sending before close takes effect.
             tokio::time::sleep(Duration::from_millis(1)).await;
-            client.disconnect().await;
+            replay.close().await;
         }
         let mut state = self.gateway.state.lock().unwrap();
         state.record(self.session, Operation::Close);
         state.active.clear();
         state.disconnect = None;
         state.global_pacing = None;
+        if state.writable_during_close {
+            return Err(MarketError::WritableApi);
+        }
+        Ok(())
     }
 }
 
@@ -193,7 +192,7 @@ struct FakeDepth {
     gateway: Gateway,
     session: usize,
     symbol: DepthSymbol,
-    subscription: Option<Subscription<ExactMarketDepth>>,
+    subscription: Option<ReplayDepthSubscription>,
 }
 
 #[async_trait]
@@ -212,22 +211,9 @@ impl DepthSource for FakeSession {
 
     async fn subscribe_depth(&self, request: &DepthRequest) -> Result<FakeDepth, DepthError> {
         let symbol = request.contract().symbol.parse().unwrap();
-        let client = self.gateway.state.lock().unwrap().depth_client.clone();
-        let subscription = if let Some(client) = client {
-            let contract = Contract {
-                contract_id: request.contract().con_id,
-                security_type: SecurityType::Stock,
-                exchange: "ISLAND".into(),
-                currency: "USD".into(),
-                ..Contract::default()
-            };
-            Some(
-                client
-                    .market_depth(&contract, request.rows().try_into().unwrap())
-                    .subscribe_exact()
-                    .await
-                    .unwrap(),
-            )
+        let replay = self.gateway.state.lock().unwrap().depth_replay.clone();
+        let subscription = if let Some(replay) = replay {
+            Some(replay.subscribe(request).await.unwrap())
         } else {
             None
         };
@@ -266,7 +252,7 @@ impl DepthSubscription for FakeDepth {
 
     async fn cancel(&mut self) -> Result<(), DepthError> {
         if let Some(subscription) = self.subscription.take() {
-            subscription.try_cancel().await.unwrap();
+            subscription.cancel().await.unwrap();
         }
         self.gateway
             .state
@@ -654,8 +640,8 @@ async fn verify_depth_teardown_during_cooldown(disconnect: bool) {
     let gateway = Gateway::new(0, &config);
     // The synthetic contracts use the real SDK subscription, Drop and message
     // bus over in-memory IO. No broker address or account is involved.
-    let (replay, client) = MarketReplay::open().unwrap();
-    gateway.state.lock().unwrap().depth_client = Some(Arc::new(client));
+    let replay = Arc::new(ReplayDepth::open().unwrap());
+    gateway.state.lock().unwrap().depth_replay = Some(replay.clone());
     let scheduler = LineScheduler::new(config, vec![watchlist().remove(0)]).unwrap();
     let (demand, stop, task) = start_demand_owner(scheduler, &gateway, true);
     let focus = |symbol: &str| {
@@ -671,7 +657,7 @@ async fn verify_depth_teardown_during_cooldown(disconnect: bool) {
     let opened = replay.writes();
     assert_eq!(opened.len(), 3);
     for (packet, id) in opened.iter().zip([1, 3, 5]) {
-        let MarketWrite::SubscribeDepth {
+        let ReplayDepthWrite::SubscribeDepth {
             con_id,
             exchange,
             smart_depth,
@@ -692,7 +678,7 @@ async fn verify_depth_teardown_during_cooldown(disconnect: bool) {
         until(8, step, || {
             matches!(
                 replay.writes().last(),
-                Some(MarketWrite::CancelDepth { .. })
+                Some(ReplayDepthWrite::CancelDepth { .. })
             )
         })
         .await;
@@ -1396,6 +1382,28 @@ async fn global_pacing_delays_rotation_without_closing_active_lines() {
     assert_eq!(gateway.count(1, Operation::Close), 0);
     stop.send(true).unwrap();
     task.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn writable_api_recorded_during_shutdown_stops_scheduler_recovery() {
+    let config = compact_config();
+    let step = config.request_interval;
+    let (gateway, handle, _stop, task) = start(config, 0);
+    until(15, step, || {
+        gateway.count(1, Operation::Subscribe(stock_key(1))) == 1
+    })
+    .await;
+
+    gateway.state.lock().unwrap().writable_during_close = true;
+    gateway.disconnect(0);
+    let outcome = tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome, Err(MarketError::WritableApi));
+    assert_eq!(gateway.count(1, Operation::Close), 1);
+    assert_eq!(gateway.count(2, Operation::Open), 0);
+    assert_eq!(handle.status().phase, SchedulerPhase::Stopped);
 }
 
 #[tokio::test(start_paused = true)]

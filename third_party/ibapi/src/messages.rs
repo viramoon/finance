@@ -860,7 +860,7 @@ struct ExecutionMinimal {
 /// payload pre-parsed into `fields` (carries WSH metadata/event-data, plus
 /// unhandled text-framed message types that fall through to the dispatcher
 /// catch-all).
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Default)]
 pub(crate) struct ResponseMessage {
     /// Cursor index for incremental decoding.
     pub i: usize,
@@ -868,6 +868,22 @@ pub(crate) struct ResponseMessage {
     pub fields: Vec<String>,
     /// Raw protobuf payload bytes (everything after the 4-byte binary message ID).
     pub raw_bytes: Option<Vec<u8>>,
+    pub(crate) hide_payload: bool,
+}
+
+impl std::fmt::Debug for ResponseMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug = f.debug_struct("ResponseMessage");
+        if self.hide_payload {
+            debug.field("message_type", &self.message_type());
+        } else {
+            debug
+                .field("i", &self.i)
+                .field("fields", &self.fields)
+                .field("raw_bytes", &self.raw_bytes);
+        }
+        debug.finish()
+    }
 }
 
 impl ResponseMessage {
@@ -877,6 +893,7 @@ impl ResponseMessage {
             i: 0,
             fields: vec![message_type.to_string()],
             raw_bytes: Some(raw_bytes),
+            hide_payload: false,
         }
     }
 
@@ -1050,6 +1067,7 @@ impl ResponseMessage {
             i: 0,
             fields: fields.split_terminator('\x00').map(|x| x.to_string()).collect(),
             raw_bytes: None,
+            hide_payload: false,
         }
     }
 
@@ -1060,6 +1078,7 @@ impl ResponseMessage {
             i: 0,
             fields: fields.split_terminator('|').map(|x| x.to_string()).collect(),
             raw_bytes: None,
+            hide_payload: false,
         }
     }
 

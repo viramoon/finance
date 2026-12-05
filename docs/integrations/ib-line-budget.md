@@ -1,6 +1,6 @@
 # IBKR 行情线预算与期权链轮询
 
-`finance_collector::line_budget` 提供美股和 OPRA 的只读进程内接口。调用方以 `LineScheduler::new(BudgetConfig::default(), watchlist())` 创建调度器，取出可克隆的 `LineHandle`，用 `LineScheduler::run_paper(&manager, stop)` 显式启动一个调度器。`manager` 是现有 `ConnectionManager<IbTransport>`，每次连接都核验 paper 账户。调用方持有唯一的专用行情 client ID。默认沿用 probe client ID，运行调度时该 ID 留给调度器。`stop` 是 `tokio::sync::watch` 的布尔接收端，发送 `true` 或关闭发送端时停止调度。
+`finance_collector::line_budget` 提供美股和 OPRA 的只读进程内接口。调用方以 `LineScheduler::new(BudgetConfig::default(), watchlist())` 创建调度器，取出可克隆的 `LineHandle`，用 `LineScheduler::run_paper(&manager, stop)` 显式启动一个调度器。`manager` 是现有 `ConnectionManager<IbTransport>`，每次连接都按账户模式核验受管账户。调用方持有唯一的专用行情 client ID。默认沿用 probe client ID，运行调度时该 ID 留给调度器。`stop` 是 `tokio::sync::watch` 的布尔接收端，发送 `true` 或关闭发送端时停止调度。
 
 ## 预算与轮询
 
@@ -26,7 +26,7 @@
 
 股票确认超时或响应丢帧时，该股票在原会话单独退避并排到等待确认的队尾。首次确认先于重试，自选仅在待首次确认的股票间优先。已到期的重试按队列顺序执行，其间给链发现和轮换留出机会，退避短于请求间隔时也适用。确认恢复后开启常驻 L1，并把该标的纳入期权链发现。期权链元数据读取必须收到完整回调和结束标记。检测到丢帧时丢弃该次响应，发现状态保持不完整，下次刷新重试。
 
-所有者收到停止信号或检测到断线时，立即清空该会话的场所簿并结束覆盖计时。它先关闭 paper 连接，再释放深度订阅、待完成的请求及 L1 读者。即使 focus 切换正在等待冷却，SDK 析构触发的取消也无法写入旧连接。停止无需等满冷却时间，断线后的新连接仍须等到冷却和退避均结束。
+所有者收到停止信号或检测到断线时，立即清空该会话的场所簿并结束覆盖计时。它先关闭 IBKR 连接，再释放深度订阅、待完成的请求及 L1 读者。会话关闭后复查 SDK 记录的状态，发现可写 API 时终止调度。即使 focus 切换正在等待冷却，SDK 析构触发的取消也无法写入旧连接。停止无需等满冷却时间，普通断线后的新连接仍须等到冷却和退避均结束。
 
 ## 共享事件与覆盖查询
 
@@ -34,7 +34,7 @@
 
 `LineHandle::status()` 返回 `as_of`、连接阶段、账户预算、预留、各池使用量、已确认候选数和保留窗口内实际观察到的候选数。`option_contracts()` 返回当前已确认的合约。只有当 `discovery_complete` 为真时，才可把 `confirmed_options` 当作本轮配置范围的已确认合约分母。正在发现、确认失败或重连时，候选数可能只是已确认的子集，且可暂留上一轮确认的合约。候选列表和两个计数在所有连接阶段按查询时刻的美东日期排除过期合约，旧合约的覆盖记录仍按原键查询。新会话只订阅在该会话重新确认的合约。任一候选分母都以当前配置和 IB 返回的合约为边界。
 
-通过 `LineScheduler::with_subscription_demand` 将 F1 自选接到实际调度循环。已配置股票和其期权的确认、发现与轮换可按自选优先，既有线路额度和扫掠公平性继续生效。启用 TotalView 时通过同一 paper 会话把页面 focus 交给 F9c 循环，保留两个固定名额。深度确认、开流和取消均与股票 L1 和 OPRA 共用上述请求间隔。任一路收到节流通知都会推迟整个会话的后续请求，包括 focus 切换和深度重置后的重订阅。所有者从原始需求快照读取当前 focus，在每次确认和开流的时隙再次校验。已被清除或替换的等待请求跳过，并把时隙留给后续请求。API 默认不启动所有者，部署启用和许可字段见[行情订阅需求](../api.md#行情订阅需求)。
+通过 `LineScheduler::with_subscription_demand` 将 F1 自选接到实际调度循环。已配置股票和其期权的确认、发现与轮换可按自选优先，既有线路额度和扫掠公平性继续生效。启用 TotalView 时通过同一 IBKR 只读会话把页面 focus 交给 F9c 循环，保留两个固定名额。深度确认、开流和取消均与股票 L1 和 OPRA 共用上述请求间隔。任一路收到节流通知都会推迟整个会话的后续请求，包括 focus 切换和深度重置后的重订阅。所有者从原始需求快照读取当前 focus，在每次确认和开流的时隙再次校验。已被清除或替换的等待请求跳过，并把时隙留给后续请求。API 默认不启动所有者，部署启用和许可字段见[行情订阅需求](../api.md#行情订阅需求)。
 
 `LineHandle::coverage(key, start, end)` 查询半开 UTC 区间 `[start, end)`。输入须满足 `start < end <= as_of`，`as_of` 可从 `status()` 取得。返回 `last_observed_at` 和三类区间。
 
@@ -50,6 +50,6 @@
 
 - F9c 可用 `DepthBudget::allocate` 对已校验的 Nasdaq 股票 conId 分配独立深度名额。默认 `pinned_slots = 2`、`page_slot = true`。视图选中固定席位时复用对应名额。深度连接、资格校验和盘口事件由 F9c 处理。
 - F9d 和 F9e 可在同一进程读取 `LineHandle` 的合约、L1 回调和覆盖报告。F9d 据回调和缺失情况组成 OI/Greeks 估值输入。F9e 以观察窗口为边界描述实时线索，历史逐笔核验使用独立数据请求。
-- 行情和覆盖记录暂存内存。所有者可将 `LineHandle` 接入第三批期权链、预算和覆盖查询，供获准的私有会话读取。启用由 Rust 调用方负责，使用已有 paper 配置。[第三批读契约](../api.md#第三批读契约) · [数据入仓防护](../data-guard.md)
+- 行情和覆盖记录暂存内存。所有者可将 `LineHandle` 接入第三批期权链、预算和覆盖查询，供获准的私有会话读取。启用由 Rust 调用方负责，使用共享的 IBKR 账户模式配置。[第三批读契约](../api.md#第三批读契约) · [数据入仓防护](../data-guard.md)
 
 离线测试入口见 [运行手册](../../RUNBOOK.md#离线验收-ibkr-行情线预算)。

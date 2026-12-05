@@ -180,9 +180,11 @@ pub enum MarketError {
     Transport,
     #[error("invalid market request")]
     InvalidRequest,
-    #[error("paper account verification failed")]
+    #[error("IB_MANAGED_ACCOUNT_REJECTED: managed account verification failed")]
     UnsafeAccount,
-    #[error("invalid paper market configuration")]
+    #[error("IB_API_NOT_READ_ONLY: Gateway API must be read-only")]
+    WritableApi,
+    #[error("invalid IB market configuration")]
     InvalidConfiguration,
 }
 

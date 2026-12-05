@@ -1,21 +1,14 @@
-//! Paper market data. Session recovery queues the live stream before the collector
+//! Read-only IB market data. Session recovery queues the live stream before the collector
 //! reads its durable watermarks and publishes recovered files.
 use crate::source::{Bar, BarSource, SourceStatus, now_ns};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use async_trait::async_trait;
 use finance_ib::{
-    ConnectionManager, Error as SessionError, IbConfig, IbTransport, PaperPeer, Recovery,
-    RecoveryStage,
+    ConnectionManager, Error as SessionError, IbAccountMode, IbConfig, IbTransport, PaperPeer,
+    Recovery, RecoveryStage,
+    historical::{MinuteBar, StockMinuteContract, StockMinuteError, StockMinuteUpdate},
+    market::MarketDataType,
 };
-use ibapi::{
-    contracts::Contract,
-    market_data::{
-        MarketDataType, TradingHours,
-        historical::{self, BarTimestamp, HistoricalBarUpdate},
-    },
-    prelude::{StreamExt, SubscriptionItemStreamExt},
-};
-use rust_decimal::Decimal;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use time::OffsetDateTime;
 use tokio::{
@@ -29,55 +22,16 @@ const DELAY_NS: i64 = 20 * MINUTE;
 const CHUNK: i64 = 3_600_000_000_000;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
 
-// ibapi 3.2.0 exposes decoded IB prices/volumes as binary64. Convert at the SDK
-// boundary, reject non-finite/out-of-range data and verify roundtrip. No financial
-// arithmetic (including accumulation) runs in binary floating point here.
-fn decimal_text(value: f64) -> Result<String> {
-    let text = value.to_string();
-    let dec = Decimal::from_str_exact(&text)
-        .with_context(|| format!("unrepresentable IB decimal {text}"))?;
-    ensure!(
-        dec.to_string().parse::<f64>()? == value,
-        "IB decimal did not roundtrip"
-    );
-    Ok(dec.to_string())
-}
-fn closed(instrument: &str, b: historical::Bar) -> Result<Bar> {
-    let BarTimestamp::DateTime(at) = b.date else {
-        bail!("expected intraday bar")
-    };
-    let begin = i64::try_from(at.unix_timestamp_nanos())?;
-    let end = begin.checked_add(MINUTE).context("timestamp overflow")?;
-    Ok(Bar {
-        instrument: instrument.into(),
-        ts_ns: end,
-        open: decimal_text(b.open)?,
-        high: decimal_text(b.high)?,
-        low: decimal_text(b.low)?,
-        close: decimal_text(b.close)?,
-        volume: decimal_text(b.volume)?,
-    })
-}
-fn contract(id: &str) -> Result<Contract> {
-    let (ticker, exchange) = id
-        .rsplit_once('.')
-        .context("expected SYMBOL.PRIMARY_EXCHANGE")?;
-    ensure!(
-        !ticker.is_empty() && !exchange.is_empty(),
-        "empty stock identifier"
-    );
-    Ok(Contract::stock(ticker)
-        .primary(exchange)
-        .in_currency("USD")
-        .build())
-}
-fn builder<'a>(
-    peer: &'a PaperPeer,
-    contract: &'a Contract,
-) -> historical::HistoricalDataBuilder<'a, ibapi::Client> {
-    peer.historical_data(contract, historical::BarSize::Min)
-        .what_to_show(historical::WhatToShow::Trades)
-        .trading_hours(TradingHours::Extended)
+fn collector_bar(bar: MinuteBar) -> Bar {
+    Bar {
+        instrument: bar.instrument,
+        ts_ns: bar.ts_ns,
+        open: bar.open,
+        high: bar.high,
+        low: bar.low,
+        close: bar.close,
+        volume: bar.volume,
+    }
 }
 
 #[derive(Clone)]
@@ -108,7 +62,7 @@ impl Pacer {
 async fn paced<T, F, Fut>(pacer: &Pacer, mut request: F) -> Result<T>
 where
     F: FnMut() -> Fut,
-    Fut: Future<Output = Result<T, ibapi::Error>>,
+    Fut: Future<Output = Result<T, StockMinuteError>>,
 {
     for attempt in 0..=3 {
         pacer.reserve().await;
@@ -116,7 +70,7 @@ where
             .await
             .context("IB market data read timeout")?;
         match result {
-            Err(e) if pacing(&e) => {
+            Err(e) if e.is_pacing() => {
                 pacer.penalize(attempt).await;
                 if attempt == 3 {
                     return Err(e.into());
@@ -127,8 +81,11 @@ where
     }
     unreachable!()
 }
-fn pacing(e: &ibapi::Error) -> bool {
-    matches!(e, ibapi::Error::Notice(n) if matches!(n.code,100|420) || (n.code==162 && n.message.to_lowercase().contains("pac")))
+fn market_error(error: StockMinuteError) -> anyhow::Error {
+    match error {
+        StockMinuteError::WritableApi => SessionError::WritableApi.into(),
+        error => error.into(),
+    }
 }
 type Batch = BTreeMap<i64, Bar>;
 fn insert_bar(batch: &mut Batch, b: Bar, from: i64, to: i64) -> Result<()> {
@@ -156,23 +113,21 @@ struct IbHistory {
 #[async_trait]
 impl History for IbHistory {
     async fn fetch(&self, id: &str, from: i64, to: i64) -> Result<Vec<Bar>> {
-        let contract = contract(id)?;
+        let contract = StockMinuteContract::parse(id)?;
         let end = OffsetDateTime::from_unix_timestamp_nanos(i128::from(to))?;
         // Allow for API timestamps being start-of-bar and trim inclusively by close time.
         let seconds = i32::try_from((to - from) / 1_000_000_000 + 120)?;
         let response = paced(&self.pacer, || {
-            builder(&self.peer, &contract)
-                .ending(end)
-                .duration(historical::Duration::seconds(seconds))
-                .fetch()
+            self.peer.fetch_stock_minutes(&contract, end, seconds)
         })
         .await;
         match response {
-            Ok(data) => data.bars.into_iter().map(|b| closed(id, b)).collect(),
-            Err(e) if matches!(e.downcast_ref::<ibapi::Error>(),Some(ibapi::Error::Notice(n)) if n.code == 162 && n.message.to_lowercase().contains("no data")) => {
-                Ok(Vec::new())
-            }
-            Err(e) => Err(e),
+            Ok(bars) => Ok(bars.into_iter().map(collector_bar).collect()),
+            Err(e) => match e.downcast::<StockMinuteError>() {
+                Ok(error) if error.is_no_data() => Ok(Vec::new()),
+                Ok(error) => Err(market_error(error)),
+                Err(error) => Err(error),
+            },
         }
     }
 }
@@ -236,22 +191,18 @@ async fn delayed_stream(
         tokio::time::sleep(Duration::from_secs(60)).await;
     }
 }
-fn market_update(
-    id: &str,
-    current: &mut Option<Bar>,
-    msg: HistoricalBarUpdate,
-) -> Result<Option<Bar>> {
+fn market_update(current: &mut Option<Bar>, msg: StockMinuteUpdate) -> Result<Option<Bar>> {
     match msg {
-        HistoricalBarUpdate::Historical(history) => {
-            if let Some(b) = history.bars.last() {
-                *current = Some(closed(id, *b)?);
+        StockMinuteUpdate::Snapshot(latest) => {
+            if let Some(bar) = latest {
+                *current = Some(collector_bar(bar));
             }
             Ok(None)
         }
-        HistoricalBarUpdate::Update(b) => update(current, closed(id, b)?),
+        StockMinuteUpdate::Update(bar) => update(current, collector_bar(bar)),
         // HistoricalDataEnd delimits the initial snapshot. keepUpToDate sends
         // HistoricalDataUpdate on this same subscription after the marker.
-        HistoricalBarUpdate::End { .. } => Ok(None),
+        StockMinuteUpdate::SnapshotEnd => Ok(None),
     }
 }
 impl Hooks {
@@ -267,7 +218,7 @@ impl Hooks {
         for id in &self.ids {
             let id = id.clone();
             let tx = sender.clone();
-            let c = contract(&id)?;
+            let contract = StockMinuteContract::parse(&id)?;
             if self.delayed {
                 let hist = IbHistory {
                     peer: peer.clone(),
@@ -281,36 +232,36 @@ impl Hooks {
                 });
                 continue;
             }
-            let feed = paced(&self.pacer, || {
-                builder(&peer, &c)
-                    .duration(historical::Duration::seconds(300))
-                    .stream()
-            })
-            .await?;
-            let mut stream = feed.filter_data();
+            let mut stream = paced(&self.pacer, || peer.stream_stock_minutes(&contract, 300))
+                .await
+                .map_err(|error| match error.downcast::<StockMinuteError>() {
+                    Ok(error) => market_error(error),
+                    Err(error) => error,
+                })?;
             let first = timeout(REQUEST_TIMEOUT, stream.next())
                 .await
                 .context("initial IB market snapshot timed out")?
                 .context("subscription closed before snapshot")?;
             let first = match first {
-                Err(e) if pacing(&e) => {
+                Err(e) if e.is_pacing() => {
                     self.pacer.penalize(0).await;
-                    return Err(e.into());
+                    return Err(market_error(e));
                 }
-                other => other?,
+                other => other.map_err(market_error)?,
             };
             let mut current = None;
-            market_update(&id, &mut current, first)?;
+            market_update(&mut current, first)?;
             let pacer = self.pacer.clone();
             self.tasks.spawn(async move {
                 let result: Result<()> = async {
                     while let Some(item) = stream.next().await {
                         if let Err(e) = &item
-                            && pacing(e)
+                            && e.is_pacing()
                         {
                             pacer.penalize(0).await;
                         }
-                        if let Some(bar) = market_update(&id, &mut current, item?)? {
+                        if let Some(bar) = market_update(&mut current, item.map_err(market_error)?)?
+                        {
                             tx.send(Ok(bar))
                                 .await
                                 .context("closed collector generation")?;
@@ -427,20 +378,21 @@ impl BarSource for IbBarSource {
             let manager = ConnectionManager::new(self.config.clone(), IbTransport)?;
             self.manager = Some(tokio::spawn(async move { manager.run(&mut hooks).await }));
         }
-        let rx = self.plans.as_mut().context("no paper session")?;
-        self.generation = Some(
-            timeout(Duration::from_secs(2), rx.recv())
-                .await
-                .context("paper connection/subscription pending")?
-                .context("paper manager stopped (verify DU account and Gateway)")?,
-        );
+        let rx = self.plans.as_mut().context("no IB session")?;
+        let generation = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .context("IB connection/subscription pending")?;
+        let Some(generation) = generation else {
+            if let Some(manager) = self.manager.take() {
+                manager.await??;
+            }
+            bail!("IB connection manager stopped");
+        };
+        self.generation = Some(generation);
         Ok(())
     }
     async fn backfill(&mut self, id: &str, from: i64, to: i64) -> Result<Vec<Bar>> {
-        let generation = self
-            .generation
-            .as_mut()
-            .context("no verified paper session")?;
+        let generation = self.generation.as_mut().context("no verified IB session")?;
         let history = IbHistory {
             peer: generation.peer.clone(),
             pacer: self.pacer.clone(),
@@ -461,7 +413,10 @@ impl BarSource for IbBarSource {
         }
     }
     async fn next_bar(&mut self) -> Result<Option<Bar>> {
-        let gen_ = self.generation.as_mut().context("no paper generation")?;
+        let gen_ = self
+            .generation
+            .as_mut()
+            .context("no IB session generation")?;
         if let Some(done) = gen_.recovered.take() {
             done.send(())
                 .map_err(|_| anyhow!("IB session lost during backfill"))?;
@@ -485,7 +440,11 @@ impl BarSource for IbBarSource {
                 "ib-realtime"
             }
             .into(),
-            detail: "paper; one-minute TRADES".into(),
+            detail: match self.config.account_mode {
+                IbAccountMode::Paper => "paper; one-minute TRADES",
+                IbAccountMode::Live => "live; one-minute TRADES",
+            }
+            .into(),
         }
     }
 }
@@ -495,44 +454,31 @@ mod tests {
     use super::*;
     use std::sync::Mutex as StdMutex;
 
-    fn input(start_minute: i64, close: f64) -> historical::Bar {
-        historical::Bar {
-            date: BarTimestamp::DateTime(
-                OffsetDateTime::from_unix_timestamp(start_minute * 60).unwrap(),
-            ),
-            open: 123.1,
-            high: 124.0,
-            low: 122.88,
-            close,
-            volume: 10.125,
-            wap: 123.7,
-            count: 3,
+    fn input(start_minute: i64, close: &str) -> MinuteBar {
+        MinuteBar {
+            instrument: "SPY.ARCA".into(),
+            ts_ns: (start_minute + 1) * MINUTE,
+            open: "123.1".into(),
+            high: "124".into(),
+            low: "122.88".into(),
+            close: close.into(),
+            volume: "10.125".into(),
         }
     }
     fn bar(start: i64) -> Bar {
-        closed("SPY.ARCA", input(start, 123.98)).unwrap()
+        collector_bar(input(start, "123.98"))
     }
     #[test]
     fn updates_finalize_once_after_snapshot_end_in_decimal() {
         let mut current = None;
-        let id = "SPY.ARCA";
-        let msg = |t, v| HistoricalBarUpdate::Update(input(t, v));
+        let msg = |t, v| StockMinuteUpdate::Update(input(t, v));
+        assert_eq!(market_update(&mut current, msg(0, "123.1")).unwrap(), None);
         assert_eq!(
-            market_update(id, &mut current, msg(0, 123.1)).unwrap(),
+            market_update(&mut current, StockMinuteUpdate::SnapshotEnd).unwrap(),
             None
         );
-        let marker = HistoricalBarUpdate::End {
-            start: OffsetDateTime::UNIX_EPOCH,
-            end: OffsetDateTime::UNIX_EPOCH,
-        };
-        assert_eq!(market_update(id, &mut current, marker).unwrap(), None);
-        assert_eq!(
-            market_update(id, &mut current, msg(0, 123.98)).unwrap(),
-            None
-        );
-        let complete = market_update(id, &mut current, msg(1, 124.0))
-            .unwrap()
-            .unwrap();
+        assert_eq!(market_update(&mut current, msg(0, "123.98")).unwrap(), None);
+        let complete = market_update(&mut current, msg(1, "124")).unwrap().unwrap();
         assert_eq!(complete, bar(0));
         assert_eq!(
             (
@@ -542,8 +488,7 @@ mod tests {
             ),
             (MINUTE, "123.98", "10.125")
         );
-        assert!(market_update(id, &mut current, msg(0, 123.98)).is_err());
-        assert!(decimal_text(f64::NAN).is_err());
+        assert!(market_update(&mut current, msg(0, "123.98")).is_err());
     }
 
     #[derive(Default)]
@@ -589,13 +534,12 @@ mod tests {
         conflict.close = "0.01".into();
         assert!(insert_bar(&mut batch, conflict, durable, end).is_err());
     }
-    fn notice(code: i32, text: &str) -> ibapi::Error {
-        ibapi::Error::Notice(ibapi::Notice {
+    fn notice(code: i32, pacing: bool) -> StockMinuteError {
+        StockMinuteError::Notice {
             code,
-            message: text.into(),
-            error_time: None,
-            advanced_order_reject_json: String::new(),
-        })
+            pacing,
+            no_data: false,
+        }
     }
     #[tokio::test(start_paused = true)]
     async fn pacing_retries_back_off_across_instruments_and_cap_attempts() {
@@ -606,7 +550,7 @@ mod tests {
             let mut calls = times.lock().unwrap();
             calls.push(started.elapsed().as_secs());
             std::future::ready(if calls.len() <= 2 {
-                Err(notice(162, "Historical pacing violation"))
+                Err(notice(162, true))
             } else {
                 Ok(7)
             })
@@ -615,18 +559,16 @@ mod tests {
         assert_eq!(*times.lock().unwrap(), vec![0, 16, 48]);
         let sibling = pacer.clone();
         assert!(
-            paced(&sibling, || async {
-                Err::<(), _>(notice(354, "market data not subscribed"))
-            })
-            .await
-            .is_err()
+            paced(&sibling, || async { Err::<(), _>(notice(354, false)) })
+                .await
+                .is_err()
         );
         assert_eq!(started.elapsed().as_secs(), 64);
         let mut attempts = 0;
         assert!(
             paced(&pacer, || {
                 attempts += 1;
-                std::future::ready(Err::<(), _>(notice(420, "pacing")))
+                std::future::ready(Err::<(), _>(notice(420, true)))
             })
             .await
             .is_err()

@@ -8,7 +8,14 @@ use crate::market::{
 use finance_market_protocol::U64Text;
 use ibapi::contracts::{Contract, ContractDetails, OptionRight, SecurityType};
 use ibapi::replay::{MarketReplay, MarketWrite, ReplayHistoricalBar};
-use std::{collections::VecDeque, sync::Mutex};
+use std::{
+    collections::VecDeque,
+    path::Path,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use time::macros::datetime;
 
 struct ReplayTransport(Mutex<VecDeque<PaperPeer>>);
@@ -22,6 +29,14 @@ impl Transport for ReplayTransport {
 }
 
 fn manager<const N: usize>() -> (ConnectionManager<ReplayTransport>, [MarketReplay; N]) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config");
+    let config = IbConfig::from_layers(&dir, "cloudbox", |_| None).unwrap();
+    manager_with_config(config)
+}
+
+fn manager_with_config<const N: usize>(
+    config: IbConfig,
+) -> (ConnectionManager<ReplayTransport>, [MarketReplay; N]) {
     let mut peers = VecDeque::new();
     let replays = std::array::from_fn(|_| {
         let (replay, client) =
@@ -30,12 +45,131 @@ fn manager<const N: usize>() -> (ConnectionManager<ReplayTransport>, [MarketRepl
         peers.push_back(PaperPeer::new(client, notices));
         replay
     });
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config");
-    let config = IbConfig::from_layers(&dir, "cloudbox", |_| None).unwrap();
     (
         ConnectionManager::new(config, ReplayTransport(Mutex::new(peers))).unwrap(),
         replays,
     )
+}
+
+// In-memory account frames use a zero-filled synthetic body and serial suffix.
+const LIVE_ALLOWED: &str = "U000000123";
+const LIVE_EXTRA: &str = "U000000789";
+const PAPER_EXTRA: &str = "DU000000456";
+
+fn configured_manager(
+    mode: &'static str,
+    account: &'static str,
+) -> (ConnectionManager<ReplayTransport>, [MarketReplay; 1]) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config");
+    let config = IbConfig::from_layers(&dir, "cloudbox", |name| match name {
+        "IB_ACCOUNT_MODE" => Some(mode.into()),
+        "IB_ALLOWED_ACCOUNT" => Some(account.into()),
+        _ => None,
+    })
+    .unwrap();
+    manager_with_config(config)
+}
+
+#[tokio::test(start_paused = true)]
+async fn pinned_account_replay_never_requests_or_reports_extra_accounts() {
+    // The fixture observes every SDK write, so any account-scoped query or
+    // subscription would either appear here or fail the replay decoder.
+    for (mode, allowed, other, masked) in [
+        ("live", LIVE_ALLOWED, LIVE_EXTRA, "U***123"),
+        ("paper", PAPER_EXTRA, LIVE_ALLOWED, "DU***456"),
+    ] {
+        let (manager, [replay]) = configured_manager(mode, allowed);
+        let delivered = format!("{other},{allowed}");
+        let (result, ()) = tokio::join!(manager.probe(), async {
+            answer_accounts(&replay, &delivered).await;
+            replay.wait_for_writes(2).await;
+            replay.server_time(1000).await.unwrap();
+        });
+        assert_eq!(result.unwrap(), (1000, vec![masked.to_owned()]));
+        assert_eq!(
+            replay.writes(),
+            [MarketWrite::Accounts, MarketWrite::ServerTime]
+        );
+        assert!(replay.is_closed());
+    }
+
+    let (manager, [replay]) = configured_manager("live", LIVE_ALLOWED);
+    let delivered = format!("{LIVE_EXTRA},{PAPER_EXTRA},{LIVE_ALLOWED}");
+    let (result, ()) = tokio::join!(
+        manager.open_verified_market(),
+        answer_accounts(&replay, &delivered)
+    );
+    result.unwrap().close().await;
+    assert_eq!(
+        replay.writes(),
+        [MarketWrite::Accounts, MarketWrite::SelectType(Some(3))]
+    );
+    assert!(replay.is_closed());
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_replay_rejects_missing_empty_and_wrong_category_managed_accounts() {
+    for accounts in [LIVE_EXTRA, "", PAPER_EXTRA] {
+        let (manager, [replay]) = configured_manager("live", LIVE_ALLOWED);
+        let (result, ()) = tokio::join!(manager.probe(), answer_accounts(&replay, accounts));
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::UnsafeAccount));
+        assert_eq!(
+            error.to_string(),
+            "IB_MANAGED_ACCOUNT_REJECTED: managed account verification failed"
+        );
+        assert_eq!(replay.writes(), [MarketWrite::Accounts]);
+        assert!(replay.is_closed());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn verified_live_market_stops_when_gateway_reports_writable_api() {
+    let (manager, [replay]) = configured_manager("live", LIVE_ALLOWED);
+    let (result, ()) = tokio::join!(
+        manager.open_verified_market(),
+        answer_accounts(&replay, LIVE_ALLOWED)
+    );
+    let market = result.unwrap();
+    replay.read_only_config(Some(false)).await.unwrap();
+    let error = timeout(Duration::from_secs(1), market.disconnected())
+        .await
+        .unwrap();
+    assert_eq!(error, MarketError::WritableApi);
+    assert_eq!(
+        market
+            .confirm(&ContractQuery::Option { con_id: 91001 })
+            .await
+            .unwrap_err(),
+        MarketError::WritableApi
+    );
+    market.close().await;
+    assert_eq!(
+        replay.writes(),
+        [MarketWrite::Accounts, MarketWrite::SelectType(Some(3))]
+    );
+    assert!(replay.is_closed());
+}
+
+#[test]
+fn sdk_diagnostics_never_include_broker_notice_text() {
+    let private_text = format!("{LIVE_ALLOWED} synthetic-user synthetic-password");
+    let expected = [
+        (1100, "gateway disconnected: IB connectivity notice 1100"),
+        (500, "gateway: IB notice 500"),
+    ];
+    for (code, message) in expected {
+        let error = Error::from_sdk(ibapi::Error::Notice(ibapi::Notice {
+            code,
+            message: private_text.clone(),
+            error_time: None,
+            advanced_order_reject_json: private_text.clone(),
+        }));
+        assert_eq!(error.to_string(), message);
+        assert!(!format!("{error:?}").contains(LIVE_ALLOWED));
+        assert!(!format!("{error:?}").contains("synthetic-user"));
+        assert!(!format!("{error:?}").contains("synthetic-password"));
+    }
 }
 
 async fn answer_accounts(replay: &MarketReplay, accounts: &str) {
@@ -329,6 +463,7 @@ async fn initial_connect_failure_or_timeout_is_classified_without_a_peer() {
         Silent,
         InvalidConfiguration,
         UnsafeAccount,
+        WritableApi,
     }
 
     #[async_trait]
@@ -341,6 +476,7 @@ async fn initial_connect_failure_or_timeout_is_classified_without_a_peer() {
                 Self::Silent => std::future::pending().await,
                 Self::InvalidConfiguration => Err(Error::Config("synthetic invalid setup".into())),
                 Self::UnsafeAccount => Err(Error::UnsafeAccount),
+                Self::WritableApi => Err(Error::from_sdk(ibapi::Error::WritableApi)),
             }
         }
     }
@@ -366,6 +502,11 @@ async fn initial_connect_failure_or_timeout_is_classified_without_a_peer() {
             InitialFault::UnsafeAccount,
             MarketError::UnsafeAccount,
             MarketError::UnsafeAccount,
+        ),
+        (
+            InitialFault::WritableApi,
+            MarketError::WritableApi,
+            MarketError::WritableApi,
         ),
     ] {
         let manager = ConnectionManager::new(fixture.config.clone(), fault).unwrap();
@@ -445,6 +586,82 @@ async fn connection_probe_closes_after_heartbeat_loss_or_either_deadline() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn connection_probe_rejects_writable_api_reported_during_teardown_after_heartbeat() {
+    #[derive(Clone)]
+    struct ClosingReplay {
+        peer: Arc<PaperPeer>,
+        replay: Arc<MarketReplay>,
+        heartbeat_succeeded: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl Session for ClosingReplay {
+        async fn accounts(&self) -> Result<Vec<String>> {
+            self.peer.accounts().await
+        }
+
+        async fn server_time(&self) -> Result<i64> {
+            let time = self.peer.server_time().await?;
+            self.heartbeat_succeeded.store(true, Ordering::Relaxed);
+            Ok(time)
+        }
+
+        async fn close(&self) {
+            assert!(self.heartbeat_succeeded.load(Ordering::Relaxed));
+            assert!(!self.peer.writable_api_detected());
+            // Hold teardown at the point where the accepted heartbeat and a
+            // final configuration response can cross on different tasks.
+            self.replay.read_only_config(Some(false)).await.unwrap();
+            assert!(matches!(self.peer.disconnected().await, Error::WritableApi));
+            self.peer.close().await;
+        }
+
+        fn writable_api_detected(&self) -> bool {
+            self.peer.writable_api_detected()
+        }
+    }
+
+    #[async_trait]
+    impl Transport for ClosingReplay {
+        type S = Self;
+
+        async fn connect(&self, _: &str, _: i32) -> Result<Self::S> {
+            Ok(self.clone())
+        }
+    }
+
+    let (replay, client) =
+        MarketReplay::open_with_builder(IbTransport::paper_client_builder()).unwrap();
+    let notices = client.notice_stream().unwrap();
+    let replay = Arc::new(replay);
+    let (fixture, []) = manager();
+    let manager = ConnectionManager::new(
+        fixture.config,
+        ClosingReplay {
+            peer: Arc::new(PaperPeer::new(client, notices)),
+            replay: replay.clone(),
+            heartbeat_succeeded: Arc::new(AtomicBool::new(false)),
+        },
+    )
+    .unwrap();
+    let (result, ()) = timeout(Duration::from_secs(1), async {
+        tokio::join!(manager.probe(), async {
+            answer_accounts(&replay, "DU-SYNTH").await;
+            replay.wait_for_writes(2).await;
+            replay.server_time(1000).await.unwrap();
+        })
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(Error::WritableApi)));
+    assert!(replay.is_closed());
+    assert_eq!(
+        replay.writes(),
+        [MarketWrite::Accounts, MarketWrite::ServerTime]
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn buffered_heartbeat_cannot_validate_a_closed_peer() {
     let (manager, [replay, healthy]) = manager();
     let (session, ()) = tokio::join!(
@@ -475,6 +692,6 @@ async fn buffered_heartbeat_cannot_validate_a_closed_peer() {
         healthy.wait_for_writes(2).await;
         healthy.server_time(1000).await.unwrap();
     });
-    assert_eq!(result.unwrap(), (1000, vec![String::from("DU-SYNTH")]));
+    assert_eq!(result.unwrap(), (1000, vec![String::from("DU***NTH")]));
     assert!(healthy.is_closed());
 }

@@ -33,6 +33,8 @@ pub enum MarketWrite {
     ServerTime,
     /// Start the API during a scripted reconnect.
     StartApi(Option<i32>),
+    /// Read the gateway configuration while establishing a private session.
+    ReadConfig(Option<i32>),
     /// Session-level preference.
     SelectType(Option<i32>),
     /// Contract confirmation for the assigned request ID.
@@ -159,6 +161,56 @@ pub struct MarketReplay {
 }
 
 impl MarketReplay {
+    /// Exercise the initial SDK handshake and configuration query with
+    /// synthetic responses. An absent version-219 setting is represented by None.
+    pub async fn private_handshake(read_only: Option<bool>) -> Result<Vec<MarketWrite>, Error> {
+        let stream = ReplayStream::default();
+        {
+            let mut frames = stream.frames.lock().unwrap();
+            frames
+                .inbound
+                .push_back(Ok(format!("{}\0{}\0", server_versions::CONFIG, "20000101 00:00:00 UTC").into_bytes()));
+            frames.inbound.extend([
+                Ok(replay_frame(IncomingMessages::NextValidId, proto::NextValidId { order_id: Some(1) })),
+                Ok(replay_frame(
+                    IncomingMessages::ManagedAccounts,
+                    proto::ManagedAccounts {
+                        accounts_list: Some("DU-SYNTH".into()),
+                    },
+                )),
+                Ok(replay_frame(IncomingMessages::ConfigResponse, config_response(Some(0), read_only))),
+            ]);
+        }
+        let mut connection = AsyncConnection::replay(stream.clone(), 91, 0);
+        connection.session_policy.private = true;
+        connection.establish_connection().await?;
+        let frames = stream.frames.lock().unwrap();
+        Ok(frames.outbound.iter().map(|frame| decode_write(frame)).collect())
+    }
+
+    /// Deliver an unsolicited synthetic configuration update.
+    pub async fn read_only_config(&self, read_only: Option<bool>) -> Result<(), Error> {
+        self.inject(IncomingMessages::ConfigResponse, config_response(None, read_only)).await
+    }
+
+    /// Check the wire guard against header-only synthetic trading frames.
+    /// This replay uses memory IO and never constructs a trading payload.
+    pub async fn check_trading_header_guard(&self) -> Result<(), Error> {
+        for kind in [
+            OutgoingMessages::PlaceOrder,
+            OutgoingMessages::CancelOrder,
+            OutgoingMessages::RequestGlobalCancel,
+        ] {
+            let header = encode_protobuf_message(kind as i32, &[]);
+            match self.bus.connection.write_message(&header).await {
+                Err(Error::InvalidArgument(code)) if code == "IB_PRIVATE_REQUEST_REJECTED" => {}
+                Err(error) => return Err(error),
+                Ok(()) => return Err(Error::Simple(format!("private session accepted header {kind:?}"))),
+            }
+        }
+        Ok(())
+    }
+
     /// Create a synthetic post-handshake client. This neither opens a socket nor records frames to disk.
     pub fn open() -> Result<(Self, Client), Error> {
         Self::open_mode(ReplayStream::default(), Client::builder())
@@ -187,7 +239,8 @@ impl MarketReplay {
             ..Default::default()
         };
         let mut connection = AsyncConnection::replay(stream.clone(), metadata.client_id, metadata.server_version);
-        connection.terminal_notice = builder.terminal_notice;
+        connection.session_policy.terminal_notice = builder.terminal_notice;
+        connection.session_policy.private = builder.private_session;
         let bus = Arc::new(AsyncTcpMessageBus::new(connection)?);
         if stream.dispatcher.is_some() {
             bus.clone().process_messages(builder.auto_reconnect_enabled())?;
@@ -575,7 +628,7 @@ impl MarketReplay {
     }
 
     async fn inject(&self, kind: IncomingMessages, message: impl Message) -> Result<(), Error> {
-        let body = encode_protobuf_message(kind as i32, &message.encode_to_vec());
+        let body = replay_frame(kind, message);
         self.stream.frames.lock().unwrap().inbound.push_back(Ok(body));
         if let Some(signals) = &self.stream.dispatcher {
             signals.inbound_ready.notify_one();
@@ -586,12 +639,31 @@ impl MarketReplay {
     }
 }
 
+fn replay_frame(kind: IncomingMessages, message: impl Message) -> Vec<u8> {
+    encode_protobuf_message(kind as i32, &message.encode_to_vec())
+}
+
+fn config_response(req_id: Option<i32>, read_only_api: Option<bool>) -> proto::ConfigResponse {
+    proto::ConfigResponse {
+        req_id,
+        api: Some(proto::ApiConfig {
+            settings: Some(proto::ApiSettingsConfig {
+                read_only_api,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
 fn decode_write(frame: &[u8]) -> MarketWrite {
     let length = u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize;
     assert_eq!(length, frame.len() - 4);
     let kind = i32::from_be_bytes(frame[4..8].try_into().unwrap()) - PROTOBUF_MSG_ID;
     let body = &frame[8..];
     const START_API: i32 = OutgoingMessages::StartApi as i32;
+    const READ_CONFIG: i32 = OutgoingMessages::ReqConfig as i32;
     const ACCOUNTS: i32 = OutgoingMessages::RequestManagedAccounts as i32;
     const SERVER_TIME: i32 = OutgoingMessages::RequestCurrentTime as i32;
     const SELECT_TYPE: i32 = OutgoingMessages::RequestMarketDataType as i32;
@@ -608,6 +680,7 @@ fn decode_write(frame: &[u8]) -> MarketWrite {
         ACCOUNTS => MarketWrite::Accounts,
         SERVER_TIME => MarketWrite::ServerTime,
         START_API => MarketWrite::StartApi(proto::StartApiRequest::decode(body).unwrap().client_id),
+        READ_CONFIG => MarketWrite::ReadConfig(proto::ConfigRequest::decode(body).unwrap().req_id),
         SELECT_TYPE => MarketWrite::SelectType(proto::MarketDataTypeRequest::decode(body).unwrap().market_data_type),
         CONFIRM => {
             let request = proto::ContractDataRequest::decode(body).unwrap();

@@ -1,6 +1,10 @@
-//! Bounded historical stock minutes and option tick pages via read-only paper sessions.
+//! Bounded historical stock minutes and option tick pages via read-only sessions.
 pub mod option_ticks;
 mod pacing;
+mod stock_minutes;
+pub use stock_minutes::{
+    StockMinuteContract, StockMinuteError, StockMinuteStream, StockMinuteUpdate,
+};
 
 use crate::{ConnectionManager, Error, IbTransport, PaperPeer, Result, Session, Transport};
 use async_trait::async_trait;
@@ -110,7 +114,7 @@ pub struct OptionMinuteBar {
 }
 
 impl ConnectionManager<IbTransport> {
-    /// The probe client role is reserved for short, read-only paper requests.
+    /// The probe client role is reserved for short, read-only requests.
     pub async fn historical_minute(
         &self,
         request: MinuteRequest,
@@ -143,8 +147,10 @@ impl<T: Transport> ConnectionManager<T> {
             }
         }
         .await;
-        paper.close().await;
-        pacing.finish()?;
+        let closed = crate::close_read_only(paper.as_ref()).await;
+        let pacing_recorded = pacing.finish();
+        closed?;
+        pacing_recorded?;
         closed_bars(&request, raw_bars?)
     }
 }
@@ -204,7 +210,7 @@ pub(crate) fn read_bars(
             "historical-minute notice {}",
             notice.code
         ))),
-        Err(error) => Err(Error::Gateway(format!("historical-minute: {error}"))),
+        Err(error) => Err(Error::from_sdk(error)),
     }
 }
 
@@ -456,6 +462,7 @@ mod tests {
         account: &'static str,
         sent: Arc<AtomicUsize>,
         closed: Arc<AtomicUsize>,
+        writable_during_close: bool,
     }
 
     #[async_trait]
@@ -481,6 +488,10 @@ mod tests {
         async fn close(&self) {
             self.closed.fetch_add(1, Ordering::SeqCst);
         }
+
+        fn writable_api_detected(&self) -> bool {
+            self.writable_during_close && self.closed.load(Ordering::SeqCst) > 0
+        }
     }
 
     #[async_trait]
@@ -502,6 +513,7 @@ mod tests {
             account: "U-SYNTHETIC",
             sent: sent.clone(),
             closed: closed.clone(),
+            writable_during_close: false,
         };
         let manager = ConnectionManager::new(config.clone(), mock.clone()).unwrap();
         assert!(matches!(
@@ -529,5 +541,25 @@ mod tests {
         assert_eq!(bars[0].instrument, "AAPL.XNAS");
         assert_eq!(sent.load(Ordering::SeqCst), 1);
         assert_eq!(closed.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn history_discards_buffered_bars_when_shutdown_reports_writable_api() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config");
+        let config = IbConfig::from_layers(&config_dir, "cloudbox", |_| None).unwrap();
+        let mock = MockSession {
+            account: "DU-SYNTHETIC",
+            sent: Arc::default(),
+            closed: Arc::default(),
+            writable_during_close: true,
+        };
+        let manager = ConnectionManager::new(config, mock.clone()).unwrap();
+        let result = manager
+            .fetch_paper_minute(request("SPY"), root.path())
+            .await;
+        assert!(matches!(result, Err(Error::WritableApi)));
+        assert_eq!(mock.sent.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.closed.load(Ordering::SeqCst), 1);
     }
 }

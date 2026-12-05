@@ -345,7 +345,7 @@ pub fn parse_connection_time(connection_time: &str) -> Result<(Option<OffsetDate
     let parts: Vec<&str> = connection_time.split(' ').collect();
 
     if parts.len() < 3 {
-        error!("Invalid connection time format: {connection_time}");
+        error!("Invalid connection time format");
         return Ok((None, None));
     }
 
@@ -372,7 +372,7 @@ pub fn parse_connection_time(connection_time: &str) -> Result<(Option<OffsetDate
             }
         },
         Err(err) => {
-            log::warn!("Could not parse connection time from {date_str}: {err}");
+            log::warn!("Could not parse connection time: {err}");
             Ok((None, Some(timezone)))
         }
     }
@@ -386,25 +386,30 @@ pub fn parse_connection_time(connection_time: &str) -> Result<(Option<OffsetDate
 /// text branch is unreachable through production decoders (WSH metadata/
 /// event-data come through it via tests; any TWS-emitted text frame falls
 /// through to the dispatcher catch-all and is skip-classified).
-pub fn parse_raw_message(data: &[u8]) -> (ResponseMessage, Option<String>) {
-    let msg_id = i32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+pub fn parse_raw_message(data: &[u8], trace_wire: bool) -> Result<(ResponseMessage, Option<String>), Error> {
+    let header = data.first_chunk::<4>().ok_or_else(|| Error::Simple("truncated IB frame".into()))?;
+    let msg_id = i32::from_be_bytes(*header);
 
     if msg_id > PROTOBUF_MSG_ID {
         let real_type = msg_id - PROTOBUF_MSG_ID;
         debug!("<- protobuf msg_id={real_type}");
-        let message = ResponseMessage::from_protobuf(real_type, data[4..].to_vec());
-        (message, None)
+        let mut message = ResponseMessage::from_protobuf(real_type, data[4..].to_vec());
+        message.hide_payload = !trace_wire;
+        Ok((message, None))
     } else {
         // Binary message ID, NUL-delimited text payload.
         let raw_string = String::from_utf8_lossy(&data[4..]).into_owned();
-        debug!("<- {raw_string:?}");
+        if trace_wire {
+            debug!("<- {raw_string:?}");
+        }
         let mut fields = vec![msg_id.to_string()];
         fields.extend(raw_string.split_terminator('\0').map(|s| s.to_string()));
         let message = ResponseMessage {
             i: 0,
             fields,
             raw_bytes: None,
+            hide_payload: !trace_wire,
         };
-        (message, Some(raw_string))
+        Ok((message, trace_wire.then_some(raw_string)))
     }
 }

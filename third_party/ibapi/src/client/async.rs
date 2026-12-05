@@ -104,11 +104,11 @@ impl Client {
         client_id: i32,
         tcp_no_delay: bool,
         auto_reconnect: bool,
-        terminal_notice: Option<fn(i32) -> bool>,
+        session_policy: crate::connection::r#async::SessionPolicy,
         startup_callback: Option<Arc<dyn Fn(StartupMessage) + Send + Sync>>,
         notice_sender: broadcast::Sender<Notice>,
     ) -> Result<Client, Error> {
-        let connection = AsyncConnection::with_pieces(address, client_id, tcp_no_delay, terminal_notice, startup_callback, notice_sender).await?;
+        let connection = AsyncConnection::with_pieces(address, client_id, tcp_no_delay, session_policy, startup_callback, notice_sender).await?;
         let connection_metadata = connection.connection_metadata().await;
 
         let message_bus = Arc::new(AsyncTcpMessageBus::new(connection)?);
@@ -175,6 +175,11 @@ impl Client {
     /// ```
     pub fn is_connected(&self) -> bool {
         self.message_bus.is_connected()
+    }
+
+    /// Whether a configuration response explicitly reported a writable API.
+    pub fn writable_api_detected(&self) -> bool {
+        self.message_bus.writable_api_detected()
     }
 
     /// Cleanly shuts down the message bus.

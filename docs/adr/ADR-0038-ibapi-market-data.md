@@ -4,7 +4,7 @@
 
 日期：2026-11-27
 
-适用范围：finance Rust workspace 的 IBKR paper 行情接入
+适用范围：finance Rust workspace 的 IBKR 只读行情接入
 
 关联：[issue #38](https://github.com/viramoon/finance/issues/38)
 
@@ -50,4 +50,10 @@ F9e 实时观察测试用固定输入生成合成行情回调。测试调用触�
 
 ## 后续工作
 
-升级 SDK 时优先使用包含这些修复的上游版本。移除本地补丁前，运行同一套内存回归，核对顶档实际回调、顶档和深度数量、深度队列溢出后的清簿语义、历史逐笔大小与完整页、取消写入结果、重连期间关闭和 paper 会话边界。
+升级 SDK 时优先使用包含这些修复的上游版本。移除本地补丁前，运行同一套内存回归，核对顶档实际回调、顶档和深度数量、深度队列溢出后的清簿语义、历史逐笔大小与完整页、取消写入结果、重连期间关闭和 IBKR 只读会话边界。
+
+## L1a 的模式校验与私有会话
+
+finance 将账户核验规则按模式应用于每次物理连接。paper 默认兼容原有纸账户验证，live 要求单个白名单账户。运行时关闭 finance 私有会话的 SDK 原始报文记录，日志只使用脱敏或固定字段。SDK 泛用接口的其余调用方继续使用原有设置。
+
+在支持配置查询的协议版本上（服务器版本 219 起），finance 私有会话发送 `ReqConfig`，从 `ConfigResponse` 读取 `api.settings.read_only_api`。显式非只读状态使会话失败。连接探针和权限探针在等待 SDK 分发任务退出后复查记录的状态，对关闭期间检测到的可写 API 同样报告失败。旧协议或没有返回该字段时，只读由 fertile 强制并核验 Gateway 的 `ReadOnlyApi=yes`。SDK 标识符限于 `finance-ib` 内部白名单文件，对外数据类型和错误在适配边界转换。账户模式、服务边界和探针兼容约定见接入文档。[issue #89](https://github.com/viramoon/finance/issues/89) · [IBKR 只读接入](../integrations/ib.md)

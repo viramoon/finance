@@ -1,5 +1,6 @@
 bind: 127.0.0.1:8082
 source: ib
+# 账户模式由共享 ib 配置与 IB_ACCOUNT_MODE 决定，live 必须设置 IB_ALLOWED_ACCOUNT。
 instruments: [SPY.ARCA]
 bar_spec: 1-MINUTE-LAST
 max_age_seconds: 180

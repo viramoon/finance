@@ -8,7 +8,9 @@ profile: cloudbox # FERTILE_PROFILE 选择 cloudbox 或 stable
 environment:
   FERTILE_PROFILE: cloudbox # 部署环境，与运行模式独立
   FERTILE_DATA_ROOT: /home/box/fertile/data # 配置默认，实际从配置读取
-  IB_GATEWAY_ADDRESS: "127.0.0.1:4002"
+  IB_ACCOUNT_MODE: paper # live 显式启用，只读且必须配置单账户白名单
+  IB_ALLOWED_ACCOUNT: null # 实际值由 fertile 从 secrets 注入
+  IB_GATEWAY_ADDRESS: null # 缺省端点见 dependencies.ib_gateway
 paths:
   root: /home/box/fertile # 配置默认
   catalog: /home/box/fertile/data/catalog
@@ -25,7 +27,13 @@ dependencies:
     host: 127.0.0.1
     client_ids: {probe: 91, collector: 92, trader: 93}
     paper_port: 4002
-    account: paper
+    live_port: 4001
+    account_mode_env: IB_ACCOUNT_MODE
+    allowed_account_env: IB_ALLOWED_ACCOUNT
+    read_only_setting: ReadOnlyApi=yes
+    secret_file: secrets/ibkr.env # 0600，由 fertile 加载，含 IBKR_USERNAME / IBKR_PASSWORD
+    paper_legacy_secret_file: secrets/ibkr-paper.env
+    secret_template: config/ibkr.env.example
   parquet_catalog:
     path_from: config.paths.catalog
   node_state:
@@ -175,7 +183,7 @@ processes:
         sma_license_proof: sma_replay_license
       local_state_paths: 数据根以下的目录和文件禁止使用符号链接
       binance_profile_env: FINANCE_BINANCE_CONFIG # 默认 config/binance/<profile>.yaml
-      ibkr_read_source: 内存中的获准 paper 行情所有者，通过 router_with_market_reads 接入
+      ibkr_read_source: 内存中的获准 IBKR 只读行情所有者，通过 router_with_market_reads 接入
       ibkr_without_source: 503 market_read_source_unavailable # REST 查询
       option_flow_stream:
         version: "1.0"
@@ -194,8 +202,8 @@ processes:
       default_response: '200 state=disabled'
       access: web 管理员转发，finance 仅向受信内网提供
       owner_input: finance_collector::line_budget::SubscriptionDemandHandle # 深度确认和订阅在请求时隙读取最新 focus
-      owner_config: api.subscription_owner # 缺省关闭。配置时使用独占 paper client ID
-      owner_session: 同一 API 进程内的 paper 只读行情会话，随 API 停止
+      owner_config: api.subscription_owner # 缺省关闭。配置时使用独占 IBKR client ID
+      owner_session: 同一 API 进程内的 IBKR 只读行情会话，随 API 停止
       storage: memory_only
       documentation: docs/api.md#行情订阅需求
     health:
@@ -205,11 +213,18 @@ processes:
       ready: 数据根目录可读；不代表交易 ready
     restart_policy: 由 fertile deploy/ 的守护配置决定
 batch_jobs:
+  - name: ib-connection-probe
+    command: finance-ib probe
+    working_directory: finance
+    dependencies: [ib_gateway]
+    opt_in_env: IB_LIVE_TEST
+    client_id_from: ib.probe_client_id
+    output: 脱敏 JSON 到标准输出，账户字段为 managed_accounts
   - name: ib-market-entitlements
     command: bash scripts/check-ib-entitlements.sh
     working_directory: finance
     dependencies: [ib_gateway]
-    account: paper
+    account_mode_from: dependencies.ib_gateway
     opt_in_env: IB_LIVE_TEST
     client_id_from: ib.probe_client_id
     output: 脱敏 JSON 到标准输出
@@ -225,7 +240,7 @@ batch_jobs:
     data_root: --data-root 或 FERTILE_DATA_ROOT，显式绝对路径且在 Git 工作树之外
     output: "${FERTILE_DATA_ROOT}/catalog/historical"
     state: "${FERTILE_DATA_ROOT}/finance-state/historical"
-    ibkr: 使用 paper 只读 Gateway 和 probe client ID
+    ibkr: 使用按模式核验的只读 Gateway 和 probe client ID
     binance_enabled_by_default: false
 offline_research:
   factor_evaluation: fertile_finance.factor_evaluation.evaluate_factor
@@ -240,7 +255,7 @@ option_exposure:
   documentation: docs/option-exposure.md
 option_flow:
   invocation: in_process_rust_library
-  account: paper_read_only
+  account_mode_from: dependencies.ib_gateway
   live: finance_collector::option_flow::LiveOptionFlow
   historical: finance_collector::option_flow::OptionHistoryIngress
   activation: 共享行情接入方显式提供产品许可与历史查询时窗
@@ -252,14 +267,14 @@ option_flow:
 ib_line_budget:
   invocation: in_process_rust_library
   runner: finance_collector::line_budget::LineScheduler::run_paper
-  account: paper_read_only
+  account_mode_from: dependencies.ib_gateway
   l1_defaults: {account: 100, stock: 9, hot_options: 16, rotating_options: 45, reserve: 30}
   depth_defaults: {pinned: 2, page_focus: 1}
   coverage: memory_only
   documentation: docs/integrations/ib-line-budget.md
 nasdaq_totalview:
   invocation: in_process_rust_library
-  account: paper_read_only
+  account_mode_from: dependencies.ib_gateway
   activation: 由共享行情所有者接入，启用前核对综合股票 L1、TotalView-OpenView 和 EDS
   concurrent_depth: {pinned: 2, page_focus: 1}
   output: private_session_display
@@ -268,7 +283,7 @@ nasdaq_totalview:
 library_interfaces:
   option_history:
     entry: finance_collector::option_history
-    ibkr: f9a_verified_paper_market
+    ibkr: f9a_verified_read_only_market
     pacing_state: finance-state/historical # 与 F11 共用数据根
     databento_opra: disabled_without_estimate_config
     databento_network: false

@@ -36,8 +36,10 @@ enum Fault {
     Cancel,
     CancelOnly(CancelOutcome),
     ConfirmTimeout,
+    ConfirmWritableApi,
     SubscribeTimeout,
     SubscribeReportedTimeout,
+    SubscribeWritableApi,
     ActiveDisconnect(CancelOutcome),
     ReadError(MarketError, CancelOutcome),
 }
@@ -46,6 +48,7 @@ enum Fault {
 enum CancelOutcome {
     Success,
     Disconnected,
+    WritableApi,
     Transport,
     Timeout,
 }
@@ -79,8 +82,12 @@ impl MarketDataSource for SyntheticSource {
                 symbol,
                 primary_exchange,
             } => {
-                if self.fault == Fault::ConfirmTimeout && symbol == "QQQ" {
-                    return pending().await;
+                if symbol == "QQQ" {
+                    match self.fault {
+                        Fault::ConfirmTimeout => return pending().await,
+                        Fault::ConfirmWritableApi => return Err(MarketError::WritableApi),
+                        _ => {}
+                    }
                 }
                 (
                     symbol.clone(),
@@ -128,6 +135,7 @@ impl MarketDataSource for SyntheticSource {
             match self.fault {
                 Fault::SubscribeTimeout => return pending().await,
                 Fault::SubscribeReportedTimeout => return Err(MarketError::Timeout),
+                Fault::SubscribeWritableApi => return Err(MarketError::WritableApi),
                 _ => {}
             }
         }
@@ -237,6 +245,7 @@ impl MarketSubscription for SyntheticLine {
         };
         match outcome {
             CancelOutcome::Disconnected => return Err(MarketError::Disconnected),
+            CancelOutcome::WritableApi => return Err(MarketError::WritableApi),
             CancelOutcome::Transport => return Err(MarketError::Transport),
             CancelOutcome::Timeout => return pending().await,
             CancelOutcome::Success => {}
@@ -520,6 +529,87 @@ async fn uncertain_subscribe_or_failed_cancel_stops_opening_lines() {
         assert_eq!(source.confirmed.lock().unwrap().len(), 1);
         assert_eq!(source.cancellations.load(Ordering::SeqCst), cancellations);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn writable_api_stops_entitlement_sweep_in_every_request_phase() {
+    for (fault, cancellations) in [
+        (Fault::ConfirmWritableApi, 0),
+        (Fault::SubscribeWritableApi, 0),
+        (
+            Fault::ReadError(MarketError::WritableApi, CancelOutcome::Success),
+            1,
+        ),
+        (
+            Fault::ReadError(MarketError::WritableApi, CancelOutcome::Disconnected),
+            1,
+        ),
+        (
+            Fault::ReadError(MarketError::WritableApi, CancelOutcome::Transport),
+            1,
+        ),
+        (
+            Fault::ReadError(MarketError::WritableApi, CancelOutcome::Timeout),
+            1,
+        ),
+        (Fault::CancelOnly(CancelOutcome::WritableApi), 1),
+        (
+            Fault::ReadError(MarketError::NotEntitled, CancelOutcome::WritableApi),
+            1,
+        ),
+    ] {
+        let source = SyntheticSource {
+            fault,
+            ..SyntheticSource::default()
+        };
+        let report = probe_products(
+            &source,
+            ProbeOptions {
+                opra_con_id: Some(OPRA_CON_ID),
+                equity_l1_permission_confirmed: true,
+                ..ProbeOptions::default()
+            },
+            REQUEST_TIME,
+        )
+        .await;
+        let [equity, opra] = &report.products;
+        assert_eq!(report.failure, Some(Reason::ApiNotReadOnly));
+        let first = &equity.probes[0];
+        assert_eq!(first.reason, Reason::ApiNotReadOnly);
+        assert_eq!(first.verdict, Verdict::Pending);
+        assert_eq!(first.bid_ask_valid, cancellations > 0);
+        assert!(
+            equity.probes[1..]
+                .iter()
+                .all(|probe| probe.reason == Reason::SweepStopped)
+        );
+        assert_eq!(opra.probes[0].reason, Reason::SweepStopped);
+        assert_eq!(source.confirmed.lock().unwrap().len(), 1);
+        assert_eq!(source.cancellations.load(Ordering::SeqCst), cancellations);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn writable_api_remains_the_reason_after_a_permission_notice() {
+    let source = SyntheticSource {
+        fault: Fault::ReadError(MarketError::WritableApi, CancelOutcome::Transport),
+        line_fault_target: Some("NVDA"),
+        ..SyntheticSource::default()
+    };
+    let report = probe_products(&source, ProbeOptions::default(), REQUEST_TIME).await;
+    let rows = &report.products[0].probes;
+    let index = rows
+        .iter()
+        .position(|row| row.target == "NVDA.NASDAQ")
+        .unwrap();
+    assert_eq!(report.failure, Some(Reason::ApiNotReadOnly));
+    assert_eq!(rows[index].reason, Reason::ApiNotReadOnly);
+    assert!(rows[..index].iter().all(|row| row.contract_confirmed));
+    assert!(
+        rows[index + 1..]
+            .iter()
+            .all(|row| row.reason == Reason::SweepStopped)
+    );
 }
 
 #[tokio::test(start_paused = true)]

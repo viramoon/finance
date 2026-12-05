@@ -149,6 +149,7 @@ pub enum Reason {
     TransportFailure,
     GatewayDisconnected,
     UnsafeAccount,
+    ApiNotReadOnly,
     InvalidConfiguration,
     CancelFailed,
     SweepStopped,
@@ -168,6 +169,7 @@ impl From<MarketError> for Reason {
             | MarketError::IncompleteResponse
             | MarketError::HandshakeFailed => Self::TransportFailure,
             MarketError::UnsafeAccount => Self::UnsafeAccount,
+            MarketError::WritableApi => Self::ApiNotReadOnly,
             MarketError::InvalidConfiguration => Self::InvalidConfiguration,
         }
     }
@@ -237,6 +239,9 @@ fn assess(
     evidence: &MarketEvidence,
     failure: Option<Reason>,
 ) -> (Verdict, Reason) {
+    if failure == Some(Reason::ApiNotReadOnly) {
+        return (Verdict::Pending, Reason::ApiNotReadOnly);
+    }
     if failure == Some(Reason::NotEntitled) || evidence.notice == Some(MarketNotice::NotEntitled) {
         return (Verdict::NotEntitled, Reason::NotEntitled);
     }
@@ -351,8 +356,8 @@ impl ProbeReport {
     }
 }
 
-/// Run a bounded, one-line-at-a-time permission test through the paper account guard.
-pub async fn probe_paper(options: ProbeOptions) -> ProbeReport {
+/// Run a bounded, one-line-at-a-time permission test on the verified read-only session.
+pub async fn probe_entitlements(options: ProbeOptions) -> ProbeReport {
     let config = match IbConfig::load() {
         Ok(config) => config,
         Err(_) => return ProbeReport::unavailable(options, Reason::InvalidConfiguration),
@@ -374,10 +379,12 @@ pub(crate) async fn probe_open_market(
     options: ProbeOptions,
     read_timeout: Duration,
 ) -> ProbeReport {
-    // Each paper operation observes session loss. Finish the current row and
+    // Each market operation observes session loss. Finish the current row and
     // retain earlier evidence even when a global connectivity notice wins.
-    let report = probe_products(market, options, read_timeout).await;
-    market.close().await;
+    let mut report = probe_products(market, options, read_timeout).await;
+    if let Err(error) = market.close_read_only().await {
+        report.failure = Some(error.into());
+    }
     report
 }
 
@@ -489,6 +496,9 @@ async fn probe_target(
         MarketSession::Open
     };
     let stop = match (failure, timeout(read_timeout, subscription.cancel()).await) {
+        (Some(Reason::ApiNotReadOnly), _) | (_, Ok(Err(MarketError::WritableApi))) => {
+            Some(Reason::ApiNotReadOnly)
+        }
         (Some(Reason::GatewayDisconnected), _) | (_, Ok(Err(MarketError::Disconnected))) => {
             Some(Reason::GatewayDisconnected)
         }
@@ -501,10 +511,10 @@ async fn probe_target(
             permission_confirmed,
             session,
             evidence,
-            if failure == Some(Reason::NotEntitled) {
-                failure
-            } else {
-                stop.or(failure)
+            match (stop, failure) {
+                (Some(Reason::ApiNotReadOnly), _) => stop,
+                (_, Some(Reason::NotEntitled)) => failure,
+                _ => stop.or(failure),
             },
         ),
         stop,
@@ -522,7 +532,9 @@ fn target_failure(
     // A transport error starting a line leaves its allocation unknown. A
     // contract lookup has no line to release.
     let stop = match reason {
-        Reason::SubscriptionTimeout | Reason::GatewayDisconnected => Some(reason),
+        Reason::SubscriptionTimeout | Reason::GatewayDisconnected | Reason::ApiNotReadOnly => {
+            Some(reason)
+        }
         Reason::TransportFailure if session.is_some() => Some(reason),
         _ => None,
     };

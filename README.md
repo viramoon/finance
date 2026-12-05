@@ -4,11 +4,11 @@ fertile 的主项目与 submodule，基于 NautilusTrader 的交易与数据系�
 
 本仓库按 [issue #1 方案 v2](https://github.com/viramoon/finance/issues/1#issuecomment-6834604073) 初始化。当前提供 [Nautilus 源码构建](docs/build.md)、上游离线回测批任务、[配置策略回测](docs/backtest-jobs.md#配置策略作业)、[行情与回测 HTTP API](docs/api.md) 及 [只读实时决策](docs/decision-process.md)。交易服务仍属后续规划。开发从 [AGENTS.md](AGENTS.md) 开始。
 
-`finance-ib` 提供 paper 只读的美股及 OPRA 顶档订阅接口，以及需显式启用的私有权限探针。真实账户各产品权限仍待验收。操作见 [IBKR 接入](docs/integrations/ib.md#美股-l1-和-opra-权限验收)。
+`finance-ib` 提供 IBKR 只读的美股及 OPRA 顶档订阅接口，以及需显式启用的私有权限探针。`IB_ACCOUNT_MODE` 默认 `paper`，`live` 必须配置单账户 `IB_ALLOWED_ACCOUNT`，并使用启用 `ReadOnlyApi=yes` 的 Gateway。真实账户各产品权限仍待验收。[IBKR 接入](docs/integrations/ib.md)
 
 `finance_collector::line_budget` 为美股 L1 和 OPRA 提供进程内订阅调度、分批期权链轮询、共享读者和覆盖查询。使用方显式启动调度器，默认分配 9 个股票行、16 个热点期权行、45 个轮换行并预留 30 行。[IBKR 行情线预算](docs/integrations/ib-line-budget.md)
 
-期权流接口从共享 OPRA L1 识别待核验的放量和报价线索，并通过 IBKR paper 只读历史逐笔核验指定合约和交易时窗。获准记录的历史报价与成交证据通过 F3 发布。[期权流观察与历史核验](docs/option-flow.md)
+期权流接口从共享 OPRA L1 识别待核验的放量和报价线索，并通过 IBKR 只读历史逐笔核验指定合约和交易时窗。获准记录的历史报价与成交证据通过 F3 发布。[期权流观察与历史核验](docs/option-flow.md)
 
 第四批 HTTP 读契约提供期权流观察和历史核验分页，保留产品许可、观察覆盖、逐笔核验状态和 F3 证据水位。共享行情所有者提供已取得的结果，独立 API 未接入时返回 503。[第四批读契约](docs/api.md#第四批期权流读契约)
 
@@ -22,13 +22,13 @@ F3 的投影重放校验和 Python 最新事件查询同步读取单个 Parquet 
 
 finance-api 提供 v1 行情 WAL、投影、水位、缺口及因子研究只读查询，并从代码导出 REST OpenAPI 和版本化 WS/SSE 消息契约。第三批覆盖主图 K 线、指标、Binance profile 状态以及期权链、订阅预算、Nasdaq 场所簿、期权敞口和历史窗口。IBKR 查询由获准的共享行情所有者接入，独立 API 未接入时返回 503。[第三批读契约](docs/api.md#第三批读契约)
 
-web 可通过 `GET` 和 `PUT /api/v1/market/subscriptions/demand` 读取或替换管理员的追加自选与页面深度 focus。独立 API 默认返回 `disabled`。经产品权限核验后，可用 `api.subscription_owner` 在 API 进程内启用 paper 行情所有者，由行数调度器消费自选，Nasdaq 深度循环按最新 focus 使用页面名额。[行情订阅需求](docs/api.md#行情订阅需求)
+web 可通过 `GET` 和 `PUT /api/v1/market/subscriptions/demand` 读取或替换管理员的追加自选与页面深度 focus。独立 API 默认返回 `disabled`。经产品权限核验后，可用 `api.subscription_owner` 在 API 进程内启用 IBKR 只读行情所有者，由行数调度器消费自选，Nasdaq 深度循环按最新 focus 使用页面名额。[行情订阅需求](docs/api.md#行情订阅需求)
 
 第二批生产者契约覆盖配置策略校验与版本选择、离线回测与取消、worker 租约状态、获准发布的决策信号以及因子报告直达查询。[第二批契约](docs/api.md#第二批策略回测与研究契约)
 
 finance 提供 `GET /api/v1/backtests?visibility=legacy`，供 web 匿名回测列表按公开的 `DemoStrategy` 和 `SmaCrossover` 作业分页。省略参数时读取完整队列。[回测列表分页](docs/api.md#回测列表分页)
 
-历史期权库复用 F9a 的只读 paper 会话确认合约，读取未到期 IBKR 期权的闭合分钟 bar。合成回放覆盖到期、权限与数据边界。Databento OPRA 提供默认禁用的离线费用估算。[历史期权链](docs/option-history.md)
+历史期权库复用 F9a 的 IBKR 只读会话确认合约，读取未到期 IBKR 期权的闭合分钟 bar。合成回放覆盖到期、权限与数据边界。Databento OPRA 提供默认禁用的离线费用估算。[历史期权链](docs/option-history.md)
 
 ## 系统中的位置
 

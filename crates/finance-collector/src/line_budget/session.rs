@@ -31,7 +31,7 @@ mod tests;
 #[async_trait]
 trait Session: OptionChainSource + DepthSource {
     async fn disconnected(&self) -> MarketError;
-    async fn close(&self);
+    async fn close(&self) -> Result<(), MarketError>;
 }
 
 #[async_trait]
@@ -40,8 +40,8 @@ impl Session for PaperMarket {
         PaperMarket::disconnected(self).await
     }
 
-    async fn close(&self) {
-        PaperMarket::close(self).await;
+    async fn close(&self) -> Result<(), MarketError> {
+        self.close_read_only().await
     }
 }
 
@@ -52,7 +52,7 @@ async fn stop_requested(stop: &mut watch::Receiver<bool>) {
 fn fatal(error: MarketError) -> bool {
     matches!(
         error,
-        MarketError::UnsafeAccount | MarketError::InvalidConfiguration
+        MarketError::UnsafeAccount | MarketError::InvalidConfiguration | MarketError::WritableApi
     )
 }
 
@@ -74,7 +74,7 @@ fn incomplete_metadata(error: MarketError) -> bool {
 }
 
 impl LineScheduler {
-    /// The caller owns the designated paper market client ID and runs one scheduler.
+    /// The caller owns the designated IB market client ID and runs one scheduler.
     /// Dropping the stop sender or setting it to true ends the session.
     pub async fn run_paper(
         self,
@@ -136,8 +136,7 @@ impl LineScheduler {
                         for key in live {
                             self.shared.closed(key);
                         }
-                        session.close().await;
-                        result
+                        session.close().await.and(result)
                     };
                     for worker in online.active.values_mut() {
                         worker.abort().await;
