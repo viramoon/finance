@@ -193,6 +193,24 @@ impl MarketReplay {
         self.inject(IncomingMessages::ConfigResponse, config_response(None, read_only)).await
     }
 
+    /// Check the wire guard against header-only synthetic trading frames.
+    /// This replay uses memory IO and never constructs a trading payload.
+    pub async fn check_trading_header_guard(&self) -> Result<(), Error> {
+        for kind in [
+            OutgoingMessages::PlaceOrder,
+            OutgoingMessages::CancelOrder,
+            OutgoingMessages::RequestGlobalCancel,
+        ] {
+            let header = encode_protobuf_message(kind as i32, &[]);
+            match self.bus.connection.write_message(&header).await {
+                Err(Error::InvalidArgument(code)) if code == "IB_PRIVATE_REQUEST_REJECTED" => {}
+                Err(error) => return Err(error),
+                Ok(()) => return Err(Error::Simple(format!("private session accepted header {kind:?}"))),
+            }
+        }
+        Ok(())
+    }
+
     /// Create a synthetic post-handshake client. This neither opens a socket nor records frames to disk.
     pub fn open() -> Result<(Self, Client), Error> {
         Self::open_mode(ReplayStream::default(), Client::builder())

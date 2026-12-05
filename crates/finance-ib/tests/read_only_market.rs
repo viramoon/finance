@@ -42,6 +42,79 @@ const ACCOUNT_REQUESTS: &[&str] = &[
     "positions_multi",
 ];
 
+fn source_tokens(source: &str) -> impl Iterator<Item = &str> {
+    fn identifier_char(ch: char) -> bool {
+        ch.is_ascii_alphanumeric() || ch == '_'
+    }
+
+    let mut remaining = source;
+    std::iter::from_fn(move || {
+        remaining = remaining.trim_start();
+        if let Some(raw) = remaining.strip_prefix("r#")
+            && raw.starts_with(identifier_char)
+        {
+            remaining = raw;
+        }
+        let first = remaining.chars().next()?;
+        let end = if identifier_char(first) {
+            remaining
+                .find(|ch| !identifier_char(ch))
+                .unwrap_or(remaining.len())
+        } else {
+            first.len_utf8()
+        };
+        let (token, tail) = remaining.split_at(end);
+        remaining = tail;
+        Some(token)
+    })
+}
+
+fn known_backtest_reference(path: &Path, before: &[&str], after: &[&str]) -> bool {
+    if path.ends_with("finance-api/src/jobs.rs") {
+        (before.ends_with(&["pub", "async", "fn"]) && after.starts_with(&["("]))
+            || (before.ends_with(&[".", "post", "("]) && after.starts_with(&[")"]))
+    } else {
+        path.ends_with("finance-api/src/lib.rs")
+            && before.ends_with(&["jobs", ":", ":"])
+            && after.starts_with(&[","])
+    }
+}
+
+fn forbidden_reference(path: &Path, source: &str) -> Option<&'static str> {
+    let tokens: Vec<_> = source_tokens(source).collect();
+    for (offset, token) in tokens.iter().copied().enumerate() {
+        let before = &tokens[..offset];
+        let after = &tokens[offset + 1..];
+        if let Some(&identifier) = TRADING_OR_RAW_WIRE.iter().find(|&&item| item == token)
+            && (token != "submit" || !known_backtest_reference(path, before, after))
+        {
+            return Some(identifier);
+        }
+        let member = before.ends_with(&["."]) || before.ends_with(&[":", ":"]);
+        let call = after.starts_with(&["("]) || after.starts_with(&[":", ":"]);
+        if token == "order" && member && (call || before.ends_with(&[":", ":"])) {
+            return Some("IB order builder");
+        }
+        if member
+            && call
+            && let Some(&request) = ACCOUNT_REQUESTS.iter().find(|&&item| item == token)
+        {
+            return Some(request);
+        }
+        if (token == "extern" && after.starts_with(&["crate", "ibapi"]))
+            || (token == "use"
+                && before.ends_with(&["pub"])
+                && after
+                    .iter()
+                    .take_while(|&&item| item != ";")
+                    .any(|&item| item == "ibapi"))
+        {
+            return Some("IB SDK crate exposure");
+        }
+    }
+    None
+}
+
 fn check_source(path: &Path) {
     if path.is_dir() {
         for entry in fs::read_dir(path).unwrap() {
@@ -52,32 +125,46 @@ fn check_source(path: &Path) {
         .is_some_and(|ext| ext == "rs" || ext == "sh")
     {
         let source = fs::read_to_string(path).unwrap();
-        for identifier in source.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
-            // The API's existing backtest submission is unrelated to IB.
-            let backtest_submit = identifier == "submit"
-                && (path.ends_with("finance-api/src/lib.rs")
-                    || path.ends_with("finance-api/src/jobs.rs"));
-            assert!(
-                backtest_submit || !TRADING_OR_RAW_WIRE.contains(&identifier),
-                "{} references {identifier}",
-                path.display()
-            );
+        if let Some(reference) = forbidden_reference(path, &source) {
+            panic!("{} references {reference}", path.display());
         }
-        let compact: String = source.chars().filter(|ch| !ch.is_whitespace()).collect();
-        for request in ACCOUNT_REQUESTS {
-            assert!(
-                !compact.contains(&format!(".{request}("))
-                    && !compact.contains(&format!("::{request}(")),
-                "{} calls IB account query {request}",
-                path.display()
-            );
-        }
-        assert!(
-            !compact.contains("pubuseibapi"),
-            "{} publicly re-exports the SDK",
-            path.display()
-        );
     }
+}
+
+#[test]
+fn source_guard_detects_order_builders_and_sdk_reexports_in_api_files() {
+    let jobs = Path::new("finance-api/src/jobs.rs");
+    let api = Path::new("finance-api/src/lib.rs");
+    for source in [
+        "client.order(contract).submit()",
+        "client.order(contract)",
+        "client . r#order (contract)",
+        "let builder = Client::order;",
+    ] {
+        assert_eq!(forbidden_reference(jobs, source), Some("IB order builder"));
+    }
+    for file in [jobs, api] {
+        assert_eq!(
+            forbidden_reference(file, "builder.submit()"),
+            Some("submit")
+        );
+        for source in [
+            "pub extern crate ibapi;",
+            "pub extern crate ibapi as broker;",
+            "pub use ::ibapi::Client;",
+            "pub use {ibapi::Client, other::Type};",
+        ] {
+            assert_eq!(
+                forbidden_reference(file, source),
+                Some("IB SDK crate exposure")
+            );
+        }
+    }
+    assert_eq!(
+        forbidden_reference(jobs, "pub async fn submit() {} get(list).post(submit)"),
+        None
+    );
+    assert_eq!(forbidden_reference(api, "paths(jobs::submit,)"), None);
 }
 
 #[test]

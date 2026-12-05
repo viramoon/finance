@@ -50,13 +50,13 @@
       "source": "手写的内存回放测试用固定合成合约及回调验证 SDK 路由，包括无请求 ID 的 100、101、420 节流通知和 1100 断连通知。相邻的 request 调用含数字参数，触发表格检测。用 sh scripts/export-ib-review-sources.sh 从当前检出提交导出原始 Rust 源文件。"
     },
     "crates/finance-ib/tests/entitlements.rs": {
-      "sha256": "f21c35b818768c74d31dd2c8f18cdc30896df8b78676cb9d5de4c3288f957cb2",
+      "sha256": "6e13198435504fcccfb354253cfb11ef6900c8bc2db1f7f76dad96589c28064a",
       "generator": "scripts/export-ib-review-sources.sh",
       "seed": "fixed",
       "source": "手写的权限探针测试以固定构造的合约、日期、报价和错误驱动替身，日期参数和预期值触发表格检测。用 sh scripts/export-ib-review-sources.sh 从当前检出提交导出原始 Rust 源文件。"
     },
     "crates/finance-ib/tests/private_session.rs": {
-      "sha256": "eb2fa5df86033802e6258cd6916e91de60f498a226515bf1a914067b9c5aac73",
+      "sha256": "9145caf9b0f2d6b8b710f173146a4a334b014a42d44c680746b1334403ed4d13",
       "generator": "third_party/ibapi/src/transport/async/market_replay.rs",
       "seed": "fixed",
       "source": "MarketReplay 以固定虚拟标识生成内存 Protobuf 报文。运行 cargo test --locked --offline -p finance-ib --test private_session，检查只读配置、拒绝无范围查询和通知脱敏。"

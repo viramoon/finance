@@ -1,4 +1,8 @@
+#[path = "support/paper_mode.rs"]
+mod paper_mode;
+
 use finance_ib::{ConnectionManager, IbConfig, IbTransport, historical::MinuteRequest};
+use paper_mode::require_paper;
 
 #[tokio::test]
 #[ignore = "requires an authenticated local paper Gateway and an authorized history window"]
@@ -13,8 +17,7 @@ async fn opt_in_paper_historical_minute() {
     let end = std::env::var("IB_HISTORY_END_UNIX").unwrap();
     let request = MinuteRequest::parse("SPY", &start, &end).unwrap();
     let config_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config");
-    let config =
-        IbConfig::from_layers(&config_dir, "cloudbox", |key| std::env::var(key).ok()).unwrap();
+    let config = require_paper(IbConfig::from_environment(&config_dir, "cloudbox")).unwrap();
     let bars = ConnectionManager::new(config, IbTransport)
         .unwrap()
         .historical_minute(request, &root)

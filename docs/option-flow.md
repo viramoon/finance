@@ -34,6 +34,6 @@ F9e 为已确认的 SMART USD 美股期权提供进程内接口。观察结果�
 
 ## 推送接入
 
-共享行情所有者用获准私有展示的 `ibkr/opra` 策略创建 `finance_api::option_flow_stream::OptionFlowStream`，把同一个实例交给 `MarketReadSources.flow_stream` 和 F9e 的观察消费循环。消费循环对 `LiveOptionFlow::next` 返回的线索调用 `publish(ObservedFlow)`。发布器接收与绑定策略完全一致的观察，并校验合约及覆盖键。WS、SSE 和恢复快照共用这一进程内缓冲区。创建订阅仅注册读取进度，采集和连接仍由已有的 paper 只读行情所有者管理。[推送与快照接口](api.md#期权流观察推送与续传)
+共享行情所有者用获准私有展示的 `ibkr/opra` 策略创建 `finance_api::option_flow_stream::OptionFlowStream`，把同一个实例交给 `MarketReadSources.flow_stream` 和 F9e 的观察消费循环。消费循环对 `LiveOptionFlow::next` 返回的线索调用 `publish(ObservedFlow)`。发布器接收与绑定策略完全一致的观察，并校验合约及覆盖键。WS、SSE 和恢复快照共用这一进程内缓冲区。创建订阅仅注册读取进度，采集和连接由按账户模式核验的 IBKR 只读行情所有者管理，默认使用 paper，live 需配置单账户白名单。[推送与快照接口](api.md#期权流观察推送与续传) · [账户模式校验](integrations/ib.md#模式与账户校验)
 
 接入方以同一策略管理发布器的生命周期。许可变更时停用旧发布器和相关下游连接，以新策略创建实例并重建读视图。嵌入路由的服务可调用 `finance_api::option_flow_stream::with_shutdown(router, receiver)`，把自身的 `watch::Receiver<bool>` 接到流路由。信号变为 `true` 时结束 WS 和 SSE。历史核验仍通过 F10d 查询已完成报告，报告保留独立的 `ibkr/opra-history` 许可与 F3 水位。[第四批读契约](api.md#第四批期权流读契约)

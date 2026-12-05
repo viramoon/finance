@@ -12,7 +12,7 @@ finance-ib 使用 Rust ibapi 3.2.0 的本地源码补丁，保留 Nautilus 锁�
 
 Gateway 的握手与受管账户清单没有只读状态。支持配置查询的协议版本（服务器版本 219 起）上，SDK 在建立会话时读取 API 配置。收到 `readOnlyApi=false` 时拒绝建立会话，运行期收到明确的非只读状态时关闭会话。配置查询超时或响应无法解析时连接失败。旧协议、Gateway 明确拒绝配置读取或响应中缺少状态时，由 Gateway 配置 `ReadOnlyApi=yes` 保证，fertile 侧脚本在部署时强制并核对。此处的 fertile 改动由其接入 issue 交付。finance 会话屏蔽 SDK 的原始报文记录和日志中的供应商报文内容。
 
-配置和账户检查失败使用固定错误码，输出不含完整账户号和登录凭据。
+`finance-ib probe` 在标准错误中报告以下固定错误码。输出只使用脱敏的账户标识。
 
 | 错误码 | 条件 |
 | --- | --- |
@@ -21,8 +21,10 @@ Gateway 的握手与受管账户清单没有只读状态。支持配置查询的
 | `IB_ALLOWED_ACCOUNT_INVALID` | 白名单与模式不符或格式无效。 |
 | `IB_GATEWAY_ADDRESS_INVALID` | Gateway 地址格式无效。 |
 | `IB_GATEWAY_PORT_MODE_MISMATCH` | Gateway 端口与账户模式不符。 |
-| `IB_MANAGED_ACCOUNT_REJECTED` | 没有收到有效清单，或清单未通过账户检查。 |
+| `IB_MANAGED_ACCOUNT_REJECTED` | 受管账户清单为空或未通过账户检查。 |
 | `IB_API_NOT_READ_ONLY` | Gateway 明确报告 API 未启用只读。 |
+
+权限脚本 `scripts/check-ib-entitlements.sh` 使用 `finance-ib entitlements` 的脱敏 JSON 报告。模式、白名单格式或端口等配置校验失败时，顶层 `failure` 为 `invalid_configuration`。受管账户清单未通过核验时为 `unsafe_account`，检测到可写 API 时为 `api_not_read_only`。这些情况均返回非零退出码。
 
 | 配置字段 | 环境覆盖 | 单位 |
 | --- | --- | --- |
@@ -34,7 +36,7 @@ Gateway 可能仍能响应 server time，但交易所行情连接已经中断。
 
 ### 只读请求边界回归
 
-finance 私有会话在 SDK 发送层仅允许账户清单、只读配置、心跳、合约和行情所需的报文。`workspace_sources_have_no_ib_trading_or_account_query_entrypoints` 检查 Rust workspace 各 crate 的 `src` 和权限探针 shell 脚本中是否新增已知的 IBKR 交易、无范围账户查询或低层发送接口引用。扫描依赖已知标识符，覆盖应用源码，SDK 通用接口和动态调用不在静态证明范围内。`protected_transport_rejects_unscoped_account_reads` 在合成传输中验证发送层禁用无范围账户查询。`PaperPeer` 的编译失败示例验证应用调用方无法取出底层 SDK 客户端。
+finance 私有会话在 SDK 发送层仅允许账户清单、只读配置、心跳、合约和行情所需的报文。`workspace_sources_have_no_ib_trading_or_account_query_entrypoints` 对 Rust workspace 各 crate 的 `src` 和权限探针 shell 脚本做词法扫描，检查已知的 IBKR 交易接口、无范围账户查询、低层发送接口和 SDK 公开导出。`source_guard_detects_order_builders_and_sdk_reexports_in_api_files` 验证扫描能识别 API 文件中出现的订单构建器和 SDK 公开导出，且仅放行既有回测提交引用的形式。扫描范围限于已知的应用源码形式。`protected_transport_rejects_unscoped_account_reads` 使用内存传输验证无范围账户查询会被拒绝，`protected_transport_rejects_trading_request_headers_before_write` 仅构造合成报文头并验证交易请求在写出前被拒绝。`PaperPeer` 的编译失败示例验证应用调用方无法取出底层 SDK 客户端。
 
 ## 手工核验
 
@@ -45,7 +47,7 @@ IB_LIVE_TEST=1 cargo run --locked -p finance-ib -- probe
 IB_LIVE_TEST=1 cargo test --locked -p finance-ib --test paper opt_in_paper_probe -- --ignored --exact --nocapture
 ```
 
-`--test paper` 运行需单独授权的既有 paper 验证。分钟线的真实 Gateway 验证使用独立测试目标 `paper_historical_minute`，须另行确认数据拉取与本地记录授权。[历史价量拉取](../historical-pull.md)
+`--test paper` 运行需单独授权的既有 paper 验证。分钟线的真实 Gateway 验证使用独立测试目标 `paper_historical_minute`，须另行确认数据拉取与本地记录授权。三个 opt-in 测试都会在连接前校验账户模式为 `paper`，检测到 `live` 时报告 `IB_TEST_REQUIRES_PAPER`。[历史价量拉取](../historical-pull.md)
 
 连接探针输出 `managed_accounts`，字段只包含白名单账户的脱敏标识，兼容的无白名单 paper 模式显示已核验的 paper 账户。脱敏保留账户类型前缀和末 3 位，例如 `DU***123` 或 `U***123`。后缀太短或无法安全保留时只显示前缀与掩码。旧字段 `paper_accounts` 在此版本移除，fertile 的探针读取脚本随接入同步切换。连接、server time 读取或账户核验失败时，探针返回非零退出码。成功表示当前连接和身份检查成功，订阅权限、连续采集、补数以及数据新鲜度仍须另行验证。
 
@@ -62,12 +64,13 @@ IB_LIVE_TEST=1 scripts/check-ib-entitlements.sh \
   --confirm-equity-l1-permission --confirm-opra-permission
 ```
 
-可省略各项人工确认标志。省略 `--opra-con-id` 时 OPRA 保持 `pending/option_not_selected`，启动失败仍记录于报告的 `failure` 和股票结果。脱敏 JSON 按产品给出结论和各目标原因，附实际档位、双边报价有效性、接收时间、交易时段和期权 OI/Greeks 是否收到。期权用固定目标标签。摘要省略账户、地址、合约 ID、行情值和供应商原始错误文本。双边时间取两个价格接收时间中较早者。可识别的权限、数据共享和限频通知映射为固定原因。退出码 0 表示扫测完成，产品是否通过由 JSON 判断。启动失败或因连接、订阅超时或取消失败中断时返回非零。若已有非空的 `IBAPI_RECORDING_DIR`，探针以 `invalid_configuration` 拒绝连接，以免 SDK 写出原始报文。
+可省略各项人工确认标志。省略 `--opra-con-id` 时 OPRA 保持 `pending/option_not_selected`，启动失败仍记录于报告的 `failure` 和股票结果。脱敏 JSON 按产品给出结论和各目标原因，附实际档位、双边报价有效性、接收时间、交易时段和期权 OI/Greeks 是否收到。期权用固定目标标签。摘要省略账户、地址、合约 ID、行情值和供应商原始错误文本。双边时间取两个价格接收时间中较早者。可识别的权限、数据共享和限频通知映射为固定原因。退出码 0 表示扫测完成，产品是否通过由 JSON 判断。启动失败或扫测中断时返回非零。若已有非空的 `IBAPI_RECORDING_DIR`，探针以 `invalid_configuration` 拒绝连接，以免 SDK 写出原始报文。
 
-探针在关闭连接并等待 SDK 分发任务退出后输出报告。扫测中断时，已完成标的保留原结论，当前标的保留已收到的证据，未开始的标的记为 `sweep_stopped`。未选择的 OPRA 合约始终记为 `option_not_selected`。当前请求已收到明确无许可通知时，标的保留 `not_entitled`，顶层 `failure` 另记中断原因。
+探针在关闭连接并等待 SDK 分发任务退出后输出报告。扫测中断时，已完成标的保留原结论，当前标的保留已收到的证据，未开始的标的记为 `sweep_stopped`。未选择的 OPRA 合约始终记为 `option_not_selected`。扫测某个标的时检测到可写 API，该标的的原因和顶层 `failure` 均为 `api_not_read_only`。其他中断中，当前请求已收到明确无许可通知时，标的保留 `not_entitled`，顶层 `failure` 另记中断原因。
 
 | 扫测中观察到的故障 | 顶层 `failure` 与后续动作 |
 | --- | --- |
+| 合约确认、订阅、读取或取消检测到可写 API | `api_not_read_only`，停止扫测并关闭会话。读取已检测到可写 API 时，后续取消结果保留该原因。 |
 | 合约确认、订阅、读取或取消首次检测到断线，或收到使会话失效的 IB 通知 | `gateway_disconnected`，停止扫测。取消报文已写出后发现断线也适用。读取已发现断线时，后续取消结果保留该原因。 |
 | 开始订阅时超时，或出现其他传输错误 | 分别为 `subscription_timeout` 或 `transport_failure`。订阅行的分配结果未知，停止扫测。 |
 | 取消写入遇到其他错误或超过时限 | `cancel_failed`，停止扫测。 |

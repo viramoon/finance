@@ -80,6 +80,10 @@ impl PaperMarket {
         self.peer.close().await;
     }
 
+    pub(crate) fn writable_api_detected(&self) -> bool {
+        self.peer.client.writable_api_detected()
+    }
+
     /// The session owner can select on this alongside its market requests.
     /// Global farm notices are separate from request-scoped data and notices.
     pub async fn disconnected(&self) -> MarketError {
@@ -108,13 +112,17 @@ impl PaperPeer {
         };
         if matches!(result, Err(MarketError::Disconnected)) || !self.is_active() {
             self.invalidate();
-            return Err(if self.client.writable_api_detected() {
-                MarketError::WritableApi
-            } else {
-                MarketError::Disconnected
-            });
+            return Err(self.inactive_market_error());
         }
         result
+    }
+
+    fn inactive_market_error(&self) -> MarketError {
+        if self.client.writable_api_detected() {
+            MarketError::WritableApi
+        } else {
+            MarketError::Disconnected
+        }
     }
 }
 
@@ -220,7 +228,7 @@ impl MarketDataSource for PaperMarket {
 
     async fn subscribe(&self, request: &MarketRequest) -> Result<Self::Subscription, MarketError> {
         if !self.peer.is_active() {
-            return Err(MarketError::Disconnected);
+            return Err(self.peer.inactive_market_error());
         }
         let confirmed = request.contract();
         if self.confirmed.lock().await.get(&confirmed.con_id) != Some(confirmed) {

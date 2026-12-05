@@ -239,6 +239,9 @@ fn assess(
     evidence: &MarketEvidence,
     failure: Option<Reason>,
 ) -> (Verdict, Reason) {
+    if failure == Some(Reason::ApiNotReadOnly) {
+        return (Verdict::Pending, Reason::ApiNotReadOnly);
+    }
     if failure == Some(Reason::NotEntitled) || evidence.notice == Some(MarketNotice::NotEntitled) {
         return (Verdict::NotEntitled, Reason::NotEntitled);
     }
@@ -378,8 +381,13 @@ pub(crate) async fn probe_open_market(
 ) -> ProbeReport {
     // Each market operation observes session loss. Finish the current row and
     // retain earlier evidence even when a global connectivity notice wins.
-    let report = probe_products(market, options, read_timeout).await;
+    let mut report = probe_products(market, options, read_timeout).await;
     market.close().await;
+    // A configuration response can arrive after the final operation and
+    // before the SDK dispatcher finishes shutting down.
+    if market.writable_api_detected() {
+        report.failure = Some(Reason::ApiNotReadOnly);
+    }
     report
 }
 
@@ -491,6 +499,9 @@ async fn probe_target(
         MarketSession::Open
     };
     let stop = match (failure, timeout(read_timeout, subscription.cancel()).await) {
+        (Some(Reason::ApiNotReadOnly), _) | (_, Ok(Err(MarketError::WritableApi))) => {
+            Some(Reason::ApiNotReadOnly)
+        }
         (Some(Reason::GatewayDisconnected), _) | (_, Ok(Err(MarketError::Disconnected))) => {
             Some(Reason::GatewayDisconnected)
         }
@@ -503,10 +514,10 @@ async fn probe_target(
             permission_confirmed,
             session,
             evidence,
-            if failure == Some(Reason::NotEntitled) {
-                failure
-            } else {
-                stop.or(failure)
+            match (stop, failure) {
+                (Some(Reason::ApiNotReadOnly), _) => stop,
+                (_, Some(Reason::NotEntitled)) => failure,
+                _ => stop.or(failure),
             },
         ),
         stop,
@@ -524,7 +535,9 @@ fn target_failure(
     // A transport error starting a line leaves its allocation unknown. A
     // contract lookup has no line to release.
     let stop = match reason {
-        Reason::SubscriptionTimeout | Reason::GatewayDisconnected => Some(reason),
+        Reason::SubscriptionTimeout | Reason::GatewayDisconnected | Reason::ApiNotReadOnly => {
+            Some(reason)
+        }
         Reason::TransportFailure if session.is_some() => Some(reason),
         _ => None,
     };

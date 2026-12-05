@@ -1,9 +1,16 @@
 use finance_ib::{
     ConnectionManager, IbConfig, IbTransport, Transport,
-    entitlements::{ProbeOptions, USAGE, probe_entitlements},
+    entitlements::{ProbeOptions, ProbeReport, USAGE, probe_entitlements},
     historical::{MINUTE_DECIMAL_POLICY, MinuteRequest},
 };
-use std::{env, ffi::OsStr, path::PathBuf, process::ExitCode, time::Instant};
+use std::{
+    env,
+    ffi::OsStr,
+    io::{self, Write},
+    path::PathBuf,
+    process::ExitCode,
+    time::Instant,
+};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -54,10 +61,16 @@ async fn entitlement_probe(args: &[std::ffi::OsString]) -> ExitCode {
         return ExitCode::FAILURE;
     }
     let report = probe_entitlements(options).await;
-    println!(
+    write_entitlement_report(&report, io::stdout().lock())
+}
+
+fn write_entitlement_report(report: &ProbeReport, mut output: impl Write) -> ExitCode {
+    writeln!(
+        output,
         "{}",
-        serde_json::to_string(&report).expect("serializable report")
-    );
+        serde_json::to_string(report).expect("serializable report")
+    )
+    .expect("write entitlement report");
     if report.failure.is_some() {
         ExitCode::FAILURE
     } else {
@@ -132,8 +145,50 @@ async fn historical_minute(symbol: &str, start: &str, end: &str) -> ExitCode {
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use finance_ib::Session;
-    use std::path::Path;
+    use finance_ib::{
+        Session,
+        entitlements::probe_products,
+        market::{
+            ConfirmedContract, ContractQuery, MarketDataSource, MarketError, MarketRequest,
+            PaperMarket,
+        },
+    };
+    use std::{path::Path, time::Duration};
+
+    struct SyntheticWritableMarket;
+
+    #[async_trait]
+    impl MarketDataSource for SyntheticWritableMarket {
+        type Subscription = <PaperMarket as MarketDataSource>::Subscription;
+
+        async fn confirm(&self, _: &ContractQuery) -> Result<ConfirmedContract, MarketError> {
+            Err(MarketError::WritableApi)
+        }
+
+        async fn subscribe(&self, _: &MarketRequest) -> Result<Self::Subscription, MarketError> {
+            unreachable!("writable market must never start a subscription")
+        }
+    }
+
+    #[tokio::test]
+    async fn entitlements_cli_reports_writable_api_and_returns_failure() {
+        let report = probe_products(
+            &SyntheticWritableMarket,
+            ProbeOptions::default(),
+            Duration::from_secs(1),
+        )
+        .await;
+        let mut stdout = Vec::new();
+        let status = write_entitlement_report(&report, &mut stdout);
+        assert_eq!(status, ExitCode::FAILURE);
+        let json: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(json["failure"], "api_not_read_only");
+        assert_eq!(
+            json["products"][0]["probes"][0]["reason"],
+            "api_not_read_only"
+        );
+        assert_eq!(json["products"][0]["probes"][1]["reason"], "sweep_stopped");
+    }
 
     struct SyntheticGateway {
         accounts: Vec<String>,

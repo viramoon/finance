@@ -37,6 +37,15 @@ async fn protected_transport_rejects_unscoped_account_reads() {
 }
 
 #[tokio::test]
+async fn protected_transport_rejects_trading_request_headers_before_write() {
+    let (replay, client) =
+        MarketReplay::open_with_builder(Client::builder().protect_private_session()).unwrap();
+    replay.check_trading_header_guard().await.unwrap();
+    assert!(replay.writes().is_empty());
+    client.disconnect().await;
+}
+
+#[tokio::test]
 async fn protected_dispatcher_redacts_notice_and_stops_on_writable_api() {
     let (replay, client) =
         MarketReplay::open_with_builder(Client::builder().protect_private_session()).unwrap();
