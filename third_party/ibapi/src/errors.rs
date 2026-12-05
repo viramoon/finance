@@ -65,6 +65,10 @@ pub enum Error {
     #[error("ConnectionFailed")]
     ConnectionFailed,
 
+    /// The gateway explicitly reported that its API is writable.
+    #[error("IB_API_NOT_READ_ONLY")]
+    WritableApi,
+
     /// TWS/Gateway accepted the TCP connection but closed before completing
     /// the handshake — typically a host allow-list mismatch on the gateway.
     /// Payload carries the underlying diagnostic.
@@ -258,6 +262,7 @@ impl Clone for Error {
             Error::Simple(s) => Error::Simple(s.clone()),
             Error::InvalidArgument(s) => Error::InvalidArgument(s.clone()),
             Error::ConnectionFailed => Error::ConnectionFailed,
+            Error::WritableApi => Error::WritableApi,
             Error::ConnectionRejected(s) => Error::ConnectionRejected(s.clone()),
             Error::UnsupportedTimeZone(s) => Error::UnsupportedTimeZone(s.clone()),
             Error::ConnectionReset => Error::ConnectionReset,

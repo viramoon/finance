@@ -65,6 +65,10 @@ pub trait AsyncMessageBus: Send + Sync {
     fn request_shutdown_sync(&self);
 
     fn is_connected(&self) -> bool;
+
+    fn writable_api_detected(&self) -> bool {
+        false
+    }
 }
 
 /// Internal subscription for async implementation.
@@ -232,6 +236,7 @@ pub struct AsyncTcpMessageBus<S: AsyncStream = AsyncTcpSocket> {
     /// Latched shutdown signal for the entire message loop, including reconnect.
     shutdown_requested: watch::Sender<bool>,
     connected: Arc<AtomicBool>,
+    writable_api_detected: AtomicBool,
 }
 
 impl<S: AsyncStream> Drop for AsyncTcpMessageBus<S> {
@@ -272,6 +277,7 @@ impl<S: AsyncStream> AsyncTcpMessageBus<S> {
             process_task: Mutex::new(None),
             shutdown_requested: watch::Sender::new(false),
             connected: Arc::new(AtomicBool::new(true)),
+            writable_api_detected: AtomicBool::new(false),
         };
 
         // Start cleanup task
@@ -364,6 +370,15 @@ impl<S: AsyncStream> AsyncTcpMessageBus<S> {
                     }
                 }
                 Err(Error::Shutdown) => break,
+                Err(Error::WritableApi) => {
+                    self.writable_api_detected.store(true, Ordering::Release);
+                    error!("{}", Error::WritableApi);
+                    break;
+                }
+                Err(_) if self.connection.session_policy.private => {
+                    error!("IB private session transport failed");
+                    break;
+                }
                 Err(err) => {
                     error!("Error processing message (shutting down): {err:?}");
                     break;
@@ -458,7 +473,12 @@ impl<S: AsyncStream> AsyncTcpMessageBus<S> {
 
     /// Route error message using routing decision
     async fn route_error_message(&self, message: ResponseMessage, payload: DecodedError) -> Result<(), Error> {
-        if self.connection.terminal_notice.is_some_and(|matches| matches(payload.error_code)) {
+        if self
+            .connection
+            .session_policy
+            .terminal_notice
+            .is_some_and(|matches| matches(payload.error_code))
+        {
             let notice = Notice::from(payload);
             let _ = self.connection.notice_sender.send(notice);
             return Err(Error::Shutdown);
@@ -807,6 +827,10 @@ impl<S: AsyncStream> AsyncMessageBus for AsyncTcpMessageBus<S> {
 
     fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Relaxed) && !*self.shutdown_requested.borrow()
+    }
+
+    fn writable_api_detected(&self) -> bool {
+        self.writable_api_detected.load(Ordering::Acquire)
     }
 }
 

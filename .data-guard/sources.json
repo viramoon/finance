@@ -55,6 +55,12 @@
       "seed": "fixed",
       "source": "手写的权限探针测试以固定构造的合约、日期、报价和错误驱动替身，日期参数和预期值触发表格检测。用 sh scripts/export-ib-review-sources.sh 从当前检出提交导出原始 Rust 源文件。"
     },
+    "crates/finance-ib/tests/private_session.rs": {
+      "sha256": "eb2fa5df86033802e6258cd6916e91de60f498a226515bf1a914067b9c5aac73",
+      "generator": "third_party/ibapi/src/transport/async/market_replay.rs",
+      "seed": "fixed",
+      "source": "MarketReplay 以固定虚拟标识生成内存 Protobuf 报文。运行 cargo test --locked --offline -p finance-ib --test private_session，检查只读配置、拒绝无范围查询和通知脱敏。"
+    },
     "crates/finance-collector/fixtures/binance/depth.json": {
       "sha256": "0f2cc82aa600351f68b1a7853b11225913c98bdd9ded8bfd3dba6eb2b6ec8921",
       "generator": "scripts/generate_synthetic_fixtures.py",
@@ -182,7 +188,7 @@
       "source": "用固定 UTC 分钟偏移和手写十进制行情生成窄接口的回放输入，覆盖乱序、相同重复、查询范围之外的 bar 与长小数和大成交量。"
     },
     "third_party/ibapi/src/messages.rs": {
-      "sha256": "19fde85e7334259832948e61b5ba2c2e07770b605328a7364d1f751e6fceedc6",
+      "sha256": "e7b5b5943b30d7a950667d9f98e7a3dae4ab57802627611995a75ab818aaa2b2",
       "generator": "scripts/export-ib-review-sources.sh",
       "seed": "fixed",
       "source": "ibapi 3.2.0 消息定义及 F9a 请求 ID 路由补丁，ConnectivityStatus 文档中的数据场状态码表触发检测。上游归档摘要见 ADR-0038。用 sh scripts/export-ib-review-sources.sh 从当前检出提交导出补丁后的源码。"

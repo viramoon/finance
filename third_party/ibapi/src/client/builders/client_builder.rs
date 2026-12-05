@@ -240,7 +240,7 @@ pub mod async_impl {
 
     use super::BuilderState;
     use crate::client::r#async::Client;
-    use crate::connection::common::StartupMessage;
+    use crate::connection::{common::StartupMessage, r#async::SessionPolicy};
     use crate::errors::Error;
     use crate::messages::Notice;
     use crate::subscriptions::notice_stream::async_impl::NoticeStream;
@@ -258,6 +258,7 @@ pub mod async_impl {
         state: BuilderState,
         disable_auto_reconnect: bool,
         pub(crate) terminal_notice: Option<fn(i32) -> bool>,
+        pub(crate) private_session: bool,
     }
 
     impl ClientBuilder {
@@ -404,6 +405,13 @@ pub mod async_impl {
             self
         }
 
+        /// Restrict the transport to the finance market-data request set,
+        /// suppress wire recording and reject explicitly writable gateways.
+        pub fn protect_private_session(mut self) -> Self {
+            self.private_session = true;
+            self
+        }
+
         async fn connect_with_sender(self, sender: broadcast::Sender<Notice>) -> Result<Client, Error> {
             let auto_reconnect = self.auto_reconnect_enabled();
             let pieces = self.state.validate()?;
@@ -412,8 +420,11 @@ pub mod async_impl {
                 pieces.client_id,
                 pieces.tcp_no_delay,
                 auto_reconnect,
-                self.terminal_notice,
-                pieces.startup_callback,
+                SessionPolicy {
+                    terminal_notice: self.terminal_notice,
+                    private: self.private_session,
+                },
+                if self.private_session { None } else { pieces.startup_callback },
                 sender,
             )
             .await
