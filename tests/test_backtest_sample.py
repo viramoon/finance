@@ -9,6 +9,8 @@ import unittest
 from unittest.mock import patch
 from fertile_finance.backtest_sample import atomic_write, timestamp
 
+from backtest_sample_fixture import prepare_sample_fixture
+
 
 class AtomicWriteTests(unittest.TestCase):
     def test_replace_and_failed_replace_preserves_previous(self):
@@ -32,8 +34,6 @@ class SmokeTests(unittest.TestCase):
     def test_smoke_rejects_pre_epoch_before_adding_bars(self):
         source = Path(__file__).resolve().parents[1]
         package = Path("python/fertile_finance")
-        example = Path("vendor/nautilus_trader/examples/backtest/example_01_load_bars_from_custom_csv")
-        csv = example / "6EH4.XCME_1min_bars.csv"
         with TemporaryDirectory() as directory:
             root = Path(directory)
             repo = root / "repo"
@@ -45,19 +45,11 @@ class SmokeTests(unittest.TestCase):
                 package / "__init__.py", package / "backtest_sample.py",
                 package / "core/__init__.py", package / "core/epoch.py",
                 package / "runtime/__init__.py", package / "runtime/backtest_sample.py",
-                example / "run_example.py", example / "strategy.py",
             ):
                 target = repo / path
                 target.parent.mkdir(parents=True, exist_ok=True)
                 copyfile(source / path, target)
-            csv_path = repo / csv
-            csv_path.write_text(
-                "timestamp_utc;open;high;low;close;volume;pricetype\n"
-                + "".join(
-                    f"2024-01-01 23:{minute:02}:00;1.1;1.2;1.0;1.1;10;Last\n"
-                    for minute in range(1, 10)
-                )
-            )
+            csv_path = prepare_sample_fixture(source, repo)
             env = dict(os.environ, FINANCE_BUILD_ROOT=str(build), FERTILE_DATA_ROOT=str(root / "data"),
                        PYTHONDONTWRITEBYTECODE="1")
 

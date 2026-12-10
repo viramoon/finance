@@ -4,8 +4,10 @@ import json
 import unittest
 from unittest.mock import patch
 
-from fertile_finance.backtest_job import execute
+from fertile_finance import backtest_job
 from fertile_finance.worker import claim, open_queue, recover
+
+from backtest_sample_fixture import prepare_sample_fixture
 
 REQUEST = dict(
     strategy="DemoStrategy",
@@ -41,8 +43,12 @@ class JobTests(unittest.TestCase):
 
     def test_actual_source_engine_runs_requested_window(self):
         with TemporaryDirectory() as tmp:
-            target = Path(tmp) / "summary.json"
-            execute(REQUEST, target)
+            repo = Path(tmp)
+            prepare_sample_fixture(Path(__file__).resolve().parents[1], repo)
+            target = repo / "summary.json"
+            source_path = repo / "python/fertile_finance/runtime/backtest_job.py"
+            with patch.object(backtest_job, "__file__", str(source_path)):
+                backtest_job.execute(REQUEST, target)
             result = json.loads(target.read_text())
             self.assertEqual(result["instrument"], REQUEST["instrument"])
             self.assertEqual(result["start"], "2024-01-01T23:02:00.000000000Z")
