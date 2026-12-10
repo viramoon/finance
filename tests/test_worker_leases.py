@@ -180,7 +180,7 @@ class WorkerLeaseTests(unittest.TestCase):
 
         env = {
             "FINANCE_STRATEGY_BIN": str(helper),
-            "FINANCE_TEST_INDICATOR_SOURCE": str(Path(worker.__file__).parent),
+            "FINANCE_TEST_INDICATOR_SOURCE": str(Path(worker.__file__).resolve().parents[1]),
         }
         with closing(worker.open_queue(self.directory)) as other, patch.object(worker, "clock_ms") as clock:
             clock.return_value = 0
