@@ -289,6 +289,7 @@ from fertile_finance.decision import main
 result = main()
 assert indicator_launches == [indicator]
 assert 'fertile_finance.strategy_backtest' not in sys.modules
+assert 'fertile_finance.runtime.strategy_backtest' not in sys.modules
 assert 'nautilus_trader.backtest.engine' not in sys.modules
 assert 'nautilus_trader.trading.strategy' not in sys.modules
 raise SystemExit(result)

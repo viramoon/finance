@@ -39,6 +39,8 @@ bash scripts/build.sh
 
 CI 使用 GitHub 托管 ubuntu-24.04 runner，checkout submodules，缓存 LLVM、cargo 编译产物和源码构建 wheel；setup-uv 的缓存目录与构建入口的 uv-cache 一致。首次构建后立即第二次验证 wheel 缓存，之后的 CI 运行可恢复 GitHub cache；日志、回测与两次耗时上传 artifact。缓存命中仍运行来源校验和上游回测。
 
+源码 CI 在 runner 临时目录准备隔离的样例仓库。它复制锁定的上游示例和策略入口，使用 [合成样本生成器](../tests/backtest_sample_fixture.py) 生成 9 根 bar。冒烟、示例摘要与作业恢复都从该目录运行，保留原引擎、来源校验、HTTP 检查、进程回收和超时断言。源码构建与缓存校验仍从干净的主 checkout 执行。
+
 首次 CI 源码构建与安装 1457 秒（24 分 17 秒），同一 job 的第二次安装与校验 3 秒；这两项不含前置 LLVM 安装、GitHub 缓存传输和 runner 准备时间。该次源码构建、回测及编译缓存保存成功，setup-uv 的默认缓存路径与入口不一致导致收尾失败，已统一路径；最终完整 CI 与跨运行缓存恢复证据见本 issue 的 PR。
 
 ## 源码构建 CI 的系统编译依赖

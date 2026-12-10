@@ -6,6 +6,34 @@
 
 finance-backtest-worker 使用已锁定源码环境，通过独立 Python 子进程调度上游示例和具名历史策略。接口请求、进程资源限制和恢复流程见 [回测作业](../docs/backtest-jobs.md)。
 
+## Python 包分层
+
+`fertile_finance` 的实现按以下顺序分层。同层模块可以依赖无环的同层模块。跨层依赖只指向排在前面的包。
+
+| 包 | 职责 |
+| --- | --- |
+| `core` | 精确十进制、epoch、行情协议、历史路径、历史和组合输入契约。 |
+| `data_layer`（矩阵中的 `data`） | 采集与投影、历史来源与 catalog、外部因子归档和组合输入准备。 |
+| `domain` | 策略信号、配方、回放规则、指标评价、因子报告与审批。 |
+| `runtime` | 回测和决策编排、作业进程、原生成交审计。 |
+
+仓库 [数据防护](../docs/data-guard.md) 禁止路径中出现独立的 `data` 目录段。数据层实现放在 `data_layer/`，矩阵仍使用 `data`。
+
+价格 catalog 在 `data_layer.research_catalog`。因子审批与证据核验在 `domain.factor_approvals`，直接引用同层的评价报告类型。Ken French 和 FRED 档案从 `data_layer.historical_factors` 读取，因子的点时规则在 `domain.research_factors`。只包含输入字段的组合记录在 `core.portfolio_contracts`，依赖历史 catalog 的转换和校验留在 `data_layer.portfolio_inputs`。
+
+原顶层路径继续导入同一实现并可用于原有 `python -m` 入口。Rust 采集器直接执行的 `collector_store.py` 也保持兼容。新实现从规范分层路径导入。历史研究登记继续核对已登记的成果文件和其原始提交信息。若以后重新记录当前版本的源码摘要，应使用实现文件路径，例如 `domain/research_windows.py` 和 `core/research_decimal.py`。旧脚本的固定路径在当前版本对应兼容模块。
+
+运行 `python scripts/check_python_layers.py` 输出 L2a 矩阵，并检查静态导入、函数内导入和 `TYPE_CHECKING` 导入。矩阵按行引用列计数，每对实现模块计一次。对角线括号内是同层引用数，兼容入口不计入。测试套件也运行此守卫。
+
+| 行依赖列 | core（6） | data（17） | domain（14） | runtime（12） |
+| --- | ---: | ---: | ---: | ---: |
+| core | ■（1） | 0 | 0 | 0 |
+| data | 19 | ■（27） | 0 | 0 |
+| domain | 10 | 9 | ■（12） | 0 |
+| runtime | 12 | 11 | 21 | ■（12） |
+
+审查指出的 12 个反向模块对都改为同层或向下引用。当前 49 个实现模块共有 134 个模块对和 135 个导入位置，跨层反向边、模块级环和层级环均为 0。
+
 ## 研究环境
 
 只需要本地回测时，可以运行 `bash scripts/bootstrap-research.sh` 准备 Rust、uv、Python、LLVM 和编译依赖。此入口跳过 PostgreSQL、Node.js 和 pnpm。环境文件、安装权限和无写入预览见 [精简研究工具链](../docs/build.md#精简研究工具链)。
