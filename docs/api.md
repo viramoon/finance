@@ -81,7 +81,7 @@ POST /api/v1/backtests 接收带 Idempotency-Key 的任务并返回 202。GET /a
 
 ## 回测复盘读契约
 
-通过审计并发布复盘记录的历史 SMA 和配置策略作业，在既有 `summary` 中附带 `review_schema: "fertile.finance/backtest-review/v1"`。详情和列表继续返回原有摘要，包括历史 SMA 的 `recent_fills` 和 `recent_blocked`。复盘数据与成功终态同一事务提交，旧作业保留原样。
+通过审计并发布复盘记录的历史 SMA 和配置策略作业，在详情和列表响应的 `summary` 中附带 `review_schema: "fertile.finance/backtest-review/v1"`。历史 SMA 的 `recent_fills` 和 `recent_blocked` 继续返回。复盘数据与成功终态同一事务提交。API 从独立复盘记录读取版本标记，队列中的摘要 JSON 沿用原格式供旧版 API 读取。
 
 路径使用 `/api/v1/backtests/{id}/review` 前缀。所有响应带 `Cache-Control: private, no-store`。web 按回测可见范围授权调用，K 线还需行情读取权限。网关可以用 `visibility=legacy` 限定作业类型。不存在或在该可见范围外的作业返回 `404 / job_not_found`。
 

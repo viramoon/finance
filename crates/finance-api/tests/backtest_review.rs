@@ -1,6 +1,6 @@
 use axum::{
     body::{Body, to_bytes},
-    http::{Request, StatusCode, header::CACHE_CONTROL},
+    http::{HeaderMap, Request, StatusCode, header::CACHE_CONTROL},
 };
 use finance_api::{AppState, router};
 use rusqlite::{Connection, params};
@@ -49,19 +49,26 @@ fn review(db: &Connection, id: i64, bars_reason: Option<&str>) {
 }
 
 async fn get(root: &std::path::Path, id: i64, tail: &str) -> (StatusCode, Value) {
+    let (status, headers, body) =
+        get_path(root, &format!("/api/v1/backtests/{id}/review{tail}")).await;
+    assert_eq!(headers[CACHE_CONTROL], "private, no-store");
+    (status, body)
+}
+
+async fn get_path(root: &std::path::Path, path: &str) -> (StatusCode, HeaderMap, Value) {
     let app = router(AppState {
         data_root: root.to_owned(),
         research_root: root.join("research"),
     });
-    let request = Request::builder()
-        .uri(format!("/api/v1/backtests/{id}/review{tail}"))
-        .body(Body::empty())
-        .unwrap();
+    let request = Request::builder().uri(path).body(Body::empty()).unwrap();
     let response = app.oneshot(request).await.unwrap();
-    assert_eq!(response.headers()[CACHE_CONTROL], "private, no-store");
-    let status = response.status();
-    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
-    (status, serde_json::from_slice(&bytes).unwrap())
+    let (parts, body) = response.into_parts();
+    let bytes = to_bytes(body, 1 << 20).await.unwrap();
+    (
+        parts.status,
+        parts.headers,
+        serde_json::from_slice(&bytes).unwrap(),
+    )
 }
 
 #[tokio::test]
@@ -240,4 +247,63 @@ async fn bars_select_the_job_and_instrument_with_observation_based_padding() {
             .0,
         StatusCode::UNPROCESSABLE_ENTITY
     );
+}
+
+#[tokio::test]
+async fn job_review_marker_comes_from_sidecar_without_changing_stored_summary() {
+    let root = tempfile::tempdir().unwrap();
+    let queue = root.path().join("finance-state/backtests");
+    std::fs::create_dir_all(&queue).unwrap();
+    let db = rusqlite::Connection::open(queue.join("jobs.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE jobs(id INTEGER PRIMARY KEY, idem TEXT UNIQUE NOT NULL, request TEXT NOT NULL,
+           status TEXT, attempt INTEGER, created_at TEXT, summary TEXT, error TEXT);",
+    )
+    .unwrap();
+    let daily = json!({
+        "strategy": "SmaCrossover", "instrument": "SYN.XNYS",
+        "start": "2025-01-02T00:00:00Z", "end": "2025-01-03T00:00:00Z",
+        "params": {"fast_period": 5, "slow_period": 20, "shares": 10},
+    });
+    let legacy = json!({
+        "run_id": "synthetic-sma", "strategy": "SmaCrossover", "instrument": "SYN.XNYS",
+        "start": "2025-01-02T21:00:00Z", "end": "2025-01-03T21:00:00Z",
+        "total_orders": 0, "total_positions": 0, "pnl": "0.00", "currency": "USD",
+        "generated_at": "2025-01-03T22:00:00Z",
+    });
+    db.execute(
+        "INSERT INTO jobs VALUES (1,'synthetic-with-review',?1,'succeeded',1,'2025-01-02T00:00:00Z',?2,NULL),
+           (2,'synthetic-without-review',?1,'succeeded',1,'2025-01-02T00:00:00Z',?2,NULL)",
+        params![daily.to_string(), legacy.to_string()],
+    )
+    .unwrap();
+
+    let (status, _, review) = get_path(root.path(), "/api/v1/backtests/1/review").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(review["reason"], "legacy_job");
+    let (status, _, detail) = get_path(root.path(), "/api/v1/backtests/1").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail["summary"], legacy);
+
+    let schema = "fertile.finance/backtest-review/v1";
+    db.execute(
+        "INSERT INTO backtest_reviews(job_id,schema,series) VALUES (1,?1,'{}')",
+        [schema],
+    )
+    .unwrap();
+    let stored: String = db
+        .query_row("SELECT summary FROM jobs WHERE id=1", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&stored).unwrap(), legacy);
+    let mut advertised = legacy.clone();
+    advertised["review_schema"] = json!(schema);
+    let (status, _, detail) = get_path(root.path(), "/api/v1/backtests/1").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail["summary"], advertised);
+    for path in ["/api/v1/backtests", "/api/v1/backtests?visibility=legacy"] {
+        let (status, _, list) = get_path(root.path(), path).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(list["items"][0]["summary"], advertised);
+        assert_eq!(list["items"][1]["summary"], legacy);
+    }
 }

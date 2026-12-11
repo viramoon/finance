@@ -62,7 +62,6 @@ class BacktestReviewWorkerTests(unittest.TestCase):
                 "strategy": "SmaCrossover",
                 "pnl": "0.00",
                 "research": {"audit": {"recent_fills": [{"order_id": "synthetic"}]}},
-                "review_schema": REVIEW_SCHEMA,
             },
         )
         self.assertFalse(

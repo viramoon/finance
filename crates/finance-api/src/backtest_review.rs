@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{collections::BTreeMap, path::Path as FsPath};
 use utoipa::ToSchema;
 
+pub(crate) const REVIEW_SCHEMA_VERSION: &str = "fertile.finance/backtest-review/v1";
+
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize, ToSchema)]
 pub enum ReviewSchema {
     #[serde(rename = "fertile.finance/backtest-review/v1")]
@@ -370,7 +372,7 @@ fn access(
     let Some((schema, reason)) = review else {
         return Ok(Err(ReviewUnavailable::LegacyJob));
     };
-    if schema != "fertile.finance/backtest-review/v1" {
+    if schema != REVIEW_SCHEMA_VERSION {
         return Err(review_storage_error("unsupported artifact schema"));
     }
     let bars_reason = match reason.as_deref() {

@@ -450,7 +450,6 @@ def job_result(job, code):
         review = None
         if job_error is None and "review" in result:
             review = checked_review(result.pop("review"))
-            result["review_schema"] = REVIEW_SCHEMA
     except (OSError, ValueError, KeyError, TypeError):
         return "failed", None, "invalid_result", None
     if job_error is not None:

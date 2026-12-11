@@ -2,6 +2,7 @@
 //! idempotency lookup, capacity check and insertion across API processes.
 use crate::{
     ApiError, AppState, BacktestSummary, ErrorBody,
+    backtest_review::{REVIEW_SCHEMA_VERSION, ReviewSchema},
     bundle_jobs::{self, BundleAdmission, BundleRequestView, BundleSubmission, QueuedBundle},
     error, read_store, research,
     strategy_bundle::legacy_sma_parameters_valid,
@@ -382,7 +383,11 @@ pub async fn by_key(
     Ok(Json(Accepted { id }))
 }
 
-const COLUMNS: &str = "id,status,request,attempt,created_at,summary,error";
+const COLUMNS: &str = "id,status,request,attempt,created_at,summary,error,review.schema";
+// The queue schema is initialized before job reads. Read the version alongside
+// the summary from the same snapshot while keeping the stored summary rollback-compatible.
+const REVIEW_JOIN: &str =
+    "LEFT JOIN backtest_reviews review ON review.job_id=jobs.id AND jobs.status='succeeded'";
 fn parse<T: serde::de::DeserializeOwned>(value: &str, idx: usize) -> rusqlite::Result<T> {
     serde_json::from_str(value).map_err(|e| text_error(idx, e))
 }
@@ -406,6 +411,16 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
             JobRequestView::Bundle(bundle.view().map_err(|e| text_error(2, e))?)
         }
     };
+    let mut summary = r
+        .get::<_, Option<String>>(5)?
+        .as_deref()
+        .map(|s| parse::<BacktestSummary>(s, 5))
+        .transpose()?;
+    if let Some(summary) = &mut summary {
+        summary.review_schema = (r.get::<_, Option<String>>(7)?.as_deref()
+            == Some(REVIEW_SCHEMA_VERSION))
+        .then_some(ReviewSchema::V1);
+    }
     Ok(Job {
         id: r.get(0)?,
         status,
@@ -414,11 +429,7 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
         created_at: created_at.parse().map_err(|e| {
             rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(e))
         })?,
-        summary: r
-            .get::<_, Option<String>>(5)?
-            .as_deref()
-            .map(|s| parse(s, 5))
-            .transpose()?,
+        summary,
         error: r.get(6)?,
     })
 }
@@ -441,7 +452,7 @@ pub(super) fn job_id(id: &str) -> Result<i64, ApiError> {
 
 fn read_job(conn: &Connection, id: i64) -> Result<Job, ApiError> {
     conn.query_row(
-        &format!("SELECT {COLUMNS} FROM jobs WHERE id=?1"),
+        &format!("SELECT {COLUMNS} FROM jobs {REVIEW_JOIN} WHERE id=?1"),
         [id],
         row,
     )
@@ -549,11 +560,13 @@ pub(crate) async fn worker_status(
 
 fn list_sql(visibility: Option<BacktestVisibility>) -> String {
     match visibility {
-        None => format!("SELECT {COLUMNS} FROM jobs WHERE id>?1 ORDER BY id LIMIT ?2"),
+        None => {
+            format!("SELECT {COLUMNS} FROM jobs {REVIEW_JOIN} WHERE id>?1 ORDER BY id LIMIT ?2")
+        }
         // SQLite must see the same predicate as in backtest-queue.sql to
         // seek in the partial index and read only legacy rows.
         Some(BacktestVisibility::Legacy) => format!(
-            "SELECT {COLUMNS} FROM jobs INDEXED BY jobs_legacy_id WHERE id>?1
+            "SELECT {COLUMNS} FROM jobs INDEXED BY jobs_legacy_id {REVIEW_JOIN} WHERE id>?1
              AND CASE WHEN json_valid(request)
                THEN json_extract(request, '$.strategy') IN ('DemoStrategy', 'SmaCrossover') END
              ORDER BY id LIMIT ?2"
