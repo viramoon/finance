@@ -27,9 +27,9 @@ curl 'http://127.0.0.1:8081/api/v1/backtests?limit=20'
 
 ## 配置策略作业
 
-`StrategyBundle` 作业使用 [F2 编译器](strategy-bundle.md) 统一处理文件和登记版本，将编译计划和回放快照关联到同一队列记录。现有 worker 用 Nautilus `BacktestEngine` 执行现金权益的离线模拟成交。提交和查询见 [HTTP 接口](api.md#配置策略提交与结果)。
+`StrategyBundle` 作业使用 [F2 编译器](strategy-bundle.md) 统一处理文件和登记版本，将编译计划和回放快照关联到同一队列记录。worker 用 Nautilus `BacktestEngine` 模拟 USD 权益交易，账户模式默认是 `cash`。配置策略可在 `spec.portfolio` 显式选择 `margin` 并提供完整保证金规则。提交和查询见 [HTTP 接口](api.md#配置策略提交与结果)。
 
-配置作业与实时决策共用收盘指标、配方和目标生成。在回测中，模拟成交更新的组合状态作为下一次收盘求值的输入。实时决策使用显式的只读组合快照，并持久化配方目标。会话输入格式见 [实时决策接口](decision-process.md#配置策略会话输入)。
+配置作业与实时决策共用收盘指标、配方和目标生成。在回测中，模拟成交更新的组合状态作为下一次收盘求值的输入。保证金口径与空头分配只用于配置回测。实时决策使用显式的只读现金组合快照，并持久化配方目标。会话输入格式见 [实时决策接口](decision-process.md#配置策略会话输入)。
 
 配置作业需要同一 finance 构建的 `finance-strategy`。worker 通过本地管道调用 `evaluate-indicators`，运维可用 `FINANCE_STRATEGY_BIN` 指定可执行文件的绝对路径，默认从 `PATH` 查找。历史已完成的作业保留原报告与求值器版本。新运行按 F6 的声明精度求值，核对 `run_manifest.indicator_evaluator` 后再比较历史结果。
 
@@ -54,9 +54,9 @@ curl 'http://127.0.0.1:8081/api/v1/backtests?limit=20'
 
 ### 组合裁决与归因
 
-入场/出场配方只在空仓时按入场条件建仓，按退出条件或持有期减仓。目标权重配方按登记的排序因子生成 Top-N 等权目标，同分按稳定标的 ID 处理。信号使用当日闭合数据，模拟成交最早发生在下一交易日收盘。过滤器阻止新增风险，组合先处理全局风控和减仓，再分配买入预算。套用 `exit_first` 与 `same_session_reentry` 策略时，退出优先级高于同一决策的入场。
+入场/出场配方只在空仓时按入场条件建仓，按退出条件或持有期减仓。目标权重配方按登记的排序因子生成等权目标，同分按稳定标的 ID 处理。`allocator.top_n` 选择最高因子值建多仓，保证金作业的 `allocator.bottom_n_short` 选择最低因子值建空仓。信号使用当日闭合数据，模拟成交最早发生在下一交易日收盘。过滤器阻止新增风险，组合先处理全局风控和减仓，再分配加仓预算。套用 `exit_first` 与 `same_session_reentry` 策略时，退出优先级高于同一决策的入场。
 
-每个配方按 `budget_weight` 分配初始资金并独立维护虚拟现金和持仓，余量保留在组合现金。执行裁决采用以下确定性步骤。
+每个配方按 `budget_weight` 分配初始资金并独立维护虚拟现金和持仓，余量保留在组合现金。现金账户执行裁决采用以下确定性步骤。
 
 1. 固定当次有执行价的减仓。按 `priority` 从小到大逐级处理加仓。同一级先按预算比例和收盘价分配，在各配方内沿用申请金额的比例，然后取整股，余量按标的 ID、配方 ID 分配。每一级完成后固定其接受股数，后续级别只可使用剩余容量。
 2. 对试算数量重新按标的撮合。相反意图按收盘价内撮，内撮份额也按优先级及同级预算比例分配。同级整股余量按配方 ID 分配。外部净额按滑点报价成交。每一侧的外部手续费按实际累计整股和报价计算，按分四舍五入。各级承担加入该级数量后增加的费用，同级按外部成交量分摊，分币余量按配方 ID 分配。
@@ -73,11 +73,17 @@ curl 'http://127.0.0.1:8081/api/v1/backtests?limit=20'
 
 引擎向 Nautilus 提交最终外部净额。无执行价的持仓继续等待，必要减仓优先执行，仍超限的留仓由随后收盘决策纳入风控减仓。对裁剪或拒绝的买入，归因固定其余最终股数，加试第一股未获分配的数量，重新撮合并计算实际费用、现金和敞口。现金不足记为 `sleeve_cash`，随后检查敞口约束。加试仍满足约束时记为 `allocation_order`，表示该股未在逐级裁决和单次顺序复核中分配。`strategy_report` 将原因与请求量、接受量、内外部成交、费用及子账变化关联，并记录组合现金、估值和覆盖。
 
+### 保证金和模拟流动性
+
+选用 `margin` 时，`spec.portfolio.margin` 要求初始保证金比例、维持保证金比例、融资年费率、借券年费率和总杠杆上限。保证金作业按 `budget_weight` 分配组合总敞口额度，以子账带符号持仓的绝对市值核对敞口。模拟账户按外部净持仓检查权益及保证金。融资和借券成本统一计入组合的剩余现金，跨子账抵销后的实际空头才产生借券成本。`risk.long_only_cash` 仍限制显式配置了该组件的子账。初始保证金或杠杆上限导致的裁剪分别记为 `insufficient_initial_margin` 或 `max_leverage_exceeded`。低于维持保证金要求时作业以 `margin_maintenance_breach` 失败。[账户与保证金](portfolio-backtest.md#账户与保证金) · [策略格式](strategy-bundle.md#保证金策略配置)
+
+保证金作业将同标的内撮后的外部净额限制在执行会话日线的实际整股成交量以内。现金作业可通过 `spec.execution.enforce_volume` 启用同一上限。受限意图可成交部分整股，`insufficient_volume` 归因中的 `requested_quantity`、`accepted_quantity` 和 `unfilled_quantity` 按子账意图统计。`strategy_report.volume_audit` 按标的统计外部净额，记录请求股数、日线容量允许的股数 `volume_limit`、实际成交和最终未成交股数。配置执行继续使用固定 `slippage_bps` 与分币舍入，`run_manifest.costs.market_impact_model` 为 `none`。
+
 ### 快照固定与恢复
 
 入队事务按 SHA-256 固定快照原始字节，并按哈希复用同一份数据。`jobs.sqlite3` 中新增的 `strategy_backtest_versions` 保存版本绑定和编译输入元数据，`strategy_backtest_snapshots` 保存经过固定的快照字节。worker 只从队列关联读取快照，校验哈希后运行；同一作业的恢复尝试使用首次入队的数据。运维备份队列时须包含这些表。修改发布文件后，新提交按当前文件固定快照。
 
-成功结果 `run_manifest` 记录规范化方案和组件、Nautilus 版本和源码提交、请求区间、预热、复权口径、日历与时区、费用及滑点、可用性规则、回放字节与每标的数据分区及成分哈希。`strategy_report.pnl_as_of` 标明用于 PnL 的最后完整估值日期。查询摘要可用 `gaps` 排查缺口，可用 manifest 核对版本与数据。隔离复验见 [运行手册](../RUNBOOK.md#隔离验收配置策略作业)。
+成功结果 `run_manifest` 记录规范化方案和组件、Nautilus 版本和源码提交、请求区间、预热、复权口径、日历与时区、费用及滑点、可用性规则、回放字节与每标的数据分区及成分哈希。`run_manifest.account` 记录账户类型和所用保证金参数，`run_manifest.liquidity_model` 记录成交量口径。`strategy_report.pnl_as_of` 标明用于 PnL 的最后完整估值日期，`strategy_report.margin_carry` 分项记录融资利息和借券成本。查询摘要可用 `gaps` 排查缺口，可用 manifest 核对口径、版本与数据。隔离复验见 [运行手册](../RUNBOOK.md#隔离验收配置策略作业)。
 
 ## worker 运行与恢复
 

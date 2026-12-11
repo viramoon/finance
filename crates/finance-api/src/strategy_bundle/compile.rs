@@ -411,14 +411,6 @@ fn registered(
             "The selected component must support the configured asset type and engine.",
         ));
     }
-    if definition.supports_short {
-        return Err(diagnostic(
-            parsed,
-            path,
-            "UNSUPPORTED_SHORT",
-            "The selected component can introduce short exposure in the long-only cash engine.",
-        ));
-    }
     Ok(definition)
 }
 
@@ -595,11 +587,20 @@ fn resolve_modules(
         .iter()
         .map(|factor| (factor.local_id.as_str(), factor))
         .collect();
+    let margin = spec["portfolio"]["account_type"] == "margin";
     let mut modules = Vec::new();
     for (id, module) in object(&spec["modules"]) {
         let path = child_path("/spec/modules", id);
         let use_path = child_path(&path, "use");
         let definition = registered(parsed, &use_path, string(&module["use"]), engine, asset)?;
+        if definition.supports_short && !margin {
+            return Err(diagnostic(
+                parsed,
+                &use_path,
+                "UNSUPPORTED_SHORT",
+                "The selected component requires a margin backtest account.",
+            ));
+        }
         let kind = string(&module["kind"]);
         if kind != definition.kind {
             return Err(slot_mismatch(parsed, &use_path));
@@ -623,7 +624,7 @@ fn resolve_modules(
             depends_on.push(factor_id.to_owned());
         }
         check_availability(parsed, &use_path, available_at, Availability::SessionClose)?;
-        validate_module_parameters(parsed, &path, definition, params)?;
+        validate_module_parameters(parsed, &path, definition, params, margin)?;
         modules.push(CompiledComponent {
             local_id: id.clone(),
             component: definition.id,
@@ -642,12 +643,14 @@ fn validate_module_parameters(
     path: &str,
     definition: &Component,
     params: &Value,
+    margin: bool,
 ) -> Result<(), Diagnostic> {
     match definition.id {
-        "sizing.equal_weight_capped@1.0.0" => check_weight(
+        "sizing.equal_weight_capped@1.0.0" => check_exposure_weight(
             parsed,
             &format!("{path}/params/max_weight_per_asset"),
             &params["max_weight_per_asset"],
+            margin,
         ),
         "risk.long_only_cash@1.0.0" => {
             if params["allow_borrow"] == true {
@@ -708,6 +711,19 @@ fn validate_recipes(parsed: &Parsed, spec: &Value) -> Result<(), Diagnostic> {
                 }
             }
         }
+        if recipe.get("allocator").is_some_and(|reference| {
+            modules[string(reference)]["use"] == "allocator.bottom_n_short@1.0.0"
+        }) && array(&recipe["risk"])
+            .iter()
+            .any(|reference| modules[string(reference)]["use"] == "risk.long_only_cash@1.0.0")
+        {
+            return Err(diagnostic(
+                parsed,
+                &child_path(&path, "risk"),
+                "UNSUPPORTED_SHORT",
+                "A short allocator cannot share a sleeve with the long-only cash risk module.",
+            ));
+        }
     }
     Ok(())
 }
@@ -724,8 +740,100 @@ fn check_weight(parsed: &Parsed, path: &str, value: &Value) -> Result<(), Diagno
     Ok(())
 }
 
+fn check_exposure_weight(
+    parsed: &Parsed,
+    path: &str,
+    value: &Value,
+    margin: bool,
+) -> Result<(), Diagnostic> {
+    if !margin {
+        return check_weight(parsed, path, value);
+    }
+    if decimal(value) < Decimal::ZERO {
+        return Err(diagnostic(
+            parsed,
+            path,
+            "OUT_OF_RANGE",
+            "A margin exposure weight must be nonnegative.",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_account(parsed: &Parsed, spec: &Value) -> Result<bool, Diagnostic> {
+    let portfolio = &spec["portfolio"];
+    let margin = portfolio.get("margin");
+    if portfolio["account_type"] != "margin" {
+        if margin.is_some() {
+            return Err(diagnostic(
+                parsed,
+                "/spec/portfolio/margin",
+                "INVALID_VALUE",
+                "Margin parameters require account_type margin.",
+            ));
+        }
+        return Ok(false);
+    }
+    let margin = margin.ok_or_else(|| {
+        diagnostic(
+            parsed,
+            "/spec/portfolio/margin",
+            "REQUIRED_FIELD",
+            "A margin account requires initial_margin_rate, maintenance_margin_rate, financing_annual_rate, short_borrow_annual_rate and max_leverage.",
+        )
+    })?;
+    let initial = decimal(&margin["initial_margin_rate"]);
+    let maintenance = decimal(&margin["maintenance_margin_rate"]);
+    for (name, valid, detail) in [
+        (
+            "initial_margin_rate",
+            initial > Decimal::ZERO && initial <= Decimal::ONE,
+            "Initial margin must be greater than 0 and at most 1.",
+        ),
+        (
+            "maintenance_margin_rate",
+            (Decimal::ZERO..=initial).contains(&maintenance),
+            "Maintenance margin must be between 0 and the initial margin rate inclusive.",
+        ),
+        (
+            "financing_annual_rate",
+            decimal(&margin["financing_annual_rate"]) >= Decimal::ZERO,
+            "The financing rate must be nonnegative.",
+        ),
+        (
+            "short_borrow_annual_rate",
+            decimal(&margin["short_borrow_annual_rate"]) >= Decimal::ZERO,
+            "The short borrow rate must be nonnegative.",
+        ),
+        (
+            "max_leverage",
+            decimal(&margin["max_leverage"]) > Decimal::ZERO,
+            "Maximum leverage must be positive.",
+        ),
+    ] {
+        if !valid {
+            return Err(diagnostic(
+                parsed,
+                &child_path("/spec/portfolio/margin", name),
+                "OUT_OF_RANGE",
+                detail,
+            ));
+        }
+    }
+    if spec["execution"]["enforce_volume"] == false {
+        return Err(diagnostic(
+            parsed,
+            "/spec/execution/enforce_volume",
+            "INVALID_VALUE",
+            "A margin backtest requires bar volume enforcement.",
+        ));
+    }
+    Ok(true)
+}
+
 fn validate_portfolio(parsed: &Parsed, spec: &Value) -> Result<(), Diagnostic> {
     let portfolio = &spec["portfolio"];
+    let margin = validate_account(parsed, spec)?;
     let amount = decimal(&portfolio["initial_cash"]["amount"]);
     if amount <= Decimal::ZERO || amount.normalize().scale() > 2 {
         return Err(diagnostic(
@@ -736,10 +844,11 @@ fn validate_portfolio(parsed: &Parsed, spec: &Value) -> Result<(), Diagnostic> {
         ));
     }
     for field in ["max_gross_weight", "max_weight_per_asset"] {
-        check_weight(
+        check_exposure_weight(
             parsed,
             &child_path("/spec/portfolio", field),
             &portfolio[field],
+            margin,
         )?;
     }
     let mut allocated = Decimal::ZERO;

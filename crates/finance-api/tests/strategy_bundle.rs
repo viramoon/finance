@@ -247,6 +247,50 @@ fn compiles_target_weights_from_registered_factor_allocator() {
 }
 
 #[test]
+fn compiles_margin_account_and_requires_its_parameters_for_short_allocation() {
+    let short = TARGET_WEIGHTS
+        .replace("allocator.top_n@1.0.0", "allocator.bottom_n_short@1.0.0")
+        .replace("risk: [cash_only]", "risk: []");
+    let error = compile_yaml(&short).unwrap_err();
+    assert_eq!(error.code, "UNSUPPORTED_SHORT");
+    assert_eq!(error.path, "/spec/modules/<key>/use");
+
+    let margin = short.replace(
+        "  portfolio:\n",
+        concat!(
+            "  portfolio:\n",
+            "    account_type: margin\n",
+            "    margin:\n",
+            "      initial_margin_rate: \"0.50\"\n",
+            "      maintenance_margin_rate: \"0.25\"\n",
+            "      financing_annual_rate: \"0.05\"\n",
+            "      short_borrow_annual_rate: \"0.03\"\n",
+            "      max_leverage: \"2\"\n",
+        ),
+    );
+    let plan =
+        compile_yaml(&margin.replace("max_gross_weight: \"1\"\n", "max_gross_weight: \"2\"\n"))
+            .unwrap();
+    let portfolio = &plan.bundle["spec"]["portfolio"];
+    assert_eq!(portfolio["account_type"], "margin");
+    assert_eq!(portfolio["max_gross_weight"], "2");
+    assert_eq!(portfolio["margin"]["initial_margin_rate"], "0.5");
+
+    let missing = margin.replace("      short_borrow_annual_rate: \"0.03\"\n", "");
+    let error = compile_yaml(&missing).unwrap_err();
+    assert_eq!(error.code, "REQUIRED_FIELD");
+    assert_eq!(
+        error.path,
+        "/spec/portfolio/margin/short_borrow_annual_rate"
+    );
+
+    let incompatible = margin.replace("risk: []", "risk: [cash_only]");
+    let error = compile_yaml(&incompatible).unwrap_err();
+    assert_eq!(error.code, "UNSUPPORTED_SHORT");
+    assert_eq!(error.path, "/spec/recipes/<key>/risk");
+}
+
+#[test]
 fn rejects_historical_research_strategy_id_before_binding() {
     const HISTORICAL_ID: &str = "research.factor-momentum";
     let mut bindings = MemoryBindings::default();

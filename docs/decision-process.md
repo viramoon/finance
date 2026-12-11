@@ -10,7 +10,7 @@
 
 SMA CPU 求值器用两个有限窗口比较收盘均线，窗口和以 27 位小数的定点整数保存，比较时使用交叉相乘。收到第 `slow_period` 根闭合 bar 时开始输出，快线严格高于慢线时目标为配置股数，其余为零。回测适配器依原有规则在下一会话使用目标做模拟成交。上游 `DemoStrategy` 仍用于源码构建示例。
 
-`finance-strategy compile` 生成 `fertile.finance/strategy-plan/v1` 配置计划。`StrategyBundle` 的两条生产路径都调用 `BundleSignalEvaluator`。它用同一份收盘序列计算指标，按会话点时成分和组合快照应用入场、退出、排名和组合约束，输出各配方对各标的的整股目标及可选原因。回测用 Nautilus 模拟成交，更新下一会话求值所需的现金、持仓和在途减仓。实时入口使用提供方给出的这些只读快照，输出成交前目标。两条路径在计划、行情、时钟和组合快照一致时逐点产出相同目标。回测报告和提交方式见 [配置策略作业](backtest-jobs.md#配置策略作业)。
+`finance-strategy compile` 生成 `fertile.finance/strategy-plan/v1` 配置计划。`StrategyBundle` 的两条生产路径都调用 `BundleSignalEvaluator`。它用同一份收盘序列计算指标，按会话点时成分和组合快照应用入场、退出、排名和组合约束，输出各配方对各标的的整股目标及可选原因。回测用 Nautilus 模拟成交，更新下一会话求值所需的现金、持仓和在途减仓。实时入口使用提供方给出的只读现金账户快照，输出成交前目标。现金账户计划在行情、时钟和组合快照一致时逐点产出相同目标。保证金账户计划由离线回测执行。[配置策略作业](backtest-jobs.md#配置策略作业)
 
 配置策略以本地标准输入和标准输出管道调用 `finance-strategy evaluate-indicators`。可执行文件默认从 `PATH` 查找，也可用 `FINANCE_STRATEGY_BIN` 设绝对路径。主图和该子进程使用同一 Rust `IndicatorEngine`。会话开盘、收盘、交易日和 OHLCV 按精确文本传入。每个因子选择已编译的 `output`，使用与主图相同的声明精度。每个标的及因子保留增量状态，首次求值和重启时回放所需闭合历史。缺失 bar 或退出点时成分后清除该标的的策略序列，再进入时重新预热。[指标定义与精度](indicators.md)
 

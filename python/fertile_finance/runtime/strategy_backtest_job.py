@@ -12,6 +12,7 @@ from uuid import uuid4
 from ..data_layer.research_catalog import EPOCH, LATEST, ResearchError
 from ..core.research_decimal import EXACT_RESEARCH_CONTEXT
 from ..domain.strategy_indicators import BUILTIN_EVALUATOR_ID
+from ..domain.backtest_liquidity import VolumeAudit
 from ..domain.strategy_plan import SHA256, checked_bundle_plan
 from ..domain.strategy_replay import MAX_REPLAY_BYTES, load_strategy_replay
 
@@ -19,8 +20,12 @@ from ..domain.strategy_replay import MAX_REPLAY_BYTES, load_strategy_replay
 def _checked_plan(request):
     try:
         return checked_bundle_plan(request["plan"])
+    except ResearchError:
+        raise
     except (ValueError, TypeError, KeyError):
-        raise ResearchError("strategy_plan_invalid", "Could not verify the stored compiled plan") from None
+        raise ResearchError(
+            "strategy_plan_invalid", "Could not verify the stored compiled plan"
+        ) from None
 
 
 def _request_interval(request):
@@ -36,7 +41,10 @@ def _request_interval(request):
             return start, end
     except (ValueError, TypeError, KeyError):
         pass
-    raise ResearchError("invalid_date", "Use an increasing UTC midnight interval within 1970–2100 sessions")
+    raise ResearchError(
+        "invalid_date",
+        "Use an increasing UTC midnight interval within 1970–2100 sessions",
+    )
 
 
 def _pinned_bytes(digest, snapshot, queue):
@@ -49,7 +57,9 @@ def _pinned_bytes(digest, snapshot, queue):
             with Path(snapshot).open("rb") as handle:
                 return handle.read(MAX_REPLAY_BYTES + 1)
         if queue is not None:
-            with closing(sqlite3.connect(f"{queue.as_uri()}?mode=ro", uri=True, timeout=5)) as db:
+            with closing(
+                sqlite3.connect(f"{queue.as_uri()}?mode=ro", uri=True, timeout=5)
+            ) as db:
                 row = db.execute(
                     "SELECT CASE WHEN length(content) <= ? THEN content END "
                     "FROM strategy_backtest_snapshots WHERE snapshot_sha256=?",
@@ -57,11 +67,15 @@ def _pinned_bytes(digest, snapshot, queue):
                 ).fetchone()
             if row is not None:
                 if not isinstance(row[0], bytes):
-                    raise ResearchError("strategy_snapshot_invalid", "Invalid stored replay bytes")
+                    raise ResearchError(
+                        "strategy_snapshot_invalid", "Invalid stored replay bytes"
+                    )
                 return row[0]
     except (OSError, sqlite3.Error):
         pass
-    raise ResearchError("strategy_snapshot_missing", "Could not read the pinned local replay")
+    raise ResearchError(
+        "strategy_snapshot_missing", "Could not read the pinned local replay"
+    )
 
 
 def _wire(value):
@@ -71,6 +85,16 @@ def _wire(value):
         return format(value, "f")
     if isinstance(value, date):
         return value.isoformat()
+    if isinstance(value, VolumeAudit):
+        return {
+            "session": value.session.isoformat(),
+            "instrument": value.instrument,
+            "reason": value.reason,
+            "requested_quantity": str(value.requested_quantity),
+            "filled_quantity": str(value.filled_quantity),
+            "unfilled_quantity": str(value.unfilled_quantity),
+            "volume_limit": str(value.volume_limit),
+        }
     if is_dataclass(value):
         return _wire(asdict(value))
     if isinstance(value, dict):
@@ -84,11 +108,14 @@ def _wire(value):
 
 def _nautilus_source_commit():
     toolchain = Path(__file__).resolve().parents[3] / "toolchain.env"
-    return next(line.removeprefix("NAUTILUS_COMMIT=") for line in toolchain.read_text().splitlines()
-                if line.startswith("NAUTILUS_COMMIT="))
+    return next(
+        line.removeprefix("NAUTILUS_COMMIT=")
+        for line in toolchain.read_text().splitlines()
+        if line.startswith("NAUTILUS_COMMIT=")
+    )
 
 
-def _manifest(plan, replay, request):
+def _manifest(plan, replay, request, result):
     bundle = plan["bundle"]
     spec = bundle["spec"]
     execution = spec["execution"]
@@ -122,6 +149,7 @@ def _manifest(plan, replay, request):
             "warmup_sessions": spec["clock"]["warmup_sessions"],
         },
         "availability": replay.availability,
+        "account": result.account,
         "costs": {
             "execution_model": plan["execution"],
             "commission_bps": execution["commission_bps"],
@@ -129,13 +157,17 @@ def _manifest(plan, replay, request):
             "currency": "USD",
             "commission_rounding": "half_up_to_cent_per_external_fill",
             "slippage_price_rounding": "half_up_to_cent_with_one_cent_sell_floor",
+            "market_impact_model": "none",
             "internal_netting_price": "raw_close_without_commission_or_slippage",
         },
+        "liquidity_model": result.liquidity_model,
         "conflict_rules": plan["conflict_rules"],
     }
 
 
-def run_strategy_backtest_job(request, *, snapshot=None, queue=None, signal_observer=None):
+def run_strategy_backtest_job(
+    request, *, snapshot=None, queue=None, signal_observer=None
+):
     plan = _checked_plan(request)
     start, end = _request_interval(request)
     digest = request.get("snapshot_sha256")
@@ -144,37 +176,54 @@ def run_strategy_backtest_job(request, *, snapshot=None, queue=None, signal_obse
     from .strategy_backtest import run_config_strategy_backtest
 
     result = run_config_strategy_backtest(
-        plan=plan, assets=replay.assets, universe=replay.membership, start=replay.start, end=replay.end,
-        history_start=replay.history_start, signal_observer=signal_observer,
+        plan=plan,
+        assets=replay.assets,
+        universe=replay.membership,
+        start=replay.start,
+        end=replay.end,
+        history_start=replay.history_start,
+        signal_observer=signal_observer,
     )
-    equity = {day: value for day, value in result.equity.items() if replay.start <= day <= replay.end}
-    last_mark = max((day for day, value in equity.items() if value is not None), default=None)
+    equity = {
+        day: value
+        for day, value in result.equity.items()
+        if replay.start <= day <= replay.end
+    }
+    last_mark = max(
+        (day for day, value in equity.items() if value is not None), default=None
+    )
     if last_mark is None:
-        raise ResearchError("no_data", "No complete portfolio valuation in the requested interval")
+        raise ResearchError(
+            "no_data", "No complete portfolio valuation in the requested interval"
+        )
     with localcontext(EXACT_RESEARCH_CONTEXT):
         pnl = equity[last_mark] - result.initial_cash
-    return _wire({
-        "run_id": str(uuid4()),
-        "strategy": "StrategyBundle",
-        "instrument": "PORTFOLIO",
-        "start": request["start"],
-        "end": request["end"],
-        "total_orders": result.total_orders,
-        "total_positions": result.total_positions,
-        "pnl": pnl,
-        "currency": "USD",
-        "generated_at": datetime.now(timezone.utc),
-        "run_manifest": _manifest(plan, replay, request),
-        "strategy_report": {
-            "initial_cash": result.initial_cash,
-            "cash": result.cash,
-            "equity": equity,
-            "pnl_as_of": last_mark,
-            "positions": result.positions,
-            "fills": result.fills,
-            "attribution": result.attribution,
-            "sleeves": result.sleeves,
-            "gaps": result.gaps,
-            "windows": result.windows,
-        },
-    })
+    return _wire(
+        {
+            "run_id": str(uuid4()),
+            "strategy": "StrategyBundle",
+            "instrument": "PORTFOLIO",
+            "start": request["start"],
+            "end": request["end"],
+            "total_orders": result.total_orders,
+            "total_positions": result.total_positions,
+            "pnl": pnl,
+            "currency": "USD",
+            "generated_at": datetime.now(timezone.utc),
+            "run_manifest": _manifest(plan, replay, request, result),
+            "strategy_report": {
+                "initial_cash": result.initial_cash,
+                "cash": result.cash,
+                "equity": equity,
+                "pnl_as_of": last_mark,
+                "positions": result.positions,
+                "fills": result.fills,
+                "attribution": result.attribution,
+                "sleeves": result.sleeves,
+                "gaps": result.gaps,
+                "windows": result.windows,
+                "volume_audit": result.volume_audit,
+                "margin_carry": result.margin_carry,
+            },
+        }
+    )

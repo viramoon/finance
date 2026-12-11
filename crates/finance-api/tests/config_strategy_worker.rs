@@ -478,3 +478,77 @@ async fn target_weights_rank_truncate_and_rebalance_to_equal_notional() {
     assert_eq!(decimal(&report["cash"]), Decimal::ZERO);
     assert_eq!(decimal(&summary["pnl"]), Decimal::ZERO);
 }
+
+#[tokio::test]
+#[ignore = "requires the source-built Nautilus Python environment; exercised by Nautilus CI"]
+async fn margin_bundle_audits_volume_limited_short_through_the_worker() {
+    let temp = tempfile::tempdir().unwrap();
+    let data_root = temp.path().join("data");
+    let research_root = temp.path().join("research");
+    fs::create_dir(&research_root).unwrap();
+    generate_replay(
+        &mut python_command(&data_root, &research_root),
+        &data_root,
+        &["--target-weights"],
+    );
+    let app = router(AppState {
+        data_root: data_root.clone(),
+        research_root: research_root.clone(),
+    });
+    let bundle = TARGET_WEIGHTS
+        .replace("allocator.top_n@1.0.0", "allocator.bottom_n_short@1.0.0")
+        .replace("top_n: 5", "top_n: 1")
+        .replace("risk: [cash_only]", "risk: []")
+        .replace(
+            "  portfolio:\n",
+            concat!(
+                "  portfolio:\n",
+                "    account_type: margin\n",
+                "    margin:\n",
+                "      initial_margin_rate: \"0.5\"\n",
+                "      maintenance_margin_rate: \"0.3\"\n",
+                "      financing_annual_rate: \"0.05\"\n",
+                "      short_borrow_annual_rate: \"0.1\"\n",
+                "      max_leverage: \"2\"\n",
+            ),
+        )
+        .replace("amount: \"100000\"", "amount: \"80000\"")
+        .replace("    max_gross_weight: \"1\"", "    max_gross_weight: \"2\"")
+        .replace(
+            "    max_weight_per_asset: \"0.25\"",
+            "    max_weight_per_asset: \"2\"",
+        )
+        .replace("commission_bps: \"2\"", "commission_bps: \"0\"")
+        .replace("slippage_bps: \"5\"", "slippage_bps: \"0\"");
+    let mut submission = inline(&bundle);
+    submission["end"] = json!("2024-03-05T00:00:00Z");
+    let job = submit(&app, "margin-volume", submission).await;
+    let log = temp.path().join("worker.log");
+    let mut worker = Worker::start(&mut python_command(&data_root, &research_root), &log);
+    let completed = await_job(&app, &job, &mut worker, &log).await;
+    let summary = &completed["summary"];
+    let manifest = &summary["run_manifest"];
+    let report = &summary["strategy_report"];
+    assert_eq!(manifest["account"]["account_type"], "margin");
+    assert_eq!(
+        manifest["account"]["margin"]["short_borrow_annual_rate"],
+        "0.1"
+    );
+    assert_eq!(manifest["liquidity_model"], "bar_volume");
+    assert_eq!(manifest["costs"]["market_impact_model"], "none");
+    assert_eq!(
+        decimal(&report["positions"]["AAA.XNYS"]),
+        Decimal::from(-1000)
+    );
+    assert_eq!(decimal(&report["cash"]), Decimal::from(180_000));
+    let short = &report["fills"][0];
+    assert_eq!(short["side"], "sell");
+    assert_eq!(decimal(&short["quantity"]), Decimal::from(1000));
+    let volume = &report["volume_audit"][0];
+    assert_eq!(volume["reason"], "insufficient_volume");
+    assert_eq!(volume["instrument"], "AAA.XNYS");
+    assert_eq!(decimal(&volume["requested_quantity"]), Decimal::from(1600));
+    assert_eq!(decimal(&volume["volume_limit"]), Decimal::from(1000));
+    assert_eq!(decimal(&volume["filled_quantity"]), Decimal::from(1000));
+    assert_eq!(decimal(&volume["unfilled_quantity"]), Decimal::from(600));
+}
