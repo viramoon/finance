@@ -1,9 +1,11 @@
 """Deterministic tests using the F1 synthetic examples and field overrides."""
 
 from dataclasses import replace
+from contextlib import closing
 import json
 import os
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -30,8 +32,11 @@ class MemoryWal:
         self.events = list(events)
 
     def read_after(self, _source, _product, after, limit):
-        batch = self.events[after:after + limit]
-        return [WalRecord(position, event) for position, event in enumerate(batch, after + 1)]
+        batch = self.events[after : after + limit]
+        return [
+            WalRecord(position, event)
+            for position, event in enumerate(batch, after + 1)
+        ]
 
 
 class MarketProjectionTests(unittest.TestCase):
@@ -48,14 +53,19 @@ class MarketProjectionTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         self.product = (self.first.source, self.first.product)
-        self.marker = self.root.joinpath("finance-state", "market-projection", *self.product, "watermark.json")
+        self.marker = self.root.joinpath(
+            "finance-state", "market-projection", *self.product, "watermark.json"
+        )
 
     def watermark(self):
         return json.loads(self.marker.read_text(encoding="utf-8"))["projected_through"]
 
     def latest(self, original):
         return read_latest_event(
-            self.root, *original.stream_key, original.epoch, original.seq,
+            self.root,
+            *original.stream_key,
+            original.epoch,
+            original.seq,
         )
 
     def project(self, wal, limit=20):
@@ -74,13 +84,68 @@ class MarketProjectionTests(unittest.TestCase):
     def test_projection_writes_and_reads_a_committed_batch(self):
         self.assertEqual(self.project(MemoryWal(self.first)), 1)
         self.assertEqual(self.watermark(), "1")
-        partition, = self.partitions()
+        (partition,) = self.partitions()
         self.assertTrue(partition.path.is_file())
         self.assertEqual(self.latest(self.first), self.first)
 
+    def test_partition_indexes_backfill_legacy_files_then_commit_with_new_records(self):
+        self.assertEqual(
+            self.project(MemoryWal(self.first, self.second, self.second), limit=2), 2
+        )
+        self.assertEqual(
+            self.project(MemoryWal(self.first, self.second, self.second), limit=2), 1
+        )
+        path = self.marker.with_name("projection.sqlite3")
+        with closing(sqlite3.connect(path)) as legacy:
+            legacy.executescript("""
+                DROP TABLE market_partition_positions;
+                DROP TABLE market_partition_directory;
+                DROP TABLE market_index_checkpoint;
+            """)
+        with open_projection(self.root, *self.product) as projection:
+            db = projection.db
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (1,))
+            self.assertEqual(
+                db.execute(
+                    "SELECT indexed_through FROM market_index_checkpoint"
+                ).fetchone(),
+                ("3",),
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT latest_position FROM market_partition_directory"
+                ).fetchone(),
+                (f"{2:020d}",),
+            )
+            self.assertEqual(
+                projection.project_batch(
+                    MemoryWal(self.first, self.second, self.second, self.correction), 2
+                ),
+                1,
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT indexed_through FROM market_index_checkpoint"
+                ).fetchone(),
+                ("4",),
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT latest_position, last_available_ts FROM market_partition_directory"
+                ).fetchone(),
+                (f"{4:020d}", f"{self.correction.first_available_ts.integer:020d}"),
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT position FROM market_partition_positions ORDER BY position"
+                ).fetchall(),
+                [(f"{position:020d}",) for position in (1, 2, 4)],
+            )
+        self.assertEqual(self.latest(self.first), self.correction)
+
     def test_latest_event_requires_a_unique_wal_position_in_the_partition(self):
         self.project(MemoryWal(self.first, self.second))
-        partition, = self.partitions()
+        (partition,) = self.partitions()
         with pq.ParquetFile(partition.path) as reader:
             table = reader.read()
         self.assertEqual(self.latest(self.second), self.second)
@@ -88,12 +153,17 @@ class MarketProjectionTests(unittest.TestCase):
         for indices in ([0], [0, 1, 1]):
             with self.subTest(indices=indices):
                 pq.write_table(table.take(indices), partition.path)
-                with self.assertRaisesRegex(ProjectionError, "no unique WAL position 0*2$"):
+                with self.assertRaisesRegex(
+                    ProjectionError, "no unique WAL position 0*2$"
+                ):
                     self.latest(self.second)
 
     def test_latest_event_distinguishes_adjacent_wal_positions_at_uint64_max(self):
         first_position, last_position = 2**64 - 2, 2**64 - 1
-        records = [WalRecord(first_position, self.first), WalRecord(last_position, self.second)]
+        records = [
+            WalRecord(first_position, self.first),
+            WalRecord(last_position, self.second),
+        ]
         wal = MemoryWal()
 
         with open_projection(self.root, *self.product) as projection:
@@ -106,24 +176,34 @@ class MarketProjectionTests(unittest.TestCase):
             with patch.object(wal, "read_after", return_value=records):
                 self.assertEqual(projection.project_batch(wal, 2), 2)
 
-        partition, = self.partitions()
-        self.assertEqual((partition.first_position, partition.last_position), (first_position, last_position))
+        (partition,) = self.partitions()
+        self.assertEqual(
+            (partition.first_position, partition.last_position),
+            (first_position, last_position),
+        )
         self.assertEqual(self.latest(self.first), self.first)
         self.assertEqual(self.latest(self.second), self.second)
 
     def test_projection_readers_reject_directory_and_file_symlinks(self):
         self.project(MemoryWal(self.first))
-        partition, = self.partitions()
+        (partition,) = self.partitions()
         index = self.marker.with_name("projection.sqlite3")
         with TemporaryDirectory() as outside:
             outside = Path(outside)
-            for path in (index.parent.parent, index, partition.path.parent, partition.path):
+            for path in (
+                index.parent.parent,
+                index,
+                partition.path.parent,
+                partition.path,
+            ):
                 for target_dir in (outside, outside / "worktree"):
                     with self.subTest(path=path, target_dir=target_dir):
                         target_dir.mkdir(exist_ok=True)
                         if target_dir != outside:
                             (target_dir / ".git").mkdir(exist_ok=True)
-                            (target_dir / ".git" / "HEAD").write_text("ref: refs/heads/fixture\n", encoding="utf-8")
+                            (target_dir / ".git" / "HEAD").write_text(
+                                "ref: refs/heads/fixture\n", encoding="utf-8"
+                            )
                         target = target_dir / path.name
                         is_directory = path.is_dir()
                         path.rename(target)
@@ -134,7 +214,9 @@ class MarketProjectionTests(unittest.TestCase):
 
     def test_projection_readers_reject_dangling_index_and_sqlite_sidecar_links(self):
         self.project(MemoryWal(self.first))
-        self.marker.with_name("projection.sqlite3-journal").symlink_to("missing-journal")
+        self.marker.with_name("projection.sqlite3-journal").symlink_to(
+            "missing-journal"
+        )
         self.assert_readers_reject("symbolic links are forbidden")
         self.marker.with_name("projection.sqlite3-journal").unlink()
         index = self.marker.with_name("projection.sqlite3")
@@ -142,9 +224,11 @@ class MarketProjectionTests(unittest.TestCase):
         index.symlink_to("missing-index")
         self.assert_readers_reject("symbolic links are forbidden")
 
-    def test_projection_readers_reject_git_worktree_ancestors_and_nested_checkouts(self):
+    def test_projection_readers_reject_git_worktree_ancestors_and_nested_checkouts(
+        self,
+    ):
         self.project(MemoryWal(self.first))
-        partition, = self.partitions()
+        (partition,) = self.partitions()
         marker = self.root / ".git"
         marker.write_text("gitdir: synthetic-linked-worktree\n", encoding="utf-8")
         self.assert_readers_reject("outside Git working trees")
@@ -157,7 +241,7 @@ class MarketProjectionTests(unittest.TestCase):
     def test_projection_readers_accept_regular_atomic_replacements(self):
         wal = MemoryWal(self.first)
         self.project(wal)
-        partition, = self.partitions()
+        (partition,) = self.partitions()
         self.assertEqual(self.latest(self.first), self.first)
 
         wal.events.extend((self.second, self.correction))
@@ -168,7 +252,9 @@ class MarketProjectionTests(unittest.TestCase):
                 projection.project_batch(wal, 20)
             for part in projected_partitions(staged, *self.product):
                 os.replace(part.path, partition.path.with_name(part.path.name))
-            staged_index = staged / self.marker.relative_to(self.root).with_name("projection.sqlite3")
+            staged_index = staged / self.marker.relative_to(self.root).with_name(
+                "projection.sqlite3"
+            )
             os.replace(staged_index, self.marker.with_name("projection.sqlite3"))
 
         self.assertEqual(self.latest(self.first), self.correction)
@@ -179,30 +265,50 @@ class MarketProjectionTests(unittest.TestCase):
         # different original trades because F1 assigned distinct positions.
         second = replace(self.second, payload=self.first.payload)
         duplicate = replace(self.first, receive_ts=second.receive_ts)
-        revised_again = Event.from_dict(self.correction.to_dict() | {
-            "seq": self.gap.seq, "cursor": "synthetic-revision-two", "revision": "2",
-            "payload": {
-                **self.correction.to_dict()["payload"],
-                "replacement": {
-                    "kind": "trade",
-                    "payload": {"price": "663.1300", "quantity": "3", "side": "buy"},
+        revised_again = Event.from_dict(
+            self.correction.to_dict()
+            | {
+                "seq": self.gap.seq,
+                "cursor": "synthetic-revision-two",
+                "revision": "2",
+                "payload": {
+                    **self.correction.to_dict()["payload"],
+                    "replacement": {
+                        "kind": "trade",
+                        "payload": {
+                            "price": "663.1300",
+                            "quantity": "3",
+                            "side": "buy",
+                        },
+                    },
                 },
-            },
-        })
+            }
+        )
         wal = MemoryWal(self.first, second, duplicate, self.correction, revised_again)
         self.assertEqual(self.project(wal), 5)
         self.assertEqual(self.project(wal, 2), 0)
         self.assertEqual(self.watermark(), "5")
-        partition, = self.partitions()
-        self.assertEqual((partition.first_position, partition.last_position, partition.row_count), (1, 5, 4))
+        (partition,) = self.partitions()
+        self.assertEqual(
+            (partition.first_position, partition.last_position, partition.row_count),
+            (1, 5, 4),
+        )
         rows = pq.ParquetFile(partition.path).read().to_pylist()
         self.assertEqual([row["wal_position"] for row in rows], [1, 2, 4, 5])
         self.assertEqual([row["revision"] for row in rows], [0, 0, 1, 2])
         self.assertEqual(rows[-1]["target_seq"], self.first.seq.integer)
-        self.assertEqual([Event.from_json(row["event_json"]) for row in rows], [
-            self.first, second, self.correction, revised_again,
-        ])
-        self.assertEqual(json.loads(rows[0]["event_json"])["payload"]["price"], "663.1200")
+        self.assertEqual(
+            [Event.from_json(row["event_json"]) for row in rows],
+            [
+                self.first,
+                second,
+                self.correction,
+                revised_again,
+            ],
+        )
+        self.assertEqual(
+            json.loads(rows[0]["event_json"])["payload"]["price"], "663.1200"
+        )
         self.assertEqual(self.latest(self.first), revised_again)
         self.assertEqual(self.latest(second), second)
 
@@ -210,7 +316,7 @@ class MarketProjectionTests(unittest.TestCase):
         first, second = self.book
         self.product = (first.source, first.product)
         self.assertEqual(self.project(MemoryWal(first, second)), 2)
-        partition, = self.partitions()
+        (partition,) = self.partitions()
         table = pq.ParquetFile(partition.path).read()
         self.assertEqual(table["seq"].to_pylist(), [2**64 - 2, 2**64 - 1])
         self.assertEqual(self.latest(second), second)
@@ -221,9 +327,11 @@ class MarketProjectionTests(unittest.TestCase):
         quote, trade = [Event.from_dict(event) for event in examples["events"]]
         self.product = (trade.source, trade.product)
         self.assertEqual(self.project(MemoryWal(quote, trade)), 2)
-        partition, = self.partitions()
+        (partition,) = self.partitions()
         rows = pq.ParquetFile(partition.path).read().to_pylist()
-        self.assertEqual([json.loads(row["event_json"]) for row in rows], examples["events"])
+        self.assertEqual(
+            [json.loads(row["event_json"]) for row in rows], examples["events"]
+        )
         self.assertEqual(self.latest(trade), trade)
         self.assertEqual(self.latest(quote), quote)
 
@@ -233,7 +341,9 @@ class MarketProjectionTests(unittest.TestCase):
         wal = MemoryWal(*(Event.from_dict(event) for event in examples["events"]))
         trade = wal.events[-1]
         self.product = (trade.source, trade.product)
-        self.marker = self.root.joinpath("finance-state", "market-projection", *self.product, "watermark.json")
+        self.marker = self.root.joinpath(
+            "finance-state", "market-projection", *self.product, "watermark.json"
+        )
         return wal
 
     def synthetic_worktree(self, path, *, linked=False):
@@ -242,12 +352,19 @@ class MarketProjectionTests(unittest.TestCase):
             (path / ".git").write_text("gitdir: synthetic-checkout\n", encoding="utf-8")
         else:
             (path / ".git").mkdir()
-            (path / ".git" / "HEAD").write_text("ref: refs/heads/synthetic\n", encoding="utf-8")
+            (path / ".git" / "HEAD").write_text(
+                "ref: refs/heads/synthetic\n", encoding="utf-8"
+            )
 
-    def test_option_history_projection_rejects_link_to_worktree_at_source_directory(self):
+    def test_option_history_projection_rejects_link_to_worktree_at_source_directory(
+        self,
+    ):
         wal = self.option_history_wal()
         source, _ = self.product
-        for components in (("catalog", "market-events"), ("finance-state", "market-projection")):
+        for components in (
+            ("catalog", "market-events"),
+            ("finance-state", "market-projection"),
+        ):
             with self.subTest(components=components):
                 data_root = self.root / components[-1]
                 checkout = self.root.joinpath("checkout", components[-1])
@@ -256,10 +373,15 @@ class MarketProjectionTests(unittest.TestCase):
                 parent.mkdir(parents=True)
                 link = parent / source
                 link.symlink_to(checkout, target_is_directory=True)
-                with self.assertRaises(OSError), open_projection(data_root, *self.product) as projection:
+                with (
+                    self.assertRaises(OSError),
+                    open_projection(data_root, *self.product) as projection,
+                ):
                     projection.project_batch(wal, 20)
                 self.assertEqual(list(checkout.iterdir()), [checkout / ".git"])
-                self.assertFalse((data_root / self.marker.relative_to(self.root)).exists())
+                self.assertFalse(
+                    (data_root / self.marker.relative_to(self.root)).exists()
+                )
 
     def test_option_history_projection_rejects_nested_worktree_directories(self):
         wal = self.option_history_wal()
@@ -286,7 +408,12 @@ class MarketProjectionTests(unittest.TestCase):
         target.write_bytes(b"fixed synthetic content")
         state = self.marker.parent
         state.mkdir(parents=True)
-        for name in ("projection.sqlite3", "projection.sqlite3-journal", "projection.sqlite3-wal", "projection.sqlite3-shm"):
+        for name in (
+            "projection.sqlite3",
+            "projection.sqlite3-journal",
+            "projection.sqlite3-wal",
+            "projection.sqlite3-shm",
+        ):
             with self.subTest(name=name):
                 link = state / name
                 link.symlink_to(target)
@@ -298,7 +425,9 @@ class MarketProjectionTests(unittest.TestCase):
                 self.assertTrue(link.is_symlink())
                 link.unlink()
 
-    def test_option_history_projection_rejects_state_replacement_before_transaction(self):
+    def test_option_history_projection_rejects_state_replacement_before_transaction(
+        self,
+    ):
         wal = self.option_history_wal()
         state = self.marker.parent
         held = self.root / "held-state"
@@ -311,13 +440,19 @@ class MarketProjectionTests(unittest.TestCase):
             state.symlink_to(checkout, target_is_directory=True)
             return read(*args)
 
-        with open_projection(self.root, *self.product) as projection, patch.object(wal, "read_after", replace_state):
+        with (
+            open_projection(self.root, *self.product) as projection,
+            patch.object(wal, "read_after", replace_state),
+        ):
             with self.assertRaises((OSError, ProjectionError)):
                 projection.project_batch(wal, 20)
         self.assertEqual(list(checkout.iterdir()), [checkout / ".git"])
-        self.assertEqual(json.loads((held / "watermark.json").read_text(encoding="utf-8")), {
-            "projected_through": "0",
-        })
+        self.assertEqual(
+            json.loads((held / "watermark.json").read_text(encoding="utf-8")),
+            {
+                "projected_through": "0",
+            },
+        )
         state.unlink()
         held.rename(state)
         self.assertEqual(self.project(wal), 2)
@@ -336,7 +471,10 @@ class MarketProjectionTests(unittest.TestCase):
             journal.symlink_to(target)
             return read(*args)
 
-        with open_projection(self.root, *self.product) as projection, patch.object(wal, "read_after", add_journal_link):
+        with (
+            open_projection(self.root, *self.product) as projection,
+            patch.object(wal, "read_after", add_journal_link),
+        ):
             with self.assertRaisesRegex(ProjectionError, "invalid projection file"):
                 projection.project_batch(wal, 20)
         self.assertEqual(target.read_bytes(), b"fixed synthetic content")
@@ -345,7 +483,9 @@ class MarketProjectionTests(unittest.TestCase):
         self.assertEqual(self.watermark(), "0")
         self.assertEqual(self.partitions(), [])
 
-    def test_option_history_projection_rechecks_catalog_before_parquet_publication(self):
+    def test_option_history_projection_rechecks_catalog_before_parquet_publication(
+        self,
+    ):
         wal = self.option_history_wal()
         catalog = self.root.joinpath("catalog", "market-events", *self.product)
         held = self.root / "held-catalog"
@@ -375,10 +515,12 @@ class MarketProjectionTests(unittest.TestCase):
             destinations.append(path)
             raise OSError("synthetic loss after publish")
 
-        with patch.object(market_projector, "_publish_parquet", side_effect=fail_after_publish):
+        with patch.object(
+            market_projector, "_publish_parquet", side_effect=fail_after_publish
+        ):
             with self.assertRaisesRegex(OSError, "synthetic loss"):
                 self.project(wal, 2)
-        path, = destinations
+        (path,) = destinations
         inode = path.stat().st_ino
         self.assertEqual(self.partitions(), [])
         self.assertEqual(self.watermark(), "0")
@@ -391,9 +533,14 @@ class MarketProjectionTests(unittest.TestCase):
         self.assertEqual(self.project(wal, 1), 1)
         self.assertEqual(self.project(wal, 20), 1)
         self.assertEqual(self.watermark(), "4")
-        self.assertEqual([(part.first_position, part.last_position) for part in self.partitions()], [
-            (1, 2), (3, 3), (4, 4),
-        ])
+        self.assertEqual(
+            [(part.first_position, part.last_position) for part in self.partitions()],
+            [
+                (1, 2),
+                (3, 3),
+                (4, 4),
+            ],
+        )
         self.assertEqual(self.latest(self.first), self.correction)
 
     def test_retry_rejects_mismatched_partition_without_advancing_checkpoint(self):
@@ -406,7 +553,9 @@ class MarketProjectionTests(unittest.TestCase):
             publish(path, rows)
             raise OSError("synthetic loss after publish")
 
-        with patch.object(market_projector, "_publish_parquet", side_effect=fail_after_publish) as interrupted:
+        with patch.object(
+            market_projector, "_publish_parquet", side_effect=fail_after_publish
+        ) as interrupted:
             with self.assertRaisesRegex(OSError, "synthetic loss after publish"):
                 self.project(wal)
         path, _ = interrupted.call_args.args
@@ -417,17 +566,24 @@ class MarketProjectionTests(unittest.TestCase):
         different_event = pa.array([self.second.to_json()], type=event_json.type)
         mismatches = {
             "row content": published.set_column(
-                published.schema.get_field_index("event_json"), event_json, different_event,
+                published.schema.get_field_index("event_json"),
+                event_json,
+                different_event,
             ),
-            "schema metadata": published.replace_schema_metadata({
-                **published.schema.metadata, b"finance.market_projection.version": b"2",
-            }),
+            "schema metadata": published.replace_schema_metadata(
+                {
+                    **published.schema.metadata,
+                    b"finance.market_projection.version": b"2",
+                }
+            ),
         }
 
         for mismatch, table in mismatches.items():
             with self.subTest(mismatch=mismatch):
                 pq.write_table(table, path)
-                with self.assertRaisesRegex(ProjectionError, "existing partition differs from replay at WAL 4$"):
+                with self.assertRaisesRegex(
+                    ProjectionError, "existing partition differs from replay at WAL 4$"
+                ):
                     self.project(wal)
                 self.assertEqual(self.watermark(), "3")
                 self.assertEqual(self.partitions(), committed)
@@ -440,12 +596,19 @@ class MarketProjectionTests(unittest.TestCase):
         pq.write_table(published, path)
         self.assertEqual(self.project(wal), 1)
         self.assertEqual(self.watermark(), "4")
-        self.assertEqual([partition.path for partition in self.partitions()], [committed[0].path, path])
+        self.assertEqual(
+            [partition.path for partition in self.partitions()],
+            [committed[0].path, path],
+        )
 
     def test_checkpoint_commit_before_watermark_repair(self):
         wal = MemoryWal(self.first)
         with open_projection(self.root, *self.product) as projection:
-            with patch.object(market_projector, "atomic_json", side_effect=OSError("synthetic disk fault")):
+            with patch.object(
+                market_projector,
+                "atomic_json",
+                side_effect=OSError("synthetic disk fault"),
+            ):
                 with self.assertRaisesRegex(OSError, "synthetic disk fault"):
                     projection.project_batch(wal, 1)
         self.assertEqual(self.watermark(), "0")
@@ -467,8 +630,12 @@ class MarketProjectionTests(unittest.TestCase):
     def test_reject_stale_revision_without_advancing(self):
         wal = MemoryWal(self.first, self.second, self.correction)
         self.assertEqual(self.project(wal), 3)
-        wal.events.append(replace(self.correction, seq=self.gap.seq, cursor=self.gap.cursor))
-        with self.assertRaisesRegex(ProjectionError, "invalid correction kind or revision"):
+        wal.events.append(
+            replace(self.correction, seq=self.gap.seq, cursor=self.gap.cursor)
+        )
+        with self.assertRaisesRegex(
+            ProjectionError, "invalid correction kind or revision"
+        ):
             self.project(wal)
         self.assertEqual(self.watermark(), "3")
         self.assertEqual(self.latest(self.first), self.correction)
@@ -484,15 +651,20 @@ class MarketProjectionTests(unittest.TestCase):
         self.assertEqual(self.project(wal, 1), 1)
         self.assertEqual(self.project(wal, 1), 1)
         self.assertEqual(self.watermark(), "2")
-        partition, = self.partitions()
+        (partition,) = self.partitions()
         self.assertEqual((partition.first_position, partition.last_position), (1, 1))
 
     def test_exclusive_writer_and_contiguous_wal_page_checked(self):
         wal = MemoryWal(self.first)
         with open_projection(self.root, *self.product) as projection:
-            with self.assertRaises(BlockingIOError), open_projection(self.root, *self.product):
+            with (
+                self.assertRaises(BlockingIOError),
+                open_projection(self.root, *self.product),
+            ):
                 pass
-            with patch.object(wal, "read_after", return_value=[WalRecord(2, self.first)]):
+            with patch.object(
+                wal, "read_after", return_value=[WalRecord(2, self.first)]
+            ):
                 with self.assertRaisesRegex(ProjectionError, "missing position"):
                     projection.project_batch(wal, 1)
         self.assertEqual(self.watermark(), "0")

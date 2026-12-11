@@ -31,6 +31,10 @@ fn backtest_list_openapi_adds_optional_legacy_visibility_and_keeps_int64_cursor(
         visibility["schema"],
         json!({"$ref": "#/components/schemas/BacktestVisibility"})
     );
+    let include_summary = parameter("include_summary");
+    assert_eq!(include_summary["in"], "query");
+    assert_eq!(include_summary["required"], false);
+    assert_eq!(include_summary["schema"], json!({"type": "boolean"}));
     assert_eq!(
         spec["components"]["schemas"]["BacktestVisibility"],
         json!({"type": "string", "enum": ["legacy"]})

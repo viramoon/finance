@@ -52,22 +52,30 @@ impl SubscriptionInstrumentRegistry {
     /// Validate the full update and normalize the set before handing it to the owner.
     pub fn validate(
         &self,
-        mut watchlist: Vec<InstrumentId>,
+        watchlist: Vec<InstrumentId>,
         depth_focus: Option<InstrumentId>,
     ) -> Option<SubscriptionDemand> {
-        if watchlist.iter().any(|id| !self.0.contains(id))
-            || depth_focus
-                .as_ref()
-                .is_some_and(|id| !self.0.contains(id) || depth_symbol(id).is_none())
-        {
-            return None;
-        }
+        let (demand, rejected, focus_rejected) = self.reconcile(watchlist, depth_focus);
+        (rejected.is_empty() && !focus_rejected).then_some(demand)
+    }
+
+    /// Normalize each part independently against the same registry as strict requests.
+    pub fn reconcile(
+        &self,
+        mut watchlist: Vec<InstrumentId>,
+        depth_focus: Option<InstrumentId>,
+    ) -> (SubscriptionDemand, Vec<InstrumentId>, bool) {
         watchlist.sort_unstable_by(|left, right| left.as_str().cmp(right.as_str()));
         watchlist.dedup();
-        Some(SubscriptionDemand {
+        let (watchlist, rejected) = watchlist.into_iter().partition(|id| self.0.contains(id));
+        let focus_rejected = depth_focus
+            .as_ref()
+            .is_some_and(|id| !self.0.contains(id) || depth_symbol(id).is_none());
+        let demand = SubscriptionDemand {
             watchlist,
-            depth_focus,
-        })
+            depth_focus: depth_focus.filter(|_| !focus_rejected),
+        };
+        (demand, rejected, focus_rejected)
     }
 }
 
@@ -125,9 +133,21 @@ impl SubscriptionDemandHandle {
 
     /// Replace atomically. Equivalent sets do not wake the owner.
     pub fn replace(&self, demand: SubscriptionDemand) -> Option<SubscriptionDemand> {
+        self.replace_preserving_depth(demand, false)
+    }
+
+    /// Leave the current focus in place when the incoming focus was rejected.
+    pub fn replace_preserving_depth(
+        &self,
+        mut demand: SubscriptionDemand,
+        preserve_depth_focus: bool,
+    ) -> Option<SubscriptionDemand> {
         let mut accepted = false;
         self.0.send_if_modified(|current| {
             accepted = !self.0.is_closed();
+            if preserve_depth_focus {
+                demand.depth_focus.clone_from(&current.depth_focus);
+            }
             if !accepted || *current == demand {
                 return false;
             }

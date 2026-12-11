@@ -25,35 +25,86 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from .collector_store import atomic_json
-from ..core.market_protocol import ContextKind, Correction, Event, Kind, OptionHistoryKind, U64Text
+from ..core.market_protocol import (
+    BarClosed,
+    ContextKind,
+    Correction,
+    Event,
+    Kind,
+    OptionHistoryKind,
+    U64Text,
+)
 
 
 _TOKEN = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 _MAX_BATCH = 4096
 _INDEX_NAME = "projection.sqlite3"
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-_MARKET_KINDS = frozenset((
-    Kind.BAR_CLOSED, Kind.TRADE, Kind.SNAPSHOT, Kind.DELTA, *ContextKind,
-    *OptionHistoryKind,
-))
+_MARKET_KINDS = frozenset(
+    (
+        Kind.BAR_CLOSED,
+        Kind.TRADE,
+        Kind.SNAPSHOT,
+        Kind.DELTA,
+        *ContextKind,
+        *OptionHistoryKind,
+    )
+)
+_DIRECTORY_KINDS = (
+    Kind.BAR_CLOSED,
+    Kind.TRADE,
+    Kind.SNAPSHOT,
+    Kind.DELTA,
+    ContextKind.FUNDING_RATE,
+    ContextKind.OPEN_INTEREST,
+    ContextKind.PERPETUAL_CONTEXT,
+    OptionHistoryKind.TRADE,
+    OptionHistoryKind.QUOTE,
+)
+_KIND_MASK = {str(kind): 1 << ordinal for ordinal, kind in enumerate(_DIRECTORY_KINDS)}
+_MARKET_INDEX = (
+    """CREATE TABLE IF NOT EXISTS market_index_checkpoint (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        indexed_through TEXT NOT NULL
+    )""",
+    "INSERT OR IGNORE INTO market_index_checkpoint VALUES (1, '0')",
+    """CREATE TABLE IF NOT EXISTS market_partition_directory (
+        instrument_id TEXT NOT NULL, channel TEXT NOT NULL, asset_kind TEXT NOT NULL, venue TEXT NOT NULL,
+        kinds INTEGER NOT NULL, first_available_ts TEXT NOT NULL, last_available_ts TEXT NOT NULL,
+        latest_position TEXT NOT NULL, latest_snapshot_position TEXT,
+        PRIMARY KEY (instrument_id, channel)
+    ) WITHOUT ROWID""",
+    """CREATE TABLE IF NOT EXISTS market_partition_positions (
+        instrument_id TEXT NOT NULL, channel TEXT NOT NULL, position TEXT NOT NULL,
+        event_time TEXT NOT NULL, available_ts TEXT NOT NULL,
+        PRIMARY KEY (instrument_id, channel, position)
+    ) WITHOUT ROWID""",
+    """CREATE INDEX IF NOT EXISTS market_partition_position_time
+        ON market_partition_positions (instrument_id, channel, event_time, position)""",
+    """CREATE INDEX IF NOT EXISTS market_partition_position_availability
+        ON market_partition_positions (instrument_id, channel, available_ts, position)""",
+)
 
-_PARQUET_SCHEMA = pa.schema([
-    ("wal_position", pa.uint64()),
-    ("source", pa.string()),
-    ("product", pa.string()),
-    ("channel", pa.string()),
-    ("instrument_id", pa.string()),
-    ("kind", pa.string()),
-    ("epoch", pa.uint64()),
-    ("seq", pa.uint64()),
-    ("revision", pa.uint64()),
-    ("exchange_ts", pa.uint64()),
-    ("receive_ts", pa.uint64()),
-    ("first_available_ts", pa.uint64()),
-    ("target_epoch", pa.uint64()),
-    ("target_seq", pa.uint64()),
-    ("event_json", pa.large_string()),
-], metadata={b"finance.market_projection.version": b"1"})
+_PARQUET_SCHEMA = pa.schema(
+    [
+        ("wal_position", pa.uint64()),
+        ("source", pa.string()),
+        ("product", pa.string()),
+        ("channel", pa.string()),
+        ("instrument_id", pa.string()),
+        ("kind", pa.string()),
+        ("epoch", pa.uint64()),
+        ("seq", pa.uint64()),
+        ("revision", pa.uint64()),
+        ("exchange_ts", pa.uint64()),
+        ("receive_ts", pa.uint64()),
+        ("first_available_ts", pa.uint64()),
+        ("target_epoch", pa.uint64()),
+        ("target_seq", pa.uint64()),
+        ("event_json", pa.large_string()),
+    ],
+    metadata={b"finance.market_projection.version": b"1"},
+)
 
 # WAL positions use zero-padded decimal text so ordering remains exact above
 # SQLite's signed integer limit. F1 epochs, sequences and revisions retain text.
@@ -104,7 +155,9 @@ class WalRecord:
 
 
 class WalPageReader(Protocol):
-    def read_after(self, source: str, product: str, after: int, limit: int) -> list[WalRecord]: ...
+    def read_after(
+        self, source: str, product: str, after: int, limit: int
+    ) -> list[WalRecord]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,7 +169,10 @@ class ProjectedPartition:
 
 
 def _product_paths(data_root: Path, source: str, product: str) -> tuple[Path, Path]:
-    if not all(isinstance(token, str) and _TOKEN.fullmatch(token) for token in (source, product)):
+    if not all(
+        isinstance(token, str) and _TOKEN.fullmatch(token)
+        for token in (source, product)
+    ):
         raise ProjectionError("invalid source or product")
     return (
         data_root / "finance-state" / "market-projection" / source / product,
@@ -177,7 +233,9 @@ def _pinned_path(directory: int) -> Path:
     return Path(f"/proc/self/fd/{directory}")
 
 
-def _check_regular(metadata: os.stat_result, name: str, *, allow_unlinked: bool = False) -> None:
+def _check_regular(
+    metadata: os.stat_result, name: str, *, allow_unlinked: bool = False
+) -> None:
     allowed_links = (0, 1) if allow_unlinked else (1,)
     if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink not in allowed_links:
         raise ProjectionError(f"invalid projection file {name}")
@@ -185,8 +243,14 @@ def _check_regular(metadata: os.stat_result, name: str, *, allow_unlinked: bool 
 
 @contextmanager
 def _regular_file(directory: int, name: str, *, create: bool = False):
-    flags = os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_RDWR | os.O_CREAT if create else os.O_RDONLY)
-    with os.fdopen(os.open(name, flags, 0o666, dir_fd=directory), "r+b" if create else "rb") as file:
+    flags = (
+        os.O_NOFOLLOW
+        | os.O_NONBLOCK
+        | (os.O_RDWR | os.O_CREAT if create else os.O_RDONLY)
+    )
+    with os.fdopen(
+        os.open(name, flags, 0o666, dir_fd=directory), "r+b" if create else "rb"
+    ) as file:
         _check_regular(os.fstat(file.fileno()), name, allow_unlinked=not create)
         yield file
 
@@ -209,10 +273,18 @@ def _write_index(directory: int):
         path = _pinned_path(directory) / _INDEX_NAME
         with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db:
             resolved = Path(db.execute("PRAGMA database_list").fetchone()[2])
-            with _projection_directory(resolved.parent, create=False) as resolved_directory:
-                same_directory = os.path.samestat(os.fstat(directory), os.fstat(resolved_directory))
-                metadata = os.stat(resolved.name, dir_fd=resolved_directory, follow_symlinks=False)
-                if not same_directory or not os.path.samestat(os.fstat(index.fileno()), metadata):
+            with _projection_directory(
+                resolved.parent, create=False
+            ) as resolved_directory:
+                same_directory = os.path.samestat(
+                    os.fstat(directory), os.fstat(resolved_directory)
+                )
+                metadata = os.stat(
+                    resolved.name, dir_fd=resolved_directory, follow_symlinks=False
+                )
+                if not same_directory or not os.path.samestat(
+                    os.fstat(index.fileno()), metadata
+                ):
                     raise ProjectionError("projection index changed while opening")
             yield db
 
@@ -225,18 +297,33 @@ class WalCommand:
 
     def _call(self, command: str, *arguments: str) -> str:
         result = subprocess.run(
-            [*self.command, command, *arguments], check=True, encoding="utf-8",
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            [*self.command, command, *arguments],
+            check=True,
+            encoding="utf-8",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
         )
         return result.stdout
 
     def products(self) -> list[tuple[str, str]]:
-        return [(item["source"], item["product"]) for item in json.loads(self._call("products"))]
+        return [
+            (item["source"], item["product"])
+            for item in json.loads(self._call("products"))
+        ]
 
-    def read_after(self, source: str, product: str, after: int, limit: int) -> list[WalRecord]:
+    def read_after(
+        self, source: str, product: str, after: int, limit: int
+    ) -> list[WalRecord]:
         page = self._call(
-            "read", "--source", source, "--product", product,
-            "--after", str(after), "--limit", str(limit),
+            "read",
+            "--source",
+            source,
+            "--product",
+            product,
+            "--after",
+            str(after),
+            "--limit",
+            str(limit),
         )
         records = []
         # JSON strings may contain Unicode line separators; only ASCII LF
@@ -244,7 +331,11 @@ class WalCommand:
         for line in page.split("\n"):
             if line:
                 row = json.loads(line)
-                records.append(WalRecord(U64Text(row["position"]).integer, Event.from_dict(row["event"])))
+                records.append(
+                    WalRecord(
+                        U64Text(row["position"]).integer, Event.from_dict(row["event"])
+                    )
+                )
         return records
 
 
@@ -253,8 +344,160 @@ def _fingerprint(event: Event) -> bytes:
     # A transport retry can update the receipt clock. Preserve the first
     # receipt in Parquet and require the other fields to agree.
     del wire["receive_ts"]
-    canonical = json.dumps(wire, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    canonical = json.dumps(
+        wire, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+    )
     return sha256(canonical.encode("utf-8")).digest()
+
+
+def _index_partition(db: sqlite3.Connection, record: WalRecord) -> None:
+    event = record.event
+    position = f"{record.position:020d}"
+    payload = event.payload
+    effective = (
+        payload.replacement.payload if isinstance(payload, Correction) else payload
+    )
+    event_time = (
+        effective.open_ts
+        if isinstance(effective, BarClosed)
+        else event.exchange_ts or event.receive_ts
+    )
+    key = (event.instrument_id, event.channel)
+    observed = f"{event.first_available_ts.integer:020d}"
+    db.execute(
+        "INSERT INTO market_partition_positions VALUES (?, ?, ?, ?, ?)",
+        (*key, position, f"{event_time.integer:020d}", observed),
+    )
+    if isinstance(payload, Correction):
+        db.execute(
+            """UPDATE market_partition_directory
+                      SET latest_position = ?, last_available_ts = max(last_available_ts, ?)
+                      WHERE instrument_id = ? AND channel = ?""",
+            (position, observed, *key),
+        )
+        return
+    if event.kind not in _MARKET_KINDS:
+        if event.kind in (Kind.GAP, Kind.RESET, Kind.STATUS):
+            db.execute(
+                """UPDATE market_partition_directory SET latest_position = ?
+                          WHERE instrument_id = ? AND channel = ?""",
+                (position, *key),
+            )
+        return
+    snapshot = position if event.kind == Kind.SNAPSHOT else None
+    db.execute(
+        """INSERT INTO market_partition_directory VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(instrument_id, channel) DO UPDATE SET
+               kinds = kinds | excluded.kinds,
+               first_available_ts = min(first_available_ts, excluded.first_available_ts),
+               last_available_ts = max(last_available_ts, excluded.last_available_ts),
+               latest_position = excluded.latest_position,
+               latest_snapshot_position = coalesce(excluded.latest_snapshot_position, latest_snapshot_position)""",
+        (
+            *key,
+            str(event.asset_kind),
+            event.venue,
+            _KIND_MASK[str(event.kind)],
+            observed,
+            observed,
+            position,
+            snapshot,
+        ),
+    )
+
+
+def _market_index_position(db: sqlite3.Connection) -> int | None:
+    if (
+        db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE name = 'market_index_checkpoint'"
+        ).fetchone()
+        is None
+    ):
+        return None
+    (through,) = db.execute(
+        "SELECT indexed_through FROM market_index_checkpoint WHERE singleton = 1"
+    ).fetchone()
+    return U64Text(through).integer
+
+
+def _advance_market_index(db: sqlite3.Connection, through: int) -> None:
+    db.execute(
+        "UPDATE market_index_checkpoint SET indexed_through = ? WHERE singleton = 1",
+        (str(through),),
+    )
+
+
+def _backfill_market_index(
+    db: sqlite3.Connection,
+    catalog: Path,
+    catalog_directory: int,
+    product_key: tuple[str, str],
+    through: int,
+) -> None:
+    indexed = _market_index_position(db)
+    if indexed is None:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            for statement in _MARKET_INDEX:
+                db.execute(statement)
+        indexed = 0
+    if indexed > through:
+        raise ProjectionError("market partition index is ahead of the projection")
+    while indexed < through:
+        # The product writer lock keeps the committed ranges stable. Commit one
+        # range at a time so a restart can resume without repeating the prefix.
+        partition = db.execute(
+            """SELECT first_position, last_position, row_count FROM partitions
+                WHERE first_position > ? ORDER BY first_position LIMIT 1""",
+            (f"{indexed:020d}",),
+        ).fetchone()
+        if partition is None:
+            # Duplicate-only projection batches do not publish Parquet files.
+            with db:
+                _advance_market_index(db, through)
+            return
+        first, last, count = partition
+        with db:
+            start, end = int(first), int(last)
+            if (
+                not indexed < start <= end <= through
+                or not 1 <= count <= end - start + 1 <= _MAX_BATCH
+            ):
+                raise ProjectionError("invalid committed market partition bounds")
+            path = _partition_path(catalog, start, end)
+            previous = start - 1
+            rows = 0
+            with (
+                _regular_file(catalog_directory, path.name) as file,
+                pq.ParquetFile(file, pre_buffer=False) as parquet,
+            ):
+                if not parquet.schema_arrow.equals(
+                    _PARQUET_SCHEMA, check_metadata=True
+                ):
+                    raise ProjectionError("invalid committed market partition schema")
+                for batch in parquet.iter_batches(
+                    columns=["wal_position", "event_json"],
+                    batch_size=256,
+                    use_threads=False,
+                ):
+                    for position, raw in zip(
+                        batch[0].to_pylist(), batch[1].to_pylist(), strict=True
+                    ):
+                        event = Event.from_json(raw)
+                        if (
+                            not previous < position <= end
+                            or (event.source, event.product) != product_key
+                        ):
+                            raise ProjectionError(
+                                "invalid committed market partition event"
+                            )
+                        _index_partition(db, WalRecord(position, event))
+                        previous = position
+                        rows += 1
+            if rows != count:
+                raise ProjectionError("invalid committed market partition row count")
+            _advance_market_index(db, end)
+        indexed = end
 
 
 def _parquet_row(record: WalRecord) -> dict:
@@ -270,7 +513,9 @@ def _parquet_row(record: WalRecord) -> dict:
         "epoch": event.epoch.integer,
         "seq": event.seq.integer,
         "revision": event.revision.integer,
-        "exchange_ts": event.exchange_ts.integer if event.exchange_ts is not None else None,
+        "exchange_ts": event.exchange_ts.integer
+        if event.exchange_ts is not None
+        else None,
         "receive_ts": event.receive_ts.integer,
         "first_available_ts": event.first_available_ts.integer,
         "target_epoch": correction.target_epoch.integer if correction else None,
@@ -289,7 +534,9 @@ def _publish_parquet(dest: Path, rows: list[dict]) -> None:
                 with pq.ParquetFile(existing, pre_buffer=False) as parquet:
                     persisted = parquet.read(use_threads=False)
                 if not persisted.equals(table, check_metadata=True):
-                    raise ProjectionError(f"existing partition differs from replay at WAL {rows[0]['wal_position']}")
+                    raise ProjectionError(
+                        f"existing partition differs from replay at WAL {rows[0]['wal_position']}"
+                    )
                 os.fsync(existing.fileno())
         except FileNotFoundError:
             name = f".{dest.name}.tmp"
@@ -312,8 +559,13 @@ def _publish_parquet(dest: Path, rows: list[dict]) -> None:
 
 class ProductProjection:
     def __init__(
-        self, db: sqlite3.Connection, state: Path, state_directory: int,
-        catalog: Path, source: str, product: str,
+        self,
+        db: sqlite3.Connection,
+        state: Path,
+        state_directory: int,
+        catalog: Path,
+        source: str,
+        product: str,
     ):
         self.db = db
         self.state = state
@@ -324,7 +576,9 @@ class ProductProjection:
     def _check_named_state(self) -> None:
         # SQLite can use a resolved pathname for its journals.
         with _projection_directory(self.state, create=False) as named_state:
-            if not os.path.samestat(os.fstat(named_state), os.fstat(self.state_directory)):
+            if not os.path.samestat(
+                os.fstat(named_state), os.fstat(self.state_directory)
+            ):
                 raise ProjectionError("projection state directory changed")
             _check_index_sidecars(named_state)
 
@@ -332,7 +586,9 @@ class ProductProjection:
         through, pending = self.db.execute(
             "SELECT projected_through, pending_through FROM checkpoint WHERE singleton=1"
         ).fetchone()
-        return U64Text(through).integer, U64Text(pending).integer if pending is not None else None
+        return U64Text(through).integer, U64Text(
+            pending
+        ).integer if pending is not None else None
 
     def publish_watermark(self) -> None:
         through, _ = self._positions()
@@ -352,7 +608,8 @@ class ProductProjection:
         key = (*stream, str(event.epoch), str(event.seq))
         digest = _fingerprint(event)
         previous = self.db.execute(
-            "SELECT fingerprint FROM seen WHERE channel=? AND instrument_id=? AND epoch=? AND seq=?", key,
+            "SELECT fingerprint FROM seen WHERE channel=? AND instrument_id=? AND epoch=? AND seq=?",
+            key,
         ).fetchone()
         if previous is not None:
             if previous[0] != digest:
@@ -378,10 +635,16 @@ class ProductProjection:
             target,
         ).fetchone()
         if original is None:
-            raise ProjectionError(f"missing original for correction at WAL {record.position}")
+            raise ProjectionError(
+                f"missing original for correction at WAL {record.position}"
+            )
         kind, revision = original
-        if correction.replacement.kind != kind or event.revision.integer <= int(revision):
-            raise ProjectionError(f"invalid correction kind or revision at WAL {record.position}")
+        if correction.replacement.kind != kind or event.revision.integer <= int(
+            revision
+        ):
+            raise ProjectionError(
+                f"invalid correction kind or revision at WAL {record.position}"
+            )
         self.db.execute(
             "UPDATE latest SET revision=?, position=? WHERE channel=? AND instrument_id=? AND epoch=? AND seq=?",
             (str(event.revision), f"{record.position:020d}", *target),
@@ -397,10 +660,13 @@ class ProductProjection:
             raise ProjectionError("invalid pending projection range")
         records = reader.read_after(*self.product_key, through, count)
         if len(records) > count or any(
-            record.position != position or (record.event.source, record.event.product) != self.product_key
+            record.position != position
+            or (record.event.source, record.event.product) != self.product_key
             for position, record in enumerate(records, through + 1)
         ):
-            raise ProjectionError("WAL page has a missing position or incorrect product")
+            raise ProjectionError(
+                "WAL page has a missing position or incorrect product"
+            )
         last = through + len(records)
         if pending is not None and last != pending:
             raise ProjectionError("WAL prefix ends inside a pending projection range")
@@ -413,19 +679,28 @@ class ProductProjection:
             # Pin this exact range before publishing so a growing WAL or a
             # changed page size cannot create overlapping files after restart.
             with self.db:
-                self.db.execute("UPDATE checkpoint SET pending_through=? WHERE singleton=1", (str(last),))
+                self.db.execute(
+                    "UPDATE checkpoint SET pending_through=? WHERE singleton=1",
+                    (str(last),),
+                )
         first = through + 1
         with self.db:
-            rows = [_parquet_row(record) for record in records if self._index_record(record)]
+            rows = []
+            for record in records:
+                if self._index_record(record):
+                    _index_partition(self.db, record)
+                    rows.append(_parquet_row(record))
             if rows:
                 _publish_parquet(_partition_path(self.catalog, first, last), rows)
                 self.db.execute(
-                    "INSERT INTO partitions VALUES (?, ?, ?)", (f"{first:020d}", f"{last:020d}", len(rows)),
+                    "INSERT INTO partitions VALUES (?, ?, ?)",
+                    (f"{first:020d}", f"{last:020d}", len(rows)),
                 )
             self.db.execute(
                 "UPDATE checkpoint SET projected_through=?, pending_through=NULL WHERE singleton=1",
                 (str(last),),
             )
+            _advance_market_index(self.db, last)
         self.publish_watermark()
         return len(records)
 
@@ -443,13 +718,23 @@ def open_projection(data_root: Path, source: str, product: str):
             db.execute("PRAGMA synchronous=EXTRA")
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version == 0:
-                if any(name.endswith(".parquet") for name in os.listdir(catalog_directory)):
-                    raise ProjectionError("Parquet exists without its projection index; rebuild both together")
+                if any(
+                    name.endswith(".parquet") for name in os.listdir(catalog_directory)
+                ):
+                    raise ProjectionError(
+                        "Parquet exists without its projection index; rebuild both together"
+                    )
                 db.executescript(_INITIALIZE)
                 os.fsync(state_directory)
             elif version != 1:
                 raise ProjectionError("unsupported projection index version")
-            projection = ProductProjection(db, state, state_directory, catalog, source, product)
+            projection = ProductProjection(
+                db, state, state_directory, catalog, source, product
+            )
+            through, _ = projection._positions()
+            _backfill_market_index(
+                db, catalog, catalog_directory, (source, product), through
+            )
             projection.publish_watermark()
             yield projection
 
@@ -475,7 +760,9 @@ def _checked_read_path(path: Path, expected_type) -> bool:
     except FileNotFoundError:
         return False
     if stat.S_ISLNK(mode):
-        raise ProjectionError(f"symbolic links are forbidden in projection paths: {path}")
+        raise ProjectionError(
+            f"symbolic links are forbidden in projection paths: {path}"
+        )
     if not expected_type(mode):
         raise ProjectionError(f"unexpected file type in projection path: {path}")
     return True
@@ -490,7 +777,9 @@ def _reject_checkout_path(path: Path) -> None:
     except FileNotFoundError:
         return
     if stat.S_ISREG(mode) or stat.S_ISLNK(mode):
-        raise ProjectionError(f"projection paths must be outside Git working trees: {path}")
+        raise ProjectionError(
+            f"projection paths must be outside Git working trees: {path}"
+        )
 
 
 def _read_root(data_root: Path) -> Path:
@@ -511,7 +800,9 @@ def _read_directory(root: Path, directory: Path) -> bool:
     return True
 
 
-def projected_partitions(data_root: Path, source: str, product: str) -> list[ProjectedPartition]:
+def projected_partitions(
+    data_root: Path, source: str, product: str
+) -> list[ProjectedPartition]:
     """List the committed Parquet files in ascending local WAL order."""
     root = _read_root(data_root)
     state, catalog = _product_paths(root, source, product)
@@ -525,13 +816,21 @@ def projected_partitions(data_root: Path, source: str, product: str) -> list[Pro
         ):
             path = _partition_path(catalog, int(first), int(last))
             if not catalog_exists or not _checked_read_path(path, stat.S_ISREG):
-                raise ProjectionError(f"committed projection file missing for WAL range {first}..{last}")
+                raise ProjectionError(
+                    f"committed projection file missing for WAL range {first}..{last}"
+                )
             partitions.append(ProjectedPartition(path, int(first), int(last), count))
         return partitions
 
 
 def read_latest_event(
-    data_root: Path, source: str, product: str, channel: str, instrument_id: str, epoch: str, seq: str,
+    data_root: Path,
+    source: str,
+    product: str,
+    channel: str,
+    instrument_id: str,
+    epoch: str,
+    seq: str,
 ) -> Event | None:
     """Read the original event or latest correction for a projected F1 position."""
     root = _read_root(data_root)
@@ -552,22 +851,43 @@ def read_latest_event(
             (position,),
         ).fetchone()
         if bounds is None or bounds[1] < position:
-            raise ProjectionError(f"projection index has no file for WAL position {position}")
+            raise ProjectionError(
+                f"projection index has no file for WAL position {position}"
+            )
         parquet = _partition_path(catalog, int(bounds[0]), int(bounds[1]))
-        if not _read_directory(root, catalog) or not _checked_read_path(parquet, stat.S_ISREG):
-            raise ProjectionError(f"committed projection file missing for WAL position {position}")
+        if not _read_directory(root, catalog) or not _checked_read_path(
+            parquet, stat.S_ISREG
+        ):
+            raise ProjectionError(
+                f"committed projection file missing for WAL position {position}"
+            )
         with open(
-            parquet, "rb", opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK),
+            parquet,
+            "rb",
+            opener=lambda path, flags: os.open(
+                path, flags | os.O_NOFOLLOW | os.O_NONBLOCK
+            ),
         ) as file:
             if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
-                raise ProjectionError(f"unexpected file type in projection path: {parquet}")
+                raise ProjectionError(
+                    f"unexpected file type in projection path: {parquet}"
+                )
             # Dataset scans can release Python-backed files or buffers on Arrow
             # workers after read_table returns, racing interpreter shutdown.
             with pq.ParquetFile(file, pre_buffer=False) as reader:
-                table = reader.read(columns=["wal_position", "event_json"], use_threads=False)
-        table = table.filter(pc.equal(table["wal_position"], pa.scalar(int(position), pa.uint64())))
+                table = reader.read(
+                    columns=["wal_position", "event_json"], use_threads=False
+                )
+        table = table.filter(
+            pc.call_function(
+                "equal",
+                [table["wal_position"], pa.scalar(int(position), pa.uint64())],
+            )
+        )
         if table.num_rows != 1:
-            raise ProjectionError(f"projection file has no unique WAL position {position}")
+            raise ProjectionError(
+                f"projection file has no unique WAL position {position}"
+            )
         return Event.from_json(table["event_json"][0].as_py())
 
 
@@ -577,7 +897,9 @@ def main() -> int:
     parser.add_argument("--wal-bin", default="finance-market-wal")
     parser.add_argument("--batch-size", default=512, type=int)
     parser.add_argument("--poll-seconds", default=1.0, type=float)
-    parser.add_argument("--once", action="store_true", help="exit after catching up to the WAL")
+    parser.add_argument(
+        "--once", action="store_true", help="exit after catching up to the WAL"
+    )
     args = parser.parse_args()
     if not 1 <= args.batch_size <= _MAX_BATCH:
         parser.error(f"--batch-size must be in 1..{_MAX_BATCH}")
@@ -606,7 +928,10 @@ def main() -> int:
                     break
                 stop.wait(args.poll_seconds)
     except subprocess.CalledProcessError as exc:
-        print(f"finance-projector: WAL reader exited with status {exc.returncode}", file=sys.stderr)
+        print(
+            f"finance-projector: WAL reader exited with status {exc.returncode}",
+            file=sys.stderr,
+        )
         return 1
     except (OSError, ValueError, sqlite3.Error) as exc:
         print(f"finance-projector: {exc}", file=sys.stderr)

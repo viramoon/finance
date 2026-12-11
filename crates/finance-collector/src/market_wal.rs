@@ -7,7 +7,7 @@ use std::{
     path::Path,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use finance_market_protocol::{Event, Token, U64Text, decode_json};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -159,7 +159,7 @@ impl Checkpoint {
         })
     }
 
-    fn ranges(&self) -> impl Iterator<Item = SegmentRange<'_>> {
+    fn ranges(&self) -> impl DoubleEndedIterator<Item = SegmentRange<'_>> {
         self.manifest
             .segments
             .iter()
@@ -744,6 +744,71 @@ impl WalReader {
             }
         }
         Ok(records)
+    }
+
+    /// Read indexed positions in descending WAL order, opening each matching segment once.
+    /// The same frame-byte budget as a sequential page applies to the returned prefix.
+    pub fn read_latest_positions(&self, mut positions: &[u64]) -> Result<Vec<WalRecord>> {
+        if positions.is_empty() {
+            return Ok(Vec::new());
+        }
+        ensure!(
+            positions.len() <= MAX_REPLAY_RECORDS
+                && positions[0] <= self.durable_position()
+                && positions.last() != Some(&0)
+                && positions.windows(2).all(|pair| pair[0] > pair[1]),
+            "invalid indexed WAL positions"
+        );
+        let dir = self
+            .dir
+            .as_ref()
+            .context("indexed WAL directory is missing")?;
+        let mut records = Vec::new();
+        let mut bytes = 0;
+        for range in self.state.ranges().rev() {
+            ensure!(
+                positions[0] <= range.last,
+                "indexed WAL position is missing"
+            );
+            let count = positions.partition_point(|&position| position >= range.first);
+            if count == 0 {
+                continue;
+            }
+            let (wanted, remaining) = positions.split_at(count);
+            let file = dir.open_segment(&segment_filename(range.first))?;
+            let mut reader = SegmentReader::new(&file, range)?;
+            let mut selected = Vec::new();
+            for &target in wanted.iter().rev() {
+                loop {
+                    let (record, frame_bytes) = reader
+                        .next_record()?
+                        .context("indexed WAL position is missing")?;
+                    self.state.check_product(&record.event)?;
+                    ensure!(
+                        record.generation <= self.state.generation,
+                        "WAL checkpoint predates a committed writer generation"
+                    );
+                    let position = record.position.get();
+                    ensure!(position <= target, "indexed WAL position is missing");
+                    if position == target {
+                        selected.push((record, frame_bytes));
+                        break;
+                    }
+                }
+            }
+            for (record, frame_bytes) in selected.into_iter().rev() {
+                records.push(record);
+                bytes += frame_bytes;
+                if bytes >= PAGE_BYTES {
+                    return Ok(records);
+                }
+            }
+            positions = remaining;
+            if positions.is_empty() {
+                return Ok(records);
+            }
+        }
+        bail!("indexed WAL position is missing")
     }
 }
 

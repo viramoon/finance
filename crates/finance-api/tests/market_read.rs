@@ -20,6 +20,9 @@ const WAL: &str = "/api/v1/market/wal?source=fixture&product=us-etf-delayed";
 const MARKS: &str = "/api/v1/market/watermarks?source=fixture&product=us-etf-delayed";
 const GAPS: &str = "/api/v1/quality/gaps?source=fixture&product=us-etf-delayed";
 const LATEST: &str = "/api/v1/market/projection/latest?source=fixture&product=us-etf-delayed&channel=trades&instrument_id=SPY.ARCA&epoch=41&seq=";
+const MARKET_DIRECTORY: &str =
+    "/api/v1/market/projection/market-partitions?source=fixture&product=us-etf-delayed";
+const PARTITION_RECORDS: &str = "/api/v1/market/projection/market-partition-records?source=fixture&product=us-etf-delayed&instrument_id=SPY.ARCA&channel=trades";
 
 fn app(root: &Path) -> Router {
     router(AppState {
@@ -459,6 +462,8 @@ async fn python_projector_index_is_readable_over_http() {
     let mut ingress = MarketIngress::open(root.path(), policy(TRADES, true)).unwrap();
     let events = publish(&mut ingress, &[0, 1, 1, 2], true);
     ingress.flush().unwrap();
+    let sparse = publish(&mut ingress, &[7], true);
+    ingress.flush().unwrap();
     publish(&mut ingress, &[3], true);
     let context = publish_perpetual_context(root.path());
     let python = std::env::var_os("FINANCE_F3_TEST_PYTHON").unwrap();
@@ -492,16 +497,63 @@ async fn python_projector_index_is_readable_over_http() {
         mark["watermarks"],
         json!({
             "source_latest": {
-                "channel": events[3]["channel"],
-                "instrument_id": events[3]["instrument_id"],
-                "epoch": events[3]["epoch"],
-                "seq": events[3]["seq"],
-                "exchange_ts": events[3]["exchange_ts"],
-                "receive_ts": events[3]["receive_ts"],
+                "channel": sparse[0]["channel"],
+                "instrument_id": sparse[0]["instrument_id"],
+                "epoch": sparse[0]["epoch"],
+                "seq": sparse[0]["seq"],
+                "exchange_ts": sparse[0]["exchange_ts"],
+                "receive_ts": sparse[0]["receive_ts"],
             },
-            "local_durable": "4", "projected": "4", "remote_verified": null,
+            "local_durable": "5", "projected": "5", "remote_verified": null,
         })
     );
+    let directory = get(&app, &format!("{MARKET_DIRECTORY}&limit=1"), StatusCode::OK).await;
+    assert_eq!(directory["items"][0]["instrument_id"], "SPY.ARCA");
+    assert_eq!(directory["items"][0]["kinds"], json!(["trade"]));
+    assert_eq!(
+        directory["items"][0]["latest_snapshot_position"],
+        Value::Null
+    );
+    let next = &directory["next_after"];
+    assert_eq!(
+        next,
+        &json!({"instrument_id": "SPY.ARCA", "channel": "trades"})
+    );
+    let directory = get(
+        &app,
+        &format!("{MARKET_DIRECTORY}&after_instrument_id=SPY.ARCA&after_channel=trades&limit=1"),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(directory["items"][0]["instrument_id"], "SPY.BATS");
+    assert_eq!(directory["next_after"], Value::Null);
+    let recent = get(
+        &app,
+        &format!("{PARTITION_RECORDS}&limit=2"),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(recent["through"], "5");
+    assert_eq!(recent["records"].as_array().unwrap().len(), 2);
+    assert_eq!(recent["records"][0]["position"], "2");
+    assert_eq!(recent["records"][1]["position"], "4");
+    assert_eq!(recent["next_before"], "2");
+    let older = get(
+        &app,
+        &format!("{PARTITION_RECORDS}&before=2&through=5&from_ns=1760000000123456789&until_ns=1760000000123456790"),
+        StatusCode::OK,
+    ).await;
+    assert_eq!(older["records"].as_array().unwrap().len(), 1);
+    assert_eq!(older["records"][0]["event"], events[0]);
+    assert_eq!(older["next_before"], Value::Null);
+    let historical = get(
+        &app,
+        &format!("{PARTITION_RECORDS}&until_available_ns=1760001300123456789"),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(historical["records"].as_array().unwrap().len(), 2);
+    assert_eq!(historical["records"][1]["event"], events[1]);
     let mut files: Vec<_> = fs::read_dir(projection_dir(root.path()))
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
