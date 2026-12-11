@@ -57,6 +57,31 @@ FINANCE_STRATEGY_BIN="$target_dir/debug/finance-strategy" \
   "$build_root/venv/bin/python" -B -m unittest discover -s tests -v
 ```
 
+### Python 静态检查
+
+从仓库根目录执行。静态工具装在临时虚拟环境中。Pyright 通过源码构建和 `research` 组共用的 Python 解析锁定的运行依赖。
+
+```bash
+build_root=${FINANCE_BUILD_ROOT:-/home/box/fertile/cache/finance}
+static_tools=$(mktemp -d)
+python3 -m venv "$static_tools"
+"$static_tools/bin/python" -m pip install -r scripts/requirements-python-static.txt
+(
+  export PATH="$static_tools/bin:$PATH"
+  ruff check --no-cache
+  python -B scripts/check_python_static.py format
+  python -B scripts/check_python_static.py types --pythonpath "$build_root/venv/bin/python"
+)
+```
+
+[pyproject.toml](../pyproject.toml) 的检查范围为 `python/`、`tests/` 和 `scripts/`，覆盖四个实现层和兼容模块。Ruff lint 检查语法错误和 Pyflakes 规则。两个兼容模块通过 `import *` 保留旧导出，只有这两个模块的 Ruff `F403` 使用精确路径例外。Pyright 使用 `basic` 模式并开启不可达代码检查。
+
+接入时 Ruff lint 报出 11 项，已显式标明兼容导出、明确研究 catalog 的 `main` 绑定，并移除测试中的未使用导入。Ruff 初扫 160 个文件，108 个需格式化。存量基线保留 107 个仍有格式差异的文件。Pyright 基线保留 677 项，主要来自依赖的类型声明、可选值和未完整标注的历史代码。已澄清 `DataGap.filled_from` 的日期类型和包根的延迟导出。5 项不可达报告对应仍有用的运行时校验。策略测试中的一处导入由测试运行时动态添加路径。
+
+[存量基线](../scripts/python-static-baseline.json) 按路径与内容摘要核对格式差异，并按文件、源码行、规则、文本及重复次数核对类型报告。新增诊断、已变化且仍不符合格式的文件、工具异常均使 CI 失败。修完存量问题后，可为对应入口加 `--prune-baseline` 移除已消失的记录。此参数只缩减已有基线。
+
+[Nautilus 源码构建工作流](../.github/workflows/nautilus-source.yml) 使用同一组检查，保留现有 unittest。静态检查仅读取仓库源码和类型信息。
+
 ## 研究作业
 
 源码构建的 Python 环境包含研究日线导入器和均线策略。配置、运行和费用见 [历史回测](../docs/historical-backtest.md)。
