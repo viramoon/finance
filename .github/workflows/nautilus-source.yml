@@ -130,6 +130,14 @@ jobs:
           python3 scripts/check-api-e2e.py
           python3 "$FINANCE_SAMPLE_REPO/scripts/test-job-recovery.py"
           FINANCE_COLLECTOR_BIN="$CARGO_TARGET_DIR/debug/finance-collector" "$FINANCE_BUILD_ROOT/venv/bin/python" tests/collector_drill.py
+      - name: Python 静态检查
+        run: |
+          python3 -m venv "$RUNNER_TEMP/finance-python-static"
+          export PATH="$RUNNER_TEMP/finance-python-static/bin:$PATH"
+          python -m pip install -r scripts/requirements-python-static.txt
+          ruff check --no-cache
+          python -B scripts/check_python_static.py format
+          python -B scripts/check_python_static.py types --pythonpath "$FINANCE_BUILD_ROOT/venv/bin/python"
       - name: 保存构建来源、耗时与回测日志
         if: ${{ !cancelled() && (github.event_name != 'pull_request' || steps.data-guard.outcome == 'success') }}
         uses: actions/upload-artifact@v4

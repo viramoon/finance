@@ -19,7 +19,7 @@ from fertile_finance.market_projector import (
     projected_partitions,
     read_latest_event,
 )
-from fertile_finance.market_protocol import Event, U64Text
+from fertile_finance.market_protocol import Event
 
 
 _EXAMPLES = Path(__file__).resolve().parents[1] / "protocol" / "v1" / "examples.json"

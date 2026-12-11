@@ -3,6 +3,7 @@
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from datetime import date
+from datetime import date as _Date
 from decimal import Decimal
 
 
@@ -53,4 +54,4 @@ class DataGap:
     date: date
     instrument_id: str
     kind: str
-    filled_from: date | None = None
+    filled_from: _Date | None = None

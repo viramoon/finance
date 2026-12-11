@@ -20,3 +20,24 @@ build = [
   "packaging>=25",
 ]
 research = ["scipy", "statsmodels"]
+
+[tool.ruff]
+target-version = "py312"
+include = ["python/**/*.py", "tests/**/*.py", "scripts/**/*.py"]
+
+[tool.ruff.lint]
+select = ["E9", "F"]
+
+[tool.ruff.lint.per-file-ignores]
+"python/fertile_finance/research_catalog.py" = ["F403"]
+"python/fertile_finance/research_factors.py" = ["F403"]
+
+[tool.ruff.format]
+line-ending = "lf"
+
+[tool.pyright]
+include = ["python", "tests", "scripts"]
+extraPaths = ["python"]
+pythonVersion = "3.12"
+typeCheckingMode = "basic"
+reportUnreachable = "error"
