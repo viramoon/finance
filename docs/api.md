@@ -75,7 +75,9 @@ POST /api/v1/backtests 接收带 Idempotency-Key 的任务并返回 202。GET /a
 
 使用 `source: {"kind":"inline","format":"yaml","content":"<配置文件内容>"}` 可直接编译并登记。内联文件和相同已登记版本使用同一编译路径。同一键、相同区间和相同规范化配置哈希返回原作业 ID。使用同一键提交另一份有效配置或区间返回 409 `key_conflict`。指定未知登记版本返回 404 `strategy_version_not_found`，缺少已发布的本地回放快照返回 422 `no_data`。
 
-列表与详情以已登记版本和 `content_sha256` 表示配置作业请求。成功摘要保留通用作业字段，`instrument` 为 `PORTFOLIO`，并带有 `run_manifest` 与 `strategy_report`。前者锁定实际执行版本与回放数据，后者包含净值、仓位、成交、子账、冲突归因和覆盖。金额、价格、数量和权重以十进制字符串表示，回放时钟的 UTC 纳秒时间戳也以字符串传输。已有 `DemoStrategy` 和 `SmaCrossover` 请求、详情及历史摘要仍可读取。参见 [配置策略作业](backtest-jobs.md#配置策略作业)。
+配置文档的 `spec.portfolio.account_type` 选择账户口径，缺省为 `cash`。`margin` 作业在 `spec.portfolio.margin` 提供全部显式参数。旧注册版本按已固定的配置哈希运行。[保证金策略配置](strategy-bundle.md#保证金策略配置)
+
+列表与详情以已登记版本和 `content_sha256` 表示配置作业请求。成功摘要保留通用作业字段，`instrument` 为 `PORTFOLIO`，并带有 `run_manifest` 与 `strategy_report`。前者锁定实际执行版本、回放数据和所用账户及流动性口径，后者包含净值、仓位、成交、子账、冲突归因、覆盖、成交量审计和保证金持有成本。金额、价格、数量、权重和成交量审计的整股计数以十进制字符串表示，回放时钟的 UTC 纳秒时间戳以字符串传输。已有 `DemoStrategy` 和 `SmaCrossover` 请求、详情及历史摘要仍可读取。[配置策略作业](backtest-jobs.md#配置策略作业)
 
 ## 第二批策略回测与研究契约
 

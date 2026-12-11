@@ -18,7 +18,7 @@ class UniverseSnapshot:
 
 @dataclass(frozen=True)
 class TargetWeights:
-    """Long-only weights effective from the named session close."""
+    """Portfolio weights effective from the named session close."""
 
     date: date
     available_ts: int

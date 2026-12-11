@@ -102,6 +102,9 @@
               "pattern": "^(?:-?(0|[1-9][0-9]{0,9})(\\.[0-9]{1,18})?)(?![\\s\\S])",
               "type": "string"
             },
+            "enforce_volume": {
+              "type": "boolean"
+            },
             "lot_size_policy": {
               "const": "instrument_master"
             },
@@ -615,6 +618,42 @@
                     "type": "object"
                   },
                   "use": {
+                    "const": "allocator.bottom_n_short@1.0.0"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "allocator"
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "factor": {
+                        "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                        "type": "string"
+                      },
+                      "top_n": {
+                        "maximum": 1000,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "factor",
+                      "top_n"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
                     "const": "allocator.top_n@1.0.0"
                   }
                 },
@@ -893,6 +932,12 @@
         "portfolio": {
           "additionalProperties": false,
           "properties": {
+            "account_type": {
+              "enum": [
+                "cash",
+                "margin"
+              ]
+            },
             "allocation": {
               "const": "fixed_budgets"
             },
@@ -911,6 +956,39 @@
               "required": [
                 "currency",
                 "amount"
+              ],
+              "type": "object"
+            },
+            "margin": {
+              "additionalProperties": false,
+              "properties": {
+                "financing_annual_rate": {
+                  "pattern": "^(?:-?(0|[1-9][0-9]{0,9})(\\.[0-9]{1,18})?)(?![\\s\\S])",
+                  "type": "string"
+                },
+                "initial_margin_rate": {
+                  "pattern": "^(?:-?(0|[1-9][0-9]{0,9})(\\.[0-9]{1,18})?)(?![\\s\\S])",
+                  "type": "string"
+                },
+                "maintenance_margin_rate": {
+                  "pattern": "^(?:-?(0|[1-9][0-9]{0,9})(\\.[0-9]{1,18})?)(?![\\s\\S])",
+                  "type": "string"
+                },
+                "max_leverage": {
+                  "pattern": "^(?:-?(0|[1-9][0-9]{0,9})(\\.[0-9]{1,18})?)(?![\\s\\S])",
+                  "type": "string"
+                },
+                "short_borrow_annual_rate": {
+                  "pattern": "^(?:-?(0|[1-9][0-9]{0,9})(\\.[0-9]{1,18})?)(?![\\s\\S])",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "initial_margin_rate",
+                "maintenance_margin_rate",
+                "financing_annual_rate",
+                "short_borrow_annual_rate",
+                "max_leverage"
               ],
               "type": "object"
             },

@@ -8,7 +8,7 @@ use crate::indicators::{
 
 use super::catalog::Availability;
 use super::schema::{
-    COMMISSION_BPS, Field, LOT_SIZE_POLICY, Rule, SLIPPAGE_BPS, TextFormat, field,
+    COMMISSION_BPS, ENFORCE_VOLUME, Field, LOT_SIZE_POLICY, Rule, SLIPPAGE_BPS, TextFormat, field,
 };
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -152,6 +152,20 @@ const COMMON: Component = Component {
 
 static BASE_COMPONENTS: &[Component] = &[
     Component {
+        id: "allocator.bottom_n_short@1.0.0",
+        kind: "allocator",
+        inputs: Cow::Borrowed(&[FACTOR_INPUT]),
+        output: TARGET_OUTPUT,
+        factor_parameters: &["factor"],
+        supports_short: true,
+        description: "Rank eligible members by ascending FactorValue and allocate equal negative TargetWeights to up to N members in a margin backtest. Break equal scores by stable instrument ID.",
+        parameters: Cow::Borrowed(&[
+            field("factor", FACTOR),
+            field("top_n", Rule::Integer { min: 1, max: 1000 }),
+        ]),
+        ..COMMON
+    },
+    Component {
         id: "allocator.top_n@1.0.0",
         kind: "allocator",
         inputs: Cow::Borrowed(&[FACTOR_INPUT]),
@@ -213,7 +227,12 @@ static BASE_COMPONENTS: &[Component] = &[
         position_state: &["filled_quantity"],
         availability: Availability::NextSessionClose,
         description: "Use the next session close for cash-equity simulation with instrument-master lot sizes.",
-        parameters: Cow::Borrowed(&[LOT_SIZE_POLICY, COMMISSION_BPS, SLIPPAGE_BPS]),
+        parameters: Cow::Borrowed(&[
+            LOT_SIZE_POLICY,
+            COMMISSION_BPS,
+            SLIPPAGE_BPS,
+            ENFORCE_VOLUME,
+        ]),
         ..COMMON
     },
     Component {

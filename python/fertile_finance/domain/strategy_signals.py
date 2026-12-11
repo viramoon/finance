@@ -14,7 +14,7 @@ from ..core.research_decimal import EXACT_RESEARCH_CONTEXT
 from ..data_layer.research_catalog import ResearchError
 from .strategy_allocation import Claim, Limit, allocate
 from .strategy_indicators import IndicatorEvaluator, RustIndicatorEvaluator
-from .strategy_plan import BUNDLE_PLAN_VERSION, plan_decimal
+from .strategy_plan import BUNDLE_PLAN_VERSION, CASH_RISK, SHORT_ALLOCATOR, plan_decimal
 
 if TYPE_CHECKING:
     from nautilus_trader.model.data import Bar
@@ -62,6 +62,7 @@ class _SleeveRules:
     priority: int
     maximum_gross: Fraction
     maximum_asset: Fraction
+    cash_only: bool
     components: tuple[str, ...]
 
 
@@ -71,46 +72,105 @@ def mark_equity(cash, bars, members, holdings):
     if not any(key in bars for key in members) and not any(holdings.values()):
         return None
     with localcontext(EXACT_RESEARCH_CONTEXT, prec=80):
-        return cash + sum(shares * bars[key].close.as_decimal() for key, shares in holdings.items() if shares)
+        return cash + sum(
+            shares * bars[key].close.as_decimal()
+            for key, shares in holdings.items()
+            if shares
+        )
+
+
+def reduction_quantity(current, change):
+    if current * change >= 0:
+        return 0
+    return change if abs(change) <= abs(current) else -current
 
 
 class BundleSignalEvaluator:
     """Keep indicator history and accept the portfolio state at each closed session."""
 
     def __init__(
-        self, plan: dict, *, indicator_evaluator: IndicatorEvaluator | None = None,
+        self,
+        plan: dict,
+        *,
+        indicator_evaluator: IndicatorEvaluator | None = None,
         stopped: Callable[[], bool] | None = None,
+        allow_margin: bool = False,
     ):
         if plan.get("plan_version") != BUNDLE_PLAN_VERSION:
-            raise ResearchError("unsupported_strategy_plan", "Supply a trusted version 1 compiled strategy plan")
+            raise ResearchError(
+                "unsupported_strategy_plan",
+                "Supply a trusted version 1 compiled strategy plan",
+            )
         spec = plan["bundle"]["spec"]
+        self.margin = spec["portfolio"].get("account_type") == "margin"
+        if self.margin and not allow_margin:
+            raise ResearchError(
+                "unsupported_strategy_plan",
+                "Margin StrategyBundles require backtest execution",
+            )
         self.reentry = spec["policy"]["same_session_reentry"]
         self.factors = spec["factors"]
         self.modules = spec["modules"]
         self.indicator_evaluator = indicator_evaluator
-        self.indicator_backend = RustIndicatorEvaluator(stopped=stopped) if indicator_evaluator is None else None
+        self.indicator_backend = (
+            RustIndicatorEvaluator(stopped=stopped)
+            if indicator_evaluator is None
+            else None
+        )
         # External observations also load compiler plans from a local file.
         # Reject malformed cyclic graphs before an observation traverses them.
-        TopologicalSorter({name: component.get("depends_on", ()) for name, component in self.factors.items()}).prepare()
+        TopologicalSorter(
+            {
+                name: component.get("depends_on", ())
+                for name, component in self.factors.items()
+            }
+        ).prepare()
         self.history = {}
         self.session_times = {}
         self.factor_values = {}
         self.gross_cap = Fraction(plan_decimal(spec["portfolio"]["max_gross_weight"]))
-        self.asset_cap = Fraction(plan_decimal(spec["portfolio"]["max_weight_per_asset"]))
+        self.asset_cap = Fraction(
+            plan_decimal(spec["portfolio"]["max_weight_per_asset"])
+        )
         self.sleeves = {}
         for row in plan["sleeves"]:
             name = row["recipe"]
             recipe = spec["recipes"][name]
             budget = Fraction(plan_decimal(row["budget_weight"]))
-            risk_caps = [Fraction(plan_decimal(self.modules[key]["params"]["max_gross_weight"]))
-                         for key in recipe["risk"]]
+            gross = budget * self.gross_cap if self.margin else budget
+            risk_caps = [
+                Fraction(plan_decimal(self.modules[key]["params"]["max_gross_weight"]))
+                for key in recipe["risk"]
+            ]
             sizing = self.modules.get(recipe.get("sizing"))
-            cap = Fraction(plan_decimal(sizing["params"]["max_weight_per_asset"])) if sizing else Fraction(1)
-            component_keys = [recipe[key] for key in ("entry", "exit", "sizing", "allocator") if key in recipe]
+            cap = self.asset_cap if self.margin else Fraction(1)
+            if sizing:
+                cap = Fraction(plan_decimal(sizing["params"]["max_weight_per_asset"]))
+            cash_only = any(
+                self.modules[key]["use"] == CASH_RISK for key in recipe["risk"]
+            )
+            allocator = self.modules.get(recipe.get("allocator"))
+            if (
+                allocator
+                and allocator["use"] == SHORT_ALLOCATOR
+                and (not self.margin or cash_only)
+            ):
+                raise ResearchError(
+                    "unsupported_strategy_plan",
+                    "Short allocation requires a margin sleeve",
+                )
+            component_keys = [
+                recipe[key]
+                for key in ("entry", "exit", "sizing", "allocator")
+                if key in recipe
+            ]
             component_keys += recipe["filters"] + recipe["risk"]
             components = {self.modules[key]["use"] for key in component_keys}
-            factor_ids = [self.modules[key]["params"]["factor"] for key in component_keys
-                          if "factor" in self.modules[key]["params"]]
+            factor_ids = [
+                self.modules[key]["params"]["factor"]
+                for key in component_keys
+                if "factor" in self.modules[key]["params"]
+            ]
             audited_factors = set()
             while factor_ids:
                 factor_id = factor_ids.pop()
@@ -121,7 +181,12 @@ class BundleSignalEvaluator:
                 components.add(component["use"])
                 factor_ids.extend(component.get("depends_on", ()))
             self.sleeves[name] = _SleeveRules(
-                recipe, budget, row["priority"], min(budget, *risk_caps) if risk_caps else budget, cap,
+                recipe,
+                budget,
+                row["priority"],
+                min(gross, *risk_caps) if risk_caps else gross,
+                cap,
+                cash_only,
                 tuple(sorted(components | {plan["execution"]})),
             )
         self.priorities = {key: sleeve.priority for key, sleeve in self.sleeves.items()}
@@ -157,28 +222,45 @@ class BundleSignalEvaluator:
                 continue
             component = self.factors[current]
             dependencies = component.get("depends_on", ())
-            unresolved = [dep for dep in dependencies if (dep, key) not in self.factor_values]
+            unresolved = [
+                dep for dep in dependencies if (dep, key) not in self.factor_values
+            ]
             if history and unresolved:
                 pending.append(current)
                 pending.extend(reversed(unresolved))
                 continue
             value = None
-            if history and all(self.factor_values[dep, key] is not None for dep in dependencies):
-                if self.indicator_backend is None:
-                    value = self.indicator_evaluator(history, component["use"], component["params"])
-                else:
-                    value = self.indicator_backend.value(
-                        key, current, history, component["use"], component["params"],
-                        component.get("output", "value"), self.session_times,
+            if history and all(
+                self.factor_values[dep, key] is not None for dep in dependencies
+            ):
+                if self.indicator_evaluator is not None:
+                    value = self.indicator_evaluator(
+                        history, component["use"], component["params"]
                     )
-                if value is not None and (not isinstance(value, Decimal) or not value.is_finite()):
-                    raise ResearchError("invalid_factor", "Configured indicator must return a finite Decimal or None")
+                elif self.indicator_backend is not None:
+                    value = self.indicator_backend.value(
+                        key,
+                        current,
+                        history,
+                        component["use"],
+                        component["params"],
+                        component.get("output", "value"),
+                        self.session_times,
+                    )
+                if value is not None and (
+                    not isinstance(value, Decimal) or not value.is_finite()
+                ):
+                    raise ResearchError(
+                        "invalid_factor",
+                        "Configured indicator must return a finite Decimal or None",
+                    )
             self.factor_values[cache_key] = value
         return self.factor_values[factor, key]
 
     def _filter_allows(self, recipe, bar):
         return bar is not None and all(
-            not self.modules[key]["params"]["require_positive_volume"] or bar.volume.raw > 0
+            not self.modules[key]["params"]["require_positive_volume"]
+            or bar.volume.raw > 0
             for key in recipe["filters"]
         )
 
@@ -195,7 +277,9 @@ class BundleSignalEvaluator:
             else:
                 parameters = exit_module["params"]
                 observed = self._value(parameters["factor"], key)
-                exits = observed is not None and observed < plan_decimal(parameters["threshold"])
+                exits = observed is not None and observed < plan_decimal(
+                    parameters["threshold"]
+                )
             if exits:
                 targets[key], reasons[key] = 0, "recipe_exit"
         if equity is None or not sleeve.budget:
@@ -213,13 +297,22 @@ class BundleSignalEvaluator:
             if observed is None:
                 continue
             is_above = entry["use"] == "entry.above_when_flat@1.0.0"
-            if (is_above and observed > threshold) or (not is_above and observed < threshold):
+            if (is_above and observed > threshold) or (
+                not is_above and observed < threshold
+            ):
                 candidates.append(key)
         if candidates:
-            held_value = sum(shares * Fraction(bars[key].close.as_decimal())
-                             for key, shares in targets.items() if shares)
-            budget = max(Fraction(), Fraction(equity) * sleeve.maximum_gross - held_value)
-            value = min(budget / len(candidates), Fraction(equity) * sleeve.maximum_asset)
+            held_value = sum(
+                abs(shares) * Fraction(bars[key].close.as_decimal())
+                for key, shares in targets.items()
+                if shares
+            )
+            budget = max(
+                Fraction(), Fraction(equity) * sleeve.maximum_gross - held_value
+            )
+            value = min(
+                budget / len(candidates), Fraction(equity) * sleeve.maximum_asset
+            )
             for key in candidates:
                 targets[key] = value // Fraction(bars[key].close.as_decimal())
                 reasons[key] = "recipe_entry"
@@ -230,18 +323,44 @@ class BundleSignalEvaluator:
         if equity is None or not sleeve.budget:
             return targets, reasons
         recipe = sleeve.recipe
-        parameters = self.modules[recipe["allocator"]]["params"]
+        allocator = self.modules[recipe["allocator"]]
+        short = allocator["use"] == SHORT_ALLOCATOR
+        parameters = allocator["params"]
         bars = session.bars
-        values = {key: self._value(parameters["factor"], key) for key in sorted(session.members)}
-        ranked = sorted((key for key, value in values.items() if value is not None), key=values.__getitem__, reverse=True)
-        eligible = [key for key in ranked if state.shares.get(key) or self._filter_allows(recipe, bars[key])]
-        selected = set(eligible[:parameters["top_n"]])
-        value = Fraction(equity) * sleeve.maximum_gross / len(selected) if selected else Fraction()
+        values = {
+            key: self._value(parameters["factor"], key)
+            for key in sorted(session.members)
+        }
+        ranked = sorted(
+            (key for key, value in values.items() if value is not None),
+            key=values.__getitem__,
+            reverse=not short,
+        )
+        eligible = [
+            key
+            for key in ranked
+            if state.shares.get(key) or self._filter_allows(recipe, bars[key])
+        ]
+        selected = set(eligible[: parameters["top_n"]])
+        value = (
+            Fraction(equity) * sleeve.maximum_gross / len(selected)
+            if selected
+            else Fraction()
+        )
         for key in ranked:
             current = state.shares.get(key, 0)
-            target = value // Fraction(bars[key].close.as_decimal()) if key in selected else 0
-            add_risk = self._filter_allows(recipe, bars[key]) and (key not in state.exited or self.reentry)
-            targets[key] = target if add_risk else min(target, current)
+            target = (
+                value // Fraction(bars[key].close.as_decimal())
+                if key in selected
+                else 0
+            )
+            add_risk = self._filter_allows(recipe, bars[key]) and (
+                key not in state.exited or self.reentry
+            )
+            if short:
+                targets[key] = -target if add_risk else max(-target, current)
+            else:
+                targets[key] = target if add_risk else min(target, current)
             reasons[key] = "target_weight"
         return targets, reasons
 
@@ -251,35 +370,67 @@ class BundleSignalEvaluator:
         used_by_asset = defaultdict(Fraction)
         used_by_sleeve = defaultdict(Fraction)
         for (instrument, recipe), quantity in holdings.items():
-            value = prices[instrument] * quantity
+            value = prices[instrument] * abs(quantity)
             used_by_asset[instrument] += value
             used_by_sleeve[recipe] += value
-        limits = [Limit("portfolio_gross_limit", max(Fraction(), equity * self.gross_cap - sum(used_by_asset.values())), uses)]
+        limits = [
+            Limit(
+                "portfolio_gross_limit",
+                max(Fraction(), equity * self.gross_cap - sum(used_by_asset.values())),
+                uses,
+            )
+        ]
         for instrument in sorted({key[0] for key in claims}):
-            limits.append(Limit(
-                "portfolio_asset_limit", max(Fraction(), equity * self.asset_cap - used_by_asset[instrument]),
-                {key: cost for key, cost in uses.items() if key[0] == instrument},
-            ))
+            limits.append(
+                Limit(
+                    "portfolio_asset_limit",
+                    max(
+                        Fraction(), equity * self.asset_cap - used_by_asset[instrument]
+                    ),
+                    {key: cost for key, cost in uses.items() if key[0] == instrument},
+                )
+            )
         for recipe in sorted({key[1] for key in claims}):
             sleeve = self.sleeves[recipe]
-            limits.append(Limit(
-                "sleeve_gross_limit", max(Fraction(), equity * sleeve.maximum_gross - used_by_sleeve[recipe]),
-                {key: cost for key, cost in uses.items() if key[1] == recipe},
-            ))
-            if sleeve.maximum_asset < 1:
+            limits.append(
+                Limit(
+                    "sleeve_gross_limit",
+                    max(
+                        Fraction(),
+                        equity * sleeve.maximum_gross - used_by_sleeve[recipe],
+                    ),
+                    {key: cost for key, cost in uses.items() if key[1] == recipe},
+                )
+            )
+            if self.margin or sleeve.maximum_asset < 1:
                 for key in (key for key in claims if key[1] == recipe):
-                    limit = equity * sleeve.maximum_asset - holdings.get(key, 0) * uses[key]
-                    limits.append(Limit("sleeve_asset_limit", max(Fraction(), limit), {key: uses[key]}))
+                    limit = (
+                        equity * sleeve.maximum_asset
+                        - abs(holdings.get(key, 0)) * uses[key]
+                    )
+                    limits.append(
+                        Limit(
+                            "sleeve_asset_limit",
+                            max(Fraction(), limit),
+                            {key: uses[key]},
+                        )
+                    )
         return limits
 
     def evaluate(self, session: BundleSession) -> BundleSignal:
         day, bars, members = session.day, session.bars, session.members
-        holdings = {(key, recipe): shares for recipe, state in session.sleeves.items()
-                    for key, shares in state.shares.items() if shares}
+        holdings = {
+            (key, recipe): shares
+            for recipe, state in session.sleeves.items()
+            for key, shares in state.shares.items()
+            if shares
+        }
         held = defaultdict(int)
         for (instrument, _), shares in holdings.items():
             held[instrument] += shares
         equity = mark_equity(session.cash, bars, members, held)
+        if self.margin and any(instrument not in bars for instrument, _ in holdings):
+            equity = None
         self._update_history(session)
         if not session.emit:
             return BundleSignal(equity, holdings, {}, {}, ())
@@ -287,32 +438,59 @@ class BundleSignalEvaluator:
         gaps = []
         for key in sorted(members | held.keys()):
             if key not in bars:
-                gaps.append(DataGap(day, key, "valuation_price" if key in held else "missing_price"))
+                gaps.append(
+                    DataGap(
+                        day, key, "valuation_price" if key in held else "missing_price"
+                    )
+                )
             elif bars[key].volume.raw == 0:
                 gaps.append(DataGap(day, key, "zero_volume"))
 
         targets, reasons = {}, {}
         for recipe, sleeve in self.sleeves.items():
             state = session.sleeves[recipe]
-            target_fn = self._entry_targets if sleeve.recipe["type"] == "entry_exit" else self._weight_targets
+            target_fn = (
+                self._entry_targets
+                if sleeve.recipe["type"] == "entry_exit"
+                else self._weight_targets
+            )
             target, recipe_reasons = target_fn(sleeve, state, session, equity)
             for key, shares in state.shares.items():
                 if shares and key not in members:
                     target[key], recipe_reasons[key] = 0, "universe_exit"
             targets.update({(key, recipe): qty for key, qty in target.items()})
-            reasons.update({(key, recipe): reason for key, reason in recipe_reasons.items()})
+            reasons.update(
+                {(key, recipe): reason for key, reason in recipe_reasons.items()}
+            )
 
         # Apply reductions that remain outstanding before sizing any new risk.
         for key, reduction in session.pending_reductions.items():
-            targets[key] = min(targets[key], holdings[key] + reduction)
-        retained = {key: min(qty, holdings[key]) for key, qty in targets.items() if qty and key in holdings}
+            combine = min if reduction < 0 else max
+            targets[key] = combine(targets[key], holdings[key] + reduction)
+        retained = {
+            key: min(abs(qty), abs(holdings[key]))
+            for key, qty in targets.items()
+            if qty and qty * holdings.get(key, 0) > 0
+        }
         if equity is not None and retained:
-            prices = {key: Fraction(bar.close.as_decimal()) for key, bar in bars.items()}
-            allowed, limits = allocate(retained, prices, self.priorities, self.budgets,
-                                       self.limits(retained, prices, {}, equity))
+            prices = {
+                key: Fraction(bar.close.as_decimal()) for key, bar in bars.items()
+            }
+            allowed, limits = allocate(
+                retained,
+                prices,
+                self.priorities,
+                self.budgets,
+                self.limits(retained, prices, {}, equity),
+            )
             for key, reason in limits.items():
-                targets[key], reasons[key] = allowed[key], reason
+                targets[key], reasons[key] = (
+                    (allowed[key] if targets[key] > 0 else -allowed[key]),
+                    reason,
+                )
 
-        for key in sorted({key for (_, key), value in self.factor_values.items() if value is None}):
+        for key in sorted(
+            {key for (_, key), value in self.factor_values.items() if value is None}
+        ):
             gaps.append(DataGap(day, key, "missing_factor"))
         return BundleSignal(equity, holdings, targets, reasons, tuple(gaps))

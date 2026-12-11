@@ -1,6 +1,6 @@
 # StrategyBundle v1 策略配置
 
-`StrategyBundle` 把离线研究所需的策略组件、数据与时钟、组合预算、风控和模拟执行模型固化为一份可校验、可编译为 JSON 的声明。当前引擎为 `nautilus_cash_equity`，模式为 `backtest`，范围是多头现金权益、整股和非负权重。[回测作业接口](backtest-jobs.md) 接受内联配置与登记版本，也支持既有的 `DemoStrategy` 与 `SmaCrossover`。
+`StrategyBundle` 把离线研究所需的策略组件、数据与时钟、组合预算、风控和模拟执行模型固化为一份可校验、可编译为 JSON 的声明。当前引擎标识为 `nautilus_cash_equity`，模式为 `backtest`，标的为整股 USD 权益。组合配置选择现金或保证金账户。[回测作业接口](backtest-jobs.md) 接受内联配置与登记版本，也支持既有的 `DemoStrategy` 与 `SmaCrossover`。
 
 `finance-strategy compile-legacy-sma` 单独为现有的 `SmaCrossover` 生成单标的观察计划。计划版本、共享求值和回放方式见 [实时决策接口](decision-process.md)。
 
@@ -16,9 +16,9 @@
 | `spec.factors` | 以局部 ID 声明因子或指标。每项填写 `use` 和 `params`，可通过 `depends_on` 声明同一文件内的因子依赖，省略表示没有显式依赖。多列指标须以 `output` 选择一列。 |
 | `spec.modules` | 以局部 ID 声明可复用模块。每项填写 `kind`、`use` 和 `params`，例如信号模块的 `params.factor` 引用已声明的因子。 |
 | `spec.recipes` | 以局部 ID 声明至少一个配方。配方槽位引用 `modules` 中的局部 ID。 |
-| `spec.portfolio` | 声明初始现金、至少一个子组合及全局风险上限。按 `fixed_budgets` 分配，余量留 `cash`，按 `by_instrument` 净额。 |
+| `spec.portfolio` | 声明初始现金、至少一个子组合及全局风险上限。按 `fixed_budgets` 分配，余量留 `cash`，按 `by_instrument` 净额。可设 `account_type`，缺省为 `cash`。 |
 | `spec.policy` | 采用 `exit_first`、`defer_and_report` 和 `stable_instrument_id`。`same_session_reentry` 为必填布尔值，示例设为 `false`。 |
-| `spec.execution` | 引用登记的模拟执行模型，整股单位来自 `instrument_master`，手续费和滑点以基点填写。 |
+| `spec.execution` | 引用登记的模拟执行模型，整股单位来自 `instrument_master`，手续费和滑点以基点填写。`enforce_volume` 可为现金作业启用成交量上限。 |
 
 `entry_exit` 填写 `entry`、`exit`、`filters`、`sizing`、`risk`。`target_weights` 填写 `allocator`、`filters`、`risk`。`filters` 和 `risk` 各自可以为空数组。两种配方采用各自封闭的字段集合，共用账户资金、按标的净额和全局限额。
 
@@ -28,7 +28,13 @@
 
 一个会话只有一根完整日线时，`indicator.vwap@1.0.0` 在成交量为正时得到该日线的典型价 `(high+low+close)/3`。`indicator.close_return@1.0.0` 的 `period` 按观测到的 bar 计数。既有 `factor.close_return@1.0.0` 的 `lookback_sessions` 沿用会话口径。
 
-精确小数使用带引号的十进制字符串，整数部分最多 10 位，小数部分最多 18 位，可用负号。整数部分的前导零仅允许单个 `0`。这些字段禁用数字字面量和科学计数法。权重须在 0 到 1 之间，初始资金须为正且能精确表示为美元分，费用与滑点均在 0 至 10000 基点之间。周期等整数字段采用可精确表示为整数的数值。预热为 0 至 2520，收益与持有期窗口为 1 至 2520，RSI 周期为 2 至 2520，`top_n` 为 1 至 1000，优先级为 0 至 2147483647。预热还须满足组件和依赖声明，计数口径为决策时刻之前已完成的会话。
+精确小数使用带引号的十进制字符串，整数部分最多 10 位，小数部分最多 18 位，可用负号。整数部分的前导零仅允许单个 `0`。这些字段禁用数字字面量和科学计数法。预算权重须在 0 到 1 之间，初始资金须为正且能精确表示为美元分，费用与滑点均在 0 至 10000 基点之间。周期等整数字段采用可精确表示为整数的数值。预热为 0 至 2520，收益与持有期窗口为 1 至 2520，RSI 周期为 2 至 2520，`top_n` 为 1 至 1000，优先级为 0 至 2147483647。预热还须满足组件和依赖声明，计数口径为决策时刻之前已完成的会话。
+
+## 保证金策略配置
+
+在 `spec.portfolio` 设 `account_type: margin`，并在同一对象的 `margin` 中提供 `initial_margin_rate`、`maintenance_margin_rate`、`financing_annual_rate`、`short_borrow_annual_rate` 及 `max_leverage`。五项使用带引号的十进制字符串，按实际研究账户条件填写。初始比例在 `(0, 1]`，维持比例非负且不超过初始比例，年费率非负，杠杆上限为正。保证金作业按下一收盘的实际成交量限制外部订单，`spec.execution.enforce_volume` 可省略或设为 `true`。执行模型标识为 `execution.next_close_cash_equity@1.0.0`。[账户与保证金](portfolio-backtest.md#账户与保证金) · [模拟流动性](backtest-jobs.md#保证金和模拟流动性)
+
+空头目标配方可引用 `allocator.bottom_n_short@1.0.0`。将模块 `kind` 设为 `allocator`，`params.factor` 引用已声明因子，`params.top_n` 指定最多入选数。分值低者优先，同分按标的 ID 升序，每名入选者获得相同的负权重。此组件用于 `margin` 账户。使用空头分配器的配方应省略 `risk.long_only_cash`，该组件可继续用于同一账户中独立限制为现金与长仓的其他配方。
 
 ## 完整示例
 
@@ -147,7 +153,7 @@ spec:
 
 第一遍使用注册表的参数规则和封闭的 Bundle 结构检查必需字段、类型、枚举、范围和配方互斥。发布的 [StrategyBundle JSON Schema](../strategies/schema/strategy-bundle-v1.schema.json) 使用 Draft 2020-12，由相同规则导出。也可读取 [组件注册表](../strategies/schema/component-registry-v1.json) 了解参数和输入输出。
 
-第二遍解析已登记引用并检查槽位、依赖图、币种、交易日历、预热和时间可见性。交易用数据和因子必须在决策时刻或之前可见。样例中延迟日线在收盘决策后才发布，因此 [future-data.yaml](../strategies/fixtures/strategy-bundle/v1/future-data.yaml) 无法编译。现金引擎禁止借贷和空头，预算为非负且总和最多为 1。实际区间的样本覆盖、成分和数据快照留给配置回测运行时再检查。
+第二遍解析已登记引用并检查槽位、依赖图、币种、交易日历、预热和时间可见性。交易用数据和因子必须在决策时刻或之前可见。样例中延迟日线在收盘决策后才发布，因此 [future-data.yaml](../strategies/fixtures/strategy-bundle/v1/future-data.yaml) 无法编译。现金账户禁止借贷和空头，两种账户的子组合预算均为非负且总和最多为 1。实际区间的样本覆盖、成分和数据快照留给配置回测运行时再检查。
 
 历史策略 ID `research.factor-momentum` 保留给 `research_only` 目录项。以该 ID 上传 StrategyBundle 会在版本绑定前返回 `RESEARCH_ONLY_STRATEGY`，诊断指向 `/metadata/id`。[历史登记证据](factor-research.md#月频动量)
 

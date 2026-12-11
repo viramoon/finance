@@ -61,3 +61,4 @@ fertile 以 git submodule 引入 finance、web、frontend，agent 单独维护�
 - [源码 submodule 决策](adr/ADR-0003-nautilus-source-submodule.md)
 - [Yahoo 拆股归一化日线准入](adr/ADR-0004-yahoo-split-normalized-research.md)
 - [永续上下文流版本](adr/ADR-0034-hyperliquid-context-stream.md)
+- [回测现金与保证金账户](adr/ADR-0095-backtest-margin-accounts.md)

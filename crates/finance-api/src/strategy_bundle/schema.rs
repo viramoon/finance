@@ -537,6 +537,14 @@ pub(super) const LOT_SIZE_POLICY: Field =
     field("lot_size_policy", Rule::Literal("instrument_master"));
 pub(super) const COMMISSION_BPS: Field = field("commission_bps", DECIMAL_STRING);
 pub(super) const SLIPPAGE_BPS: Field = field("slippage_bps", DECIMAL_STRING);
+pub(super) const ENFORCE_VOLUME: Field = optional("enforce_volume", Rule::Boolean);
+const MARGIN: Rule<'static> = Rule::Record(&[
+    field("initial_margin_rate", DECIMAL_STRING),
+    field("maintenance_margin_rate", DECIMAL_STRING),
+    field("financing_annual_rate", DECIMAL_STRING),
+    field("short_borrow_annual_rate", DECIMAL_STRING),
+    field("max_leverage", DECIMAL_STRING),
+]);
 
 const ROOT: Rule<'static> = Rule::Record(&[
     field("apiVersion", Rule::Literal("fertile.finance/strategy/v1")),
@@ -610,6 +618,8 @@ const ROOT: Rule<'static> = Rule::Record(&[
             field(
                 "portfolio",
                 Rule::Record(&[
+                    optional("account_type", Rule::Choices(&["cash", "margin"])),
+                    optional("margin", MARGIN),
                     field(
                         "initial_cash",
                         Rule::Record(&[
@@ -650,6 +660,7 @@ const ROOT: Rule<'static> = Rule::Record(&[
                     LOT_SIZE_POLICY,
                     COMMISSION_BPS,
                     SLIPPAGE_BPS,
+                    ENFORCE_VOLUME,
                 ]),
             ),
         ]),

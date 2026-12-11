@@ -6,6 +6,57 @@
         "cash_equity"
       ],
       "availability": "session_close",
+      "description": "Rank eligible members by ascending FactorValue and allocate equal negative TargetWeights to up to N members in a margin backtest. Break equal scores by stable instrument ID.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [
+        "factor"
+      ],
+      "id": "allocator.bottom_n_short@1.0.0",
+      "inputs": [
+        {
+          "series": "factor",
+          "unit": "referenced_factor_output_unit"
+        }
+      ],
+      "kind": "allocator",
+      "output": {
+        "kind": "target_weights",
+        "unit": "portfolio_weight"
+      },
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "factor": {
+            "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+            "type": "string"
+          },
+          "top_n": {
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "factor",
+          "top_n"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": true,
+      "trigger": null,
+      "warmup": {
+        "sessions": 0,
+        "type": "fixed"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
       "description": "Rank eligible members by descending FactorValue and allocate equal TargetWeights to up to N members. Break equal scores by stable instrument ID.",
       "engines": [
         "nautilus_cash_equity"
@@ -204,6 +255,9 @@
           "commission_bps": {
             "pattern": "^(?:-?(0|[1-9][0-9]{0,9})(\\.[0-9]{1,18})?)(?![\\s\\S])",
             "type": "string"
+          },
+          "enforce_volume": {
+            "type": "boolean"
           },
           "lot_size_policy": {
             "const": "instrument_master"
