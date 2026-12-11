@@ -10,11 +10,24 @@ import signal
 from .backtest_sample import run_sample, atomic_write
 
 
-STRATEGY_JOB_ERRORS = frozenset({
-    "strategy_plan_invalid", "strategy_snapshot_invalid", "strategy_snapshot_missing", "strategy_snapshot_range",
-    "strategy_runtime_invalid", "invalid_date", "invalid_parameters", "insufficient_history", "no_data",
-    "execution_audit_failed", "native_cash_precision", "valuation_precision",
-})
+STRATEGY_JOB_ERRORS = frozenset(
+    {
+        "strategy_plan_invalid",
+        "strategy_snapshot_invalid",
+        "strategy_snapshot_missing",
+        "strategy_snapshot_range",
+        "strategy_runtime_invalid",
+        "invalid_date",
+        "invalid_parameters",
+        "insufficient_history",
+        "no_data",
+        "execution_audit_failed",
+        "native_cash_precision",
+        "valuation_precision",
+        "margin_mark_unavailable",
+        "margin_maintenance_breach",
+    }
+)
 
 
 def die_with_parent(expected: int) -> None:
@@ -34,7 +47,11 @@ def execute(request: dict, target: Path, *, snapshot=None, queue=None) -> None:
         try:
             summary = run_strategy_backtest_job(request, snapshot=snapshot, queue=queue)
         except ResearchError as exc:
-            summary = {"strategy_error": exc.code if exc.code in STRATEGY_JOB_ERRORS else "strategy_runtime_invalid"}
+            summary = {
+                "strategy_error": exc.code
+                if exc.code in STRATEGY_JOB_ERRORS
+                else "strategy_runtime_invalid"
+            }
         atomic_write(target, summary)
         return
     if request["strategy"] == "SmaCrossover":
@@ -65,7 +82,11 @@ def main():
     parser.add_argument("result", type=Path)
     args = parser.parse_args()
     die_with_parent(int(os.environ["FINANCE_WORKER_PID"]))
-    execute(json.loads(args.request.read_text()), args.result, queue=args.request.parent.parent / "jobs.sqlite3")
+    execute(
+        json.loads(args.request.read_text()),
+        args.result,
+        queue=args.request.parent.parent / "jobs.sqlite3",
+    )
 
 
 if __name__ == "__main__":

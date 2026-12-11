@@ -9,12 +9,13 @@ from pathlib import Path
 import sqlite3
 from uuid import uuid4
 
-from ..data_layer.research_catalog import EPOCH, LATEST, ResearchError
+from ..data_layer.research_catalog import EPOCH, LATEST, ResearchError, sessions
 from ..core.research_decimal import EXACT_RESEARCH_CONTEXT
 from ..domain.strategy_indicators import BUILTIN_EVALUATOR_ID
 from ..domain.backtest_liquidity import VolumeAudit
 from ..domain.strategy_plan import SHA256, checked_bundle_plan
 from ..domain.strategy_replay import MAX_REPLAY_BYTES, load_strategy_replay
+from .backtest_review import configured_activity, review_payload
 
 
 def _checked_plan(request):
@@ -198,6 +199,30 @@ def run_strategy_backtest_job(
         )
     with localcontext(EXACT_RESEARCH_CONTEXT):
         pnl = equity[last_mark] - result.initial_cash
+    fills, blocked = configured_activity(
+        result.fills,
+        result.attribution,
+        result.review_observations,
+        result.volume_audit,
+    )
+    bars_allowed = replay.data.get("review_bars_allowed") is True
+    review = review_payload(
+        account_kind=result.account["account_type"],
+        price_basis=replay.data["price_basis"],
+        equity=equity,
+        fills=fills,
+        blocked=blocked,
+        bars_allowed=bars_allowed,
+        instrument_bars=(
+            (str(asset.instrument.id), asset.bars) for asset in replay.assets
+        ),
+        days={
+            stamp: day
+            for day, stamp in sessions(replay.history_start, replay.end).items()
+        }
+        if bars_allowed
+        else {},
+    )
     return _wire(
         {
             "run_id": str(uuid4()),
@@ -211,6 +236,7 @@ def run_strategy_backtest_job(
             "currency": "USD",
             "generated_at": datetime.now(timezone.utc),
             "run_manifest": _manifest(plan, replay, request, result),
+            "review": review,
             "strategy_report": {
                 "initial_cash": result.initial_cash,
                 "cash": result.cash,

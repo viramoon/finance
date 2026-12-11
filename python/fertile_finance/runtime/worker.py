@@ -19,12 +19,15 @@ import time
 from typing import BinaryIO
 
 from .backtest_job import STRATEGY_JOB_ERRORS, die_with_parent
+from .backtest_review import REVIEW_SCHEMA
 
 REPO = Path(__file__).resolve().parents[3]
 SCHEMA = REPO / "sql/backtest-queue.sql"
 DEFAULT_LEASE_SECONDS = 15
 CANCELLED_ERROR = "job_cancelled"
-_EXECUTION_ARTIFACT = re.compile(r"(?:lease-([1-9][0-9]{0,18})\.lock|run-([1-9][0-9]{0,18})-([0-2])-.+)")
+_EXECUTION_ARTIFACT = re.compile(
+    r"(?:lease-([1-9][0-9]{0,18})\.lock|run-([1-9][0-9]{0,18})-([0-2])-.+)"
+)
 
 
 def open_queue(directory: Path):
@@ -57,14 +60,17 @@ def open_guard(path, *, create=False):
 
 def recovery_candidates(db, directory):
     now = clock_ms()
-    candidates = {job_id for (job_id,) in db.execute(
-        """SELECT id FROM jobs LEFT JOIN job_leases ON job_id=id
+    candidates = {
+        job_id
+        for (job_id,) in db.execute(
+            """SELECT id FROM jobs LEFT JOIN job_leases ON job_id=id
            WHERE status='running' AND (expires_at_ms IS NULL OR expires_at_ms<=?1)
            UNION ALL
            SELECT job_id FROM job_leases CROSS JOIN jobs ON id=job_id
            WHERE expires_at_ms<=?1 AND status='failed' AND error=?2""",
-        (now, CANCELLED_ERROR),
-    )}
+            (now, CANCELLED_ERROR),
+        )
+    }
     # Older cancelled jobs may have left execution files without a lease.
     # Discover them from the files so recovery never scans cancelled history.
     artifact_jobs = {}
@@ -146,7 +152,9 @@ class Claim:
 
 
 def claim(db, directory, lease_seconds):
-    queued = "SELECT id,request,attempt FROM jobs WHERE status='queued' ORDER BY id LIMIT 1"
+    queued = (
+        "SELECT id,request,attempt FROM jobs WHERE status='queued' ORDER BY id LIMIT 1"
+    )
     if db.execute(queued).fetchone() is None:
         return None
     guard = None
@@ -252,13 +260,16 @@ def launch(root, claim, timeout, memory_mb):
 
 
 def cancelled(db, claim):
-    return db.execute(
-        "SELECT 1 FROM jobs WHERE id=? AND attempt=? AND status='failed' AND error=?",
-        (claim.job_id, claim.attempt, CANCELLED_ERROR),
-    ).fetchone() is not None
+    return (
+        db.execute(
+            "SELECT 1 FROM jobs WHERE id=? AND attempt=? AND status='failed' AND error=?",
+            (claim.job_id, claim.attempt, CANCELLED_ERROR),
+        ).fetchone()
+        is not None
+    )
 
 
-def finish(db, claim, status, summary=None, error=None):
+def finish(db, claim, status, summary=None, error=None, *, review=None):
     if claim.guard.closed:
         return False
     with db:
@@ -271,12 +282,100 @@ def finish(db, claim, status, summary=None, error=None):
             (status, summary, error, claim.job_id, claim.attempt),
         )
         was_cancelled = not update.rowcount and cancelled(db, claim)
+        if update.rowcount and status == "succeeded" and review is not None:
+            write_review(db, claim.job_id, review)
         if update.rowcount or was_cancelled:
             db.execute("DELETE FROM job_leases WHERE job_id=?", (claim.job_id,))
             Path(claim.guard.name).unlink(missing_ok=True)
-    outcome = status if update.rowcount else ("cancelled" if was_cancelled else "lease_lost")
+    outcome = (
+        status if update.rowcount else ("cancelled" if was_cancelled else "lease_lost")
+    )
     print(f"job={claim.job_id} {outcome}", flush=True)
     return bool(update.rowcount)
+
+
+def write_review(db, job_id, review):
+    # Publish review and the successful terminal state in the same fenced transaction.
+    db.execute(
+        "INSERT INTO backtest_reviews(job_id,schema,series,bars_reason) VALUES (?,?,?,?)",
+        (
+            job_id,
+            review["schema"],
+            json.dumps(
+                {
+                    key: review.get(key)
+                    for key in (
+                        "account_kind",
+                        "price_basis",
+                        "equity",
+                        "benchmark_title",
+                        "benchmark_reason",
+                    )
+                },
+                allow_nan=False,
+            ),
+            review.get("bars_reason"),
+        ),
+    )
+    db.executemany(
+        """INSERT INTO backtest_review_orders(job_id,kind,sequence,instrument_id,session,reason,detail)
+           VALUES (?,?,?,?,?,?,?)""",
+        (
+            (
+                job_id,
+                kind,
+                sequence,
+                row["instrument_id"],
+                row.get("execution_session"),
+                row.get("reason"),
+                json.dumps({**row, "sequence": sequence}, allow_nan=False),
+            )
+            for kind, key in (("fill", "fills"), ("blocked", "blocked"))
+            for sequence, row in enumerate(review[key], 1)
+        ),
+    )
+    db.executemany(
+        "INSERT INTO backtest_review_bars(job_id,instrument_id,session,detail) VALUES (?,?,?,?)",
+        (
+            (job_id, instrument_id, row["session"], json.dumps(row, allow_nan=False))
+            for instrument_id, bars in review["bars"].items()
+            for row in bars
+        ),
+    )
+
+
+def checked_review(review):
+    if (
+        not isinstance(review, dict)
+        or review.get("schema") != REVIEW_SCHEMA
+        or not isinstance(review.get("equity"), list)
+        or not isinstance(review.get("bars"), dict)
+        or review.get("bars_reason") not in (None, "source_not_allowed", "no_bars")
+        or (review.get("bars_reason") is not None and review["bars"])
+    ):
+        raise ValueError("invalid review")
+    for key in ("fills", "blocked"):
+        if not isinstance(review.get(key), list) or any(
+            not isinstance(row, dict)
+            or not isinstance(row.get("instrument_id"), str)
+            or any(
+                row.get(field) is not None and not isinstance(row[field], str)
+                for field in ("execution_session", "reason")
+            )
+            for row in review[key]
+        ):
+            raise ValueError("invalid review orders")
+    for bars in review["bars"].values():
+        if not isinstance(bars, list):
+            raise ValueError("invalid review bars")
+        sessions = [
+            row.get("session") if isinstance(row, dict) else None for row in bars
+        ]
+        if any(not isinstance(day, str) for day in sessions) or len(sessions) != len(
+            set(sessions)
+        ):
+            raise ValueError("invalid review bar sessions")
+    return review
 
 
 def kill_job(process):
@@ -296,19 +395,20 @@ def reap(db, jobs):
             continue
         del jobs[job_id]
         with row.guard:
+            review = None
             if was_cancelled:
                 kill_job(job.process)
                 status, summary, error = "failed", None, CANCELLED_ERROR
             else:
-                status, summary, error = job_result(job, code)
+                status, summary, error, review = job_result(job, code)
             job.scratch.cleanup()
-            finish(db, row, status, summary, error)
+            finish(db, row, status, summary, error, review=review)
 
 
 def job_result(job, code):
     if code is None:
         kill_job(job.process)
-        return "timed_out", None, "job_timeout"
+        return "timed_out", None, "job_timeout", None
     if code:
         # The job reads only local market data and configuration. Forward
         # its final diagnostic lines rather than accumulating unbounded logs.
@@ -316,7 +416,7 @@ def job_result(job, code):
         with log.open("rb") as file:
             file.seek(max(0, log.stat().st_size - 2048))
             print(file.read().decode(errors="replace"), file=sys.stderr, flush=True)
-        return "failed", None, "engine_failed"
+        return "failed", None, "engine_failed", None
     try:
         result = json.loads(job.result.read_text())
         if not isinstance(result, dict):
@@ -324,33 +424,55 @@ def job_result(job, code):
         research_error = result.get("research_error")
         strategy_error = result.get("strategy_error")
         if research_error is not None and research_error not in {
-            "invalid_instrument", "no_data", "invalid_date", "invalid_source", "invalid_bar",
-            "missing_sessions", "insufficient_history", "invalid_parameters", "execution_audit_failed",
+            "invalid_instrument",
+            "no_data",
+            "invalid_date",
+            "invalid_source",
+            "invalid_bar",
+            "missing_sessions",
+            "insufficient_history",
+            "invalid_parameters",
+            "execution_audit_failed",
         }:
             raise ValueError("invalid research error")
-        if strategy_error is not None and (research_error is not None or strategy_error not in STRATEGY_JOB_ERRORS):
+        if strategy_error is not None and (
+            research_error is not None or strategy_error not in STRATEGY_JOB_ERRORS
+        ):
             raise ValueError("invalid strategy error")
         job_error = research_error or strategy_error
         if job_error is None and not isinstance(result["pnl"], str):
             raise ValueError("invalid pnl")
         if result.get("strategy") == "StrategyBundle" and not all(
-            isinstance(result.get(key), dict) for key in ("run_manifest", "strategy_report")
+            isinstance(result.get(key), dict)
+            for key in ("run_manifest", "strategy_report")
         ):
             raise ValueError("invalid configured backtest report")
+        review = None
+        if job_error is None and "review" in result:
+            review = checked_review(result.pop("review"))
     except (OSError, ValueError, KeyError, TypeError):
-        return "failed", None, "invalid_result"
+        return "failed", None, "invalid_result", None
     if job_error is not None:
-        return "failed", None, job_error
-    return "succeeded", json.dumps(result), None
+        return "failed", None, job_error, None
+    return "succeeded", json.dumps(result), None, review
 
 
 def run_worker(
-    root, concurrency, timeout, memory_mb, *, isolated=False, lease_seconds=DEFAULT_LEASE_SECONDS,
+    root,
+    concurrency,
+    timeout,
+    memory_mb,
+    *,
+    isolated=False,
+    lease_seconds=DEFAULT_LEASE_SECONDS,
 ):
     directory = root / "finance-state/backtests"
     (root / "finance-state").mkdir(exist_ok=True)
     directory.mkdir(exist_ok=True)
-    with (directory / "worker.lock").open("a+") as lock, closing(open_queue(directory)) as db:
+    with (
+        (directory / "worker.lock").open("a+") as lock,
+        closing(open_queue(directory)) as db,
+    ):
         # Current workers share this lock. A previous-version worker takes it
         # exclusively and would otherwise reclaim every running job it sees.
         fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
@@ -373,7 +495,9 @@ def run_worker(
             while not stopping or (jobs and not isolated):
                 if time.monotonic() >= next_heartbeat:
                     if jobs:
-                        lost = renew(db, (row for row, _ in jobs.values()), lease_seconds)
+                        lost = renew(
+                            db, (row for row, _ in jobs.values()), lease_seconds
+                        )
                         for job_id in lost:
                             row, job = jobs.pop(job_id)
                             with row.guard:
@@ -400,7 +524,10 @@ def run_worker(
                             finish(db, row, "failed", error="launch_failed")
                     else:
                         jobs[row.job_id] = (row, job)
-                        print(f"job={row.job_id} attempt={row.attempt} running pid={job.process.pid}", flush=True)
+                        print(
+                            f"job={row.job_id} attempt={row.attempt} running pid={job.process.pid}",
+                            flush=True,
+                        )
                 time.sleep(0.1)
         finally:
             for row, job in jobs.values():
@@ -428,7 +555,8 @@ def main():
         type=int,
     )
     parser.add_argument(
-        "--isolated", action="store_true",
+        "--isolated",
+        action="store_true",
         help="require explicit data roots and stop active jobs on shutdown",
     )
     args = parser.parse_args()
@@ -436,7 +564,9 @@ def main():
         Path(os.getenv(name, "")).is_absolute()
         for name in ("FERTILE_DATA_ROOT", "FERTILE_RESEARCH_ROOT")
     ):
-        parser.error("isolated worker requires explicit absolute data and research roots")
+        parser.error(
+            "isolated worker requires explicit absolute data and research roots"
+        )
     root = Path(os.getenv("FERTILE_DATA_ROOT", "/home/box/fertile/data"))
     if (
         not root.is_absolute()
@@ -449,8 +579,12 @@ def main():
             "invalid data root, concurrency (1..16), timeout or lease (1..3600 s), or memory cap (128..65536 MiB)"
         )
     run_worker(
-        root, args.concurrency, args.timeout, args.memory_mb,
-        isolated=args.isolated, lease_seconds=args.lease_seconds,
+        root,
+        args.concurrency,
+        args.timeout,
+        args.memory_mb,
+        isolated=args.isolated,
+        lease_seconds=args.lease_seconds,
     )
 
 

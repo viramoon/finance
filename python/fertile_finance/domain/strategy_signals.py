@@ -64,6 +64,7 @@ class _SleeveRules:
     maximum_asset: Fraction
     cash_only: bool
     components: tuple[str, ...]
+    factors: tuple[str, ...]
 
 
 def mark_equity(cash, bars, members, holdings):
@@ -95,6 +96,7 @@ class BundleSignalEvaluator:
         indicator_evaluator: IndicatorEvaluator | None = None,
         stopped: Callable[[], bool] | None = None,
         allow_margin: bool = False,
+        capture_observations: bool = False,
     ):
         if plan.get("plan_version") != BUNDLE_PLAN_VERSION:
             raise ResearchError(
@@ -111,6 +113,7 @@ class BundleSignalEvaluator:
         self.reentry = spec["policy"]["same_session_reentry"]
         self.factors = spec["factors"]
         self.modules = spec["modules"]
+        self.capture_observations = capture_observations
         self.indicator_evaluator = indicator_evaluator
         self.indicator_backend = (
             RustIndicatorEvaluator(stopped=stopped)
@@ -128,6 +131,7 @@ class BundleSignalEvaluator:
         self.history = {}
         self.session_times = {}
         self.factor_values = {}
+        self.factor_ranks: dict[Claim, int] = {}
         self.gross_cap = Fraction(plan_decimal(spec["portfolio"]["max_gross_weight"]))
         self.asset_cap = Fraction(
             plan_decimal(spec["portfolio"]["max_weight_per_asset"])
@@ -188,6 +192,7 @@ class BundleSignalEvaluator:
                 cap,
                 cash_only,
                 tuple(sorted(components | {plan["execution"]})),
+                tuple(sorted(audited_factors)),
             )
         self.priorities = {key: sleeve.priority for key, sleeve in self.sleeves.items()}
         self.budgets = {key: sleeve.budget for key, sleeve in self.sleeves.items()}
@@ -209,6 +214,15 @@ class BundleSignalEvaluator:
                 self.indicator_backend.discard(key)
             self.session_times[session.ts_event] = (session.day, session.open_ts)
         self.factor_values.clear()
+        self.factor_ranks.clear()
+
+    def observed_indicators(self, key: Claim) -> dict[str, Decimal | None]:
+        instrument, recipe = key
+        return {
+            factor: self.factor_values[factor, instrument]
+            for factor in self.sleeves[recipe].factors
+            if (factor, instrument) in self.factor_values
+        }
 
     def _value(self, factor, key):
         history = self.history.get(key)
@@ -318,7 +332,7 @@ class BundleSignalEvaluator:
                 reasons[key] = "recipe_entry"
         return targets, reasons
 
-    def _weight_targets(self, sleeve, state, session, equity):
+    def _weight_targets(self, sleeve, state, session, equity, *, recipe_id):
         targets, reasons = dict(state.shares), {}
         if equity is None or not sleeve.budget:
             return targets, reasons
@@ -341,6 +355,11 @@ class BundleSignalEvaluator:
             for key in ranked
             if state.shares.get(key) or self._filter_allows(recipe, bars[key])
         ]
+        if self.capture_observations:
+            self.factor_ranks.update(
+                ((instrument, recipe_id), rank)
+                for rank, instrument in enumerate(eligible, start=1)
+            )
         selected = set(eligible[: parameters["top_n"]])
         value = (
             Fraction(equity) * sleeve.maximum_gross / len(selected)
@@ -449,12 +468,14 @@ class BundleSignalEvaluator:
         targets, reasons = {}, {}
         for recipe, sleeve in self.sleeves.items():
             state = session.sleeves[recipe]
-            target_fn = (
-                self._entry_targets
-                if sleeve.recipe["type"] == "entry_exit"
-                else self._weight_targets
-            )
-            target, recipe_reasons = target_fn(sleeve, state, session, equity)
+            if sleeve.recipe["type"] == "entry_exit":
+                target, recipe_reasons = self._entry_targets(
+                    sleeve, state, session, equity
+                )
+            else:
+                target, recipe_reasons = self._weight_targets(
+                    sleeve, state, session, equity, recipe_id=recipe
+                )
             for key, shares in state.shares.items():
                 if shares and key not in members:
                     target[key], recipe_reasons[key] = 0, "universe_exit"

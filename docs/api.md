@@ -79,6 +79,25 @@ POST /api/v1/backtests 接收带 Idempotency-Key 的任务并返回 202。GET /a
 
 列表与详情以已登记版本和 `content_sha256` 表示配置作业请求。成功摘要保留通用作业字段，`instrument` 为 `PORTFOLIO`，并带有 `run_manifest` 与 `strategy_report`。前者锁定实际执行版本、回放数据和所用账户及流动性口径，后者包含净值、仓位、成交、子账、冲突归因、覆盖、成交量审计和保证金持有成本。金额、价格、数量、权重和成交量审计的整股计数以十进制字符串表示，回放时钟的 UTC 纳秒时间戳以字符串传输。已有 `DemoStrategy` 和 `SmaCrossover` 请求、详情及历史摘要仍可读取。[配置策略作业](backtest-jobs.md#配置策略作业)
 
+## 回测复盘读契约
+
+通过审计并发布复盘记录的历史 SMA 和配置策略作业，在详情和列表响应的 `summary` 中附带 `review_schema: "fertile.finance/backtest-review/v1"`。历史 SMA 的 `recent_fills` 和 `recent_blocked` 继续返回。复盘数据与成功终态同一事务提交。API 从独立复盘记录读取版本标记，队列中的摘要 JSON 沿用原格式供旧版 API 读取。
+
+路径使用 `/api/v1/backtests/{id}/review` 前缀。所有响应带 `Cache-Control: private, no-store`。web 按回测可见范围授权调用，K 线还需行情读取权限。网关可以用 `visibility=legacy` 限定作业类型。不存在或在该可见范围外的作业返回 `404 / job_not_found`。
+
+| GET 路径后缀 | 查询 | 响应 |
+| --- | --- | --- |
+| 无 | 无 | `BacktestReview`，包含账户类型 `account_kind`、价格口径 `price_basis`、`equity` 中的逐会话 `net_equity`、`drawdown_pct`、`benchmark_equity` 及可空的 `benchmark_title`、`benchmark_reason`。 |
+| `/fills` | 可选 `cursor`、`limit`、`instrument_id`、含端点的 `start` 和 `end` 会话日期。 | `BacktestReviewFills`，每行包括原生外部成交和 `decision` 快照。 |
+| `/blocked` | 可选 `cursor`、`limit` 和 `reason`。 | `BacktestReviewBlocked`，每行包括标的、信号和执行会话、`blocked` 或 `reduced` 状态、原原因、已记录的请求/成交量、可成交量或现金差额。 |
+| `/bars` | `instrument_id` 必填，同时提供 `start` 和 `end` 时为含端点的日期范围，`padding` 可再取两侧各 0～20 条观测。省略日期读取该标的作业捕获的完整范围。 | `BacktestReviewBars`，按会话升序提供 `session` 和 `open`、`high`、`low`、`close`、`volume`。 |
+
+复盘响应的 `state` 可为 `available` 或 `unavailable`。后者的 `reason` 说明是旧作业没有采集（`legacy_job`）、作业未成功（`job_not_succeeded`）、来源未许可复盘展示（`source_not_allowed`）或标的与区间没有捕获的 K 线（`no_bars`）。错误参数返回 `422 / invalid_request`，读取失败返回 `500 / backtest_review_storage_error`。已采集且无成交或无受阻订单时，状态可用且 `items` 为空。`benchmark_reason: "not_configured"` 表示此作业没有基准，基准标题和各会话基准净值使用 `null`。回撤为相对于此前含当日净值峰值的水下百分比，净值无法标记时净值和回撤均为 `null`。
+
+成交和受阻订单按各自的 `sequence` 升序分页，`cursor` 为排他下界，默认 0。`limit` 可取 1～500，默认 100。保留相同筛选条件并传回 `next_cursor` 续页，`null` 表示该筛选已到末页。`decision` 从执行时已记录证据返回信号会话及 UTC 时刻、信号收盘价 `signal_close_price`、执行日未加滑点的收盘价 `close_price`、实际成交价、费用、滑点、目标与请求数量、成交数量、原因、指标读数和因子排名。配置策略的聚合外部成交可附带配方 `claims`。未知字段为 `null`，价格、份额、金额、指标读数和回报率均为精确十进制字符串。
+
+K 线从回测实际消费的日线输入中截取。采集要求输入发布者明确登记获准研究及复盘用途。接口只读已捕获的本次运行数据。缺少许可时，净值、成交和拒单仍可按作业权限读取。[回测作业](backtest-jobs.md)
+
 ## 第二批策略回测与研究契约
 
 路径使用 `/api/v1` 前缀。以下为新增操作，返回 `Cache-Control: private, no-store`。网关按会话授权，回测取消与策略登记需要写权限。因子快照、决策发布文件及数据库、策略输入和回测队列须位于配置数据根内的实体目录。API 遇到这些路径中的符号链接时返回存储错误。
@@ -298,7 +317,7 @@ cargo run --locked --offline -q -p finance-api -- export-openapi > /tmp/finance.
 cargo run --locked --offline -q -p finance-api -- export-read-stream /tmp/finance-read-stream
 ```
 
-utoipa 从 handler 注解和实际响应类型导出。流生成器使用 F1 v1.0 行情事件、行情状态类型和期权流观察的消息类型。导出仅使用代码和固定合成输入。Finance API CI 比较两次导出的字节，并将流产物与 `protocol/v1/` 中的文件逐一比对，成功后上传 `finance-openapi` 和 `finance-read-stream-v1` artifact。兼容测试用旧客户端类型检查已有字段。[首批 WS/SSE 消息](market-protocol.md#首批读契约的-ws-与-sse-消息) · [期权流 WS/SSE 消息](market-protocol.md#期权流观察的-ws-与-sse-消息)
+utoipa 从 handler 注解和实际响应类型导出紧凑的确定性 JSON，供下游校验与生成。流生成器使用 F1 v1.0 行情事件、行情状态类型和期权流观察的消息类型。导出仅使用代码和固定合成输入。Finance API CI 比较两次导出的字节，并将流产物与 `protocol/v1/` 中的文件逐一比对，成功后上传 `finance-openapi` 和 `finance-read-stream-v1` artifact。兼容测试用旧客户端类型检查已有字段。[首批 WS/SSE 消息](market-protocol.md#首批读契约的-ws-与-sse-消息) · [期权流 WS/SSE 消息](market-protocol.md#期权流观察的-ws-与-sse-消息)
 
 finance 合并后，web 先固定 `openapi/finance.commit` 的完整 SHA，从同一提交更新快照与客户端，并扩充 web 自己的契约。frontend 随后固定 `openapi/web.commit` 并生成客户端。fertile 最后更新已合并的子仓 gitlink 和集成快照 `contracts/finance.openapi.json`，并验证契约链。生成物由相应生成流程更新，破坏性接口变更需要兼容迁移计划。[fertile contracts](https://github.com/viramoon/fertile/tree/main/contracts)
 

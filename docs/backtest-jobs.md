@@ -43,6 +43,7 @@ curl 'http://127.0.0.1:8081/api/v1/backtests?limit=20'
 | --- | --- |
 | `schema` | `fertile.finance/strategy-replay/v1` |
 | `bars_ref`、`universe_ref`、`calendar`、`currency`、`timeframe`、`price_basis` | 必须匹配编译计划。运行口径为 XNYS、USD、`1d` 与 `raw_split_free_reviewed`。 |
+| `review_bars_allowed` | 可选布尔值。数据发布方核实日线允许本地研究和鉴权后的私有工作台展示后填写 `true`。缺省或 `false` 时，复盘接口将日线标为 `source_not_allowed`。字段随原始回放字节一同固定并核对哈希。 |
 | `first_session`、`last_session` | 数据声明覆盖的首尾交易日，使用 `YYYY-MM-DD`。运行区间所含实际会话须落在覆盖内。 |
 | `instruments` | 声明 USD XNYS 现金权益标的，使用 `AAA.XNYS` 形式，最小价格单位一分，整股成交。 |
 | `membership` | 按生效交易日提供 `{date, first_available_ts, members}`。成分在该会话开盘前或开盘时可用，沿用至下一份点时成分。 |
@@ -84,6 +85,16 @@ curl 'http://127.0.0.1:8081/api/v1/backtests?limit=20'
 入队事务按 SHA-256 固定快照原始字节，并按哈希复用同一份数据。`jobs.sqlite3` 中新增的 `strategy_backtest_versions` 保存版本绑定和编译输入元数据，`strategy_backtest_snapshots` 保存经过固定的快照字节。worker 只从队列关联读取快照，校验哈希后运行；同一作业的恢复尝试使用首次入队的数据。运维备份队列时须包含这些表。修改发布文件后，新提交按当前文件固定快照。
 
 成功结果 `run_manifest` 记录规范化方案和组件、Nautilus 版本和源码提交、请求区间、预热、复权口径、日历与时区、费用及滑点、可用性规则、回放字节与每标的数据分区及成分哈希。`run_manifest.account` 记录账户类型和所用保证金参数，`run_manifest.liquidity_model` 记录成交量口径。`strategy_report.pnl_as_of` 标明用于 PnL 的最后完整估值日期，`strategy_report.margin_carry` 分项记录融资利息和借券成本。查询摘要可用 `gaps` 排查缺口，可用 manifest 核对口径、版本与数据。隔离复验见 [运行手册](../RUNBOOK.md#隔离验收配置策略作业)。
+
+### 审计后的复盘证据
+
+成功作业保留版本化的 `fertile.finance/backtest-review/v1` 复盘证据。证据沿用入队时固定的账户和价格口径。逐会话净值包含空估值，水下回撤用运行峰值计算为非正百分数。`SmaCrossover` 的预热日显示空净值；配置策略从请求区间首个会话开始返回序列。这两种 HTTP 作业当前均未配置基准，`benchmark_reason` 为 `not_configured`。旧作业保留既有报告，复盘查询返回 `legacy_job`。
+
+成交流水记录通过 Nautilus 审计的外部净额。配置策略同一笔外部订单的配方来源列在 `decision.claims`，含该子账的绝对目标股数、申请和接受股数、原信号日期、当时实际求值的指标及可得的合格排序名次。申请和成交量为非负数量，目标为空头时可为负。合并订单里没有单一配方口径的字段为空。信号收盘价为 `signal_close_price`，用于模拟滑点定价的执行日收盘价为 `close_price`。数值以十进制字符串传输，缺失证据使用 `null`。
+
+被削减和被阻止的记录保留每次执行检查的原因，包括延期、撤销和区间结束仍待执行的意图。`available_volume` 是记录到的日线可成交上限。`sleeve_cash` 的 `cash_shortfall` 使用引擎在核对第一股未获分配数量时已观测到的同一子账现金缺口。未留存可归属差额的裁决填 `null`。`margin_mark_unavailable` 和 `margin_maintenance_breach` 属于终止作业的错误，显示在作业状态中。
+
+有许可的配置作业保留实际输入的日线，包括用于预热的已闭合会话，按标的和会话查询。回放缺失及晚到的日线维持原始缺口。衍生曲线、逐笔证据与可发布日线随成功作业一起写入持久队列。访问方式见 [接口](api.md#配置策略提交与结果)。
 
 ## worker 运行与恢复
 

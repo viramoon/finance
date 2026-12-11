@@ -35,3 +35,29 @@ CREATE TABLE IF NOT EXISTS job_leases (
   job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
   expires_at_ms INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS backtest_reviews (
+  job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+  schema TEXT NOT NULL,
+  series TEXT NOT NULL,
+  bars_reason TEXT
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS backtest_review_orders (
+  job_id INTEGER NOT NULL REFERENCES backtest_reviews(job_id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK(kind IN ('fill','blocked')),
+  sequence INTEGER NOT NULL CHECK(sequence > 0),
+  instrument_id TEXT NOT NULL,
+  session TEXT,
+  reason TEXT,
+  detail TEXT NOT NULL,
+  PRIMARY KEY (job_id,kind,sequence)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS backtest_review_bars (
+  job_id INTEGER NOT NULL REFERENCES backtest_reviews(job_id) ON DELETE CASCADE,
+  instrument_id TEXT NOT NULL,
+  session TEXT NOT NULL,
+  detail TEXT NOT NULL,
+  PRIMARY KEY (job_id,instrument_id,session)
+) STRICT, WITHOUT ROWID;

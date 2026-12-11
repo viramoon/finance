@@ -270,6 +270,8 @@ print(result.sample_start, result.sample_end, result.observations, result.correl
 
 ## 原生成交审计
 
+`runtime/backtest_review.py` 将通过审计的原生成交、当时记录的决策证据、逐会话估值和获准展示的固定日线整理为复盘记录。`run_backtest()` 的离线 `BacktestResult.benchmark_nav` 保留逐日基准，当前 HTTP 作业没有基准配置。输入许可和缺失字段见 [审计后的复盘证据](../docs/backtest-jobs.md#审计后的复盘证据)。
+
 研究模拟可收集 Nautilus 的 `OrderFilled` 回调，并把同一次运行的事件交给 `fertile_finance.fill_audit.merge_order_fills(events)`。组件按账户、客户端订单 ID 和 `fill_ts`（事件 UTC 纳秒）归并，原始分笔保存在 `raw_fills`。成交时间沿用 [Unix epoch 边界](#unix-epoch-边界)，接受从 0 到有符号 64 位整数上限的值。同一订单跨时间的分笔各保留一笔逻辑成交。重复 trade ID（同账户同订单）或订单标的、方向、币种不一致时抛出 `ValueError`。
 
 每笔逻辑成交累加 `quantity`、`notional`（各分笔价格乘数量的和）和 `commission`。展示价格 `average_price` 为成交量加权平均价，使用 Decimal 的 28 位有效数字和四舍六入五成双，保留小于最小价格跳动的部分。组合和基准窗口、分笔明细、归并金额及因子数值转换使用独立的 Decimal 上下文，调用方的精度、舍入方式、异常开关和状态标志保持原值。查看稳定的十进制分笔请使用 `parts`。直接格式化 `raw_fills` 原生对象时沿用 Nautilus 的规则。统计换手金额时使用 `notional`。在成交价与佣金同币种的现金股票模拟中，可用 `cash_delta` 和 `position_delta` 对账。
