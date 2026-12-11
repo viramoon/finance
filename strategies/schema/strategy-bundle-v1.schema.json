@@ -182,6 +182,120 @@
                   },
                   "params": {
                     "additionalProperties": false,
+                    "properties": {},
+                    "required": [],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.adl@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.amihud@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "up",
+                      "down"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.aroon@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params",
+                  "output"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
                     "properties": {
                       "period": {
                         "maximum": 2520,
@@ -196,6 +310,86 @@
                   },
                   "use": {
                     "const": "indicator.atr@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.atr_percent@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.average_daily_volume@1.0.0"
                   }
                 },
                 "required": [
@@ -278,7 +472,501 @@
                     "type": "object"
                   },
                   "use": {
+                    "const": "indicator.bollinger_bandwidth@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.bollinger_percent_b@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.cci@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "fast_period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "slow_period": {
+                        "maximum": 2520,
+                        "minimum": 2,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "fast_period",
+                      "slow_period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.chaikin_oscillator@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "long",
+                      "short"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.chandelier_exit@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params",
+                  "output"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 2,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.choppiness@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
                     "const": "indicator.close_return@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.cmf@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.cmo@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.dema@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "plus_di",
+                      "minus_di",
+                      "adx"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.dmi_adx@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params",
+                  "output"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "middle",
+                      "upper",
+                      "lower"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.donchian@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params",
+                  "output"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.ease_of_movement@1.0.0"
                   }
                 },
                 "required": [
@@ -324,6 +1012,513 @@
                 "required": [
                   "use",
                   "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.estimated_average_daily_turnover@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {},
+                    "required": [],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.estimated_turnover@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.force_index@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.garman_klass_volatility@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.hma@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "tenkan",
+                      "kijun",
+                      "senkou_a",
+                      "senkou_b",
+                      "chikou"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {},
+                    "required": [],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.ichimoku@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params",
+                  "output"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.kama@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "k",
+                      "d",
+                      "j"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "fast_period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "signal_period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period",
+                      "fast_period",
+                      "signal_period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.kdj@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params",
+                  "output"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "middle",
+                      "upper",
+                      "lower"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.keltner@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params",
+                  "output"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "oscillator",
+                      "signal",
+                      "histogram"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "fast_period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "signal_period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "slow_period": {
+                        "maximum": 2520,
+                        "minimum": 2,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "fast_period",
+                      "slow_period",
+                      "signal_period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.klinger_volume_oscillator@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params",
+                  "output"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "kst",
+                      "signal"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "signal_period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "signal_period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.kst@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params",
+                  "output"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "middle",
+                      "upper",
+                      "lower"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 2,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.linear_regression_channel@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params",
+                  "output"
                 ],
                 "type": "object"
               },
@@ -395,6 +1590,490 @@
                   },
                   "output": {
                     "enum": [
+                      "macd_v",
+                      "signal",
+                      "histogram"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "fast_period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "signal_period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "slow_period": {
+                        "maximum": 2520,
+                        "minimum": 2,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "slow_period",
+                      "fast_period",
+                      "signal_period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.macd_v@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params",
+                  "output"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.mfi@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.momentum@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {},
+                    "required": [],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.nvi@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {},
+                    "required": [],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.obv@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {},
+                    "required": [],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.parabolic_sar@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.parkinson_volatility@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "pivot",
+                      "r1",
+                      "s1",
+                      "r2",
+                      "s2",
+                      "r3",
+                      "s3"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {},
+                    "required": [],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.pivot_points@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params",
+                  "output"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "ppo",
+                      "signal",
+                      "histogram"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "fast_period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "signal_period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "slow_period": {
+                        "maximum": 2520,
+                        "minimum": 2,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "slow_period",
+                      "fast_period",
+                      "signal_period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.ppo@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params",
+                  "output"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {},
+                    "required": [],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.pvi@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "oscillator",
+                      "signal",
+                      "histogram"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "fast_period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "signal_period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "slow_period": {
+                        "maximum": 2520,
+                        "minimum": 2,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "fast_period",
+                      "slow_period",
+                      "signal_period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.pvo@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params",
+                  "output"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {},
+                    "required": [],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.pvt@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
                       "value"
                     ]
                   },
@@ -414,6 +2093,126 @@
                   },
                   "use": {
                     "const": "indicator.realized_volatility@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.rma@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.roc@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.rogers_satchell_volatility@1.0.0"
                   }
                 },
                 "required": [
@@ -497,7 +2296,680 @@
                     "type": "object"
                   },
                   "use": {
+                    "const": "indicator.rvol@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 31,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.rvol_at_time@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 31,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.rvol_cumulative_at_time@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
                     "const": "indicator.sma@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "smi",
+                      "signal"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "fast_period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "signal_period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period",
+                      "fast_period",
+                      "signal_period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.smi@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params",
+                  "output"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "tsi",
+                      "signal",
+                      "histogram"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "fast_period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "signal_period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "slow_period": {
+                        "maximum": 2520,
+                        "minimum": 2,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "slow_period",
+                      "fast_period",
+                      "signal_period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.smi_ergodic@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params",
+                  "output"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "k",
+                      "d"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "fast_period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 2,
+                        "type": "integer"
+                      },
+                      "signal_period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "smooth_period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period",
+                      "fast_period",
+                      "smooth_period",
+                      "signal_period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.stoch_rsi@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params",
+                  "output"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "k",
+                      "d"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "fast_period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "signal_period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period",
+                      "fast_period",
+                      "signal_period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.stochastic@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params",
+                  "output"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.supertrend@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.tema@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.trix@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "tsi",
+                      "signal",
+                      "histogram"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "fast_period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "signal_period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "slow_period": {
+                        "maximum": 2520,
+                        "minimum": 2,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "slow_period",
+                      "fast_period",
+                      "signal_period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.tsi@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params",
+                  "output"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {},
+                    "required": [],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.ultimate_oscillator@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "up",
+                      "down",
+                      "flat"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.up_down_volume@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params",
+                  "output"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.volume_percentile@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.volume_ratio@1.0.0"
                   }
                 },
                 "required": [
@@ -564,12 +3036,254 @@
                   },
                   "params": {
                     "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 2,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.volume_zscore@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "plus",
+                      "minus"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.vortex@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params",
+                  "output"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.vroc@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
                     "properties": {},
                     "required": [],
                     "type": "object"
                   },
                   "use": {
                     "const": "indicator.vwap@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.williams_r@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.wma@1.0.0"
+                  }
+                },
+                "required": [
+                  "use",
+                  "params"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "depends_on": {
+                    "items": {
+                      "pattern": "^(?:[A-Za-z][A-Za-z0-9_-]{0,63})(?![\\s\\S])",
+                      "type": "string"
+                    },
+                    "minItems": 0,
+                    "type": "array"
+                  },
+                  "output": {
+                    "enum": [
+                      "value"
+                    ]
+                  },
+                  "params": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "period": {
+                        "maximum": 2520,
+                        "minimum": 2,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "period"
+                    ],
+                    "type": "object"
+                  },
+                  "use": {
+                    "const": "indicator.yang_zhang_volatility@1.0.0"
                   }
                 },
                 "required": [

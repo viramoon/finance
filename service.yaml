@@ -143,6 +143,7 @@ processes:
       bars: /api/v1/market/bars
       indicator_registry: /api/v1/indicators
       indicator_values: /api/v1/indicators/values
+      market_analytics: /api/v1/market/analytics
       binance_profile: /api/v1/market/binance/status
       venue_depth: /api/v1/market/book
       subscription_budget: /api/v1/market/subscriptions
@@ -154,6 +155,8 @@ processes:
       option_flow_observations: /api/v1/options/flow/observations
       option_flow_verification: /api/v1/options/flow/verification
       option_flow_snapshot: /api/v1/options/flow/snapshot
+    research_routes:
+      market_metrics: /api/v1/research/market-metrics
     stream_routes:
       option_flow_ws: /api/v1/options/flow/ws
       option_flow_sse: /api/v1/options/flow/sse

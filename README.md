@@ -119,4 +119,6 @@ curl http://127.0.0.1:8081/api/v1/backtests/sample
 
 主图通过 `GET /api/v1/market/bars` 查询已发布的 bar 和派生指标。版本、参数、数值域和预览规则见 [统一指标](docs/indicators.md)，数据源接入见 [主图 API](docs/api.md#主图行情与指标)。
 
+逐笔成交和盘口指标通过 `GET /api/v1/market/analytics` 读取许可范围内的行情 WAL。跨标的、市场宽度、永续和期权研究可通过 `POST /api/v1/research/market-metrics` 计算由调用方提供的点时输入。
+
 `StrategyBundle` 作业用同一编译器接受内联 YAML/JSON 或已登记版本，支持入场/出场与目标权重两类配方。作业锁定本地回放快照，可从结果查看各配方的资金、仓位、净额和成本归因。离线复验方法见 [运行手册](RUNBOOK.md#隔离验收配置策略作业)。
