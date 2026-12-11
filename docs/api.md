@@ -55,8 +55,9 @@ POST /api/v1/backtests 接收带 Idempotency-Key 的任务并返回 202。GET /a
 | `limit` | 每页 1～100 条，默认 20。 |
 | `cursor` | 排他的 ID 下界，接受非负 int64，默认 0。 |
 | `visibility` | 可选，唯一有效值为 `legacy`，仅列出 `DemoStrategy` 和 `SmaCrossover` 作业。省略时返回完整队列，包含 `StrategyBundle`。 |
+| `include_summary` | 默认 `true`，保留列表中已有的回测结果。设为 `false` 时，列表的 `summary` 为 `null`，查询只读取作业状态和请求等字段。完整结果可从作业详情读取。 |
 
-`next_cursor` 为 JSON int64 或 `null`。同一筛选下还有作业时，它等于当前页最后一条作业的 ID。续页时原样传回该值并使用相同的可见性筛选。`null` 表示该筛选已到末页。客户端须无损解码 int64，以保留大于 JavaScript 安全整数上限的 ID 和游标。无效或重复的 `visibility` 返回 `422 / invalid_request`。web 负责调用方授权并对匿名列表固定发送 `visibility=legacy`。该筛选只适用于列表。
+`next_cursor` 为 JSON int64 或 `null`。同一筛选下还有作业时，它等于当前页最后一条作业的 ID。续页时原样传回该值并使用相同的可见性筛选。`null` 表示该筛选已到末页。客户端须无损解码 int64，以保留大于 JavaScript 安全整数上限的 ID 和游标。无效或重复的 `visibility` 或 `include_summary` 返回 `422 / invalid_request`。web 负责调用方授权并对匿名列表固定发送 `visibility=legacy`。该筛选只适用于列表。
 
 ## 配置策略提交与结果
 
@@ -147,6 +148,8 @@ API 只读打开现有 `finance-state/decisions/decisions.sqlite3`。运维或�
 | `/market/products` | 可选 `source`、`offset`、`limit` | 按 source/product 排序的已登记、可落盘产品许可 `items`，以及 `next_offset`。 |
 | `/market/wal` | `source`、`product`，可选排除式 `after`、含端点的 `through`、`limit` | `access`、`records`、`durable_through`、本次固定前缀上界 `through`、`next_after`。一页默认 512 条，上限 4096 条，F3 帧预算约 16 MiB，可能提前分页。续页传上次的 `through` 和 `next_after`，后者为 `null` 即结束。 |
 | `/market/projection/latest` | `source`、`product`、`channel`、`instrument_id`、`epoch`、`seq` | `access`、`projected_through`、`record`。按原始事件位置查 F3 SQLite 已提交索引，再从持久 WAL 取同一记录。已有更正时返回最新更正信封。 |
+| `/market/projection/market-partitions` | `source`、`product`，可选成对的 `after_instrument_id`、`after_channel` 及 `limit` | `access`、`projected_through`、`items`、`next_after`。按标的和通道排序，返回实际观测到的行情种类、可用时间首尾、最近行情位置和最近记录的盘口快照位置。每页默认 100 个分区，上限 500 个。 |
+| `/market/projection/market-partition-records` | `source`、`product`、`instrument_id`、`channel`，可选 `before`、`through`、`from_ns`、`until_ns`、`until_available_ns` 及 `limit` | `access`、`projected_through`、`through`、`records`、`next_before`。读取该分区最新匹配的记录，按 WAL 位置升序返回。每页默认 64 条，上限 128 条，并沿用约 16 MiB 的帧预算。 |
 | `/market/watermarks` | `source`、`product` | `access` 和 F3 的 `watermarks`。`source_latest` 取最后一条已持久事件，`remote_verified` 在远端回执接入前为 `null`。 |
 | `/market/analytics` | `source`、`product`、`instrument_id`、`start`、`end`，可选 WAL 游标、点时截止和统计参数 | 成交量差及累计值、分价分布、足迹、逐笔均价、盘口深度与失衡、成交与报价配对统计。`as_of` 为查询的 UTC Unix 纳秒截止时刻。[成交与盘口指标](market-analytics.md) |
 | `/quality/gaps` | `source`、`product`，可选 `channel`、`instrument_id`、`from_ts`、`to_ts`、`offset`、`limit` | `access`、按报告写入顺序的 `items`、`next_offset`。返回与 `[from_ts, to_ts)` 相交的报告，报告自身仍保存含两端的 UTC 纳秒区间。 |
@@ -158,6 +161,8 @@ API 只读打开现有 `finance-state/decisions/decisions.sqlite3`。运维或�
 WAL 的 `records[].event` 和投影的 `record.event` 保留原始 `schema_version`。同一 WAL 页面可包含多个版本，消费端按每条记录的版本与消息种类解码。Hyperliquid 使用 `2.0` 的 `perpetual_context`。Binance 使用 `2.0` 的 `funding_rate`、`open_interest` 及该产品的控制消息。期权逐笔证据使用 `3.0` 的 `option_history_trade` 和 `option_history_quote`，其重置消息使用 `1.0`。OpenAPI 含上述事件类型。独立导出的 WS/SSE 消息使用 `1.0`。[版本化行情协议](market-protocol.md)
 
 市场响应的 `access` 来自 F3 的落盘策略，含 `license`、`display_live`、`record_local`、`derive_non_display`、`backup_personal_drive`。事件另携带原 `license`。仅展示产品由生产者在内存处理，不进入这些查询和生成物。项目禁止再分发。参数不合法返回 `400 / market_query_invalid`。产品未登记或目标投影位置缺失返回 `404 / market_product_not_found` 或 `market_projection_not_found`。策略、索引或 WAL 损坏返回 `500 / market_storage_error`，响应省略本地路径和数据正文。
+
+分区记录的 `before` 是排除式上界，`through` 是包含式投影截点，续页使用同一 `through` 与上一页的 `next_before`。`next_before: null` 表示选定范围读完。`from_ns` 包含、`until_ns` 排除，使用精确 UTC 纳秒字符串。K 线及其更正按 K 线起始时点筛选，其他记录按交易所时钟或接收时钟筛选。`until_available_ns` 按 `first_available_ts` 提供独立的排除式上界，可供历史盘口查询应用当时已知的事件。F1 更正和流控制信封跟随记录返回，盘口快照位置是重建候选，消费者需检查后续重置和缺口。新索引尚未建立时查询返回 `404 / market_projection_not_found`。升级回填期间，两个接口的 `projected_through` 表示已完成分区索引的前缀。
 
 `/market/projection/latest` 和 `/market/watermarks` 读取投影时要求数据根位于 Git 工作树之外。投影路径包含符号链接或文件类型不符时返回 `500 / market_storage_error`，响应说明路径限制。[投影路径与发布约定](market-wal.md#parquet-与投影游标)
 
@@ -281,8 +286,9 @@ web 负责管理员鉴权、保存自选和串行转发完整快照，finance �
 | --- | --- |
 | `watchlist` | 完整 F1 标的 ID 的集合，示例为 `["SPY.ARCA","BTC-USD-PERP.HYPERLIQUID"]`。省略或 `[]` 清除追加自选。按完整 ID 去重、排序。 |
 | `depth_focus` | 一个有资格使用 Nasdaq TotalView 的完整 F1 标的 ID，示例为 `"AAPL.NASDAQ"`。省略或 `null` 清除页面 focus。SPY 仅支持 L1。固定深度名额由所有者管理。 |
+| `allow_partial` | 可选，默认 `false`。为 `true` 时接纳已登记的自选标的，跳过未登记标的。无深度资格的焦点请求保留当前焦点。 |
 
-`{}` 清除全部追加需求。参数按独立于活动订阅和预算的完整注册表校验，未采集的登记标的仍可加入自选。默认注册表包含 F9b 的九只美股及 BTC、ETH、SOL 的 Hyperliquid 永续、Binance 现货与永续的 F1 标识。接入方可以按部署提供完整 F1 ID 注册表替换默认值。focus 同时受 F9c 的八个 Nasdaq 标的限制，保留场所区分。非法格式、未知标的、无深度资格、重复或未知 JSON 字段（含作业和凭据）返回 `400 / subscription_demand_invalid`，整份需求不生效。响应包含固定错误信息。
+`{}` 清除全部追加需求。参数按独立于活动订阅和预算的完整注册表校验，未采集的登记标的仍可加入自选。默认注册表包含 F9b 的九只美股及 BTC、ETH、SOL 的 Hyperliquid 永续、Binance 现货与永续的 F1 标识。接入方可以按部署提供完整 F1 ID 注册表替换默认值。focus 同时受 F9c 的八个 Nasdaq 标的限制，保留场所区分。默认校验模式下，未知标的和无深度资格的请求返回 `400 / subscription_demand_invalid`，整份需求不生效。两种模式下，非法格式及重复或未知 JSON 字段均返回同一固定错误。部分接纳模式的 200 响应增加 `rejections`，其 `watchlist` 为去重排序后的未登记标的，`depth_focus` 表示是否拒绝了新焦点。采集器停用时仍执行注册表校验并报告拒绝项。
 
 GET 和合法 PUT 返回 200。未接入或已移除接收端时为 `state: disabled`，`demand` 返回空自选及空 focus，PUT 不留存需求或启动网络请求。接入时为 `state: enabled`，`demand` 是最近接收的内存快照，表示需求已交给所有者。重复提交等价集合不会再次通知所有者。并发提交按快照整体替换，以最后一次写入为准。
 

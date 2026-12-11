@@ -478,6 +478,29 @@ async fn historical_sma_job_remains_readable_without_strategy_bundle_fields() {
     assert_eq!(status, 200);
     assert_eq!(job["request"], historical_request);
     assert_eq!(job["summary"], historical_summary);
+    for query in ["", "?include_summary=true"] {
+        let (status, page) =
+            request(root, "GET", &format!("{BACKTESTS}{query}"), "", Value::Null).await;
+        assert_eq!(status, 200);
+        assert_eq!(page, json!({"items":[job], "next_cursor":null}));
+    }
+    let mut lightweight_job = job;
+    lightweight_job["summary"] = Value::Null;
+    for query in [
+        "include_summary=false",
+        "include_summary=false&visibility=legacy",
+    ] {
+        let (status, page) = request(
+            root,
+            "GET",
+            &format!("{BACKTESTS}?{query}"),
+            "",
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(page, json!({"items":[lightweight_job], "next_cursor":null}));
+    }
     assert_eq!(
         request(
             root,
@@ -488,6 +511,22 @@ async fn historical_sma_job_remains_readable_without_strategy_bundle_fields() {
         )
         .await,
         (200, json!({"id":1}))
+    );
+
+    // A lightweight page does not deserialize the stored report.
+    queue(root)
+        .execute("UPDATE jobs SET summary='{' WHERE id=1", [])
+        .unwrap();
+    assert_eq!(
+        request(
+            root,
+            "GET",
+            &format!("{BACKTESTS}?include_summary=false"),
+            "",
+            Value::Null,
+        )
+        .await,
+        (200, json!({"items":[lightweight_job], "next_cursor":null}))
     );
 }
 

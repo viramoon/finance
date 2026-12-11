@@ -479,6 +479,69 @@ async fn validates_full_registry_and_rejects_entire_invalid_or_private_payload()
 }
 
 #[tokio::test]
+async fn partial_demand_accepts_known_items_without_displacing_an_ineligible_focus() {
+    let root = tempfile::tempdir().unwrap();
+    let (handle, owner) = SubscriptionDemandHandle::channel();
+    let app = app(
+        &root,
+        MarketReadSources {
+            subscription_demand: Some(handle),
+            ..Default::default()
+        },
+    );
+    put(&app, r#"{"depth_focus":"AAPL.NASDAQ"}"#, StatusCode::OK).await;
+    let partial = put(
+        &app,
+        r#"{"allow_partial":true,"watchlist":["FAKE.NASDAQ","SPY.ARCA","FAKE.NASDAQ"],"depth_focus":"SPY.ARCA"}"#,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(partial["state"], "enabled");
+    assert_eq!(
+        partial["demand"],
+        json!({"watchlist": ["SPY.ARCA"], "depth_focus": "AAPL.NASDAQ"})
+    );
+    assert_eq!(
+        partial["rejections"],
+        json!({"watchlist": ["FAKE.NASDAQ"], "depth_focus": true})
+    );
+    assert_eq!(owner.borrow().depth_focus(), Some(DepthSymbol::Aapl));
+    assert!(
+        get(&app, DEMAND, StatusCode::OK)
+            .await
+            .get("rejections")
+            .is_none()
+    );
+    let cleared = put(&app, r#"{"allow_partial":true}"#, StatusCode::OK).await;
+    assert_eq!(
+        cleared["demand"],
+        json!({"watchlist": [], "depth_focus": null})
+    );
+    assert_eq!(
+        cleared["rejections"],
+        json!({"watchlist": [], "depth_focus": false})
+    );
+    drop(owner);
+    let disabled = put(
+        &app,
+        r#"{"allow_partial":true,"watchlist":["FAKE.NASDAQ","SPY.ARCA"]}"#,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(disabled["state"], "disabled");
+    assert_eq!(
+        disabled["rejections"],
+        json!({"watchlist": ["FAKE.NASDAQ"], "depth_focus": false})
+    );
+    put(
+        &app,
+        r#"{"allow_partial":true,"watchlist":["not-valid"]}"#,
+        INVALID,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn demand_status_exposes_owner_budget_and_display_policies() {
     // The real scheduler handle is used for budget reads, with no worker started.
     let root = tempfile::tempdir().unwrap();

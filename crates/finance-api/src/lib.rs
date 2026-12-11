@@ -264,6 +264,8 @@ fn router_with_read_sources(
         market_read::wal,
         market_read::watermarks,
         market_read::projected,
+        market_read::market_index::market_partition_list,
+        market_read::market_index::market_partition_records,
         market_read::gaps,
         market_analytics::analytics,
         factor_read::list,

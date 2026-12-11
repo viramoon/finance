@@ -21,6 +21,8 @@ use serde::{Deserialize, Serialize};
 use std::{io, path::Path, time::Duration};
 use utoipa::{IntoParams, ToSchema};
 
+pub(crate) mod market_index;
+
 const DEFAULT_LIST_LIMIT: usize = 100;
 const MAX_LIST_LIMIT: usize = 500;
 const DEFAULT_WAL_LIMIT: usize = 512;
@@ -30,6 +32,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/v1/market/products", get(products))
         .route("/api/v1/market/wal", get(wal))
         .route("/api/v1/market/projection/latest", get(projected))
+        .merge(market_index::routes())
         .route("/api/v1/market/watermarks", get(watermarks))
         .route("/api/v1/quality/gaps", get(gaps))
 }

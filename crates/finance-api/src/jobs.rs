@@ -168,6 +168,7 @@ pub struct Pagination {
     limit: Option<u32>,
     cursor: Option<i64>,
     visibility: Option<BacktestVisibility>,
+    include_summary: Option<bool>,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -558,15 +559,23 @@ pub(crate) async fn worker_status(
     .map_err(storage_error)?
 }
 
-fn list_sql(visibility: Option<BacktestVisibility>) -> String {
+fn list_sql(visibility: Option<BacktestVisibility>, include_summary: bool) -> String {
+    let (columns, review_join) = if include_summary {
+        (COLUMNS, REVIEW_JOIN)
+    } else {
+        (
+            "id,status,request,attempt,created_at,NULL AS summary,error,NULL AS schema",
+            "",
+        )
+    };
     match visibility {
         None => {
-            format!("SELECT {COLUMNS} FROM jobs {REVIEW_JOIN} WHERE id>?1 ORDER BY id LIMIT ?2")
+            format!("SELECT {columns} FROM jobs {review_join} WHERE id>?1 ORDER BY id LIMIT ?2")
         }
         // SQLite must see the same predicate as in backtest-queue.sql to
         // seek in the partial index and read only legacy rows.
         Some(BacktestVisibility::Legacy) => format!(
-            "SELECT {COLUMNS} FROM jobs INDEXED BY jobs_legacy_id {REVIEW_JOIN} WHERE id>?1
+            "SELECT {columns} FROM jobs INDEXED BY jobs_legacy_id {review_join} WHERE id>?1
              AND CASE WHEN json_valid(request)
                THEN json_extract(request, '$.strategy') IN ('DemoStrategy', 'SmaCrossover') END
              ORDER BY id LIMIT ?2"
@@ -577,7 +586,8 @@ fn list_sql(visibility: Option<BacktestVisibility>) -> String {
 #[utoipa::path(get, path = "/api/v1/backtests", params(
     ("limit" = Option<u32>, Query, description = "1..100, default 20"),
     ("cursor" = Option<i64>, Query, description = "Exclusive last id in ascending order"),
-    ("visibility" = Option<BacktestVisibility>, Query, description = "Use legacy for public DemoStrategy and SmaCrossover jobs. Omit for the full queue.")
+    ("visibility" = Option<BacktestVisibility>, Query, description = "Use legacy for public DemoStrategy and SmaCrossover jobs. Omit for the full queue."),
+    ("include_summary" = Option<bool>, Query, description = "Defaults to true. Set false to return null summaries without loading reports.")
 ), responses((status=200,body=Page),(status=422,body=ErrorBody),(status=500,body=ErrorBody)))]
 pub async fn list(
     State(state): State<AppState>,
@@ -591,7 +601,10 @@ pub async fn list(
     }
     db(state, move |conn| {
         let mut stmt = conn
-            .prepare(&list_sql(pagination.visibility))
+            .prepare(&list_sql(
+                pagination.visibility,
+                pagination.include_summary.unwrap_or(true),
+            ))
             .map_err(storage_error)?;
         let mut items = stmt
             .query_map(params![cursor, limit + 1], row)
@@ -633,7 +646,7 @@ mod tests {
             .unwrap();
         db.execute_batch("ANALYZE").unwrap();
 
-        let sql = list_sql(Some(BacktestVisibility::Legacy));
+        let sql = list_sql(Some(BacktestVisibility::Legacy), false);
         let plan: String = db
             .query_row(&format!("EXPLAIN QUERY PLAN {sql}"), [1, 2], |row| {
                 row.get(3)

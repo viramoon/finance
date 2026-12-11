@@ -191,6 +191,8 @@ async fn legacy_visibility_rejects_invalid_values_and_cursors() {
         "visibility=legacy&cursor=-1",
         "visibility=legacy&cursor=9223372036854775808",
         "visibility=legacy&limit=101",
+        "include_summary=0",
+        "include_summary=true&include_summary=false",
     ] {
         let (status, body) =
             request(&root, "GET", &format!("/api/v1/backtests?{query}"), "", "").await;

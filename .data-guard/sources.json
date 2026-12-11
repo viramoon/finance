@@ -8,13 +8,13 @@
       "source": "手工设计的三根闭合 bar，覆盖十进制精度和循环回放。"
     },
     "crates/finance-api/tests/jobs.rs": {
-      "sha256": "8652700bc1dba3ef8f34cfb13f3c9e8deb3c32cfb86d8a3c66b492fa29bb2308",
+      "sha256": "195c2a89800a916d62138ae270eea8a541d41417d8107ebad9428fc42abf75ab",
       "generator": "crates/finance-api/tests/support/backtest_list_fixture.rs",
       "seed": "fixed",
       "source": "运行 cargo test --locked --offline -p finance-api --test jobs legacy_visibility，以固定请求、时间和连续整数 ID 在临时 SQLite 队列中写入合成作业。覆盖旧库升级、10,000 条私有作业、int64 边界及分页。"
     },
     "crates/finance-api/tests/market_read.rs": {
-      "sha256": "018faa3f22190dc832c01e569f856736c2b45b765afa435b244acb1e3f96d6f3",
+      "sha256": "25756ddf4d26d06c7ac742205b04d973d7f6331b80550b97f77a9bc97bc516b1",
       "generator": "crates/finance-api/tests/support/market_read_fixture.rs",
       "seed": "fixed",
       "source": "Rust 测试复用已登记的 F1 合成事件并补充固定的十进制、序号和更正常量，在临时目录构造 WAL、质量报告和投影索引。 跨语言投影联测另复用 F5 已登记的 v2 合成永续上下文。 路径边界测试沿用相同固定种子，在临时目录移动合成索引与水位、创建符号链接并原子替换快照。"

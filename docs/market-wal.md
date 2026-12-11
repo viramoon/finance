@@ -89,6 +89,8 @@ WAL 当前保留所有已封段文件。未来自动清理需要对同一 `sourc
 
 Parquet schema 版本 `finance.market_projection.version=1`。文件含 WAL 位置、F1 产品、流、标的、种类、epoch、seq、revision、三个时钟、修订目标以及 `event_json`。位置、序号和时钟列为精确 `uint64`，行情价格与数量保存在 `event_json` 的原始十进制字符串中。读取端用 `projected_partitions(data_root, source, product)` 按 SQLite 已提交的范围枚举 Parquet。用 `read_latest_event(data_root, source, product, channel, instrument_id, epoch, seq)` 读取某原始位置的原事件或最新更正信封。需要重建时先停止该产品投影，保留旧投影供核对，在隔离根从已恢复的 WAL 重新投影。
 
+投影器在 SQLite v1 追加分区目录、按分区和行情时间索引的位置表，以及专用索引水位。新批次的三者与原投影游标在同一事务提交。升级既有产品时，投影器持产品锁，按已提交的 Parquet 分区逐批回填并提交水位。进程重启或切回旧版后再升级，回填从该水位继续。回填期间，按分区查询报告已完成索引的前缀。读取记录时按定位结果打开涉及的 WAL 段，每段内依次核对记录。[分区查询契约](api.md#首批读契约)
+
 重放校验与 `read_latest_event` 同步读取单个 Parquet 文件，关闭预读与并行列解码。最新事件查询只读取 `wal_position` 和 `event_json` 两列，按 SQLite 索引给出的精确 `uint64` 位置匹配。位置缺失或重复均抛出 `ProjectionError`。回归测试覆盖同一分区内 `2^64-2` 和 `2^64-1` 两个相邻 WAL 位置的精确查询。
 
 修复前，端到端测试 `committed_wal_projects_through_python_cli` 在 CI 中偶发以 `SIGABRT` 退出。修复后的循环回归测试共运行 50 轮，每轮启动 8 个独立的 Python 校验进程读取分区和最新修订，所有校验进程均正常退出。失败子进程的精确归因见 [#84](https://github.com/viramoon/finance/issues/84)。

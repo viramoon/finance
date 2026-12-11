@@ -24,6 +24,10 @@ pub(crate) struct SubscriptionDemandRequest {
     watchlist: Vec<InstrumentId>,
     /// F1 ID eligible for Nasdaq TotalView. Omission or null clears the page focus.
     depth_focus: Option<InstrumentId>,
+    /// Apply eligible watchlist items independently and retain the last focus on rejection.
+    #[serde(default)]
+    #[schema(default = false)]
+    allow_partial: bool,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -43,6 +47,14 @@ struct DepthSubscriptionBudget {
 }
 
 #[derive(Serialize, ToSchema)]
+struct SubscriptionDemandRejections {
+    /// Sorted unique F1 IDs absent from the deployment registry.
+    watchlist: Vec<InstrumentId>,
+    /// The requested depth focus was ineligible and did not replace the existing focus.
+    depth_focus: bool,
+}
+
+#[derive(Serialize, ToSchema)]
 pub(crate) struct SubscriptionDemandStatus {
     state: SubscriptionDemandState,
     /// Latest demand accepted by the owner, or an empty demand when disabled.
@@ -51,6 +63,10 @@ pub(crate) struct SubscriptionDemandStatus {
     #[schema(required = true)]
     budget: Option<SubscriptionBudget>,
     depth_budget: DepthSubscriptionBudget,
+    /// Registry rejections from an `allow_partial` PUT, even when the owner is disabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    rejections: Option<SubscriptionDemandRejections>,
 }
 
 impl SubscriptionDemandStatus {
@@ -71,6 +87,7 @@ impl SubscriptionDemandStatus {
                     .as_ref()
                     .map(|depth| depth.access(permission::PRODUCT)),
             },
+            rejections: None,
         }
     }
 }
@@ -108,15 +125,24 @@ pub(crate) async fn put_subscription_demand(
         return Err(invalid());
     }
     let request: SubscriptionDemandRequest = serde_json::from_str(body).map_err(|_| invalid())?;
-    let demand = sources
+    let (demand, watchlist, depth_focus) = sources
         .subscription_registry
-        .validate(request.watchlist, request.depth_focus)
-        .ok_or_else(invalid)?;
+        .reconcile(request.watchlist, request.depth_focus);
+    if !request.allow_partial && (!watchlist.is_empty() || depth_focus) {
+        return Err(invalid());
+    }
     let accepted = sources
         .subscription_demand
         .as_ref()
-        .and_then(|owner| owner.replace(demand));
-    Ok(Json(SubscriptionDemandStatus::new(&sources, accepted)))
+        .and_then(|owner| owner.replace_preserving_depth(demand, depth_focus));
+    let mut status = SubscriptionDemandStatus::new(&sources, accepted);
+    if request.allow_partial {
+        status.rejections = Some(SubscriptionDemandRejections {
+            watchlist,
+            depth_focus,
+        });
+    }
+    Ok(Json(status))
 }
 
 fn invalid() -> ApiError {
