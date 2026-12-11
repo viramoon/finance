@@ -2,17 +2,21 @@
 
 from collections import deque
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import Decimal, localcontext
 import hashlib
 import json
 import re
 from typing import Protocol, Self
 
+from ..core.research_decimal import RESEARCH_CONTEXT
+
 
 SMA_STRATEGY = "SmaCrossover"
 _SMA_PLAN_VERSION = "fertile.finance/sma-crossover-plan/v1"
 _XNYS_ID = re.compile(r"[A-Z][A-Z0-9-]{0,15}\.XNYS")
-_PRICE_DECIMAL_PLACES = 27  # F1 prices have at most 28 digits, including the integer part.
+_PRICE_DECIMAL_PLACES = (
+    27  # F1 prices have at most 28 digits, including the integer part.
+)
 _PRICE_SCALE = 10**_PRICE_DECIMAL_PLACES
 
 
@@ -34,14 +38,23 @@ class SmaCrossoverPlan:
     content_sha256: str = field(init=False)
 
     def __post_init__(self):
-        if not isinstance(self.instrument_id, str) or not _XNYS_ID.fullmatch(self.instrument_id):
+        if not isinstance(self.instrument_id, str) or not _XNYS_ID.fullmatch(
+            self.instrument_id
+        ):
             raise ValueError("Choose a catalog XNYS stock or ETF")
-        if any(type(value) is not int for value in (self.fast_period, self.slow_period, self.shares)) or not (
+        if any(
+            type(value) is not int
+            for value in (self.fast_period, self.slow_period, self.shares)
+        ) or not (
             2 <= self.fast_period < self.slow_period <= 250 and 1 <= self.shares <= 1000
         ):
             raise ValueError("Require 2 <= fast < slow <= 250 and 1..1000 shares")
         canonical = json.dumps(self._payload(), sort_keys=True, separators=(",", ":"))
-        object.__setattr__(self, "content_sha256", hashlib.sha256(canonical.encode("utf-8")).hexdigest())
+        object.__setattr__(
+            self,
+            "content_sha256",
+            hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+        )
 
     def _payload(self) -> dict:
         return {
@@ -64,12 +77,26 @@ class SmaCrossoverPlan:
             plan = json.loads(raw, object_pairs_hook=_unique_object)
         except (UnicodeError, ValueError, RecursionError):
             raise ValueError("Invalid compiled SMA plan JSON") from None
-        if not isinstance(plan, dict) or plan.keys() != {
-            "plan_version", "strategy", "instrument_id", "parameters", "content_sha256",
-        } or plan["plan_version"] != _SMA_PLAN_VERSION or plan["strategy"] != SMA_STRATEGY:
+        if (
+            not isinstance(plan, dict)
+            or plan.keys()
+            != {
+                "plan_version",
+                "strategy",
+                "instrument_id",
+                "parameters",
+                "content_sha256",
+            }
+            or plan["plan_version"] != _SMA_PLAN_VERSION
+            or plan["strategy"] != SMA_STRATEGY
+        ):
             raise ValueError("Unsupported compiled strategy plan")
         params = plan["parameters"]
-        if not isinstance(params, dict) or params.keys() != {"fast_period", "slow_period", "shares"}:
+        if not isinstance(params, dict) or params.keys() != {
+            "fast_period",
+            "slow_period",
+            "shares",
+        }:
             raise ValueError("Invalid compiled SMA parameters")
         result = cls(plan["instrument_id"], **params)
         if plan["content_sha256"] != result.content_sha256:
@@ -89,6 +116,8 @@ class Decision:
     instrument_id: str
     ts_event: int
     target_shares: Decimal
+    fast_sma: Decimal | None = field(default=None, compare=False, repr=False)
+    slow_sma: Decimal | None = field(default=None, compare=False, repr=False)
 
 
 class Evaluator(Protocol):
@@ -104,17 +133,28 @@ class EvaluationBackend(Protocol):
 
 
 class CpuEvaluationBackend:
+    def __init__(self, *, capture_observations: bool = False):
+        self.capture_observations = capture_observations
+
     def open(self, plan: SmaCrossoverPlan) -> Evaluator:
-        return _CpuSmaEvaluator(plan)
+        return _CpuSmaEvaluator(plan, capture_observations=self.capture_observations)
 
 
-def open_evaluator(plan: SmaCrossoverPlan, *, backend: EvaluationBackend | None = None) -> Evaluator:
-    return (CpuEvaluationBackend() if backend is None else backend).open(plan)
+def open_evaluator(
+    plan: SmaCrossoverPlan,
+    *,
+    backend: EvaluationBackend | None = None,
+    capture_observations: bool = False,
+) -> Evaluator:
+    if backend is None:
+        backend = CpuEvaluationBackend(capture_observations=capture_observations)
+    return backend.open(plan)
 
 
 class _CpuSmaEvaluator:
-    def __init__(self, plan: SmaCrossoverPlan):
+    def __init__(self, plan: SmaCrossoverPlan, *, capture_observations: bool):
         self.plan = plan
+        self.capture_observations = capture_observations
         self.fast = deque(maxlen=plan.fast_period)
         self.slow = deque(maxlen=plan.slow_period)
         self.fast_total = 0
@@ -125,22 +165,54 @@ class _CpuSmaEvaluator:
         if bar.instrument_id != self.plan.instrument_id:
             raise ValueError("Closed bar instrument differs from the compiled plan")
         if type(bar.ts_event) is not int or not self.last_ts < bar.ts_event < 2**64:
-            raise ValueError("Closed bars must have strictly increasing Unix nanoseconds")
-        if not isinstance(bar.close, Decimal) or not bar.close.is_finite() or bar.close <= 0:
+            raise ValueError(
+                "Closed bars must have strictly increasing Unix nanoseconds"
+            )
+        if (
+            not isinstance(bar.close, Decimal)
+            or not bar.close.is_finite()
+            or bar.close <= 0
+        ):
             raise ValueError("Closed bar price must be a positive finite Decimal")
-        if (bar.close.adjusted() > _PRICE_DECIMAL_PLACES
-                or bar.close.as_tuple().exponent < -_PRICE_DECIMAL_PLACES):
+        exponent = bar.close.as_tuple().exponent
+        if (
+            bar.close.adjusted() > _PRICE_DECIMAL_PLACES
+            or not isinstance(exponent, int)
+            or exponent < -_PRICE_DECIMAL_PLACES
+        ):
             raise ValueError("Closed bar price exceeds the supported precision")
 
         # The denominator divides the fixed-point scale, so scaling is exact.
         numerator, denominator = bar.close.as_integer_ratio()
         close = numerator * _PRICE_SCALE // denominator
         self.last_ts = bar.ts_event
-        self.fast_total += close - (self.fast[0] if len(self.fast) == self.fast.maxlen else 0)
-        self.slow_total += close - (self.slow[0] if len(self.slow) == self.slow.maxlen else 0)
+        self.fast_total += close - (
+            self.fast[0] if len(self.fast) == self.fast.maxlen else 0
+        )
+        self.slow_total += close - (
+            self.slow[0] if len(self.slow) == self.slow.maxlen else 0
+        )
         self.fast.append(close)
         self.slow.append(close)
         if len(self.slow) < self.plan.slow_period:
             return None
-        above = self.fast_total * self.plan.slow_period > self.slow_total * self.plan.fast_period
-        return Decision(bar.instrument_id, bar.ts_event, Decimal(self.plan.shares if above else 0))
+        above = (
+            self.fast_total * self.plan.slow_period
+            > self.slow_total * self.plan.fast_period
+        )
+        fast_sma = slow_sma = None
+        if self.capture_observations:
+            with localcontext(RESEARCH_CONTEXT):
+                fast_sma = Decimal(self.fast_total) / (
+                    self.plan.fast_period * _PRICE_SCALE
+                )
+                slow_sma = Decimal(self.slow_total) / (
+                    self.plan.slow_period * _PRICE_SCALE
+                )
+        return Decision(
+            bar.instrument_id,
+            bar.ts_event,
+            Decimal(self.plan.shares if above else 0),
+            fast_sma,
+            slow_sma,
+        )

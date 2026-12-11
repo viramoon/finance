@@ -70,6 +70,7 @@ class ConfigStrategyResult:
     volume_audit: tuple[VolumeAudit, ...]
     margin_carry: tuple[MarginCarryAudit, ...]
     liquidity_model: str
+    review_observations: tuple[dict, ...] = ()
 
 
 @dataclass
@@ -86,6 +87,10 @@ class _Intent:
     day: date
     ts: int
     reason: str
+    signal_close: Decimal | None = None
+    target_quantity: int | None = None
+    indicators: dict[str, Decimal | None] = field(default_factory=dict)
+    factor_rank: int | None = None
 
 
 @dataclass(frozen=True)
@@ -174,7 +179,10 @@ class _ConfiguredStrategy(_PortfolioStrategy):
         super().__init__(inputs, config, research_details=True)
         self.first_decision = start
         self.signals = BundleSignalEvaluator(
-            plan, indicator_evaluator=evaluator, allow_margin=True
+            plan,
+            indicator_evaluator=evaluator,
+            allow_margin=True,
+            capture_observations=True,
         )
         self.priorities = self.signals.priorities
         self.budgets = self.signals.budgets
@@ -189,6 +197,7 @@ class _ConfiguredStrategy(_PortfolioStrategy):
         }
         self.pending = {}
         self.attribution = []
+        self.review_observations = []
         self.residual = config.initial_cash - sum(
             sleeve.cash for sleeve in self.sleeves.values()
         )
@@ -242,7 +251,8 @@ class _ConfiguredStrategy(_PortfolioStrategy):
             self.gaps.extend(signal.gaps)
             for key in sorted(set(signal.targets) | self.pending.keys()):
                 current = signal.holdings.get(key, 0)
-                change = signal.targets.get(key, current) - current
+                target = signal.targets.get(key, current)
+                change = target - current
                 existing = self.pending.get(key)
                 if not change:
                     if existing is not None:
@@ -257,11 +267,18 @@ class _ConfiguredStrategy(_PortfolioStrategy):
                         del self.pending[key]
                     continue
                 if existing is None or existing.quantity != change:
+                    bar = bars.get(key[0])
                     self.pending[key] = _Intent(
                         change,
                         day,
                         event.ts_event,
                         signal.reasons.get(key, "deferred_reduction"),
+                        signal_close=bar.close.as_decimal()
+                        if bar is not None
+                        else None,
+                        target_quantity=target,
+                        indicators=self.signals.observed_indicators(key),
+                        factor_rank=self.signals.factor_ranks.get(key),
                     )
         if self.signal_observer is not None:
             self.signal_observer(session, signal)
@@ -293,6 +310,8 @@ class _ConfiguredStrategy(_PortfolioStrategy):
                     reason="execution_inactive",
                 )
             elif quote is None or quote.ts_event != event.ts_event:
+                bar = self.inputs.bars[day].get(instrument)
+                volume = bar.volume.as_decimal() if bar is not None else None
                 self._audit(
                     key,
                     intent,
@@ -300,6 +319,7 @@ class _ConfiguredStrategy(_PortfolioStrategy):
                     event.ts_event,
                     status="deferred",
                     reason="execution_price_missing",
+                    available_volume=volume,
                 )
                 retained[key] = intent
             else:
@@ -603,7 +623,7 @@ class _ConfiguredStrategy(_PortfolioStrategy):
                     return qty
         return current
 
-    def _choose_cash_executions(self, day, candidates, closes):
+    def _choose_cash_executions(self, day, candidates, closes, cash_shortfalls):
         reductions = {
             key: row.quantity for key, row in candidates.items() if row.quantity < 0
         }
@@ -662,10 +682,16 @@ class _ConfiguredStrategy(_PortfolioStrategy):
                 extra = self._settle(fixed | {key: accepted + 1}, closes)
                 reason = self._execution_rejection(holdings, prices, equity, extra)
                 reasons[key] = reason or "allocation_order"
+                balance = extra.balances[key[1]]
+                if reason == "sleeve_cash" and balance < 0:
+                    with localcontext(EXACT_RESEARCH_CONTEXT, prec=80):
+                        cash_shortfalls[key] = (
+                            Decimal(-balance.numerator) / balance.denominator
+                        )
         fills, orders = self._project_fills(fixed, closes)
         return fills, orders, reasons
 
-    def _choose_margin_executions(self, day, candidates, closes):
+    def _choose_margin_executions(self, day, candidates, closes, cash_shortfalls):
         margin = self.margin
         assert margin is not None
         holdings = {
@@ -689,13 +715,18 @@ class _ConfiguredStrategy(_PortfolioStrategy):
             name for name, rules in self.signals.sleeves.items() if rules.cash_only
         }
 
-        def rejection(quantities):
+        def rejection(quantities, *, review_key=None):
             fills, orders = self._project_fills(quantities, closes)
             balances = {name: self.sleeves[name].cash for name in cash_only}
             for key, fill in fills.items():
                 if key[1] in cash_only:
                     balances[key[1]] += fill.cash_delta
             if any(cash < 0 for cash in balances.values()):
+                if (
+                    review_key is not None
+                    and balances.get(review_key[1], Decimal(0)) < 0
+                ):
+                    cash_shortfalls[review_key] = -balances[review_key[1]]
                 return "sleeve_cash"
 
             adds_virtual_risk = any(
@@ -750,7 +781,10 @@ class _ConfiguredStrategy(_PortfolioStrategy):
             current = accepted.get(key, 0)
             if current != quantity:
                 reasons[key] = (
-                    rejection(accepted | {key: current + (1 if quantity > 0 else -1)})
+                    rejection(
+                        accepted | {key: current + (1 if quantity > 0 else -1)},
+                        review_key=key,
+                    )
                     or "allocation_order"
                 )
         fills, orders = self._project_fills(accepted, closes)
@@ -844,16 +878,17 @@ class _ConfiguredStrategy(_PortfolioStrategy):
         omitted = set()
         volume_requests = {}
         while True:
+            cash_shortfalls = {}
             if self.margin is None:
                 fills, orders, reasons = self._choose_cash_executions(
-                    day, capped, closes
+                    day, capped, closes, cash_shortfalls
                 )
             else:
                 fills, orders, reasons = self._choose_margin_executions(
-                    day, capped, closes
+                    day, capped, closes, cash_shortfalls
                 )
             if not self.settings.enforce_volume:
-                return fills, orders, reasons
+                break
 
             changed = False
             for instrument, order in orders.items():
@@ -906,6 +941,7 @@ class _ConfiguredStrategy(_PortfolioStrategy):
                 VolumeAudit(day, instrument, requested, filled, volume_limit=limit)
             )
         reasons.update(dict.fromkeys(omitted, "insufficient_volume"))
+        self.review_cash_shortfalls = cash_shortfalls
         return fills, orders, reasons
 
     def _allocate_tier(
@@ -1023,6 +1059,18 @@ class _ConfiguredStrategy(_PortfolioStrategy):
 
     def _audit(self, key, intent, day, ts, *, status, reason, **details):
         instrument, recipe = key
+        if details.get("order_id") is not None:
+            self.review_observations.append(
+                {
+                    "instrument_id": instrument,
+                    "recipe": recipe,
+                    "signal_ts": str(intent.ts),
+                    "signal_close": intent.signal_close,
+                    "target_quantity": intent.target_quantity,
+                    "indicators": intent.indicators,
+                    "factor_rank": intent.factor_rank,
+                }
+            )
         self.attribution.append(
             {
                 "recipe": recipe,
@@ -1124,6 +1172,8 @@ class _ConfiguredStrategy(_PortfolioStrategy):
             fill = fills.get(key)
             reason = reasons.get(key)
             unfilled = {}
+            if reason == "sleeve_cash" and key in self.review_cash_shortfalls:
+                unfilled["cash_shortfall"] = self.review_cash_shortfalls[key]
             if reason == "insufficient_volume":
                 unfilled["unfilled_quantity"] = Decimal(
                     abs(intent.quantity - (fill.quantity if fill else 0))
@@ -1324,4 +1374,5 @@ def run_config_strategy_backtest(
             tuple(strategy.volume_audit),
             tuple(row for row in strategy.margin_carry if row.session >= start),
             "bar_volume" if enforce_volume else "unlimited",
+            tuple(strategy.review_observations),
         )

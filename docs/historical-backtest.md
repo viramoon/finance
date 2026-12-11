@@ -70,6 +70,8 @@ export FERTILE_RESEARCH_ROOT=/path/to/isolated/research
 
 合成数据用 `--kind fixture`。清单记录输入 CSV SHA-256、标的类别、数据来源和覆盖首尾。API 和 worker 用相同的 `FERTILE_RESEARCH_ROOT`。导入器在同一数据根内先写临时 Parquet，再发布完整标的目录。每个标的的 catalog 是不可覆盖的快照。需要更新时，先停止接单且等作业结束，在独立数据根准备新快照并备份旧快照，再由运维共同切换 API 和 worker 的配置。程序拒绝 catalog 内重复日期、非交易日、无有效数据，或请求区间内任何缺失的交易日。
 
+数据发布方核实该日线同时获准本地研究和鉴权后的私有工作台展示时，可在导入命令加 `--review-bars-allowed`。导入器将许可声明随目录和 CSV 摘要固定。无声明时，新作业仍保留逐会话净值和全量成交证据，K 线返回 `source_not_allowed`。许可适用于实际入模的日线和其原有价格口径。
+
 官方作业不使用 FRED，无需配置 FRED 序列 ID、`cosd` 或 `coed`。按 2024 年示例区间导入的 `DGS10` 共 261 条，供公开历史归档和研究读取，其覆盖与四窗口验收无关。验收也无需 Ken French 日频归档。本次 French 文件截止日为 2026-09-30。归档流程见 [可选扩展 FRED 归档以对齐 SPY 样本](../RUNBOOK.md#可选扩展-fred-归档以对齐-spy-样本)。
 
 ## 信号、执行和绩效
@@ -82,6 +84,8 @@ export FERTILE_RESEARCH_ROOT=/path/to/isolated/research
 - 相对实际最后一个绩效日分别回看 50、10、5 个日历年，并独立报告 `longest_sample`。每行包含请求起点、实际首尾、跨度、观测数、应有和缺失交易日及缺失比例。初始边界最多缺五个交易日，内部及末端须完整且至少两条观测才标记 `full`。请求起点早于 epoch 时保留原始日期，从 `calendar_start=1970-01-01` 统计交易日并将整窗标记不足。覆盖不足时 `metrics` 为 `null`。详见 [日线窗口](../python/README.md#日线窗口)。
 
 从独立数据根和研究根通过 HTTP 验收四窗口，见 [隔离验收官方历史作业](../RUNBOOK.md#隔离验收官方历史作业)。接口、鉴权与超时确认见 [API](api.md) 和 [作业手册](backtest-jobs.md)。
+
+复盘查询保留全量成交和未执行意图。旧页面继续读取 `recent_fills` 和 `recent_blocked`。单笔快照包含当时用于比较的快慢均线，展示值按 34 位十进制精度表示。信号继续通过比较定点整数累计值得出。现金不足的 `cash_shortfall` 是该次请求总成本与可用模拟现金的差额。无基准、未记录字段和日线来源未获准的状态见 [作业手册](backtest-jobs.md#审计后的复盘证据)。
 
 ## 现金分红研究前置条件
 

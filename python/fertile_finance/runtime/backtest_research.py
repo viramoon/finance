@@ -3,7 +3,7 @@
 from collections import Counter, deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, localcontext
 from itertools import pairwise
 
 from nautilus_trader.backtest.engine import BacktestEngine
@@ -16,10 +16,26 @@ from nautilus_trader.model.objects import Money, Price, Quantity
 from nautilus_trader.trading.strategy import Strategy
 
 from .backtest_sample import timestamp
+from .backtest_review import (
+    blocked_order,
+    decimal_text,
+    decision_snapshot,
+    review_payload,
+)
 from ..core.epoch import require_bar_timestamps, unix_nanos
+from ..core.research_decimal import EXACT_RESEARCH_CONTEXT
 from ..data_layer.research_catalog import CENT, ResearchError, iso_date, load_interval
-from ..domain.research_windows import coverage_windows as daily_coverage_windows, metrics
-from ..domain.strategy_evaluation import ClosedBar, SMA_STRATEGY, SmaCrossoverPlan, open_evaluator
+from ..domain.research_windows import (
+    coverage_windows as daily_coverage_windows,
+    metrics,
+)
+from ..domain.strategy_evaluation import (
+    ClosedBar,
+    Decision,
+    SMA_STRATEGY,
+    SmaCrossoverPlan,
+    open_evaluator,
+)
 
 
 STRATEGY = SMA_STRATEGY
@@ -43,7 +59,7 @@ def design_price(close, side):
 
 @dataclass
 class ExpectedFill:
-    signal: int
+    decision: Decision
     session: int
     size: int
     px: Decimal
@@ -58,7 +74,9 @@ class DailySma(Strategy):
         self.instrument = instrument
         self.data_by_close = {bar.ts_event: bar for bar in bars}
         self.days = days
-        self.evaluator = open_evaluator(plan, backend=backend)
+        self.evaluator = open_evaluator(
+            plan, backend=backend, capture_observations=True
+        )
         self.shares = plan.shares
         self.bar_type = bars[0].bar_type
         self.intent = None
@@ -70,25 +88,45 @@ class DailySma(Strategy):
         self.fill_ids = set()
         self.recent_fills = deque(maxlen=20)
         self.recent_blocked = deque(maxlen=20)
+        self.review_fills = []
+        self.review_blocked = []
         self.audit = Counter()
 
     def on_start(self):
         self.subscribe_quote_ticks(self.instrument)
         self.subscribe_bars(self.bar_type)
 
-    def block(self, signal, session, volume, reason):
+    def block(self, signal, session, size, volume, reason, *, cash_shortfall=None):
         self.audit[reason] += 1
-        self.recent_blocked.append({
-            "signal_session": str(self.days[signal]), "execution_session": str(self.days[session]),
-            "bar_volume": str(volume), "requested_shares": self.shares, "reason": reason,
-        })
+        self.recent_blocked.append(
+            {
+                "signal_session": str(self.days[signal]),
+                "execution_session": str(self.days[session]),
+                "bar_volume": str(volume),
+                "requested_shares": self.shares,
+                "reason": reason,
+            }
+        )
+        self.review_blocked.append(
+            blocked_order(
+                instrument_id=str(self.instrument),
+                signal_session=self.days[signal],
+                execution_session=self.days[session],
+                reason=reason,
+                status="blocked",
+                requested_quantity=size,
+                filled_quantity=0,
+                available_volume=volume,
+                cash_shortfall=cash_shortfall,
+            )
+        )
 
     def on_quote_tick(self, tick):
         if self.intent is None:
             return
-        signal, target = self.intent
+        decision = self.intent
         self.intent = None
-        quantity = target - self.shares_held
+        quantity = int(decision.target_shares) - self.shares_held
         if not quantity:
             return
         side = OrderSide.BUY if quantity > 0 else OrderSide.SELL
@@ -96,42 +134,69 @@ class DailySma(Strategy):
         bar = self.data_by_close[tick.ts_event]
         volume = int(bar.volume.as_decimal())
         if size > volume:
-            self.block(signal, tick.ts_event, volume, "insufficient_volume")
+            self.block(
+                decision.ts_event, tick.ts_event, size, volume, "insufficient_volume"
+            )
             return
         px = (tick.ask_price if side == OrderSide.BUY else tick.bid_price).as_decimal()
-        if side == OrderSide.BUY and px * size + COMMISSION > self.cash:
-            self.block(signal, tick.ts_event, volume, "insufficient_cash")
-            return
+        if side == OrderSide.BUY:
+            required_cash = px * size + COMMISSION
+            if required_cash > self.cash:
+                self.block(
+                    decision.ts_event,
+                    tick.ts_event,
+                    size,
+                    volume,
+                    "insufficient_cash",
+                    cash_shortfall=required_cash - self.cash,
+                )
+                return
         order = self.order_factory.market(
-            self.instrument, side, Quantity.from_int(size), time_in_force=TimeInForce.FOK,
+            self.instrument,
+            side,
+            Quantity.from_int(size),
+            time_in_force=TimeInForce.FOK,
         )
-        self.orders[order.client_order_id] = ExpectedFill(signal, tick.ts_event, size, px, volume, side)
+        self.orders[order.client_order_id] = ExpectedFill(
+            decision, tick.ts_event, size, px, volume, side
+        )
         self.submit_order(order)
 
     def on_bar(self, bar):
         if self.intent is not None:
             # No quote is published for a zero-volume day. Keep the bar for the
             # signal/equity and explicitly account for the blocked order intent.
-            signal, target = self.intent
+            decision = self.intent
             if bar.volume.as_decimal() != 0:
-                raise ResearchError("execution_audit_failed", "Missing simulated closing quote")
-            if target != self.shares_held:
-                self.block(signal, bar.ts_event, 0, "zero_volume")
+                raise ResearchError(
+                    "execution_audit_failed", "Missing simulated closing quote"
+                )
+            size = abs(int(decision.target_shares) - self.shares_held)
+            if size:
+                self.block(decision.ts_event, bar.ts_event, size, 0, "zero_volume")
             self.intent = None
         close = bar.close.as_decimal()
         if bar.volume.as_decimal() == 0:
             self.audit["zero_volume_bars"] += 1
         instrument_id = str(bar.bar_type.instrument_id)
-        decision = self.evaluator.evaluate(ClosedBar(instrument_id, bar.ts_event, close))
+        decision = self.evaluator.evaluate(
+            ClosedBar(instrument_id, bar.ts_event, close)
+        )
         if decision is not None:
-            if (decision.instrument_id != instrument_id or decision.ts_event != bar.ts_event
-                    or not isinstance(decision.target_shares, Decimal)
-                    or not decision.target_shares.is_finite()
-                    or decision.target_shares not in (0, self.shares)):
-                raise ResearchError("execution_audit_failed", "Invalid target from the strategy evaluator")
+            if (
+                decision.instrument_id != instrument_id
+                or decision.ts_event != bar.ts_event
+                or not isinstance(decision.target_shares, Decimal)
+                or not decision.target_shares.is_finite()
+                or decision.target_shares not in (0, self.shares)
+            ):
+                raise ResearchError(
+                    "execution_audit_failed",
+                    "Invalid target from the strategy evaluator",
+                )
             day = self.days[bar.ts_event]
             self.equity[day] = self.cash + self.shares_held * close
-            self.intent = (decision.ts_event, int(decision.target_shares))
+            self.intent = decision
 
     def on_order_filled(self, event):
         plan = self.orders[event.client_order_id]
@@ -139,11 +204,22 @@ class DailySma(Strategy):
         quantity = event.last_qty.as_decimal()
         price = event.last_px.as_decimal()
         fee = event.commission.as_decimal()
+        signal = plan.decision.ts_event
         # FOK over a single quoted level implies exactly one complete fill.
-        if (key in self.fill_ids or plan.filled or plan.signal >= plan.session
-                or event.ts_event != plan.session or not 0 < quantity == plan.size <= plan.volume
-                or price != plan.px or event.order_side != plan.side or fee != COMMISSION):
-            raise ResearchError("execution_audit_failed", "Duplicate, early, oversize or mispriced engine fill")
+        if (
+            key in self.fill_ids
+            or plan.filled
+            or signal >= plan.session
+            or event.ts_event != plan.session
+            or not 0 < quantity == plan.size <= plan.volume
+            or price != plan.px
+            or event.order_side != plan.side
+            or fee != COMMISSION
+        ):
+            raise ResearchError(
+                "execution_audit_failed",
+                "Duplicate, early, oversize or mispriced engine fill",
+            )
         self.fill_ids.add(key)
         plan.filled = int(quantity)
         change = plan.filled if plan.side == OrderSide.BUY else -plan.filled
@@ -151,25 +227,76 @@ class DailySma(Strategy):
         self.traded_notional[self.days[event.ts_event]] = quantity * price
         self.cash -= change * price + fee
         if self.cash < 0 or self.shares_held not in (0, self.shares):
-            raise ResearchError("execution_audit_failed", "Simulated position or cash is inconsistent")
-        self.recent_fills.append({
-            "order_id": str(event.client_order_id), "signal_session": str(self.days[plan.signal]),
-            "execution_session": str(self.days[event.ts_event]), "executed_at": timestamp(event.ts_event),
-            "side": "buy" if change > 0 else "sell", "shares": int(quantity),
-            "price": format(price, ".2f"), "commission": format(fee, ".2f"),
-        })
+            raise ResearchError(
+                "execution_audit_failed", "Simulated position or cash is inconsistent"
+            )
+        recent = {
+            "order_id": str(event.client_order_id),
+            "signal_session": str(self.days[signal]),
+            "execution_session": str(self.days[event.ts_event]),
+            "executed_at": timestamp(event.ts_event),
+            "side": "buy" if change > 0 else "sell",
+            "shares": int(quantity),
+            "price": format(price, ".2f"),
+            "commission": format(fee, ".2f"),
+        }
+        self.recent_fills.append(recent)
+        close = self.data_by_close[event.ts_event].close.as_decimal()
+        with localcontext(EXACT_RESEARCH_CONTEXT, prec=80):
+            slippage = quantity * abs(price - close)
+        indicators = {
+            key: value
+            for key, value in (
+                ("fast_sma", plan.decision.fast_sma),
+                ("slow_sma", plan.decision.slow_sma),
+            )
+            if value is not None
+        }
+        self.review_fills.append(
+            {
+                "instrument_id": str(self.instrument),
+                "order_id": recent["order_id"],
+                "execution_session": recent["execution_session"],
+                "executed_at": recent["executed_at"],
+                "side": recent["side"],
+                "quantity": decimal_text(quantity),
+                "price": recent["price"],
+                "commission": recent["commission"],
+                "slippage_cost": decimal_text(slippage),
+                "decision": decision_snapshot(
+                    signal_session=self.days[signal],
+                    signal_ts=signal,
+                    signal_close=self.data_by_close[signal].close.as_decimal(),
+                    close_price=close,
+                    execution_price=price,
+                    commission=fee,
+                    slippage_cost=slippage,
+                    target_quantity=plan.decision.target_shares,
+                    requested_quantity=plan.size,
+                    filled_quantity=quantity,
+                    indicators=indicators,
+                ),
+            }
+        )
 
 
 def simulate(instrument, bars, days, fast, slow, shares, *, backend=None):
     require_bar_timestamps(bars)
     plan = SmaCrossoverPlan(str(instrument.id), fast, slow, shares)
     strategy = DailySma(instrument.id, bars, days, plan, backend)
-    engine = BacktestEngine(BacktestEngineConfig(logging=LoggingConfig(bypass_logging=True)))
+    engine = BacktestEngine(
+        BacktestEngineConfig(logging=LoggingConfig(bypass_logging=True))
+    )
     try:
         engine.add_venue(
-            venue=instrument.id.venue, oms_type=OmsType.NETTING, account_type=AccountType.CASH,
-            starting_balances=[Money(STARTING_CASH, USD)], base_currency=USD,
-            fee_model=FixedFeeModel(Money(COMMISSION, USD)), bar_execution=False, trade_execution=False,
+            venue=instrument.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            starting_balances=[Money(STARTING_CASH, USD)],
+            base_currency=USD,
+            fee_model=FixedFeeModel(Money(COMMISSION, USD)),
+            bar_execution=False,
+            trade_execution=False,
             liquidity_consumption=True,
         )
         engine.add_instrument(instrument)
@@ -180,22 +307,50 @@ def simulate(instrument, bars, days, fast, slow, shares, *, backend=None):
             close = bar.close.as_decimal()
             if volume:
                 size = Quantity.from_int(min(1000, volume))
-                feed.append(QuoteTick(instrument.id, Price.from_str(str(design_price(close, OrderSide.SELL))),
-                                      Price.from_str(str(design_price(close, OrderSide.BUY))), size, size, time, time))
+                feed.append(
+                    QuoteTick(
+                        instrument.id,
+                        Price.from_str(str(design_price(close, OrderSide.SELL))),
+                        Price.from_str(str(design_price(close, OrderSide.BUY))),
+                        size,
+                        size,
+                        time,
+                        time,
+                    )
+                )
             # Process the executable closing quote before evaluating this bar's signal.
-            feed.append(Bar(bar.bar_type, bar.open, bar.high, bar.low, bar.close, bar.volume,
-                            time, unix_nanos(time + 1)))
+            feed.append(
+                Bar(
+                    bar.bar_type,
+                    bar.open,
+                    bar.high,
+                    bar.low,
+                    bar.close,
+                    bar.volume,
+                    time,
+                    unix_nanos(time + 1),
+                )
+            )
         engine.add_data(feed)
         engine.add_strategy(strategy)
         engine.run()
         result = engine.get_result()
-        native_orders = {order.client_order_id: order.filled_qty.as_decimal()
-                         for order in engine.cache.orders()}
-        audited_orders = {key: Decimal(plan.size) for key, plan in strategy.orders.items()}
-        if (len(strategy.orders) != result.total_orders
-                or native_orders != audited_orders
-                or any(plan.filled != plan.size for plan in strategy.orders.values())):
-            raise ResearchError("execution_audit_failed", "An engine order did not produce exactly its audited fill")
+        native_orders = {
+            order.client_order_id: order.filled_qty.as_decimal()
+            for order in engine.cache.orders()
+        }
+        audited_orders = {
+            key: Decimal(plan.size) for key, plan in strategy.orders.items()
+        }
+        if (
+            len(strategy.orders) != result.total_orders
+            or native_orders != audited_orders
+            or any(plan.filled != plan.size for plan in strategy.orders.values())
+        ):
+            raise ResearchError(
+                "execution_audit_failed",
+                "An engine order did not produce exactly its audited fill",
+            )
         return result, strategy
     finally:
         engine.dispose()
@@ -217,15 +372,26 @@ def run_research(root, request, *, backend=None):
         raise ResearchError("invalid_parameters", "Unsupported research strategy")
     start, end = (request_day(request[key]) for key in ("start", "end"))
     params = request["params"]
-    fast, slow, shares = (params.get(key) for key in ("fast_period", "slow_period", "shares"))
+    fast, slow, shares = (
+        params.get(key) for key in ("fast_period", "slow_period", "shares")
+    )
     if any(type(value) is not int for value in (fast, slow, shares)) or not (
         2 <= fast < slow <= 250 and 1 <= shares <= 1000 and start < end
     ):
-        raise ResearchError("invalid_parameters", "Require 2 <= fast < slow <= 250 and 1..1000 shares")
-    metadata, instrument, bars, days = load_interval(root, request["instrument"], start, end)
+        raise ResearchError(
+            "invalid_parameters", "Require 2 <= fast < slow <= 250 and 1..1000 shares"
+        )
+    metadata, instrument, bars, days = load_interval(
+        root, request["instrument"], start, end
+    )
     if len(bars) < slow + 1:
-        raise ResearchError("insufficient_history", f"Require at least {slow + 1} consecutive XNYS sessions")
-    result, strategy = simulate(instrument, bars, days, fast, slow, shares, backend=backend)
+        raise ResearchError(
+            "insufficient_history",
+            f"Require at least {slow + 1} consecutive XNYS sessions",
+        )
+    result, strategy = simulate(
+        instrument, bars, days, fast, slow, shares, backend=backend
+    )
     ending_equity = strategy.equity[days[bars[-1].ts_event]]
     actual_start, actual_end = days[bars[0].ts_event], days[bars[-1].ts_event]
     turnover = {
@@ -233,26 +399,54 @@ def run_research(root, request, *, backend=None):
         for prior, day in pairwise(sorted(strategy.equity))
     }
     report = {
-        "dataset": metadata, "requested_start": str(start), "requested_end": str(end),
-        "actual_start": str(actual_start), "actual_end": str(actual_end), "observations": len(bars),
-        "warmup_sessions": slow, "performance_start": str(min(strategy.equity)),
-        "initial_equity": format(STARTING_CASH, ".2f"), "ending_equity": format(ending_equity, ".2f"),
-        "commission_per_order": format(COMMISSION, ".2f"), "slippage_bps": SLIPPAGE_BPS,
-        "risk_free_rate": str(RF), "execution": "signal_at_close_next_session_close",
+        "dataset": metadata,
+        "requested_start": str(start),
+        "requested_end": str(end),
+        "actual_start": str(actual_start),
+        "actual_end": str(actual_end),
+        "observations": len(bars),
+        "warmup_sessions": slow,
+        "performance_start": str(min(strategy.equity)),
+        "initial_equity": format(STARTING_CASH, ".2f"),
+        "ending_equity": format(ending_equity, ".2f"),
+        "commission_per_order": format(COMMISSION, ".2f"),
+        "slippage_bps": SLIPPAGE_BPS,
+        "risk_free_rate": str(RF),
+        "execution": "signal_at_close_next_session_close",
         "metrics": metrics(strategy.equity),
-        "windows": daily_coverage_windows(strategy.equity, actual_end, turnover=turnover),
+        "windows": daily_coverage_windows(
+            strategy.equity, actual_end, turnover=turnover
+        ),
         "audit": {
-            "fills": len(strategy.fill_ids), "zero_volume_bars": strategy.audit["zero_volume_bars"],
+            "fills": len(strategy.fill_ids),
+            "zero_volume_bars": strategy.audit["zero_volume_bars"],
             "blocked_zero_volume": strategy.audit["zero_volume"],
             "blocked_insufficient_volume": strategy.audit["insufficient_volume"],
             "blocked_insufficient_cash": strategy.audit["insufficient_cash"],
-            "recent_fills": list(strategy.recent_fills), "recent_blocked": list(strategy.recent_blocked),
+            "recent_fills": list(strategy.recent_fills),
+            "recent_blocked": list(strategy.recent_blocked),
         },
     }
     return {
-        "run_id": result.run_id, "strategy": STRATEGY, "instrument": request["instrument"],
-        "start": timestamp(bars[0].ts_event), "end": timestamp(bars[-1].ts_event),
+        "run_id": result.run_id,
+        "strategy": STRATEGY,
+        "instrument": request["instrument"],
+        "start": timestamp(bars[0].ts_event),
+        "end": timestamp(bars[-1].ts_event),
         "generated_at": datetime.now(timezone.utc).isoformat(),
-        "pnl": format(ending_equity - STARTING_CASH, ".2f"), "currency": "USD",
-        "total_orders": result.total_orders, "total_positions": result.total_positions, "research": report,
+        "pnl": format(ending_equity - STARTING_CASH, ".2f"),
+        "currency": "USD",
+        "total_orders": result.total_orders,
+        "total_positions": result.total_positions,
+        "research": report,
+        "review": review_payload(
+            account_kind="cash",
+            price_basis=metadata["price_basis"],
+            equity=dict.fromkeys(days.values()) | strategy.equity,
+            fills=strategy.review_fills,
+            blocked=strategy.review_blocked,
+            bars_allowed=metadata.get("review_bars_allowed") is True,
+            instrument_bars=((request["instrument"], bars),),
+            days=days,
+        ),
     }

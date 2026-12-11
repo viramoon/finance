@@ -67,7 +67,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     "exchange_ts": {"$ref": "#/components/schemas/U64Text"}
                 }}
             ]}));
-        println!("{}", serde_json::to_string_pretty(&spec)?);
+        println!("{}", serde_json::to_string(&spec)?);
         return Ok(());
     }
     if let [command, output] = args.as_slice()

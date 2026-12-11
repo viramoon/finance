@@ -1,3 +1,4 @@
+mod backtest_review;
 pub mod bars;
 mod binance_read;
 mod bundle_jobs;
@@ -58,6 +59,9 @@ pub struct BacktestSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Object)]
     pub strategy_report: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Indicates that a separate audited review artifact was committed with this job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_schema: Option<backtest_review::ReviewSchema>,
 }
 impl BacktestSummary {
     fn valid(&self) -> bool {
@@ -209,6 +213,7 @@ fn router_with_read_sources(
     sources: market_options::MarketReadSources,
 ) -> Router {
     let restricted_reads = market_read::routes()
+        .merge(backtest_review::routes())
         .merge(factor_read::routes())
         .merge(bundle_jobs::routes())
         .merge(decision_read::routes())
@@ -242,6 +247,10 @@ fn router_with_read_sources(
         jobs::by_key,
         jobs::cancel,
         jobs::worker_status,
+        backtest_review::backtest_review,
+        backtest_review::backtest_review_fills,
+        backtest_review::backtest_review_blocked,
+        backtest_review::backtest_review_bars,
         bundle_jobs::register,
         bundle_jobs::validate,
         bundle_jobs::versions,

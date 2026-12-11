@@ -9,7 +9,15 @@ import re
 
 from ..core.portfolio_contracts import UniverseSnapshot
 from ..data_layer.portfolio_inputs import PortfolioAsset
-from ..data_layer.research_catalog import ResearchError, ID, bar_type, cash_equity, iso_date, nyse, price
+from ..data_layer.research_catalog import (
+    ResearchError,
+    ID,
+    bar_type,
+    cash_equity,
+    iso_date,
+    nyse,
+    price,
+)
 from .strategy_plan import SHA256, canonical_sha256
 
 from nautilus_trader.model.data import Bar
@@ -75,9 +83,12 @@ def _membership(rows, instruments, schedule):
         day = iso_date(row["date"])
         available = _nanos(row["first_available_ts"])
         members = _array(row["members"])
-        if (day in snapshots or available > _session_time(schedule, day, "open")
-                or any(type(key) is not str or key not in instruments for key in members)
-                or len(members) != len(set(members))):
+        if (
+            day in snapshots
+            or available > _session_time(schedule, day, "open")
+            or any(type(key) is not str or key not in instruments for key in members)
+            or len(members) != len(set(members))
+        ):
             raise ValueError("Invalid point-in-time membership")
         snapshots[day] = UniverseSnapshot(day, available, tuple(sorted(members)))
     return tuple(snapshots[day] for day in sorted(snapshots))
@@ -89,7 +100,9 @@ def _bars(rows, instruments, schedule, first, last, replay_end):
     seen = set()
     late = 0
     for row in _array(rows):
-        row = _object(row, ("instrument_id", "date", "first_available_ts", *_PRICES, "volume"))
+        row = _object(
+            row, ("instrument_id", "date", "first_available_ts", *_PRICES, "volume")
+        )
         key, day = row["instrument_id"], iso_date(row["date"])
         if key not in instruments or not first <= day <= last or (key, day) in seen:
             raise ValueError("Unknown instrument, out-of-coverage bar or duplicate bar")
@@ -118,7 +131,11 @@ def _bars(rows, instruments, schedule, first, last, replay_end):
 
 
 def _decode(raw, digest, plan, start, end):
-    if not isinstance(digest, str) or not SHA256.fullmatch(digest) or len(raw) > MAX_REPLAY_BYTES:
+    if (
+        not isinstance(digest, str)
+        or not SHA256.fullmatch(digest)
+        or len(raw) > MAX_REPLAY_BYTES
+    ):
         raise ValueError("Invalid replay size or digest")
     if hashlib.sha256(raw).hexdigest() != digest:
         raise ValueError("Pinned replay digest mismatch")
@@ -137,9 +154,23 @@ def _decode(raw, digest, plan, start, end):
         plan["inputs"]["universe"]["id"] != metadata["universe_ref"]
     ):
         raise ValueError("Replay references differ from the compiled plan")
-    doc = _object(json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object), (
-        *metadata, "first_session", "last_session", "instruments", "membership", "bars",
-    ))
+    doc = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
+    review_bars_allowed = (
+        doc.pop("review_bars_allowed", False) if isinstance(doc, dict) else False
+    )
+    if type(review_bars_allowed) is not bool:
+        raise ValueError("Review bar permission must be a boolean")
+    doc = _object(
+        doc,
+        (
+            *metadata,
+            "first_session",
+            "last_session",
+            "instruments",
+            "membership",
+            "bars",
+        ),
+    )
     if any(doc[key] != value for key, value in metadata.items()):
         raise ValueError("Replay metadata differs from the compiled plan")
 
@@ -150,29 +181,46 @@ def _decode(raw, digest, plan, start, end):
         raise ValueError("Invalid replay coverage")
     for day in (first, last):
         _session_time(schedule, day, "close")
-    requested = schedule.loc[str(start):str(end - timedelta(days=1))]
+    requested = schedule.loc[str(start) : str(end - timedelta(days=1))]
     if len(requested) < 2:
-        raise ResearchError("no_data", "Require at least two sessions in the requested interval")
+        raise ResearchError(
+            "no_data", "Require at least two sessions in the requested interval"
+        )
     replay_start, replay_end = requested.index[0].date(), requested.index[-1].date()
     if not first <= replay_start <= replay_end <= last:
-        raise ResearchError("strategy_snapshot_range", "Requested sessions are outside the replay coverage")
+        raise ResearchError(
+            "strategy_snapshot_range",
+            "Requested sessions are outside the replay coverage",
+        )
 
     keys = _array(doc["instruments"])
-    if not keys or any(type(key) is not str or not ID.fullmatch(key) for key in keys) or len(set(keys)) != len(keys):
+    if (
+        not keys
+        or any(type(key) is not str or not ID.fullmatch(key) for key in keys)
+        or len(set(keys)) != len(keys)
+    ):
         raise ValueError("Expected unique USD XNYS cash-equity IDs")
     instruments = {key: bar_type(key) for key in sorted(keys)}
     snapshots = _membership(doc["membership"], instruments, schedule)
     if not snapshots or snapshots[0].date > first or snapshots[-1].date > last:
         raise ValueError("Membership must cover the replay range")
-    bars, digest_rows, late = _bars(doc["bars"], instruments, schedule, first, last, replay_end)
+    bars, digest_rows, late = _bars(
+        doc["bars"], instruments, schedule, first, last, replay_end
+    )
     assets = tuple(
-        PortfolioAsset(cash_equity(key), tuple(sorted(bars[key], key=lambda bar: bar.ts_event)), True)
+        PortfolioAsset(
+            cash_equity(key),
+            tuple(sorted(bars[key], key=lambda bar: bar.ts_event)),
+            True,
+        )
         for key in instruments
     )
-    history = schedule.loc[str(first):str(replay_end)]
+    history = schedule.loc[str(first) : str(replay_end)]
     session_clocks = [
         (label.date().isoformat(), str(opening.value), str(closing.value))
-        for label, opening, closing in zip(history.index, history["open"], history["close"], strict=True)
+        for label, opening, closing in zip(
+            history.index, history["open"], history["close"], strict=True
+        )
     ]
     data = {
         **metadata,
@@ -183,15 +231,26 @@ def _decode(raw, digest, plan, start, end):
             {
                 "instrument_id": key,
                 "rows": len(digest_rows[key]),
-                "sha256": canonical_sha256(sorted(digest_rows[key], key=lambda row: row["date"])),
+                "sha256": canonical_sha256(
+                    sorted(digest_rows[key], key=lambda row: row["date"])
+                ),
             }
             for key in instruments
         ],
-        "membership_sha256": canonical_sha256([
-            (str(snapshot.date), str(snapshot.available_ts), snapshot.members) for snapshot in snapshots
-        ]),
-        "instrument_master": {"ids": list(instruments), "price_increment": "0.01", "lot_size": "1"},
+        "membership_sha256": canonical_sha256(
+            [
+                (str(snapshot.date), str(snapshot.available_ts), snapshot.members)
+                for snapshot in snapshots
+            ]
+        ),
+        "instrument_master": {
+            "ids": list(instruments),
+            "price_increment": "0.01",
+            "lot_size": "1",
+        },
     }
+    if review_bars_allowed:
+        data["review_bars_allowed"] = True
     calendar_manifest = {
         "id": calendar.name,
         "timezone": str(calendar.tz),
@@ -206,8 +265,14 @@ def _decode(raw, digest, plan, start, end):
         "excluded_late_bars": late,
     }
     return StrategyReplay(
-        assets, tuple(snapshot for snapshot in snapshots if snapshot.date <= replay_end),
-        first, replay_start, replay_end, data, calendar_manifest, availability,
+        assets,
+        tuple(snapshot for snapshot in snapshots if snapshot.date <= replay_end),
+        first,
+        replay_start,
+        replay_end,
+        data,
+        calendar_manifest,
+        availability,
     )
 
 
@@ -217,6 +282,10 @@ def load_strategy_replay(raw, digest, plan, start, end):
     except ResearchError as exc:
         if exc.code in {"no_data", "strategy_snapshot_range"}:
             raise
-        raise ResearchError("strategy_snapshot_invalid", "Invalid local replay data") from None
+        raise ResearchError(
+            "strategy_snapshot_invalid", "Invalid local replay data"
+        ) from None
     except (ArithmeticError, ValueError, TypeError, KeyError, RecursionError):
-        raise ResearchError("strategy_snapshot_invalid", "Invalid local replay data") from None
+        raise ResearchError(
+            "strategy_snapshot_invalid", "Invalid local replay data"
+        ) from None

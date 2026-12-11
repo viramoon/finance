@@ -432,7 +432,7 @@ pub async fn detail(
     db(state, move |conn| read_job(conn, id).map(Json)).await
 }
 
-fn job_id(id: &str) -> Result<i64, ApiError> {
+pub(super) fn job_id(id: &str) -> Result<i64, ApiError> {
     id.parse::<i64>()
         .ok()
         .filter(|i| *i > 0)
