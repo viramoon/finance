@@ -19,6 +19,24 @@
       "seed": "fixed",
       "source": "Rust 测试复用已登记的 F1 合成事件并补充固定的十进制、序号和更正常量，在临时目录构造 WAL、质量报告和投影索引。 跨语言投影联测另复用 F5 已登记的 v2 合成永续上下文。 路径边界测试沿用相同固定种子，在临时目录移动合成索引与水位、创建符号链接并原子替换快照。"
     },
+    "crates/finance-api/tests/price_momentum.rs": {
+      "sha256": "bac35939db15b824570e263fea4815d96d009f7ba045ed40e6c252f8b9457dbd",
+      "generator": "scripts/export-indicator-review-sources.sh",
+      "seed": "fixed",
+      "source": "固定构造的 OHLCV 序列和手算对照值用于 SMI、动量及区间波动率检查。运行 cargo test --locked --offline -p finance-api --test price_momentum 复现计算。用 sh scripts/export-indicator-review-sources.sh 导出已提交的源文件。"
+    },
+    "crates/finance-api/tests/price_trend.rs": {
+      "sha256": "181c258fa7e90cdef9149c0a1e65467a65bc7ad431f61fcc479bcf597c75d641",
+      "generator": "scripts/export-indicator-review-sources.sh",
+      "seed": "fixed",
+      "source": "固定构造的 OHLCV 序列和手算对照值用于趋势、通道和指标回放检查。运行 cargo test --locked --offline -p finance-api --test price_trend 复现计算。用 sh scripts/export-indicator-review-sources.sh 导出已提交的源文件。"
+    },
+    "crates/finance-api/tests/volume_indicators.rs": {
+      "sha256": "6c29e75e8eedadef1ff26ce87a51b7a880dc485dece9f3bcc497f5e8a0ff4b48",
+      "generator": "scripts/export-indicator-review-sources.sh",
+      "seed": "fixed",
+      "source": "固定构造的 OHLCV、UTC 时间与日内缺口用于量价公式、会话重置、预览和回滚检查。运行 cargo test --locked --offline -p finance-api --test volume_indicators 复现计算。用 sh scripts/export-indicator-review-sources.sh 导出已提交的源文件。"
+    },
     "crates/finance-collector/tests/nasdaq_totalview.rs": {
       "sha256": "48a6ca8545714d4623d430f6ebbb1a9a87094f048f7e47c25c0432716f360ab3",
       "generator": "scripts/export-totalview-review-sources.sh",

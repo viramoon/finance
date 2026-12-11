@@ -372,11 +372,21 @@ fn indicator_component(indicator: &'static IndicatorDefinition) -> Component {
                 series: "session",
                 unit: "trading_day",
             },
+            "open_ts" => Input {
+                series: "daily_bar.open_ts",
+                unit: "timestamp_utc_ns",
+            },
+            "end_ts" => Input {
+                series: "daily_bar.end_ts",
+                unit: "timestamp_utc_ns",
+            },
             _ => unreachable!("indicator input must have a cash-equity binding"),
         })
         .collect();
     let unit = match indicator.unit {
         "quote_currency_per_base_unit" => CLOSE_INPUT.unit,
+        "quote_currency" => "USD",
+        "inverse_quote_currency" => "inverse_USD",
         "base_quantity" => "shares",
         unit => unit,
     };

@@ -4,7 +4,7 @@ use axum::{
     http::{Request, StatusCode, header::CACHE_CONTROL},
 };
 use chrono::{DateTime, TimeDelta, Utc};
-use finance_api::{ApiDoc, AppState, router};
+use finance_api::{ApiDoc, AppState, indicators::registry, router};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, env, fmt::Write, fs, path::Path, process::Command};
 use tower::ServiceExt;
@@ -505,13 +505,19 @@ async fn registry_and_exported_openapi_describe_chart_routes() {
     let (status, catalog) = call(&app(dir.path()), "/api/v1/indicators").await;
     assert_eq!(status, StatusCode::OK);
     let definitions = catalog["definitions"].as_array().unwrap();
-    assert_eq!(definitions.len(), 10);
+    assert_eq!(definitions, json!(registry()).as_array().unwrap());
     let rsi = definitions
         .iter()
         .find(|indicator| indicator["id"] == "indicator.rsi_wilder@1.0.0")
         .unwrap();
     assert_eq!(rsi["warmup"], "period");
     assert!(rsi["seed"].is_string());
+    let smi = definitions
+        .iter()
+        .find(|indicator| indicator["id"] == "indicator.smi@1.0.0")
+        .unwrap();
+    assert_eq!(smi["pane"], "separate");
+    assert_eq!(smi["defaults"]["period"], 10);
 
     let api = serde_json::to_value(ApiDoc::openapi()).unwrap();
     let schemas = &api["components"]["schemas"];

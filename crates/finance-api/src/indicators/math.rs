@@ -7,27 +7,27 @@ use rust_decimal::Decimal;
 
 use super::{IndicatorError, OUTPUT_DECIMAL_PLACES};
 
-pub(super) type Numeric<T = Decimal> = Result<T, IndicatorError>;
+pub(crate) type Numeric<T = Decimal> = Result<T, IndicatorError>;
 
 /// Represent the entire Decimal input range in common, exact 10^-28 units.
-pub(super) fn scaled_mantissa(value: Decimal) -> BigInt {
+pub(crate) fn scaled_mantissa(value: Decimal) -> BigInt {
     BigInt::from(value.mantissa()) * 10_u128.pow(Decimal::MAX_SCALE - value.scale())
 }
 
-pub(super) fn rounded_ratio(numerator: &BigInt, denominator: &BigInt) -> Numeric {
+pub(crate) fn rounded_ratio(numerator: &BigInt, denominator: &BigInt) -> Numeric {
     output_from_coefficient(rounded_quotient(
         &(numerator * 10_u64.pow(OUTPUT_DECIMAL_PLACES)),
         denominator,
     ))
 }
 
-pub(super) fn rounded_scaled_ratio(numerator: &BigInt, denominator: &BigInt) -> Numeric {
+pub(crate) fn rounded_scaled_ratio(numerator: &BigInt, denominator: &BigInt) -> Numeric {
     let factor = 10_u128.pow(Decimal::MAX_SCALE - OUTPUT_DECIMAL_PLACES);
     output_from_coefficient(rounded_quotient(numerator, &(denominator * factor)))
 }
 
 /// Round a rational to an integer, with a positive denominator and ties to even.
-pub(super) fn rounded_quotient(numerator: &BigInt, denominator: &BigInt) -> BigInt {
+pub(crate) fn rounded_quotient(numerator: &BigInt, denominator: &BigInt) -> BigInt {
     let (mut coefficient, remainder) = numerator.div_rem(denominator);
     let twice_remainder = remainder.abs() * 2_u32;
     if twice_remainder > *denominator || (twice_remainder == *denominator && coefficient.is_odd()) {
@@ -36,7 +36,7 @@ pub(super) fn rounded_quotient(numerator: &BigInt, denominator: &BigInt) -> BigI
     coefficient
 }
 
-pub(super) fn output_from_coefficient(mut coefficient: BigInt) -> Numeric {
+pub(crate) fn output_from_coefficient(mut coefficient: BigInt) -> Numeric {
     let mut scale = OUTPUT_DECIMAL_PLACES;
     let ten = BigInt::from(10);
     loop {
@@ -62,7 +62,7 @@ pub(super) fn output_from_coefficient(mut coefficient: BigInt) -> Numeric {
 pub(super) const INTERNAL_DECIMAL_PLACES: u32 = 64;
 
 /// Promote a Decimal to the internal grid without rounding.
-pub(super) fn internal_mantissa(value: Decimal) -> BigInt {
+pub(crate) fn internal_mantissa(value: Decimal) -> BigInt {
     scaled_mantissa(value) * 10_u128.pow(INTERNAL_DECIMAL_PLACES - Decimal::MAX_SCALE)
 }
 

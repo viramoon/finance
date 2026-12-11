@@ -26,7 +26,7 @@ pub use projection::{
 
 pub const MODEL_VERSION: &str = "gex-v1";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum OptionRight {
     Call,

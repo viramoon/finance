@@ -490,6 +490,168 @@
         "cash_equity"
       ],
       "availability": "session_close",
+      "description": "Cumulative bar volume multiplied by the signed close location within the high-low range.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.adl@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.high",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.low",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.volume",
+          "unit": "shares"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "shares"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "0",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Mean absolute simple close return divided by estimated bar turnover.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.amihud@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.high",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.low",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.volume",
+          "unit": "shares"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "inverse_USD"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Each output is 100 times one minus the age of its most recent window extreme divided by period, based on period plus one bars.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.aroon@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.high",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.low",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "percent"
+      },
+      "outputs": [
+        "up",
+        "down"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
       "description": "Wilder average true range, using high minus low for the first bar and including the prior close thereafter.",
       "engines": [
         "nautilus_cash_equity"
@@ -545,6 +707,120 @@
         "cash_equity"
       ],
       "availability": "session_close",
+      "description": "Wilder ATR as a percentage of close, defined for strictly positive closes.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.atr_percent@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.high",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.low",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "percent"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period - 1",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Mean daily volume of completed contiguous observed trading sessions.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.average_daily_volume@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.volume",
+          "unit": "shares"
+        },
+        {
+          "series": "session",
+          "unit": "trading_day"
+        },
+        {
+          "series": "daily_bar.open_ts",
+          "unit": "timestamp_utc_ns"
+        },
+        {
+          "series": "daily_bar.end_ts",
+          "unit": "timestamp_utc_ns"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "shares"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period completed comparable trading days after the first observed day",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
       "description": "Bollinger bands use the SMA of closes and two population standard deviations on either side.",
       "engines": [
         "nautilus_cash_equity"
@@ -573,6 +849,331 @@
           "period": {
             "maximum": 2520,
             "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period - 1",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Width of the two-population-standard-deviation Bollinger bands divided by middle band.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.bollinger_bandwidth@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "ratio"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period - 1",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Close minus lower two-population-standard-deviation band, divided by full band width.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.bollinger_percent_b@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "ratio"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period - 1",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Typical price minus its rolling mean divided by 0.015 times the rolling mean absolute deviation.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.cci@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.high",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.low",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "oscillator_points"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period - 1",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Fast minus slow EMA of the accumulation/distribution line.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.chaikin_oscillator@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.high",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.low",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.volume",
+          "unit": "shares"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "shares"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "fast_period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "slow_period": {
+            "maximum": 2520,
+            "minimum": 2,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "fast_period",
+          "slow_period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "slow_period - 1",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Window high minus three Wilder ATRs and window low plus three Wilder ATRs.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.chandelier_exit@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.high",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.low",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "quote_currency_per_share"
+      },
+      "outputs": [
+        "long",
+        "short"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period - 1",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "100 times the log of total window true range divided by its high-low span, normalized by the log of period.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.choppiness@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.high",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.low",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "percent"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 2,
             "type": "integer"
           }
         },
@@ -641,6 +1242,324 @@
         "cash_equity"
       ],
       "availability": "session_close",
+      "description": "Rolling sum of signed close-location volume divided by rolling total volume.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.cmf@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.high",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.low",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.volume",
+          "unit": "shares"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "ratio"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period - 1",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Chande momentum oscillator. Sum of gains minus sum of losses divided by their sum, times 100.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.cmo@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "oscillator_points"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Double exponential moving average, 2 * EMA1 - EMA2.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.dema@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "quote_currency_per_share"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "2 * (period - 1)",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Wilder directional movement and strength. Equal directional extensions count as zero. A flat denominator yields zero.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.dmi_adx@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.high",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.low",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "percent"
+      },
+      "outputs": [
+        "plus_di",
+        "minus_di",
+        "adx"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "2 * period - 1",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Highest high and lowest low of the trailing window including the current bar, and their midpoint.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.donchian@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.high",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.low",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "quote_currency_per_share"
+      },
+      "outputs": [
+        "middle",
+        "upper",
+        "lower"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period - 1",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Mean of midpoint changes multiplied by their current high-low range and divided by volume.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.ease_of_movement@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.high",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.low",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.volume",
+          "unit": "shares"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "price_squared_per_base_unit"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
       "description": "Exponential moving average of closes with alpha 2/(period + 1).",
       "engines": [
         "nautilus_cash_equity"
@@ -667,6 +1586,679 @@
           "period": {
             "maximum": 2520,
             "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period - 1",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Mean daily bar-estimated turnover of completed contiguous observed trading sessions.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.estimated_average_daily_turnover@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.high",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.low",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.volume",
+          "unit": "shares"
+        },
+        {
+          "series": "session",
+          "unit": "trading_day"
+        },
+        {
+          "series": "daily_bar.open_ts",
+          "unit": "timestamp_utc_ns"
+        },
+        {
+          "series": "daily_bar.end_ts",
+          "unit": "timestamp_utc_ns"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "USD"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period completed comparable trading days after the first observed day",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Absolute bar typical price multiplied by bar volume, an estimate of turnover.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.estimated_turnover@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.high",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.low",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.volume",
+          "unit": "shares"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "USD"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "0",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "EMA of the close change multiplied by current volume.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.force_index@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.volume",
+          "unit": "shares"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "USD"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Unannualized Garman-Klass volatility from log high-low and open-close ranges.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.garman_klass_volatility@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.open",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.high",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.low",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "return_ratio"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period - 1",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Hull average. WMA of 2 * half-period WMA minus full-period WMA. Half and square-root lengths round down with a minimum of one.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.hma@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "quote_currency_per_share"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period + floor(sqrt(period)) - 2",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Midpoints of the 9-, 26- and 52-bar ranges. Senkou A averages the first two. Chikou is the current close. Values use their observation time before any chart offsets.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.ichimoku@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.high",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.low",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "quote_currency_per_share"
+      },
+      "outputs": [
+        "tenkan",
+        "kijun",
+        "senkou_a",
+        "senkou_b",
+        "chikou"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "51",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Kaufman adaptive moving average, using efficiency ratio, fast length 2 and slow length 30.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.kama@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "quote_currency_per_share"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "KDJ from recursively smoothed close position. J equals 3K minus 2D.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.kdj@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.high",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.low",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "oscillator_points"
+      },
+      "outputs": [
+        "k",
+        "d",
+        "j"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "fast_period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "signal_period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period",
+          "fast_period",
+          "signal_period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period - 1",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Close EMA plus and minus two Wilder ATRs, using the same period for EMA and ATR.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.keltner@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.high",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.low",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "quote_currency_per_share"
+      },
+      "outputs": [
+        "middle",
+        "upper",
+        "lower"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period - 1",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Fast minus slow EMA of signed, range-adjusted volume force, its signal EMA, and their difference.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.klinger_volume_oscillator@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.high",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.low",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.volume",
+          "unit": "shares"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "shares"
+      },
+      "outputs": [
+        "oscillator",
+        "signal",
+        "histogram"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "fast_period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "signal_period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "slow_period": {
+            "maximum": 2520,
+            "minimum": 2,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "fast_period",
+          "slow_period",
+          "signal_period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "slow_period + signal_period - 1",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Know Sure Thing. ROC periods 10/15/20/30, SMA windows 10/10/10/15, weights 1/2/3/4 and an SMA signal.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.kst@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "oscillator_points"
+      },
+      "outputs": [
+        "kst",
+        "signal"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "signal_period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "signal_period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "43 + signal_period",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Current endpoint of an ordinary least squares fit to the trailing closes, plus and minus two population residual standard deviations.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.linear_regression_channel@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "quote_currency_per_share"
+      },
+      "outputs": [
+        "middle",
+        "upper",
+        "lower"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 2,
             "type": "integer"
           }
         },
@@ -749,6 +2341,630 @@
         "cash_equity"
       ],
       "availability": "session_close",
+      "description": "Fast EMA minus slow EMA normalized by slow-period ATR, times 100.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.macd_v@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.high",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.low",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "percent"
+      },
+      "outputs": [
+        "macd_v",
+        "signal",
+        "histogram"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "fast_period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "signal_period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "slow_period": {
+            "maximum": 2520,
+            "minimum": 2,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "slow_period",
+          "fast_period",
+          "signal_period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "slow_period + signal_period - 2",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Typical price times volume, grouped by rising or falling typical price and expressed as positive flow's percentage of both groups.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.mfi@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.high",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.low",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.volume",
+          "unit": "shares"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "mfi_points_0_to_100"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Current close minus the close period bars earlier.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.momentum@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "quote_currency_per_share"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Index updated by the close return only when current volume is below the prior volume.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.nvi@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.volume",
+          "unit": "shares"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "index_points"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "0",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Cumulative volume signed by the change from the preceding close.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.obv@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.volume",
+          "unit": "shares"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "shares"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "0",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "The stop trails the directional extreme with acceleration starting and increasing at 0.02, capped at 0.20. The two prior extremes constrain each update.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.parabolic_sar@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.high",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.low",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "quote_currency_per_share"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "1",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Unannualized Parkinson volatility, using squared log(high/low) divided by 4 * log(2).",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.parkinson_volatility@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.high",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.low",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "return_ratio"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period - 1",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Classic pivot, three resistance and three support levels from the prior trading day's high, low and final close.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.pivot_points@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.high",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.low",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "session",
+          "unit": "trading_day"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "quote_currency_per_share"
+      },
+      "outputs": [
+        "pivot",
+        "r1",
+        "s1",
+        "r2",
+        "s2",
+        "r3",
+        "s3"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "first bar after the first observed trading day",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Percentage Price Oscillator. Fast EMA minus slow EMA as a percentage of slow EMA, with EMA signal and histogram.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.ppo@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "percent"
+      },
+      "outputs": [
+        "ppo",
+        "signal",
+        "histogram"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "fast_period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "signal_period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "slow_period": {
+            "maximum": 2520,
+            "minimum": 2,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "slow_period",
+          "fast_period",
+          "signal_period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "slow_period + signal_period - 2",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Index updated by the close return only when current volume exceeds the prior volume.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.pvi@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.volume",
+          "unit": "shares"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "index_points"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "0",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Fast minus slow EMA of volume, as a percentage of the slow EMA.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.pvo@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.volume",
+          "unit": "shares"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "percent"
+      },
+      "outputs": [
+        "oscillator",
+        "signal",
+        "histogram"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "fast_period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "signal_period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "slow_period": {
+            "maximum": 2520,
+            "minimum": 2,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "fast_period",
+          "slow_period",
+          "signal_period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "slow_period + signal_period - 2",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Cumulative volume weighted by the simple change from the preceding close.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.pvt@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.volume",
+          "unit": "shares"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "shares"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "0",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
       "description": "Unannualized sample standard deviation of period consecutive single-bar simple returns. A zero base close makes its return window undefined.",
       "engines": [
         "nautilus_cash_equity"
@@ -788,6 +3004,159 @@
       "trigger": null,
       "warmup": {
         "prior_bars": "period",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Wilder moving average of closes, with alpha 1/period.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.rma@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "quote_currency_per_share"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period - 1",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Percentage change from the close period bars earlier.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.roc@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "percent"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Unannualized Rogers-Satchell volatility, using intrabar price ratios and allowing drift.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.rogers_satchell_volatility@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.open",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.high",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.low",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "return_ratio"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period - 1",
         "type": "indicator"
       }
     },
@@ -847,6 +3216,171 @@
         "cash_equity"
       ],
       "availability": "session_close",
+      "description": "Current volume divided by mean volume of the prior period bars.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.rvol@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.volume",
+          "unit": "shares"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "ratio"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Current volume divided by the mean for the same UTC clock slot and bar duration in the prior period observed sessions.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.rvol_at_time@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.volume",
+          "unit": "shares"
+        },
+        {
+          "series": "session",
+          "unit": "trading_day"
+        },
+        {
+          "series": "daily_bar.open_ts",
+          "unit": "timestamp_utc_ns"
+        },
+        {
+          "series": "daily_bar.end_ts",
+          "unit": "timestamp_utc_ns"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "ratio"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 31,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period prior observed trading days",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Current cumulative session volume divided by the mean of comparable contiguous prior session prefixes at the same UTC slot.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.rvol_cumulative_at_time@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.volume",
+          "unit": "shares"
+        },
+        {
+          "series": "session",
+          "unit": "trading_day"
+        },
+        {
+          "series": "daily_bar.open_ts",
+          "unit": "timestamp_utc_ns"
+        },
+        {
+          "series": "daily_bar.end_ts",
+          "unit": "timestamp_utc_ns"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "ratio"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 31,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period prior comparable trading days after the first observed day",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
       "description": "Simple moving average (MA) of close prices.",
       "engines": [
         "nautilus_cash_equity"
@@ -886,6 +3420,677 @@
       "trigger": null,
       "warmup": {
         "prior_bars": "period - 1",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Blau stochastic momentum index. Double EMA of close minus range midpoint divided by double EMA of high-low range, times 200.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.smi@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.high",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.low",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "oscillator_points"
+      },
+      "outputs": [
+        "smi",
+        "signal"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "fast_period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "signal_period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period",
+          "fast_period",
+          "signal_period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period + 2 * (fast_period - 1) + signal_period - 2",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Blau Ergodic oscillator. TSI with its EMA signal and main-minus-signal histogram.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.smi_ergodic@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "oscillator_points"
+      },
+      "outputs": [
+        "tsi",
+        "signal",
+        "histogram"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "fast_period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "signal_period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "slow_period": {
+            "maximum": 2520,
+            "minimum": 2,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "slow_period",
+          "fast_period",
+          "signal_period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "slow_period + fast_period + signal_period - 2",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Stochastic position of Wilder RSI inside its fast_period range, followed by K and D simple smoothing.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.stoch_rsi@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "oscillator_points"
+      },
+      "outputs": [
+        "k",
+        "d"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "fast_period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "period": {
+            "maximum": 2520,
+            "minimum": 2,
+            "type": "integer"
+          },
+          "signal_period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "smooth_period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period",
+          "fast_period",
+          "smooth_period",
+          "signal_period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period + fast_period + smooth_period + signal_period - 3",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Slow stochastic. SMA of close location in the recent range and the SMA of that K line.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.stochastic@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.high",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.low",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "oscillator_points"
+      },
+      "outputs": [
+        "k",
+        "d"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "fast_period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "signal_period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period",
+          "fast_period",
+          "signal_period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period + fast_period + signal_period - 3",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Trailing bands around the high-low midpoint at three Wilder ATRs. A close beyond the active band switches the active side.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.supertrend@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.high",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.low",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "quote_currency_per_share"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period - 1",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Triple exponential moving average, 3 * EMA1 - 3 * EMA2 + EMA3.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.tema@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "quote_currency_per_share"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "3 * (period - 1)",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "One-bar percentage change of the triple EMA of closes.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.trix@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "percent"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "3 * (period - 1) + 1",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "True Strength Index uses the ratio of double-EMA close change to double-EMA absolute change, times 100.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.tsi@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "oscillator_points"
+      },
+      "outputs": [
+        "tsi",
+        "signal",
+        "histogram"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "fast_period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "signal_period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "slow_period": {
+            "maximum": 2520,
+            "minimum": 2,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "slow_period",
+          "fast_period",
+          "signal_period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "slow_period + fast_period + signal_period - 2",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Weights the 7-, 14- and 28-change buying-pressure to true-range ratios by 4, 2 and 1.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.ultimate_oscillator@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.high",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.low",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "oscillator_points"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "28",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Rolling sums of volume on up, down and flat closes compared to their preceding closes.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.up_down_volume@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.volume",
+          "unit": "shares"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "shares"
+      },
+      "outputs": [
+        "up",
+        "down",
+        "flat"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Fraction of the prior period volumes below the current volume, with half weight for ties.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.volume_percentile@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.volume",
+          "unit": "shares"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "ratio"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Up volume plus half the flat volume, divided by down volume plus half the flat volume and multiplied by 100.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.volume_ratio@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.volume",
+          "unit": "shares"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "percent"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period",
         "type": "indicator"
       }
     },
@@ -941,6 +4146,156 @@
         "cash_equity"
       ],
       "availability": "session_close",
+      "description": "Current volume minus the prior period mean, divided by their population standard deviation.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.volume_zscore@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.volume",
+          "unit": "shares"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "standard_deviations"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 2,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Window sums of absolute current-high to prior-low and current-low to prior-high differences divided by window true range.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.vortex@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.high",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.low",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "ratio"
+      },
+      "outputs": [
+        "plus",
+        "minus"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Percentage change in volume from period earlier observed bars.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.vroc@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.volume",
+          "unit": "shares"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "percent"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
       "description": "Session volume-weighted mean of (high + low + close)/3. Undefined until cumulative volume is positive.",
       "engines": [
         "nautilus_cash_equity"
@@ -988,6 +4343,167 @@
       "trigger": null,
       "warmup": {
         "prior_bars": "0",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Williams percent range equals 100 times close minus highest high divided by range.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.williams_r@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.high",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.low",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "oscillator_points"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period - 1",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Linearly weighted mean of the latest closes, most recent weight is period.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.wma@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "quote_currency_per_share"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period - 1",
+        "type": "indicator"
+      }
+    },
+    {
+      "assets": [
+        "cash_equity"
+      ],
+      "availability": "session_close",
+      "description": "Unannualized Yang-Zhang volatility. Uses overnight variance, open-to-close variance and Rogers-Satchell variance.",
+      "engines": [
+        "nautilus_cash_equity"
+      ],
+      "factor_parameters": [],
+      "id": "indicator.yang_zhang_volatility@1.0.0",
+      "inputs": [
+        {
+          "series": "daily_bar.open",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.high",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.low",
+          "unit": "quote_currency_per_share"
+        },
+        {
+          "series": "daily_bar.close",
+          "unit": "quote_currency_per_share"
+        }
+      ],
+      "kind": "indicator",
+      "output": {
+        "kind": "factor_value",
+        "unit": "return_ratio"
+      },
+      "outputs": [
+        "value"
+      ],
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "period": {
+            "maximum": 2520,
+            "minimum": 2,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "period"
+        ],
+        "type": "object"
+      },
+      "position_state": [],
+      "supports_short": false,
+      "trigger": null,
+      "warmup": {
+        "prior_bars": "period",
         "type": "indicator"
       }
     },

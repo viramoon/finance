@@ -157,7 +157,7 @@ pub(super) fn sample_deviation<'a>(
     .map(Some)
 }
 
-fn floor_sqrt(value: &BigInt) -> BigInt {
+pub(crate) fn floor_sqrt(value: &BigInt) -> BigInt {
     if value.is_zero() {
         return BigInt::zero();
     }

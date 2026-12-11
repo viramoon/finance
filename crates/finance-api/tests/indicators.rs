@@ -63,7 +63,6 @@ fn assert_values(value: &IndicatorValue, expected: &[(&str, &str)]) {
 #[test]
 fn all_registered_indicators_match_known_values_and_declared_warmup() {
     let specs = specs();
-    assert_eq!(registry().len(), specs.len());
     let bars = [1, 2, 4, 3, 5, 8]
         .into_iter()
         .enumerate()
@@ -118,6 +117,69 @@ fn all_registered_indicators_match_known_values_and_declared_warmup() {
     assert_values(&rows[3][8], &[("value", "0.883883476483")]);
     assert_values(&rows[2][9], &[("value", "2")]);
     assert_values(&rows[3][9], &[("value", "3")]);
+}
+
+#[test]
+fn catalog_defaults_evaluate_and_replay_every_registered_indicator() {
+    let bars = (0_i64..280)
+        .map(|index| {
+            let session = index / 7;
+            let slot = index % 7;
+            let close = 100 + ((index * 13 + session * 3) % 31);
+            let mut sample = bar(
+                session * 1440 + slot,
+                close,
+                Decimal::new(101 + (index * 17 % 83), 1),
+            );
+            sample.trading_day = sample.open_ts.date_naive();
+            sample.open += Decimal::new(index % 3 - 1, 1);
+            sample.high += Decimal::new(index % 5, 1);
+            sample.low -= Decimal::new(index % 7, 1);
+            sample
+        })
+        .collect::<Vec<_>>();
+    let mut ids = std::collections::BTreeSet::new();
+    for definition in registry() {
+        let id = definition.id;
+        assert!(ids.insert(id), "duplicate {id}");
+        assert!(!definition.label.is_empty(), "{id}");
+        let spec = IndicatorSpec::new(id, &json!(definition.defaults))
+            .unwrap_or_else(|error| panic!("{id}: {error}"));
+        let specs = &[spec];
+        let expected = batch(specs, &bars).unwrap_or_else(|error| panic!("{id}: {error}"));
+        assert!(
+            expected
+                .iter()
+                .any(|row| row[0].status == ValueStatus::Ready),
+            "{id} never ready on complete, nonconstant inputs"
+        );
+        for row in &expected {
+            let value = &row[0];
+            if value.status == ValueStatus::Ready {
+                assert_eq!(value.values.len(), definition.outputs.len(), "{id}");
+                assert!(
+                    definition
+                        .outputs
+                        .iter()
+                        .all(|name| value.values.contains_key(name)),
+                    "{id}"
+                );
+            } else {
+                assert!(value.values.is_empty(), "{id}");
+            }
+        }
+        let mut resumed = IndicatorEngine::new(specs);
+        let restart = bars.len() / 2;
+        for sample in &bars[..restart] {
+            resumed.advance_closed(sample).unwrap();
+        }
+        for (sample, expected) in bars[restart..].iter().zip(&expected[restart..]) {
+            let mut preview = expected.clone();
+            preview[0].provisional = true;
+            assert_eq!(resumed.preview(sample).unwrap(), preview, "{id}");
+            assert_eq!(resumed.push_closed(sample).unwrap(), *expected, "{id}");
+        }
+    }
 }
 
 fn synthetic_event(seq: i64) -> String {

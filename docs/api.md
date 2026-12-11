@@ -148,6 +148,7 @@ API 只读打开现有 `finance-state/decisions/decisions.sqlite3`。运维或�
 | `/market/wal` | `source`、`product`，可选排除式 `after`、含端点的 `through`、`limit` | `access`、`records`、`durable_through`、本次固定前缀上界 `through`、`next_after`。一页默认 512 条，上限 4096 条，F3 帧预算约 16 MiB，可能提前分页。续页传上次的 `through` 和 `next_after`，后者为 `null` 即结束。 |
 | `/market/projection/latest` | `source`、`product`、`channel`、`instrument_id`、`epoch`、`seq` | `access`、`projected_through`、`record`。按原始事件位置查 F3 SQLite 已提交索引，再从持久 WAL 取同一记录。已有更正时返回最新更正信封。 |
 | `/market/watermarks` | `source`、`product` | `access` 和 F3 的 `watermarks`。`source_latest` 取最后一条已持久事件，`remote_verified` 在远端回执接入前为 `null`。 |
+| `/market/analytics` | `source`、`product`、`instrument_id`、`start`、`end`，可选 WAL 游标、点时截止和统计参数 | 成交量差及累计值、分价分布、足迹、逐笔均价、盘口深度与失衡、成交与报价配对统计。`as_of` 为查询的 UTC Unix 纳秒截止时刻。[成交与盘口指标](market-analytics.md) |
 | `/quality/gaps` | `source`、`product`，可选 `channel`、`instrument_id`、`from_ts`、`to_ts`、`offset`、`limit` | `access`、按报告写入顺序的 `items`、`next_offset`。返回与 `[from_ts, to_ts)` 相交的报告，报告自身仍保存含两端的 UTC 纳秒区间。 |
 | `/factors` | 可选 `factor_id`、`version`、`after`、`limit` | 因子定义、研究状态、状态迁移、历史研究登记以及许可。游标为 `factor_id@version`。 |
 | `/factors/{id}/evaluations` | 可选 `version`、`after`、`limit` | 评价报告摘要，含样本窗、IC/衰减、覆盖、费前费后及换手数据。游标为 `version@evaluation_id`。 |
@@ -167,7 +168,7 @@ WAL 的 `records[].event` 和投影的 `record.event` 保留原始 `schema_versi
 | 请求 | 响应 |
 | --- | --- |
 | `GET /api/v1/market/bars` | 精确 OHLCV，可在同一行附带零至 16 个指标。 |
-| `GET /api/v1/indicators` | `definitions` 列出版本化指标、参数、输出及算法口径。 |
+| `GET /api/v1/indicators` | `definitions` 列出版本化指标、参数、输出及算法口径。`label`、`defaults` 和 `pane` 用于生成图表选择器，面板类型为 `price`、`volume` 或 `separate`。 |
 | `GET /api/v1/indicators/values` | 使用同一投影和计算过程，每行保留 bar 时钟和指标，须请求 1 至 16 个指标。 |
 
 两个时间序列接口都要求 `instrument_id`、`source`、`product`、`timeframe`、`adjustment`、`start` 和 `end`。前三项沿用 [F1 标的与产品](market-protocol.md#标的与产品) 格式。`timeframe` 支持 1 至 86400 秒（`s`）、1 至 1440 分钟（`m`）、1 至 24 小时（`h`）和 `1d`，数字无前导零。`adjustment` 是发布方登记的 F1 标识，例如 `raw`。查询与周期和复权标签精确匹配，跨口径转换由发布方处理。
@@ -185,7 +186,7 @@ WAL 的 `records[].event` 和投影的 `record.event` 保留原始 `schema_versi
 | 400 | `invalid_bars_query`、`invalid_indicator` | 查询参数、范围、分页或指标声明非法。 |
 | 404 | `bars_not_found` | 未发布匹配序列。 |
 | 422 | `indicator_history_unavailable` | 匹配投影缺少从起点计算所需的历史。 |
-| 422 | `indicator_work_limit` | 从序列起点到本页末尾（含返回的预览）的估算工作量超出 5,000,000。每个指标每行至少计 1，已过预热的布林带和实现波动率按各自周期计。可减小 `limit` 或选择更少、周期更短的指标。 |
+| 422 | `indicator_work_limit` | 从序列起点到本页末尾（含返回的预览）的估算工作量超出 5,000,000。窗口扫描及会话状态的指标按单次更新工作量计入预算。可减小 `limit` 或选择更少、周期更短的指标。 |
 | 500 | `bars_invalid`、`bars_unreadable`、`indicator_calculation_failed`、`bars_query_failed` | 投影无效、不可读，或计算失败。指标计算错误可来自本页或更早的回放前缀。 |
 
 投影的 OHLCV 字符串遵守 [F1 十进制文本规则](market-protocol.md#精确值与时钟)，整数位和小数位合计最多 28 位。整数部分至少占一位，所以小数部分最多 27 位。超出位数的投影在解析时返回 500 `bars_invalid`。
@@ -197,6 +198,10 @@ finance-api 读取现有 `FERTILE_DATA_ROOT` 下的 `finance-state/bars/v1/<sour
 每根 bar 包含 `open_ts`、`end_ts`、`first_available_ts`、`trading_day`（`YYYY-MM-DD`）和十进制 `open`、`high`、`low`、`close`、`volume`。同一序列的区间按时间递增且互不重叠。闭合 bar 要求 `end_ts ≤ first_available_ts ≤ as_of`，未闭合 bar 以 `open_ts ≤ first_available_ts ≤ as_of` 验证，允许延迟源在理论收盘后继续输出未闭合预览。`24X7` 序列的 `market_timezone` 为 `UTC`，单根 bar 的半开区间落在同一 UTC 交易日，允许在次日零点结束。`history_complete` 表示已包含声明序列起点以来的历史。缺少起点历史时仍可请求原始 bars，指标请求返回 422。交易日内缺 bar 的处理由 [指标口径](indicators.md) 定义。
 
 当前查询端提供 `BarsSource` 读取边界。[F3 投影](market-wal.md#parquet-与投影游标)发布获准落盘的 F1 事件 Parquet 和修订索引。受信的主图发布方可用该索引构建上述 `bars/v1` 快照，并在事件更正后重新发布。长期分钟历史需要向指标内核提供完整闭合前缀，或接入与同一组件版本对应的等价状态检查点。现有 collector 闭合 bar Parquet 和研究目录使用各自管道。
+
+## 市场上下文指标
+
+`POST /api/v1/research/market-metrics` 接收截至指定 `as_of` 的精确时点输入，计算基准对比、市场宽度、永续、期权链和流动性指标。请求边界以及结果中的覆盖与计算口径见 [市场上下文指标](market-context-metrics.md)。
 
 ## 第三批读契约
 

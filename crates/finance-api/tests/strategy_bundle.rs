@@ -156,7 +156,6 @@ fn compiles_every_registered_indicator_with_shared_warmup_and_output_selection()
         ("realized_volatility", json!({"period": 4}), None, 4),
         ("volume_sma", json!({"period": 4}), Some("value"), 3),
     ];
-    assert_eq!(cases.len(), indicator_registry().len());
     for (name, params, output, warmup) in cases {
         let id = format!("indicator.{name}@1.0.0");
         let core = IndicatorSpec::new(&id, &params).unwrap();
@@ -187,6 +186,23 @@ fn compiles_every_registered_indicator_with_shared_warmup_and_output_selection()
         } else {
             assert!(factor.get("output").is_none());
         }
+    }
+    for definition in indicator_registry() {
+        let params = json!(definition.defaults);
+        let output = definition.outputs.first().copied();
+        let core = IndicatorSpec::new(definition.id, &params).unwrap();
+        let yaml = with_indicator(definition.id, &params, output)
+            .replace("warmup_sessions: 30", "warmup_sessions: 2520");
+        let plan =
+            compile_yaml(&yaml).unwrap_or_else(|error| panic!("{}: {error:?}", definition.id));
+        let factor = plan
+            .factors
+            .iter()
+            .find(|factor| factor.local_id == "rsi14")
+            .unwrap();
+        assert_eq!(factor.component, definition.id);
+        assert_eq!(factor.output.as_deref(), output);
+        assert_eq!(factor.warmup_sessions, core.prior_bars());
     }
 }
 

@@ -8,6 +8,8 @@ mod factor_read;
 pub mod indicators;
 pub mod jobs;
 pub mod market;
+mod market_analytics;
+pub mod market_context_metrics;
 pub mod market_options;
 mod market_read;
 pub mod option_flow_stream;
@@ -214,7 +216,9 @@ fn router_with_read_sources(
 ) -> Router {
     let restricted_reads = market_read::routes()
         .merge(backtest_review::routes())
+        .merge(market_analytics::routes())
         .merge(factor_read::routes())
+        .merge(market_context_metrics::routes())
         .merge(bundle_jobs::routes())
         .merge(decision_read::routes())
         .merge(jobs::contract_routes())
@@ -261,9 +265,11 @@ fn router_with_read_sources(
         market_read::watermarks,
         market_read::projected,
         market_read::gaps,
+        market_analytics::analytics,
         factor_read::list,
         factor_read::evaluations,
         factor_read::evaluation,
+        market_context_metrics::calculate,
         decision_read::signals,
         binance_read::binance_status,
         market_options::depth::book,

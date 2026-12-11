@@ -412,11 +412,8 @@ fn calculate(source: &dyn BarsSource, query: ChartQuery) -> Result<ChartBars, Ap
     let indicator_work: usize = query
         .specs
         .iter()
-        .map(|spec| {
-            let warmup = bars_to_evaluate.min(spec.prior_bars() as usize);
-            warmup + (bars_to_evaluate - warmup) * spec.observations_per_update()
-        })
-        .sum();
+        .map(|spec| spec.estimated_work(bars_to_evaluate))
+        .fold(0, usize::saturating_add);
     if indicator_work > MAX_INDICATOR_WORK {
         return Err(error(
             StatusCode::UNPROCESSABLE_ENTITY,

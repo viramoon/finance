@@ -267,6 +267,8 @@ F3 投影进程发布 F1 事件的 Parquet 和修订索引。主图读取 `finan
 
 收到 500 `bars_invalid` 时，核对投影 OHLCV 是否符合 F1 十进制文本规则。每个字段的整数位和小数位合计最多 28 位，超限在投影解析时即会报错。合法输入的计算结果还须满足输出编码范围，详见 [数值域与舍入](docs/indicators.md#数值域与舍入)。
 
+逐笔和盘口指标查询使用 `GET /api/v1/market/analytics`。复核时固定同一产品的 WAL 水位、事件范围和可用时间。核对产品的非展示计算许可、交易方向覆盖以及盘口重置后的快照。跨来源研究通过 `POST /api/v1/research/market-metrics` 提交按时钟与来源标记的输入。
+
 ### 在盒子上验证 paper 行情恢复
 
 先用已登录的 Gateway 运行上方 probe。给 paper collector 配置独立的已挂载数据根目录，例如 /home/box/fertile/data-paper；finance-api 用同一数据根，回放继续使用自己的目录。使用实时市场数据订阅时将 FINANCE_COLLECTOR_CONFIG 指向 config/collector/ib-cloudbox.yaml；选择延迟数据时使用 config/collector/ib-delayed.yaml。确认 SPY 对应交易时段有行情，按 [IB 接入](docs/integrations/ib.md) 检查订阅权限与 pacing 日志。

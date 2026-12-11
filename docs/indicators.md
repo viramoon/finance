@@ -4,7 +4,9 @@
 
 ## 版本与计算口径
 
-下表中的 ID 都以 `indicator.` 开头并固定为 `@1.0.0`。`GET /api/v1/indicators` 返回完整 ID、输入、参数、输出单位和版本化计算规则。`SMA` 和 `MA` 在界面上指同一简单均线，组件 ID 为 `indicator.sma@1.0.0`。表中的首值对应从序列起点计数的闭合 bar 数。`n` 为 `period`。
+扩展工具见[价格指标](indicators-price.md)与[成交量及量价指标](indicators-volume.md)。依赖逐笔成交、盘口或多标的输入的指标有各自的查询接口和覆盖规则。
+
+下表中的 ID 都以 `indicator.` 开头并固定为 `@1.0.0`。`GET /api/v1/indicators` 返回完整 ID、输入、参数、输出列、单位和版本化计算规则。客户端也可读取 `label`、`defaults` 和 `pane` 填充指标选择器。`defaults` 是建议的图表配置，查询和策略配置仍显式提交参数。`SMA` 和 `MA` 在界面上指同一简单均线，组件 ID 为 `indicator.sma@1.0.0`。表中的首值对应从序列起点计数的闭合 bar 数。`n` 为 `period`。
 
 | ID 中的指标名 | 输入与算法 | 首值所需的 bar |
 | --- | --- | --- |

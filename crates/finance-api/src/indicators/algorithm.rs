@@ -11,8 +11,10 @@ use super::{
         Average, INTERNAL_DECIMAL_PLACES, Numeric, internal_mantissa, internal_output,
         rounded_ratio, rounded_scaled_ratio, scaled_mantissa,
     },
+    price::PriceState,
     registry::Kind,
     statistics,
+    volume::Volume,
 };
 
 #[derive(Debug)]
@@ -26,6 +28,7 @@ pub(super) enum Output {
     Undefined,
     Scalar(Decimal),
     Channels([(&'static str, Decimal); 3]),
+    Fields(Vec<(&'static str, Decimal)>),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -56,6 +59,8 @@ pub(super) enum Algorithm {
     Return,
     Volatility,
     VolumeSma(BigInt),
+    Price(Box<PriceState>),
+    Volume(Box<Volume>),
 }
 
 impl Algorithm {
@@ -79,6 +84,8 @@ impl Algorithm {
             Kind::Return => Self::Return,
             Kind::Volatility => Self::Volatility,
             Kind::VolumeSma => Self::VolumeSma(BigInt::zero()),
+            Kind::Price(kind) => Self::Price(Box::new(PriceState::new(kind))),
+            Kind::Volume(kind) => Self::Volume(Box::new(Volume::new(kind))),
         }
     }
 
@@ -135,6 +142,8 @@ impl Algorithm {
                 history.len(),
                 period,
             )?),
+            Self::Price(state) => state.update(spec, next, history)?,
+            Self::Volume(state) => state.update(spec, next, history)?,
         };
         Ok(value)
     }

@@ -5,9 +5,12 @@
 //! input prefix after restart or correction to reproduce recursive values exactly.
 
 mod algorithm;
-mod math;
+pub(crate) mod math;
+mod presentation;
+mod price;
 mod registry;
-mod statistics;
+pub(crate) mod statistics;
+mod volume;
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -24,8 +27,8 @@ use algorithm::{Algorithm, Observation, Output};
 use math::Numeric;
 use registry::Kind;
 pub use registry::{
-    IndicatorDefinition, IndicatorParameter, IndicatorSpec, MAX_PERIOD, OUTPUT_DECIMAL_PLACES,
-    ParameterRule, RSI_ID, registry,
+    IndicatorDefault, IndicatorDefinition, IndicatorPane, IndicatorParameter, IndicatorSpec,
+    MAX_PERIOD, OUTPUT_DECIMAL_PLACES, ParameterRule, RSI_ID, registry,
 };
 use statistics::single_return;
 
@@ -93,6 +96,7 @@ impl IndicatorValue {
             Output::Undefined => (ValueStatus::Undefined, BTreeMap::new()),
             Output::Scalar(value) => (ValueStatus::Ready, Self::rounded([("value", value)])),
             Output::Channels(channels) => (ValueStatus::Ready, Self::rounded(channels)),
+            Output::Fields(fields) => (ValueStatus::Ready, Self::rounded(fields)),
         };
         Self {
             status,
@@ -172,6 +176,8 @@ impl IndicatorEngine {
             .map(|spec| match spec.kind() {
                 Kind::Sma | Kind::VolumeSma | Kind::Return | Kind::Volatility => spec.period,
                 Kind::Bollinger => spec.period - 1,
+                Kind::Price(kind) => kind.history_limit(spec),
+                Kind::Volume(kind) => kind.history_limit(spec),
                 _ => 1,
             })
             .max()
