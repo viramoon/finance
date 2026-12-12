@@ -14,8 +14,14 @@ import stat
 import sys
 import time
 
+from . import targets
 from ..core.market_protocol import AssetKind, BarClosed, Event, Kind, ProtocolError
-from ..domain.strategy_evaluation import ClosedBar, SmaCrossoverPlan, _unique_object, open_evaluator
+from ..domain.strategy_evaluation import (
+    ClosedBar,
+    SmaCrossoverPlan,
+    _unique_object,
+    open_evaluator,
+)
 from ..domain.strategy_plan import BUNDLE_PLAN_VERSION, checked_bundle_plan
 
 
@@ -54,8 +60,11 @@ def _open_store(connection: sqlite3.Connection, replay) -> _Checkpoint:
             "SELECT plan_sha256, replay_offset, replay_sha256 FROM decision_checkpoint WHERE id = 1"
         ).fetchone()
     if plan_hash != replay.checkpoint_identity:
-        raise DecisionError("decision store belongs to a different strategy plan or indicator evaluator")
+        raise DecisionError(
+            "decision store belongs to a different strategy plan or indicator evaluator"
+        )
     replay.initialize(connection)
+    targets.initialize(connection)
     return _Checkpoint(offset, digest)
 
 
@@ -71,11 +80,28 @@ def _commit(
         updated = connection.execute(
             """UPDATE decision_checkpoint SET replay_offset = ?, replay_sha256 = ?
                WHERE id = 1 AND replay_offset = ? AND replay_sha256 = ?""",
-            (checkpoint.offset, checkpoint.prefix_sha256, prior.offset, prior.prefix_sha256),
+            (
+                checkpoint.offset,
+                checkpoint.prefix_sha256,
+                prior.offset,
+                prior.prefix_sha256,
+            ),
         )
         if updated.rowcount != 1:
-            raise DecisionError("decision checkpoint moved during evaluation; another process owns the stream")
+            raise DecisionError(
+                "decision checkpoint moved during evaluation; another process owns the stream"
+            )
         replay.record(connection, checkpoint.offset, frame, decision)
+        targets.record(
+            connection,
+            checkpoint.offset,
+            replay.plan_sha256,
+            frame,
+            decision,
+            sma_available=replay.decision_ts
+            if isinstance(replay, _SmaReplay)
+            else None,
+        )
         if isinstance(replay, _SmaReplay):
             replay.certify(connection, checkpoint)
 
@@ -86,14 +112,20 @@ def _replay_error_path(error: ProtocolError) -> str:
         return f"{error.path.rpartition('/')[0]}/<field>"
     if error.kind == "duplicate_field":
         # Duplicate detection precedes schema validation, so any ancestor can be an input key.
-        for prefix in ("/payload/replacement/payload", "/payload/replacement", "/payload"):
+        for prefix in (
+            "/payload/replacement/payload",
+            "/payload/replacement",
+            "/payload",
+        ):
             if error.path.startswith(prefix + "/"):
                 return f"{prefix}/<field>"
         return "/<field>"
     return error.path or "/"
 
 
-def _decode(raw: bytes, offset: int, previous: Event | None, plan: SmaCrossoverPlan) -> Event:
+def _decode(
+    raw: bytes, offset: int, previous: Event | None, plan: SmaCrossoverPlan
+) -> Event:
     try:
         event = Event.from_json(raw)
         event.validate_successor(previous)
@@ -102,11 +134,15 @@ def _decode(raw: bytes, offset: int, previous: Event | None, plan: SmaCrossoverP
             f"invalid replay frame at byte {offset} ({error.kind}, {_replay_error_path(error)})"
         ) from None
     if event.instrument_id != plan.instrument_id:
-        raise DecisionError(f"instrument differs from the strategy plan at byte {offset}")
+        raise DecisionError(
+            f"instrument differs from the strategy plan at byte {offset}"
+        )
     if event.asset_kind not in (AssetKind.STOCK, AssetKind.ETF):
         raise DecisionError(f"strategy requires a stock or ETF at byte {offset}")
     if event.kind in _INTERRUPTIONS:
-        raise DecisionError(f"{event.kind} at byte {offset} requires a reviewed replay baseline")
+        raise DecisionError(
+            f"{event.kind} at byte {offset} requires a reviewed replay baseline"
+        )
     return event
 
 
@@ -160,7 +196,8 @@ class _SmaReplay:
         """)
 
     def certify(self, connection, checkpoint):
-        connection.execute("""
+        connection.execute(
+            """
             INSERT INTO sma_replay_license (id, license, replay_offset, replay_sha256)
             SELECT id, ?, replay_offset, replay_sha256 FROM decision_checkpoint
             WHERE id = 1 AND replay_offset = ? AND replay_sha256 = ?
@@ -171,7 +208,9 @@ class _SmaReplay:
             WHERE sma_replay_license.license != excluded.license
                 OR sma_replay_license.replay_offset != excluded.replay_offset
                 OR sma_replay_license.replay_sha256 != excluded.replay_sha256
-        """, (self.license, checkpoint.offset, checkpoint.prefix_sha256))
+        """,
+            (self.license, checkpoint.offset, checkpoint.prefix_sha256),
+        )
 
     def decode(self, raw, offset):
         event = _decode(raw, offset, self.previous, self.plan)
@@ -181,14 +220,24 @@ class _SmaReplay:
             raise DecisionError(f"replay license changed at byte {offset}")
         self.previous = event
         if isinstance(event.payload, BarClosed):
-            self.decision_ts = max(self.decision_ts, event.exchange_ts.integer, event.first_available_ts.integer)
+            if event.exchange_ts is None:
+                raise DecisionError("closed bar requires an exchange timestamp")
+            self.decision_ts = max(
+                self.decision_ts,
+                event.exchange_ts.integer,
+                event.first_available_ts.integer,
+            )
             return event, self.decision_ts
         return event, None
 
     def evaluate(self, event, _offset):
         if isinstance(event.payload, BarClosed):
             return self.evaluator.evaluate(
-                ClosedBar(event.instrument_id, event.exchange_ts.integer, event.payload.close.decimal)
+                ClosedBar(
+                    event.instrument_id,
+                    event.exchange_ts.integer,
+                    event.payload.close.decimal,
+                )
             )
         return None
 
@@ -199,9 +248,19 @@ class _SmaReplay:
                     replay_offset, plan_sha256, source, product, channel, instrument_id,
                     epoch, seq, cursor, license, exchange_ts, first_available_ts, decision_ts, target_shares
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (offset, self.plan_sha256, *event.stream_key, event.epoch, event.seq,
-                 event.cursor, event.license, str(decision.ts_event), event.first_available_ts,
-                 str(self.decision_ts), format(decision.target_shares, "f")),
+                (
+                    offset,
+                    self.plan_sha256,
+                    *event.stream_key,
+                    event.epoch,
+                    event.seq,
+                    event.cursor,
+                    event.license,
+                    str(decision.ts_event),
+                    event.first_available_ts,
+                    str(self.decision_ts),
+                    format(decision.target_shares, "f"),
+                ),
             )
 
 
@@ -222,7 +281,9 @@ def _replay_adapter(plan, *, stopped=None):
     try:
         from .decision_bundle import BundleDecisionReplay
     except ImportError:
-        raise DecisionError("StrategyBundle replay requires the source-built Nautilus Python environment") from None
+        raise DecisionError(
+            "StrategyBundle replay requires the source-built Nautilus Python environment"
+        ) from None
     return BundleDecisionReplay(plan, stopped=stopped)
 
 
@@ -252,13 +313,19 @@ def _consume(
                 _check_replay(replay_path, opened, start)
                 raw = replay.readline(_MAX_FRAME_BYTES + 1)
                 if len(raw) > _MAX_FRAME_BYTES:
-                    raise DecisionError(f"replay frame exceeds {_MAX_FRAME_BYTES} bytes at byte {start}")
+                    raise DecisionError(
+                        f"replay frame exceeds {_MAX_FRAME_BYTES} bytes at byte {start}"
+                    )
                 if not raw.endswith(b"\n"):
                     if start < checkpoint.offset:
-                        raise DecisionError("replay ended before the committed checkpoint")
+                        raise DecisionError(
+                            "replay ended before the committed checkpoint"
+                        )
                     if not follow:
                         if raw:
-                            raise DecisionError(f"unterminated replay frame at byte {start}")
+                            raise DecisionError(
+                                f"unterminated replay frame at byte {start}"
+                            )
                         return
                     replay.seek(start)
                     time.sleep(_POLL_SECONDS)
@@ -269,9 +336,15 @@ def _consume(
                 if start < checkpoint.offset < consumed.offset or (
                     consumed.offset == checkpoint.offset and consumed != checkpoint
                 ):
-                    raise DecisionError("replay prefix differs from the committed checkpoint")
+                    raise DecisionError(
+                        "replay prefix differs from the committed checkpoint"
+                    )
                 frame, available = adapter.decode(raw, start)
-                if available is not None and follow and consumed.offset > checkpoint.offset:
+                if (
+                    available is not None
+                    and follow
+                    and consumed.offset > checkpoint.offset
+                ):
                     while not stopped() and available > time.time_ns():
                         _check_replay(replay_path, opened, consumed.offset)
                         time.sleep(_POLL_SECONDS)
@@ -298,9 +371,18 @@ def _consume(
 
 def main() -> int:
     parser = argparse.ArgumentParser(prog="finance-decision", description=__doc__)
-    parser.add_argument("--plan", type=Path, required=True, help="compiled strategy plan JSON")
-    parser.add_argument("--replay", type=Path, required=True, help="append-only F1 events or StrategyBundle sessions")
-    parser.add_argument("--follow", action="store_true", help="wait for complete appended frames")
+    parser.add_argument(
+        "--plan", type=Path, required=True, help="compiled strategy plan JSON"
+    )
+    parser.add_argument(
+        "--replay",
+        type=Path,
+        required=True,
+        help="append-only F1 events or StrategyBundle sessions",
+    )
+    parser.add_argument(
+        "--follow", action="store_true", help="wait for complete appended frames"
+    )
     args = parser.parse_args()
 
     stopping = False
@@ -315,24 +397,32 @@ def main() -> int:
     try:
         configured_root = Path(os.environ.get("FERTILE_DATA_ROOT", ""))
         if not configured_root.is_absolute():
-            raise DecisionError("FERTILE_DATA_ROOT must be an absolute path to an existing directory")
+            raise DecisionError(
+                "FERTILE_DATA_ROOT must be an absolute path to an existing directory"
+            )
         root = configured_root.resolve(strict=True)
         if not root.is_dir():
             raise DecisionError("FERTILE_DATA_ROOT must be a directory")
         state_directory = root / STATE_DIRECTORY
         resolved_state_directory = state_directory.resolve()
         if not resolved_state_directory.is_relative_to(root):
-            raise DecisionError("decision state directory must stay under FERTILE_DATA_ROOT")
+            raise DecisionError(
+                "decision state directory must stay under FERTILE_DATA_ROOT"
+            )
         database = state_directory / DATABASE_NAME
         if database.is_symlink():
             raise DecisionError("decision database must not be a symlink")
         for input_path in (args.plan, args.replay):
-            if input_path.resolve(strict=True).is_relative_to(resolved_state_directory) or (
-                database.exists() and input_path.samefile(database)
-            ):
-                raise DecisionError("inputs must be outside the decision state directory")
+            if input_path.resolve(strict=True).is_relative_to(
+                resolved_state_directory
+            ) or (database.exists() and input_path.samefile(database)):
+                raise DecisionError(
+                    "inputs must be outside the decision state directory"
+                )
         plan = _load_plan(args.plan.read_bytes())
-        _consume(plan, args.replay, database, follow=args.follow, stopped=lambda: stopping)
+        _consume(
+            plan, args.replay, database, follow=args.follow, stopped=lambda: stopping
+        )
     except (ValueError, sqlite3.Error, OSError) as error:
         print(f"finance-decision: {error}", file=sys.stderr)
         return 1

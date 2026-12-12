@@ -1,0 +1,597 @@
+"""Offline execution tests. No IB session or real account is used."""
+
+from contextlib import closing
+from dataclasses import replace
+from datetime import datetime
+from decimal import Decimal
+from importlib.util import find_spec
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import threading
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from fertile_finance.runtime import decision, execution, paper_gateway, targets
+from fertile_finance.domain.strategy_evaluation import SmaCrossoverPlan
+from fertile_finance.runtime.execution_checks import Halt
+
+ROOT = Path(__file__).resolve().parents[1]
+SYMBOL = "SYN.XNYS"
+PLAN = "a" * 64
+ACCOUNT = "DU" + str(100 + 23)
+
+
+def bar(index, price):
+    stamp = str(100 + index)
+    text = str(price)
+    return (
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "channel": "bars.1d",
+                "source": "replay",
+                "product": "test",
+                "instrument_id": SYMBOL,
+                "asset_kind": "stock",
+                "venue": "XNYS",
+                "exchange_ts": stamp,
+                "receive_ts": stamp,
+                "first_available_ts": stamp,
+                "epoch": "1",
+                "seq": str(index + 1),
+                "cursor": str(index + 1),
+                "revision": "0",
+                "license": "synthetic",
+                "kind": "bar_closed",
+                "payload": {
+                    "open_ts": str(99 + index),
+                    "open": text,
+                    "close": text,
+                    "low": text,
+                    "high": text,
+                    "volume": "10",
+                },
+            }
+        )
+        + "\n"
+    )
+
+
+class ExecutionTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.source = self.enterContext(closing(sqlite3.connect(":memory:")))
+        self.db = self.enterContext(closing(sqlite3.connect(":memory:")))
+        self.source.execute(
+            "CREATE TABLE decision_checkpoint(id INTEGER PRIMARY KEY, replay_offset INTEGER)"
+        )
+        self.source.execute("INSERT INTO decision_checkpoint VALUES (1,1)")
+        targets.initialize(self.source)
+        execution.initialize(self.db)
+        self.policy = execution.Limits(PLAN, {SYMBOL: 37}, 50, "1000", 100, 60)
+        self.broker = Mock()
+        self.broker.positions.return_value = {37: Decimal("2")}
+        self.broker.quote.return_value = (
+            Decimal("9.99"),
+            Decimal("10.01"),
+            Decimal("0.01"),
+        )
+        self.broker.submit.side_effect = self.submit
+
+    def submit(self, ref, cid, delta, limit, previous, reserve):
+        reserve()
+        self.assertFalse(self.db.in_transaction)
+        self.assertEqual(
+            self.db.execute(
+                "SELECT status FROM executions WHERE ref=?", (ref,)
+            ).fetchone(),
+            ("pending",),
+        )
+        return "Filled", abs(delta)
+
+    def add(
+        self, shares=5, offset=1, price: str | None = "10.00", age=0, symbol=SYMBOL
+    ):
+        self.source.execute("UPDATE decision_checkpoint SET replay_offset=?", (offset,))
+        self.source.execute(
+            "INSERT INTO execution_targets VALUES (?,?,?,?,?,?,?)",
+            (
+                offset,
+                PLAN,
+                symbol,
+                str(time.time_ns() - age * 10**9),
+                shares,
+                price,
+                str(time.time_ns()),
+            ),
+        )
+
+    def execute(self, broker=None):
+        return execution.paper(self.source, self.db, self.policy, broker or self.broker)
+
+    def cli(self, *args, **env):
+        return subprocess.run(
+            [ROOT / "scripts/finance-execute", *args],
+            text=True,
+            capture_output=True,
+            env={
+                "PATH": os.environ["PATH"],
+                "FINANCE_PYTHON": sys.executable,
+                "FERTILE_DATA_ROOT": str(self.root),
+                **env,
+            },
+        )
+
+    def test_default_cli_reads_committed_sma_and_restarts_without_replay(self):
+        replay = self.root / "bars"
+        replay.write_text("".join(bar(i, p) for i, p in enumerate([10, 11, 12, 13, 8])))
+        plan = SmaCrossoverPlan(SYMBOL, 2, 3, 4)
+        path = self.root / decision.STATE_DIRECTORY / decision.DATABASE_NAME
+        for _ in range(2):
+            decision._consume(plan, replay, path, follow=False, stopped=lambda: False)
+        result = self.cli(IB_ACCOUNT_MODE="live")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["orders"], 2)
+        self.assertEqual(json.loads(self.cli().stdout)["orders"], 0)
+        with closing(sqlite3.connect(path.parent / "simulate.sqlite3")) as db:
+            self.assertEqual(
+                db.execute(
+                    "SELECT delta,price FROM executions ORDER BY replay_offset"
+                ).fetchall(),
+                [(4, "12"), (0, None), (-4, "8")],
+            )
+        self.assertFalse(list(path.parent.glob("paper-*")))
+
+    def test_target_insert_failure_rolls_back_checkpoint_and_decision(self):
+        replay = self.root / "bars"
+        replay.write_text("".join(bar(i, p) for i, p in enumerate([10, 11, 12])))
+        path = self.root / decision.STATE_DIRECTORY / decision.DATABASE_NAME
+        plan = SmaCrossoverPlan(SYMBOL, 2, 3, 4)
+        path.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(path)) as db:
+            targets.initialize(db)
+            db.execute(
+                "CREATE TRIGGER reject BEFORE INSERT ON execution_targets BEGIN SELECT RAISE(ABORT,'stop'); END"
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                decision._consume(
+                    plan, replay, path, follow=False, stopped=lambda: False
+                )
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM decisions").fetchone(), (0,)
+            )
+            self.assertEqual(
+                db.execute("SELECT replay_offset FROM decision_checkpoint").fetchone(),
+                (len(bar(0, 10) + bar(1, 11)),),
+            )
+
+    def test_bundle_nets_recipes_including_explicit_zero(self):
+        frame = SimpleNamespace(
+            ts_event=10,
+            bars={
+                SYMBOL: SimpleNamespace(
+                    close=SimpleNamespace(as_decimal=lambda: Decimal("10.005"))
+                )
+            },
+        )
+        signal = SimpleNamespace(targets={(SYMBOL, "a"): 4, (SYMBOL, "b"): -4})
+        targets.record(self.source, 1, PLAN, frame, signal)
+        self.assertEqual(
+            execution.batch(self.source, 1),
+            [execution.Target(1, PLAN, SYMBOL, "10", 0, "10.005", "10")],
+        )
+
+    def test_paper_applies_only_latest_delta_once_and_keeps_an_independent_book(self):
+        self.add(20)
+        self.add(5, 2)
+        self.assertEqual(self.execute(), 1)
+        self.assertEqual(self.execute(), 0)
+        self.broker.submit.assert_called_once()
+        self.assertEqual(
+            self.db.execute(
+                "SELECT delta,price,status,filled FROM executions"
+            ).fetchone(),
+            (3, "10.01", "Filled", 3),
+        )
+        self.add(0, 3)
+        self.assertEqual(self.execute(), 1)
+        self.assertEqual(
+            self.db.execute(
+                "SELECT delta,price FROM executions WHERE replay_offset=3"
+            ).fetchone(),
+            (-2, "9.99"),
+        )
+
+    def test_unavailable_input_cannot_trigger_an_order(self):
+        self.add()
+        self.source.execute(
+            "UPDATE execution_targets SET available_ns=?",
+            (str(time.time_ns() + 10**12),),
+        )
+        with self.assertRaisesRegex(Halt, "signal_unavailable"):
+            self.execute()
+        self.broker.submit.assert_not_called()
+
+    def test_pending_timeout_never_retries_even_if_newer_signal_arrives(self):
+        self.add()
+
+        def lost(*args):
+            args[-1]()
+            raise TimeoutError
+
+        self.broker.submit.side_effect = lost
+        with self.assertRaises(TimeoutError):
+            self.execute()
+        self.broker.reconcile.side_effect = Halt("order_unconfirmed")
+        self.add(6, 2)
+        with self.assertRaisesRegex(Halt, "order_unconfirmed"):
+            self.execute()
+        self.broker.submit.assert_called_once()
+        self.broker.reconcile.side_effect = None
+        self.broker.reconcile.return_value = ("Filled", 3)
+        self.broker.positions.return_value = {37: 5}
+        self.broker.submit.side_effect = self.submit
+        self.assertEqual(self.execute(), 1)
+        self.assertEqual(self.broker.submit.call_args.args[2], 1)
+
+    def test_partial_cancel_and_missing_response_do_not_resend(self):
+        self.add()
+
+        def partial(*args):
+            args[-1]()
+            return "Cancelled", 1
+
+        self.broker.submit.side_effect = partial
+        with self.assertRaisesRegex(Halt, "incomplete_fill"):
+            self.execute()
+        self.assertEqual(self.execute(), 0)
+        self.broker.submit.assert_called_once()
+        self.assertEqual(
+            self.db.execute("SELECT filled FROM executions").fetchone(), (1,)
+        )
+
+    def test_invalid_inputs_stop_before_order(self):
+        for shares, price, age, symbol in [
+            (-1, "10", 0, SYMBOL),
+            (51, "10", 0, SYMBOL),
+            (5, None, 0, SYMBOL),
+            (5, "0", 0, SYMBOL),
+            (5, "10", -5, SYMBOL),
+            (5, "10", 61, SYMBOL),
+            (5, "10", 0, "ALT.XNYS"),
+        ]:
+            with (
+                self.subTest(shares=shares, price=price, age=age, symbol=symbol),
+                self.assertRaises(Halt),
+            ):
+                self.source.execute("DELETE FROM execution_targets")
+                self.add(shares=shares, price=price, age=age, symbol=symbol)
+                self.execute()
+        self.broker.submit.assert_not_called()
+
+    def test_limits_and_bad_quotes(self):
+        self.add()
+        for limits in (
+            replace(self.policy, plan_sha256="b" * 64),
+            replace(self.policy, max_order_usd="30.02"),
+        ):
+            with self.assertRaises(Halt):
+                execution.paper(self.source, self.db, limits, self.broker)
+        for quote in [
+            ("10", "9", "0.01"),
+            ("10", "10.50", "0.01"),
+            ("10", "10.011", "0.01"),
+            ("9.40", "9.41", "0.01"),
+        ]:
+            self.broker.quote.return_value = tuple(map(Decimal, quote))
+            with self.assertRaises(Halt):
+                self.execute()
+        self.broker.submit.assert_not_called()
+
+    def test_changed_checkpoint_and_open_orders_block(self):
+        self.add()
+        self.broker.check_open_orders.side_effect = Halt("open_orders")
+        with self.assertRaises(Halt):
+            self.execute()
+        self.broker.check_open_orders.side_effect = None
+
+        def newer(*args):
+            self.add(4, 2)
+            return self.broker.quote.return_value
+
+        self.broker.quote.side_effect = newer
+        with self.assertRaisesRegex(Halt, "superseded"):
+            self.execute()
+        self.assertEqual(
+            self.db.execute("SELECT count(*) FROM executions").fetchone(), (0,)
+        )
+
+    def test_live_account_and_port_are_rejected_before_connect(self):
+        for args, env in [
+            (["--mode", "live"], {}),
+            (["--mode", "paper"], {}),
+            (
+                ["--mode", "paper", "--policy", "x"],
+                {"IB_ALLOWED_ACCOUNT": ACCOUNT, "IB_ACCOUNT_MODE": "live"},
+            ),
+            (
+                ["--mode", "paper", "--policy", "x"],
+                {"IB_ALLOWED_ACCOUNT": ACCOUNT[1:], "IB_ACCOUNT_MODE": "paper"},
+            ),
+            (
+                ["--mode", "paper", "--policy", "x"],
+                {
+                    "IB_ALLOWED_ACCOUNT": ACCOUNT,
+                    "IB_ACCOUNT_MODE": "paper",
+                    "IB_GATEWAY_ADDRESS": "127.0.0.1:4001",
+                },
+            ),
+        ]:
+            result = self.cli(*args, **env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn(ACCOUNT, result.stderr)
+            self.assertNotIn("execution_unavailable", result.stderr)
+
+
+@unittest.skipUnless(find_spec("ibapi"), "requires the dedicated paper SDK environment")
+class PaperAdapterTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                {"IB_ALLOWED_ACCOUNT": ACCOUNT, "IB_ACCOUNT_MODE": "paper"},
+                clear=True,
+            )
+        )
+        wrapper, client, contract, order = paper_gateway._native()
+        self.messages = []
+        self.session = ACCOUNT
+        self.kind = 1
+        self.clock = self.enterContext(patch.object(paper_gateway, "datetime"))
+        self.clock.now.return_value = datetime(2025, 11, 28, 10, 30)
+        self.size = Decimal(20)
+        self.completed = []
+        self.open = False
+        self.con_id = 37
+        self.trade = Mock()
+        fixture = self
+
+        class OfflineClient(client):
+            def connect(self, host, port, client_id):
+                self.closed = threading.Event()
+                fixture.trade.connect(host, port, client_id)
+                self.wrapper.managedAccounts(fixture.session)
+                self.wrapper.nextValidId(4)
+
+            def run(self):
+                self.closed.wait(15)
+
+            def isConnected(self):
+                return not self.closed.is_set()
+
+            def disconnect(self):
+                self.closed.set()
+
+            def reqPositions(self):
+                self.wrapper.position(
+                    ACCOUNT, SimpleNamespace(conId=37), Decimal("2"), 0
+                )
+                self.wrapper.positionEnd()
+
+            def reqAllOpenOrders(self):
+                if fixture.open:
+                    self.wrapper.openOrder(8, None, None, None)
+                self.wrapper.openOrderEnd()
+
+            def reqCompletedOrders(self, api_only):
+                for record in fixture.completed:
+                    self.wrapper.completedOrder(*record)
+                self.wrapper.completedOrdersEnd()
+
+            def reqContractDetails(self, req, query):
+                query.secType = "STK"
+                query.conId = fixture.con_id
+                query.symbol = "SYN"
+                query.currency = "USD"
+                query.primaryExchange = "NYSE"
+                self.wrapper.contractDetails(
+                    req,
+                    SimpleNamespace(
+                        contract=query,
+                        timeZoneId="US/Eastern",
+                        liquidHours="20251127:CLOSED;20251128:0930-20251128:1300",
+                        validExchanges="SMART,NYSE",
+                        marketRuleIds="26,10",
+                    ),
+                )
+                self.wrapper.contractDetailsEnd(req)
+
+            def reqMarketRule(self, rule):
+                self.wrapper.marketRule(
+                    rule, [SimpleNamespace(lowEdge=0, increment=Decimal("0.01"))]
+                )
+
+            def reqMarketDataType(self, kind):
+                fixture.trade.market_data(kind)
+
+            def reqMktData(self, request, *args):
+                self.wrapper.marketDataType(request, fixture.kind)
+                for tick, price in ((1, 9.99), (2, 10.01)):
+                    self.wrapper.tickPrice(request, tick, price, None)
+                    self.wrapper.tickSize(request, 0 if tick == 1 else 3, fixture.size)
+
+            def cancelMktData(self, request):
+                fixture.trade.cancel_data(request)
+
+            def useProtoBuf(self, msg):
+                return True
+
+            def placeOrderProtoBuf(self, msg):
+                fixture.messages.append(msg)
+                self.wrapper.orderStatus(
+                    msg.orderId, "Filled", Decimal(3), Decimal(0), 0, 0, 0, 0, 93, "", 0
+                )
+
+        self.enterContext(
+            patch.object(
+                paper_gateway,
+                "_native",
+                return_value=(wrapper, OfflineClient, contract, order),
+            )
+        )
+
+    def test_pinned_sdk_serializes_limit_and_exact_account_after_reservation(self):
+        with paper_gateway.Gateway(ACCOUNT) as gw:
+            gw.check_open_orders()
+            self.assertEqual(gw.positions(), {37: 2})
+            self.assertEqual(
+                gw.quote(SYMBOL, 37, 3),
+                (Decimal("9.99"), Decimal("10.01"), Decimal("0.01")),
+            )
+            reserved = []
+            result = gw.submit(
+                "synthetic",
+                37,
+                3,
+                Decimal("10.01"),
+                2,
+                lambda: reserved.append(len(self.messages)),
+            )
+            self.assertEqual(result, ("Filled", 3))
+            self.assertEqual(reserved, [0])
+        self.trade.connect.assert_called_once_with("127.0.0.1", 4002, 93)
+        self.trade.market_data.assert_called_once_with(1)
+        (msg,) = self.messages
+        self.assertEqual(msg.contract.conId, 37)
+        self.assertEqual(msg.order.account, ACCOUNT)
+        self.assertEqual(msg.order.orderRef, "synthetic")
+        self.assertEqual(
+            (
+                msg.order.action,
+                msg.order.orderType,
+                msg.order.tif,
+                msg.order.totalQuantity,
+            ),
+            ("BUY", "LMT", "IOC", "3"),
+        )
+        self.assertEqual(Decimal(str(msg.order.lmtPrice)), Decimal("10.01"))
+
+    def test_paper_runner_with_pinned_sdk_and_restart(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / decision.STATE_DIRECTORY / decision.DATABASE_NAME
+            path.parent.mkdir(parents=True)
+            with closing(sqlite3.connect(path)) as source, source:
+                targets.initialize(source)
+                source.execute(
+                    "CREATE TABLE decision_checkpoint(id INTEGER PRIMARY KEY,replay_offset INTEGER)"
+                )
+                source.execute("INSERT INTO decision_checkpoint VALUES (1,7)")
+                source.execute(
+                    "INSERT INTO execution_targets VALUES (?,?,?,?,?,?,?)",
+                    (
+                        7,
+                        PLAN,
+                        SYMBOL,
+                        str(time.time_ns()),
+                        5,
+                        "10.00",
+                        str(time.time_ns()),
+                    ),
+                )
+            policy = root / "policy.json"
+            policy.write_text(
+                json.dumps(
+                    vars(execution.Limits(PLAN, {SYMBOL: 37}, 50, "1000", 100, 60))
+                )
+            )
+            for _ in range(2):
+                execution.run(root, policy, False)
+            self.assertEqual(len(self.messages), 1)
+            self.assertFalse((path.parent / "simulate.sqlite3").exists())
+            (book,) = path.parent.glob("paper-*.sqlite3")
+            with closing(sqlite3.connect(book)) as db:
+                self.assertEqual(
+                    db.execute(
+                        "SELECT previous,delta,status,filled FROM executions"
+                    ).fetchall(),
+                    [(2, 3, "Filled", 3)],
+                )
+
+    def test_reconciliation_requires_exact_identity(self):
+        self.completed.append(
+            (
+                SimpleNamespace(conId=37),
+                SimpleNamespace(
+                    account=ACCOUNT,
+                    orderRef="test",
+                    action="SELL",
+                    totalQuantity=Decimal(2),
+                    filledQuantity=Decimal(2),
+                ),
+                SimpleNamespace(status="Filled"),
+            )
+        )
+        with paper_gateway.Gateway(ACCOUNT) as gw:
+            self.assertEqual(gw.reconcile("test", 37, -2), ("Filled", 2))
+            with self.assertRaisesRegex(Halt, "order_mismatch"):
+                gw.reconcile("test", 37, 2)
+            with self.assertRaisesRegex(Halt, "order_unconfirmed"):
+                gw.reconcile("missing", 37, 2)
+
+    def test_empty_book_and_early_close_prevent_submission(self):
+        with paper_gateway.Gateway(ACCOUNT) as gw:
+            gw.positions()
+            reserve = Mock()
+            self.size = Decimal(0)
+            gw.quote(SYMBOL, 37, 3)
+            with self.assertRaisesRegex(Halt, "empty_quote"):
+                gw.submit("test", 37, 3, Decimal("10.01"), 2, reserve)
+            self.size = Decimal(20)
+            gw.quote(SYMBOL, 37, 3)
+            self.clock.now.return_value = datetime(2025, 11, 28, 13)
+            with self.assertRaisesRegex(Halt, "outside_regular_session"):
+                gw.submit("test", 37, 3, Decimal("10.01"), 2, reserve)
+            reserve.assert_not_called()
+        self.assertFalse(self.messages)
+
+    def test_unapproved_handshake(self):
+        self.session = ACCOUNT + "," + ACCOUNT[1:]
+        with self.assertRaisesRegex(Halt, "account_mismatch"):
+            with paper_gateway.Gateway(ACCOUNT):
+                self.fail("unexpected connection")
+        self.assertFalse(self.messages)
+
+    def test_existing_order_delayed_quote_and_wrong_contract(self):
+        self.open = True
+        with paper_gateway.Gateway(ACCOUNT) as gw:
+            with self.assertRaisesRegex(Halt, "open_orders"):
+                gw.check_open_orders()
+            self.con_id = 38
+            with self.assertRaisesRegex(Halt, "contract_mismatch"):
+                gw.quote(SYMBOL, 37, 3)
+            self.con_id = 37
+            self.kind = 3
+            with self.assertRaisesRegex(Halt, "non_realtime_quote"):
+                gw.quote(SYMBOL, 37, 3)
+        self.assertFalse(self.messages)
+
+    def test_stale_or_moved_quote_does_not_reserve_an_order(self):
+        with paper_gateway.Gateway(ACCOUNT) as gw:
+            gw.positions()
+            gw.quote(SYMBOL, 37, 3)
+            reserve = Mock()
+            with patch.object(
+                time, "monotonic_ns", return_value=time.monotonic_ns() + 4 * 10**9
+            ):
+                with self.assertRaisesRegex(Halt, "quote_changed"):
+                    gw.submit("synthetic", 37, 3, Decimal("10.01"), 2, reserve)
+            reserve.assert_not_called()
+        self.assertFalse(self.messages)
