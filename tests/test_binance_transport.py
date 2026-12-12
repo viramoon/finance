@@ -43,6 +43,7 @@ class BinanceTransportTests(unittest.IsolatedAsyncioTestCase):
     ):
         from nautilus_trader.core import nautilus_pyo3
 
+        client = nautilus_pyo3.HttpClient(header_keys=["retry-after"], timeout_secs=8)
         data = json.loads((FIXTURES / "depth.json").read_text())
         seen = []
 
@@ -79,14 +80,14 @@ class BinanceTransportTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.assertRaises(ExceptionGroup):
                 await transport.watch_stream(
-                    None,
+                    client,
                     transport.SPOT,
                     transport.SPOT.depth_stream,
                     ("BTCUSDT",),
                     emit,
                 )
         rest.assert_awaited_once_with(
-            None, f"{transport.SPOT.http}/depth", {"symbol": "BTCUSDT", "limit": 1000}
+            client, f"{transport.SPOT.http}/depth", {"symbol": "BTCUSDT", "limit": 1000}
         )
         self.assertEqual([item["type"] for item in seen], ["stream", "snapshot"])
         self.assertEqual(seen[0]["data"]["u"], 9_007_199_254_741_001)
@@ -138,6 +139,9 @@ class BinanceTransportTests(unittest.IsolatedAsyncioTestCase):
     async def test_nautilus_upgrade_http_403_and_451_are_classified_without_retry(self):
         from nautilus_trader.core import nautilus_pyo3
 
+        client = nautilus_pyo3.HttpClient(header_keys=["retry-after"], timeout_secs=8)
+        # The pinned native extension exports this enum without a Python stub.
+        backend = getattr(nautilus_pyo3, "TransportBackend")
         for code in (403, 451):
             with self.subTest(code=code):
                 error = nautilus_pyo3.WebSocketClientError(
@@ -149,7 +153,7 @@ class BinanceTransportTests(unittest.IsolatedAsyncioTestCase):
                 ):
                     with self.assertRaises(transport.FetchFailure) as caught:
                         await transport.watch_stream(
-                            None,
+                            client,
                             transport.SPOT,
                             transport.SPOT.depth_stream,
                             ("BTCUSDT",),
@@ -157,11 +161,10 @@ class BinanceTransportTests(unittest.IsolatedAsyncioTestCase):
                         )
                 self.assertEqual(caught.exception.status, code)
                 connect.assert_awaited_once()
+                assert connect.await_args is not None
                 config = connect.await_args.args[1]
                 self.assertEqual(config.reconnect_max_attempts, 0)
-                self.assertEqual(
-                    config.backend, nautilus_pyo3.TransportBackend.TUNGSTENITE
-                )
+                self.assertEqual(config.backend, backend.TUNGSTENITE)
 
     async def test_rest_refusal_forwards_status_and_retry_after(self):
         from nautilus_trader.core import nautilus_pyo3
