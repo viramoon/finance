@@ -2,14 +2,17 @@
 
 from contextlib import closing
 from dataclasses import replace
+import fcntl
 import json
 import os
 from pathlib import Path
 import signal
+import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -321,6 +324,176 @@ class WorkerLeaseTests(unittest.TestCase):
         self.assertEqual(
             self.db.execute("SELECT expires_at_ms FROM job_leases").fetchone(), (1_000,)
         )
+
+    def test_worker_takes_lifetime_lock_before_initializing_queue(self):
+        with (
+            (self.directory / "worker.lock").open("a+") as owner,
+            patch.object(worker, "open_queue", wraps=worker.open_queue) as opened,
+        ):
+            fcntl.flock(owner, fcntl.LOCK_EX)
+            with self.assertRaises(BlockingIOError):
+                worker.run_worker(self.root, 1, 1, 128)
+            opened.assert_not_called()
+
+    def test_queue_initialization_failure_releases_connection(self):
+        connection = sqlite3.connect(":memory:")
+        self.addCleanup(connection.close)
+        with (
+            patch.object(worker.sqlite3, "connect", return_value=connection),
+            patch.object(worker, "SCHEMA", self.directory / "absent.sql"),
+            self.assertRaises(FileNotFoundError),
+        ):
+            worker.open_queue(self.directory)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            connection.execute("SELECT 1")
+
+    def test_inherited_lock_after_rollback_defers_only_its_job(self):
+        self.insert_jobs(3)
+        with self.db:
+            self.db.execute("UPDATE jobs SET attempt=1 WHERE id=1")
+            self.db.execute("INSERT INTO job_leases VALUES (1, 99)")
+        with worker.open_guard(
+            worker.guard_path(self.directory, 1), create=True
+        ) as old:
+            fcntl.flock(old, fcntl.LOCK_EX)
+            for expected in (2, 3):
+                next_job = worker.claim(self.db, self.directory, 1)
+                assert next_job is not None
+                self.addCleanup(next_job.guard.close)
+                self.assertEqual(next_job.job_id, expected)
+            self.assertIsNone(worker.claim(self.db, self.directory, 1))
+            self.assertEqual(
+                self.db.execute(
+                    "SELECT status, attempt, expires_at_ms FROM jobs JOIN job_leases ON id=job_id WHERE id=1"
+                ).fetchone(),
+                ("queued", 1, 99),
+            )
+        resumed = worker.claim(self.db, self.directory, 1)
+        assert resumed is not None
+        self.addCleanup(resumed.guard.close)
+        self.assertEqual((resumed.job_id, resumed.attempt), (1, 2))
+        self.assertEqual(json.loads(resumed.request), {"id": 1})
+
+    def test_recovery_batches_directory_cleanup_and_preserves_other_attempts(self):
+        self.insert_jobs(32)
+        with self.db:
+            self.db.execute("UPDATE jobs SET attempt=1,status='running'")
+        for job_id in range(1, 33):
+            (self.directory / f"run-{job_id}-1-abandoned").mkdir()
+        stale = self.directory / "run-5-2-unrelated"
+        stale.mkdir()
+        guarded = self.directory / "run-7-1-abandoned"
+        with (
+            worker.open_guard(
+                worker.guard_path(self.directory, 7), create=True
+            ) as guard,
+            patch.object(os, "scandir", wraps=os.scandir) as scanned,
+        ):
+            fcntl.flock(guard, fcntl.LOCK_EX)
+            worker.recover(self.db, self.directory)
+            scans = sum(
+                call.args[0] == self.directory for call in scanned.call_args_list
+            )
+            self.assertLessEqual(scans, 2)
+        self.assertCountEqual(self.directory.glob("run-*"), [guarded, stale])
+        self.assertEqual(
+            self.db.execute("SELECT id FROM jobs WHERE status='running'").fetchall(),
+            [(7,)],
+        )
+        worker.recover(self.db, self.directory)
+        self.assertEqual(list(self.directory.glob("run-*")), [stale])
+
+    def test_reap_checks_all_running_attempts_in_one_read(self):
+        self.insert_jobs(16)
+        jobs = {}
+        for job_id in range(1, 17):
+            claim = worker.claim(self.db, self.directory, 10)
+            assert claim is not None
+            self.addCleanup(claim.guard.close)
+            jobs[job_id] = (
+                claim,
+                SimpleNamespace(
+                    process=SimpleNamespace(poll=lambda: None),
+                    deadline=time.monotonic() + 10,
+                ),
+            )
+        # A stale attempt must not inherit a later attempt's cancellation.
+        with self.db:
+            self.db.execute(
+                "UPDATE jobs SET status='failed',attempt=2,error=? WHERE id=4",
+                (worker.CANCELLED_ERROR,),
+            )
+        queries = []
+        self.db.set_trace_callback(queries.append)
+        try:
+            worker.reap(self.db, jobs)
+        finally:
+            self.db.set_trace_callback(None)
+        self.assertEqual(len(jobs), 16)
+        self.assertEqual(len(queries), 1)
+
+    def test_recovery_failure_rolls_back_lease_and_can_retry_cleanup(self):
+        self.insert_jobs(1)
+        claim = worker.claim(self.db, self.directory, 1)
+        assert claim is not None
+        claim.guard.close()
+        with self.db:
+            self.db.execute("UPDATE job_leases SET expires_at_ms=0")
+        scratch = self.directory / "run-1-1-interrupted"
+        scratch.mkdir()
+        with (
+            patch.object(worker.shutil, "rmtree", side_effect=PermissionError),
+            self.assertRaises(PermissionError),
+        ):
+            worker.recover(self.db, self.directory)
+        self.assertEqual(
+            self.db.execute(
+                "SELECT status,attempt,expires_at_ms FROM jobs JOIN job_leases ON job_id=id"
+            ).fetchall(),
+            [("running", 1, 0)],
+        )
+        worker.recover(self.db, self.directory)
+        self.assertFalse(scratch.exists())
+        self.assertEqual(
+            self.db.execute("SELECT status FROM jobs").fetchone(), ("queued",)
+        )
+
+    def test_unleased_cancelled_artifact_discovery_batches_by_id(self):
+        self.insert_jobs(257)
+        with self.db:
+            self.db.execute(
+                "UPDATE jobs SET status='failed',error=?,attempt=1",
+                (worker.CANCELLED_ERROR,),
+            )
+        for job_id in range(1, 258):
+            (self.directory / f"run-{job_id}-1-abandoned").mkdir()
+        queries = []
+        self.db.set_trace_callback(queries.append)
+        try:
+            candidates = worker.recovery_candidates(self.db, self.directory)
+        finally:
+            self.db.set_trace_callback(None)
+        self.assertEqual(candidates, set(range(1, 258)))
+        self.assertLessEqual(len(queries), 4)
+
+    def test_engine_failure_survives_missing_diagnostic_log(self):
+        failed = SimpleNamespace(result=self.directory / "result.json")
+        self.assertEqual(
+            worker.job_result(failed, 1), ("failed", None, "engine_failed", None)
+        )
+
+    def test_launch_failure_cleans_scratch_even_with_retained_exception(self):
+        self.insert_jobs(1)
+        claim = worker.claim(self.db, self.directory, 1)
+        assert claim is not None
+        self.addCleanup(claim.guard.close)
+        with patch.object(worker.subprocess, "Popen", side_effect=OSError("synthetic")):
+            try:
+                worker.launch(self.directory, claim, 1, 128)
+            except OSError:
+                self.assertEqual(list(self.directory.glob("run-*")), [])
+            else:
+                self.fail("launch should propagate the engine start failure")
 
     def prepare_engine(self, script=ENGINE):
         self.engine_root = self.root / "engine"

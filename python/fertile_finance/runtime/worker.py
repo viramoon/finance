@@ -1,10 +1,11 @@
 """Lease queued jobs across local workers and fence result commits by attempt."""
 
 import argparse
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 import fcntl
+from itertools import batched
 import json
 import os
 from pathlib import Path
@@ -36,9 +37,22 @@ def open_queue(directory: Path):
     db = sqlite3.connect(
         directory / "jobs.sqlite3", timeout=5, isolation_level="IMMEDIATE"
     )
-    db.execute("PRAGMA foreign_keys=ON")
-    db.executescript(SCHEMA.read_text())
+    try:
+        db.execute("PRAGMA foreign_keys=ON")
+        db.executescript(SCHEMA.read_text())
+    except BaseException:
+        db.close()
+        raise
     return db
+
+
+@contextmanager
+def worker_lock(directory):
+    # Exclude older workers and directory replacement before opening or
+    # migrating the queue. Current workers can share its lifetime lock.
+    with (directory / "worker.lock").open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        yield
 
 
 def clock_ms():
@@ -88,15 +102,38 @@ def recovery_candidates(db, directory):
                 artifact_jobs.setdefault(job_id, set()).add(None)
             if scratch_id and entry.is_dir(follow_symlinks=False):
                 artifact_jobs.setdefault(job_id, set()).add(int(attempt))
-    for job_id, attempts in artifact_jobs.items():
-        row = db.execute(
-            """SELECT attempt FROM jobs LEFT JOIN job_leases ON job_id=id
-               WHERE id=?1 AND status='failed' AND error=?2 AND job_id IS NULL""",
-            (job_id, CANCELLED_ERROR),
-        ).fetchone()
-        if row and (None in attempts or row[0] in attempts):
-            candidates.add(job_id)
+    for ids in batched(artifact_jobs, 128):
+        placeholders = ",".join("?" for _ in ids)
+        for job_id, attempt in db.execute(
+            f"""SELECT id,attempt FROM jobs LEFT JOIN job_leases ON job_id=id
+                WHERE id IN ({placeholders}) AND status='failed' AND error=?
+                AND job_id IS NULL""",
+            (*ids, CANCELLED_ERROR),
+        ):
+            attempts = artifact_jobs[job_id]
+            if None in attempts or attempt in attempts:
+                candidates.add(job_id)
     return candidates
+
+
+def remove_abandoned_runs(directory, attempts):
+    if not attempts:
+        return
+    # Scan after checking the guards. An engine could still have created its
+    # run directory during discovery. BEGIN IMMEDIATE prevents a new claim.
+    paths = []
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            match = _EXECUTION_ARTIFACT.fullmatch(entry.name)
+            if not match or match[2] is None:
+                continue
+            _, job_id, attempt = match.groups()
+            if attempts.get(int(job_id)) == int(attempt) and entry.is_dir(
+                follow_symlinks=False
+            ):
+                paths.append(entry.path)
+    for path in paths:
+        shutil.rmtree(path)
 
 
 def recover(db, directory):
@@ -108,6 +145,7 @@ def recover(db, directory):
     with db:
         db.execute("BEGIN IMMEDIATE")
         now = clock_ms()
+        abandoned = {}
         for job_id in sorted(candidates):
             row = db.execute(
                 """SELECT attempt, status FROM jobs LEFT JOIN job_leases ON job_id=id
@@ -130,9 +168,7 @@ def recover(db, directory):
                     except BlockingIOError:
                         # A paused worker or surviving execution process can still run.
                         continue
-                for scratch in directory.glob(f"run-{job_id}-{attempt}-*"):
-                    if scratch.is_dir() and not scratch.is_symlink():
-                        shutil.rmtree(scratch)
+                abandoned[job_id] = attempt
                 path.unlink(missing_ok=True)
                 if status == "running":
                     db.execute(
@@ -142,6 +178,7 @@ def recover(db, directory):
                         (job_id,),
                     )
                 db.execute("DELETE FROM job_leases WHERE job_id=?", (job_id,))
+        remove_abandoned_runs(directory, abandoned)
 
 
 @dataclass
@@ -153,25 +190,34 @@ class Claim:
 
 
 def claim(db, directory, lease_seconds):
-    queued = (
-        "SELECT id,request,attempt FROM jobs WHERE status='queued' ORDER BY id LIMIT 1"
-    )
-    if db.execute(queued).fetchone() is None:
+    if (
+        db.execute("SELECT 1 FROM jobs WHERE status='queued' LIMIT 1").fetchone()
+        is None
+    ):
         return None
     guard = None
     try:
         with db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute(queued).fetchone()
-            if row is None:
-                return None
-            job_id, request, previous_attempt = row
-            guard = open_guard(guard_path(directory, job_id), create=True)
-            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            db.execute(
-                "UPDATE jobs SET status='running', attempt=attempt+1 WHERE id=?",
+            with closing(
+                db.execute("SELECT id FROM jobs WHERE status='queued' ORDER BY id")
+            ) as queued:
+                for (job_id,) in queued:
+                    guard = open_guard(guard_path(directory, job_id), create=True)
+                    try:
+                        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        # A child surviving rollback can still hold this lock.
+                        guard.close()
+                        continue
+                    break
+                else:
+                    return None
+            request, attempt = db.execute(
+                """UPDATE jobs SET status='running', attempt=attempt+1 WHERE id=?
+                   RETURNING request, attempt""",
                 (job_id,),
-            )
+            ).fetchone()
             db.execute(
                 # An older worker can requeue a job after rollback while
                 # leaving the previous lease row. The queued state and guard
@@ -184,7 +230,7 @@ def claim(db, directory, lease_seconds):
         if guard is not None:
             guard.close()
         raise
-    return Claim(job_id, request, previous_attempt + 1, guard)
+    return Claim(job_id, request, attempt, guard)
 
 
 def renew(db, claims, lease_seconds):
@@ -220,6 +266,14 @@ def launch(root, claim, timeout, memory_mb):
     scratch = tempfile.TemporaryDirectory(
         dir=root, prefix=f"run-{claim.job_id}-{claim.attempt}-"
     )
+    try:
+        return launch_engine(scratch, claim, timeout, memory_mb)
+    except BaseException:
+        scratch.cleanup()
+        raise
+
+
+def launch_engine(scratch, claim, timeout, memory_mb):
     work = Path(scratch.name)
     (work / "request.json").write_text(claim.request)
     result = work / "result.json"
@@ -391,9 +445,30 @@ def kill_job(process):
     process.wait()
 
 
+def cancelled_attempts(db, jobs):
+    # At most 16 local attempts per worker.
+    placeholders = ",".join("?" for _ in jobs)
+    return set(
+        db.execute(
+            f"""SELECT id,attempt FROM jobs WHERE id IN ({placeholders})
+                AND status='failed' AND error=?""",
+            (*jobs, CANCELLED_ERROR),
+        )
+    )
+
+
 def reap(db, jobs):
+    if not jobs:
+        return
+    # Keep the indexed point lookup for the default single job. A later
+    # cancellation still wins the conditional update in finish().
+    cancellations = cancelled_attempts(db, jobs) if len(jobs) > 1 else None
     for job_id, (row, job) in list(jobs.items()):
-        was_cancelled = cancelled(db, row)
+        was_cancelled = (
+            cancelled(db, row)
+            if cancellations is None
+            else (job_id, row.attempt) in cancellations
+        )
         code = job.process.poll()
         if not was_cancelled and code is None and time.monotonic() < job.deadline:
             continue
@@ -461,9 +536,17 @@ def job_result(job, code):
         # The job reads only local market data and configuration. Forward
         # its final diagnostic lines rather than accumulating unbounded logs.
         log = job.result.parent / "execution.log"
-        with log.open("rb") as file:
-            file.seek(max(0, log.stat().st_size - 2048))
-            print(file.read().decode(errors="replace"), file=sys.stderr, flush=True)
+        try:
+            with log.open("rb") as file:
+                size = file.seek(0, os.SEEK_END)
+                file.seek(max(0, size - 2048))
+                print(
+                    file.read(2048).decode(errors="replace"),
+                    file=sys.stderr,
+                    flush=True,
+                )
+        except OSError as exc:
+            print(f"engine diagnostics unavailable: {exc}", file=sys.stderr, flush=True)
         return "failed", None, "engine_failed", None
     try:
         result = json.loads(job.result.read_text())
@@ -511,13 +594,7 @@ def run_worker(
     directory = root / "finance-state/backtests"
     (root / "finance-state").mkdir(exist_ok=True)
     directory.mkdir(exist_ok=True)
-    with (
-        (directory / "worker.lock").open("a+") as lock,
-        closing(open_queue(directory)) as db,
-    ):
-        # Current workers share this lock. A previous-version worker takes it
-        # exclusively and would otherwise reclaim every running job it sees.
-        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    with worker_lock(directory), closing(open_queue(directory)) as db:
         recover(db, directory)
         jobs = {}
         stopping = False
