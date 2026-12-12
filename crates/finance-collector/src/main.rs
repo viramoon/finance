@@ -109,7 +109,7 @@ impl Collector<'_> {
                 from = to;
             }
         }
-        self.health.live.write().expect("progress lock").phase = "live";
+        self.health.go_live();
         let mut timer = interval(Duration::from_millis(self.cfg.flush_ms.into()));
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut bars = Vec::new();
@@ -130,7 +130,7 @@ impl Collector<'_> {
                         }
                         Ok(None)=>{exhausted=true;flush(&mut self.store,&mut bars,&self.health).await?;}
                         Err(e)=>{
-                            self.health.live.write().expect("progress lock").phase="recovering";
+                            self.health.live.write().expect("progress lock").recovering();
                             flush(&mut self.store,&mut bars,&self.health).await?;
                             return Err(e);
                         }
@@ -142,7 +142,11 @@ impl Collector<'_> {
     }
     async fn run(mut self, mut stop: watch::Receiver<bool>) -> Result<()> {
         while !*stop.borrow() {
-            self.health.live.write().expect("progress lock").phase = "recovering";
+            self.health
+                .live
+                .write()
+                .expect("progress lock")
+                .recovering();
             if let Err(e) = self.session(&mut stop).await {
                 if matches!(
                     e.downcast_ref::<finance_ib::Error>(),
@@ -155,7 +159,7 @@ impl Collector<'_> {
                 self.store.check_process()?;
                 let mut progress = self.health.live.write().expect("progress lock");
                 progress.source.connected = false;
-                progress.phase = "recovering";
+                progress.recovering();
             }
             if !*stop.borrow() {
                 tokio::select! {_=stop.changed()=>{},_=tokio::time::sleep(Duration::from_secs(1))=>{}}
@@ -201,7 +205,9 @@ async fn main() -> Result<()> {
             marks: store.marks.clone(),
             writable: false,
             buffered: 0,
+            heartbeat: Default::default(),
         })),
+        publish_now: Default::default(),
     };
     let app = Router::new()
         .route(
@@ -230,12 +236,16 @@ async fn main() -> Result<()> {
         loop {
             tokio::select! {
                 _=heartbeat_stop.changed()=>break,
-                _=timer.tick()=>{
-                    let writable=tempfile::NamedTempFile::new_in(&catalog).is_ok();
-                    heartbeat_state.live.write().expect("progress lock").writable=writable;
-                    atomic_json(&heartbeat_path,&heartbeat_state.report())?;
-                }
+                _=timer.tick()=>{},
+                _=heartbeat_state.publish_now.notified()=>timer.reset(),
             }
+            let writable = tempfile::NamedTempFile::new_in(&catalog).is_ok();
+            heartbeat_state
+                .live
+                .write()
+                .expect("progress lock")
+                .writable = writable;
+            heartbeat_state.publish(&heartbeat_path)?;
         }
         Ok::<_, anyhow::Error>(())
     });
@@ -261,7 +271,7 @@ async fn main() -> Result<()> {
         .context("collector shutdown timed out")??;
     health.live.write().expect("progress lock").phase = "stopped";
     heartbeat.await??;
-    atomic_json(&status_file, &health.report())?;
+    health.publish(&status_file)?;
     server.await??;
     Ok(())
 }
