@@ -16,7 +16,7 @@ F1 闭合 bar 回放 / 配置策略会话快照 → finance-decision → 共享�
 
 collector、finance-projector、回测 worker、finance-decision 和 finance-api 可独立运行，示例回测是批任务。F1 数据源适配器由后续 issue 接入。交易节点及其实时状态由后续 issue 实现。交易设计要求查询故障时主循环独立运行，采集停止时触发行情陈旧保护，并在交易侧落实下单幂等和风控。
 
-回测 worker 通过本地作业队列租约横向扩展。实时决策从持久断点重启，与 `SmaCrossover` 和 `StrategyBundle` 回测共用对应的闭合行情求值器。配置策略的会话输入包含点时成分及只读组合快照。模拟执行留在回测进程。输入与数据目录见 [实时决策接口](decision-process.md)。
+回测 worker 通过本地作业队列租约横向扩展。实时决策从持久断点重启，与 `SmaCrossover` 和 `StrategyBundle` 回测共用对应的闭合行情求值器。配置策略的会话输入包含点时成分及只读组合快照。回测继续使用原有成交模型。独立的 [finance-execute](target-execution.md) 可按已提交目标进行内部仓位模拟，或连接专用 IBKR Paper 账户。输入与数据目录见 [实时决策接口](decision-process.md)。
 
 IBKR 行情默认用 paper。live 只允许通过经单账户白名单校验的只读 Gateway 接入。迁移时 IB Gateway 和实时数据可搬到稳定服务器，研究回测留云电脑。部署环境与运行模式独立。[fertile ADR-001](https://github.com/viramoon/fertile/blob/main/docs/adr/ADR-001-cloud-box-network-constraints.md) · [配置](../config/README.md)
 

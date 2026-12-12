@@ -49,6 +49,7 @@ fertile 以 git submodule 引入 finance、web、frontend，agent 单独维护�
 - [期权流观察与历史核验](option-flow.md)
 - [StrategyBundle v1 配置与编译](strategy-bundle.md)
 - [实时决策进程与共享求值](decision-process.md)
+- [目标仓位模拟与 IBKR Paper 执行](target-execution.md)
 - [离线因子评价与研究登记](factor-research.md)
 - [跨市场、期权与流动性指标](market-context-metrics.md)
 - [技术栈决策](adr/ADR-0001-tech-stack.md)
@@ -64,3 +65,4 @@ fertile 以 git submodule 引入 finance、web、frontend，agent 单独维护�
 - [Yahoo 拆股归一化日线准入](adr/ADR-0004-yahoo-split-normalized-research.md)
 - [永续上下文流版本](adr/ADR-0034-hyperliquid-context-stream.md)
 - [回测现金与保证金账户](adr/ADR-0095-backtest-margin-accounts.md)
+- [决策目标与 Paper 执行隔离](adr/ADR-0107-paper-execution.md)

@@ -2,7 +2,7 @@
 
 fertile 的主项目与 submodule，基于 NautilusTrader 的交易与数据系统。负责策略、做市商数据 adapter、配置、trader / collector / projector / backtest / api 入口、运维和研究；以源码 submodule 引入上游，不自研交易核心。
 
-本仓库按 [issue #1 方案 v2](https://github.com/viramoon/finance/issues/1#issuecomment-6834604073) 初始化。当前提供 [Nautilus 源码构建](docs/build.md)、上游离线回测批任务、[配置策略回测](docs/backtest-jobs.md#配置策略作业)、[行情与回测 HTTP API](docs/api.md) 及 [只读实时决策](docs/decision-process.md)。交易服务仍属后续规划。开发从 [AGENTS.md](AGENTS.md) 开始。
+本仓库按 [issue #1 方案 v2](https://github.com/viramoon/finance/issues/1#issuecomment-6834604073) 初始化。当前提供 [Nautilus 源码构建](docs/build.md)、上游离线回测批任务、[配置策略回测](docs/backtest-jobs.md#配置策略作业)、[行情与回测 HTTP API](docs/api.md) 及 [只读实时决策](docs/decision-process.md)。可选用独立的[内部模拟与 IBKR Paper 执行入口](docs/target-execution.md)。开发从 [AGENTS.md](AGENTS.md) 开始。
 
 `finance-ib` 提供 IBKR 只读的美股及 OPRA 顶档订阅接口，以及需显式启用的私有权限探针。`IB_ACCOUNT_MODE` 默认 `paper`，`live` 必须配置单账户 `IB_ALLOWED_ACCOUNT`，并使用启用 `ReadOnlyApi=yes` 的 Gateway。真实账户各产品权限仍待验收。[IBKR 接入](docs/integrations/ib.md)
 

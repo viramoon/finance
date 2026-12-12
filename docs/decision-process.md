@@ -49,6 +49,8 @@ SMA CPU 求值器用两个有限窗口比较收盘均线，窗口和以 27 位�
 
 ## 本机输出
 
+`execution_targets` 与原有目标和断点在同一事务中提交，按断点和标的保存计划哈希、信号和可用时间、净股数和参考收盘价。仅写入升级后新提交的目标。决策进程自身不会发单。可另行启动[内部模拟或 IBKR Paper 执行](target-execution.md)。
+
 `$FERTILE_DATA_ROOT/finance-state/decisions/decisions.sqlite3` 中的 `decisions` 表记录 SMA 目标、计划哈希、源、产品、频道、标的、`license`、F1 `epoch`、`seq` 与 `cursor`，以及 `exchange_ts`、`first_available_ts`、`decision_ts` 和 `target_shares`。时钟与流位置使用十进制字符串，目标为精确整股的十进制字符串。`decision_ts` 为截至该 bar 的收盘和首次可用时间的最大值。
 
 `bundle_decisions` 保存配置策略的 `replay_offset`、`plan_sha256`、`session`、`signal_ts`、`recipe`、`instrument_id`、`target_shares` 和 `reason`。计划哈希覆盖完整编译计划的规范 JSON。目标股数与纳秒时钟为十进制字符串，`reason` 可为空。按 `replay_offset`、`recipe`、`instrument_id` 查询可得到稳定顺序。

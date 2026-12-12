@@ -288,6 +288,8 @@ curl -sS http://127.0.0.1:8081/api/v1/market/status
 
 ### 实时决策与并行回测
 
+如需执行已生成的目标，先按下文启动决策进程，再使用同一数据根运行 `scripts/finance-execute` 做内部模拟。专用 Paper Gateway、限额配置和对账步骤见[目标仓位执行](docs/target-execution.md)。
+
 多个 `scripts/finance-backtest-worker` 实例可共用同一宿主本地盘上的 `FERTILE_DATA_ROOT`。升级前让旧 worker 完成在途作业并停止，再启动新 worker。每个实例单独配置并发和资源限制。作业租约默认 15 秒，实例用 `FINANCE_WORKER_LEASE_SECONDS` 或 `--lease-seconds` 设置续租周期的基准。配置作业的指标子进程也持有执行锁。租约过期后，恢复仍须等旧作业的执行进程释放该锁。迁移、超时和重复执行防护见 [作业手册](docs/backtest-jobs.md#worker-运行与恢复)。
 
 使用 `finance-strategy` 编译单标的计划，并为 `finance-decision` 指定已有的绝对数据根和获准计算与留存的 F1 回放文件。以下 `TEST.XNYS` 为合成标的，回放需由输入方准备。

@@ -1,6 +1,6 @@
 # IB Gateway 只读接入
 
-finance-ib 使用 Rust ibapi 3.2.0 的本地源码补丁，保留 Nautilus 锁定的 SDK 版本。独立 Rust 采集进程直接使用连接和恢复钩子。Nautilus 负责回测和 Parquet catalog。IBKR 连接层提供账户清单验证、Gateway 配置读取、server time 和行情读取。服务只有只读 IBKR 接口。[SDK 补丁](../adr/ADR-0038-ibapi-market-data.md)
+finance-ib 使用 Rust ibapi 3.2.0 的本地源码补丁，保留 Nautilus 锁定的 SDK 版本。独立 Rust 采集进程直接使用连接和恢复钩子。Nautilus 负责回测和 Parquet catalog。IBKR 连接层提供账户清单验证、Gateway 配置读取、server time 和行情读取。finance-ib 只提供只读 IBKR 接口。[Paper 执行器](../target-execution.md) 使用隔离的 Gateway 和独立客户端。[SDK 补丁](../adr/ADR-0038-ibapi-market-data.md)
 
 ## 模式与账户校验
 
