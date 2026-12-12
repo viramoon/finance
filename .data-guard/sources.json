@@ -8,10 +8,10 @@
       "source": "手工设计的三根闭合 bar，覆盖十进制精度和循环回放。"
     },
     "crates/finance-api/tests/jobs.rs": {
-      "sha256": "195c2a89800a916d62138ae270eea8a541d41417d8107ebad9428fc42abf75ab",
+      "sha256": "8d1c47d21972347371ad47f2e93978d561953fdd095dbc91edf8bbac2ba44fd4",
       "generator": "crates/finance-api/tests/support/backtest_list_fixture.rs",
       "seed": "fixed",
-      "source": "运行 cargo test --locked --offline -p finance-api --test jobs legacy_visibility，以固定请求、时间和连续整数 ID 在临时 SQLite 队列中写入合成作业。覆盖旧库升级、10,000 条私有作业、int64 边界及分页。"
+      "source": "运行 cargo test --locked --offline -p finance-api --test jobs legacy_visibility，以固定请求、时间和连续整数 ID 在临时 SQLite 队列中写入合成作业。覆盖旧库升级、10,000 条私有作业、int64 边界及分页。 追加的 queue_ 测试沿用固定请求和临时 SQLite，模拟缺列升级与并发写入。"
     },
     "crates/finance-api/tests/market_read.rs": {
       "sha256": "25756ddf4d26d06c7ac742205b04d973d7f6331b80550b97f77a9bc97bc516b1",

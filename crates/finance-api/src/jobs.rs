@@ -3,7 +3,7 @@
 use crate::{
     ApiError, AppState, BacktestSummary, ErrorBody,
     backtest_review::{REVIEW_SCHEMA_VERSION, ReviewSchema},
-    bundle_jobs::{self, BundleAdmission, BundleRequestView, BundleSubmission, QueuedBundle},
+    bundle_jobs::{self, BundleRequestView, BundleSubmission, QueuedBundle},
     error, read_store, research,
     strategy_bundle::legacy_sma_parameters_valid,
 };
@@ -21,6 +21,8 @@ use std::path::Path as FsPath;
 use utoipa::ToSchema;
 
 pub(crate) const QUEUE_PATH: &str = "finance-state/backtests/jobs.sqlite3";
+const SCHEMA_READY: &str = include_str!("../../../sql/backtest-queue-ready.sql");
+const SCHEMA: &str = include_str!("../../../sql/backtest-queue.sql");
 const CANCELLED_ERROR: &str = "job_cancelled";
 const CAPACITY: i64 = 128;
 const LEGACY_REQUEST_BYTES: usize = 8192;
@@ -254,13 +256,48 @@ pub(super) async fn db<T: Send + 'static>(
     tokio::task::spawn_blocking(move || {
         let mut conn = read_store::open_queue(&state.data_root, FsPath::new(QUEUE_PATH))
             .map_err(storage_error)?;
-        conn.execute_batch(include_str!("../../../sql/backtest-queue.sql"))
-            .map_err(storage_error)?;
+        if !conn
+            .query_row(SCHEMA_READY, [], |row| row.get::<_, bool>(0))
+            .map_err(storage_error)?
+        {
+            conn.execute_batch(SCHEMA).map_err(storage_error)?;
+        }
         op(&mut conn)
     })
     .await
     .map_err(storage_error)?
 }
+fn existing_job(conn: &Connection, key: &str) -> Result<Option<(i64, String)>, ApiError> {
+    conn.query_row("SELECT id,request FROM jobs WHERE idem=?1", [key], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })
+    .optional()
+    .map_err(storage_error)
+}
+
+fn retry_job(
+    conn: &Connection,
+    root: &FsPath,
+    request: SubmitRequest,
+    (id, stored): (i64, String),
+) -> Result<i64, ApiError> {
+    match request {
+        SubmitRequest::Legacy(req) => {
+            if serde_json::to_string(&req).map_err(storage_error)? != stored {
+                return Err(key_conflict());
+            }
+        }
+        SubmitRequest::Bundle(req) => {
+            let parsed: QueuedRequest = serde_json::from_str(&stored).map_err(storage_error)?;
+            let QueuedRequest::Bundle(previous) = parsed else {
+                return Err(key_conflict());
+            };
+            bundle_jobs::check_retry(conn, root, req, &previous)?;
+        }
+    }
+    Ok(id)
+}
+
 #[utoipa::path(post, path = "/api/v1/backtests", params(("Idempotency-Key" = String, Header, description="Stable submission key, 1–128 visible ASCII characters")), request_body = SubmitRequest, responses(
     (status=202,body=Accepted),(status=404,body=ErrorBody),(status=409,body=ErrorBody),(status=422,body=ErrorBody),(status=429,body=ErrorBody),(status=500,body=ErrorBody)))]
 pub async fn submit(
@@ -293,25 +330,22 @@ pub async fn submit(
     let research_root = state.research_root.clone();
     let data_root = state.data_root.clone();
     let id = db(state, move |conn| {
+        // Job identities, accepted requests and registered versions are immutable.
+        // Retrying a committed request must not contend with a worker for a write lock.
+        if let Some(existing) = existing_job(conn, &key)? {
+            return retry_job(conn, &data_root, request, existing);
+        }
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage_error)?;
-        let existing: Option<(i64, String)> = tx
-            .query_row("SELECT id,request FROM jobs WHERE idem=?1", [&key], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
-            .optional()
-            .map_err(storage_error)?;
+        // A concurrent submitter may have committed between the read and BEGIN.
+        if let Some(existing) = existing_job(&tx, &key)? {
+            tx.rollback().map_err(storage_error)?;
+            return retry_job(conn, &data_root, request, existing);
+        }
         let request = match request {
             SubmitRequest::Legacy(req) => {
                 let request = serde_json::to_string(&req).map_err(storage_error)?;
-                if let Some((id, stored)) = existing {
-                    return if stored == request {
-                        Ok(id)
-                    } else {
-                        Err(key_conflict())
-                    };
-                }
                 if req.strategy == "SmaCrossover" {
                     let dataset = research::dataset(&research_root, &req.instrument)?;
                     if !dataset.is_some_and(|d| {
@@ -329,22 +363,8 @@ pub async fn submit(
                 request
             }
             SubmitRequest::Bundle(req) => {
-                let previous = if let Some((_, stored)) = &existing {
-                    let parsed: QueuedRequest =
-                        serde_json::from_str(stored).map_err(storage_error)?;
-                    match parsed {
-                        QueuedRequest::Legacy(_) => return Err(key_conflict()),
-                        QueuedRequest::Bundle(bundle) => Some(bundle),
-                    }
-                } else {
-                    None
-                };
-                match bundle_jobs::admit(&tx, &data_root, req, previous.as_ref(), check_capacity)? {
-                    BundleAdmission::Retry => return Ok(existing.expect("existing job").0),
-                    BundleAdmission::New(queued) => {
-                        serde_json::to_string(&queued).map_err(storage_error)?
-                    }
-                }
+                let queued = bundle_jobs::admit(&tx, &data_root, req, check_capacity)?;
+                serde_json::to_string(&queued).map_err(storage_error)?
             }
         };
         tx.execute(
@@ -630,6 +650,39 @@ pub async fn list(
 mod tests {
     use super::*;
     use rusqlite::StatementStatus;
+
+    #[test]
+    fn queue_probe_requires_each_explicit_table_and_index() {
+        let db = Connection::open_in_memory().unwrap();
+        let ready = || {
+            db.query_row(SCHEMA_READY, [], |row| row.get::<_, bool>(0))
+                .unwrap()
+        };
+        assert!(!ready());
+        db.execute_batch(SCHEMA).unwrap();
+        db.execute_batch("CREATE TABLE unrelated(id INTEGER)")
+            .unwrap();
+        assert!(ready());
+        let objects = db
+            .prepare(
+                "SELECT type, name FROM sqlite_schema
+             WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' AND name != 'unrelated'
+             ORDER BY type, name",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        for (kind, name) in objects {
+            db.execute_batch(&format!("DROP {kind} {name}")).unwrap();
+            assert!(!ready(), "missing {kind} {name} must trigger migration");
+            db.execute_batch(SCHEMA).unwrap();
+            assert!(ready(), "failed to restore {kind} {name}");
+        }
+    }
 
     #[test]
     fn legacy_list_seeks_and_bounds_sqlite_work() {

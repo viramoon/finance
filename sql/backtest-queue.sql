@@ -1,3 +1,8 @@
+-- Both the API and worker run this file on a fresh connection. Commit the
+-- entire additive upgrade at once. Any error closes the connection and
+-- rolls back all objects. Keep backtest-queue-ready.sql in sync.
+BEGIN IMMEDIATE;
+
 CREATE TABLE IF NOT EXISTS jobs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   idem TEXT UNIQUE NOT NULL,
@@ -61,3 +66,5 @@ CREATE TABLE IF NOT EXISTS backtest_review_bars (
   detail TEXT NOT NULL,
   PRIMARY KEY (job_id,instrument_id,session)
 ) STRICT, WITHOUT ROWID;
+
+COMMIT;

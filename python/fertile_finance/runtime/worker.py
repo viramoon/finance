@@ -25,6 +25,7 @@ from .backtest_review import REVIEW_SCHEMA
 
 REPO = Path(__file__).resolve().parents[3]
 SCHEMA = REPO / "sql/backtest-queue.sql"
+SCHEMA_READY = REPO / "sql/backtest-queue-ready.sql"
 DEFAULT_LEASE_SECONDS = 15
 CANCELLED_ERROR = "job_cancelled"
 _EXECUTION_ARTIFACT = re.compile(
@@ -39,7 +40,8 @@ def open_queue(directory: Path):
     )
     try:
         db.execute("PRAGMA foreign_keys=ON")
-        db.executescript(SCHEMA.read_text())
+        if not db.execute(SCHEMA_READY.read_text()).fetchone()[0]:
+            db.executescript(SCHEMA.read_text())
     except BaseException:
         db.close()
         raise

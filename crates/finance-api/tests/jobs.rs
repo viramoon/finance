@@ -38,6 +38,54 @@ async fn request(
 }
 
 #[tokio::test]
+async fn queue_upgrade_rolls_back_earlier_objects_on_failure() {
+    let root = tempfile::tempdir().unwrap();
+    let queue = root.path().join("finance-state/backtests");
+    std::fs::create_dir_all(&queue).unwrap();
+    let db = rusqlite::Connection::open(queue.join("jobs.sqlite3")).unwrap();
+    // This interrupted import can support the status index but not the legacy one.
+    db.execute_batch("CREATE TABLE jobs(id INTEGER PRIMARY KEY, status TEXT);")
+        .unwrap();
+    assert_eq!(
+        request(&root, "GET", "/api/v1/backtests", "", "").await.0,
+        500
+    );
+    let names = || {
+        db.prepare("SELECT name FROM sqlite_schema ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert_eq!(names(), ["jobs"]);
+    db.execute_batch("DROP TABLE jobs;").unwrap();
+    assert_eq!(
+        request(&root, "POST", "/api/v1/backtests", "first", BODY)
+            .await
+            .0,
+        202
+    );
+    assert!(names().iter().any(|name| name == "jobs_legacy_id"));
+}
+
+#[tokio::test]
+async fn queue_retry_and_conflict_do_not_require_a_writer() {
+    let root = tempfile::tempdir().unwrap();
+    let path = "/api/v1/backtests";
+    let first = request(&root, "POST", path, "same", BODY).await;
+    assert_eq!(first.0, 202);
+    let db = rusqlite::Connection::open(root.path().join("finance-state/backtests/jobs.sqlite3"))
+        .unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert_eq!(request(&root, "POST", path, "same", BODY).await, first);
+    let conflict = request(&root, "POST", path, "same", &BODY.replace("23:02", "23:03")).await;
+    assert_eq!(conflict.0, 409);
+    assert_eq!(conflict.1["error"]["code"], "key_conflict");
+    db.execute_batch("ROLLBACK").unwrap();
+}
+
+#[tokio::test]
 async fn legacy_visibility_migrates_existing_queue_and_preserves_unfiltered_pages() {
     let root = tempfile::tempdir().unwrap();
     let path = "/api/v1/backtests";
