@@ -3,7 +3,7 @@
 import argparse
 from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass
-from decimal import Decimal, localcontext
+from decimal import localcontext
 import fcntl
 import hashlib
 import json
@@ -15,16 +15,16 @@ import sqlite3
 import sys
 import time
 
+from ..core.market_protocol import DecimalText, ProtocolError
 from ..domain.strategy_evaluation import _unique_object
 from .execution_checks import Halt, require
 
 
 def money(text):
-    require(
-        isinstance(text, str) and re.fullmatch(r"[0-9]{1,18}(?:\.[0-9]{1,27})?", text),
-        "invalid_price",
-    )
-    amount = Decimal(text)
+    try:
+        amount = DecimalText(text).decimal
+    except ProtocolError:
+        raise Halt("invalid_price") from None
     require(amount > 0, "invalid_price")
     return amount
 
@@ -161,9 +161,10 @@ def checkpoint(source):
 
 def batch(source, offset):
     return [
-        Target(*row)
-        for row in source.execute(
-            "SELECT * FROM execution_targets WHERE replay_offset=? ORDER BY instrument_id",
+        Target(offset, plan, instrument, stamp, int(shares), price, available)
+        for plan, instrument, stamp, shares, price, available in source.execute(
+            """SELECT plan_sha256, instrument_id, signal_ns, shares, reference, available_ns
+               FROM execution_targets WHERE replay_offset=? ORDER BY instrument_id""",
             (offset,),
         )
     ]
@@ -190,6 +191,9 @@ def simulate(source, db):
                 require(not row or row[1] == t.plan, "plan_changed")
                 previous = row[0] if row else 0
                 amount = abs(t.shares - previous)
+                # The execution ledger uses signed SQLite integers. An extreme
+                # target must never prevent the decision process committing.
+                require(max(abs(t.shares), amount) < 2**63, "unsupported_quantity")
                 journal(
                     db,
                     t,

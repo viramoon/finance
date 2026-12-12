@@ -12,7 +12,7 @@ def initialize(db: sqlite3.Connection) -> None:
             plan_sha256 TEXT NOT NULL,
             instrument_id TEXT NOT NULL,
             signal_ns TEXT NOT NULL,
-            shares INTEGER NOT NULL,
+            shares TEXT NOT NULL,
             reference TEXT,
             available_ns TEXT NOT NULL,
             PRIMARY KEY (replay_offset, instrument_id)
@@ -51,7 +51,7 @@ def record(db, offset, plan, frame, decision, *, sma_available=None):
                 plan,
                 symbol,
                 str(stamp),
-                qty,
+                str(qty),
                 price(symbol),
                 str(sma_available if sma_available is not None else stamp),
             )

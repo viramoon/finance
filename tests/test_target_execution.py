@@ -188,6 +188,28 @@ class ExecutionTests(unittest.TestCase):
             [execution.Target(1, PLAN, SYMBOL, "10", 0, "10.005", "10")],
         )
 
+    def test_large_decisions_remain_exact_even_when_execution_refuses_them(self):
+        price = "1234567890123456789012345678"
+        self.assertEqual(execution.money(price), Decimal(price))
+        frame = SimpleNamespace(
+            ts_event=time.time_ns(),
+            bars={
+                SYMBOL: SimpleNamespace(
+                    close=SimpleNamespace(as_decimal=lambda: Decimal(price))
+                )
+            },
+        )
+        signal = SimpleNamespace(targets={(SYMBOL, "a"): 2**63, (SYMBOL, "b"): 1})
+        targets.record(self.source, 1, PLAN, frame, signal)
+        (target,) = execution.batch(self.source, 1)
+        self.assertEqual(target.shares, 2**63 + 1)
+        self.assertEqual(target.reference, price)
+        with self.assertRaisesRegex(Halt, "unsupported_quantity"):
+            execution.simulate(self.source, self.db)
+        with self.assertRaisesRegex(Halt, "position_limit"):
+            self.execute()
+        self.broker.submit.assert_not_called()
+
     def test_paper_applies_only_latest_delta_once_and_keeps_an_independent_book(self):
         self.add(20)
         self.add(5, 2)
