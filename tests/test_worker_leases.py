@@ -210,6 +210,52 @@ class WorkerLeaseTests(unittest.TestCase):
             self.addCleanup(second.guard.close)
             self.assertEqual(second.attempt, 2)
 
+    def test_indicator_transport_starts_without_catalog_or_native_dependencies(self):
+        # An engine must be able to transfer its lease to the pipe helper
+        # independently of initializing the data catalog and exchange calendar.
+        source = Path(worker.__file__).resolve().parents[2]
+        subprocess.run(
+            [
+                sys.executable,
+                "-ISB",
+                "-c",
+                """
+import os
+import sys
+sys.path.insert(0, sys.argv[1])
+from fertile_finance.strategy_indicators import RustIndicatorEvaluator
+os.environ['FINANCE_STRATEGY_BIN'] = 'relative'
+try:
+    RustIndicatorEvaluator()._request({'action': 'start'})
+except ValueError as error:
+    assert error.code == 'indicator_backend_unavailable'
+else:
+    raise AssertionError('invalid helper path was accepted')
+""",
+                str(source),
+            ],
+            check=True,
+        )
+
+    def test_indicator_pipe_setup_failure_reaps_child_and_closes_both_ends(self):
+        from fertile_finance.core.research_errors import ResearchError
+        from fertile_finance.domain.strategy_indicators import RustIndicatorEvaluator
+
+        evaluator = RustIndicatorEvaluator()
+        with (
+            patch.dict(os.environ, {"FINANCE_STRATEGY_BIN": "/synthetic/helper"}),
+            patch.object(subprocess, "Popen") as start,
+            patch.object(os, "set_blocking", side_effect=[None, OSError("pipe")]),
+            self.assertRaisesRegex(ResearchError, "Could not start"),
+        ):
+            evaluator._request({"action": "start"})
+        child = start.return_value
+        child.kill.assert_called_once()
+        child.wait.assert_called_once()
+        child.stdin.close.assert_called_once()
+        child.stdout.close.assert_called_once()
+        self.assertIsNone(evaluator.process)
+
     def test_expired_lease_waits_for_indicator_helper_after_engine_kill(self):
         self.insert_jobs(1)
         self.prepare_engine(INDICATOR_ENGINE)
@@ -334,6 +380,28 @@ class WorkerLeaseTests(unittest.TestCase):
             with self.assertRaises(BlockingIOError):
                 worker.run_worker(self.root, 1, 1, 128)
             opened.assert_not_called()
+
+    def test_complete_queue_startup_skips_migration_while_writer_owns_lock(self):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            with closing(worker.open_queue(self.directory)) as reopened:
+                self.assertEqual(
+                    reopened.execute("PRAGMA foreign_keys").fetchone(), (1,)
+                )
+
+    def test_queue_upgrade_rolls_back_partial_schema(self):
+        directory = self.root / "partial"
+        directory.mkdir()
+        with closing(sqlite3.connect(directory / "jobs.sqlite3")) as db:
+            db.execute("CREATE TABLE jobs(id INTEGER PRIMARY KEY, status TEXT)")
+            with self.assertRaises(sqlite3.OperationalError):
+                worker.open_queue(directory)
+            self.assertEqual(
+                db.execute("SELECT name FROM sqlite_schema").fetchall(), [("jobs",)]
+            )
+            db.execute("DROP TABLE jobs")
+        with closing(worker.open_queue(directory)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM jobs").fetchone(), (0,))
 
     def test_queue_initialization_failure_releases_connection(self):
         connection = sqlite3.connect(":memory:")

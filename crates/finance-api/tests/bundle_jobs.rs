@@ -109,6 +109,32 @@ fn persisted_request(db: &rusqlite::Connection, id: i64) -> Value {
 }
 
 #[tokio::test]
+async fn queue_retry_checks_pinned_strategy_while_another_writer_is_busy() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let replay = publish(root, BARS_REF, UNIVERSE_REF, 1);
+    let first = request(root, "POST", BACKTESTS, "retry", inline(ENTRY_EXIT)).await;
+    assert_eq!(first.0, 202);
+    fs::remove_file(replay).unwrap();
+    let db = queue(root);
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert_eq!(
+        request(root, "POST", BACKTESTS, "retry", selected()).await,
+        first
+    );
+    assert_eq!(
+        request(root, "POST", BACKTESTS, "retry", inline(ENTRY_EXIT)).await,
+        first
+    );
+    let mut changed = selected();
+    changed["end"] = json!("2025-03-05T00:00:00Z");
+    let conflict = request(root, "POST", BACKTESTS, "retry", changed).await;
+    assert_eq!(conflict.0, 409);
+    assert_eq!(conflict.1["error"]["code"], "key_conflict");
+    db.execute_batch("ROLLBACK").unwrap();
+}
+
+#[tokio::test]
 async fn configured_retry_is_atomic_across_inline_and_registered_sources() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

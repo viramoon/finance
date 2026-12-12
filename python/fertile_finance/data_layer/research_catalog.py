@@ -24,6 +24,7 @@ from nautilus_trader.persistence.catalog.parquet import ParquetDataCatalog
 
 from .collector_store import DECIMAL
 from ..core.epoch import EPOCH, require_bar_timestamps, unix_nanos
+from ..core.research_errors import ResearchError as ResearchError
 
 
 ID = re.compile(r"[A-Z][A-Z0-9-]{0,15}\.XNYS")
@@ -37,12 +38,6 @@ RAW_ACTIONS = "cash_dividends_excluded_split_free_reviewed"
 YAHOO_SPLIT_BASIS = "yahoo_chart_split_normalized"
 YAHOO_SPLIT_ACTIONS = "cash_dividends_excluded_yahoo_split_normalized_reviewed"
 YAHOO_LINEAGE = "yahoo-lineage.json"
-
-
-class ResearchError(ValueError):
-    def __init__(self, code, message):
-        self.code = code
-        super().__init__(message)
 
 
 def research_root():

@@ -12,8 +12,7 @@ import select
 import subprocess
 from typing import Protocol, TYPE_CHECKING
 
-from ..core.epoch import EPOCH
-from ..data_layer.research_catalog import ResearchError, nyse
+from ..core.research_errors import ResearchError
 
 if TYPE_CHECKING:
     from nautilus_trader.model.data import Bar
@@ -28,7 +27,10 @@ _STOP_POLL_MS = 50
 
 class IndicatorEvaluator(Protocol):
     def __call__(
-        self, bars: Sequence["Bar"], component: str, parameters: Mapping[str, int | str],
+        self,
+        bars: Sequence["Bar"],
+        component: str,
+        parameters: Mapping[str, int | str],
     ) -> Decimal | None:
         """Evaluate one id@version at the last closed bar, or return missing."""
         ...
@@ -45,15 +47,20 @@ class RustIndicatorEvaluator:
     """One local subprocess, with one incremental series per member and factor."""
 
     def __init__(self, *, stopped: Callable[[], bool] | None = None):
-        self.process = None
+        self.process: subprocess.Popen[bytes] | None = None
         self.series = {}
         self.next_id = 0
         self.stopped = stopped
 
     def _start(self):
         executable = os.environ.get("FINANCE_STRATEGY_BIN", "finance-strategy")
-        if not executable or ("FINANCE_STRATEGY_BIN" in os.environ and not Path(executable).is_absolute()):
-            raise ResearchError("indicator_backend_unavailable", "FINANCE_STRATEGY_BIN must be an absolute path")
+        if not executable or (
+            "FINANCE_STRATEGY_BIN" in os.environ and not Path(executable).is_absolute()
+        ):
+            raise ResearchError(
+                "indicator_backend_unavailable",
+                "FINANCE_STRATEGY_BIN must be an absolute path",
+            )
         try:
             guard = os.environ.get("FINANCE_JOB_GUARD_FD")
             pass_fds = () if guard is None else (int(guard),)
@@ -61,21 +68,43 @@ class RustIndicatorEvaluator:
                 raise ValueError("Invalid job guard descriptor")
             # The helper shares the engine's open lock description, including
             # if either ancestor dies before the helper stops computing.
-            self.process = subprocess.Popen(
-                [executable, "evaluate-indicators"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT, bufsize=0, pass_fds=pass_fds,
+            process = subprocess.Popen(
+                [executable, "evaluate-indicators"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                bufsize=0,
+                pass_fds=pass_fds,
                 env=dict(os.environ, FINANCE_INDICATOR_PARENT_PID=str(os.getpid())),
             )
-            os.set_blocking(self.process.stdin.fileno(), False)
-            os.set_blocking(self.process.stdout.fileno(), False)
+            # Publish the process only when both ends are ready. The child
+            # holds the inherited lease until exit, including on setup errors.
+            assert process.stdin is not None and process.stdout is not None
+            try:
+                os.set_blocking(process.stdin.fileno(), False)
+                os.set_blocking(process.stdout.fileno(), False)
+            except BaseException:
+                try:
+                    process.kill()
+                    process.wait()
+                finally:
+                    process.stdin.close()
+                    process.stdout.close()
+                raise
+            self.process = process
         except (OSError, ValueError):
-            raise ResearchError("indicator_backend_unavailable", "Could not start the Rust indicator evaluator") from None
+            raise ResearchError(
+                "indicator_backend_unavailable",
+                "Could not start the Rust indicator evaluator",
+            ) from None
 
     def _check_stop(self):
         if self.stopped is not None and self.stopped():
             raise InterruptedError("Indicator evaluation stopped")
 
     def _transfer(self, request):
+        assert self.process is not None
+        assert self.process.stdin is not None and self.process.stdout is not None
         outgoing = memoryview(request)
         stdin, stdout = self.process.stdin.fileno(), self.process.stdout.fileno()
         poller = select.poll()
@@ -85,7 +114,7 @@ class RustIndicatorEvaluator:
             self._check_stop()
             if poller.poll(timeout):
                 try:
-                    outgoing = outgoing[os.write(stdin, outgoing):]
+                    outgoing = outgoing[os.write(stdin, outgoing) :]
                 except BlockingIOError:
                     continue
         poller.unregister(stdin)
@@ -124,9 +153,13 @@ class RustIndicatorEvaluator:
             raise
         except (OSError, ValueError, ArithmeticError):
             pass
-        raise ResearchError("indicator_evaluation_failed", "Rust indicator evaluation failed") from None
+        raise ResearchError(
+            "indicator_evaluation_failed", "Rust indicator evaluation failed"
+        ) from None
 
-    def value(self, asset, factor, history, component, parameters, output, session_times):
+    def value(
+        self, asset, factor, history, component, parameters, output, session_times
+    ):
         by_factor = self.series.setdefault(asset, {})
         state = by_factor.get(factor)
         if state is None:
@@ -135,15 +168,25 @@ class RustIndicatorEvaluator:
                 component = "indicator.close_return@1.0.0"
                 parameters = {"period": parameters["lookback_sessions"]}
             state = _Series(self.next_id)
-            self._request({
-                "action": "start", "series": state.identifier,
-                "id": component, "params": dict(parameters), "output": output,
-            })
+            self._request(
+                {
+                    "action": "start",
+                    "series": state.identifier,
+                    "id": component,
+                    "params": dict(parameters),
+                    "output": output,
+                }
+            )
             self.next_id += 1
             by_factor[factor] = state
         for start in range(state.count, len(history), _CHUNK_BARS):
-            bars = [_closed_bar(bar, session_times) for bar in history[start:start + _CHUNK_BARS]]
-            state.value = self._request({"action": "push", "series": state.identifier, "bars": bars})
+            bars = [
+                _closed_bar(bar, session_times)
+                for bar in history[start : start + _CHUNK_BARS]
+            ]
+            state.value = self._request(
+                {"action": "push", "series": state.identifier, "bars": bars}
+            )
             state.count += len(bars)
         return state.value
 
@@ -154,6 +197,7 @@ class RustIndicatorEvaluator:
     def close(self):
         if self.process is not None:
             process, self.process = self.process, None
+            assert process.stdin is not None and process.stdout is not None
             if self.stopped is not None and self.stopped():
                 process.kill()
             with suppress(OSError):
@@ -170,7 +214,9 @@ class RustIndicatorEvaluator:
 def _closed_bar(bar, session_times):
     day, open_ts = session_times[bar.ts_event]
     return {
-        "open_ts": str(open_ts), "end_ts": str(bar.ts_event), "trading_day": str(day),
+        "open_ts": str(open_ts),
+        "end_ts": str(bar.ts_event),
+        "trading_day": str(day),
         "open": format(bar.open.as_decimal(), "f"),
         "high": format(bar.high.as_decimal(), "f"),
         "low": format(bar.low.as_decimal(), "f"),
@@ -180,15 +226,26 @@ def _closed_bar(bar, session_times):
 
 
 def evaluate_indicator(
-    bars: Sequence["Bar"], component: str, parameters: Mapping[str, int | str], *, output: str = "value",
+    bars: Sequence["Bar"],
+    component: str,
+    parameters: Mapping[str, int | str],
+    *,
+    output: str = "value",
 ) -> Decimal | None:
     """Evaluate a supplied XNYS daily prefix through the Rust indicator engine."""
     if not bars:
         return None
+    # Only the standalone daily adapter needs calendar and catalog services.
+    # The worker's incremental engine supplies session times directly.
+    from ..core.epoch import EPOCH
+    from ..data_layer.research_catalog import nyse
+
     schedule = nyse().schedule
     session_times = {}
     for bar in bars:
         day = date.fromordinal(EPOCH.toordinal() + bar.ts_event // _NS_PER_DAY)
         session_times[bar.ts_event] = (day, schedule.at[str(day), "open"].value)
     with closing(RustIndicatorEvaluator()) as evaluator:
-        return evaluator.value("", "", bars, component, parameters, output, session_times)
+        return evaluator.value(
+            "", "", bars, component, parameters, output, session_times
+        )

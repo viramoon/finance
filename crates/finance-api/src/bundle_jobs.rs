@@ -438,19 +438,13 @@ fn pin_replay(tx: &Connection, root: &Path, inputs: &str) -> Result<String, ApiE
     Ok(digest)
 }
 
-pub(super) enum BundleAdmission {
-    Retry,
-    New(QueuedBundle),
-}
-
-pub(super) fn admit(
-    tx: &Connection,
+fn prepare_source(
+    conn: &Connection,
     root: &Path,
-    submission: BundleSubmission,
+    source: StrategySource,
     existing: Option<&QueuedBundle>,
-    check_capacity: impl FnOnce(&Connection) -> Result<(), ApiError>,
-) -> Result<BundleAdmission, ApiError> {
-    let prepared = match submission.source {
+) -> Result<PreparedBundle, ApiError> {
+    match source {
         StrategySource::Inline { format, content } => {
             let document = StrategyDocument { format, content };
             if let Some(previous) = existing {
@@ -462,35 +456,51 @@ pub(super) fn admit(
                 };
                 match PreparedBundle::using_pins(ephemeral, &inputs) {
                     Err((_, body)) if body.error.code == "UNKNOWN_CATALOG_REF" => {
-                        PreparedBundle::compile(root, document)?
+                        PreparedBundle::compile(root, document)
                     }
-                    result => result?,
+                    result => result,
                 }
             } else {
-                PreparedBundle::compile(root, document)?
+                PreparedBundle::compile(root, document)
             }
         }
-        StrategySource::Registered { id, version } => read_version(tx, &id, &version)?,
-    };
-    if let Some(previous) = existing {
-        if previous.start == submission.start
-            && previous.end == submission.end
-            && previous.plan["content_sha256"].as_str() == Some(&prepared.registered.content_sha256)
-        {
-            return Ok(BundleAdmission::Retry);
-        }
-        return Err(super::jobs::key_conflict());
+        StrategySource::Registered { id, version } => read_version(conn, &id, &version),
     }
+}
+
+pub(super) fn check_retry(
+    conn: &Connection,
+    root: &Path,
+    submission: BundleSubmission,
+    previous: &QueuedBundle,
+) -> Result<(), ApiError> {
+    let prepared = prepare_source(conn, root, submission.source, Some(previous))?;
+    if previous.start == submission.start
+        && previous.end == submission.end
+        && previous.plan["content_sha256"].as_str() == Some(&prepared.registered.content_sha256)
+    {
+        return Ok(());
+    }
+    Err(super::jobs::key_conflict())
+}
+
+pub(super) fn admit(
+    tx: &Connection,
+    root: &Path,
+    submission: BundleSubmission,
+    check_capacity: impl FnOnce(&Connection) -> Result<(), ApiError>,
+) -> Result<QueuedBundle, ApiError> {
+    let prepared = prepare_source(tx, root, submission.source, None)?;
     check_capacity(tx)?;
     prepared.bind(tx)?;
     let snapshot_sha256 = pin_replay(tx, root, &prepared.inputs)?;
-    Ok(BundleAdmission::New(QueuedBundle {
+    Ok(QueuedBundle {
         strategy: submission.strategy,
         start: submission.start,
         end: submission.end,
         plan: prepared.plan,
         snapshot_sha256,
-    }))
+    })
 }
 
 #[utoipa::path(post, path = "/api/v1/strategies", request_body = StrategyDocument, responses(
