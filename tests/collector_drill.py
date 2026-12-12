@@ -1,4 +1,5 @@
 """Run the real collector, terminate it twice, and inspect the resulting Nautilus catalog."""
+
 import json
 import os
 from pathlib import Path
@@ -23,7 +24,7 @@ def wait_for(check, timeout=30):
             value = False
         if value:
             return value
-        time.sleep(.05)
+        time.sleep(0.05)
     raise TimeoutError(f"condition not reached in {timeout}s: {check}")
 
 
@@ -46,8 +47,12 @@ replay:
   fixture: config/collector/replay.csv
   interval_ms: {step_ms}
 """)
-    env = dict(os.environ, FERTILE_DATA_ROOT=str(root), FINANCE_COLLECTOR_CONFIG=str(config),
-               FINANCE_PYTHON=sys.executable)
+    env = dict(
+        os.environ,
+        FERTILE_DATA_ROOT=str(root),
+        FINANCE_COLLECTOR_CONFIG=str(config),
+        FINANCE_PYTHON=sys.executable,
+    )
     state = root / "finance-state/collector"
 
     def http(path):
@@ -60,18 +65,35 @@ replay:
             return response.status, json.load(response)
 
     def start():
-        return subprocess.Popen([os.environ["FINANCE_COLLECTOR_BIN"]], env=env)
+        return subprocess.Popen(
+            [os.environ["FINANCE_COLLECTOR_BIN"]], env=env, start_new_session=True
+        )
+
+    def published_ready():
+        wait_for(lambda: http("/healthz/ready")[0] == 200)
+        heartbeat = json.loads((state / "status.json").read_text())
+        assert heartbeat["state"] == "ready", heartbeat
+        assert heartbeat["instruments"] and all(
+            not item["stale"] for item in heartbeat["instruments"]
+        )
 
     def watermark():
         return json.loads((state / "watermarks.json").read_text())["SPY.ARCA"]
 
     missing = root / "missing-mount"
     bad_env = dict(env, FERTILE_DATA_ROOT=str(missing))
-    attempt = subprocess.run([os.environ["FINANCE_COLLECTOR_BIN"]], env=bad_env, capture_output=True, timeout=10)
-    assert attempt.returncode != 0 and not missing.exists(), "missing data mount must not be created"
+    attempt = subprocess.run(
+        [os.environ["FINANCE_COLLECTOR_BIN"]],
+        env=bad_env,
+        capture_output=True,
+        timeout=10,
+    )
+    assert attempt.returncode != 0 and not missing.exists(), (
+        "missing data mount must not be created"
+    )
     process = start()
     try:
-        wait_for(lambda: http("/healthz/ready")[0] == 200)
+        published_ready()
         print("GET /healthz/ready => 200", flush=True)
         before = watermark()
         wait_for(lambda: http("/status")[1]["buffered"] >= 3)
@@ -79,9 +101,23 @@ replay:
         assert process.wait(15) == 0
         after = watermark()
         assert after >= before + 2 * step_ms * 1_000_000, (before, after)
-        print(f"SIGTERM exit=0, flushed buffered bars, watermark {before} -> {after}", flush=True)
+        print(
+            f"SIGTERM exit=0, flushed buffered bars, watermark {before} -> {after}",
+            flush=True,
+        )
+        assert json.loads((state / "status.json").read_text())["state"] == "stopped"
         process = start()
-        wait_for(lambda: http("/healthz/ready")[0] == 200)
+        published_ready()
+        before = watermark()
+        wait_for(lambda: http("/status")[1]["buffered"] >= 3)
+        # Supervisor uses stopasgroup. Only the owner may close the writer's input.
+        os.killpg(process.pid, signal.SIGTERM)
+        assert process.wait(15) == 0
+        assert watermark() >= before + 2 * step_ms * 1_000_000
+        assert json.loads((state / "status.json").read_text())["state"] == "stopped"
+        print("group SIGTERM flushed the final batch and published stopped", flush=True)
+        process = start()
+        published_ready()
         before = watermark()
         process.kill()
         assert process.wait(5) == -signal.SIGKILL
@@ -96,15 +132,25 @@ replay:
         wait_for(lambda: watermark() == origin + (count - 1) * step_ms * 1_000_000)
         wait_for(lambda: http("/healthz/ready")[0] == 503)
         status, report = http("/healthz/ready")
-        assert any(c == {"name": "fresh:SPY.ARCA", "ok": False} for c in report["checks"])
+        assert any(
+            c == {"name": "fresh:SPY.ARCA", "ok": False} for c in report["checks"]
+        )
         assert http("/healthz/live")[0] == 200
-        print(f"exhausted fixture => live=200 ready={status}, stale instrument check confirmed", flush=True)
+        print(
+            f"exhausted fixture => live=200 ready={status}, stale instrument check confirmed",
+            flush=True,
+        )
         process.terminate()
         assert process.wait(15) == 0
         rows = ParquetDataCatalog(root / "catalog").bars()
-        assert [r.ts_event for r in rows] == [origin + i * step_ms * 1_000_000 for i in range(count)]
+        assert [r.ts_event for r in rows] == [
+            origin + i * step_ms * 1_000_000 for i in range(count)
+        ]
         assert str(rows[0].close.as_decimal()).rstrip("0") == "591.131234567"
-        print(f"Nautilus catalog returned {len(rows)} ordered unique bars, first close={rows[0].close}", flush=True)
+        print(
+            f"Nautilus catalog returned {len(rows)} ordered unique bars, first close={rows[0].close}",
+            flush=True,
+        )
     finally:
         if process.poll() is None:
             process.kill()

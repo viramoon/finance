@@ -1,19 +1,24 @@
 use crate::source::{SourceStatus, Watermarks};
 use axum::{Json, extract::State, http::StatusCode};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::Serialize;
 use std::{
     fs::File,
     io::{BufWriter, Write},
+    ops::Range,
     path::Path,
     sync::{Arc, RwLock},
 };
+
+/// An API heartbeat is current up to and including ten completed seconds.
+pub const HEARTBEAT_EXPIRY_SECONDS: i64 = 11;
 
 #[derive(Clone)]
 pub struct HealthState {
     pub instruments: Arc<[String]>,
     pub max_age_seconds: u32,
     pub live: Arc<RwLock<Progress>>,
+    pub publish_now: Arc<tokio::sync::Notify>,
 }
 #[derive(Clone)]
 pub struct Progress {
@@ -22,6 +27,23 @@ pub struct Progress {
     pub phase: &'static str,
     pub writable: bool,
     pub buffered: usize,
+    pub heartbeat: Heartbeat,
+}
+
+/// A ready response must be backed by a fresh, durably published snapshot of
+/// the same subscription. A flush can happen while the file is being synced.
+#[derive(Clone, Default)]
+pub struct Heartbeat {
+    session: u64,
+    ready: Option<Range<DateTime<Utc>>>,
+}
+
+impl Progress {
+    pub fn recovering(&mut self) {
+        self.phase = "recovering";
+        self.heartbeat.session += 1;
+        self.heartbeat.ready = None;
+    }
 }
 #[derive(Serialize)]
 pub struct Instrument {
@@ -47,8 +69,31 @@ pub struct Report {
     pub buffered: usize,
 }
 impl HealthState {
+    pub fn go_live(&self) {
+        self.live.write().expect("progress lock").phase = "live";
+        self.publish_now.notify_one();
+    }
+
     pub fn report(&self) -> Report {
-        let now = Utc::now();
+        self.snapshot(Utc::now(), true).1
+    }
+
+    pub fn publish(&self, path: &Path) -> anyhow::Result<()> {
+        let (session, report) = self.snapshot(Utc::now(), false);
+        // No lock crosses the file and directory syncs.
+        let result = atomic_json(path, &report);
+        self.acknowledge(session, result.as_ref().ok().map(|_| &report));
+        result
+    }
+
+    fn acknowledge(&self, session: u64, report: Option<&Report>) {
+        let mut p = self.live.write().expect("progress lock");
+        if session == p.heartbeat.session {
+            p.heartbeat.ready = report.and_then(Report::ready_window);
+        }
+    }
+
+    fn snapshot(&self, now: DateTime<Utc>, require_publication: bool) -> (u64, Report) {
         let p = self.live.read().expect("progress lock");
         let instruments: Vec<_> = self
             .instruments
@@ -85,6 +130,16 @@ impl HealthState {
             name: format!("fresh:{}", i.instrument),
             ok: !i.stale,
         }));
+        if require_publication {
+            checks.push(Check {
+                name: "heartbeat_published".into(),
+                ok: p
+                    .heartbeat
+                    .ready
+                    .as_ref()
+                    .is_some_and(|window| window.contains(&now)),
+            });
+        }
         let state = if p.phase != "live" {
             p.phase
         } else if checks.iter().all(|c| c.ok) {
@@ -92,18 +147,42 @@ impl HealthState {
         } else {
             "degraded"
         };
-        Report {
-            state: state.to_string(),
-            source: p.source.mode.clone(),
-            source_detail: p.source.detail.clone(),
-            updated_at: now,
-            max_age_seconds: self.max_age_seconds,
-            instruments,
-            checks,
-            buffered: p.buffered,
-        }
+        (
+            p.heartbeat.session,
+            Report {
+                state: state.to_string(),
+                source: p.source.mode.clone(),
+                source_detail: p.source.detail.clone(),
+                updated_at: now,
+                max_age_seconds: self.max_age_seconds,
+                instruments,
+                checks,
+                buffered: p.buffered,
+            },
+        )
     }
 }
+
+impl Report {
+    fn ready_window(&self) -> Option<Range<DateTime<Utc>>> {
+        if self.state != "ready" {
+            return None;
+        }
+        // Finance API expires a heartbeat after 10 completed seconds and
+        // recomputes each bar's age. Newer in-memory marks must not extend it.
+        let last = self
+            .instruments
+            .iter()
+            .map(|row| row.last_bar_at)
+            .min()
+            .flatten()?;
+        let bars_expire = last + TimeDelta::seconds(self.max_age_seconds.into());
+        let expires =
+            bars_expire.min(self.updated_at + TimeDelta::seconds(HEARTBEAT_EXPIRY_SECONDS));
+        Some(self.updated_at..expires)
+    }
+}
+
 pub fn atomic_json(path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
     let dir = path.parent().expect("output has parent");
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
@@ -130,4 +209,107 @@ pub async fn ready(State(health): State<HealthState>) -> (StatusCode, Json<Repor
 }
 pub async fn status(State(health): State<HealthState>) -> Json<Report> {
     Json(health.report())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn healthy(at: DateTime<Utc>, max_age_seconds: u32) -> HealthState {
+        HealthState {
+            instruments: vec!["TEST.VENUE".into()].into(),
+            max_age_seconds,
+            live: Arc::new(RwLock::new(Progress {
+                source: SourceStatus {
+                    connected: true,
+                    mode: "replay".into(),
+                    detail: "synthetic".into(),
+                },
+                phase: "live",
+                writable: true,
+                marks: Watermarks::from([("TEST.VENUE".into(), at.timestamp_nanos_opt().unwrap())]),
+                buffered: 0,
+                heartbeat: Heartbeat::default(),
+            })),
+            publish_now: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn readiness_requires_successful_publication_and_rejects_failed_replacement() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("status.json");
+        let health = healthy(Utc::now(), 60);
+        assert_eq!(
+            ready(State(health.clone())).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        health.publish(&path).unwrap();
+        let disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(disk["state"], "ready");
+        assert_eq!(ready(State(health.clone())).await.0, StatusCode::OK);
+        assert!(health.publish(&path.join("missing")).is_err());
+        assert_eq!(
+            ready(State(health)).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[test]
+    fn previous_session_cannot_acknowledge_a_new_subscription() {
+        let now = Utc::now();
+        let health = healthy(now, 120);
+        let (session, report) = health.snapshot(now, false);
+        health.acknowledge(session, Some(&report));
+        assert_eq!(health.snapshot(now, true).1.state, "ready");
+        health.live.write().unwrap().recovering();
+        health.go_live();
+        health.acknowledge(session, Some(&report));
+        assert_eq!(health.snapshot(now, true).1.state, "degraded");
+        let (session, report) = health.snapshot(now, false);
+        health.acknowledge(session, Some(&report));
+        assert_eq!(health.snapshot(now, true).1.state, "ready");
+    }
+
+    #[test]
+    fn in_memory_updates_do_not_renew_old_disk_marks() {
+        let now = Utc::now();
+        let health = healthy(now - TimeDelta::seconds(2), 3);
+        let (session, report) = health.snapshot(now, false);
+        health.acknowledge(session, Some(&report));
+        health
+            .live
+            .write()
+            .unwrap()
+            .marks
+            .insert("TEST.VENUE".into(), now.timestamp_nanos_opt().unwrap());
+        let at = now + TimeDelta::seconds(1);
+        assert_eq!(health.snapshot(at, false).1.state, "ready");
+        assert_eq!(health.snapshot(at, true).1.state, "degraded");
+        health.acknowledge(session, Some(&health.snapshot(at, false).1));
+        assert_eq!(health.snapshot(at, true).1.state, "ready");
+    }
+
+    #[test]
+    fn ready_window_respects_api_heartbeat_expiry_and_clock_rollback() {
+        let now = Utc::now();
+        let health = healthy(now, 120);
+        let (session, report) = health.snapshot(now, false);
+        health.acknowledge(session, Some(&report));
+        for (milliseconds, expected) in [
+            (-1, "degraded"),
+            (0, "ready"),
+            (10_999, "ready"),
+            (11_000, "degraded"),
+        ] {
+            assert_eq!(
+                health
+                    .snapshot(now + TimeDelta::milliseconds(milliseconds), true)
+                    .1
+                    .state,
+                expected
+            );
+        }
+    }
 }

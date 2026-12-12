@@ -2,6 +2,7 @@
 use crate::AppState;
 use axum::{Json, extract::State};
 use chrono::{DateTime, Utc};
+use finance_collector::health::HEARTBEAT_EXPIRY_SECONDS;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -36,7 +37,7 @@ impl MarketStatus {
     fn refresh(&mut self, now: DateTime<Utc>) {
         if self
             .updated_at
-            .is_none_or(|t| !(0..=10).contains(&(now - t).num_seconds()))
+            .is_none_or(|t| !(0..HEARTBEAT_EXPIRY_SECONDS).contains(&(now - t).num_seconds()))
         {
             self.state = "expired".into();
         }

@@ -25,7 +25,11 @@ impl Store {
             PathBuf::from(base).join("venv/bin/python").into_os_string()
         });
         let mut child = Command::new(python)
-            .args(["-u", "python/fertile_finance/collector_store.py"])
+            .args([
+                "-u",
+                "python/fertile_finance/collector_store.py",
+                "--managed",
+            ])
             .arg(catalog)
             .arg(state)
             .arg(spec)
