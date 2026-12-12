@@ -12,7 +12,67 @@ from fertile_finance.runtime import worker
 from fertile_finance.runtime.backtest_review import REVIEW_SCHEMA
 
 
+SUMMARY = {
+    "run_id": "synthetic",
+    "strategy": "SmaCrossover",
+    "instrument": "SYN.XNYS",
+    "start": "2025-01-01T00:00:00.000000001Z",
+    "end": "2025-01-01T08:00:00.000000002+08:00",
+    "total_orders": 0,
+    "total_positions": 0,
+    "pnl": "0.00",
+    "currency": "USD",
+    "generated_at": "2025-01-03T00:00:00Z",
+}
+
+
 class BacktestReviewWorkerTests(unittest.TestCase):
+    def test_review_must_be_serializable_before_finishing_the_job(self):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        job = SimpleNamespace(result=directory / "result.json")
+        review = {
+            "schema": REVIEW_SCHEMA,
+            "fills": [],
+            "blocked": [],
+            "bars": {},
+            "equity": [],
+        }
+        for invalid in [
+            {"equity": [float("nan")]},
+            {"fills": [{"instrument_id": "\ud800"}]},
+        ]:
+            with self.subTest(invalid=invalid):
+                job.result.write_text(
+                    json.dumps(SUMMARY | {"review": review | invalid})
+                )
+                self.assertEqual(
+                    worker.job_result(job, 0), ("failed", None, "invalid_result", None)
+                )
+
+    def test_zero_exit_cannot_publish_an_invalid_summary(self):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        job = SimpleNamespace(result=directory / "result.json")
+        for result in [
+            {"pnl": "1.25"},
+            SUMMARY | {"start": "2025-01-01T00:00:00.000000003Z"},
+            SUMMARY | {"generated_at": "2025-01-03"},
+            SUMMARY | {"run_id": ""},
+            SUMMARY | {"run_id": "\ud800"},
+            SUMMARY | {"total_orders": True},
+            SUMMARY | {"total_positions": 2**64},
+            SUMMARY | {"pnl": "1e3"},
+            SUMMARY | {"pnl": str(2**96)},
+            SUMMARY | {"pnl": 1},
+            SUMMARY | {"extra": "unexpected"},
+            SUMMARY | {"strategy": "StrategyBundle"},
+            SUMMARY | {"research": []},
+        ]:
+            with self.subTest(result=result):
+                job.result.write_text(json.dumps(result))
+                self.assertEqual(
+                    worker.job_result(job, 0), ("failed", None, "invalid_result", None)
+                )
+
     def test_review_is_separate_from_summary_and_fenced_by_attempt(self):
         directory = Path(self.enterContext(TemporaryDirectory()))
         db = self.enterContext(closing(worker.open_queue(directory)))
@@ -25,8 +85,7 @@ class BacktestReviewWorkerTests(unittest.TestCase):
         job.result.write_text(
             json.dumps(
                 {
-                    "strategy": "SmaCrossover",
-                    "pnl": "0.00",
+                    **SUMMARY,
                     "research": {
                         "audit": {"recent_fills": [{"order_id": "synthetic"}]}
                     },
@@ -59,8 +118,7 @@ class BacktestReviewWorkerTests(unittest.TestCase):
         self.assertEqual(
             json.loads(summary),
             {
-                "strategy": "SmaCrossover",
-                "pnl": "0.00",
+                **SUMMARY,
                 "research": {"audit": {"recent_fills": [{"order_id": "synthetic"}]}},
             },
         )
@@ -94,6 +152,7 @@ class BacktestReviewWorkerTests(unittest.TestCase):
         job.result.write_text(
             json.dumps(
                 {
+                    **SUMMARY,
                     "pnl": "0",
                     "review": {
                         "schema": REVIEW_SCHEMA,

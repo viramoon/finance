@@ -5,6 +5,7 @@ use axum::{
 };
 use finance_api::{AppState, router};
 use finance_collector::market_ingress::MarketIngress;
+use finance_market_protocol::{Event, decode_json};
 use serde_json::Value;
 use std::path::Path;
 use tower::ServiceExt;
@@ -36,6 +37,44 @@ async fn query(app: &Router, query: &str, status: StatusCode) -> Value {
 }
 
 const TRADES: &str = "product=us-etf-delayed&instrument_id=SPY.ARCA&start=1760000000000000000&end=1760000300000000000";
+
+#[tokio::test]
+async fn replay_deduplicates_before_continuity_and_corrections_but_rejects_conflicts() {
+    let root = tempfile::tempdir().unwrap();
+    let app = app(root.path());
+    let mut ingress =
+        MarketIngress::open(root.path(), fixture::policy(fixture::TRADES, true)).unwrap();
+    fixture::publish(&mut ingress, &[0, 0, 1, 2, 2, 0], true);
+    let examples: Value =
+        serde_json::from_str(include_str!("../../../protocol/v1/examples.json")).unwrap();
+    let mut retry: Event = decode_json(&examples["events"][0].to_string()).unwrap();
+    let instrument = decode_json(&examples["instruments"][0].to_string()).unwrap();
+    let capability = decode_json(&examples["capabilities"][0].to_string()).unwrap();
+    retry.receive_ts = (retry.receive_ts.get() + 1).into();
+    ingress
+        .publish(retry.clone(), &instrument, &capability)
+        .unwrap();
+    ingress.flush().unwrap();
+
+    let latest = query(&app, TRADES, StatusCode::OK).await;
+    assert_eq!(latest["through"], "7");
+    assert_eq!(latest["coverage"]["broken_successors"], "0");
+    assert_eq!(latest["coverage"]["unmatched_corrections"], "0");
+    assert_eq!(latest["trades"]["totals"]["volume"]["records"], "2");
+    assert_eq!(latest["trades"]["totals"]["volume"]["total"], "10");
+
+    retry.cursor = "conflicting-cursor".parse().unwrap();
+    ingress.publish(retry, &instrument, &capability).unwrap();
+    ingress.flush().unwrap();
+    let conflict = query(&app, TRADES, StatusCode::INTERNAL_SERVER_ERROR).await;
+    assert_eq!(conflict["error"]["code"], "market_storage_error");
+    assert!(
+        conflict["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Conflicting")
+    );
+}
 
 #[tokio::test]
 async fn trade_replay_pins_durable_and_available_versions() {

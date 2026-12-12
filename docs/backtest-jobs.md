@@ -12,6 +12,8 @@ scripts/finance-backtest-worker
 
 当前白名单包含锁定上游的 DemoStrategy，其唯一支持的标的是 6EH4.XCME。随源码交付的 CSV 覆盖 2024-01-01 UTC 23:01 至 23:09，允许任意两个其中的整分钟端点，开始须早于结束。引擎实际按请求区间运行。策略没有可调参数，提交空对象。没有覆盖、参数错误、请求超过 8 KiB、缺少幂等键均返回 422。价格与 PnL 使用精确数值，HTTP 摘要的 pnl 为十进制字符串。
 
+worker 在提交成功状态前按 `BacktestSummary` 核对标识、带时区时间及纳秒级先后顺序、无符号计数、十进制 PnL 和报告容器，拒绝缺失或未知字段。异常结果以 `failed` / `invalid_result` 结束，不发布复盘。详情与默认列表读取历史摘要时还会解码完整报告，损坏的摘要只使该条返回相同的失败状态和空摘要，原记录不变。`include_summary=false` 仍直接返回存储状态，不加载或验证摘要。
+
 ```bash
 curl -i -X POST http://127.0.0.1:8081/api/v1/backtests \
   -H 'Content-Type: application/json' -H 'Idempotency-Key: k1' \
@@ -79,6 +81,8 @@ curl 'http://127.0.0.1:8081/api/v1/backtests?limit=20'
 选用 `margin` 时，`spec.portfolio.margin` 要求初始保证金比例、维持保证金比例、融资年费率、借券年费率和总杠杆上限。保证金作业按 `budget_weight` 分配组合总敞口额度，以子账带符号持仓的绝对市值核对敞口。模拟账户按外部净持仓检查权益及保证金。融资和借券成本统一计入组合的剩余现金，跨子账抵销后的实际空头才产生借券成本。`risk.long_only_cash` 仍限制显式配置了该组件的子账。初始保证金或杠杆上限导致的裁剪分别记为 `insufficient_initial_margin` 或 `max_leverage_exceeded`。低于维持保证金要求时作业以 `margin_maintenance_breach` 失败。[账户与保证金](portfolio-backtest.md#账户与保证金) · [策略格式](strategy-bundle.md#保证金策略配置)
 
 保证金作业将同标的内撮后的外部净额限制在执行会话日线的实际整股成交量以内。现金作业可通过 `spec.execution.enforce_volume` 启用同一上限。受限意图可成交部分整股，`insufficient_volume` 归因中的 `requested_quantity`、`accepted_quantity` 和 `unfilled_quantity` 按子账意图统计。`strategy_report.volume_audit` 按标的统计外部净额，记录请求股数、日线容量允许的股数 `volume_limit`、实际成交和最终未成交股数。配置执行继续使用固定 `slippage_bps` 与分币舍入，`run_manifest.costs.market_impact_model` 为 `none`。
+
+成交量裁剪后，执行器按实际可成交的卖出量重新核算买入资金。若买入仍有成交量余量，但子账现金已不足，最终归因记为 `sleeve_cash`。复盘同时保留买入下一股的现金缺口 `cash_shortfall` 和当日成交量上限 `available_volume`。只有成交量限制成交时才记为 `insufficient_volume`。
 
 ### 快照固定与恢复
 

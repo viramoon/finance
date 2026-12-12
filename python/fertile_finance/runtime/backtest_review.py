@@ -190,10 +190,9 @@ def configured_activity(
                     requested_quantity=row["requested_quantity"],
                     filled_quantity=row.get("accepted_quantity", 0),
                     available_volume=volumes.get(
-                        (row["instrument_id"], row["execution_date"])
-                    )
-                    if row["reason"] == "insufficient_volume"
-                    else row.get("available_volume"),
+                        (row["instrument_id"], row["execution_date"]),
+                        row.get("available_volume"),
+                    ),
                     cash_shortfall=row.get("cash_shortfall"),
                 )
             )

@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     fs::File,
     io::BufReader,
     path::{Path, PathBuf},
@@ -105,7 +105,7 @@ pub struct Watermarks {
     pub remote_verified: Option<U64Text>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum GapCause {
     LicenseSkip,
@@ -116,7 +116,7 @@ pub enum GapCause {
     StorageUnavailable,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RecoveryOutcome {
     TickBackfilled,
@@ -125,7 +125,7 @@ pub enum RecoveryOutcome {
     HistoryUnrecoverable,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QualityReport {
     pub channel: Token,
@@ -270,19 +270,35 @@ impl MarketIngress {
 
     /// Report a recovery observation. Repeating an identical report is idempotent.
     pub fn report_quality(&mut self, report: QualityReport) -> Result<()> {
-        ensure!(report.from_ts <= report.to_ts, "reversed quality interval");
+        self.report_quality_batch(vec![report])
+    }
+
+    /// Validate a product batch first, then publish at most one ordered snapshot.
+    pub fn report_quality_batch(&mut self, batch: Vec<QualityReport>) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        ensure!(
+            batch.iter().all(|r| r.from_ts <= r.to_ts),
+            "reversed quality interval"
+        );
         if let Some(writer) = &self.writer {
             let dir = writer.directory();
-            let mut reports: Vec<QualityReport> =
+            let reports: Vec<QualityReport> =
                 decode_json_metadata(dir.open_optional("quality.json")?)?.unwrap_or_default();
-            if !reports.contains(&report) {
-                reports.push(report);
-                dir.publish_json("quality.json", &reports)?;
+            let mut seen: HashSet<_> = reports.iter().collect();
+            let mut ordered: Vec<_> = reports.iter().collect();
+            ordered.extend(batch.iter().filter(|&report| seen.insert(report)));
+            if ordered.len() != reports.len() {
+                dir.publish_json("quality.json", &ordered)?;
             }
         } else {
             let now = Instant::now();
             self.expire_live_quality(now);
-            if !self.live_quality.iter().any(|item| item.report == report) {
+            for report in batch {
+                if self.live_quality.iter().any(|item| item.report == report) {
+                    continue;
+                }
                 if self.live_quality.len() == LIVE_QUALITY_REPORTS {
                     self.live_quality.pop_front();
                 }
@@ -825,6 +841,57 @@ mod tests {
         fs::remove_file(&parent).unwrap();
         fs::rename(&parked, &parent).unwrap();
         assert_eq!(ingress.watermarks().unwrap(), original);
+    }
+
+    #[test]
+    fn quality_batches_append_once_in_first_seen_order_and_reject_partial_updates() {
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let (_, _, event, mut policy) = fixture();
+        policy.record_local = true;
+        let mut ingress = MarketIngress::open(temp.path(), policy.clone()).unwrap();
+        let report = |ts: u64| QualityReport {
+            channel: event.channel.clone(),
+            instrument_id: event.instrument_id.clone(),
+            from_ts: ts.into(),
+            to_ts: ts.into(),
+            cause: GapCause::Disconnected,
+            outcome: None,
+            count: None,
+        };
+        ingress.report_quality(report(0)).unwrap();
+        let batch: Vec<_> = (0..512).flat_map(|ts| [report(ts), report(ts)]).collect();
+        ingress.report_quality_batch(batch.clone()).unwrap();
+        let snapshot = ingress
+            .writer
+            .as_ref()
+            .unwrap()
+            .directory()
+            .open_optional("quality.json")
+            .unwrap()
+            .unwrap();
+        let expected: Vec<_> = (0..512).map(report).collect();
+        assert_eq!(ingress.quality().unwrap(), expected);
+        ingress.report_quality_batch(batch).unwrap();
+        let invalid = QualityReport {
+            from_ts: 999.into(),
+            ..report(512)
+        };
+        assert!(
+            ingress
+                .report_quality_batch(vec![report(512), invalid])
+                .is_err()
+        );
+        assert_eq!(snapshot.metadata().unwrap().nlink(), 1);
+        drop(ingress);
+        assert_eq!(
+            MarketIngress::open(temp.path(), policy)
+                .unwrap()
+                .quality()
+                .unwrap(),
+            expected
+        );
     }
 
     #[test]

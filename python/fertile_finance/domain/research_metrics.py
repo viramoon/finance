@@ -38,7 +38,11 @@ class RiskFreeRate:
             raise ValueError("RF observation_date must be a calendar date")
         if _utc_day_index(self.available_ts) < (self.observation_date - _EPOCH).days:
             raise ValueError("RF availability cannot precede its observation date")
-        if not isinstance(self.rate, Decimal) or not self.rate.is_finite() or self.rate <= -1:
+        if (
+            not isinstance(self.rate, Decimal)
+            or not self.rate.is_finite()
+            or self.rate <= -1
+        ):
             raise ValueError("RF rate must be a finite Decimal greater than -1")
 
 
@@ -61,7 +65,9 @@ class RiskFreeSeries:
         keys = {(rate.available_ts, rate.observation_date) for rate in rates}
         if len(rates) != len(keys):
             raise ValueError("Duplicate RF observation and availability time")
-        object.__setattr__(self, "rates", tuple(sorted(rates, key=lambda rate: rate.available_ts)))
+        object.__setattr__(
+            self, "rates", tuple(sorted(rates, key=lambda rate: rate.available_ts))
+        )
 
     @classmethod
     def from_french(
@@ -79,7 +85,9 @@ class RiskFreeSeries:
             if row.rf is None:
                 continue
             if row.session not in available_ts:
-                raise ValueError(f"Missing verified Ken French RF availability timestamp for {row.session}")
+                raise ValueError(
+                    f"Missing verified Ken French RF availability timestamp for {row.session}"
+                )
             rates.append(RiskFreeRate(row.session, available_ts[row.session], row.rf))
         return cls(source, "daily", rates)
 
@@ -90,7 +98,8 @@ def _validate_close(day: date, close_ts: int) -> None:
 
 
 def _daily_risk_free(
-    closes: Iterable[tuple[date, int]], rf: RiskFreeSeries,
+    closes: Iterable[tuple[date, int]],
+    rf: RiskFreeSeries,
 ) -> dict[date, Decimal]:
     releases = iter(rf.rates)
     upcoming = next(releases, None)
@@ -100,17 +109,25 @@ def _daily_risk_free(
     with localcontext(RESEARCH_CONTEXT):
         for (_, start_ts), (end_day, _) in pairwise(closes):
             while upcoming is not None and upcoming.available_ts <= start_ts:
-                if observation_day is None or upcoming.observation_date >= observation_day:
+                if (
+                    observation_day is None
+                    or upcoming.observation_date >= observation_day
+                ):
                     observation_day = upcoming.observation_date
-                    daily_rate = ((1 + upcoming.rate) ** (1 / TRADING_DAYS) - 1
-                                  if rf.basis == "annual" else upcoming.rate)
+                    daily_rate = (
+                        (1 + upcoming.rate) ** (1 / TRADING_DAYS) - 1
+                        if rf.basis == "annual"
+                        else upcoming.rate
+                    )
                 upcoming = next(releases, None)
             if daily_rate is not None:
                 aligned[end_day] = daily_rate
     return aligned
 
 
-def daily_risk_free(closes: Mapping[date, int], rf: RiskFreeSeries) -> dict[date, Decimal]:
+def daily_risk_free(
+    closes: Mapping[date, int], rf: RiskFreeSeries
+) -> dict[date, Decimal]:
     """Align published rates to the ending dates of consecutive close-to-close returns.
 
     Supply each exchange session date and its close in UTC nanoseconds, including
@@ -120,6 +137,11 @@ def daily_risk_free(closes: Mapping[date, int], rf: RiskFreeSeries) -> dict[date
     for day, close_ts in closes.items():
         _validate_close(day, close_ts)
     return _daily_risk_free(sorted(closes.items()), rf)
+
+
+def _close_return(prior: Decimal, close: Decimal) -> Decimal:
+    """Calculate a daily simple return inside the caller's research context."""
+    return close / prior - 1
 
 
 def excess_returns(
@@ -137,7 +159,9 @@ def excess_returns(
         _validate_close(day, close_ts)
         if previous_day is not None and day <= previous_day:
             raise ValueError("Equity close dates must be strictly increasing")
-        if value is not None and (not isinstance(value, Decimal) or not value.is_finite() or value <= 0):
+        if value is not None and (
+            not isinstance(value, Decimal) or not value.is_finite() or value <= 0
+        ):
             raise ValueError("Equity close must be a positive finite Decimal or None")
         previous_day = day
         closes[day] = close_ts
@@ -146,11 +170,13 @@ def excess_returns(
     result = []
     with localcontext(RESEARCH_CONTEXT):
         for (_, _, start_value), (end_day, _, end_value) in pairwise(equity):
-            daily_rate = daily_rates.get(end_day) if daily_rates is not None else Decimal(0)
+            daily_rate = (
+                daily_rates.get(end_day) if daily_rates is not None else Decimal(0)
+            )
             if daily_rate is None or start_value is None or end_value is None:
                 result.append(None)
             else:
-                result.append(end_value / start_value - 1 - daily_rate)
+                result.append(_close_return(start_value, end_value) - daily_rate)
     return tuple(result)
 
 
@@ -161,4 +187,6 @@ def sharpe_ratio(returns: Sequence[Decimal | None]) -> Decimal | None:
         return None
     with localcontext(RESEARCH_CONTEXT):
         volatility = stdev(available)
-        return mean(available) / volatility * TRADING_DAYS.sqrt() if volatility else None
+        return (
+            mean(available) / volatility * TRADING_DAYS.sqrt() if volatility else None
+        )

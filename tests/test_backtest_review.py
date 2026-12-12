@@ -216,3 +216,4 @@ class BacktestReviewTests(unittest.TestCase):
         self.assertEqual(blocked[0]["available_volume"], "3")
         self.assertIsNone(blocked[1]["cash_shortfall"])
         self.assertEqual(blocked[2]["cash_shortfall"], "0.035")
+        self.assertEqual(blocked[2]["available_volume"], "3")

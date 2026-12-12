@@ -273,6 +273,13 @@ struct Quote {
     top: Top,
 }
 
+struct Midpoint {
+    generation: usize,
+    ts: u64,
+    available: u64,
+    mid_twice: BigInt,
+}
+
 struct TradeSample {
     ts: u64,
     side: i8,
@@ -291,7 +298,7 @@ struct QuoteHistory {
     book: OrderBook,
     previous: Option<Quote>,
     close_by_generation: Vec<Option<u64>>,
-    quotes: BTreeMap<(usize, u64), BigInt>,
+    quotes: Vec<Midpoint>,
     samples: Vec<TradeSample>,
     flow_changes: Vec<FlowChange>,
     first: Option<u64>,
@@ -305,7 +312,7 @@ impl Default for QuoteHistory {
             book: OrderBook::default(),
             previous: None,
             close_by_generation: vec![None],
-            quotes: BTreeMap::new(),
+            quotes: Vec::new(),
             samples: Vec::new(),
             flow_changes: Vec::new(),
             first: None,
@@ -379,7 +386,12 @@ impl QuoteHistory {
                 });
             }
         }
-        self.quotes.insert((self.generation(), ts), top.mid_twice());
+        self.quotes.push(Midpoint {
+            generation: self.generation(),
+            ts,
+            available: self.book.available,
+            mid_twice: top.mid_twice(),
+        });
         self.previous = Some(Quote {
             ts,
             available: self.book.available,
@@ -415,12 +427,19 @@ impl QuoteHistory {
         });
     }
 
-    fn trade_quotes(&self, query: &AnalyticsWindow) -> TradeQuoteAnalytics {
+    fn trade_quotes(&mut self, query: &AnalyticsWindow) -> TradeQuoteAnalytics {
         let mut effective_sum = BigInt::zero();
         let mut impact_sum = BigInt::zero();
         let mut realized_sum = BigInt::zero();
         let mut effective_count = 0;
         let mut impact_count = 0;
+        // Visit impact targets in time order so each quote becomes eligible
+        // once. WAL order breaks ties between equal exchange timestamps.
+        self.samples.sort_unstable_by_key(|sample| sample.ts);
+        let mut pending: Vec<_> = self.quotes.iter().enumerate().collect();
+        pending.sort_unstable_by_key(|(_, quote)| quote.available);
+        let mut pending = pending.into_iter().peekable();
+        let mut eligible = BTreeMap::new();
         for sample in &self.samples {
             let close = self.close_by_generation[sample.generation];
             if close.is_some_and(|close| sample.ts >= close) {
@@ -435,8 +454,13 @@ impl QuoteHistory {
             if target > query.as_of || close.is_some_and(|close| target >= close) {
                 continue;
             }
-            let range = (sample.generation, sample.ts + 1)..=(sample.generation, target);
-            let Some(((_, quote_ts), future_mid)) = self.quotes.range(range).next_back() else {
+            while let Some((index, quote)) = pending.next_if(|(_, quote)| quote.available <= target)
+            {
+                eligible.insert((quote.generation, quote.ts, index), &quote.mid_twice);
+            }
+            let range =
+                (sample.generation, sample.ts + 1, 0)..=(sample.generation, target, usize::MAX);
+            let Some(((_, quote_ts, _), &future_mid)) = eligible.range(range).next_back() else {
                 continue;
             };
             if target - quote_ts > query.max_quote_age_ns {
@@ -567,6 +591,50 @@ mod tests {
                 "asks": [{"price": ask, "quantity": "10"}],
             }),
         )
+    }
+
+    #[test]
+    fn impact_uses_the_latest_quote_available_at_the_target_including_equal_timestamps() {
+        let query = serde_json::from_value::<AnalyticsQuery>(json!({
+            "source": "fixture",
+            "product": "perp-replay",
+            "instrument_id": "BTC-USDT-PERP.BINANCE",
+            "start": "100",
+            "end": "190",
+            "impact_horizon_ns": "20",
+            "max_quote_age_ns": "60"
+        }))
+        .unwrap();
+        let window = AnalyticsWindow::from_query(&query, 300)
+            .unwrap_or_else(|(status, body)| panic!("{status}: {}", body.0.error.message));
+        let mut events = vec![
+            snapshot(110, "99", "101"),
+            event(
+                "trade",
+                "trades",
+                120,
+                json!({"price": "101", "quantity": "1", "side": "buy"}),
+            ),
+            snapshot(130, "101", "103"),
+        ];
+        events[2].event.first_available_ts = 170.into();
+        let late = summarize(&events, &window).unwrap().trade_quotes;
+        assert_eq!(late.effective_spread_records.get(), 1);
+        assert_eq!(late.impact_records.get(), 0);
+        assert_eq!(late.mean_price_impact, None);
+        assert_eq!(late.mean_realized_spread, None);
+
+        events[2].event.first_available_ts = 140.into();
+        events.push(snapshot(130, "102", "104"));
+        events[3].event.first_available_ts = 141.into();
+        let exact = summarize(&events, &window).unwrap().trade_quotes;
+        assert_eq!(exact.impact_records.get(), 1);
+        assert_eq!(exact.mean_price_impact.as_deref(), Some("4"));
+        assert_eq!(exact.mean_realized_spread.as_deref(), Some("-2"));
+
+        events[3].event.first_available_ts = 140.into();
+        let latest = summarize(&events, &window).unwrap().trade_quotes;
+        assert_eq!(latest.mean_price_impact.as_deref(), Some("6"));
     }
 
     #[test]

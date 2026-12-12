@@ -940,7 +940,10 @@ class _ConfiguredStrategy(_PortfolioStrategy):
             self.volume_audit.append(
                 VolumeAudit(day, instrument, requested, filled, volume_limit=limit)
             )
-        reasons.update(dict.fromkeys(omitted, "insufficient_volume"))
+        # Repricing a capped sale can leave a buyer short of cash even below
+        # the volume limit. Keep the final rejection and the separate audit.
+        for key in omitted:
+            reasons.setdefault(key, "insufficient_volume")
         self.review_cash_shortfalls = cash_shortfalls
         return fills, orders, reasons
 

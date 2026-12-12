@@ -14,7 +14,9 @@ use sha2::{Digest, Sha256};
 use utoipa::ToSchema;
 
 mod directory;
+mod index;
 pub(crate) use directory::WalDirectory;
+use index::SeekIndex;
 
 pub(crate) const WAL_SUBDIRECTORIES: [&str; 2] = ["finance-state", "market-wal"];
 const VERSION: u32 = 1;
@@ -167,13 +169,20 @@ impl Checkpoint {
             .chain(self.active())
     }
 
-    fn verify_files(&self, dir: &WalDirectory) -> Result<u64> {
+    fn verify_files(&self, dir: &WalDirectory) -> Result<(u64, SeekIndex)> {
         let mut generation = 0;
+        let mut active = SeekIndex::default();
         for range in self.ranges() {
             let file = dir.open_segment(&segment_filename(range.first))?;
-            generation = self.verify_segment(&file, range, generation, None)?;
+            let (last, mut index) = self.verify_segment(&file, range, generation, None)?;
+            generation = last;
+            if range.sha256.is_some() {
+                index.publish(dir, &file, range);
+            } else {
+                active = index;
+            }
         }
-        Ok(generation)
+        Ok((generation, active))
     }
 
     fn verify_segment(
@@ -182,7 +191,7 @@ impl Checkpoint {
         range: SegmentRange<'_>,
         mut generation: u64,
         expected_license: Option<&Token>,
-    ) -> Result<u64> {
+    ) -> Result<(u64, SeekIndex)> {
         if let Some(expected) = range.sha256 {
             ensure!(
                 file_digest(file, range.bytes)? == expected,
@@ -191,6 +200,7 @@ impl Checkpoint {
             file.rewind()?;
         }
         let mut reader = SegmentReader::new(file, range)?;
+        let mut index = SeekIndex::default();
         while let Some((record, _)) = reader.next_record()? {
             ensure!(
                 record.generation.get() >= generation,
@@ -204,8 +214,13 @@ impl Checkpoint {
                 );
             }
             generation = record.generation.get();
+            index.record(
+                record.position.get() - range.first + 1,
+                range.bytes - reader.remaining,
+                generation,
+            );
         }
-        Ok(generation)
+        Ok((generation, index))
     }
 
     fn check_product(&self, event: &Event) -> Result<()> {
@@ -253,6 +268,7 @@ pub(crate) struct WalWriter {
     dir: WalDirectory,
     state: Checkpoint,
     active: Option<File>,
+    index: SeekIndex,
     staged_position: u64,
     staged_bytes: u64,
     poisoned: bool,
@@ -298,7 +314,7 @@ impl WalWriter {
                 Checkpoint::empty(source.clone(), product.clone())
             }
         };
-        let observed_generation = state.verify_files(&dir)?;
+        let (observed_generation, mut index) = state.verify_files(&dir)?;
         ensure!(
             state.generation.get() >= observed_generation,
             "WAL checkpoint predates a committed writer generation"
@@ -316,6 +332,7 @@ impl WalWriter {
                     file.sync_all()?;
                 }
                 file.seek(SeekFrom::Start(staged_bytes))?;
+                index.publish(&dir, &file, state.active().unwrap());
                 active = Some(file);
             } else {
                 dir.discard_segment(&name)?;
@@ -332,6 +349,7 @@ impl WalWriter {
             dir,
             state,
             active,
+            index,
             staged_position,
             staged_bytes,
             poisoned: false,
@@ -405,6 +423,11 @@ impl WalWriter {
         file.write_all(&payload)?;
         self.staged_bytes += frame_bytes as u64;
         self.staged_position = position;
+        self.index.record(
+            position - self.state.manifest.sealed_through.get(),
+            self.staged_bytes,
+            self.generation(),
+        );
         self.poisoned = false;
         Ok(position)
     }
@@ -424,6 +447,11 @@ impl WalWriter {
             next.active_bytes = self.staged_bytes.into();
             next.publish(&self.dir)?;
             self.state = next;
+            self.index.publish(
+                &self.dir,
+                self.active.as_ref().unwrap(),
+                self.state.active().unwrap(),
+            );
             self.poisoned = false;
         }
         Ok(self.durable_position())
@@ -452,6 +480,7 @@ impl WalWriter {
             next.publish(&self.dir)?;
             self.state = next;
             self.active = None;
+            self.index = SeekIndex::default();
             self.staged_bytes = 0;
             self.poisoned = false;
         }
@@ -502,9 +531,11 @@ impl WalWriter {
         let mut generation = 0;
         for range in restored.ranges() {
             let file = dir.open_segment(&segment_filename(range.first))?;
-            generation =
+            let (last, mut index) =
                 restored.verify_segment(&file, range, generation, Some(expected_license))?;
+            generation = last;
             file.sync_all()?;
+            index.publish(&dir, &file, range);
         }
         restored.generation = generation.into();
         dir.sync()?;
@@ -544,6 +575,7 @@ struct SegmentReader<'a> {
     remaining: u64,
     next: Option<u64>,
     last: u64,
+    generation: u64,
 }
 
 impl<'a> SegmentReader<'a> {
@@ -562,7 +594,28 @@ impl<'a> SegmentReader<'a> {
             remaining: range.bytes - MAGIC.len() as u64,
             next: Some(range.first),
             last: range.last,
+            generation: 0,
         })
+    }
+
+    fn after(
+        dir: &WalDirectory,
+        mut file: &'a File,
+        range: SegmentRange<'_>,
+        after: u64,
+    ) -> Result<Self> {
+        let mut reader = Self::new(file, range)?;
+        let block = after.saturating_sub(range.first - 1) / index::STRIDE;
+        if block > 0
+            && let Ok((offset, generation)) = SeekIndex::lookup(dir, file, range, block)
+        {
+            file.seek(SeekFrom::Start(offset))?;
+            reader.remaining = range.bytes - offset;
+            reader.reader = BufReader::new(file.take(reader.remaining));
+            reader.next = Some(range.first + block * index::STRIDE);
+            reader.generation = generation;
+        }
+        Ok(reader)
     }
 
     fn next_record(&mut self) -> Result<Option<(WalRecord, usize)>> {
@@ -597,6 +650,11 @@ impl<'a> SegmentReader<'a> {
             position == expected && generation > 0,
             "invalid committed WAL frame coordinates"
         );
+        ensure!(
+            generation >= self.generation,
+            "WAL writer generation regressed"
+        );
+        self.generation = generation;
         self.remaining -= frame_bytes as u64;
         ensure!(
             (position == self.last) == (self.remaining == 0),
@@ -727,7 +785,7 @@ impl WalReader {
         let mut bytes = 0;
         for range in self.state.ranges().filter(|range| range.last > after) {
             let file = dir.open_segment(&segment_filename(range.first))?;
-            let mut reader = SegmentReader::new(&file, range)?;
+            let mut reader = SegmentReader::after(dir, &file, range, after)?;
             while let Some((record, frame_bytes)) = reader.next_record()? {
                 self.state.check_product(&record.event)?;
                 ensure!(
@@ -776,7 +834,7 @@ impl WalReader {
             }
             let (wanted, remaining) = positions.split_at(count);
             let file = dir.open_segment(&segment_filename(range.first))?;
-            let mut reader = SegmentReader::new(&file, range)?;
+            let mut reader = SegmentReader::after(dir, &file, range, wanted[count - 1] - 1)?;
             let mut selected = Vec::new();
             for &target in wanted.iter().rev() {
                 loop {
@@ -843,6 +901,84 @@ mod tests {
 
     fn reader(root: &Path) -> WalReader {
         WalReader::open(root, SOURCE, PRODUCT).unwrap()
+    }
+
+    #[test]
+    fn sparse_replay_survives_reopens_rollovers_and_missing_or_stale_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let mut first = writer(root.path());
+        let trade = event(0);
+        let stride = index::STRIDE;
+        for _ in 0..stride {
+            first.append(&trade).unwrap();
+        }
+        first.flush().unwrap();
+        let cache = first.product_dir().join(format!("{}.seek", segment_id(1)));
+        let initial = fs::read(&cache).unwrap();
+        assert_eq!(initial.len(), 32 + 16);
+        drop(first);
+        let mut resumed = writer(root.path());
+        assert_eq!(fs::read(&cache).unwrap(), initial);
+        for _ in 0..stride {
+            resumed.append(&trade).unwrap();
+        }
+        resumed.flush().unwrap();
+        let second = fs::read(&cache).unwrap();
+        assert_eq!(second.len(), 32 + 16 * 2);
+        assert_eq!(initial[32..], second[32..48]);
+        resumed.append(&trade).unwrap();
+        resumed.append(&trade).unwrap();
+        resumed.flush().unwrap();
+        let saved = fs::read(&cache).unwrap();
+        assert_eq!(saved[32..], second[32..]);
+        assert_ne!(saved[..32], second[..32]);
+        let active = reader(root.path());
+        let dir = active.dir.as_ref().unwrap();
+        let range = active.state.active().unwrap();
+        let file = dir.open_segment(&segment_filename(1)).unwrap();
+        let mut page = SegmentReader::after(dir, &file, range, 2 * stride + 1).unwrap();
+        assert_eq!(page.next, Some(2 * stride + 1));
+        assert_eq!(page.generation, 2);
+        assert_eq!(
+            page.next_record().unwrap().unwrap().0.position.get(),
+            2 * stride + 1
+        );
+        let rows = active.read_after(stride - 1, 2).unwrap();
+        assert_eq!((rows[0].generation.get(), rows[1].generation.get()), (1, 2));
+        resumed.seal().unwrap();
+        resumed.append(&trade).unwrap();
+        resumed.flush().unwrap();
+        let check_page = || {
+            let rows = reader(root.path()).read_after(2 * stride, 3).unwrap();
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[2].position.get(), 2 * stride + 3);
+            assert_eq!(
+                reader(root.path())
+                    .read_latest_positions(&[2 * stride + 2, 2 * stride + 1])
+                    .unwrap(),
+                [rows[1].clone(), rows[0].clone()]
+            );
+        };
+        check_page();
+        fs::write(&cache, b"torn").unwrap();
+        check_page();
+        let mut damaged = saved.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        fs::write(&cache, damaged).unwrap();
+        check_page();
+        fs::remove_file(&cache).unwrap();
+        check_page();
+        fs::write(&cache, saved).unwrap();
+
+        // Same-sized corruption before the seek point invalidates the
+        // fingerprint, even when the original cache remains in place.
+        let segment = resumed.product_dir().join(segment_filename(1));
+        let mut bytes = fs::read(&segment).unwrap();
+        bytes[MAGIC.len() + FRAME_HEADER] ^= 1;
+        let replacement = resumed.product_dir().join("replaced");
+        fs::write(&replacement, bytes).unwrap();
+        fs::rename(&replacement, segment).unwrap();
+        assert!(reader(root.path()).read_after(2 * stride, 1).is_err());
     }
 
     #[test]
