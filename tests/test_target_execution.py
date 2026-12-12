@@ -21,7 +21,7 @@ from unittest.mock import Mock, patch
 from fertile_finance.runtime import decision, execution, paper_gateway, targets
 from fertile_finance.domain.strategy_evaluation import SmaCrossoverPlan
 from fertile_finance.runtime.execution_checks import Halt
-from fertile_finance.runtime.execution_layer import Snapshot
+from fertile_finance.runtime.execution_layer import Book, Snapshot
 
 ROOT = Path(__file__).resolve().parents[1]
 SYMBOL = "SYN.XNYS"
@@ -94,11 +94,9 @@ class ExecutionTests(unittest.TestCase):
         self.policy = execution.Limits(PLAN, {SYMBOL: 37}, 50, "1000", 100, 60)
         self.broker = Mock()
         self.broker.positions.return_value = {37: Decimal("2")}
-        self.broker.quote.return_value = (
-            Decimal("9.99"),
-            Decimal("10.01"),
-            Decimal("0.01"),
-        )
+        self.market = Mock()
+        self.market.book.return_value = Book(Decimal("9.99"), Decimal("10.01"), Mock())
+        self.broker.tick_size.return_value = Decimal("0.01")
         self.broker.submit.side_effect = self.submit
 
     def submit(self, ref, cid, delta, limit, previous, reserve):
@@ -130,7 +128,9 @@ class ExecutionTests(unittest.TestCase):
         )
 
     def execute(self, broker=None):
-        return execution.paper(self.source, self.db, self.policy, broker or self.broker)
+        return execution.paper(
+            self.source, self.db, self.policy, broker or self.broker, self.market
+        )
 
     def cli(self, *args, **env):
         return subprocess.run(
@@ -356,6 +356,18 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(self.execute(), 1)
         self.assertEqual(self.broker.submit.call_args.args[2], 1)
 
+    def test_reconciliation_does_not_need_market_access(self):
+        self.add()
+        t = execution.batch(self.source, 1)[0]
+        with self.db:
+            execution.journal(self.db, t, 2, Decimal("10.01"), "pending", None, 37)
+        self.broker.reconcile.return_value = ("Filled", 3)
+        self.market.book.side_effect = Halt("unavailable")
+        self.assertEqual(self.execute(), 0)
+        self.broker.reconcile.assert_called_once_with(t.key(), 37, 3)
+        self.market.book.assert_not_called()
+        self.broker.submit.assert_not_called()
+
     def test_partial_cancel_and_missing_response_do_not_resend(self):
         self.add()
 
@@ -398,14 +410,16 @@ class ExecutionTests(unittest.TestCase):
             replace(self.policy, max_order_usd="30.02"),
         ):
             with self.assertRaises(Halt):
-                execution.paper(self.source, self.db, limits, self.broker)
+                execution.paper(self.source, self.db, limits, self.broker, self.market)
         for quote in [
             ("10", "9", "0.01"),
             ("10", "10.50", "0.01"),
             ("10", "10.011", "0.01"),
             ("9.40", "9.41", "0.01"),
         ]:
-            self.broker.quote.return_value = tuple(map(Decimal, quote))
+            bid, ask, tick = map(Decimal, quote)
+            self.market.book.return_value = Book(bid, ask, Mock())
+            self.broker.tick_size.return_value = tick
             with self.assertRaises(Halt):
                 self.execute()
         self.broker.submit.assert_not_called()
@@ -419,9 +433,9 @@ class ExecutionTests(unittest.TestCase):
 
         def newer(*args):
             self.add(4, 2)
-            return self.broker.quote.return_value
+            return self.market.book.return_value
 
-        self.broker.quote.side_effect = newer
+        self.market.book.side_effect = newer
         with self.assertRaisesRegex(Halt, "superseded"):
             self.execute()
         self.assertEqual(
@@ -563,11 +577,16 @@ class PaperAdapterTests(unittest.TestCase):
         )
 
     def test_pinned_sdk_serializes_limit_and_exact_account_after_reservation(self):
-        with paper_gateway.Gateway(ACCOUNT) as gw:
+        with (
+            paper_gateway.Gateway(ACCOUNT) as gw,
+            paper_gateway.IBQuotes(ACCOUNT, {SYMBOL: 37}) as feed,
+        ):
             gw.check_open_orders()
             self.assertEqual(gw.positions(), {37: 2})
+            gw.prepare(SYMBOL, 37)
+            book = feed.book(SYMBOL)
             self.assertEqual(
-                gw.quote(SYMBOL, 37, 3),
+                (book.bid, book.ask, gw.tick_size(book.side(3))),
                 (Decimal("9.99"), Decimal("10.01"), Decimal("0.01")),
             )
             reserved = []
@@ -577,12 +596,18 @@ class PaperAdapterTests(unittest.TestCase):
                 3,
                 Decimal("10.01"),
                 2,
-                lambda: reserved.append(len(self.messages)),
+                book.guard(
+                    3, Decimal("10.01"), lambda: reserved.append(len(self.messages))
+                ),
             )
             self.assertEqual(result, ("Filled", 3))
             self.assertEqual(reserved, [0])
-        self.trade.connect.assert_called_once_with("127.0.0.1", 4002, 93)
+        self.assertEqual(
+            [call.args for call in self.trade.connect.call_args_list],
+            [("127.0.0.1", 4002, 93), ("127.0.0.1", 4002, 94)],
+        )
         self.trade.market_data.assert_called_once_with(1)
+        self.trade.cancel_data.assert_called_once()
         (msg,) = self.messages
         self.assertEqual(msg.contract.conId, 37)
         self.assertEqual(msg.order.account, ACCOUNT)
@@ -630,6 +655,10 @@ class PaperAdapterTests(unittest.TestCase):
             for _ in range(2):
                 execution.run(root, policy, False)
             self.assertEqual(len(self.messages), 1)
+            self.assertEqual(
+                [args.args[2] for args in self.trade.connect.call_args_list],
+                [93, 94, 93],
+            )
             self.assertFalse((path.parent / "simulate.sqlite3").exists())
             (book,) = path.parent.glob("paper-*.sqlite3")
             with closing(sqlite3.connect(book)) as db:
@@ -671,9 +700,10 @@ class PaperAdapterTests(unittest.TestCase):
             self.assertEqual(Decimal(str(message.order.lmtPrice)), Decimal("10.02"))
             execution.run(root, policy, False)
             self.assertEqual(len(self.messages), 1)
-            self.assertIn(
-                94, [args.args[2] for args in self.trade.connect.call_args_list]
+            self.assertEqual(
+                [args.args[2] for args in self.trade.connect.call_args_list], [93, 93]
             )
+            self.trade.market_data.assert_not_called()
 
     def test_reconciliation_requires_exact_identity(self):
         self.completed.append(
@@ -697,18 +727,36 @@ class PaperAdapterTests(unittest.TestCase):
                 gw.reconcile("missing", 37, 2)
 
     def test_empty_book_and_early_close_prevent_submission(self):
-        with paper_gateway.Gateway(ACCOUNT) as gw:
+        with (
+            paper_gateway.Gateway(ACCOUNT) as gw,
+            paper_gateway.IBQuotes(ACCOUNT, {SYMBOL: 37}) as feed,
+        ):
             gw.positions()
+            gw.prepare(SYMBOL, 37)
             reserve = Mock()
             self.size = Decimal(0)
-            gw.quote(SYMBOL, 37, 3)
+            book = feed.book(SYMBOL)
             with self.assertRaisesRegex(Halt, "empty_quote"):
-                gw.submit("test", 37, 3, Decimal("10.01"), 2, reserve)
+                gw.submit(
+                    "test",
+                    37,
+                    3,
+                    Decimal("10.01"),
+                    2,
+                    book.guard(3, Decimal("10.01"), reserve),
+                )
             self.size = Decimal(20)
-            gw.quote(SYMBOL, 37, 3)
+            book = feed.book(SYMBOL)
             self.clock.now.return_value = datetime(2025, 11, 28, 13)
             with self.assertRaisesRegex(Halt, "outside_regular_session"):
-                gw.submit("test", 37, 3, Decimal("10.01"), 2, reserve)
+                gw.submit(
+                    "test",
+                    37,
+                    3,
+                    Decimal("10.01"),
+                    2,
+                    book.guard(3, Decimal("10.01"), reserve),
+                )
             reserve.assert_not_called()
         self.assertFalse(self.messages)
 
@@ -726,22 +774,36 @@ class PaperAdapterTests(unittest.TestCase):
                 gw.check_open_orders()
             self.con_id = 38
             with self.assertRaisesRegex(Halt, "contract_mismatch"):
-                gw.quote(SYMBOL, 37, 3)
+                gw.prepare(SYMBOL, 37)
             self.con_id = 37
             self.kind = 3
-            with self.assertRaisesRegex(Halt, "non_realtime_quote"):
-                gw.quote(SYMBOL, 37, 3)
+            with (
+                paper_gateway.IBQuotes(ACCOUNT, {SYMBOL: 37}) as feed,
+                self.assertRaisesRegex(Halt, "non_realtime_quote"),
+            ):
+                feed.book(SYMBOL)
         self.assertFalse(self.messages)
 
     def test_stale_or_moved_quote_does_not_reserve_an_order(self):
-        with paper_gateway.Gateway(ACCOUNT) as gw:
+        with (
+            paper_gateway.Gateway(ACCOUNT) as gw,
+            paper_gateway.IBQuotes(ACCOUNT, {SYMBOL: 37}) as feed,
+        ):
             gw.positions()
-            gw.quote(SYMBOL, 37, 3)
+            gw.prepare(SYMBOL, 37)
+            book = feed.book(SYMBOL)
             reserve = Mock()
             with patch.object(
                 time, "monotonic_ns", return_value=time.monotonic_ns() + 4 * 10**9
             ):
                 with self.assertRaisesRegex(Halt, "quote_changed"):
-                    gw.submit("synthetic", 37, 3, Decimal("10.01"), 2, reserve)
+                    gw.submit(
+                        "synthetic",
+                        37,
+                        3,
+                        Decimal("10.01"),
+                        2,
+                        book.guard(3, Decimal("10.01"), reserve),
+                    )
             reserve.assert_not_called()
         self.assertFalse(self.messages)

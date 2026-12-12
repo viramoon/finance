@@ -47,6 +47,16 @@ class Book:
         require(delta and 0 < self.bid <= self.ask, "invalid_quote")
         return self.ask if delta > 0 else self.bid
 
+    def guard(self, delta: int, limit: Decimal, reserve: Callable[[], None]):
+        """Validate the selected side and the source's evidence at reservation."""
+
+        def checked():
+            require(limit == self.side(delta), "quote_changed")
+            self.verify()
+            reserve()
+
+        return checked
+
 
 class Market(Protocol):
     def book(self, symbol: str) -> Book: ...

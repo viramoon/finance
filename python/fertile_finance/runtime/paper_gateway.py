@@ -1,5 +1,6 @@
 """Short-lived IB paper session. No SDK client or callback is shared with market readers."""
 
+from contextlib import ExitStack
 from datetime import datetime
 from decimal import Decimal
 from importlib import import_module
@@ -239,18 +240,28 @@ class _Session:
         self.close()
 
 
-class IBQuotes(_Session):
-    """Optional market adapter with its own connection and no order methods."""
+class IBQuotes:
+    """Open the quote connection only if a reconciled order needs a price."""
 
     def __init__(self, account, contracts):
-        super().__init__(account, quotes=True)
+        self.account = account
         self.contracts = contracts
+        self.stack = ExitStack()
+        self.session = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.stack.close()
 
     def book(self, symbol: str):
-        contract = self.contract()
+        if self.session is None:
+            self.session = self.stack.enter_context(_Session(self.account, quotes=True))
+        contract = self.session.contract()
         contract.conId = self.contracts[symbol]
         contract.exchange = "SMART"
-        return _subscribe(self, contract)
+        return _subscribe(self.session, contract)
 
 
 def _subscribe(session, contract):
@@ -354,17 +365,6 @@ class Gateway(_Session):
         contract.exchange = "SMART"
         self.selected = contract
         self.rule_id = rule_id
-        self.local_book = None
-
-    def quote(self, symbol, cid, delta):
-        """Compatibility for callers explicitly using a single IB session."""
-        self.prepare(symbol, cid)
-        self.local_book = _subscribe(self, self.selected)
-        return (
-            self.local_book.bid,
-            self.local_book.ask,
-            self.tick_size(self.local_book.side(delta)),
-        )
 
     def tick_size(self, limit):
         bands = [
@@ -401,9 +401,6 @@ class Gateway(_Session):
                 self.held.get(cid, 0) == previous and self.selected.conId == cid,
                 "position_changed",
             )
-            if self.local_book is not None:
-                require(limit == self.local_book.side(delta), "quote_changed")
-                self.local_book.verify()
             require(regular_session(self.info), "outside_regular_session")
             oid = self.next_id
             if oid is None or not 0 <= oid < 2**31 - 1:

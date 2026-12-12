@@ -242,33 +242,39 @@ def settle(db, ref, status, filled):
 class PaperVenue:
     """Apply broker constraints to an already selected market book."""
 
-    def __init__(self, source, db, limits, broker, target, cid, *, tick=None):
+    def __init__(self, source, db, limits, broker, target, cid):
         self.source, self.db, self.limits, self.broker = source, db, limits, broker
-        self.target, self.cid, self.tick = target, cid, tick
+        self.target, self.cid = target, cid
 
     def execute(self, intent: Intent, book: Book):
         t = self.target
-        tick = (
-            self.tick
-            if self.tick is not None
-            else self.broker.tick_size(book.side(intent.delta))
+        require(
+            intent.venue == "ibkr"
+            and intent.symbol == t.symbol
+            and intent.target == t.shares,
+            "route_mismatch",
         )
+        tick = self.broker.tick_size(book.side(intent.delta))
         price = self.limits.price(t, intent.delta, book.bid, book.ask, tick)
 
         def reserve():
             require(checkpoint(self.source) == t.offset, "superseded")
             self.limits.validate(t)
-            book.verify()
             with self.db:
                 journal(self.db, t, intent.previous, price, "pending", None, self.cid)
 
         outcome = self.broker.submit(
-            t.key(), self.cid, intent.delta, price, intent.previous, reserve
+            t.key(),
+            self.cid,
+            intent.delta,
+            price,
+            intent.previous,
+            book.guard(intent.delta, price, reserve),
         )
         settle(self.db, t.key(), *outcome)
 
 
-def paper(source, db, limits, broker, market: Market | None = None):
+def paper(source, db, limits, broker, market: Market):
     # Reconcile even when a newer decision superseded an uncertain submission.
     broker.check_open_orders()
     for ref, con_id, delta in db.execute(
@@ -308,15 +314,8 @@ def paper(source, db, limits, broker, market: Market | None = None):
                 journal(db, t, previous, None, "unchanged", 0, cid)
             continue
         intent = Intent("ibkr", t.symbol, previous, t.shares)
-        if market is None:
-            # Compatibility with embedded, single-session callers.
-            bid, ask, tick = broker.quote(t.symbol, cid, delta)
-            PaperVenue(source, db, limits, broker, t, cid, tick=tick).execute(
-                intent, Book(bid, ask, lambda: None)
-            )
-        else:
-            broker.prepare(t.symbol, cid)
-            route(intent, market, PaperVenue(source, db, limits, broker, t, cid))
+        broker.prepare(t.symbol, cid)
+        route(intent, market, PaperVenue(source, db, limits, broker, t, cid))
         count += 1
     return count
 
