@@ -95,13 +95,14 @@ impl SeekIndex {
             }
         }
     }
+}
 
-    pub(super) fn lookup(
-        dir: &WalDirectory,
-        file: &File,
-        range: SegmentRange<'_>,
-        block: u64,
-    ) -> Result<(u64, u64)> {
+/// A single, verified snapshot of all offsets for an open segment. Never
+/// combine entries from different checkpoint publications in the same read.
+pub(super) struct VerifiedOffsets(Vec<u8>);
+
+impl VerifiedOffsets {
+    pub(super) fn load(dir: &WalDirectory, file: &File, range: SegmentRange<'_>) -> Result<Self> {
         let cache = dir
             .open_optional(&name(range.first))?
             .context("no seek cache")?;
@@ -122,9 +123,13 @@ impl SeekIndex {
             checksum(Sha256::new_with_prefix(entries), file, range)? == header,
             "invalid WAL seek cache"
         );
-        let entry = entries
+        Ok(Self(bytes))
+    }
+
+    pub(super) fn lookup(&self, range: SegmentRange<'_>, block: u64) -> Result<(u64, u64)> {
+        let entry = self.0[HEADER..]
             .chunks_exact(ENTRY)
-            .nth(block as usize - 1)
+            .nth(block.checked_sub(1).context("invalid WAL offset block")? as usize)
             .context("missing WAL offset")?;
         let offset = u64::from_le_bytes(entry[..8].try_into().unwrap());
         let generation = u64::from_le_bytes(entry[8..].try_into().unwrap());

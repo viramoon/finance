@@ -2,6 +2,7 @@
 //! prefix, so a valid frame left by an interrupted batch is still unconfirmed.
 
 use std::{
+    collections::VecDeque,
     fs::{self, File},
     io::{self, BufReader, Read, Seek, SeekFrom, Write},
     path::Path,
@@ -16,7 +17,7 @@ use utoipa::ToSchema;
 mod directory;
 mod index;
 pub(crate) use directory::WalDirectory;
-use index::SeekIndex;
+use index::{SeekIndex, VerifiedOffsets};
 
 pub(crate) const WAL_SUBDIRECTORIES: [&str; 2] = ["finance-state", "market-wal"];
 const VERSION: u32 = 1;
@@ -263,6 +264,43 @@ fn file_digest(file: &File, bytes: u64) -> Result<String> {
     Ok(format!("{:x}", digest.finalize()))
 }
 
+/// Reserve the fixed header first so even a large event is encoded only
+/// once. Allocation and validation finish before any rollover or file I/O.
+struct FrameBuffer(Vec<u8>);
+
+impl FrameBuffer {
+    fn encode(event: &Event, position: u64, generation: u64) -> Result<Vec<u8>> {
+        let mut frame = Self(vec![0; FRAME_HEADER + FRAME_POSITION]);
+        serde_json::to_writer(&mut frame, event)?;
+        let (header, body) = frame.0.split_at_mut(FRAME_HEADER);
+        header[..4].copy_from_slice(&(body.len() as u32).to_le_bytes());
+        body[..8].copy_from_slice(&position.to_le_bytes());
+        body[8..16].copy_from_slice(&generation.to_le_bytes());
+        let digest = Sha256::new_with_prefix(&header[..4])
+            .chain_update(body)
+            .finalize();
+        header[4..].copy_from_slice(&digest);
+        Ok(frame.0)
+    }
+}
+
+impl Write for FrameBuffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > FRAME_HEADER + FRAME_POSITION + MAX_EVENT_BYTES - self.0.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "market event exceeds the WAL frame size limit",
+            ));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Single-owner raw WAL writer. All public ingestion goes through admission.
 pub(crate) struct WalWriter {
     dir: WalDirectory,
@@ -388,17 +426,12 @@ impl WalWriter {
         self.check_writeable()?;
         self.state.check_product(event)?;
         event.validate()?;
-        let payload = serde_json::to_vec(event)?;
-        ensure!(
-            payload.len() <= MAX_EVENT_BYTES,
-            "market event exceeds the WAL frame size limit"
-        );
         let position = self
             .staged_position
             .checked_add(1)
             .context("WAL position exhausted")?;
-        let frame_bytes = FRAME_HEADER + FRAME_POSITION + payload.len();
-        if self.staged_bytes + frame_bytes as u64 > MAX_SEGMENT_BYTES {
+        let frame = FrameBuffer::encode(event, position, self.generation())?;
+        if self.staged_bytes + frame.len() as u64 > MAX_SEGMENT_BYTES {
             self.seal()?;
         }
         self.poisoned = true;
@@ -408,20 +441,8 @@ impl WalWriter {
             self.active = Some(file);
             self.staged_bytes = MAGIC.len() as u64;
         }
-        let length = ((FRAME_POSITION + payload.len()) as u32).to_le_bytes();
-        let mut coordinates = [0; FRAME_POSITION];
-        coordinates[..8].copy_from_slice(&position.to_le_bytes());
-        coordinates[8..].copy_from_slice(&self.generation().to_le_bytes());
-        let mut digest = Sha256::new();
-        digest.update(length);
-        digest.update(coordinates);
-        digest.update(&payload);
-        let file = self.active.as_mut().unwrap();
-        file.write_all(&length)?;
-        file.write_all(&digest.finalize())?;
-        file.write_all(&coordinates)?;
-        file.write_all(&payload)?;
-        self.staged_bytes += frame_bytes as u64;
+        self.active.as_mut().unwrap().write_all(&frame)?;
+        self.staged_bytes += frame.len() as u64;
         self.staged_position = position;
         self.index.record(
             position - self.state.manifest.sealed_through.get(),
@@ -600,22 +621,42 @@ impl<'a> SegmentReader<'a> {
 
     fn after(
         dir: &WalDirectory,
-        mut file: &'a File,
+        file: &'a File,
         range: SegmentRange<'_>,
         after: u64,
     ) -> Result<Self> {
         let mut reader = Self::new(file, range)?;
-        let block = after.saturating_sub(range.first - 1) / index::STRIDE;
-        if block > 0
-            && let Ok((offset, generation)) = SeekIndex::lookup(dir, file, range, block)
+        if after.saturating_sub(range.first - 1) >= index::STRIDE
+            && let Ok(offsets) = VerifiedOffsets::load(dir, file, range)
         {
-            file.seek(SeekFrom::Start(offset))?;
-            reader.remaining = range.bytes - offset;
-            reader.reader = BufReader::new(file.take(reader.remaining));
-            reader.next = Some(range.first + block * index::STRIDE);
-            reader.generation = generation;
+            reader.skip_to_block(file, range, &offsets, after + 1)?;
         }
         Ok(reader)
+    }
+
+    /// Advance only over complete blocks covered by the verified offsets.
+    /// Adjacent positions reuse the current buffered stream.
+    fn skip_to_block(
+        &mut self,
+        mut file: &'a File,
+        range: SegmentRange<'_>,
+        offsets: &VerifiedOffsets,
+        target: u64,
+    ) -> Result<()> {
+        let block = (target - range.first) / index::STRIDE;
+        let first = range.first + block * index::STRIDE;
+        if self.next.is_some_and(|next| next < first)
+            && let Ok((offset, generation)) = offsets.lookup(range, block)
+            && offset > range.bytes - self.remaining
+            && generation >= self.generation
+        {
+            file.seek(SeekFrom::Start(offset))?;
+            self.remaining = range.bytes - offset;
+            self.reader = BufReader::new(file.take(self.remaining));
+            self.next = Some(first);
+            self.generation = generation;
+        }
+        Ok(())
     }
 
     fn next_record(&mut self) -> Result<Option<(WalRecord, usize)>> {
@@ -671,6 +712,35 @@ impl<'a> SegmentReader<'a> {
             },
             frame_bytes,
         )))
+    }
+}
+
+/// A segment is decoded forwards, but its newest matches are returned first.
+/// Evict a match as soon as the newer matches alone fill the remaining page.
+struct SegmentTail {
+    matches: VecDeque<(WalRecord, usize)>,
+    bytes: usize,
+    budget: usize,
+}
+
+impl SegmentTail {
+    fn new(budget: usize) -> Self {
+        Self {
+            matches: VecDeque::new(),
+            bytes: 0,
+            budget,
+        }
+    }
+
+    fn push(&mut self, record: WalRecord, frame_bytes: usize) {
+        self.bytes += frame_bytes;
+        while let Some((_, oldest)) = self.matches.front()
+            && self.bytes - oldest >= self.budget
+        {
+            self.bytes -= oldest;
+            self.matches.pop_front();
+        }
+        self.matches.push_back((record, frame_bytes));
     }
 }
 
@@ -834,9 +904,17 @@ impl WalReader {
             }
             let (wanted, remaining) = positions.split_at(count);
             let file = dir.open_segment(&segment_filename(range.first))?;
-            let mut reader = SegmentReader::after(dir, &file, range, wanted[count - 1] - 1)?;
-            let mut selected = Vec::new();
+            let mut reader = SegmentReader::new(&file, range)?;
+            let offsets = if wanted[0] - range.first >= index::STRIDE {
+                VerifiedOffsets::load(dir, &file, range).ok()
+            } else {
+                None
+            };
+            let mut selected = SegmentTail::new(PAGE_BYTES - bytes);
             for &target in wanted.iter().rev() {
+                if let Some(offsets) = &offsets {
+                    reader.skip_to_block(&file, range, offsets, target)?;
+                }
                 loop {
                     let (record, frame_bytes) = reader
                         .next_record()?
@@ -849,17 +927,15 @@ impl WalReader {
                     let position = record.position.get();
                     ensure!(position <= target, "indexed WAL position is missing");
                     if position == target {
-                        selected.push((record, frame_bytes));
+                        selected.push(record, frame_bytes);
                         break;
                     }
                 }
             }
-            for (record, frame_bytes) in selected.into_iter().rev() {
-                records.push(record);
-                bytes += frame_bytes;
-                if bytes >= PAGE_BYTES {
-                    return Ok(records);
-                }
+            bytes += selected.bytes;
+            records.extend(selected.matches.into_iter().rev().map(|(record, _)| record));
+            if bytes >= PAGE_BYTES {
+                return Ok(records);
             }
             positions = remaining;
             if positions.is_empty() {
@@ -901,6 +977,184 @@ mod tests {
 
     fn reader(root: &Path) -> WalReader {
         WalReader::open(root, SOURCE, PRODUCT).unwrap()
+    }
+
+    #[test]
+    fn encoded_frame_preserves_the_v1_wire_layout_and_size_limit() {
+        let trade = event(0);
+        let mut body = Vec::new();
+        body.extend_from_slice(&u64::MAX.to_le_bytes());
+        body.extend_from_slice(&17_u64.to_le_bytes());
+        body.extend_from_slice(&serde_json::to_vec(&trade).unwrap());
+        let length = (body.len() as u32).to_le_bytes();
+        let digest = Sha256::digest([length.as_slice(), &body].concat());
+        assert_eq!(
+            FrameBuffer::encode(&trade, u64::MAX, 17).unwrap(),
+            [length.as_slice(), digest.as_slice(), &body].concat()
+        );
+
+        let mut frame = FrameBuffer(vec![0; FRAME_HEADER + FRAME_POSITION]);
+        frame.write_all(&vec![0; MAX_EVENT_BYTES]).unwrap();
+        assert_eq!(
+            frame.write_all(&[0]).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            frame.0.len(),
+            FRAME_HEADER + FRAME_POSITION + MAX_EVENT_BYTES
+        );
+    }
+
+    #[test]
+    fn oversized_append_keeps_preceding_staged_records_and_the_next_position() {
+        let root = tempfile::tempdir().unwrap();
+        let mut log = writer(root.path());
+        let trade = event(0);
+        let mut delta = event(10);
+        delta.product = trade.product.clone();
+        let finance_market_protocol::Message::Delta(changes) = &mut delta.message else {
+            unreachable!()
+        };
+        changes.updates.resize(100_000, changes.updates[0].clone());
+        log.append(&trade).unwrap();
+        let error = log.append(&delta).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("exceeds the WAL frame size limit")
+        );
+        assert_eq!(reader(root.path()).durable_position(), 0);
+        assert_eq!(log.append(&trade).unwrap(), 2);
+        log.flush().unwrap();
+        assert_eq!(reader(root.path()).read_after(0, 3).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn newest_segment_tail_matches_the_reverse_page_after_each_insert() {
+        let trade = event(0);
+        let sizes = [100, 270, 150, 310, 115, 500, 90, 105, 320];
+        for budget in [1, 100, 101, 370, 500, 750, 1000, PAGE_BYTES] {
+            let mut tail = SegmentTail::new(budget);
+            for (i, size) in sizes.into_iter().enumerate() {
+                tail.push(
+                    WalRecord {
+                        position: (i as u64 + 1).into(),
+                        generation: 1.into(),
+                        event: trade.clone(),
+                    },
+                    size,
+                );
+                let mut bytes = 0;
+                let mut expected = Vec::new();
+                for j in (0..=i).rev() {
+                    expected.push(j as u64 + 1);
+                    bytes += sizes[j];
+                    if bytes >= budget {
+                        break;
+                    }
+                }
+                assert_eq!(tail.bytes, bytes);
+                assert_eq!(
+                    tail.matches
+                        .iter()
+                        .rev()
+                        .map(|(record, _)| record.position.get())
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_matches_sequential_across_blocks_reopens_and_concurrent_growth() {
+        let root = tempfile::tempdir().unwrap();
+        let stride = index::STRIDE;
+        let trades = [event(0), event(1)];
+        let append = |log: &mut WalWriter, count: u64| {
+            for i in 0..count {
+                log.append(&trades[(i % 2) as usize]).unwrap();
+            }
+        };
+        let mut log = writer(root.path());
+        append(&mut log, stride + 1);
+        log.flush().unwrap();
+        drop(log);
+        let mut log = writer(root.path());
+        append(&mut log, 3 * stride + 3);
+        let sealed = log.seal().unwrap().sealed_through.get();
+        append(&mut log, 4 * stride);
+        let end = log.flush().unwrap();
+        let view = reader(root.path());
+        let all = view.read_after(0, MAX_REPLAY_RECORDS).unwrap();
+        let positions = [
+            end,
+            end - stride + 1,
+            end - stride,
+            sealed + 1,
+            sealed,
+            sealed - 1,
+            3 * stride + 1,
+            stride + 2,
+            stride + 1,
+            stride,
+            1,
+        ];
+        let check = || {
+            let actual = view.read_latest_positions(&positions).unwrap();
+            assert_eq!(actual.len(), positions.len());
+            for (record, position) in actual.iter().zip(positions) {
+                assert_eq!(record, &all[(position - 1) as usize]);
+            }
+        };
+        check();
+        append(&mut log, stride);
+        check();
+        log.flush().unwrap();
+        check();
+        assert!(view.read_latest_positions(&[end + 1]).is_err());
+        assert!(view.read_latest_positions(&[stride, stride]).is_err());
+        assert!(view.read_latest_positions(&[stride, sealed]).is_err());
+        assert!(view.read_latest_positions(&[0]).is_err());
+        fs::write(
+            log.product_dir().join(format!("{}.seek", segment_id(1))),
+            b"torn",
+        )
+        .unwrap();
+        check();
+    }
+
+    #[test]
+    fn a_changed_segment_cannot_skip_damage_between_sparse_matches() {
+        let root = tempfile::tempdir().unwrap();
+        let mut log = writer(root.path());
+        let trade = event(0);
+        let end = 4 * index::STRIDE + 1;
+        for _ in 0..end {
+            log.append(&trade).unwrap();
+        }
+        log.flush().unwrap();
+        let view = reader(root.path());
+        let dir = view.dir.as_ref().unwrap();
+        let range = view.state.active().unwrap();
+        let file = dir.open_segment(&segment_filename(1)).unwrap();
+        let offsets = VerifiedOffsets::load(dir, &file, range).unwrap();
+        let mut segment = SegmentReader::new(&file, range).unwrap();
+        segment.next_record().unwrap();
+        segment.skip_to_block(&file, range, &offsets, end).unwrap();
+        assert_eq!(segment.next, Some(end));
+        assert_eq!(
+            segment.next_record().unwrap().unwrap().0.position.get(),
+            end
+        );
+        let path = log.product_dir().join(segment_filename(1));
+        let mut bytes = fs::read(&path).unwrap();
+        let (offset, _) = offsets.lookup(range, 2).unwrap();
+        bytes[offset as usize + FRAME_HEADER] ^= 1;
+        let replacement = log.product_dir().join("changed");
+        fs::write(&replacement, bytes).unwrap();
+        fs::rename(replacement, path).unwrap();
+        assert!(view.read_latest_positions(&[end, 1]).is_err());
     }
 
     #[test]
