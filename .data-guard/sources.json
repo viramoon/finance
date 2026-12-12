@@ -212,7 +212,7 @@
       "source": "合成 FRED 初版、缺值及修订使用固定日期和手写数值。测试在临时目录生成 JSON 并校验截点、版本区间及缺值。用 sh scripts/export-fred-vintage-review-source.sh 导出当前提交的测试源码。"
     },
     "tests/test_target_execution.py": {
-      "sha256": "1c39dc3a3c4262fb81072771ff5a1a16fcd292e44f6347ac1592ae85a3dfa112",
+      "sha256": "abbecd49bec87bc96d619d87bd72925ddc152aa236a48f0884122a8be51244bf",
       "generator": "scripts/export-execution-review-source.sh",
       "seed": "fixed",
       "source": "手写合成的闭合行情、股数、报价及临界值，在临时 SQLite 中验证目标执行和 SDK 回报。用 sh scripts/export-execution-review-source.sh 导出提交的测试源码。"

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from decimal import localcontext
 import fcntl
 import hashlib
+from itertools import groupby
 import json
 import logging
 import os
@@ -123,6 +124,10 @@ class Limits:
 
 
 def initialize(db):
+    # Local ledger only. Keep each frame and each pre-submit reservation durable
+    # while allowing readers (including online backups) to retain a snapshot.
+    db.execute("PRAGMA journal_mode=WAL").fetchone()
+    db.execute("PRAGMA synchronous=FULL")
     db.executescript("""
         CREATE TABLE IF NOT EXISTS executions (
             ref TEXT PRIMARY KEY, replay_offset INTEGER NOT NULL,
@@ -165,37 +170,67 @@ def checkpoint(source):
     return row[0]
 
 
+_PAGE_SIZE = 256
+
+
+def _targets(source, after, end):
+    """Read an immutable committed prefix without holding a cursor over execution."""
+    if after >= end:
+        return
+    start = (after + 1, "")
+    while True:
+        rows = source.execute(
+            """SELECT replay_offset, instrument_id, plan_sha256, signal_ns, shares,
+                      reference, available_ns
+               FROM execution_targets
+               WHERE (replay_offset, instrument_id) >= (?, ?) AND replay_offset <= ?
+               ORDER BY replay_offset, instrument_id LIMIT ?""",
+            (*start, end, _PAGE_SIZE + 1),
+        ).fetchall()
+        more = len(rows) > _PAGE_SIZE
+        if more:
+            start = rows.pop()[:2]
+        for offset, instrument, plan, stamp, shares, price, available in rows:
+            yield Target(offset, plan, instrument, stamp, int(shares), price, available)
+        if not more:
+            return
+
+
 def batch(source, offset):
-    return [
-        Target(offset, plan, instrument, stamp, int(shares), price, available)
-        for plan, instrument, stamp, shares, price, available in source.execute(
-            """SELECT plan_sha256, instrument_id, signal_ns, shares, reference, available_ns
-               FROM execution_targets WHERE replay_offset=? ORDER BY instrument_id""",
-            (offset,),
-        )
-    ]
+    return list(_targets(source, offset - 1, offset))
 
 
-def simulate(source, db, market: Market | None = None, venue="local"):
-    """Simulate committed closes or the latest frame against a live feed."""
-    (last,) = db.execute(
+def _ledger_offset(db):
+    return db.execute(
         "SELECT COALESCE(MAX(replay_offset),0) FROM executions"
-    ).fetchone()
-    end = checkpoint(source)
+    ).fetchone()[0]
+
+
+def simulate(source, db, market: Market | None = None, venue="local", *, end=None):
+    """Simulate committed closes or the latest frame against a live feed."""
+    last = _ledger_offset(db)
+    if end is None:
+        end = checkpoint(source)
     require(last <= end, "checkpoint_regressed")
     count = 0
-    for (offset,) in source.execute(
-        "SELECT DISTINCT replay_offset FROM execution_targets WHERE replay_offset>? AND replay_offset<=? ORDER BY replay_offset",
-        (last if market is None else max(last, end - 1), end),
-    ):
+    after = last if market is None else max(last, end - 1)
+    # One writer owns this ledger. A cache miss reads the latest journal entry,
+    # including writes in the current transaction. A failed run discards the cache.
+    holdings = {}
+    for offset, frame in groupby(_targets(source, after, end), key=lambda t: t.offset):
         with db:
-            for t in batch(source, offset):
-                row = db.execute(
-                    "SELECT target,plan FROM executions WHERE instrument=? ORDER BY replay_offset DESC LIMIT 1",
-                    (t.symbol,),
-                ).fetchone()
+            for t in frame:
+                row = holdings.get(t.symbol)
+                if row is None:
+                    row = db.execute(
+                        "SELECT target,plan FROM executions WHERE instrument=? ORDER BY replay_offset DESC LIMIT 1",
+                        (t.symbol,),
+                    ).fetchone()
+                    if len(holdings) >= _PAGE_SIZE:
+                        holdings.clear()
                 require(not row or row[1] == t.plan, "plan_changed")
                 previous = row[0] if row else 0
+                holdings[t.symbol] = (t.shares, t.plan)
                 amount = abs(t.shares - previous)
                 # The execution ledger uses signed SQLite integers. An extreme
                 # target must never prevent the decision process committing.
@@ -218,6 +253,8 @@ def simulate(source, db, market: Market | None = None, venue="local"):
                     Simulation(fill),
                 )
                 count += 1
+            if market is not None:
+                require(checkpoint(source) == offset, "superseded")
     return count
 
 
@@ -274,7 +311,7 @@ class PaperVenue:
         settle(self.db, t.key(), *outcome)
 
 
-def paper(source, db, limits, broker, market: Market):
+def paper(source, db, limits, broker, market: Market, *, expected_offset=None):
     # Reconcile even when a newer decision superseded an uncertain submission.
     broker.check_open_orders()
     for ref, con_id, delta in db.execute(
@@ -282,6 +319,8 @@ def paper(source, db, limits, broker, market: Market):
     ).fetchall():
         settle(db, ref, *broker.reconcile(ref, con_id, delta))
     offset = checkpoint(source)
+    require(_ledger_offset(db) <= offset, "checkpoint_regressed")
+    require(expected_offset is None or offset == expected_offset, "superseded")
     targets = batch(source, offset)
     todo = []
     for t in targets:
@@ -311,6 +350,7 @@ def paper(source, db, limits, broker, market: Market):
     for delta, t, cid, previous in sorted(orders, key=lambda x: x[0]):
         if not delta:
             with db:
+                require(checkpoint(source) == t.offset, "superseded")
                 journal(db, t, previous, None, "unchanged", 0, cid)
             continue
         intent = Intent("ibkr", t.symbol, previous, t.shares)
@@ -386,7 +426,7 @@ def run(root, policy, follow, *, market=None, venue=None):
             offset = checkpoint(source)
             if seen != offset:
                 if limits is None:
-                    count = simulate(source, db, market, venue)
+                    count = simulate(source, db, market, venue, end=offset)
                 else:
                     # Never forward native SDK diagnostics, including exception payloads.
                     from .paper_gateway import Gateway, IBQuotes
@@ -400,7 +440,9 @@ def run(root, policy, follow, *, market=None, venue=None):
                                 IBQuotes(account, limits.contracts)
                             )
                         )
-                        count = paper(source, db, limits, gateway, feed)
+                        count = paper(
+                            source, db, limits, gateway, feed, expected_offset=offset
+                        )
                 print(
                     json.dumps(
                         {
