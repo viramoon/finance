@@ -48,7 +48,7 @@ perpetual:
 
 - 订阅差分深度后缓存收到的更新，再请求每侧最多 1,000 档的 REST 快照。现货首条可用帧覆盖 `lastUpdateId + 1`，之后覆盖下一 ID。USDⓈ-M 首条帧覆盖 `lastUpdateId`，之后必须满足 `pu == 上一条 u`。快照已覆盖的旧帧及重复帧丢弃。每档更新为绝对数量，零数量删除价位。
 - 桥接成功才发布快照和增量。先检查原生序号，再用与 F1 相同的精确运算核对增量价量步长，通过后才缓存或应用。连续序号的增量若不符合价格或数量步长，使用 `binance_depth_invalid_increment` 报告缺口。断序、无法应用的增量、缓冲溢出或会话断开时丢弃簿，发出 `gap` 和新 epoch 的 `reset`，随后重新连接并请求快照。单个深度流发生缺口会重建本进程的公共会话，其余已启动流标记为断连。恢复后 F3 记录当前簿从快照恢复及历史缺口不可补齐两种结果。历史缺量未知，恢复簿计数为 1。
-- CLI 的 JSON 状态为 `disabled_by_profile`、`connecting`、`synchronizing`、`live`、`recovering`、`rate_limited`、`region_restricted` 或 `stopped`。 `live` 表示所选深度流已完成快照桥接。暂时断开以 1–60 秒退避重连。418/429 至少等待 60 秒，`Retry-After` 秒数或 HTTP 日期可延长等待，单次等待上限 24 小时。
+- CLI 的 JSON 状态为 `disabled_by_profile`、`connecting`、`synchronizing`、`live`、`recovering`、`rate_limited`、`region_restricted` 或 `stopped`。 `live` 表示所选深度流已完成快照桥接。暂时断开以 1–60 秒退避重连。418/429 至少等待 60 秒，`Retry-After` 秒数或 HTTP 日期可延长等待，单次等待上限 24 小时。并发请求同时失败时，优先处理 403/451 区域拒绝。多条 418/429 共用最长的有效等待时间，任务完成顺序不影响重试。
 - REST 或 WebSocket 握手返回 403/451 时，关闭公共会话，记录 `region_restricted` 及 `http_status`，成功退出并停止自动重试。部署守护应设置为仅失败重启。核对适用地区与产品可用性后，运维可通过新一次显式启动重新取证。
 
 进程使用原有 `finance-state/market-wal` 与投影目录，不占用监听端口。HTTP `/api/v1/market/binance/status` 读取 profile 状态和许可，采集进程状态见上述日志。行情正文、水位和缺口使用 F3 已授权记录的查询。调试使用合成报文。[第三批读契约](../api.md#第三批读契约) · [合成报文](../../crates/finance-collector/fixtures/binance/README.md)

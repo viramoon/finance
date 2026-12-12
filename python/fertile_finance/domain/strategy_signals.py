@@ -296,7 +296,7 @@ class BundleSignalEvaluator:
                 )
             if exits:
                 targets[key], reasons[key] = 0, "recipe_exit"
-        if equity is None or not sleeve.budget:
+        if equity is None:
             return targets, reasons
         parameters = entry["params"]
         threshold = plan_decimal(parameters["threshold"])
@@ -334,7 +334,7 @@ class BundleSignalEvaluator:
 
     def _weight_targets(self, sleeve, state, session, equity, *, recipe_id):
         targets, reasons = dict(state.shares), {}
-        if equity is None or not sleeve.budget:
+        if equity is None:
             return targets, reasons
         recipe = sleeve.recipe
         allocator = self.modules[recipe["allocator"]]
@@ -468,7 +468,12 @@ class BundleSignalEvaluator:
         targets, reasons = {}, {}
         for recipe, sleeve in self.sleeves.items():
             state = session.sleeves[recipe]
-            if sleeve.recipe["type"] == "entry_exit":
+            if not sleeve.budget:
+                # An external snapshot may still hold shares after the budget
+                # has been set to zero. Exits don't need marks or allocation.
+                target = dict.fromkeys(state.shares, 0)
+                recipe_reasons = dict.fromkeys(state.shares, "sleeve_gross_limit")
+            elif sleeve.recipe["type"] == "entry_exit":
                 target, recipe_reasons = self._entry_targets(
                     sleeve, state, session, equity
                 )

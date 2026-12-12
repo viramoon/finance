@@ -3,6 +3,7 @@
 import argparse
 from contextlib import closing, nullcontext
 from dataclasses import dataclass
+from datetime import datetime
 import fcntl
 import json
 import os
@@ -375,6 +376,9 @@ def checked_review(review):
             set(sessions)
         ):
             raise ValueError("invalid review bar sessions")
+    # Check the sidecar before taking the queue write lock. A non-finite
+    # number or unpaired surrogate would fail serialization or SQLite binding.
+    json.dumps(review, allow_nan=False, ensure_ascii=False).encode("utf-8")
     return review
 
 
@@ -403,6 +407,50 @@ def reap(db, jobs):
                 status, summary, error, review = job_result(job, code)
             job.scratch.cleanup()
             finish(db, row, status, summary, error, review=review)
+
+
+def summary_time(value: str) -> tuple[datetime, int]:
+    # datetime truncates sub-microsecond digits. Keep the whole fractional
+    # second for comparison because the API uses chrono with ns precision.
+    match = re.fullmatch(
+        r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})"
+        r"(?:\.([0-9]{1,9}))?(Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])",
+        value,
+    )
+    if not match:
+        raise ValueError("invalid summary timestamp")
+    seconds, fraction, zone = match.groups()
+    return datetime.fromisoformat(seconds + zone), int((fraction or "").ljust(9, "0"))
+
+
+def check_summary(result: dict) -> None:
+    """Validate the wire fields required by finance-api's BacktestSummary."""
+    labels = {"run_id", "strategy", "instrument", "currency"}
+    counts = {"total_orders", "total_positions"}
+    reports = {"research", "run_manifest", "strategy_report"}
+    fields = labels | counts | reports | {"start", "end", "generated_at", "pnl"}
+    if result.keys() - fields:
+        raise ValueError("unknown summary field")
+    if not all(isinstance(result[k], str) and result[k] for k in labels):
+        raise ValueError("invalid summary label")
+    if not all(type(result[k]) is int and 0 <= result[k] < 2**64 for k in counts):
+        raise ValueError("invalid summary count")
+    summary_time(result["generated_at"])
+    if summary_time(result["start"]) > summary_time(result["end"]):
+        raise ValueError("reversed summary interval")
+    pnl = result["pnl"]
+    if not re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?", pnl):
+        raise ValueError("invalid pnl")
+    # rust_decimal stores a 96-bit coefficient and a scale of at most 28.
+    whole, _, fraction = pnl.removeprefix("-").partition(".")
+    if len(fraction) > 28 or int(whole + fraction) >= 2**96:
+        raise ValueError("pnl exceeds decimal precision")
+    for key in reports:
+        required = result["strategy"] == "StrategyBundle" and key != "research"
+        if (required or result.get(key) is not None) and not isinstance(
+            result.get(key), dict
+        ):
+            raise ValueError("invalid summary report")
 
 
 def job_result(job, code):
@@ -440,21 +488,15 @@ def job_result(job, code):
         ):
             raise ValueError("invalid strategy error")
         job_error = research_error or strategy_error
-        if job_error is None and not isinstance(result["pnl"], str):
-            raise ValueError("invalid pnl")
-        if result.get("strategy") == "StrategyBundle" and not all(
-            isinstance(result.get(key), dict)
-            for key in ("run_manifest", "strategy_report")
-        ):
-            raise ValueError("invalid configured backtest report")
-        review = None
-        if job_error is None and "review" in result:
-            review = checked_review(result.pop("review"))
-    except (OSError, ValueError, KeyError, TypeError):
+        if job_error is not None:
+            return "failed", None, job_error, None
+        review = checked_review(result.pop("review")) if "review" in result else None
+        check_summary(result)
+        summary = json.dumps(result, allow_nan=False, ensure_ascii=False)
+        summary.encode("utf-8")
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return "failed", None, "invalid_result", None
-    if job_error is not None:
-        return "failed", None, job_error, None
-    return "succeeded", json.dumps(result), None, review
+    return "succeeded", summary, None, review
 
 
 def run_worker(

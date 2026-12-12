@@ -11,6 +11,7 @@
 - `record_local=true` 时，`publish` 返回 `Staged(position)`。调用方按时间或批大小调用 `flush()`，用其返回的持久位置确认投递。文件达到滚动上限时写入端也会提交并封闭前一段，确认仍以成功的 `flush` 或 `seal` 返回值为准。`seal()` 提交当前批、封闭非空活动段并返回本地清单。`seal_for_backup()` 额外检查云备份授权。退出前调用方负责主动提交或封段。
 - 仅展示的产品只在进程内提供 `display_events()`，窗口最多 5 秒、256 条并受 16 MiB 的编码大小约束。调用方可在空闲时调用 `expire_display()` 释放内存。此路径不创建任何行情文件或持久状态。缺少展示与落盘权限时返回 `Denied`。投影只把已获准落盘的事件转换为归档与查询索引，F6 等非展示计算由调用方另行检查 `derive_non_display`。
 - `report_quality(QualityReport)` 记录流的 `channel`、`instrument_id`、含端点的 UTC 纳秒区间、原因、恢复类别与计数，重复报告同一区间和相同内容时幂等。原因包括 `license_skip`、`rotation`、`source_rate_limit`、`disconnected`、`source_gap` 和 `storage_unavailable`。恢复类别为 `tick_backfilled`（已逐笔补齐）、`bar_backfilled`（仅 bar 补齐）、`book_restored_from_snapshot`（从新快照恢复当前簿）、`history_unrecoverable`（历史缺口不可补）。`outcome: null` 表示待恢复，`count: null` 表示数量未知。计数为恢复的条目数，或不可恢复区间内已知缺失的条目数。有落盘权限的产品将报告保存在本机。其余产品仅在内存中保存最多 256 条，`MarketIngress::quality()` 只返回收到后 5 秒内的记录，期间的重复报告沿用首次到期时间。写入时清理过期质量记录，空闲适配器可调用 `expire_display()` 释放这些记录的内存。
+- `report_quality_batch` 一次接收同一产品的多条报告。全批区间通过校验后，按首次出现顺序去重追加。已有报告及批内的重复项均跳过。落盘产品沿用 `quality.json` 数组格式，每批最多原子替换一次，重复整批不写文件。Binance、Hyperliquid 断线及恢复和期权历史核验按产品汇总同批报告。
 
 `ibkr/nasdaq-totalview` 为仅展示产品。共享入口按产品拒绝开启本地记录、非展示派生或 Drive 备份的策略。深度适配器通过内存接口交付场所簿，无需实例化 WAL 入口或提供数据根。[Nasdaq TotalView 场所深度](integrations/ib.md#nasdaq-totalview-场所深度)
 
@@ -31,6 +32,8 @@ WAL 段、写锁和写入或恢复时读取的元数据须为单链接普通文�
 | 帧正文 | 小端 `u64` WAL 位置、小端 `u64` 写者代际、UTF-8 F1 事件 JSON |
 
 单个 F1 JSON 上限 4 MiB，单段上限 64 MiB。段文件与目录实体同步后，通过原子替换和目录同步发布内部 checkpoint。读者可以在写者工作期间读取一致的已提交前缀。启动恢复将活动段截断到已发布的字节偏移，忽略未确认的完整或半条尾记录。已提交的长度、校验、位置或 F1 数据不合格时恢复报错。确认调用遇到 I/O 错误后，重新打开写者并按已确认位置重投，保留 F1 原位置和修订。
+
+每段可附带一个本机 `<id>.seek` 缓存，每 128 条记录追加 16 字节，保存字节偏移与写者代际。提交新数据时更新 32 字节摘要，沿用已写入的偏移。读者核对缓存的 SHA-256、段文件身份、变更时间及已提交范围，命中后从游标前最近的偏移开始逐帧核对校验和、位置、代际与产品。缓存缺失、损坏或段文件已变更时从段首校验。旧段可直接读取，写者打开及封段恢复时仍逐帧完整校验并重建缓存。缓存不进入备份清单，写入失败不影响 WAL 提交。
 
 `finance-market-wal` 是本地命令行工具，显式接受 `--data-root PATH`。下表除 `products`、`restore` 外都接受 `--source SOURCE --product PRODUCT`。标量位置以十进制字符串传输。读取一页时结果固定在该次调用选定的持久前缀。
 

@@ -453,35 +453,40 @@ class _PortfolioStrategy(Strategy):
         day = event.date
         prices = self._margin_execution_prices(event) if self.margin is not None else {}
 
-        def execution_order(key):
-            change = changes[key]
+        # An apparent reversal can become a pure reduction after membership
+        # or volume limits. Classify only the executable leg for margin checks.
+        orders = []
+        for key, change in changes.items():
+            requested = abs(change)
+            size = requested
+            if key not in self.inputs.members[day]:
+                held = self.shares[key]
+                size = (
+                    min(abs(held), requested)
+                    if self.margin is not None and held * change < 0
+                    else 0
+                )
+                if size < requested:
+                    self.gaps.append(DataGap(day, key, "execution_inactive"))
+                if not size:
+                    continue
+            bar = self.inputs.bars[day].get(key)
+            volume_limit = size
+            if self.settings.enforce_volume and bar is not None:
+                volume_limit = clip_volume(size, int(bar.volume.as_decimal()))
+            orders.append((key, change, size, volume_limit))
+
+        def execution_order(order):
+            key, change, _, volume_limit = order
             held = self.shares[key]
             reduces = (
                 self.margin is not None
                 and held * change < 0
-                and abs(change) <= abs(held)
+                and volume_limit <= abs(held)
             )
             return (not reduces, change > 0, key)
 
-        for key in sorted(changes, key=execution_order):
-            change = changes[key]
-            if key not in self.inputs.members[day]:
-                held = self.shares[key]
-                reduction = (
-                    min(abs(held), abs(change))
-                    if self.margin is not None and held * change < 0
-                    else 0
-                )
-                if reduction < abs(change):
-                    self.gaps.append(DataGap(day, key, "execution_inactive"))
-                if not reduction:
-                    continue
-                change = reduction if change > 0 else -reduction
-            requested = abs(change)
-            bar = self.inputs.bars[day].get(key)
-            volume_limit = requested
-            if self.settings.enforce_volume and bar is not None:
-                volume_limit = clip_volume(requested, int(bar.volume.as_decimal()))
+        for key, change, size, volume_limit in sorted(orders, key=execution_order):
             side = OrderSide.BUY if change > 0 else OrderSide.SELL
             filled = (
                 self._execute_order(
@@ -490,9 +495,11 @@ class _PortfolioStrategy(Strategy):
                 if volume_limit
                 else 0
             )
-            if volume_limit < requested:
+            if volume_limit < size:
                 self.volume_audit.append(
-                    VolumeAudit(day, key, requested, filled, volume_limit=volume_limit)
+                    VolumeAudit(
+                        day, key, abs(change), filled, volume_limit=volume_limit
+                    )
                 )
                 self.gaps.append(DataGap(day, key, "insufficient_volume"))
 

@@ -289,7 +289,8 @@ fn observed_events(
 ) -> Result<(Vec<Observed>, AnalyticsCoverage), ApiError> {
     let mut cursor = after;
     let mut result = Vec::<Observed>::new();
-    let mut locations = HashMap::new();
+    let mut locations = HashMap::<_, usize>::new();
+    let mut corrections = Vec::new();
     let mut previous = HashMap::<Token, usize>::new();
     let mut coverage = AnalyticsCoverage {
         prior_wal_omitted: after > 0,
@@ -313,11 +314,26 @@ fn observed_events(
                 return Err(storage_error());
             }
             cursor = record.position.get();
-            let event = record.event;
+            let mut event = record.event;
             if event.first_available_ts.get() > window.as_of
                 || &event.instrument_id != id
                 || (event.channel != window.trade_channel && event.channel != window.book_channel)
             {
+                continue;
+            }
+            // The reader and filters already pin source, product and instrument.
+            // As in the projector, only the receipt clock may change on redelivery.
+            let position = (event.channel.clone(), event.epoch, event.seq);
+            if let Some(&index) = locations.get(&position) {
+                let original = &result[index].event;
+                event.receive_ts = original.receive_ts;
+                if event != *original {
+                    return Err(error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "market_storage_error",
+                        "Conflicting market events at the same stream position",
+                    ));
+                }
                 continue;
             }
             let broken_before = previous
@@ -346,33 +362,40 @@ fn observed_events(
                     correction.target_epoch,
                     correction.target_seq,
                 );
-                if let Some(&index) = locations.get(&key) {
-                    let target: &mut Observed = &mut result[index];
-                    let replacement: Message = correction.replacement.clone().into();
-                    if std::mem::discriminant(&target.event.message)
-                        != std::mem::discriminant(&replacement)
-                        || target.event.revision >= event.revision
-                    {
-                        return Err(storage_error());
-                    }
-                    target.event.message = replacement;
-                    target.event.exchange_ts = event.exchange_ts;
-                    target.event.first_available_ts = event.first_available_ts;
-                    target.event.revision = event.revision;
+                if let Some(&index) = locations.get(&key)
+                    && !matches!(result[index].event.message, Message::Correction(_))
+                {
+                    corrections.push((index, result.len()));
                 } else {
                     unmatched += 1;
                 }
-            } else {
-                locations.insert(
-                    (event.channel.clone(), event.epoch, event.seq),
-                    result.len(),
-                );
             }
+            locations.insert(position, result.len());
             result.push(Observed {
                 event,
                 break_before: broken_before,
             });
         }
+    }
+    // Preserve original envelopes for retry comparison across the entire WAL
+    // range, then apply unique corrections in delivery order.
+    for (index, update) in corrections {
+        let (prior, rest) = result.split_at_mut(update);
+        let target = &mut prior[index].event;
+        let event = &rest[0].event;
+        let Message::Correction(correction) = &event.message else {
+            unreachable!("only correction positions are queued")
+        };
+        let replacement: Message = correction.replacement.clone().into();
+        if std::mem::discriminant(&target.message) != std::mem::discriminant(&replacement)
+            || target.revision >= event.revision
+        {
+            return Err(storage_error());
+        }
+        target.message = replacement;
+        target.exchange_ts = event.exchange_ts;
+        target.first_available_ts = event.first_available_ts;
+        target.revision = event.revision;
     }
     coverage.broken_successors = broken.into();
     coverage.unmatched_corrections = unmatched.into();

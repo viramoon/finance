@@ -275,39 +275,39 @@ impl Product {
             let observed = stream.last_receive.unwrap_or(0).max(observation.receive);
             stream.last_receive = Some(observed);
             if let Some((from, cause)) = stream.gap.take() {
-                self.report(
+                let mut reports = vec![Self::report(
                     instrument,
                     channel,
                     from,
                     observed,
                     cause,
                     Some(RecoveryOutcome::HistoryUnrecoverable),
-                )?;
+                )?];
                 if channel == Channel::Depth {
-                    self.report(
+                    reports.push(Self::report(
                         instrument,
                         channel,
                         from,
                         observed,
                         cause,
                         Some(RecoveryOutcome::BookRestoredFromSnapshot),
-                    )?;
+                    )?);
                 }
+                self.ingress.report_quality_batch(reports)?;
             }
         }
         Ok(())
     }
 
     fn report(
-        &mut self,
         instrument: &Instrument,
         channel: Channel,
         from: u64,
         to: u64,
         cause: GapCause,
         outcome: Option<RecoveryOutcome>,
-    ) -> Result<()> {
-        self.ingress.report_quality(QualityReport {
+    ) -> Result<QualityReport> {
+        Ok(QualityReport {
             channel: channel.name().parse()?,
             instrument_id: instrument.instrument_id.clone(),
             from_ts: from.into(),
@@ -684,6 +684,7 @@ impl<'a, O: Observer> Feed<'a, O> {
 
     fn interrupt(&mut self, end: End) -> Result<()> {
         let receive = now()?;
+        let mut reports = BTreeMap::<_, Vec<_>>::new();
         for (&market, symbols) in &mut self.markets {
             for (index, symbol) in symbols.iter_mut().enumerate() {
                 symbol.book = Book::default();
@@ -722,7 +723,17 @@ impl<'a, O: Observer> Feed<'a, O> {
                         Observation::control(gap, receive),
                         self.observer,
                     )?;
-                    product.report(&symbol.instrument, channel, from, receive, cause, None)?;
+                    reports
+                        .entry(product_for(market, channel))
+                        .or_default()
+                        .push(Product::report(
+                            &symbol.instrument,
+                            channel,
+                            from,
+                            receive,
+                            cause,
+                            None,
+                        )?);
                     stream.gap = Some((from, cause));
                     stream.epoch = stream
                         .epoch
@@ -742,6 +753,13 @@ impl<'a, O: Observer> Feed<'a, O> {
                     )?;
                 }
             }
+        }
+        for (name, batch) in reports {
+            self.products
+                .get_mut(name)
+                .expect("enabled product")
+                .ingress
+                .report_quality_batch(batch)?;
         }
         self.flush()
     }

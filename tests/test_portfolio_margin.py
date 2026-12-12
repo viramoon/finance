@@ -141,6 +141,59 @@ class PortfolioMarginTests(unittest.TestCase):
         )
         self.assertEqual(result.cash, Decimal(1000))
 
+    def test_clipped_reversal_frees_margin_before_new_short_regardless_of_id(self):
+        day, execution = self.days[1:3]
+        config = replace(
+            self.config,
+            margin=replace(
+                MARGIN, initial_margin_rate=Decimal(1), max_leverage=Decimal(1)
+            ),
+            rebalance_every=1,
+            enforce_volume=True,
+        )
+        for held, new in ((B, A), (A, B)):
+            for exits in (False, True):
+                with self.subTest(held=held, exits=exits):
+                    universe = self.universe
+                    if exits:
+                        opening = int(nyse().schedule.at[str(execution), "open"].value)
+                        universe += (UniverseSnapshot(execution, opening, (new,)),)
+                    result = run_portfolio_backtest(
+                        assets=(
+                            self.asset(held, volumes=(100, 100, 10, 100)),
+                            self.asset(new),
+                        ),
+                        universe=universe,
+                        config=config,
+                        start=self.start,
+                        end=execution,
+                        targets=(
+                            TargetWeights(
+                                self.start, self.closes[self.start], {held: Decimal(1)}
+                            ),
+                            TargetWeights(
+                                day,
+                                self.closes[day],
+                                dict.fromkeys((held, new), Decimal("-0.5")),
+                            ),
+                        ),
+                    )
+                    self.assertEqual(
+                        [
+                            (row.instrument_id, row.quantity)
+                            for row in result.fills
+                            if row.fill_date == execution
+                        ],
+                        [(held, Decimal(10)), (new, Decimal(5))],
+                    )
+                    self.assertEqual(result.positions, {new: Decimal(-5)})
+                    self.assertEqual(result.cash, Decimal(1500))
+                    if not exits:
+                        (audit,) = result.volume_audit
+                        self.assertEqual(
+                            (audit.requested_quantity, audit.filled_quantity), (15, 10)
+                        )
+
     def test_marked_maintenance_breach_and_missing_mark_fail_closed(self):
         for quote, reason in (
             ("58", "margin_maintenance_breach"),

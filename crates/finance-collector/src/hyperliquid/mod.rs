@@ -346,29 +346,29 @@ impl Hyperliquid {
         let Some(started) = self.connected_since.take() else {
             return Ok(());
         };
-        let mut observed = false;
+        let mut reports = Vec::new();
         for asset in self.assets.values_mut() {
             for channel in Channel::ALL {
                 let stream = &mut asset.streams[channel as usize];
                 if stream.gap_from_ts.is_none() {
-                    observed = true;
                     let from = stream
                         .last_receive_ts
                         .take()
                         .map_or(started, |last| last.saturating_add(1));
                     stream.gap_from_ts = Some(from);
-                    self.ingress.report_quality(quality(
+                    reports.push(quality(
                         &asset.instrument,
                         channel,
                         from,
                         receive_ts.max(from),
                         None,
                         None,
-                    ))?;
+                    ));
                 }
             }
         }
-        if observed {
+        if !reports.is_empty() {
+            self.ingress.report_quality_batch(reports)?;
             self.reset_streams(receive_ts, "disconnected")?;
             self.ingress.flush()?;
         }
@@ -578,28 +578,28 @@ impl Hyperliquid {
             .publish(market, &asset.instrument, &self.capability)?;
         if let Some(from) = from {
             self.ingress.flush()?;
+            let mut reports = Vec::new();
             if has_gap {
-                self.ingress.report_quality(quality(
+                reports.push(quality(
                     &asset.instrument,
                     channel,
                     from,
                     receive_ts - 1,
                     Some(RecoveryOutcome::HistoryUnrecoverable),
                     None,
-                ))?;
+                ));
             }
-        }
-        if let Some(from) = from
-            && channel == Channel::Book
-        {
-            self.ingress.report_quality(quality(
-                &asset.instrument,
-                channel,
-                from.min(receive_ts),
-                receive_ts,
-                Some(RecoveryOutcome::BookRestoredFromSnapshot),
-                Some(1),
-            ))?;
+            if channel == Channel::Book {
+                reports.push(quality(
+                    &asset.instrument,
+                    channel,
+                    from.min(receive_ts),
+                    receive_ts,
+                    Some(RecoveryOutcome::BookRestoredFromSnapshot),
+                    Some(1),
+                ));
+            }
+            self.ingress.report_quality_batch(reports)?;
         }
         stream.seq = seq;
         stream.gap_from_ts = None;

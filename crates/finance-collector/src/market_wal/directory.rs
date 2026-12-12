@@ -1,7 +1,7 @@
 use std::{
     ffi::OsStr,
     fs::File,
-    io::{self, Write},
+    io::{self, BufWriter, Write},
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{self, Component, Path},
 };
@@ -258,6 +258,12 @@ impl WalDirectory {
         self.file.sync_all()
     }
 
+    /// Disposable, checksummed offsets only. A reader racing this write
+    /// ignores the cache and verifies from the segment header.
+    pub(super) fn open_cache(&self, name: &str) -> io::Result<File> {
+        self.open_regular(name, OFlags::RDWR | OFlags::CREATE, 0o600)
+    }
+
     /// Atomically replace metadata while holding the product lock.
     pub(crate) fn publish_json(&self, name: &str, value: &impl Serialize) -> Result<()> {
         let temp = format!(".{name}.restore");
@@ -268,8 +274,11 @@ impl WalDirectory {
         let mut file =
             self.open_regular(&temp, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL, 0o600)?;
         let result: Result<()> = (|| {
-            serde_json::to_writer(&mut file, value)?;
-            file.write_all(b"\n")?;
+            let mut buffer = BufWriter::new(&mut file);
+            serde_json::to_writer(&mut buffer, value)?;
+            buffer.write_all(b"\n")?;
+            buffer.flush()?;
+            drop(buffer);
             file.sync_all()?;
             renameat(&self.file, temp.as_str(), &self.file, name)?;
             self.sync()?;

@@ -94,7 +94,11 @@ def emit(frame: dict) -> None:
 
 
 async def watch_stream(
-    client: HttpClient, market: Market, url: str, symbols: tuple[str, ...], emit_frame: Callable[[dict], None],
+    client: HttpClient,
+    market: Market,
+    url: str,
+    symbols: tuple[str, ...],
+    emit_frame: Callable[[dict], None],
 ) -> None:
     from nautilus_trader.core.nautilus_pyo3 import (
         TransportBackend,
@@ -122,18 +126,29 @@ async def watch_stream(
     )
     try:
         async with asyncio.timeout(10):
-            socket = await WebSocketClient.connect(asyncio.get_running_loop(), config, enqueue)
+            socket = await WebSocketClient.connect(
+                asyncio.get_running_loop(), config, enqueue
+            )
     except WebSocketClientError as error:
         # Nautilus v1.231 exposes upgrade failures as a string from TransportError.
-        match = re.match(r"^handshake failed: HTTP status ([0-9]{3})(?: |$)", str(error))
+        match = re.match(
+            r"^handshake failed: HTTP status ([0-9]{3})(?: |$)", str(error)
+        )
         raise FetchFailure(int(match[1]) if match else None) from None
 
     async def fetch_snapshot(symbol: str) -> None:
-        data = await rest(client, f"{market.http}/depth", {"symbol": symbol, "limit": DEPTH_LIMIT})
-        emit_frame({
-            "type": "snapshot", "market": market.name, "symbol": symbol,
-            "received": time.time_ns(), "data": data,
-        })
+        data = await rest(
+            client, f"{market.http}/depth", {"symbol": symbol, "limit": DEPTH_LIMIT}
+        )
+        emit_frame(
+            {
+                "type": "snapshot",
+                "market": market.name,
+                "symbol": symbol,
+                "received": time.time_ns(),
+                "data": data,
+            }
+        )
 
     requested = set()
     try:
@@ -149,7 +164,14 @@ async def watch_stream(
                 symbol = data["s"]
                 if symbol not in symbols:
                     raise FetchFailure()
-                emit_frame({"type": "stream", "market": market.name, "received": received, "data": data})
+                emit_frame(
+                    {
+                        "type": "stream",
+                        "market": market.name,
+                        "received": received,
+                        "data": data,
+                    }
+                )
                 if data["e"] == "depthUpdate" and symbol not in requested:
                     requested.add(symbol)
                     snapshots.create_task(fetch_snapshot(symbol))
@@ -160,7 +182,12 @@ async def watch_stream(
                 await socket.disconnect()
 
 
-async def poll_interest(client: HttpClient, market: Market, symbols: tuple[str, ...], emit_frame: Callable[[dict], None]) -> None:
+async def poll_interest(
+    client: HttpClient,
+    market: Market,
+    symbols: tuple[str, ...],
+    emit_frame: Callable[[dict], None],
+) -> None:
     while True:
         for symbol in symbols:
             data = await rest(client, f"{market.http}/openInterest", {"symbol": symbol})
@@ -170,11 +197,22 @@ async def poll_interest(client: HttpClient, market: Market, symbols: tuple[str, 
         await asyncio.sleep(OI_INTERVAL)
 
 
-async def collect_market(client: HttpClient, market: Market, symbols: tuple[str, ...], emit_frame: Callable[[dict], None]) -> None:
-    params = {"symbols": json.dumps(symbols, separators=(",", ":"))} if market == SPOT else {}
+async def collect_market(
+    client: HttpClient,
+    market: Market,
+    symbols: tuple[str, ...],
+    emit_frame: Callable[[dict], None],
+) -> None:
+    params = (
+        {"symbols": json.dumps(symbols, separators=(",", ":"))}
+        if market == SPOT
+        else {}
+    )
     data = await rest(client, f"{market.http}/exchangeInfo", params)
     selected = [row for row in data["symbols"] if row["symbol"] in symbols]
-    emit_frame({"type": "metadata", "market": market.name, "data": {"symbols": selected}})
+    emit_frame(
+        {"type": "metadata", "market": market.name, "data": {"symbols": selected}}
+    )
 
     lower = [symbol.lower() for symbol in symbols]
     depth = [f"{symbol}@depth@100ms" for symbol in lower]
@@ -184,12 +222,30 @@ async def collect_market(client: HttpClient, market: Market, symbols: tuple[str,
         return f"{base}?streams={'/'.join(topics)}"
 
     if market == SPOT:
-        await watch_stream(client, market, url(market.depth_stream, depth + trades), symbols, emit_frame)
+        await watch_stream(
+            client,
+            market,
+            url(market.depth_stream, depth + trades),
+            symbols,
+            emit_frame,
+        )
     else:
         funding = [f"{symbol}@markPrice@1s" for symbol in lower]
         async with asyncio.TaskGroup() as group:
-            group.create_task(watch_stream(client, market, url(market.depth_stream, depth), symbols, emit_frame))
-            group.create_task(watch_stream(client, market, url(market.trade_stream, trades + funding), symbols, emit_frame))
+            group.create_task(
+                watch_stream(
+                    client, market, url(market.depth_stream, depth), symbols, emit_frame
+                )
+            )
+            group.create_task(
+                watch_stream(
+                    client,
+                    market,
+                    url(market.trade_stream, trades + funding),
+                    symbols,
+                    emit_frame,
+                )
+            )
             group.create_task(poll_interest(client, market, symbols, emit_frame))
 
 
@@ -201,7 +257,25 @@ def failures(error: BaseException) -> Iterator[FetchFailure]:
         yield error
 
 
-async def run(spot: bool, perpetual: tuple[str, ...], emit_frame: Callable[[dict], None]) -> None:
+def primary_failure(error: BaseException) -> FetchFailure:
+    # Concurrent markets share one retry clock. Preserve the longest valid
+    # delay, independent of the order of exceptions in nested task groups.
+    return max(
+        failures(error),
+        key=lambda item: (
+            item.status in (403, 451),
+            item.status in (418, 429),
+            item.status is not None,
+            item.retry_after if item.retry_after is not None else -1,
+            item.status or 0,
+        ),
+        default=FetchFailure(),
+    )
+
+
+async def run(
+    spot: bool, perpetual: tuple[str, ...], emit_frame: Callable[[dict], None]
+) -> None:
     from nautilus_trader.core.nautilus_pyo3 import HttpClient
 
     try:
@@ -210,15 +284,18 @@ async def run(spot: bool, perpetual: tuple[str, ...], emit_frame: Callable[[dict
             if spot:
                 group.create_task(collect_market(client, SPOT, SYMBOLS, emit_frame))
             if perpetual:
-                group.create_task(collect_market(client, PERPETUAL, perpetual, emit_frame))
+                group.create_task(
+                    collect_market(client, PERPETUAL, perpetual, emit_frame)
+                )
     except Exception as error:
-        # If multiple tasks fail in the same tick, a regional refusal wins.
-        failure = max(
-            failures(error),
-            key=lambda item: (item.status in (403, 451), item.status in (418, 429), item.status is not None),
-            default=FetchFailure(),
+        failure = primary_failure(error)
+        emit_frame(
+            {
+                "type": "failure",
+                "status": failure.status,
+                "retry_after": failure.retry_after,
+            }
         )
-        emit_frame({"type": "failure", "status": failure.status, "retry_after": failure.retry_after})
 
 
 def main() -> None:

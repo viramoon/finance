@@ -98,18 +98,27 @@ impl OptionHistoryIngress {
         let evidence = verify_history(contract, &ticks, source.now(), policy, &[])?;
         self.publish(instrument, &ticks, policy.condition_mapping().version())?;
         let durable_through = self.ingress.flush()?.map(Into::into);
-        for issue in &ticks.issues {
-            self.ingress
-                .report_quality(issue_report(instrument, issue)?)?;
-        }
+        let mut reports = ticks
+            .issues
+            .iter()
+            .map(|issue| issue_report(instrument, issue))
+            .collect::<Result<Vec<_>>>()?;
         if let Some(coverage) = &coverage
             && !ticks
                 .issues
                 .iter()
                 .any(|issue| issue.kind == HistoricalKind::Trades)
         {
-            self.report_backfilled(instrument, &contract.liquid_hours, coverage, window, &ticks)?;
+            Self::collect_backfills(
+                &mut reports,
+                instrument,
+                &contract.liquid_hours,
+                coverage,
+                window,
+                &ticks,
+            )?;
         }
+        self.ingress.report_quality_batch(reports)?;
         Ok(HistoricalFlow {
             access: self.policy.clone(),
             window,
@@ -150,8 +159,8 @@ impl OptionHistoryIngress {
         Ok(())
     }
 
-    fn report_backfilled(
-        &mut self,
+    fn collect_backfills(
+        reports: &mut Vec<QualityReport>,
         instrument: &Instrument,
         sessions: &[LiquidHours],
         coverage: &CoverageReport,
@@ -177,7 +186,7 @@ impl OptionHistoryIngress {
                 .filter(|tick| (start..end).contains(&tick.row.occurred_at))
                 .count();
             let (from_ts, to_ts) = quality_bounds(start, end)?;
-            self.ingress.report_quality(QualityReport {
+            reports.push(QualityReport {
                 channel: channel(HistoricalKind::Trades),
                 instrument_id: instrument.instrument_id.clone(),
                 from_ts,
@@ -185,7 +194,7 @@ impl OptionHistoryIngress {
                 cause: GapCause::SourceGap,
                 outcome: Some(RecoveryOutcome::TickBackfilled),
                 count: Some((count as u64).into()),
-            })?;
+            });
         }
         Ok(())
     }

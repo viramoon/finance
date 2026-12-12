@@ -30,12 +30,14 @@ F8 提供 Python 研究接口。调用方显式传入固定快照或合成数据
 分位组和基准以决策收盘价到下一会话收盘价估值，每个窗从现金开始。以下计算使用报告中的 `target_weights`、上期收益漂移后的 `prior_weights` 与 `asset_returns`。
 
 ```text
-gross_return = Σ(target_weight × asset_return)
+gross_return = mean(asset_returns)
 turnover     = Σ|target_weight - prior_weight|
 fee_fraction = turnover × cost_bps / 10000
 net_return   = (1 + gross_return) × (1 - fee_fraction) - 1
 累计收益      = Π(1 + 逐期收益) - 1
 ```
+
+等权组合直接取持有标的收益的算术平均值，避免报告中 `1/N` 的舍入影响跟踪误差。空仓的费前收益为零。费用为零时费后收益沿用费前值。分位组和基准逐期同涨同跌且涨跌幅相同时，费前跟踪误差为零，信息比率为 `null`。
 
 换手计入初始建仓和调仓两边，窗末不补造平仓。`total_fee_fraction` 是各期费用比例之和。缺少持有标的的下一期定价时，该期组合收益及依赖它的上期权重留空。窗口累计值要求完整链路，样本数也随结果输出。无法计算的相关或比率以 `null` 表示。该成本模型用于研究，收盘估值不含委托、成交和整股处理。
 

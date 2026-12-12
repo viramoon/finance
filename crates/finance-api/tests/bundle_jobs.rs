@@ -528,6 +528,25 @@ async fn historical_sma_job_remains_readable_without_strategy_bundle_fields() {
         .await,
         (200, json!({"items":[lightweight_job], "next_cursor":null}))
     );
+    queue(root).execute(
+        "INSERT INTO jobs(idem,request,status,attempt,summary) VALUES ('healthy',?1,'succeeded',1,?2)",
+        [historical_request.to_string(), historical_summary.to_string()],
+    ).unwrap();
+    for bad in ["{", r#"{"pnl":"1.25"}"#] {
+        queue(root)
+            .execute("UPDATE jobs SET summary=?1 WHERE id=1", [bad])
+            .unwrap();
+        let (status, broken) =
+            request(root, "GET", &format!("{BACKTESTS}/1"), "", Value::Null).await;
+        assert_eq!(status, 200);
+        assert_eq!(broken["status"], "failed");
+        assert_eq!(broken["error"], "invalid_result");
+        assert_eq!(broken["summary"], Value::Null);
+        let (status, page) = request(root, "GET", BACKTESTS, "", Value::Null).await;
+        assert_eq!(status, 200);
+        assert_eq!(page["items"][0], broken);
+        assert_eq!(page["items"][1]["summary"], historical_summary);
+    }
 }
 
 #[test]

@@ -412,11 +412,15 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
             JobRequestView::Bundle(bundle.view().map_err(|e| text_error(2, e))?)
         }
     };
-    let mut summary = r
-        .get::<_, Option<String>>(5)?
-        .as_deref()
-        .map(|s| parse::<BacktestSummary>(s, 5))
-        .transpose()?;
+    // Older workers could publish a partial result. Isolate that job on read
+    // without rewriting history or hiding unrelated request/storage errors.
+    let (status, mut summary, error) = match r.get::<_, Option<String>>(5)? {
+        Some(raw) => match serde_json::from_str::<BacktestSummary>(&raw) {
+            Ok(summary) if summary.valid() => (status, Some(summary), r.get(6)?),
+            _ => (JobStatus::Failed, None, Some("invalid_result".to_owned())),
+        },
+        None => (status, None, r.get(6)?),
+    };
     if let Some(summary) = &mut summary {
         summary.review_schema = (r.get::<_, Option<String>>(7)?.as_deref()
             == Some(REVIEW_SCHEMA_VERSION))
@@ -431,7 +435,7 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
             rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(e))
         })?,
         summary,
-        error: r.get(6)?,
+        error,
     })
 }
 
