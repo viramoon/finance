@@ -281,6 +281,219 @@ class ExecutionTests(unittest.TestCase):
         )
         self.broker.quote.assert_not_called()
 
+    def test_external_simulation_rolls_back_if_a_new_frame_arrives(self):
+        self.add(symbol="ALT.XNYS")
+        self.add()
+
+        def advance():
+            if self.market.book.call_count == 2:
+                self.add(offset=2)
+
+        self.market.book.return_value.verify.side_effect = advance
+        with self.assertRaisesRegex(Halt, "superseded"):
+            execution.simulate(self.source, self.db, self.market)
+        self.assertEqual(
+            self.db.execute("SELECT COUNT(*) FROM executions").fetchone(), (0,)
+        )
+        self.assertEqual(execution.simulate(self.source, self.db, self.market), 1)
+
+    def test_catching_up_releases_decision_read_lock_between_frames(self):
+        for offset in range(1, 4):
+            self.add(shares=offset, offset=offset)
+        self.source.commit()
+        path = self.root / "source"
+        with (
+            closing(sqlite3.connect(path)) as source,
+            closing(sqlite3.connect(path, timeout=0)) as writer,
+        ):
+            self.source.backup(source)
+            route = execution.route
+
+            def publish_next(*args):
+                with writer:
+                    writer.execute("UPDATE decision_checkpoint SET replay_offset=4")
+                    writer.execute(
+                        "INSERT OR IGNORE INTO execution_targets VALUES (?,?,?,?,?,?,?)",
+                        (4, PLAN, SYMBOL, "4", "4", "10", "4"),
+                    )
+                route(*args)
+
+            with patch.object(execution, "route", publish_next):
+                self.assertEqual(execution.simulate(source, self.db), 3)
+            self.assertEqual(execution.simulate(source, self.db), 1)
+            self.assertEqual(execution.simulate(source, self.db), 0)
+        self.assertEqual(
+            self.db.execute(
+                "SELECT previous,delta FROM executions ORDER BY replay_offset"
+            ).fetchall(),
+            [(0, 1), (1, 1), (2, 1), (3, 1)],
+        )
+
+    def test_local_ledger_keeps_commits_durable_while_readers_hold_a_snapshot(self):
+        path = self.root / "ledger"
+        self.add(shares=2, offset=1)
+        with closing(sqlite3.connect(path, timeout=0)) as db:
+            execution.initialize(db)
+            self.assertEqual(db.execute("PRAGMA synchronous").fetchone(), (2,))
+            self.assertEqual(execution.simulate(self.source, db), 1)
+            with closing(sqlite3.connect(path)) as reader:
+                reader.execute("BEGIN")
+                query = "SELECT target FROM executions ORDER BY replay_offset"
+                self.assertEqual(reader.execute(query).fetchall(), [(2,)])
+                self.add(shares=6, offset=2)
+                self.assertEqual(execution.simulate(self.source, db), 1)
+                self.assertEqual(reader.execute(query).fetchall(), [(2,)])
+                reader.rollback()
+                with closing(sqlite3.connect(":memory:")) as copy:
+                    reader.backup(copy)
+                    self.assertEqual(copy.execute(query).fetchall(), [(2,), (6,)])
+        with closing(sqlite3.connect(path)) as restarted:
+            execution.initialize(restarted)
+            self.assertEqual(execution.simulate(self.source, restarted), 0)
+            self.assertEqual(restarted.execute(query).fetchall(), [(2,), (6,)])
+
+    def test_pending_survives_process_exit_without_close(self):
+        path = self.root / "ledger"
+        self.add()
+        (target,) = execution.batch(self.source, 1)
+        subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-c",
+                """
+import os, sqlite3, sys
+from decimal import Decimal
+from fertile_finance.runtime import execution
+db = sqlite3.connect(sys.argv[1])
+execution.initialize(db)
+t = execution.Target(1, sys.argv[2], sys.argv[3], sys.argv[4], 5, "10", sys.argv[4])
+with db:
+    execution.journal(db, t, 2, Decimal("10.01"), "pending", None, 37)
+os._exit(0)
+""",
+                str(path),
+                PLAN,
+                SYMBOL,
+                target.stamp,
+            ],
+            env={"PYTHONPATH": str(ROOT / "python")},
+            check=True,
+        )
+        self.broker.reconcile.side_effect = Halt("order_unconfirmed")
+        with closing(sqlite3.connect(path)) as restarted:
+            execution.initialize(restarted)
+            with self.assertRaisesRegex(Halt, "order_unconfirmed"):
+                execution.paper(
+                    self.source, restarted, self.policy, self.broker, self.market
+                )
+            self.assertEqual(
+                restarted.execute("PRAGMA quick_check").fetchall(), [("ok",)]
+            )
+        self.broker.reconcile.assert_called_once_with(target.key(), 37, 3)
+        self.broker.submit.assert_not_called()
+
+    def test_history_crosses_query_pages_without_splitting_frame_commits(self):
+        self.add(offset=1)
+        for i in range(600):
+            self.add(shares=2, offset=2, symbol=f"S{i:03d}.XNYS")
+        self.add(shares=4, offset=2, price=None)
+        self.add(shares=3, offset=3)
+        with self.assertRaisesRegex(Halt, "invalid_price"):
+            execution.simulate(self.source, self.db)
+        self.assertEqual(
+            self.db.execute("SELECT replay_offset FROM executions").fetchall(), [(1,)]
+        )
+        self.source.execute(
+            "UPDATE execution_targets SET reference='10' WHERE reference IS NULL"
+        )
+        self.assertEqual(execution.simulate(self.source, self.db), 602)
+        self.assertEqual(execution.simulate(self.source, self.db), 0)
+        self.assertEqual(
+            self.db.execute(
+                "SELECT previous,delta FROM executions WHERE instrument=? ORDER BY replay_offset",
+                (SYMBOL,),
+            ).fetchall(),
+            [(0, 5), (5, -1), (4, -1)],
+        )
+
+    def test_history_queries_are_bounded_by_pages_and_active_instruments(self):
+        for i in range(1, 1001):
+            self.add(shares=i, offset=i)
+        reads = []
+
+        def trace(sql):
+            if sql.lstrip().upper().startswith("SELECT"):
+                reads.append(sql)
+
+        self.source.set_trace_callback(trace)
+        self.db.set_trace_callback(trace)
+        self.assertEqual(execution.simulate(self.source, self.db), 1000)
+        self.assertLess(len(reads), 20)
+
+    def test_paper_rejects_older_unseen_target_after_decision_restore(self):
+        self.add(shares=4, offset=1)
+        self.add(shares=5, offset=2)
+        self.assertEqual(self.execute(), 1)
+        self.source.execute("UPDATE decision_checkpoint SET replay_offset=1")
+        with self.assertRaisesRegex(Halt, "checkpoint_regressed"):
+            self.execute()
+        self.broker.submit.assert_called_once()
+
+    def test_unchanged_paper_target_must_still_be_current(self):
+        self.add(shares=2)
+
+        def positions():
+            self.add(shares=3, offset=2)
+            return {37: 2}
+
+        self.broker.positions.side_effect = positions
+        with self.assertRaisesRegex(Halt, "superseded"):
+            self.execute()
+        self.assertEqual(
+            self.db.execute("SELECT COUNT(*) FROM executions").fetchone(), (0,)
+        )
+        self.broker.submit.assert_not_called()
+
+    def test_advancing_checkpoint_during_connection_still_reconciles_pending(self):
+        self.add()
+        (pending,) = execution.batch(self.source, 1)
+        with self.db:
+            execution.journal(
+                self.db, pending, 2, Decimal("10.01"), "pending", None, 37
+            )
+        self.broker.reconcile.return_value = ("Filled", 3)
+        self.add(shares=6, offset=2)
+        with self.assertRaisesRegex(Halt, "superseded"):
+            execution.paper(
+                self.source,
+                self.db,
+                self.policy,
+                self.broker,
+                self.market,
+                expected_offset=1,
+            )
+        self.assertEqual(
+            self.db.execute("SELECT status,filled FROM executions").fetchall(),
+            [("Filled", 3)],
+        )
+        self.broker.submit.assert_not_called()
+        self.market.book.assert_not_called()
+
+    def test_simulation_preserves_plan_binding_across_pages_and_restart(self):
+        for i in range(1, 300):
+            self.add(shares=i, offset=i)
+        self.source.execute(
+            "UPDATE execution_targets SET plan_sha256=? WHERE replay_offset=299",
+            ("b" * 64,),
+        )
+        for _ in range(2):
+            with self.assertRaisesRegex(Halt, "plan_changed"):
+                execution.simulate(self.source, self.db)
+            self.assertEqual(
+                self.db.execute("SELECT count(*) FROM executions").fetchone(), (298,)
+            )
+
     def test_large_decisions_remain_exact_even_when_execution_refuses_them(self):
         price = "1234567890123456789012345678"
         self.assertEqual(execution.money(price), Decimal(price))
@@ -807,3 +1020,38 @@ class PaperAdapterTests(unittest.TestCase):
                     )
             reserve.assert_not_called()
         self.assertFalse(self.messages)
+
+    def test_size_only_changes_invalidate_captured_book_before_reservation(self):
+        with paper_gateway.IBQuotes(ACCOUNT, {SYMBOL: 37}) as feed:
+            for side in (0, 3):
+                with self.subTest(side=side):
+                    book = feed.book(SYMBOL)
+                    session = feed.session
+                    assert session is not None
+                    session.client.wrapper.tickSize(
+                        session.request_id, side, Decimal(19)
+                    )
+                    reserve = Mock()
+                    with self.assertRaisesRegex(Halt, "quote_changed"):
+                        book.guard(3, book.ask, reserve)()
+                    reserve.assert_not_called()
+
+    def test_fresh_prices_do_not_make_old_sizes_current(self):
+        with (
+            paper_gateway.IBQuotes(ACCOUNT, {SYMBOL: 37}) as feed,
+            patch.object(time, "monotonic_ns", return_value=0) as clock,
+        ):
+            # Both sides have a recent price, but no new sizes arrived with them.
+            def stale_sizes(client, request, *args):
+                client.wrapper.marketDataType(request, 1)
+                for side in (0, 3):
+                    client.wrapper.tickSize(request, side, Decimal(20))
+                clock.return_value = 3_000_000_001
+                for side, price in ((1, Decimal("9.99")), (2, Decimal("10.01"))):
+                    client.wrapper.tickPrice(request, side, price, None)
+
+            client = paper_gateway._native()[1]
+            with patch.object(client, "reqMktData", stale_sizes):
+                book = feed.book(SYMBOL)
+            with self.assertRaisesRegex(Halt, "quote_changed"):
+                book.verify()

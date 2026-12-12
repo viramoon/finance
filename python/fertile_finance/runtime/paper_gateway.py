@@ -164,7 +164,7 @@ class _Session:
             def tickSize(self, reqId, tickType, size):
                 with gateway.cv:
                     if reqId == gateway.request_id and tickType in (0, 3):
-                        gateway.sizes[tickType] = size
+                        gateway.sizes[tickType] = (size, time.monotonic_ns())
                         gateway.cv.notify_all()
 
             def orderStatus(
@@ -278,24 +278,26 @@ def _subscribe(session, contract):
     )
     with session.cv:
         prices = session.prices.copy()
+        sizes = session.sizes.copy()
 
     def verify():
         with session.cv:
+            now = time.monotonic_ns()
             require(
                 session.live
                 and not session.failure
                 and session.request_id == req
                 and session.client.isConnected()
                 and prices == session.prices
+                and sizes == session.sizes
                 and all(
-                    0 <= time.monotonic_ns() - ts <= 3_000_000_000
-                    for _, ts in prices.values()
+                    0 <= now - ts <= 3_000_000_000
+                    for _, ts in (*prices.values(), *sizes.values())
                 ),
                 "quote_changed",
             )
             require(
-                len(session.sizes) == 2
-                and all(size > 0 for size in session.sizes.values()),
+                all(size > 0 for size, _ in sizes.values()),
                 "empty_quote",
             )
             session.client.cancelMktData(req)
