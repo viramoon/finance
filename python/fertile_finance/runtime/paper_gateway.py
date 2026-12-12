@@ -11,6 +11,7 @@ import time
 from zoneinfo import ZoneInfo
 
 from .execution_checks import Halt, require
+from .execution_layer import Book
 
 
 def _native():
@@ -38,8 +39,8 @@ def regular_session(info):
     )
 
 
-class Gateway:
-    def __init__(self, account):
+class _Session:
+    def __init__(self, account, *, quotes=False):
         require(
             re.fullmatch("DU[0-9]+", account)
             and os.environ.get("IB_ACCOUNT_MODE") == "paper"
@@ -47,7 +48,11 @@ class Gateway:
             "paper_account_required",
         )
         self.account = account
-        self.client_id = int(os.environ.get("IB_TRADER_CLIENT_ID", "93"))
+        trader = int(os.environ.get("IB_TRADER_CLIENT_ID", "93"))
+        self.client_id = (
+            int(os.environ.get("IB_QUOTE_CLIENT_ID", "94")) if quotes else trader
+        )
+        require(not quotes or self.client_id != trader, "client_id_conflict")
         require(0 < self.client_id < 2**31, "invalid_client_id")
         wrapper, client, self.contract, self.order = _native()
         self.cv = threading.Condition()
@@ -233,6 +238,61 @@ class Gateway:
     def __exit__(self, *args):
         self.close()
 
+
+class IBQuotes(_Session):
+    """Optional market adapter with its own connection and no order methods."""
+
+    def __init__(self, account, contracts):
+        super().__init__(account, quotes=True)
+        self.contracts = contracts
+
+    def book(self, symbol: str):
+        contract = self.contract()
+        contract.conId = self.contracts[symbol]
+        contract.exchange = "SMART"
+        return _subscribe(self, contract)
+
+
+def _subscribe(session, contract):
+    with session.cv:
+        session.request_id += 1
+        req = session.request_id
+        session.live = False
+        session.sizes.clear()
+        session.prices.clear()
+    session.client.reqMarketDataType(1)
+    session.client.reqMktData(req, contract, "", False, False, [])
+    session._wait(
+        lambda: session.live and len(session.prices) == len(session.sizes) == 2
+    )
+    with session.cv:
+        prices = session.prices.copy()
+
+    def verify():
+        with session.cv:
+            require(
+                session.live
+                and not session.failure
+                and session.request_id == req
+                and session.client.isConnected()
+                and prices == session.prices
+                and all(
+                    0 <= time.monotonic_ns() - ts <= 3_000_000_000
+                    for _, ts in prices.values()
+                ),
+                "quote_changed",
+            )
+            require(
+                len(session.sizes) == 2
+                and all(size > 0 for size in session.sizes.values()),
+                "empty_quote",
+            )
+            session.client.cancelMktData(req)
+
+    return Book(prices[1][0], prices[2][0], verify)
+
+
+class Gateway(_Session):
     def check_open_orders(self):
         self.client.reqAllOpenOrders()
         self._wait(lambda: "open" in self.done)
@@ -259,7 +319,7 @@ class Gateway:
         )
         return status, filled
 
-    def quote(self, symbol, cid, delta):
+    def prepare(self, symbol, cid):
         self.request_id += 1
         query = self.contract()
         query.conId = cid
@@ -292,25 +352,28 @@ class Gateway:
             self._wait(lambda: rule_id in self.increments)
 
         contract.exchange = "SMART"
-        self.request_id += 1
-        self.live = False
-        self.sizes.clear()
-        self.prices.clear()
-        self.client.reqMarketDataType(1)
-        self.client.reqMktData(self.request_id, contract, "", False, False, [])
-        self._wait(lambda: self.live and len(self.prices) == len(self.sizes) == 2)
-        with self.cv:
-            self.selected = contract
-            self.book = self.prices.copy()
-        bid, ask = self.book[1][0], self.book[2][0]
-        self.limit = ask if delta > 0 else bid
+        self.selected = contract
+        self.rule_id = rule_id
+        self.local_book = None
+
+    def quote(self, symbol, cid, delta):
+        """Compatibility for callers explicitly using a single IB session."""
+        self.prepare(symbol, cid)
+        self.local_book = _subscribe(self, self.selected)
+        return (
+            self.local_book.bid,
+            self.local_book.ask,
+            self.tick_size(self.local_book.side(delta)),
+        )
+
+    def tick_size(self, limit):
         bands = [
             (Decimal(str(b.lowEdge)), Decimal(str(b.increment)))
-            for b in self.increments[rule_id]
+            for b in self.increments[self.rule_id]
         ]
-        eligible = [band for band in bands if band[0] <= self.limit]
+        eligible = [band for band in bands if band[0] <= limit]
         require(eligible, "missing_market_rule")
-        return bid, ask, max(eligible)[1]
+        return max(eligible)[1]
 
     def submit(self, ref, cid, delta, limit, previous, reserve):
         order = self.order()
@@ -329,7 +392,6 @@ class Gateway:
         with self.cv:
             require(
                 self.confirmed
-                and self.live
                 and not self.failure
                 and not self.open
                 and self.client.isConnected(),
@@ -339,19 +401,9 @@ class Gateway:
                 self.held.get(cid, 0) == previous and self.selected.conId == cid,
                 "position_changed",
             )
-            require(
-                limit == self.limit
-                and self.book == self.prices
-                and all(
-                    0 <= time.monotonic_ns() - ts <= 3_000_000_000
-                    for _, ts in self.book.values()
-                ),
-                "quote_changed",
-            )
-            require(
-                all(size > 0 for size in self.sizes.values()) and len(self.sizes) == 2,
-                "empty_quote",
-            )
+            if self.local_book is not None:
+                require(limit == self.local_book.side(delta), "quote_changed")
+                self.local_book.verify()
             require(regular_session(self.info), "outside_regular_session")
             oid = self.next_id
             if oid is None or not 0 <= oid < 2**31 - 1:
@@ -365,5 +417,4 @@ class Gateway:
             self.orders[oid] = None
             self.client.placeOrder(oid, self.selected, order)
         self._wait(lambda: self.orders[oid] is not None)
-        self.client.cancelMktData(self.request_id)
         return self.orders[oid]

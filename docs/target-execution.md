@@ -16,9 +16,44 @@
 
 内部模拟只需要 Python 标准库。它按断点顺序在每根信号对应的收盘价模拟整股差额成交，按标的记账。价格缺失且需要成交时停止。账本中股数与差额的绝对值最大为 2⁶³ − 1，超限时仅停止执行，决策库仍保存精确目标。这一模式用于核对目标和仓位变化。要评估滑点、费用、现金约束和收益，请使用[回测作业](backtest-jobs.md)。
 
+## 分开选择行情和执行场所
+
+执行层将每条指令表示为场所、标的、该场所的原持仓和目标持仓。`Market.book` 只按标的取双边报价，并提供提交前复核。执行适配器 `Venue.execute` 接收指令和报价。模拟器和 Paper 共用此入口。合约编号、最小变动价位、交易时段和持仓核验归交易侧。
+
+| 执行场所 | 默认取价 | 指定外部行情文件 |
+| --- | --- | --- |
+| 本地或命名模拟场所 | 逐帧按模型收盘价成交 | 仅最新断点，按买一卖一模拟全额成交 |
+| IBKR Paper | 独立行情客户端，`IB_QUOTE_CLIENT_ID` 默认 94 | 只启动交易客户端，无需 IBKR 顶档订阅 |
+
+```sh
+scripts/finance-execute --venue venue_a --quote-source feed_a --quote-file "$HOME/feed-a.json"
+scripts/finance-execute --venue venue_b --quote-source feed_b --quote-file "$HOME/feed-b.json"
+scripts/finance-execute --mode paper --venue ibkr --policy "$HOME/paper-policy.json" --quote-source feed_a --quote-file "$HOME/feed-a.json"
+```
+
+`--venue` 为小写字母开头、最多 32 位的小写字母、数字和下划线。默认模拟场所为 `local`。命名场所各自使用 `simulate-venue-<名称>.sqlite3`，外部行情模拟再加 `-book` 后缀。同名场所切换外部报价源时延续原有持仓。Paper 始终按账户分账，切换行情源不会重复发单。多场所分别运行，各自维护委托和持仓。跨场所配对交易、部分成交对冲与原子提交尚未实现。
+
+外部行情由获准的数据提供方写入本机私有目录。两个报价参数必须同时指定。生产方以原子替换方式发布不超过 1 MiB 的常规 JSON 文件。下方仅示意字段，`observed_ns` 需填写行情真实观测时间的 UTC 纳秒字符串。
+
+```json
+{
+  "source": "feed_a",
+  "quotes": {
+    "SYN.XNYS": {
+      "realtime": true,
+      "observed_ns": "123",
+      "bid": "9.99", "ask": "10.01",
+      "bid_size": "12", "ask_size": "15"
+    }
+  }
+}
+```
+
+文件名使用绝对路径，禁止符号链接。价格及数量为正十进制字符串。发布方标识必须与命令行匹配。仅信任已审核的本地行情生产方，执行器无法通过文件独立验证上游权限。时间超前、超过 3 秒、延迟行情、盘口倒挂或提交前观测发生变化都会停止，禁止自动切换来源。模拟全额成交只校验两侧有量，不推算冲击成本。
+
 ## 配置 IBKR Paper
 
-1. 使用隔离的本机 IB Gateway，登录专用的单一 Paper 账户，确认其允许 Paper API 下单并具备实时顶档行情权限。执行器只连接 `127.0.0.1:4002`。既有 [finance-ib 采集 Gateway](integrations/ib.md) 保持只读。两者监听地址冲突时应隔离到不同主机或网络命名空间。
+1. 使用隔离的本机 IB Gateway，登录专用的单一 Paper 账户，确认其允许 Paper API 下单。使用默认 IBKR 行情时还需要实时顶档权限。执行器只连接 `127.0.0.1:4002`。既有 [finance-ib 采集 Gateway](integrations/ib.md) 保持只读。两者监听地址冲突时应隔离到不同主机或网络命名空间。
 2. 在仓库根目录用独立环境安装锁定的 SDK。由私有环境注入 `IB_ALLOWED_ACCOUNT`，仅接受 DU 后跟数字的模拟账号。凭据只在 Gateway 使用，账号及登录信息均勿写入仓库或聊天。保持单进程独占此账户，勿并行手工交易或从其它数据根下单。
 3. 核对计划、合约、行情许可和风险限额，保存私有策略文件，权限设为 0600。每次启动都需显式指定 Paper 和策略文件。
 

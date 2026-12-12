@@ -1,7 +1,13 @@
 """Consume committed targets locally. Broker access always requires explicit paper mode."""
 
 import argparse
-from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import (
+    ExitStack,
+    closing,
+    contextmanager,
+    redirect_stderr,
+    redirect_stdout,
+)
 from dataclasses import dataclass
 from decimal import localcontext
 import fcntl
@@ -15,18 +21,18 @@ import sqlite3
 import sys
 import time
 
-from ..core.market_protocol import DecimalText, ProtocolError
 from ..domain.strategy_evaluation import _unique_object
 from .execution_checks import Halt, require
-
-
-def money(text):
-    try:
-        amount = DecimalText(text).decimal
-    except ProtocolError:
-        raise Halt("invalid_price") from None
-    require(amount > 0, "invalid_price")
-    return amount
+from .execution_layer import (
+    Book,
+    Intent,
+    Market,
+    ModelClose,
+    Simulation,
+    Snapshot,
+    money,
+    route,
+)
 
 
 @dataclass(frozen=True)
@@ -170,8 +176,8 @@ def batch(source, offset):
     ]
 
 
-def simulate(source, db):
-    """One atomic net fill per symbol at the model close, with signed whole shares."""
+def simulate(source, db, market: Market | None = None, venue="local"):
+    """Simulate committed closes or the latest frame against a live feed."""
     (last,) = db.execute(
         "SELECT COALESCE(MAX(replay_offset),0) FROM executions"
     ).fetchone()
@@ -180,7 +186,7 @@ def simulate(source, db):
     count = 0
     for (offset,) in source.execute(
         "SELECT DISTINCT replay_offset FROM execution_targets WHERE replay_offset>? AND replay_offset<=? ORDER BY replay_offset",
-        (last, end),
+        (last if market is None else max(last, end - 1), end),
     ):
         with db:
             for t in batch(source, offset):
@@ -194,15 +200,24 @@ def simulate(source, db):
                 # The execution ledger uses signed SQLite integers. An extreme
                 # target must never prevent the decision process committing.
                 require(max(abs(t.shares), amount) < 2**63, "unsupported_quantity")
-                journal(
-                    db,
-                    t,
-                    previous,
-                    money(t.reference) if amount else None,
-                    "simulated" if amount else "unchanged",
-                    amount,
+                if not amount:
+                    journal(db, t, previous, None, "unchanged", 0)
+                    continue
+                if market is not None:
+                    require(
+                        int(t.stamp) <= int(t.available_ns) <= time.time_ns(),
+                        "signal_unavailable",
+                    )
+
+                def fill(price):
+                    journal(db, t, previous, price, "simulated", amount)
+
+                route(
+                    Intent(venue, t.symbol, previous, t.shares),
+                    market or ModelClose(t.reference),
+                    Simulation(fill),
                 )
-                count += bool(amount)
+                count += 1
     return count
 
 
@@ -224,7 +239,36 @@ def settle(db, ref, status, filled):
     require(filled == qty, "incomplete_fill")
 
 
-def paper(source, db, limits, broker):
+class PaperVenue:
+    """Apply broker constraints to an already selected market book."""
+
+    def __init__(self, source, db, limits, broker, target, cid, *, tick=None):
+        self.source, self.db, self.limits, self.broker = source, db, limits, broker
+        self.target, self.cid, self.tick = target, cid, tick
+
+    def execute(self, intent: Intent, book: Book):
+        t = self.target
+        tick = (
+            self.tick
+            if self.tick is not None
+            else self.broker.tick_size(book.side(intent.delta))
+        )
+        price = self.limits.price(t, intent.delta, book.bid, book.ask, tick)
+
+        def reserve():
+            require(checkpoint(self.source) == t.offset, "superseded")
+            self.limits.validate(t)
+            book.verify()
+            with self.db:
+                journal(self.db, t, intent.previous, price, "pending", None, self.cid)
+
+        outcome = self.broker.submit(
+            t.key(), self.cid, intent.delta, price, intent.previous, reserve
+        )
+        settle(self.db, t.key(), *outcome)
+
+
+def paper(source, db, limits, broker, market: Market | None = None):
     # Reconcile even when a newer decision superseded an uncertain submission.
     broker.check_open_orders()
     for ref, con_id, delta in db.execute(
@@ -263,18 +307,16 @@ def paper(source, db, limits, broker):
             with db:
                 journal(db, t, previous, None, "unchanged", 0, cid)
             continue
-        quote = broker.quote(t.symbol, cid, delta)
-        price = limits.price(t, delta, *quote)
-
-        def reserve():
-            # Synchronous after all preflight checks but before touching the wire.
-            require(checkpoint(source) == offset, "superseded")
-            limits.validate(t)
-            with db:
-                journal(db, t, previous, price, "pending", None, cid)
-
-        outcome = broker.submit(t.key(), cid, delta, price, previous, reserve)
-        settle(db, t.key(), *outcome)
+        intent = Intent("ibkr", t.symbol, previous, t.shares)
+        if market is None:
+            # Compatibility with embedded, single-session callers.
+            bid, ask, tick = broker.quote(t.symbol, cid, delta)
+            PaperVenue(source, db, limits, broker, t, cid, tick=tick).execute(
+                intent, Book(bid, ask, lambda: None)
+            )
+        else:
+            broker.prepare(t.symbol, cid)
+            route(intent, market, PaperVenue(source, db, limits, broker, t, cid))
         count += 1
     return count
 
@@ -294,7 +336,7 @@ def quiet_sdk():
         logging.disable(previous)
 
 
-def run(root, policy, follow):
+def run(root, policy, follow, *, market=None, venue=None):
     directory = root / "finance-state/decisions"
     source_path = directory / "decisions.sqlite3"
     require(
@@ -302,7 +344,16 @@ def run(root, policy, follow):
         "unsafe_path",
     )
     mode = "paper" if policy is not None else "simulate"
+    venue = venue or ("ibkr" if policy is not None else "local")
+    require(re.fullmatch(r"[a-z][a-z0-9_]{0,31}", venue), "invalid_venue")
     name = mode
+    if policy is None:
+        if venue != "local":
+            name += "-venue-" + venue
+        if market is not None:
+            name += "-book"
+    else:
+        require(venue == "ibkr", "unsupported_venue")
     account = ""
     limits = None
     if policy is not None:
@@ -336,15 +387,30 @@ def run(root, policy, follow):
             offset = checkpoint(source)
             if seen != offset:
                 if limits is None:
-                    count = simulate(source, db)
+                    count = simulate(source, db, market, venue)
                 else:
                     # Never forward native SDK diagnostics, including exception payloads.
-                    from .paper_gateway import Gateway
+                    from .paper_gateway import Gateway, IBQuotes
 
-                    with quiet_sdk(), Gateway(account) as gateway:
-                        count = paper(source, db, limits, gateway)
+                    with quiet_sdk(), ExitStack() as stack:
+                        gateway = stack.enter_context(Gateway(account))
+                        feed = (
+                            market
+                            if market is not None
+                            else stack.enter_context(
+                                IBQuotes(account, limits.contracts)
+                            )
+                        )
+                        count = paper(source, db, limits, gateway, feed)
                 print(
-                    json.dumps({"mode": mode, "offset": offset, "orders": count}),
+                    json.dumps(
+                        {
+                            "mode": mode,
+                            "venue": venue,
+                            "offset": offset,
+                            "orders": count,
+                        }
+                    ),
                     flush=True,
                 )
                 seen = offset
@@ -357,15 +423,29 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("simulate", "paper"), default="simulate")
     parser.add_argument("--policy", type=Path)
+    parser.add_argument("--venue", help="simulation venue name, or ibkr for paper")
+    parser.add_argument(
+        "--quote-file", type=Path, help="absolute path to an external BBO snapshot"
+    )
+    parser.add_argument(
+        "--quote-source", help="expected publisher of the external snapshot"
+    )
     parser.add_argument("--follow", action="store_true")
     args = parser.parse_args()
     if (args.mode == "paper") != (args.policy is not None):
         parser.error("--policy is required only in paper mode")
+    if (args.quote_file is None) != (args.quote_source is None):
+        parser.error("--quote-file and --quote-source must be provided together")
     try:
         os.umask(0o077)
         root = Path(os.environ.get("FERTILE_DATA_ROOT", ""))
         require(root.is_absolute() and root.is_dir(), "invalid_data_root")
-        run(root.resolve(), args.policy, args.follow)
+        market = (
+            Snapshot(args.quote_file, args.quote_source)
+            if args.quote_file is not None
+            else None
+        )
+        run(root.resolve(), args.policy, args.follow, market=market, venue=args.venue)
         return 0
     except Halt as exc:
         print(str(exc), file=sys.stderr)

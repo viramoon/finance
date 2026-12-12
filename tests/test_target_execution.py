@@ -21,11 +21,27 @@ from unittest.mock import Mock, patch
 from fertile_finance.runtime import decision, execution, paper_gateway, targets
 from fertile_finance.domain.strategy_evaluation import SmaCrossoverPlan
 from fertile_finance.runtime.execution_checks import Halt
+from fertile_finance.runtime.execution_layer import Snapshot
 
 ROOT = Path(__file__).resolve().parents[1]
 SYMBOL = "SYN.XNYS"
 PLAN = "a" * 64
 ACCOUNT = "DU" + str(100 + 23)
+
+
+def publish(path, **changes):
+    source = "feed"
+    row = dict(
+        bid="9.98",
+        ask="10.02",
+        bid_size="12",
+        ask_size="15",
+        realtime=True,
+        observed_ns=str(time.time_ns()),
+    )
+    row.update(changes)
+    path.write_text(json.dumps(dict(source=source, quotes={SYMBOL: row})))
+    return Snapshot(path, source)
 
 
 def bar(index, price):
@@ -187,6 +203,83 @@ class ExecutionTests(unittest.TestCase):
             execution.batch(self.source, 1),
             [execution.Target(1, PLAN, SYMBOL, "10", 0, "10.005", "10")],
         )
+
+    def test_external_market_rejects_untrusted_stale_and_changed_books(self):
+        path = self.root / "bbo"
+        for changes in (
+            dict(bid="0"),
+            dict(bid="11"),
+            dict(realtime=False),
+            dict(ask_size="0"),
+            dict(ask=10),
+            dict(observed_ns="1"),
+            dict(observed_ns=str(time.time_ns() + 10**10)),
+        ):
+            with self.subTest(changes=changes), self.assertRaises(Halt):
+                publish(path, **changes).book(SYMBOL)
+        market = publish(path)
+        book = market.book(SYMBOL)
+        publish(path, ask="10.03")
+        with self.assertRaisesRegex(Halt, "quote_changed"):
+            book.verify()
+        with self.assertRaisesRegex(Halt, "wrong_quote_source"):
+            Snapshot(path, "other").book(SYMBOL)
+        with self.assertRaisesRegex(Halt, "invalid_snapshot"):
+            market.book("OTHER.XNYS")
+
+    def test_snapshot_simulations_are_separate_by_venue_and_do_not_replay_history(self):
+        self.add(12, 1)
+        self.add(3, 2)
+        self.source.commit()
+        folder = self.root / decision.STATE_DIRECTORY
+        folder.mkdir(parents=True)
+        with closing(sqlite3.connect(folder / decision.DATABASE_NAME)) as source:
+            self.source.backup(source)
+        path = self.root / "bbo"
+        for venue, ask, orders in (
+            ("first", "10.02", 1),
+            ("second", "10.03", 1),
+            ("first", "10.04", 0),
+        ):
+            publish(path, ask=ask)
+            result = self.cli(
+                "--venue", venue, "--quote-file", str(path), "--quote-source", "feed"
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["orders"], orders)
+        for venue, price in (("first", "10.02"), ("second", "10.03")):
+            with closing(
+                sqlite3.connect(folder / f"simulate-venue-{venue}-book.sqlite3")
+            ) as ledger:
+                self.assertEqual(
+                    ledger.execute(
+                        "SELECT previous,delta,price FROM executions"
+                    ).fetchall(),
+                    [(0, 3, price)],
+                )
+        self.assertFalse((folder / "simulate.sqlite3").exists())
+
+    def test_external_quote_cannot_skip_tick_or_final_verification(self):
+        self.add()
+        path = self.root / "bbo"
+        market = publish(path)
+        self.broker.tick_size.return_value = Decimal("0.05")
+        with self.assertRaisesRegex(Halt, "invalid_increment"):
+            execution.paper(self.source, self.db, self.policy, self.broker, market)
+        self.broker.submit.assert_not_called()
+        self.broker.tick_size.return_value = Decimal("0.01")
+
+        def moved(*args):
+            publish(path, ask="10.03")
+            args[-1]()
+
+        self.broker.submit.side_effect = moved
+        with self.assertRaisesRegex(Halt, "quote_changed"):
+            execution.paper(self.source, self.db, self.policy, self.broker, market)
+        self.assertEqual(
+            self.db.execute("SELECT count(*) FROM executions").fetchone(), (0,)
+        )
+        self.broker.quote.assert_not_called()
 
     def test_large_decisions_remain_exact_even_when_execution_refuses_them(self):
         price = "1234567890123456789012345678"
@@ -546,6 +639,41 @@ class PaperAdapterTests(unittest.TestCase):
                     ).fetchall(),
                     [(2, 3, "Filled", 3)],
                 )
+
+    def test_external_book_with_ib_order_adapter_never_requests_ib_quotes(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / decision.STATE_DIRECTORY / decision.DATABASE_NAME
+            path.parent.mkdir(parents=True)
+            with closing(sqlite3.connect(path)) as source, source:
+                targets.initialize(source)
+                source.execute(
+                    "CREATE TABLE decision_checkpoint(id INTEGER PRIMARY KEY,replay_offset INTEGER)"
+                )
+                source.execute("INSERT INTO decision_checkpoint VALUES (1,7)")
+                now = str(time.time_ns())
+                source.execute(
+                    "INSERT INTO execution_targets VALUES (?,?,?,?,?,?,?)",
+                    (7, PLAN, SYMBOL, now, 5, "10.00", now),
+                )
+            policy = root / "policy"
+            policy.write_text(
+                json.dumps(
+                    vars(execution.Limits(PLAN, {SYMBOL: 37}, 50, "1000", 100, 60))
+                )
+            )
+            market = publish(root / "bbo")
+            execution.run(root, policy, False, market=market)
+            self.trade.connect.assert_called_once_with("127.0.0.1", 4002, 93)
+            self.trade.market_data.assert_not_called()
+            self.trade.cancel_data.assert_not_called()
+            (message,) = self.messages
+            self.assertEqual(Decimal(str(message.order.lmtPrice)), Decimal("10.02"))
+            execution.run(root, policy, False)
+            self.assertEqual(len(self.messages), 1)
+            self.assertIn(
+                94, [args.args[2] for args in self.trade.connect.call_args_list]
+            )
 
     def test_reconciliation_requires_exact_identity(self):
         self.completed.append(
