@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal, InvalidOperation
 import io
+from itertools import pairwise
 import json
 from pathlib import Path
 import re
@@ -69,8 +70,12 @@ def _french_text(path: str | Path) -> str:
     if not is_zipfile(path):
         return path.read_text(encoding="utf-8-sig")
     with ZipFile(path) as archive:
-        tables = [item for item in archive.infolist()
-                  if not item.is_dir() and Path(item.filename).suffix.lower() in {".csv", ".txt"}]
+        tables = [
+            item
+            for item in archive.infolist()
+            if not item.is_dir()
+            and Path(item.filename).suffix.lower() in {".csv", ".txt"}
+        ]
         if len(tables) != 1:
             raise ValueError("Ken French ZIP must contain exactly one CSV or TXT table")
         return archive.read(tables[0]).decode("utf-8-sig")
@@ -98,11 +103,17 @@ def _french_return(token: str) -> Decimal | None:
     return Decimal((sign, digits, exponent - 2))
 
 
-def _daily_french_table(path: str | Path, accepted_headers: tuple[tuple[str, ...], ...]):
+def _daily_french_table(
+    path: str | Path, accepted_headers: tuple[tuple[str, ...], ...]
+):
     lines = iter(_french_text(path).splitlines())
     for line in lines:
         csv_format = "," in line
-        fields = [field.strip() for field in next(csv.reader([line]))] if csv_format else line.split()
+        fields = (
+            [field.strip() for field in next(csv.reader([line]))]
+            if csv_format
+            else line.split()
+        )
         if fields and fields[0].lower() in {"", "date"}:
             fields = fields[1:]
         columns = tuple(fields)
@@ -117,7 +128,11 @@ def _daily_french_table(path: str | Path, accepted_headers: tuple[tuple[str, ...
             continue
         if line.strip().lower().startswith("copyright"):
             break
-        fields = [field.strip() for field in next(csv.reader([line]))] if csv_format else line.split()
+        fields = (
+            [field.strip() for field in next(csv.reader([line]))]
+            if csv_format
+            else line.split()
+        )
         if len(fields) != len(columns) + 1 or not re.fullmatch(r"[0-9]{8}", fields[0]):
             raise ValueError("Expected Ken French daily data with YYYYMMDD dates")
         session = date.fromisoformat(fields[0])
@@ -145,22 +160,30 @@ def load_ken_french(
         _, momentum = _daily_french_table(momentum_path, (_FRENCH_MOMENTUM,))
     rows = []
     for session in sorted(factors.keys() | momentum.keys()):
-        mkt_rf, smb, hml, rf, *embedded_mom = factors.get(session, (None, None, None, None))
+        mkt_rf, smb, hml, rf, *embedded_mom = factors.get(
+            session, (None, None, None, None)
+        )
         (mom,) = momentum.get(session, embedded_mom or (None,))
         rows.append(FrenchFactor(session, mkt_rf, smb, hml, rf, mom))
     kept, dropped = guard_epoch(rows, date_of=lambda row: row.session, policy=pre_epoch)
     return FrenchDaily(kept, dropped)
 
 
-def load_ken_french_rf(factors_path: str | Path, *, pre_epoch: EpochPolicy = "reject") -> FrenchRiskFree:
+def load_ken_french_rf(
+    factors_path: str | Path, *, pre_epoch: EpochPolicy = "reject"
+) -> FrenchRiskFree:
     """Load the daily fractional risk-free return and its availability field."""
     result = load_ken_french(factors_path, pre_epoch=pre_epoch)
-    return FrenchRiskFree(tuple(FrenchRF(row.session, row.rf, row.available_on) for row in result.rows),
-                          result.dropped_pre_epoch)
+    return FrenchRiskFree(
+        tuple(FrenchRF(row.session, row.rf, row.available_on) for row in result.rows),
+        result.dropped_pre_epoch,
+    )
 
 
 def _iso_date(token: str) -> date:
-    if not isinstance(token, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", token):
+    if not isinstance(token, str) or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}", token
+    ):
         raise ValueError(f"Expected a FRED date in YYYY-MM-DD format: {token!r}")
     return date.fromisoformat(token)
 
@@ -172,7 +195,11 @@ def _fred_value(token: str | Decimal) -> Decimal | None:
 def _fred_csv(content: str, series_id: str) -> list[FredObservation]:
     reader = csv.reader(io.StringIO(content, newline=""), strict=True)
     header = next(reader, [])
-    if len(header) != 2 or header[0] not in {"observation_date", "DATE"} or header[1] != series_id:
+    if (
+        len(header) != 2
+        or header[0] not in {"observation_date", "DATE"}
+        or header[1] != series_id
+    ):
         raise ValueError(f"Expected FRED graph CSV for {series_id}")
     rows = []
     for fields in reader:
@@ -185,39 +212,88 @@ def _fred_csv(content: str, series_id: str) -> list[FredObservation]:
     return rows
 
 
-def _fred_json(content: str) -> list[FredObservation]:
-    payload = json.loads(content, parse_float=Decimal, parse_int=Decimal, parse_constant=Decimal)
-    if not isinstance(payload, dict) or not isinstance(payload.get("observations"), list):
+def _fred_json(content: str, as_of: date | None) -> list[FredObservation]:
+    payload = json.loads(
+        content, parse_float=Decimal, parse_int=Decimal, parse_constant=Decimal
+    )
+    if not isinstance(payload, dict) or not isinstance(
+        payload.get("observations"), list
+    ):
         raise ValueError("Expected a FRED series observations JSON response")
     if payload.get("units", "lin") != "lin" or payload.get("output_type", 1) != 1:
-        raise ValueError("Expected FRED observations by realtime period in native units")
+        raise ValueError(
+            "Expected FRED observations by realtime period in native units"
+        )
+    observations = payload["observations"]
+    if as_of is not None:
+        if payload.get("offset", 0) != 0 or payload.get(
+            "count", len(observations)
+        ) != len(observations):
+            raise ValueError(
+                "FRED as_of requires a complete response, including all pages"
+            )
+        if (
+            "realtime_start" in payload
+            and as_of < _iso_date(payload["realtime_start"])
+            or "realtime_end" in payload
+            and as_of > _iso_date(payload["realtime_end"])
+        ):
+            raise ValueError(f"{as_of} is outside the FRED response realtime period")
     rows = []
-    for item in payload["observations"]:
-        if not isinstance(item, dict) or not {"date", "value", "realtime_start", "realtime_end"} <= item.keys():
-            raise ValueError("Expected a date, value and realtime period in each FRED JSON observation")
+    for item in observations:
+        if (
+            not isinstance(item, dict)
+            or not {"date", "value", "realtime_start", "realtime_end"} <= item.keys()
+        ):
+            raise ValueError(
+                "Expected a date, value and realtime period in each FRED JSON observation"
+            )
         day = _iso_date(item["date"])
         start = _iso_date(item["realtime_start"])
         end = _iso_date(item["realtime_end"])
         if start > end:
             raise ValueError(f"Invalid FRED realtime period for {day}")
+        if as_of is not None and (day > as_of or not start <= as_of <= end):
+            continue
         rows.append(FredObservation(day, _fred_value(item["value"]), start, end))
     return rows
 
 
-def load_fred(path: str | Path, *, series_id: str, pre_epoch: EpochPolicy = "reject") -> FredDaily:
-    """Load a daily FRED archive in its source units, with one vintage per date."""
+def load_fred(
+    path: str | Path,
+    *,
+    series_id: str,
+    pre_epoch: EpochPolicy = "reject",
+    as_of: date | None = None,
+) -> FredDaily:
+    """Load native daily values, optionally selecting JSON vintages visible by the end of as_of."""
     if not isinstance(series_id, str) or not FRED_SERIES_ID.fullmatch(series_id):
-        raise ValueError("Use a FRED series ID containing uppercase letters, digits or underscores")
+        raise ValueError(
+            "Use a FRED series ID containing uppercase letters, digits or underscores"
+        )
+    if as_of is not None and type(as_of) is not date:
+        raise ValueError("FRED as_of must be a calendar date")
     content = Path(path).read_text(encoding="utf-8-sig")
     try:
-        rows = _fred_json(content) if content.lstrip().startswith("{") else _fred_csv(content, series_id)
+        if content.lstrip().startswith("{"):
+            rows = _fred_json(content, as_of)
+        elif as_of is None:
+            rows = _fred_csv(content, series_id)
+        else:
+            raise ValueError(
+                "FRED as_of requires JSON observations with realtime periods"
+            )
     except csv.Error as exc:
         raise ValueError("Malformed FRED graph CSV") from exc
-    if not rows:
+    if not rows and as_of is None:
         raise ValueError(f"FRED series {series_id} has no observations")
-    days = {row.observation_date for row in rows}
-    if len(days) != len(rows):
-        raise ValueError("FRED archive must contain at most one vintage per observation date")
     rows.sort(key=lambda row: row.observation_date)
-    kept, dropped = guard_epoch(rows, date_of=lambda row: row.observation_date, policy=pre_epoch)
+    for earlier, later in pairwise(rows):
+        if earlier.observation_date == later.observation_date:
+            raise ValueError(
+                f"Expected at most one vintage per observation date: {later.observation_date}"
+            )
+    kept, dropped = guard_epoch(
+        rows, date_of=lambda row: row.observation_date, policy=pre_epoch
+    )
     return FredDaily(series_id, kept, dropped)

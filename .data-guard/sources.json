@@ -205,6 +205,12 @@
       "seed": "fixed",
       "source": "用固定 UTC 分钟偏移和手写十进制行情生成窄接口的回放输入，覆盖乱序、相同重复、查询范围之外的 bar 与长小数和大成交量。"
     },
+    "tests/test_fred_vintages.py": {
+      "sha256": "1dc1cf70b9defaba255ada67cde48d99749383fae502a4eb69ce3d7e190c65d1",
+      "generator": "scripts/export-fred-vintage-review-source.sh",
+      "seed": "fixed",
+      "source": "合成 FRED 初版、缺值及修订使用固定日期和手写数值。测试在临时目录生成 JSON 并校验截点、版本区间及缺值。用 sh scripts/export-fred-vintage-review-source.sh 导出当前提交的测试源码。"
+    },
     "third_party/ibapi/src/messages.rs": {
       "sha256": "e7b5b5943b30d7a950667d9f98e7a3dae4ab57802627611995a75ab818aaa2b2",
       "generator": "scripts/export-ib-review-sources.sh",

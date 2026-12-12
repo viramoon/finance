@@ -153,12 +153,16 @@ load_yahoo_daily(path: str | Path, *, adjustment_as_of: date, pre_epoch="reject"
 load_ken_french(factors_path: str | Path, *, momentum_path: str | Path | None = None,
                 pre_epoch="reject") -> FrenchDaily
 load_ken_french_rf(factors_path: str | Path, *, pre_epoch="reject") -> FrenchRiskFree
-load_fred(path: str | Path, *, series_id: str, pre_epoch="reject") -> FredDaily
+load_fred(path: str | Path, *, series_id: str, pre_epoch="reject", as_of: date | None = None) -> FredDaily
 ```
 
 - `FrenchDaily.rows` 是按 `session` 排序的 `FrenchFactor` 元组。`mkt_rf`、`smb`、`hml`、`rf` 和 `mom` 以收益率小数返回，源百分数 `0.12` 对应 `Decimal("0.0012")`。读取日频 CSV 或文本，也可读取含单个源文件的 ZIP。`Mom` 可来自同表或按日期外连接独立日频文件。空字段及源缺失标记 `-99.99` / `-999` 返回 `None`。数据格式不含首次可用日期，`available_on` 返回 `None`。
 - `FrenchRiskFree.rows` 是同样按日期排序的 `FrenchRF` 元组，字段为 `session`、`rf` 和 `available_on`。`FrenchDaily` 与 `FrenchRiskFree` 均提供 `dropped_pre_epoch`。
 - `FredDaily` 提供 `series_id`、`rows` 和 `dropped_pre_epoch`。各 `FredObservation` 的字段为 `observation_date`、`value`、`realtime_start` 和 `realtime_end`。`value` 保持供应商单位，缺值为 `None`。支持 FRED Graph CSV 和标准 observations API JSON（`output_type=1`、`units=lin`），每个观察日期对应一个版本。JSON 保留源版本日期区间，CSV 无此日期字段。版本日期不等于日内发布时间。获取数据时根据供应商元数据核实序列日频与单位。
+
+要复现截至某日日终可见的修订，可将覆盖该日期的 JSON 归档传给 `load_fred(path, series_id="DGS10", as_of=date(2024, 7, 10))`。返回的观察日不晚于截点，且每条记录满足 `realtime_start <= as_of <= realtime_end`。同一观察日在截点有两个有效版本会报错。尚未发布的观察日不进入结果，已发布的缺值保留为 `None`。若没有可见记录，`rows` 为空。工具对选中的版本应用 `pre_epoch`，每个观察日计数一次。
+
+默认的 FRED API 响应只覆盖请求当天。要比较修订前后，应在获取归档时显式请求覆盖两个截点的实时区间，并收齐分页。指定 `as_of` 时，越出响应声明的实时区间、响应元数据表明分页不完整、或传入缺少版本区间的 CSV 均会报错。省略 `as_of` 时仍要求每个观察日最多一个版本。[FRED observations API](https://fred.stlouisfed.org/docs/api/fred/series_observations.html)
 
 ### Parquet catalog 读写
 
