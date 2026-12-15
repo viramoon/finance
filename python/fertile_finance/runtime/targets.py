@@ -1,8 +1,27 @@
 """Publish one net quantity per instrument in the decision transaction."""
 
 from collections import Counter
+from dataclasses import dataclass
 from decimal import Decimal
+from hashlib import sha256
+import json
 import sqlite3
+
+
+BUNDLE_LIMITS_VERSION = 1
+
+
+@dataclass(frozen=True, slots=True)
+class CashTargets:
+    """Per-sleeve quantities after valuation and admission of new exposure."""
+
+    targets: dict[tuple[str, str], int]
+
+
+def digest_row(digest, row):
+    """Hash ordered database values including the exact decimal strings."""
+    digest.update(json.dumps(row, separators=(",", ":")).encode("ascii"))
+    digest.update(b"\n")
 
 
 def initialize(db: sqlite3.Connection) -> None:
@@ -43,10 +62,11 @@ def record(db, offset, plan, frame, decision, *, sma_available=None):
         value: Decimal | None = prices.get(symbol)
         return format(value, "f") if value is not None else None
 
-    db.executemany(
-        "INSERT INTO execution_targets VALUES (?,?,?,?,?,?,?)",
-        (
-            (
+    digest = sha256() if isinstance(decision, CashTargets) else None
+
+    def rows():
+        for symbol, qty in sorted(quantities.items()):
+            row = (
                 offset,
                 plan,
                 symbol,
@@ -55,6 +75,13 @@ def record(db, offset, plan, frame, decision, *, sma_available=None):
                 price(symbol),
                 str(sma_available if sma_available is not None else stamp),
             )
-            for symbol, qty in sorted(quantities.items())
-        ),
-    )
+            if digest is not None:
+                digest_row(digest, row)
+            yield row
+
+    db.executemany("INSERT INTO execution_targets VALUES (?,?,?,?,?,?,?)", rows())
+    if digest is not None and quantities:
+        db.execute(
+            "INSERT INTO bundle_execution_frames VALUES (?, ?, ?, ?)",
+            (offset, plan, BUNDLE_LIMITS_VERSION, digest.hexdigest()),
+        )

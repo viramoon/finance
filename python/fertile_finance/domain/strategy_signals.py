@@ -436,6 +436,45 @@ class BundleSignalEvaluator:
                     )
         return limits
 
+    def cash_targets(
+        self, session: BundleSession, signal: BundleSignal
+    ) -> dict[Claim, int]:
+        """Size new long exposure at the close, without changing the raw signal."""
+        if self.margin:
+            raise ValueError("Cash execution requires a cash portfolio")
+        # evaluate() already applied exits, pending reductions and any reductions
+        # required by the caps. Only the retained shares use capacity at this point.
+        retained = {
+            key: min(held, signal.targets.get(key, held))
+            for key, held in signal.holdings.items()
+        }
+        additions = {
+            key: target - signal.holdings.get(key, 0)
+            for key, target in signal.targets.items()
+            if target > signal.holdings.get(key, 0)
+        }
+        if not additions:
+            return signal.targets
+
+        result = {key: retained.get(key, 0) for key in signal.targets}
+        if signal.equity is None:
+            return result
+
+        prices = {
+            instrument: Fraction(session.bars[instrument].close.as_decimal())
+            for instrument in {key[0] for key in retained.keys() | additions.keys()}
+        }
+        admitted, _ = allocate(
+            additions,
+            prices,
+            self.priorities,
+            self.budgets,
+            self.limits(additions, prices, retained, signal.equity),
+        )
+        for key, shares in admitted.items():
+            result[key] += shares
+        return result
+
     def evaluate(self, session: BundleSession) -> BundleSignal:
         day, bars, members = session.day, session.bars, session.members
         holdings = {
