@@ -14,10 +14,10 @@
       "source": "运行 cargo test --locked --offline -p finance-api --test jobs legacy_visibility，以固定请求、时间和连续整数 ID 在临时 SQLite 队列中写入合成作业。覆盖旧库升级、10,000 条私有作业、int64 边界及分页。 追加的 queue_ 测试沿用固定请求和临时 SQLite，模拟缺列升级与并发写入。"
     },
     "crates/finance-api/tests/market_read.rs": {
-      "sha256": "25756ddf4d26d06c7ac742205b04d973d7f6331b80550b97f77a9bc97bc516b1",
+      "sha256": "a2866f5e8de9db298114379ba3f7b7b6fd0fc13ceb67692810af845628fae789",
       "generator": "crates/finance-api/tests/support/market_read_fixture.rs",
       "seed": "fixed",
-      "source": "Rust 测试复用已登记的 F1 合成事件并补充固定的十进制、序号和更正常量，在临时目录构造 WAL、质量报告和投影索引。 跨语言投影联测另复用 F5 已登记的 v2 合成永续上下文。 路径边界测试沿用相同固定种子，在临时目录移动合成索引与水位、创建符号链接并原子替换快照。"
+      "source": "Rust 测试复用已登记的 F1 合成事件并补充固定的十进制、序号和更正常量，在临时目录构造 WAL、质量报告和投影索引。 跨语言投影联测另复用 F5 已登记的 v2 合成永续上下文。 路径边界测试沿用相同固定种子，在临时目录移动合成索引与水位、创建符号链接并原子替换快照。 最新值测试用 Python 投影器对 protocol/v1/examples.json 前三条固定事件计算的摘要，核对重投、更正及价量、许可错配。"
     },
     "crates/finance-api/tests/price_momentum.rs": {
       "sha256": "bac35939db15b824570e263fea4815d96d009f7ba045ed40e6c252f8b9457dbd",
