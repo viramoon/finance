@@ -339,13 +339,13 @@ class WalCommand:
         return records
 
 
-def _fingerprint(event: Event) -> bytes:
-    wire = event.to_dict()
-    # A transport retry can update the receipt clock. Preserve the first
-    # receipt in Parquet and require the other fields to agree.
-    del wire["receive_ts"]
+def _fingerprint(wire: dict[str, object]) -> bytes:
+    # A retry can update the receipt clock. Omit it only from the digest,
+    # retaining the first receipt and original field order in event_json.
+    content = wire.copy()
+    del content["receive_ts"]
     canonical = json.dumps(
-        wire, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+        content, ensure_ascii=False, separators=(",", ":"), sort_keys=True
     )
     return sha256(canonical.encode("utf-8")).digest()
 
@@ -425,7 +425,7 @@ def _verified_record(
     if (
         (event.source, event.product) != product_key
         or _parquet_row(record, raw) != row
-        or _seen(db, key) != _fingerprint(event)
+        or _seen(db, key) != _fingerprint(event.to_dict())
     ):
         raise ProjectionError(f"mismatched committed event at WAL {position}")
     return record
@@ -588,7 +588,7 @@ def _backfill_market_index(
         indexed = end
 
 
-def _parquet_row(record: WalRecord, raw: str | None = None) -> dict:
+def _parquet_row(record: WalRecord, raw: str) -> dict:
     event = record.event
     correction = event.payload if isinstance(event.payload, Correction) else None
     return {
@@ -608,7 +608,7 @@ def _parquet_row(record: WalRecord, raw: str | None = None) -> dict:
         "first_available_ts": event.first_available_ts.integer,
         "target_epoch": correction.target_epoch.integer if correction else None,
         "target_seq": correction.target_seq.integer if correction else None,
-        "event_json": event.to_json() if raw is None else raw,
+        "event_json": raw,
     }
 
 
@@ -688,16 +688,18 @@ class ProductProjection:
             pass
         atomic_json(_pinned_path(self.state_directory) / name, watermarks)
 
-    def _index_record(self, record: WalRecord) -> bool:
+    def _index_record(self, record: WalRecord) -> dict | None:
+        """Return a Parquet row only for the first delivery of an event."""
         event = record.event
         stream = (event.channel, event.instrument_id)
         key = (*stream, str(event.epoch), str(event.seq))
-        digest = _fingerprint(event)
+        wire = event.to_dict()
+        digest = _fingerprint(wire)
         previous = _seen(self.db, key)
         if previous is not None:
             if previous != digest:
                 raise ProjectionError(f"conflicting duplicate at WAL {record.position}")
-            return False
+            return None
         self.db.execute("INSERT INTO seen VALUES (?, ?, ?, ?, ?)", (*key, digest))
         if event.kind in _MARKET_KINDS:
             self.db.execute(
@@ -706,7 +708,8 @@ class ProductProjection:
             )
         if isinstance(event.payload, Correction):
             self._index_correction(record, stream)
-        return True
+        raw = json.dumps(wire, ensure_ascii=False, separators=(",", ":"))
+        return _parquet_row(record, raw)
 
     def _index_correction(self, record: WalRecord, stream: tuple[str, str]) -> None:
         event = record.event
@@ -770,9 +773,10 @@ class ProductProjection:
         with self.db:
             rows = []
             for record in records:
-                if self._index_record(record):
+                row = self._index_record(record)
+                if row is not None:
                     _index_partition(self.db, record)
-                    rows.append(_parquet_row(record))
+                    rows.append(row)
             if rows:
                 _publish_parquet(_partition_path(self.catalog, first, last), rows)
                 self.db.execute(
