@@ -8,6 +8,27 @@ resolution-markers = [
 ]
 
 [[package]]
+name = "apsw"
+version = "3.55.0.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/a2/7a/6b749a7dc597ae5ec6a43700ea0dc18f9a37f9a66135996e70404a6de830/apsw-3.55.0.0.tar.gz", hash = "sha256:767303c3103d579aac8e4133a3b45ed2bf1eb92333460bf40c265fd8bf56dfb9", size = 1271054, upload-time = "2026-12-14T14:10:05.211Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/0b/2c/b1a18914079d8bd68e5961d394d81c77aefa418eabe3cd7689db189f13ba/apsw-3.55.0.0-cp312-cp312-macosx_10_13_x86_64.whl", hash = "sha256:cb5c04f12df0d68ccb19eb48c90164ecdd7004ce637e875c2577fcf08dbf6ec9", size = 3407048, upload-time = "2026-12-14T14:08:00.368Z" },
+    { url = "https://files.pythonhosted.org/packages/40/4e/350f66c3ba3116f0c52d7bf88b0704fb1760fc1cfab1d206d2d82043401d/apsw-3.55.0.0-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:128ca919801ad9749b4c009e22c9fb314bdc18e70593c464327c71ca3870b14f", size = 3174482, upload-time = "2026-12-14T14:08:01.782Z" },
+    { url = "https://files.pythonhosted.org/packages/b8/d4/f9e3fde75b616d63e32ad8658109bddb9e7b2cfbff9cda0bcb98e0befea0/apsw-3.55.0.0-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:aa8008e20c9e83dc0998167e33fd7f0fdf5cb24f1dff37fc9845105619abe823", size = 3656012, upload-time = "2026-12-14T14:08:03.164Z" },
+    { url = "https://files.pythonhosted.org/packages/37/ee/81f000e4848ba3b79e1505b4dcb78741e371a537e96074479d133dcb41d6/apsw-3.55.0.0-cp312-cp312-manylinux_2_28_armv7l.manylinux_2_31_armv7l.whl", hash = "sha256:369d0184b7a2226b91e0beee7ccd5f64d46e1b2c1e83ca7920955ecf5063b51f", size = 3388533, upload-time = "2026-12-14T14:08:04.551Z" },
+    { url = "https://files.pythonhosted.org/packages/87/46/49be3018be07ae7b6677c6caf62cf538ea108a3676361f7d27b676452af5/apsw-3.55.0.0-cp312-cp312-manylinux_2_28_i686.whl", hash = "sha256:18c1b2eaf1644e00e767eca4ca96383156203606760717bebc6a6f4e5bc4efcf", size = 4040382, upload-time = "2026-12-14T14:08:06.224Z" },
+    { url = "https://files.pythonhosted.org/packages/ef/52/d51ff1dd6c87228667e0283dfd5e9295b2128fb8332fdee90cda3e1a2648/apsw-3.55.0.0-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:ccf592837e4d3c317b84e84321c39772e5c84900ebf5815609f82615af8321b8", size = 3767877, upload-time = "2026-12-14T14:08:07.918Z" },
+    { url = "https://files.pythonhosted.org/packages/cf/28/757557144820a49a79c2e2ceee9d252f921d32659452073912d5fbc02449/apsw-3.55.0.0-cp312-cp312-musllinux_1_2_aarch64.whl", hash = "sha256:ebfd2771b7dccd8b10e82e71284da3dd48d00e56a8b0c5517e9fffc05a098527", size = 3683366, upload-time = "2026-12-14T14:08:09.352Z" },
+    { url = "https://files.pythonhosted.org/packages/5b/b7/c7e4910871d9d6142889ff1cd87d59eba5bee0251a0b6e700a9fde23d615/apsw-3.55.0.0-cp312-cp312-musllinux_1_2_armv7l.whl", hash = "sha256:2167cd5dc6f1b6c4917377bd01c0d9047107480b05ba53868f73f5c22dbbfee1", size = 3396180, upload-time = "2026-12-14T14:08:10.664Z" },
+    { url = "https://files.pythonhosted.org/packages/af/05/12aeaeff6da7f45f73b90fcd8c7ec1e1d10205d944b247052836bd9b0cda/apsw-3.55.0.0-cp312-cp312-musllinux_1_2_i686.whl", hash = "sha256:2b76322758e3da97406b2e212ad6170c68acf2790d4fbfa7f7bec5692d0cb306", size = 4073339, upload-time = "2026-12-14T14:08:12.411Z" },
+    { url = "https://files.pythonhosted.org/packages/0b/1f/0ef4330905ad231d6f0d75a6f028e94d23a06e79b544b566ddd05abb4172/apsw-3.55.0.0-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:612fe224a939a0c1bbf618945c0cd507be18e6fff3c892981f57bf0605f7cec9", size = 3790671, upload-time = "2026-12-14T14:08:13.841Z" },
+    { url = "https://files.pythonhosted.org/packages/62/c1/79e1fa0cca22b3ecc06046933d96f10216099a5a246996457d238fcf21e3/apsw-3.55.0.0-cp312-cp312-win32.whl", hash = "sha256:6319c017e95700197c15b5b34cb58ca9ebbab84d9ae7e95a1fc92ec74af1ec9b", size = 2967635, upload-time = "2026-12-14T14:08:15.301Z" },
+    { url = "https://files.pythonhosted.org/packages/fc/92/177967ea0f18f3477a2a687cc834c020fddecffc6042d54a08760621c44e/apsw-3.55.0.0-cp312-cp312-win_amd64.whl", hash = "sha256:222094c7c8ccbbe7468f9a7650f267c68314377772327f0004a9f4c4c3c515e0", size = 3397155, upload-time = "2026-12-14T14:08:17.078Z" },
+    { url = "https://files.pythonhosted.org/packages/49/25/f3d74fdcbf18d8c696959c13288de101e78c321dbfbb92d44cdcc79d930c/apsw-3.55.0.0-cp312-cp312-win_arm64.whl", hash = "sha256:bb5f7150b890794c8bd75fb97909274f818ade8694c740dd92ddbb8de2b70205", size = 3123026, upload-time = "2026-12-14T14:08:18.851Z" },
+]
+
+[[package]]
 name = "click"
 version = "8.5.1"
 source = { registry = "https://pypi.org/simple" }
@@ -69,6 +90,7 @@ name = "fertile-finance"
 version = "0.0.0"
 source = { virtual = "." }
 dependencies = [
+    { name = "apsw" },
     { name = "exchange-calendars" },
     { name = "nautilus-trader" },
 ]
@@ -87,6 +109,7 @@ research = [
 
 [package.metadata]
 requires-dist = [
+    { name = "apsw", specifier = "==3.55.0.0" },
     { name = "exchange-calendars", specifier = "==4.13.3" },
     { name = "nautilus-trader", directory = "vendor/nautilus_trader" },
 ]

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use utoipa::ToSchema;
 
 use crate::market_wal::{WAL_SUBDIRECTORIES, WalDirectory, WalManifest, WalReader, WalWriter};
-use crate::projection_read::{ProjectionArtifact, projection_read_path};
+use crate::projection_read::ProjectionDirectory;
 
 const DISPLAY_TTL: Duration = Duration::from_secs(5);
 const DISPLAY_EVENTS: usize = 256;
@@ -259,14 +259,8 @@ impl MarketIngress {
 
     pub fn watermarks(&self) -> Result<Watermarks> {
         let mut marks = if let Some(writer) = &self.writer {
-            projection_read_path(
-                &self.data_root,
-                &self.policy.source,
-                &self.policy.product,
-                ProjectionArtifact::Watermark,
-            )?;
             directory_watermarks(
-                &self.data_root,
+                projection_watermark(&self.data_root, &self.policy.source, &self.policy.product)?,
                 writer.directory(),
                 &self.policy.source,
                 &self.policy.product,
@@ -399,16 +393,23 @@ fn empty_watermarks() -> Watermarks {
     }
 }
 
+fn projection_watermark(data_root: &Path, source: &Token, product: &Token) -> Result<Option<File>> {
+    let Some(projection) = ProjectionDirectory::open(data_root, source, product)? else {
+        return Ok(None);
+    };
+    projection.watermark()
+}
+
 pub fn read_watermarks(data_root: &Path, source: &Token, product: &Token) -> Result<Watermarks> {
-    projection_read_path(data_root, source, product, ProjectionArtifact::Watermark)?;
+    let watermark = projection_watermark(data_root, source, product)?;
     let Some(dir) = recorded_directory(data_root, source, product)? else {
         return Ok(empty_watermarks());
     };
-    directory_watermarks(data_root, &dir, source, product)
+    directory_watermarks(watermark, &dir, source, product)
 }
 
 fn directory_watermarks(
-    data_root: &Path,
+    watermark: Option<File>,
     dir: &WalDirectory,
     source: &Token,
     product: &Token,
@@ -423,21 +424,8 @@ fn directory_watermarks(
 
     // Read the projection position first to avoid comparing a new projector cursor to
     // an older WAL checkpoint during concurrent commits.
-    // Open the configured path so a symlink in its ancestry cannot redirect the read.
-    let projection = WalDirectory::open_existing(
-        data_root,
-        &[
-            "finance-state",
-            "market-projection",
-            source.as_str(),
-            product.as_str(),
-        ],
-    )?;
-    let projected = match projection {
-        Some(dir) => read_json::<ProjectionWatermark>(&dir, "watermark.json")?
-            .map_or(0, |mark| mark.projected_through.get()),
-        None => 0,
-    };
+    let projected = decode_json_metadata::<ProjectionWatermark>(watermark)?
+        .map_or(0, |mark| mark.projected_through.get());
     let reader = WalReader::from_directory(dir, source, product)?;
     let durable = reader.durable_position();
     ensure!(
@@ -809,6 +797,35 @@ mod tests {
         )
         .unwrap();
         assert!(MarketIngress::open(temp.path(), changed).is_err());
+    }
+
+    #[test]
+    fn projection_watermark_keeps_an_open_snapshot_across_atomic_replacement() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let (instrument, capability, event, mut policy) = fixture();
+        policy.record_local = true;
+        let mut ingress = MarketIngress::open(root.path(), policy.clone()).unwrap();
+        ingress.publish(event, &instrument, &capability).unwrap();
+        assert_eq!(ingress.flush().unwrap(), Some(1));
+        let projection = root
+            .path()
+            .join("finance-state/market-projection")
+            .join(policy.source.as_str())
+            .join(policy.product.as_str());
+        fs::create_dir_all(&projection).unwrap();
+        let marker = projection.join("watermark.json");
+        let next = projection.join("watermark.next");
+        fs::write(&marker, br#"{"projected_through":"0"}"#).unwrap();
+        fs::write(&next, br#"{"projected_through":"1"}"#).unwrap();
+        WalDirectory::after_next_snapshot_open(move |opened| {
+            fs::rename(next, marker).unwrap();
+            assert_eq!(opened.metadata().unwrap().nlink(), 0);
+        });
+        let before = read_watermarks(root.path(), &policy.source, &policy.product).unwrap();
+        assert_eq!(before.projected.get(), 0);
+        assert_eq!(ingress.watermarks().unwrap().projected.get(), 1);
     }
 
     #[test]

@@ -23,6 +23,10 @@ bash scripts/build.sh
 
 研究分析依赖按 [Python 研究环境](../python/README.md#研究环境) 安装到已构建的回测 venv。
 
+## 行情投影的 SQLite 依赖
+
+`scripts/build.sh` 按 `uv.lock` 安装 APSW。行情投影使用其 SQLite VFS 接口固定索引目录，依赖 Linux 的 `/proc/self/fd`。升级时使用本次构建的 Python 环境，投影读写在同一进程内都使用 APSW，以共享 SQLite 文件锁管理。现有 SQLite v1 索引格式不变。目录要求和恢复顺序见[本地行情 WAL](market-wal.md)。
+
 ## 缓存、来源与空间
 
 默认 FINANCE_BUILD_ROOT=/home/box/fertile/cache/finance；内含 wheels、cargo-target、uv-cache、venv、sources 和 logs。所有运行缓存、生成文件与编译产物位于持久根。CI 显式覆盖为 runner 临时目录，Linux x86_64 / Ubuntu 24.04 是当前验证平台。CARGO_BUILD_JOBS 默认 2、C 扩展编译串行，避免小内存 runner 同时编译大量模块。

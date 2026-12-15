@@ -2,7 +2,10 @@ use std::{
     ffi::OsStr,
     fs::File,
     io::{self, BufWriter, Write},
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    os::{
+        fd::{AsFd, BorrowedFd},
+        unix::{ffi::OsStrExt, fs::MetadataExt},
+    },
     path::{self, Component, Path},
 };
 
@@ -57,6 +60,12 @@ pub(crate) struct WalDirectory {
     path: std::path::PathBuf,
 }
 
+impl AsFd for WalDirectory {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.file.as_fd()
+    }
+}
+
 fn require_outside_worktree(dir: &File) -> io::Result<()> {
     match statat(dir, ".git", AtFlags::SYMLINK_NOFOLLOW) {
         Err(Errno::NOENT) => return Ok(()),
@@ -77,10 +86,10 @@ fn require_outside_worktree(dir: &File) -> io::Result<()> {
     ))
 }
 
-fn open_anchor(path: &Path, for_write: bool) -> io::Result<File> {
+fn open_anchor(path: &Path, check_worktrees: bool) -> io::Result<File> {
     let start = if path.is_absolute() { "/" } else { "." };
     let mut dir = File::from(open(start, DIRECTORY_FLAGS, Mode::empty())?);
-    if for_write {
+    if check_worktrees {
         require_outside_worktree(&dir)?;
     }
     for component in path.components() {
@@ -91,7 +100,7 @@ fn open_anchor(path: &Path, for_write: bool) -> io::Result<File> {
                 DIRECTORY_FLAGS,
                 Mode::empty(),
             )?);
-            if for_write {
+            if check_worktrees {
                 require_outside_worktree(&dir)?;
             }
         }
@@ -152,6 +161,16 @@ impl WalDirectory {
             Ok(dir) => Ok(Some(Self::new(dir, anchor, components))),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error).context("opening WAL directory"),
+        }
+    }
+
+    /// Traverse all ancestors, including those of a relative data root, without
+    /// creating any directories or resolving symbolic links.
+    pub(crate) fn open_outside_worktree(path: &Path) -> io::Result<Option<Self>> {
+        match open_anchor(&path::absolute(path)?, true) {
+            Ok(dir) => Ok(Some(Self::new(dir, path, &[]))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
         }
     }
 
@@ -236,7 +255,7 @@ impl WalDirectory {
     }
 
     #[cfg(test)]
-    pub(super) fn after_next_snapshot_open(hook: impl FnOnce(&File) + 'static) {
+    pub(crate) fn after_next_snapshot_open(hook: impl FnOnce(&File) + 'static) {
         AFTER_SNAPSHOT_OPEN.with(|slot| {
             assert!(slot.borrow_mut().replace(Box::new(hook)).is_none());
         });

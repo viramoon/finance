@@ -411,6 +411,151 @@ class MarketProjectionTests(unittest.TestCase):
         (marker / "HEAD").write_text("ref: refs/heads/fixture\n", encoding="utf-8")
         self.assert_readers_reject("outside Git working trees")
 
+    def test_missing_singleton_is_reported_when_opening_a_projection(self):
+        self.project(MemoryWal(self.first))
+        index = self.marker.with_name("projection.sqlite3")
+        original = index.read_bytes()
+        for table in ("checkpoint", "market_index_checkpoint"):
+            with self.subTest(table=table):
+                index.write_bytes(original)
+                with closing(sqlite3.connect(index)) as db, db:
+                    db.execute(f"DELETE FROM {table}")
+                with self.assertRaisesRegex(ProjectionError, "missing .*checkpoint"):
+                    self.project(MemoryWal(self.first))
+
+    def test_projection_read_keeps_the_directory_open_until_sqlite_closes(self):
+        self.project(MemoryWal(self.first))
+        original = self.partitions()
+        state = self.marker.parent
+        held = self.root / "held-state"
+        with TemporaryDirectory() as outside:
+            replacement = Path(outside) / "projection.sqlite3"
+            with closing(sqlite3.connect(replacement)) as db:
+                db.executescript(
+                    "PRAGMA user_version=1;"
+                    "CREATE TABLE partitions(first_position, last_position, row_count);"
+                )
+            connect = market_projector.sqlite3.connect
+
+            def move_before_open(*args, **kwargs):
+                state.rename(held)
+                state.symlink_to(outside, target_is_directory=True)
+                return connect(*args, **kwargs)
+
+            with patch.object(
+                market_projector.sqlite3, "connect", side_effect=move_before_open
+            ) as opened:
+                self.assertEqual(self.partitions(), original)
+            opened.assert_called_once()
+            self.assert_readers_reject("symbolic links are forbidden")
+
+    def test_projection_read_rejects_index_link_installed_at_sqlite_open(self):
+        self.project(MemoryWal(self.first))
+        index = self.marker.with_name("projection.sqlite3")
+        with TemporaryDirectory() as outside:
+            other = Path(outside) / "copy.sqlite3"
+            other.write_bytes(index.read_bytes())
+            connect = market_projector.sqlite3.connect
+
+            def link_before_open(*args, **kwargs):
+                index.unlink()
+                index.symlink_to(other)
+                return connect(*args, **kwargs)
+
+            with (
+                patch.object(
+                    market_projector.sqlite3, "connect", side_effect=link_before_open
+                ) as opened,
+                self.assertRaisesRegex(ProjectionError, "symbolic links are forbidden"),
+            ):
+                self.partitions()
+            opened.assert_called_once()
+
+    def test_projection_read_rejects_journal_link_installed_after_sqlite_open(self):
+        self.project(MemoryWal(self.first))
+        journal = self.marker.with_name("projection.sqlite3-journal")
+        connect = market_projector.sqlite3.connect
+
+        def replace_before_query(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            journal.symlink_to("absent")
+            return db
+
+        with (
+            patch.object(
+                market_projector.sqlite3, "connect", side_effect=replace_before_query
+            ) as opened,
+            self.assertRaisesRegex(ProjectionError, "symbolic links are forbidden"),
+        ):
+            self.partitions()
+        opened.assert_called_once()
+        journal.unlink()
+        self.assertEqual(self.latest(self.first), self.first)
+
+    def test_projection_read_keeps_catalog_directory_at_parquet_open(self):
+        self.project(MemoryWal(self.first))
+        (part,) = self.partitions()
+        catalog = part.path.parent
+        held = self.root / "held-catalog"
+        with TemporaryDirectory() as outside:
+            (Path(outside) / part.path.name).write_bytes(b"not a partition")
+            original_open = os.open
+
+            def move_before_open(name, flags, *args, **kwargs):
+                if Path(name).name == part.path.name:
+                    catalog.rename(held)
+                    catalog.symlink_to(outside, target_is_directory=True)
+                return original_open(name, flags, *args, **kwargs)
+
+            with patch.object(os, "open", side_effect=move_before_open):
+                self.assertEqual(self.latest(self.first), self.first)
+            self.assertTrue(held.is_dir())
+            self.assert_readers_reject("symbolic links are forbidden")
+
+    def test_projection_read_uses_one_data_root_for_both_artifacts(self):
+        self.project(MemoryWal(self.first))
+        root = self.root
+        with TemporaryDirectory(dir=root.parent) as other:
+            held = Path(other) / "held"
+            replacement = Path(other) / "empty"
+            replacement.mkdir()
+            connect = market_projector.sqlite3.connect
+
+            def move_after_open(*args, **kwargs):
+                db = connect(*args, **kwargs)
+                root.rename(held)
+                root.symlink_to(replacement, target_is_directory=True)
+                return db
+
+            try:
+                with patch.object(
+                    market_projector.sqlite3, "connect", side_effect=move_after_open
+                ) as opened:
+                    self.assertEqual(self.latest(self.first), self.first)
+                opened.assert_called_once()
+            finally:
+                if root.is_symlink():
+                    root.unlink()
+                if held.exists():
+                    held.rename(root)
+
+    def test_projection_read_accepts_new_regular_index_at_sqlite_open(self):
+        self.project(MemoryWal(self.first))
+        index = self.marker.with_name("projection.sqlite3")
+        replacement = index.with_suffix(".new")
+        replacement.write_bytes(index.read_bytes())
+        connect = market_projector.sqlite3.connect
+
+        def publish_before_open(*args, **kwargs):
+            os.replace(replacement, index)
+            return connect(*args, **kwargs)
+
+        with patch.object(
+            market_projector.sqlite3, "connect", side_effect=publish_before_open
+        ) as opened:
+            self.assertEqual(self.latest(self.first), self.first)
+        opened.assert_called_once()
+
     def test_projection_readers_accept_regular_atomic_replacements(self):
         wal = MemoryWal(self.first)
         self.project(wal)
