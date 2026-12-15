@@ -14,9 +14,14 @@ from contextlib import contextmanager
 from datetime import date
 from decimal import Decimal
 
+import pyarrow.parquet as pq
 from nautilus_trader.model.data import Bar, BarType
 from nautilus_trader.model.objects import FIXED_PRECISION, Price, Quantity
-from nautilus_trader.persistence.catalog.parquet import ParquetDataCatalog
+from nautilus_trader.persistence.catalog.parquet import (
+    ParquetDataCatalog,
+    _timestamps_to_filename,
+)
+from nautilus_trader.serialization.arrow.schema import NAUTILUS_ARROW_SCHEMA
 
 from ..core.epoch import EPOCH, unix_nanos
 from ..core.history_paths import history_path
@@ -53,7 +58,9 @@ def atomic_publish(src, dest):
 
 def atomic_json(target, value):
     state = target.parent
-    with tempfile.NamedTemporaryFile("w", dir=state, prefix=".watermarks-", delete=False) as output:
+    with tempfile.NamedTemporaryFile(
+        "w", dir=state, prefix=".watermarks-", delete=False
+    ) as output:
         temp = Path(output.name)
         try:
             json.dump(value, output, sort_keys=True)
@@ -76,9 +83,13 @@ def check_provenance(catalog, state, source, spec, source_metadata=None):
     if marker.exists():
         metadata = json.loads(marker.read_text())
         if (metadata["source"], metadata["spec"]) != (source, spec):
-            raise ValueError("catalog belongs to another source or bar spec; select a separate data root")
+            raise ValueError(
+                "catalog belongs to another source or bar spec; select a separate data root"
+            )
         if metadata.get("source_metadata") != source_metadata:
-            raise ValueError("catalog uses different source metadata; select a separate data root")
+            raise ValueError(
+                "catalog uses different source metadata; select a separate data root"
+            )
     else:
         if binding.exists() or any((catalog / "data/bar").glob("*/*.parquet")):
             raise ValueError("existing catalog or state without matching provenance")
@@ -98,10 +109,73 @@ def fixed(value, cls):
         raise ValueError(f"{cls.__name__} must be decimal text")
     parsed = cls.from_str(value)
     if parsed.as_decimal() != Decimal(value):
-        raise ValueError(f"{cls.__name__} precision exceeds source-built Nautilus precision")
+        raise ValueError(
+            f"{cls.__name__} precision exceeds source-built Nautilus precision"
+        )
     # Nautilus encodes a shared display precision in Parquet schema metadata.
     # Use the build's precision even across files with different input scales.
     return cls.from_raw(parsed.raw, FIXED_PRECISION)
+
+
+def _tail_watermark(directory: Path, instrument: str) -> int | None:
+    # Nautilus uses fixed-width UTC names. Select by start time without reading
+    # every historical file or trusting the end time in the winning name.
+    with os.scandir(directory) as entries:
+        name = max(
+            (e.name for e in entries if e.name.endswith(".parquet")), default=None
+        )
+    if name is None:
+        return None
+
+    path = directory / name
+    precision = str(FIXED_PRECISION).encode()
+    expected = {
+        b"bar_type": directory.name.encode(),
+        b"instrument_id": instrument.encode(),
+        b"price_precision": precision,
+        b"size_precision": precision,
+    }
+    try:
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("expected a regular Parquet file")
+        with pq.ParquetFile(
+            path, pre_buffer=False, page_checksum_verification=True
+        ) as parquet:
+            schema = parquet.schema_arrow
+            metadata = schema.metadata or {}
+            if not schema.equals(NAUTILUS_ARROW_SCHEMA[Bar]) or any(
+                metadata.get(key) != value for key, value in expected.items()
+            ):
+                raise ValueError("unexpected bar schema or metadata")
+            # A catalog query may sort the rows. Inspect the physical order
+            # directly, including the boundary between successive row groups.
+            first = None
+            last = -1
+            for batch in parquet.iter_batches(batch_size=4096, use_threads=False):
+                times = batch.column("ts_event")
+                if any(
+                    column.null_count for column in batch.columns
+                ) or not times.equals(batch.column("ts_init")):
+                    raise ValueError(
+                        "missing bar value or inconsistent event and init times"
+                    )
+                for ts in times.to_pylist():
+                    if unix_nanos(ts) <= last:
+                        raise ValueError("bar times must strictly increase")
+                    if first is None:
+                        first = ts
+                    last = ts
+            if (
+                first is None
+                or first // NS_PER_DAY != last // NS_PER_DAY
+                or name != _timestamps_to_filename(first, last)
+            ):
+                raise ValueError("empty or inconsistent bar interval")
+            return last
+    except (OSError, ValueError) as error:
+        raise ValueError(
+            f"invalid collector tail for {instrument} in {name}: {error}"
+        ) from error
 
 
 class Store:
@@ -120,10 +194,10 @@ class Store:
             if historical:
                 history_path(layout, directory.name)
             if directory.is_dir():
-                last = self.reader.query_last_timestamp(Bar, identifier=directory.name)
+                instrument = directory.name.removesuffix(suffix)
+                last = _tail_watermark(directory, instrument)
                 if last is not None:
-                    self.marks[directory.name.removesuffix(suffix)] = last.value
-        checkpoint(state, self.marks)
+                    self.marks[instrument] = last
 
     def _groups(self, batch, *, append_only):
         if not isinstance(batch, list):
@@ -132,16 +206,25 @@ class Store:
         for row in batch:
             instrument = row["instrument"]
             if not INSTRUMENT.fullmatch(instrument):
-                raise ValueError("expected a path-safe Nautilus instrument ID such as SPY.XNYS")
+                raise ValueError(
+                    "expected a path-safe Nautilus instrument ID such as SPY.XNYS"
+                )
             ts = unix_nanos(row["ts_ns"])
             if append_only and ts <= self.marks.get(instrument, -1):
                 continue  # producer supplies ordered closed bars after replay/backfill
             kind = BarType.from_str(f"{instrument}-{self.spec}-EXTERNAL")
-            bar = Bar(kind, *(fixed(row[k], Price) for k in ("open", "high", "low", "close")),
-                      fixed(row["volume"], Quantity), ts, ts)
+            bar = Bar(
+                kind,
+                *(fixed(row[k], Price) for k in ("open", "high", "low", "close")),
+                fixed(row["volume"], Quantity),
+                ts,
+                ts,
+            )
             group = groups[instrument, ts // NS_PER_DAY]
             if ts in group and group[ts] != bar:
-                raise ValueError("conflicting closed bars for the same instrument and time")
+                raise ValueError(
+                    "conflicting closed bars for the same instrument and time"
+                )
             group[ts] = bar
         return groups
 
@@ -150,10 +233,18 @@ class Store:
         # The staging catalog contains exactly the upstream-generated file.
         (src,) = self.staging.glob("data/bar/*/*.parquet")
         relative = src.relative_to(self.staging)
-        dest = history_path(self.root, *relative.parts) if historical else self.root / relative
+        dest = (
+            history_path(self.root, *relative.parts)
+            if historical
+            else self.root / relative
+        )
         if historical:
-            if (replace is not None and dest != replace) or (replace is None and dest.exists()):
-                raise ValueError("unexpected historical Parquet interval while publishing")
+            if (replace is not None and dest != replace) or (
+                replace is None and dest.exists()
+            ):
+                raise ValueError(
+                    "unexpected historical Parquet interval while publishing"
+                )
         atomic_publish(src, dest)
         self.marks[instrument] = max(bars[-1].ts_event, self.marks.get(instrument, -1))
 
@@ -170,15 +261,24 @@ class Store:
         name = f"{instrument}-{self.spec}-EXTERNAL"
         directory = history_path(self.root, "data", "bar", name)
         prefix = date.fromordinal(EPOCH.toordinal() + day).isoformat()
-        return [history_path(directory, file.name) for file in sorted(directory.glob(f"{prefix}T*.parquet"))]
+        return [
+            history_path(directory, file.name)
+            for file in sorted(directory.glob(f"{prefix}T*.parquet"))
+        ]
 
     def history_timestamps(self, instrument, start, end):
         """Inspect actual rows. File bounds and maximum timestamps do not prove coverage."""
-        files = [str(file) for day in range(start // NS_PER_DAY, end // NS_PER_DAY + 1)
-                 for file in self._day_files(instrument, day)]
+        files = [
+            str(file)
+            for day in range(start // NS_PER_DAY, end // NS_PER_DAY + 1)
+            for file in self._day_files(instrument, day)
+        ]
         if not files:
             return set()
-        return {row.ts_event for row in self.reader.query(Bar, start=start, end=end, files=files)}
+        return {
+            row.ts_event
+            for row in self.reader.query(Bar, start=start, end=end, files=files)
+        }
 
     def merge_history(self, batch):
         """Fill gaps in an isolated history catalog, retaining every committed row."""
@@ -203,15 +303,24 @@ class Store:
                 if missing:
                     merged.update((ts, by_ts[ts]) for ts in missing)
                     # Bounds stay the same. Readers see either complete version of this file.
-                    self._publish(instrument, [merged[ts] for ts in sorted(merged)], replace=file, historical=True)
+                    self._publish(
+                        instrument,
+                        [merged[ts] for ts in sorted(merged)],
+                        replace=file,
+                        historical=True,
+                    )
             if remaining:
-                self._publish(instrument, [by_ts[ts] for ts in remaining], historical=True)
+                self._publish(
+                    instrument, [by_ts[ts] for ts in remaining], historical=True
+                )
         if groups:
             checkpoint(self.state, self.marks)
 
 
 @contextmanager
-def open_store(catalog, state, spec, source="replay", *, historical=False, source_metadata=None):
+def open_store(
+    catalog, state, spec, source="replay", *, historical=False, source_metadata=None
+):
     if not catalog.is_absolute() or not state.is_absolute():
         raise ValueError("catalog and state paths must be absolute")
     private = catalog / ".finance-collector"
@@ -223,16 +332,21 @@ def open_store(catalog, state, spec, source="replay", *, historical=False, sourc
         history_path(catalog, "data", "bar")
     ensure_dir(private)
     ensure_dir(state)
-    with (private / "writer.lock").open("a") as lock, (state / "writer.lock").open("a") as state_lock:
+    with (
+        (private / "writer.lock").open("a") as lock,
+        (state / "writer.lock").open("a") as state_lock,
+    ):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         fcntl.flock(state_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         check_provenance(catalog, state, source, spec, source_metadata)
-        # Only this writer owns active/. Ignore uncommitted files after a hard kill.
         staging = private / "active"
+        store = Store(catalog, state, staging, spec, historical=historical)
+        # Reconcile every instrument before discarding any interrupted batch.
         if staging.exists():
             shutil.rmtree(staging)
         staging.mkdir()
-        yield Store(catalog, state, staging, spec, historical=historical)
+        checkpoint(state, store.marks)
+        yield store
 
 
 def main():
