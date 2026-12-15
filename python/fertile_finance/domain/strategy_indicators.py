@@ -190,6 +190,21 @@ class RustIndicatorEvaluator:
             state.count += len(bars)
         return state.value
 
+    def release_consumed(self, asset, history, required):
+        """Keep input for the slowest reachable series, including late starts."""
+        if not required:
+            history.clear()
+            return
+        series = self.series.get(asset)
+        if not series or not required.issubset(series):
+            return
+        consumed = min(state.count for state in series.values())
+        if consumed:
+            del history[:consumed]
+            # Counts index this Python list, not the live Rust indicator state.
+            for state in series.values():
+                state.count -= consumed
+
     def discard(self, asset):
         for state in self.series.pop(asset, {}).values():
             self._request({"action": "drop", "series": state.identifier})

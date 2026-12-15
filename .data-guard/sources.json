@@ -37,6 +37,12 @@
       "seed": "fixed",
       "source": "固定构造的 OHLCV、UTC 时间与日内缺口用于量价公式、会话重置、预览和回滚检查。运行 cargo test --locked --offline -p finance-api --test volume_indicators 复现计算。用 sh scripts/export-indicator-review-sources.sh 导出已提交的源文件。"
     },
+    "tests/test_strategy_indicator_history.py": {
+      "sha256": "1680c519c3e9ebffdf28da990753d09610e04276e8b18fe8c7e1986360af7f28",
+      "generator": "scripts/export-indicator-review-sources.sh",
+      "seed": "fixed",
+      "source": "在固定 XNYS 会话用整数公式生成以分为单位的价格和合成成交量，复核延迟因子、缺口、重入与断点重建。运行 sh scripts/export-indicator-review-sources.sh 导出提交的测试源码。"
+    },
     "crates/finance-collector/tests/nasdaq_totalview.rs": {
       "sha256": "48a6ca8545714d4623d430f6ebbb1a9a87094f048f7e47c25c0432716f360ab3",
       "generator": "scripts/export-totalview-review-sources.sh",

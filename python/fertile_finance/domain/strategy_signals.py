@@ -1,6 +1,6 @@
 """Generate close-time StrategyBundle targets from explicit state snapshots."""
 
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date
@@ -129,7 +129,7 @@ class BundleSignalEvaluator:
             }
         ).prepare()
         self.history = {}
-        self.session_times = {}
+        self.session_times = OrderedDict()
         self.factor_values = {}
         self.factor_ranks: dict[Claim, int] = {}
         self.gross_cap = Fraction(plan_decimal(spec["portfolio"]["max_gross_weight"]))
@@ -196,6 +196,12 @@ class BundleSignalEvaluator:
             )
         self.priorities = {key: sleeve.priority for key, sleeve in self.sleeves.items()}
         self.budgets = {key: sleeve.budget for key, sleeve in self.sleeves.items()}
+        self.required_factors = frozenset(
+            factor
+            for sleeve in self.sleeves.values()
+            if sleeve.budget
+            for factor in sleeve.factors
+        )
 
     def close(self):
         if self.indicator_backend is not None:
@@ -207,12 +213,19 @@ class BundleSignalEvaluator:
         self.history = {
             key: previous.get(key, []) for key in session.members if key in bars
         }
+        backend = self.indicator_backend
         for key, history in self.history.items():
+            if backend is not None:
+                backend.release_consumed(key, history, self.required_factors)
             history.append(bars[key])
-        if self.indicator_backend is not None:
+        if backend is not None:
             for key in previous.keys() - self.history.keys():
-                self.indicator_backend.discard(key)
+                backend.discard(key)
             self.session_times[session.ts_event] = (session.day, session.open_ts)
+            # Every retained history is a contiguous suffix ending at this close.
+            depth = max(map(len, self.history.values()), default=0)
+            while len(self.session_times) > depth:
+                self.session_times.popitem(last=False)
         self.factor_values.clear()
         self.factor_ranks.clear()
 
