@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from datetime import date
 from decimal import Decimal
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 from nautilus_trader.model.data import Bar, BarType
 from nautilus_trader.model.objects import FIXED_PRECISION, Price, Quantity
@@ -21,6 +22,7 @@ from nautilus_trader.persistence.catalog.parquet import (
     ParquetDataCatalog,
     _timestamps_to_filename,
 )
+from nautilus_trader.persistence.wranglers_v2 import BarDataWranglerV2
 from nautilus_trader.serialization.arrow.schema import NAUTILUS_ARROW_SCHEMA
 
 from ..core.epoch import EPOCH, unix_nanos
@@ -118,12 +120,21 @@ def fixed(value, cls):
 
 
 def _tail_watermark(directory: Path, instrument: str) -> int | None:
-    # Nautilus uses fixed-width UTC names. Select by start time without reading
-    # every historical file or trusting the end time in the winning name.
+    # Nautilus uses fixed-width UTC names and disjoint closed intervals.
+    # Keep the largest end among *all* other files: a long interval can
+    # contain the last two starts. Decode only the selected tail below.
+    name = None
+    previous_end = ""
     with os.scandir(directory) as entries:
-        name = max(
-            (e.name for e in entries if e.name.endswith(".parquet")), default=None
-        )
+        for entry in entries:
+            candidate = entry.name
+            if not candidate.endswith(".parquet"):
+                continue
+            if name is None or candidate > name:
+                name, candidate = candidate, name
+            if candidate is not None:
+                end = candidate.removesuffix(".parquet").partition("_")[2]
+                previous_end = max(previous_end, end)
     if name is None:
         return None
 
@@ -136,6 +147,8 @@ def _tail_watermark(directory: Path, instrument: str) -> int | None:
         b"size_precision": precision,
     }
     try:
+        if previous_end and previous_end >= name.partition("_")[0]:
+            raise ValueError("bar interval overlaps an earlier file")
         if path.is_symlink() or not path.is_file():
             raise ValueError("expected a regular Parquet file")
         with pq.ParquetFile(
@@ -147,8 +160,12 @@ def _tail_watermark(directory: Path, instrument: str) -> int | None:
                 metadata.get(key) != value for key, value in expected.items()
             ):
                 raise ValueError("unexpected bar schema or metadata")
-            # A catalog query may sort the rows. Inspect the physical order
-            # directly, including the boundary between successive row groups.
+            # Arrow checks byte widths. Decode each batch with the catalog's
+            # native Bar decoder for exact raw bounds and sentinel handling.
+            # A catalog query could reorder rows across physical row groups.
+            decoder = BarDataWranglerV2(
+                directory.name, FIXED_PRECISION, FIXED_PRECISION
+            )
             first = None
             last = -1
             for batch in parquet.iter_batches(batch_size=4096, use_threads=False):
@@ -159,7 +176,9 @@ def _tail_watermark(directory: Path, instrument: str) -> int | None:
                     raise ValueError(
                         "missing bar value or inconsistent event and init times"
                     )
-                for ts in times.to_pylist():
+                bars = decoder.from_arrow(pa.Table.from_batches([batch]))
+                for bar in bars:
+                    ts = bar.ts_event
                     if unix_nanos(ts) <= last:
                         raise ValueError("bar times must strictly increase")
                     if first is None:
