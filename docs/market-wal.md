@@ -88,7 +88,7 @@ WAL 当前保留所有已封段文件。未来自动清理需要对同一 `sourc
 - `<data-root>/catalog/market-events/<source>/<product>/positions-<first:020>-<last:020>.parquet`。
 - `<data-root>/finance-state/market-projection/<source>/<product>/`，包括 `projection.sqlite3` 和原子更新的 `watermark.json`。
 
-投影逐级检查工作树标记和符号链接，状态目录及 Parquet 目录均使用工作树外的实际路径。发布 Parquet 时，临时文件、校验和原子替换都通过已打开的目标目录定位。状态路径校验使用 Linux 的 `/proc/self/fd`。SQLite 索引及其辅助文件须为单链接普通文件，投影器在读取 WAL 前后检查状态目录仍与持锁目录一致。
+命令接受绝对路径或相对当前工作目录的路径。投影器在查询产品前按原路径逐级检查数据根和祖先目录，拒绝符号链接、工作树和包含 `..` 的路径，`--once` 同样适用。采集器尚未创建数据根时，允许返回空的产品列表，投影器不会为此创建目录。状态目录及 Parquet 目录均使用工作树外的实际路径。发布 Parquet 时，临时文件、校验和原子替换都通过已打开的目标目录定位。状态路径校验使用 Linux 的 `/proc/self/fd`。SQLite 索引及其辅助文件须为单链接普通文件，投影器在读取 WAL 前后检查状态目录仍与持锁目录一致。
 
 投影以 F1 流分区、epoch 和 seq 去重。同一秒或纳秒的不同 seq 分开保留，重复投递保留首次接收数据。位置相同却内容冲突、修订目标缺失、类型不符或修订号未递增时，该产品投影报错，游标停在上一成功批次。原事件与有效修订各自保留。完全重复的批次也推进 WAL 游标。
 
