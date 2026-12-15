@@ -17,9 +17,14 @@ pub struct Settings {
     pub max_age_seconds: u32,
     pub flush_ms: u32,
     pub shutdown_seconds: u32,
+    #[serde(default = "default_writer_timeout")]
+    pub writer_timeout_seconds: u32,
     pub history_chunk_seconds: u32,
     pub catalog: PathBuf,
     pub replay: Option<ReplaySettings>,
+}
+fn default_writer_timeout() -> u32 {
+    60
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,6 +53,7 @@ impl Settings {
         ensure!(
             (1..=60_000).contains(&cfg.flush_ms)
                 && cfg.max_age_seconds > 0
+                && cfg.writer_timeout_seconds > 0
                 && cfg.shutdown_seconds > 0,
             "invalid collector timing"
         );
