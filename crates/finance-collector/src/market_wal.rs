@@ -170,20 +170,42 @@ impl Checkpoint {
             .chain(self.active())
     }
 
-    fn verify_files(&self, dir: &WalDirectory) -> Result<(u64, SeekIndex)> {
+    fn verify_files(
+        &self,
+        dir: &WalDirectory,
+        expected_license: Option<&Token>,
+    ) -> Result<(u64, SeekIndex)> {
+        let generation = self.verify_sealed(dir, expected_license, true)?;
+        let Some(range) = self.active() else {
+            return Ok((generation, SeekIndex::default()));
+        };
+        let file = dir.open_segment(&segment_filename(range.first))?;
+        self.verify_segment(&file, range, generation, expected_license)
+    }
+
+    // A backup describes only the sealed prefix. Checking it must not depend
+    // on an active writer's tail, or rebuild the writer's optional offsets.
+    fn verify_sealed(
+        &self,
+        dir: &WalDirectory,
+        expected_license: Option<&Token>,
+        rebuild_index: bool,
+    ) -> Result<u64> {
         let mut generation = 0;
-        let mut active = SeekIndex::default();
-        for range in self.ranges() {
+        for range in self.manifest.segments.iter().map(SegmentRange::from) {
             let file = dir.open_segment(&segment_filename(range.first))?;
-            let (last, mut index) = self.verify_segment(&file, range, generation, None)?;
+            let (last, mut index) =
+                self.verify_segment(&file, range, generation, expected_license)?;
             generation = last;
-            if range.sha256.is_some() {
+            if rebuild_index {
                 index.publish(dir, &file, range);
-            } else {
-                active = index;
             }
         }
-        Ok((generation, active))
+        ensure!(
+            generation <= self.generation.get(),
+            "WAL checkpoint predates a committed writer generation"
+        );
+        Ok(generation)
     }
 
     fn verify_segment(
@@ -211,7 +233,7 @@ impl Checkpoint {
             if let Some(license) = expected_license {
                 ensure!(
                     &record.event.license == license,
-                    "WAL event license differs from restore policy"
+                    "WAL event license differs from recording policy"
                 );
             }
             generation = record.generation.get();
@@ -305,6 +327,7 @@ impl Write for FrameBuffer {
 pub(crate) struct WalWriter {
     dir: WalDirectory,
     state: Checkpoint,
+    expected_license: Option<Token>,
     active: Option<File>,
     index: SeekIndex,
     staged_position: u64,
@@ -318,11 +341,12 @@ impl WalWriter {
         data_root: &Path,
         source: &Token,
         product: &Token,
+        license: &Token,
         bind_policy: impl FnOnce(&WalDirectory, bool) -> Result<()>,
     ) -> Result<Self> {
         let [state, wal] = WAL_SUBDIRECTORIES;
         let dir = WalDirectory::open(data_root, &[state, wal, source.as_str(), product.as_str()])?;
-        Self::open_in(dir, source, product, bind_policy)
+        Self::open_in(dir, source, product, Some(license), bind_policy)
     }
 
     #[cfg(test)]
@@ -331,13 +355,14 @@ impl WalWriter {
         let product: Token = product.parse()?;
         fs::create_dir_all(root)?;
         let dir = WalDirectory::open(root, &[source.as_str(), product.as_str()])?;
-        Self::open_in(dir, &source, &product, |_, _| Ok(()))
+        Self::open_in(dir, &source, &product, None, |_, _| Ok(()))
     }
 
     fn open_in(
         dir: WalDirectory,
         source: &Token,
         product: &Token,
+        expected_license: Option<&Token>,
         bind_policy: impl FnOnce(&WalDirectory, bool) -> Result<()>,
     ) -> Result<Self> {
         let lock = dir.lock()?;
@@ -352,7 +377,7 @@ impl WalWriter {
                 Checkpoint::empty(source.clone(), product.clone())
             }
         };
-        let (observed_generation, mut index) = state.verify_files(&dir)?;
+        let (observed_generation, mut index) = state.verify_files(&dir, expected_license)?;
         ensure!(
             state.generation.get() >= observed_generation,
             "WAL checkpoint predates a committed writer generation"
@@ -386,6 +411,7 @@ impl WalWriter {
         Ok(Self {
             dir,
             state,
+            expected_license: expected_license.cloned(),
             active,
             index,
             staged_position,
@@ -393,6 +419,12 @@ impl WalWriter {
             poisoned: false,
             _lock: lock,
         })
+    }
+
+    pub(crate) fn verify_sealed(&self) -> Result<()> {
+        self.state
+            .verify_sealed(&self.dir, self.expected_license.as_ref(), false)?;
+        Ok(())
     }
 
     pub(crate) fn directory(&self) -> &WalDirectory {
@@ -831,6 +863,12 @@ impl WalReader {
 
     pub fn durable_position(&self) -> u64 {
         self.state.durable_position.get()
+    }
+
+    pub(crate) fn verify_sealed(&self, license: &Token) -> Result<()> {
+        let dir = self.dir.as_ref().context("WAL directory is missing")?;
+        self.state.verify_sealed(dir, Some(license), false)?;
+        Ok(())
     }
 
     pub fn manifest(&self) -> WalManifest {

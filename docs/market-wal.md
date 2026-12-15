@@ -7,6 +7,7 @@
 ## 生产者与许可
 
 - `MarketIngress::open(data_root, policy)` 接受调用方从已审核配置解析出的 `ProductPolicy`。策略绑定 `source`、`product`、`license` 以及 `display_live`、`record_local`、`derive_non_display`、`backup_personal_drive` 四个布尔值。项目禁用再分发。落盘前须准备数据根，打开时策略与该产品的 WAL 根绑定。权限或许可范围变动时，协调方应停写、按许可处置已有归档并选择新的数据根，再启用新策略。
+- 写者重开时逐帧核对所有已提交记录的许可，包括已封段和活动段的持久前缀。任一记录与本次策略不符，写者在截断未确认尾部或推进代际前退出。
 - `publish(event, instrument, capability)` 校验 F1 结构、标的、产品和精度，并核对许可标签。生产者负责 F1 协议序号的分配、上游连续性判断和缺口报告。重投沿用同一流分区、epoch、seq、cursor 和内容，接收时钟可以更新。本地 WAL 记录每次合规投递，接收顺序与 F1 流位置独立。
 - `record_local=true` 时，`publish` 返回 `Staged(position)`。调用方按时间或批大小调用 `flush()`，用其返回的持久位置确认投递。文件达到滚动上限时写入端也会提交并封闭前一段，确认仍以成功的 `flush` 或 `seal` 返回值为准。`seal()` 提交当前批、封闭非空活动段并返回本地清单。`seal_for_backup()` 额外检查云备份授权。退出前调用方负责主动提交或封段。
 - 仅展示的产品只在进程内提供 `display_events()`，窗口最多 5 秒、256 条并受 16 MiB 的编码大小约束。调用方可在空闲时调用 `expire_display()` 释放内存。此路径不创建任何行情文件或持久状态。缺少展示与落盘权限时返回 `Denied`。投影只把已获准落盘的事件转换为归档与查询索引，F6 等非展示计算由调用方另行检查 `derive_non_display`。
@@ -49,9 +50,13 @@ WAL 段、写锁和写入或恢复时读取的元数据须为单链接普通文�
 | `seal` | 写者停机时取得该产品的写锁、封段并返回可备份清单。 |
 | `restore --manifest PATH` | 在隔离数据根中验证已复制的封段并激活该本地 WAL。 |
 
+`read` 在输出第一行前，对返回页的全部事件与该产品持久策略逐条核对许可标签。页内任一事件不匹配，命令非零退出且标准输出为空。校验范围为本页，分页游标和稀疏定位规则保持不变。
+
 `source_latest` 包含最后一次收到的事件的 `channel`、`instrument_id`、`epoch`、`seq`、`exchange_ts`、`receive_ts`。`MarketIngress::watermarks()` 在进程内报告当前所见事件，CLI 使用最后一条已持久记录作为离线观察，缺少记录时为 `null`。`local_durable` 和 `projected` 分别是本地已提交和投影已处理的位置，初始为 `"0"`。`remote_verified` 预留给 T2b 的远端校验回执，目前返回 `null`。这些位置不代表供应商逐笔覆盖，缺口情况查质量报告。
 
 ## T2b 封段清单 v1
+
+显式调用 `seal()` 或 `seal_for_backup()` 时，写者先重新读取持久策略，核对许可及各项授权，并检查先前已封段的记录。策略不符时本次不提交待写批次。只读 `manifest` 在返回清单前，逐段核对已封前缀的 SHA-256、帧、位置、代际、产品和许可，开销随已封数据量增长。该清单不含活动段，读取时也不扫描活动段。段、检查点和清单的 v1 格式保持不变。
 
 备份协调方应在写者运行时调用生产者的 `seal_for_backup()`，或停写后执行本地 `seal` 命令。`manifest` 可随时枚举上次封段的前缀。只有策略明确允许 `backup_personal_drive` 的产品能调用这些备份接口。清单格式如下。
 
