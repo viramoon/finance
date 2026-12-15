@@ -205,6 +205,12 @@
       "seed": "fixed",
       "source": "用固定 UTC 分钟偏移和手写十进制行情生成窄接口的回放输入，覆盖乱序、相同重复、查询范围之外的 bar 与长小数和大成交量。"
     },
+    "tests/test_collector_recovery.py": {
+      "sha256": "9a7085a72c714f61241c8e33d1c535c9811bbcfbccd7c15811206103e87055f3",
+      "generator": "scripts/export-collector-recovery-review-source.sh",
+      "seed": "fixed",
+      "source": "使用固定日期、合成价量、原生 Nautilus 定点极值及手工区间，在临时目录生成 Bar 与 Parquet 尾文件，覆盖损坏、回补、重叠与握手失败。执行 sh scripts/export-collector-recovery-review-source.sh 导出提交的测试源码。"
+    },
     "tests/test_fred_vintages.py": {
       "sha256": "1dc1cf70b9defaba255ada67cde48d99749383fae502a4eb69ce3d7e190c65d1",
       "generator": "scripts/export-fred-vintage-review-source.sh",
