@@ -247,6 +247,7 @@ class IBQuotes:
         self.account = account
         self.contracts = contracts
         self.stack = ExitStack()
+        self.subscription = ExitStack()
         self.session = None
 
     def __enter__(self):
@@ -258,13 +259,17 @@ class IBQuotes:
     def book(self, symbol: str):
         if self.session is None:
             self.session = self.stack.enter_context(_Session(self.account, quotes=True))
+            self.stack.enter_context(self.subscription)
+        # Keep the captured book live through the final check. Cancel it on
+        # the next request or before disconnecting, never while reserving.
+        self.subscription.close()
         contract = self.session.contract()
         contract.conId = self.contracts[symbol]
         contract.exchange = "SMART"
-        return _subscribe(self.session, contract)
+        return _subscribe(self.session, contract, self.subscription)
 
 
-def _subscribe(session, contract):
+def _subscribe(session, contract, subscription):
     with session.cv:
         session.request_id += 1
         req = session.request_id
@@ -273,6 +278,7 @@ def _subscribe(session, contract):
         session.prices.clear()
     session.client.reqMarketDataType(1)
     session.client.reqMktData(req, contract, "", False, False, [])
+    subscription.callback(session.client.cancelMktData, req)
     session._wait(
         lambda: session.live and len(session.prices) == len(session.sizes) == 2
     )
@@ -300,9 +306,8 @@ def _subscribe(session, contract):
                 all(size > 0 for size, _ in sizes.values()),
                 "empty_quote",
             )
-            session.client.cancelMktData(req)
 
-    return Book(prices[1][0], prices[2][0], verify)
+    return Book(prices[1][0], prices[2][0], verify, verify)
 
 
 class Gateway(_Session):
@@ -377,6 +382,22 @@ class Gateway(_Session):
         require(eligible, "missing_market_rule")
         return max(eligible)[1]
 
+    def _check_submission(self, cid, previous, limit):
+        require(
+            self.confirmed
+            and not self.failure
+            and not self.open
+            and self.client.isConnected(),
+            "session_changed",
+        )
+        require(
+            self.held.get(cid, 0) == previous and self.selected.conId == cid,
+            "position_changed",
+        )
+        require(regular_session(self.info), "outside_regular_session")
+        tick = self.tick_size(limit)
+        require(tick > 0 and limit % tick == 0, "invalid_increment")
+
     def submit(self, ref, cid, delta, limit, previous, reserve):
         order = self.order()
         order.account = self.account
@@ -392,18 +413,7 @@ class Gateway(_Session):
         order.lmtPrice = limit
         proto = import_module("ibapi.client_utils").createPlaceOrderRequestProto
         with self.cv:
-            require(
-                self.confirmed
-                and not self.failure
-                and not self.open
-                and self.client.isConnected(),
-                "session_changed",
-            )
-            require(
-                self.held.get(cid, 0) == previous and self.selected.conId == cid,
-                "position_changed",
-            )
-            require(regular_session(self.info), "outside_regular_session")
+            self._check_submission(cid, previous, limit)
             oid = self.next_id
             if oid is None or not 0 <= oid < 2**31 - 1:
                 raise Halt("invalid_order_id")
@@ -411,9 +421,21 @@ class Gateway(_Session):
             require(
                 Decimal(str(message.order.lmtPrice)) == limit, "unsupported_precision"
             )
-            reserve()
-            self.next_id = oid + 1
-            self.orders[oid] = None
-            self.client.placeOrder(oid, self.selected, order)
+
+        # Callbacks must be able to update positions and session state during
+        # the durable write and the final decision/quote reads.
+        with ExitStack() as unsent:
+            reservation = reserve()
+            if reservation.abort is not None:
+                unsent.callback(reservation.abort)
+            with self.cv:
+                self._check_submission(cid, previous, limit)
+                require(self.next_id == oid, "invalid_order_id")
+                reservation.check_fresh()
+                self.next_id = oid + 1
+                self.orders[oid] = None
+                # Once the SDK is invoked even an exception can mean sent.
+                unsent.pop_all()
+                self.client.placeOrder(oid, self.selected, order)
         self._wait(lambda: self.orders[oid] is not None)
         return self.orders[oid]

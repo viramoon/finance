@@ -294,11 +294,27 @@ class PaperVenue:
         tick = self.broker.tick_size(book.side(intent.delta))
         price = self.limits.price(t, intent.delta, book.bid, book.ask, tick)
 
-        def reserve():
-            require(checkpoint(self.source) == t.offset, "superseded")
+        def check_signal():
             self.limits.validate(t)
+
+        def validate():
+            require(checkpoint(self.source) == t.offset, "superseded")
+            check_signal()
+
+        def reserve():
             with self.db:
                 journal(self.db, t, intent.previous, price, "pending", None, self.cid)
+
+        def abort():
+            # Keep the original reference for audit and deduplication. If this
+            # write fails the durable pending row still forces reconciliation.
+            with self.db:
+                changed = self.db.execute(
+                    """UPDATE executions SET status='not_sent', filled=0
+                       WHERE ref=? AND status='pending'""",
+                    (t.key(),),
+                )
+                require(changed.rowcount == 1, "order_unconfirmed")
 
         outcome = self.broker.submit(
             t.key(),
@@ -306,7 +322,14 @@ class PaperVenue:
             intent.delta,
             price,
             intent.previous,
-            book.guard(intent.delta, price, reserve),
+            book.guard(
+                intent.delta,
+                price,
+                reserve,
+                validate=validate,
+                check_signal=check_signal,
+                abort=abort,
+            ),
         )
         settle(self.db, t.key(), *outcome)
 

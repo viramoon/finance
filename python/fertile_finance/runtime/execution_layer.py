@@ -38,22 +38,58 @@ class Intent:
 
 
 @dataclass(frozen=True)
+class Reservation:
+    """Only in-memory checks may run while the venue holds its callback lock."""
+
+    check_fresh: Callable[[], None]
+    abort: Callable[[], None] | None
+
+
+@dataclass(frozen=True)
 class Book:
     bid: Decimal
     ask: Decimal
     verify: Callable[[], None]
+    check_fresh: Callable[[], None] | None = None
 
     def side(self, delta: int):
         require(delta and 0 < self.bid <= self.ask, "invalid_quote")
         return self.ask if delta > 0 else self.bid
 
-    def guard(self, delta: int, limit: Decimal, reserve: Callable[[], None]):
-        """Validate the selected side and the source's evidence at reservation."""
+    def guard(
+        self,
+        delta: int,
+        limit: Decimal,
+        reserve: Callable[[], None],
+        *,
+        validate: Callable[[], None] | None = None,
+        check_signal: Callable[[], None] | None = None,
+        abort: Callable[[], None] | None = None,
+    ):
+        """Verify the book and decision, then hand off the final time checks."""
 
-        def checked():
+        def verify():
             require(limit == self.side(delta), "quote_changed")
             self.verify()
+            if validate is not None:
+                validate()
+
+        def check_fresh():
+            if self.check_fresh is not None:
+                self.check_fresh()
+            if check_signal is not None:
+                check_signal()
+
+        def checked():
+            verify()
             reserve()
+            try:
+                verify()
+            except BaseException:
+                if abort is not None:
+                    abort()
+                raise
+            return Reservation(check_fresh, abort)
 
         return checked
 
@@ -105,6 +141,10 @@ class Snapshot:
             "invalid_source",
         )
 
+    @staticmethod
+    def _check_age(stamp):
+        require(0 <= time.time_ns() - stamp <= 3_000_000_000, "stale_quote")
+
     def _read(self, symbol):
         try:
             fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -117,7 +157,7 @@ class Snapshot:
             row = payload["quotes"][symbol]
             require(row["realtime"] is True, "non_realtime_quote")
             stamp = U64Text(row["observed_ns"]).integer
-            require(0 <= time.time_ns() - stamp <= 3_000_000_000, "stale_quote")
+            self._check_age(stamp)
             bid, ask = money(row["bid"]), money(row["ask"])
             require(bid <= ask, "invalid_quote")
             return stamp, bid, ask, money(row["bid_size"]), money(row["ask_size"])
@@ -137,4 +177,4 @@ class Snapshot:
         def verify():
             require(row == self._read(symbol), "quote_changed")
 
-        return Book(row[1], row[2], verify)
+        return Book(row[1], row[2], verify, lambda: self._check_age(row[0]))

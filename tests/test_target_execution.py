@@ -681,6 +681,19 @@ os._exit(0)
             self.assertNotIn(ACCOUNT, result.stderr)
             self.assertNotIn("execution_unavailable", result.stderr)
 
+    def test_reservation_rechecks_before_returning_to_any_adapter(self):
+        self.add()
+        self.market.book.return_value.verify.side_effect = [None, Halt("quote_changed")]
+        with self.assertRaisesRegex(Halt, "quote_changed"):
+            self.execute()
+        self.assertEqual(
+            self.db.execute("SELECT status,filled FROM executions").fetchall(),
+            [("not_sent", 0)],
+        )
+        self.assertEqual(self.execute(), 0)
+        self.broker.reconcile.assert_not_called()
+        self.broker.submit.assert_called_once()
+
 
 @unittest.skipUnless(find_spec("ibapi"), "requires the dedicated paper SDK environment")
 class PaperAdapterTests(unittest.TestCase):
@@ -1055,3 +1068,345 @@ class PaperAdapterTests(unittest.TestCase):
                 book = feed.book(SYMBOL)
             with self.assertRaisesRegex(Halt, "quote_changed"):
                 book.verify()
+
+    def _reservation(self, *, native=False):
+        """Run a hook after the real pending COMMIT, before returning to the SDK."""
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.ledger_path = root / "ledger.sqlite3"
+        self.source_path = root / "source.sqlite3"
+        self.source = self.enterContext(closing(sqlite3.connect(self.source_path)))
+        targets.initialize(self.source)
+        self.source.execute(
+            "CREATE TABLE decision_checkpoint(id INTEGER PRIMARY KEY, replay_offset INTEGER)"
+        )
+        self.source.execute("INSERT INTO decision_checkpoint VALUES (1,7)")
+        stamp = str(time.time_ns())
+        self.source.execute(
+            "INSERT INTO execution_targets VALUES (?,?,?,?,?,?,?)",
+            (7, PLAN, SYMBOL, stamp, "5", "10.00", stamp),
+        )
+        self.source.commit()
+        (self.target,) = execution.batch(self.source, 7)
+        self.policy = execution.Limits(PLAN, {SYMBOL: 37}, 50, "1000", 100, 60)
+        self.path = root / "quote"
+        self.feed = (
+            self.enterContext(paper_gateway.IBQuotes(ACCOUNT, self.policy.contracts))
+            if native
+            else publish(self.path)
+        )
+        self.gateway = self.enterContext(paper_gateway.Gateway(ACCOUNT))
+        fixture = self
+
+        class HookedLedger(sqlite3.Connection):
+            def __exit__(self, *args):
+                result = super().__exit__(*args)
+                if fixture.after_commit and args[0] is None:
+                    hook, fixture.after_commit = fixture.after_commit, None
+                    fixture.assertEqual(fixture._journal(), [("pending", None)])
+                    fixture.assertFalse(fixture.messages)
+                    hook()
+                return result
+
+        self.ledger = self.enterContext(
+            closing(sqlite3.connect(self.ledger_path, factory=HookedLedger))
+        )
+        execution.initialize(self.ledger)
+        self.after_commit = None
+
+    def _journal(self):
+        with closing(sqlite3.connect(self.ledger_path)) as db:
+            return db.execute(
+                "SELECT status,filled FROM executions ORDER BY replay_offset"
+            ).fetchall()
+
+    def _paper(self, hook=None):
+        self.after_commit = hook
+        return execution.paper(
+            self.source, self.ledger, self.policy, self.gateway, self.feed
+        )
+
+    def _assert_unsent(self, code, change):
+        with self.assertRaisesRegex(Halt, code):
+            self._paper(change)
+        self.assertIsNone(self.after_commit)
+        self.assertFalse(self.messages)
+        self.assertEqual(self.gateway.orders, {})
+        self.assertEqual(self._journal(), [("not_sent", 0)])
+        self.assertEqual(
+            self.ledger.execute(
+                "SELECT ref,target,previous,delta,con_id FROM executions"
+            ).fetchall(),
+            [(self.target.key(), 5, 2, 3, 37)],
+        )
+
+    def test_reservation_rechecks_checkpoint(self):
+        self._reservation()
+
+        def advance():
+            with closing(sqlite3.connect(self.source_path)) as writer, writer:
+                writer.execute("UPDATE decision_checkpoint SET replay_offset=8")
+
+        self._assert_unsent("superseded", advance)
+
+    def test_reservation_rechecks_file_and_retains_unsent_reference(self):
+        self._reservation()
+
+        def moved():
+            other = self.path.with_suffix(".new")
+            publish(other, ask="10.08")
+            other.replace(self.path)
+
+        self._assert_unsent("quote_changed", moved)
+        with (
+            closing(sqlite3.connect(self.ledger_path)) as db,
+            paper_gateway.Gateway(ACCOUNT) as restarted,
+        ):
+            # No completed order exists for a known pre-send abort.
+            self.assertEqual(
+                execution.paper(self.source, db, self.policy, restarted, self.feed), 0
+            )
+            self.assertFalse(self.messages)
+            stamp = str(time.time_ns())
+            with self.source:
+                self.source.execute("UPDATE decision_checkpoint SET replay_offset=8")
+                self.source.execute(
+                    "INSERT INTO execution_targets VALUES (?,?,?,?,?,?,?)",
+                    (8, PLAN, SYMBOL, stamp, "5", "10.00", stamp),
+                )
+            publish(self.path)
+            self.assertEqual(
+                execution.paper(self.source, db, self.policy, restarted, self.feed), 1
+            )
+        self.assertEqual(len(self.messages), 1)
+        self.assertNotEqual(self.messages[0].order.orderRef, self.target.key())
+        self.assertEqual(self._journal(), [("not_sent", 0), ("Filled", 3)])
+
+    def test_reservation_allows_position_callbacks_during_commit(self):
+        self._reservation()
+
+        def change():
+            callback = threading.Thread(
+                target=self.gateway.client.wrapper.position,
+                args=(ACCOUNT, self.gateway.selected, Decimal(4), 0),
+            )
+            callback.start()
+            self.addCleanup(callback.join, 2)
+            callback.join(2)
+            self.assertFalse(
+                callback.is_alive(), "reservation held the broker callback lock"
+            )
+
+        self._assert_unsent("position_changed", change)
+
+    def test_reservation_rechecks_open_orders(self):
+        self._reservation()
+        self._assert_unsent(
+            "session_changed",
+            lambda: self.gateway.client.wrapper.openOrder(9, None, None, None),
+        )
+
+    def test_reservation_rechecks_connection(self):
+        self._reservation()
+        self._assert_unsent(
+            "session_changed", self.gateway.client.wrapper.connectionClosed
+        )
+
+    def test_reservation_rechecks_order_id(self):
+        self._reservation()
+        self._assert_unsent(
+            "invalid_order_id", lambda: self.gateway.client.wrapper.nextValidId(11)
+        )
+        self.assertEqual(self.gateway.next_id, 11)
+
+    def test_reservation_rechecks_market_rule(self):
+        self._reservation()
+        self._assert_unsent(
+            "invalid_increment",
+            lambda: self.gateway.client.wrapper.marketRule(
+                26, [SimpleNamespace(lowEdge=0, increment=Decimal("0.05"))]
+            ),
+        )
+
+    def test_reservation_rechecks_regular_session(self):
+        self._reservation()
+
+        def early_close():
+            self.clock.now.return_value = datetime(2025, 11, 28, 13)
+
+        self._assert_unsent("outside_regular_session", early_close)
+
+    def test_reservation_rechecks_signal_age(self):
+        self._reservation(native=True)
+
+        def expire():
+            self.enterContext(
+                patch.object(
+                    time,
+                    "time_ns",
+                    return_value=int(self.target.stamp) + 60_000_000_001,
+                )
+            )
+
+        self._assert_unsent("stale_signal", expire)
+
+    def test_reservation_rechecks_native_quote_age(self):
+        self._reservation(native=True)
+
+        def expire():
+            self.enterContext(
+                patch.object(
+                    time,
+                    "monotonic_ns",
+                    return_value=time.monotonic_ns() + 3_000_000_001,
+                )
+            )
+
+        self._assert_unsent("quote_changed", expire)
+
+    def test_reservation_keeps_native_quote_subscribed(self):
+        self._reservation(native=True)
+
+        def change():
+            self.trade.cancel_data.assert_not_called()
+            assert isinstance(self.feed, paper_gateway.IBQuotes)
+            session = self.feed.session
+            assert session is not None
+            session.client.wrapper.tickSize(session.request_id, 3, Decimal(19))
+
+        self._assert_unsent("quote_changed", change)
+
+    def test_reservation_uncertain_send_blocks_restart_until_reconciled(self):
+        self._reservation()
+        send = self.gateway.client.placeOrder
+
+        def lost(*args):
+            send(*args)
+            raise TimeoutError
+
+        with (
+            patch.object(self.gateway.client, "placeOrder", lost),
+            self.assertRaises(TimeoutError),
+        ):
+            self._paper()
+        self.assertEqual(self._journal(), [("pending", None)])
+        with (
+            closing(sqlite3.connect(self.ledger_path)) as db,
+            paper_gateway.Gateway(ACCOUNT) as restarted,
+        ):
+            with self.assertRaisesRegex(Halt, "order_unconfirmed"):
+                execution.paper(self.source, db, self.policy, restarted, self.feed)
+        self.assertEqual(len(self.messages), 1)
+        self.assertEqual(self._journal(), [("pending", None)])
+
+    def test_reservation_abort_write_failure_stays_pending(self):
+        self._reservation()
+        self.ledger.executescript("""
+            CREATE TRIGGER failed_abort BEFORE UPDATE ON executions WHEN NEW.status='not_sent'
+            BEGIN SELECT RAISE(ABORT, 'write failed'); END;
+        """)
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "write failed"):
+            self._paper(self.gateway.client.wrapper.connectionClosed)
+        self.assertFalse(self.messages)
+        self.assertEqual(self._journal(), [("pending", None)])
+
+    def test_reservation_rechecks_account_confirmation(self):
+        self._reservation()
+        self._assert_unsent(
+            "session_changed",
+            lambda: self.gateway.client.wrapper.managedAccounts(ACCOUNT + ",other"),
+        )
+
+    def test_reservation_releases_native_quote_once_per_book(self):
+        with paper_gateway.IBQuotes(ACCOUNT, {SYMBOL: 37}) as feed:
+            first = feed.book(SYMBOL)
+            first.verify()
+            first.verify()
+            self.trade.cancel_data.assert_not_called()
+            other = feed.book(SYMBOL)
+            self.trade.cancel_data.assert_called_once()
+            with self.assertRaisesRegex(Halt, "quote_changed"):
+                first.verify()
+            other.verify()
+        self.assertEqual(self.trade.cancel_data.call_count, 2)
+        self.assertEqual(
+            len({entry.args[0] for entry in self.trade.cancel_data.call_args_list}), 2
+        )
+
+    def _late_quote_read(self, change):
+        read = Snapshot._read
+
+        def delayed(feed, symbol):
+            row = read(feed, symbol)
+            change()
+            return row
+
+        self.enterContext(patch.object(Snapshot, "_read", delayed))
+
+    def _late_session_check(self, change):
+        session = paper_gateway.regular_session
+
+        def delayed(info):
+            result = session(info)
+            change()
+            return result
+
+        self.enterContext(patch.object(paper_gateway, "regular_session", delayed))
+
+    def _at_age_limit(self):
+        self._reservation()
+        instant = int(self.target.stamp) + 60_000_000_000
+        publish(self.path, observed_ns=str(instant - 3_000_000_000))
+        return self.enterContext(patch.object(time, "time_ns", return_value=instant))
+
+    def test_reservation_exact_age_limits_remain_valid(self):
+        self._at_age_limit()
+        self.assertEqual(self._paper(), 1)
+        self.assertEqual(self._journal(), [("Filled", 3)])
+
+    def test_reservation_checkpoint_advances_during_final_file_read(self):
+        self._reservation()
+
+        def advance():
+            with closing(sqlite3.connect(self.source_path)) as writer, writer:
+                writer.execute("UPDATE decision_checkpoint SET replay_offset=8")
+
+        self._assert_unsent("superseded", lambda: self._late_quote_read(advance))
+
+    def test_reservation_signal_expires_during_final_file_read(self):
+        clock = self._at_age_limit()
+        publish(self.path)
+
+        def expire():
+            clock.return_value += 1
+
+        self._assert_unsent("stale_signal", lambda: self._late_quote_read(expire))
+
+    def test_reservation_signal_expires_during_final_session_check(self):
+        clock = self._at_age_limit()
+        publish(self.path)
+
+        def expire():
+            clock.return_value += 1
+
+        self._assert_unsent("stale_signal", lambda: self._late_session_check(expire))
+
+    def test_reservation_file_quote_expires_during_final_session_check(self):
+        self._reservation()
+        clock = self.enterContext(
+            patch.object(time, "time_ns", return_value=int(self.target.stamp))
+        )
+        publish(self.path)
+
+        def expire():
+            clock.return_value += 3_000_000_001
+
+        self._assert_unsent("stale_quote", lambda: self._late_session_check(expire))
+
+    def test_reservation_native_quote_expires_during_final_session_check(self):
+        self._reservation(native=True)
+        clock = self.enterContext(patch.object(time, "monotonic_ns", return_value=0))
+
+        def expire():
+            clock.return_value = 3_000_000_001
+
+        self._assert_unsent("quote_changed", lambda: self._late_session_check(expire))
