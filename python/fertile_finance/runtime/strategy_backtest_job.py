@@ -1,6 +1,5 @@
 """Execute the compiled strategy and its pinned replay in the worker child."""
 
-from contextlib import closing
 from dataclasses import asdict, is_dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, localcontext
@@ -15,6 +14,7 @@ from ..domain.strategy_indicators import BUILTIN_EVALUATOR_ID
 from ..domain.backtest_liquidity import VolumeAudit
 from ..domain.strategy_plan import SHA256, checked_bundle_plan
 from ..domain.strategy_replay import MAX_REPLAY_BYTES, load_strategy_replay
+from .backtest_queue import pinned_snapshot_row
 from .backtest_review import configured_activity, review_payload
 
 
@@ -58,14 +58,7 @@ def _pinned_bytes(digest, snapshot, queue):
             with Path(snapshot).open("rb") as handle:
                 return handle.read(MAX_REPLAY_BYTES + 1)
         if queue is not None:
-            with closing(
-                sqlite3.connect(f"{queue.as_uri()}?mode=ro", uri=True, timeout=5)
-            ) as db:
-                row = db.execute(
-                    "SELECT CASE WHEN length(content) <= ? THEN content END "
-                    "FROM strategy_backtest_snapshots WHERE snapshot_sha256=?",
-                    (MAX_REPLAY_BYTES, digest),
-                ).fetchone()
+            row = pinned_snapshot_row(queue, digest, MAX_REPLAY_BYTES)
             if row is not None:
                 if not isinstance(row[0], bytes):
                     raise ResearchError(
