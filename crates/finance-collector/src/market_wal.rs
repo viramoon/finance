@@ -174,13 +174,14 @@ impl Checkpoint {
         &self,
         dir: &WalDirectory,
         expected_license: Option<&Token>,
-    ) -> Result<(u64, SeekIndex)> {
+    ) -> Result<(u64, u64, SeekIndex)> {
         let generation = self.verify_sealed(dir, expected_license, true)?;
         let Some(range) = self.active() else {
-            return Ok((generation, SeekIndex::default()));
+            return Ok((generation, generation, SeekIndex::default()));
         };
         let file = dir.open_segment(&segment_filename(range.first))?;
-        self.verify_segment(&file, range, generation, expected_license)
+        let (last, index) = self.verify_segment(&file, range, generation, expected_license)?;
+        Ok((generation, last, index))
     }
 
     // A backup describes only the sealed prefix. Checking it must not depend
@@ -323,12 +324,107 @@ impl Write for FrameBuffer {
     }
 }
 
+/// The same identity used by the seek cache, captured at the last trusted
+/// write. An unrelated edit must never become trusted by a later append.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    device: u64,
+    inode: u64,
+    length: u64,
+    changed: (i64, i64),
+}
+
+impl Stamp {
+    fn read(file: &File) -> Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        ensure!(meta.nlink() == 1, "active WAL link changed");
+        Ok(Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            length: meta.len(),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+
+    fn check(self, file: &File) -> Result<()> {
+        ensure!(self == Self::read(file)?, "active WAL segment changed");
+        Ok(())
+    }
+}
+
+/// Buffer small frames together so metadata checks apply per write, not
+/// per market tick. A failed batch is never drained again, even on drop.
+struct ActiveSegment {
+    file: File,
+    stamp: Stamp,
+    pending: Vec<u8>,
+}
+
+impl ActiveSegment {
+    fn new(file: File, length: u64) -> Result<Self> {
+        let stamp = Stamp::read(&file)?;
+        ensure!(stamp.length == length, "active WAL length changed");
+        Ok(Self {
+            file,
+            stamp,
+            pending: Vec::new(),
+        })
+    }
+
+    fn write_checked(file: &mut File, stamp: &mut Stamp, bytes: &[u8]) -> Result<()> {
+        stamp.check(file)?;
+        file.write_all(bytes)?;
+        let next = Stamp::read(file)?;
+        ensure!(
+            next.length == stamp.length + bytes.len() as u64,
+            "active WAL length changed"
+        );
+        *stamp = next;
+        Ok(())
+    }
+
+    fn stage(&mut self, frame: &[u8]) -> Result<()> {
+        const CAPACITY: usize = 64 * 1024;
+        if self.pending.len() + frame.len() > CAPACITY {
+            self.drain()?;
+        }
+        if frame.len() >= CAPACITY {
+            Self::write_checked(&mut self.file, &mut self.stamp, frame)
+        } else {
+            if self.pending.capacity() == 0 {
+                self.pending.reserve_exact(CAPACITY);
+            }
+            self.pending.extend_from_slice(frame);
+            Ok(())
+        }
+    }
+
+    fn drain(&mut self) -> Result<()> {
+        if !self.pending.is_empty() {
+            Self::write_checked(&mut self.file, &mut self.stamp, &self.pending)?;
+            self.pending.clear();
+        }
+        Ok(())
+    }
+
+    fn confirm(&mut self, dir: &WalDirectory, first: u64, length: u64) -> Result<File> {
+        self.drain()?;
+        self.file.sync_all()?;
+        let named = dir.open_segment(&segment_filename(first))?;
+        self.stamp.check(&named)?;
+        ensure!(self.stamp.length == length, "active WAL length changed");
+        Ok(named)
+    }
+}
+
 /// Single-owner raw WAL writer. All public ingestion goes through admission.
 pub(crate) struct WalWriter {
     dir: WalDirectory,
     state: Checkpoint,
     expected_license: Option<Token>,
-    active: Option<File>,
+    active: Option<ActiveSegment>,
+    sealed_generation: u64,
     index: SeekIndex,
     staged_position: u64,
     staged_bytes: u64,
@@ -377,7 +473,8 @@ impl WalWriter {
                 Checkpoint::empty(source.clone(), product.clone())
             }
         };
-        let (observed_generation, mut index) = state.verify_files(&dir, expected_license)?;
+        let (sealed_generation, observed_generation, mut index) =
+            state.verify_files(&dir, expected_license)?;
         ensure!(
             state.generation.get() >= observed_generation,
             "WAL checkpoint predates a committed writer generation"
@@ -396,7 +493,7 @@ impl WalWriter {
                 }
                 file.seek(SeekFrom::Start(staged_bytes))?;
                 index.publish(&dir, &file, state.active().unwrap());
-                active = Some(file);
+                active = Some(ActiveSegment::new(file, staged_bytes)?);
             } else {
                 dir.discard_segment(&name)?;
             }
@@ -413,6 +510,7 @@ impl WalWriter {
             state,
             expected_license: expected_license.cloned(),
             active,
+            sealed_generation,
             index,
             staged_position,
             staged_bytes,
@@ -470,10 +568,10 @@ impl WalWriter {
         if self.active.is_none() {
             let mut file = self.dir.create_segment(&segment_filename(position))?;
             file.write_all(MAGIC)?;
-            self.active = Some(file);
+            self.active = Some(ActiveSegment::new(file, MAGIC.len() as u64)?);
             self.staged_bytes = MAGIC.len() as u64;
         }
-        self.active.as_mut().unwrap().write_all(&frame)?;
+        self.active.as_mut().unwrap().stage(&frame)?;
         self.staged_bytes += frame.len() as u64;
         self.staged_position = position;
         self.index.record(
@@ -489,7 +587,9 @@ impl WalWriter {
         self.check_writeable()?;
         if self.staged_position != self.durable_position() {
             self.poisoned = true;
-            self.active.as_ref().unwrap().sync_all()?;
+            let first = self.state.manifest.sealed_through.get() + 1;
+            let active = self.active.as_mut().unwrap();
+            active.confirm(&self.dir, first, self.staged_bytes)?;
             // The checkpoint's directory sync must not be the first sync of a
             // newly linked segment. The two names may persist independently.
             if self.state.active_bytes.get() == 0 {
@@ -500,25 +600,47 @@ impl WalWriter {
             next.active_bytes = self.staged_bytes.into();
             next.publish(&self.dir)?;
             self.state = next;
-            self.index.publish(
-                &self.dir,
-                self.active.as_ref().unwrap(),
-                self.state.active().unwrap(),
-            );
+            self.index
+                .publish(&self.dir, &active.file, self.state.active().unwrap());
             self.poisoned = false;
         }
         Ok(self.durable_position())
     }
 
     pub(crate) fn seal(&mut self) -> Result<WalManifest> {
-        self.flush()?;
-        if let Some(range) = self.state.active() {
+        self.check_writeable()?;
+        if let Some(active) = &mut self.active {
             self.poisoned = true;
-            let first = range.first;
-            let last = range.last;
-            let bytes = range.bytes;
-            let file = self.dir.open_segment(&segment_filename(first))?;
+            let first = self.state.manifest.sealed_through.get() + 1;
+            let last = self.staged_position;
+            let bytes = self.staged_bytes;
+            let mut file = active.confirm(&self.dir, first, bytes)?;
+            let range = SegmentRange {
+                first,
+                last,
+                bytes,
+                sha256: None,
+            };
+            // Check every frame, including any pending tail, before publishing
+            // either the checkpoint or the offsets. Never trust the cache here.
+            let (generation, mut index) = self.state.verify_segment(
+                &file,
+                range,
+                self.sealed_generation,
+                self.expected_license.as_ref(),
+            )?;
+            ensure!(
+                generation <= self.generation(),
+                "WAL checkpoint predates a committed writer generation"
+            );
+            file.rewind()?;
             let digest = file_digest(&file, bytes)?;
+            let named = self.dir.open_segment(&segment_filename(first))?;
+            let active = self.active.as_ref().unwrap();
+            active.stamp.check(&named)?;
+            if self.state.active_bytes.get() == 0 {
+                self.dir.sync()?;
+            }
             let mut next = self.state.clone();
             next.manifest.segments.push(WalSegment {
                 id: segment_id(first),
@@ -528,10 +650,13 @@ impl WalWriter {
                 bytes: bytes.into(),
                 sha256: digest,
             });
+            next.durable_position = last.into();
             next.manifest.sealed_through = last.into();
             next.active_bytes = 0.into();
             next.publish(&self.dir)?;
             self.state = next;
+            index.publish(&self.dir, &named, range);
+            self.sealed_generation = generation;
             self.active = None;
             self.index = SeekIndex::default();
             self.staged_bytes = 0;
@@ -1160,6 +1285,102 @@ mod tests {
         )
         .unwrap();
         check();
+    }
+
+    fn damage_active(log: &WalWriter, replace: bool) {
+        let path = log.product_dir().join(segment_filename(1));
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[MAGIC.len() + FRAME_HEADER] ^= 1;
+        if replace {
+            let other = log.product_dir().join("replacement");
+            fs::write(&other, bytes).unwrap();
+            fs::rename(other, path).unwrap();
+        } else {
+            fs::write(path, bytes).unwrap();
+        }
+    }
+
+    #[test]
+    fn live_damage_never_recertifies_sparse_offsets_or_advances_the_checkpoint() {
+        for stage_first in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let mut log = writer(root.path());
+            let trade = event(0);
+            let end = 2 * index::STRIDE + 1;
+            for _ in 0..end {
+                log.append(&trade).unwrap();
+            }
+            log.flush().unwrap();
+            let checkpoint = log.product_dir().join(CHECKPOINT);
+            let saved = fs::read(&checkpoint).unwrap();
+            if stage_first {
+                log.append(&trade).unwrap();
+            }
+            damage_active(&log, true);
+            if !stage_first {
+                let _ = log.append(&trade);
+            }
+            assert!(log.flush().is_err());
+            assert!(log.seal().is_err());
+            assert!(log.append(&trade).is_err());
+            assert_eq!(fs::read(checkpoint).unwrap(), saved);
+            assert!(reader(root.path()).read_latest_positions(&[end]).is_err());
+        }
+    }
+
+    #[test]
+    fn live_damage_prevents_seal_and_preserves_unconfirmed_tail() {
+        for replace in [false, true] {
+            for stage in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                let mut log = writer(root.path());
+                log.append(&event(0)).unwrap();
+                log.flush().unwrap();
+                if stage {
+                    log.append(&event(1)).unwrap();
+                }
+                let checkpoint = log.product_dir().join(CHECKPOINT);
+                let saved = fs::read(&checkpoint).unwrap();
+                damage_active(&log, replace);
+                assert!(log.seal().is_err());
+                assert_eq!(fs::read(checkpoint).unwrap(), saved);
+                assert!(log.flush().is_err());
+                assert_eq!(log.durable_position(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn seal_and_rollover_verify_frames_even_with_matching_file_metadata() {
+        for rollover in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut log = writer(root.path());
+            log.append(&event(0)).unwrap();
+            log.flush().unwrap();
+            let checkpoint = log.product_dir().join(CHECKPOINT);
+            let saved = fs::read(&checkpoint).unwrap();
+            damage_active(&log, false);
+            let active = log.active.as_mut().unwrap();
+            if rollover {
+                // Sparse padding makes the next append cross the real limit.
+                active.file.set_len(MAX_SEGMENT_BYTES).unwrap();
+                log.staged_bytes = MAX_SEGMENT_BYTES;
+            }
+            // Model a storage change invisible to the metadata checks.
+            active.stamp = Stamp::read(&active.file).unwrap();
+            let error = if rollover {
+                log.append(&event(1)).unwrap_err()
+            } else {
+                log.seal().unwrap_err()
+            };
+            assert!(
+                error.to_string().contains("frame checksum mismatch"),
+                "{error:#}"
+            );
+            assert_eq!(fs::read(checkpoint).unwrap(), saved);
+            assert!(!log.product_dir().join(segment_filename(2)).exists());
+            assert!(log.flush().is_err());
+        }
     }
 
     #[test]
