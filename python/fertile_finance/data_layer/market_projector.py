@@ -913,9 +913,16 @@ def main() -> int:
 
     for signum in (signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, request_stop)
-    data_root = args.data_root.resolve()
-    wal = WalCommand(data_root, args.wal_bin)
     try:
+        data_root = args.data_root.absolute()
+        # Preserve every component for no-follow checks. A missing root is
+        # valid for discovery before the collector creates its first product.
+        with (
+            suppress(FileNotFoundError),
+            _projection_directory(data_root, create=False),
+        ):
+            pass
+        wal = WalCommand(data_root, args.wal_bin)
         while not stop.is_set():
             processed = 0
             for source, product in wal.products():
