@@ -350,6 +350,105 @@ def _fingerprint(event: Event) -> bytes:
     return sha256(canonical.encode("utf-8")).digest()
 
 
+def _seen(db: sqlite3.Connection, key: tuple[str, str, str, str]) -> bytes | None:
+    row = db.execute(
+        "SELECT fingerprint FROM seen WHERE channel=? AND instrument_id=? AND epoch=? AND seq=?",
+        key,
+    ).fetchone()
+    return None if row is None else row[0]
+
+
+def _index_u64(value: str) -> int:
+    try:
+        return U64Text(value).integer
+    except ValueError as exc:
+        raise ProjectionError("invalid unsigned integer in projection index") from exc
+
+
+def _committed_position(text: str, through: int) -> int:
+    if isinstance(text, str) and len(text) == 20 and text.isascii() and text.isdigit():
+        position = int(text)
+        if 0 < position <= through:
+            return position
+    raise ProjectionError("invalid committed WAL position")
+
+
+def _partition_bounds(bounds: tuple[str, str, int], through: int) -> tuple[int, int]:
+    first, last, count = bounds
+    start = _committed_position(first, through)
+    end = _committed_position(last, through)
+    if not isinstance(count, int) or not 1 <= count <= end - start + 1 <= _MAX_BATCH:
+        raise ProjectionError("invalid committed market partition bounds")
+    return start, end
+
+
+def _latest_entry(
+    db: sqlite3.Connection, key: tuple[str, str, str, str], through: int
+) -> tuple[str, int, int] | None:
+    row = db.execute(
+        "SELECT kind, revision, position FROM latest WHERE channel=? AND instrument_id=? AND epoch=? AND seq=?",
+        key,
+    ).fetchone()
+    if row is None:
+        return None
+    kind, revision, position = row
+    return kind, _index_u64(revision), _committed_position(position, through)
+
+
+def _latest_identity(event: Event) -> tuple[str, str, str, str, str] | None:
+    stream = event.channel, event.instrument_id
+    correction = event.payload
+    if isinstance(correction, Correction):
+        return (
+            *stream,
+            correction.target_epoch,
+            correction.target_seq,
+            correction.replacement.kind,
+        )
+    if event.kind in _MARKET_KINDS:
+        return (*stream, event.epoch, event.seq, event.kind)
+    return None
+
+
+def _verified_record(
+    db: sqlite3.Connection, product_key: tuple[str, str], row: dict
+) -> WalRecord:
+    position = row["wal_position"]
+    raw = row["event_json"]
+    try:
+        event = Event.from_json(raw)
+    except ValueError as exc:
+        raise ProjectionError(f"invalid committed event at WAL {position}") from exc
+    record = WalRecord(position, event)
+    # Corrections have their own seen identity, distinct from the target key in latest.
+    key = (event.channel, event.instrument_id, event.epoch, event.seq)
+    if (
+        (event.source, event.product) != product_key
+        or _parquet_row(record, raw) != row
+        or _seen(db, key) != _fingerprint(event)
+    ):
+        raise ProjectionError(f"mismatched committed event at WAL {position}")
+    return record
+
+
+def _check_backfill_revision(
+    db: sqlite3.Connection, record: WalRecord, through: int
+) -> None:
+    identity = _latest_identity(record.event)
+    if identity is None:
+        return
+    latest = _latest_entry(db, identity[:4], through)
+    if latest is not None:
+        kind, revision, position = latest
+        # A prior revision may be superseded in a later committed partition.
+        if kind == identity[4] and (
+            (position == record.position and revision == record.event.revision.integer)
+            or (position > record.position and revision > record.event.revision.integer)
+        ):
+            return
+    raise ProjectionError(f"inconsistent revision at WAL {record.position}")
+
+
 def _index_partition(db: sqlite3.Connection, record: WalRecord) -> None:
     event = record.event
     position = f"{record.position:020d}"
@@ -417,7 +516,7 @@ def _market_index_position(db: sqlite3.Connection) -> int | None:
     (through,) = db.execute(
         "SELECT indexed_through FROM market_index_checkpoint WHERE singleton = 1"
     ).fetchone()
-    return U64Text(through).integer
+    return _index_u64(through)
 
 
 def _advance_market_index(db: sqlite3.Connection, through: int) -> None:
@@ -456,13 +555,9 @@ def _backfill_market_index(
             with db:
                 _advance_market_index(db, through)
             return
-        first, last, count = partition
         with db:
-            start, end = int(first), int(last)
-            if (
-                not indexed < start <= end <= through
-                or not 1 <= count <= end - start + 1 <= _MAX_BATCH
-            ):
+            start, end = _partition_bounds(partition, through)
+            if start <= indexed:
                 raise ProjectionError("invalid committed market partition bounds")
             path = _partition_path(catalog, start, end)
             previous = start - 1
@@ -475,32 +570,25 @@ def _backfill_market_index(
                     _PARQUET_SCHEMA, check_metadata=True
                 ):
                     raise ProjectionError("invalid committed market partition schema")
-                for batch in parquet.iter_batches(
-                    columns=["wal_position", "event_json"],
-                    batch_size=256,
-                    use_threads=False,
-                ):
-                    for position, raw in zip(
-                        batch[0].to_pylist(), batch[1].to_pylist(), strict=True
-                    ):
-                        event = Event.from_json(raw)
-                        if (
-                            not previous < position <= end
-                            or (event.source, event.product) != product_key
-                        ):
+                for batch in parquet.iter_batches(batch_size=256, use_threads=False):
+                    for row in batch.to_pylist():
+                        position = row["wal_position"]
+                        if position is None or not previous < position <= end:
                             raise ProjectionError(
                                 "invalid committed market partition event"
                             )
-                        _index_partition(db, WalRecord(position, event))
+                        record = _verified_record(db, product_key, row)
+                        _check_backfill_revision(db, record, through)
+                        _index_partition(db, record)
                         previous = position
                         rows += 1
-            if rows != count:
+            if rows != partition[2]:
                 raise ProjectionError("invalid committed market partition row count")
             _advance_market_index(db, end)
         indexed = end
 
 
-def _parquet_row(record: WalRecord) -> dict:
+def _parquet_row(record: WalRecord, raw: str | None = None) -> dict:
     event = record.event
     correction = event.payload if isinstance(event.payload, Correction) else None
     return {
@@ -520,7 +608,7 @@ def _parquet_row(record: WalRecord) -> dict:
         "first_available_ts": event.first_available_ts.integer,
         "target_epoch": correction.target_epoch.integer if correction else None,
         "target_seq": correction.target_seq.integer if correction else None,
-        "event_json": event.to_json(),
+        "event_json": event.to_json() if raw is None else raw,
     }
 
 
@@ -586,9 +674,7 @@ class ProductProjection:
         through, pending = self.db.execute(
             "SELECT projected_through, pending_through FROM checkpoint WHERE singleton=1"
         ).fetchone()
-        return U64Text(through).integer, U64Text(
-            pending
-        ).integer if pending is not None else None
+        return _index_u64(through), _index_u64(pending) if pending is not None else None
 
     def publish_watermark(self) -> None:
         through, _ = self._positions()
@@ -607,12 +693,9 @@ class ProductProjection:
         stream = (event.channel, event.instrument_id)
         key = (*stream, str(event.epoch), str(event.seq))
         digest = _fingerprint(event)
-        previous = self.db.execute(
-            "SELECT fingerprint FROM seen WHERE channel=? AND instrument_id=? AND epoch=? AND seq=?",
-            key,
-        ).fetchone()
+        previous = _seen(self.db, key)
         if previous is not None:
-            if previous[0] != digest:
+            if previous != digest:
                 raise ProjectionError(f"conflicting duplicate at WAL {record.position}")
             return False
         self.db.execute("INSERT INTO seen VALUES (?, ?, ?, ?, ?)", (*key, digest))
@@ -838,23 +921,37 @@ def read_latest_event(
     with _read_index(root, state) as db:
         if db is None:
             return None
-        row = db.execute(
-            "SELECT position FROM latest WHERE channel=? AND instrument_id=? AND epoch=? AND seq=?",
-            (channel, instrument_id, str(U64Text(epoch)), str(U64Text(seq))),
+        # Read the watermark, revision and partition from one committed snapshot.
+        db.execute("BEGIN")
+        checkpoint = db.execute(
+            "SELECT projected_through FROM checkpoint WHERE singleton = 1"
         ).fetchone()
-        if row is None:
+        if checkpoint is None:
+            raise ProjectionError("missing committed projection checkpoint")
+        through = _index_u64(checkpoint[0])
+        key = (channel, instrument_id, U64Text(epoch), U64Text(seq))
+        latest = _latest_entry(db, key, through)
+        if latest is None:
             return None
-        (position,) = row
+        kind, revision, position = latest
         bounds = db.execute(
-            """SELECT first_position, last_position FROM partitions
+            """SELECT first_position, last_position, row_count FROM partitions
                WHERE first_position<=? ORDER BY first_position DESC LIMIT 1""",
-            (position,),
+            (f"{position:020d}",),
         ).fetchone()
-        if bounds is None or bounds[1] < position:
+        # Both seen entries and committed Parquet ranges are immutable. Do not
+        # block a concurrent projection commit while decoding the file.
+        db.commit()
+        if bounds is None:
             raise ProjectionError(
                 f"projection index has no file for WAL position {position}"
             )
-        parquet = _partition_path(catalog, int(bounds[0]), int(bounds[1]))
+        start, end = _partition_bounds(bounds, through)
+        if not start <= position <= end:
+            raise ProjectionError(
+                f"WAL position {position} outside committed partition"
+            )
+        parquet = _partition_path(catalog, start, end)
         if not _read_directory(root, catalog) or not _checked_read_path(
             parquet, stat.S_ISREG
         ):
@@ -875,20 +972,29 @@ def read_latest_event(
             # Dataset scans can release Python-backed files or buffers on Arrow
             # workers after read_table returns, racing interpreter shutdown.
             with pq.ParquetFile(file, pre_buffer=False) as reader:
-                table = reader.read(
-                    columns=["wal_position", "event_json"], use_threads=False
-                )
-        table = table.filter(
-            pc.call_function(
-                "equal",
-                [table["wal_position"], pa.scalar(int(position), pa.uint64())],
-            )
+                if not reader.schema_arrow.equals(_PARQUET_SCHEMA, check_metadata=True):
+                    raise ProjectionError("invalid committed market partition schema")
+                if reader.metadata.num_rows > _MAX_BATCH:
+                    raise ProjectionError("oversized committed market partition")
+                table = reader.read(use_threads=False)
+        mask = pc.call_function(
+            "equal", [table["wal_position"], pa.scalar(position, pa.uint64())]
         )
-        if table.num_rows != 1:
+        matches = pc.call_function("indices_nonzero", [mask])
+        if len(matches) != 1:
             raise ProjectionError(
-                f"projection file has no unique WAL position {position}"
+                f"projection file has no unique WAL position {position:020d}"
             )
-        return Event.from_json(table["event_json"][0].as_py())
+        if table.num_rows != bounds[2]:
+            raise ProjectionError("invalid committed market partition row count")
+        row = table.slice(matches[0].as_py(), 1).to_pylist()[0]
+        event = _verified_record(db, (source, product), row).event
+        if (
+            _latest_identity(event) != (*key, kind)
+            or event.revision.integer != revision
+        ):
+            raise ProjectionError(f"mismatched latest event at WAL {position}")
+        return event
 
 
 def main() -> int:

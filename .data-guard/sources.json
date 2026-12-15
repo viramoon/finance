@@ -211,6 +211,12 @@
       "seed": "fixed",
       "source": "合成 FRED 初版、缺值及修订使用固定日期和手写数值。测试在临时目录生成 JSON 并校验截点、版本区间及缺值。用 sh scripts/export-fred-vintage-review-source.sh 导出当前提交的测试源码。"
     },
+    "tests/test_market_projector.py": {
+      "sha256": "79544349ee4b15e1d3208fbe98ec22101e53ed6d21e7bb3fa5cd9613a648ccfe",
+      "generator": "scripts/export-projection-review-source.sh",
+      "seed": "fixed",
+      "source": "使用 protocol/v1/examples.json 的固定合成事件与手写序号、修订及价格，在临时根生成并替换合成 Parquet 行，校验最新查询和旧索引回填。执行 sh scripts/export-projection-review-source.sh 可导出当前提交的测试源码和输入。"
+    },
     "tests/test_target_execution.py": {
       "sha256": "abbecd49bec87bc96d619d87bd72925ddc152aa236a48f0884122a8be51244bf",
       "generator": "scripts/export-execution-review-source.sh",

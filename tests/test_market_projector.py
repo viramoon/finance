@@ -158,6 +158,179 @@ class MarketProjectionTests(unittest.TestCase):
                 ):
                     self.latest(self.second)
 
+    def test_latest_rejects_mismatched_envelope_columns_and_digest(self):
+        self.project(MemoryWal(self.first, self.second, self.correction))
+        (partition,) = self.partitions()
+        with pq.ParquetFile(partition.path) as reader:
+            table = reader.read(use_threads=False)
+        second = self.second.to_dict()
+        second["payload"]["price"] = "9999.00"
+        retargeted = self.correction.to_dict()
+        retargeted["payload"]["target_seq"] = self.second.seq
+        repriced = self.correction.to_dict()
+        repriced["payload"]["replacement"]["payload"]["price"] = "9998.00"
+        license_change = replace(self.second, license="fixture.other")
+        revision_change = self.correction.to_dict() | {"revision": "2"}
+        for name, index, change in (
+            ("swapped event", 1, {"event_json": self.first.to_json()}),
+            ("price", 1, {"event_json": json.dumps(second)}),
+            ("license", 1, {"event_json": license_change.to_json()}),
+            ("column only", 1, {"channel": "other"}),
+            ("receipt column", 1, {"receive_ts": 0}),
+            ("revision", 2, {"revision": 2, "event_json": json.dumps(revision_change)}),
+            (
+                "target",
+                2,
+                {
+                    "target_seq": self.second.seq.integer,
+                    "event_json": json.dumps(retargeted),
+                },
+            ),
+            ("correction price", 2, {"event_json": json.dumps(repriced)}),
+            ("null", 2, {"event_json": None}),
+        ):
+            with self.subTest(change=name):
+                rows = table.to_pylist()
+                rows[index].update(change)
+                pq.write_table(
+                    pa.Table.from_pylist(rows, schema=table.schema), partition.path
+                )
+                with self.assertRaises(ProjectionError):
+                    self.latest(self.second if index == 1 else self.first)
+        for invalid in (table.replace_schema_metadata(None), table.slice(1)):
+            with self.subTest(rows=invalid.num_rows):
+                pq.write_table(invalid, partition.path)
+                with self.assertRaises(ProjectionError):
+                    self.latest(self.second)
+        pq.write_table(table, partition.path)
+        self.assertEqual(self.latest(self.second), self.second)
+        self.assertEqual(self.latest(self.first), self.correction)
+
+    def test_latest_checks_committed_range_key_revision_and_seen(self):
+        self.project(MemoryWal(self.first, self.second, self.correction))
+        path = self.marker.with_name("projection.sqlite3")
+        original = path.read_bytes()
+        for sql in (
+            "UPDATE checkpoint SET projected_through='2'",
+            "UPDATE checkpoint SET projected_through='18446744073709551616'",
+            "UPDATE partitions SET row_count=2",
+            f"UPDATE partitions SET last_position='{4:020d}'",
+            "UPDATE partitions SET last_position=x'01'",
+            f"UPDATE latest SET position='{2:020d}', revision='0'",
+            "UPDATE latest SET position='3'",
+            "UPDATE latest SET revision='2'",
+            "UPDATE latest SET revision='01'",
+            "UPDATE latest SET kind='snapshot'",
+            "UPDATE seen SET fingerprint=zeroblob(32)",
+            "DELETE FROM seen",
+        ):
+            with self.subTest(sql=sql):
+                try:
+                    with closing(sqlite3.connect(path)) as db, db:
+                        db.execute(sql)
+                    with self.assertRaises(ProjectionError):
+                        self.latest(self.first)
+                finally:
+                    path.write_bytes(original)
+        self.assertEqual(self.latest(self.first), self.correction)
+
+    def test_latest_does_not_hold_a_read_lock_while_decoding_a_partition(self):
+        wal = MemoryWal(self.first)
+        self.project(wal)
+        reader = pq.ParquetFile
+
+        def advance(*args, **kwargs):
+            wal.events.extend((self.second, self.correction))
+            self.assertEqual(self.project(wal), 2)
+            return reader(*args, **kwargs)
+
+        with patch.object(pq, "ParquetFile", side_effect=advance):
+            self.assertEqual(self.latest(self.first), self.first)
+        self.assertEqual(self.latest(self.first), self.correction)
+
+    def test_backfill_rejects_wrong_rows_then_resumes_at_last_committed_range(self):
+        duplicate = replace(self.first, receive_ts=self.second.receive_ts)
+        revised = Event.from_dict(
+            self.correction.to_dict()
+            | {"seq": str(self.gap.seq.integer + 1), "revision": "2"}
+        )
+        wal = MemoryWal(
+            self.first, duplicate, self.second, self.correction, self.gap, revised
+        )
+        self.assertEqual(self.project(wal, 2), 2)
+        self.assertEqual(self.project(wal), 4)
+        _, partition = self.partitions()
+        with pq.ParquetFile(partition.path) as reader:
+            table = reader.read(use_threads=False)
+        path = self.marker.with_name("projection.sqlite3")
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript("""
+                DROP TABLE market_partition_positions;
+                DROP TABLE market_partition_directory;
+                DROP TABLE market_index_checkpoint;
+            """)
+            other = replace(self.correction, instrument_id="QQQ.ARCA")
+            license_change = replace(self.correction, license="fixture.other")
+            misplaced = table.to_pylist()[0] | {"wal_position": 4}
+            for name, change in (
+                ("instrument", {"event_json": other.to_json()}),
+                ("license", {"event_json": license_change.to_json()}),
+                ("column only", {"target_seq": self.second.seq.integer}),
+                ("valid row at another position", misplaced),
+            ):
+                with self.subTest(change=name):
+                    rows = table.to_pylist()
+                    rows[1].update(change)
+                    pq.write_table(
+                        pa.Table.from_pylist(rows, schema=table.schema), partition.path
+                    )
+                    with (
+                        self.assertRaises(ProjectionError),
+                        open_projection(self.root, *self.product),
+                    ):
+                        pass
+                    self.assertEqual(
+                        db.execute(
+                            "SELECT indexed_through FROM market_index_checkpoint"
+                        ).fetchone(),
+                        ("2",),
+                    )
+                    self.assertEqual(
+                        db.execute(
+                            "SELECT position FROM market_partition_positions"
+                        ).fetchall(),
+                        [(f"{1:020d}",)],
+                    )
+                    self.assertEqual(
+                        db.execute(
+                            "SELECT latest_position FROM market_partition_directory"
+                        ).fetchall(),
+                        [(f"{1:020d}",)],
+                    )
+                    self.assertEqual(
+                        db.execute(
+                            "SELECT projected_through,pending_through FROM checkpoint"
+                        ).fetchone(),
+                        ("6", None),
+                    )
+                    self.assertEqual(self.watermark(), "6")
+            pq.write_table(table, partition.path)
+            self.assertEqual(self.project(wal), 0)
+            self.assertEqual(
+                db.execute(
+                    "SELECT indexed_through FROM market_index_checkpoint"
+                ).fetchone(),
+                ("6",),
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT position FROM market_partition_positions ORDER BY position"
+                ).fetchall(),
+                [(f"{i:020d}",) for i in (1, 3, 4, 5, 6)],
+            )
+        self.assertEqual(self.latest(self.first), revised)
+        self.assertEqual(self.latest(self.second), self.second)
+
     def test_latest_event_distinguishes_adjacent_wal_positions_at_uint64_max(self):
         first_position, last_position = 2**64 - 2, 2**64 - 1
         records = [
