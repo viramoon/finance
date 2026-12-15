@@ -286,7 +286,7 @@ def _write_index(directory: int):
                     os.fstat(index.fileno()), metadata
                 ):
                     raise ProjectionError("projection index changed while opening")
-            yield db
+            yield db, index.fileno()
 
 
 class WalCommand:
@@ -526,16 +526,14 @@ def _advance_market_index(db: sqlite3.Connection, through: int) -> None:
     )
 
 
-def _backfill_market_index(
-    db: sqlite3.Connection,
-    catalog: Path,
-    catalog_directory: int,
-    product_key: tuple[str, str],
-    through: int,
-) -> None:
+def _backfill_market_index(projection: ProductProjection, through: int) -> None:
+    db = projection.db
+    catalog = projection.catalog
+    catalog_directory = projection.catalog_directory
+    product_key = projection.product_key
     indexed = _market_index_position(db)
     if indexed is None:
-        with db:
+        with projection.transaction():
             db.execute("BEGIN IMMEDIATE")
             for statement in _MARKET_INDEX:
                 db.execute(statement)
@@ -552,10 +550,10 @@ def _backfill_market_index(
         ).fetchone()
         if partition is None:
             # Duplicate-only projection batches do not publish Parquet files.
-            with db:
+            with projection.transaction():
                 _advance_market_index(db, through)
             return
-        with db:
+        with projection.transaction():
             start, end = _partition_bounds(partition, through)
             if start <= indexed:
                 raise ProjectionError("invalid committed market partition bounds")
@@ -612,37 +610,36 @@ def _parquet_row(record: WalRecord, raw: str) -> dict:
     }
 
 
-def _publish_parquet(dest: Path, rows: list[dict]) -> None:
+def _publish_parquet(dest: Path, rows: list[dict], *, directory: int) -> None:
     table = pa.Table.from_pylist(rows, schema=_PARQUET_SCHEMA)
-    with _projection_directory(dest.parent, create=False) as directory:
+    try:
+        with _regular_file(directory, dest.name) as existing:
+            # Recovery after rename and before SQLite commit. An existing
+            # partition is reused only when it matches the intended rows.
+            with pq.ParquetFile(existing, pre_buffer=False) as parquet:
+                persisted = parquet.read(use_threads=False)
+            if not persisted.equals(table, check_metadata=True):
+                raise ProjectionError(
+                    f"existing partition differs from replay at WAL {rows[0]['wal_position']}"
+                )
+            os.fsync(existing.fileno())
+    except FileNotFoundError:
+        name = f".{dest.name}.tmp"
+        with suppress(FileNotFoundError):
+            # An interrupted batch may have left an unpublished temporary file.
+            os.unlink(name, dir_fd=directory)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        fd = os.open(name, flags, 0o666, dir_fd=directory)
         try:
-            with _regular_file(directory, dest.name) as existing:
-                # Recovery after rename and before SQLite commit. An existing
-                # partition is reused only when it matches the intended rows.
-                with pq.ParquetFile(existing, pre_buffer=False) as parquet:
-                    persisted = parquet.read(use_threads=False)
-                if not persisted.equals(table, check_metadata=True):
-                    raise ProjectionError(
-                        f"existing partition differs from replay at WAL {rows[0]['wal_position']}"
-                    )
-                os.fsync(existing.fileno())
-        except FileNotFoundError:
-            name = f".{dest.name}.tmp"
+            with os.fdopen(fd, "wb") as temp:
+                pq.write_table(table, temp, compression="zstd")
+                temp.flush()
+                os.fsync(temp.fileno())
+            os.replace(name, dest.name, src_dir_fd=directory, dst_dir_fd=directory)
+        finally:
             with suppress(FileNotFoundError):
-                # An interrupted batch may have left an unpublished temporary file.
                 os.unlink(name, dir_fd=directory)
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-            fd = os.open(name, flags, 0o666, dir_fd=directory)
-            try:
-                with os.fdopen(fd, "wb") as temp:
-                    pq.write_table(table, temp, compression="zstd")
-                    temp.flush()
-                    os.fsync(temp.fileno())
-                os.replace(name, dest.name, src_dir_fd=directory, dst_dir_fd=directory)
-            finally:
-                with suppress(FileNotFoundError):
-                    os.unlink(name, dir_fd=directory)
-        os.fsync(directory)
+    os.fsync(directory)
 
 
 class ProductProjection:
@@ -652,6 +649,9 @@ class ProductProjection:
         state: Path,
         state_directory: int,
         catalog: Path,
+        catalog_directory: int,
+        lock_fd: int,
+        index_fd: int,
         source: str,
         product: str,
     ):
@@ -659,16 +659,64 @@ class ProductProjection:
         self.state = state
         self.state_directory = state_directory
         self.catalog = catalog
+        self.catalog_directory = catalog_directory
+        self.files = (("writer.lock", lock_fd), (_INDEX_NAME, index_fd))
         self.product_key = (source, product)
 
-    def _check_named_state(self) -> None:
+    def _check_state(self) -> None:
         # SQLite can use a resolved pathname for its journals.
         with _projection_directory(self.state, create=False) as named_state:
             if not os.path.samestat(
                 os.fstat(named_state), os.fstat(self.state_directory)
             ):
                 raise ProjectionError("projection state directory changed")
+            for name, fd in self.files:
+                metadata = os.stat(name, dir_fd=named_state, follow_symlinks=False)
+                if not os.path.samestat(os.fstat(fd), metadata):
+                    raise ProjectionError(f"projection {name} changed")
+                _check_regular(metadata, name)
             _check_index_sidecars(named_state)
+
+    def _check_writer(self) -> None:
+        self._check_state()
+        with _projection_directory(self.catalog, create=False) as named_catalog:
+            if not os.path.samestat(
+                os.fstat(named_catalog), os.fstat(self.catalog_directory)
+            ):
+                raise ProjectionError("projection catalog directory changed")
+
+    @contextmanager
+    def transaction(self):
+        # Check before entering SQLite and again before its context commits.
+        self._check_writer()
+        with self.db:
+            yield
+            self._check_writer()
+
+    def check_tail(self, through: int) -> tuple[str, os.stat_result] | None:
+        # Duplicate-only batches have no file. Find the newest actual range
+        # by primary key, without replaying the historical catalogue.
+        tail = self.db.execute(
+            """SELECT first_position, last_position, row_count FROM partitions
+               ORDER BY first_position DESC LIMIT 1"""
+        ).fetchone()
+        if tail is None:
+            if through and self.db.execute("SELECT 1 FROM seen LIMIT 1").fetchone():
+                raise ProjectionError("missing committed projection partition")
+            return None
+        start, end = _partition_bounds(tail, through)
+        name = _partition_path(self.catalog, start, end).name
+        return name, self._partition_metadata(name)
+
+    def _partition_metadata(self, name: str) -> os.stat_result:
+        try:
+            metadata = os.stat(
+                name, dir_fd=self.catalog_directory, follow_symlinks=False
+            )
+        except FileNotFoundError as exc:
+            raise ProjectionError("missing committed projection partition") from exc
+        _check_regular(metadata, name)
+        return metadata
 
     def _positions(self) -> tuple[int, int | None]:
         through, pending = self.db.execute(
@@ -677,6 +725,7 @@ class ProductProjection:
         return _index_u64(through), _index_u64(pending) if pending is not None else None
 
     def publish_watermark(self) -> None:
+        self._check_writer()
         through, _ = self._positions()
         watermarks = {"projected_through": str(through)}
         name = "watermark.json"
@@ -739,8 +788,9 @@ class ProductProjection:
     def project_batch(self, reader: WalPageReader, limit: int) -> int:
         if not 1 <= limit <= _MAX_BATCH:
             raise ProjectionError(f"batch size must be in 1..{_MAX_BATCH}")
-        self._check_named_state()
+        self._check_state()
         through, pending = self._positions()
+        prior = self.check_tail(through)
         count = limit if pending is None else pending - through
         if not 1 <= count <= _MAX_BATCH:
             raise ProjectionError("invalid pending projection range")
@@ -756,7 +806,7 @@ class ProductProjection:
         last = through + len(records)
         if pending is not None and last != pending:
             raise ProjectionError("WAL prefix ends inside a pending projection range")
-        self._check_named_state()
+        self._check_state()
         if not records:
             self.publish_watermark()
             return 0
@@ -769,8 +819,11 @@ class ProductProjection:
                     "UPDATE checkpoint SET pending_through=? WHERE singleton=1",
                     (str(last),),
                 )
+                # The reservation belongs to the state only. A failed catalog
+                # check must preserve its exact range for the next attempt.
+                self._check_state()
         first = through + 1
-        with self.db:
+        with self.transaction():
             rows = []
             for record in records:
                 row = self._index_record(record)
@@ -778,7 +831,11 @@ class ProductProjection:
                     _index_partition(self.db, record)
                     rows.append(row)
             if rows:
-                _publish_parquet(_partition_path(self.catalog, first, last), rows)
+                _publish_parquet(
+                    _partition_path(self.catalog, first, last),
+                    rows,
+                    directory=self.catalog_directory,
+                )
                 self.db.execute(
                     "INSERT INTO partitions VALUES (?, ?, ?)",
                     (f"{first:020d}", f"{last:020d}", len(rows)),
@@ -788,6 +845,10 @@ class ProductProjection:
                 (str(last),),
             )
             _advance_market_index(self.db, last)
+            if prior is not None:
+                name, previous = prior
+                if not os.path.samestat(previous, self._partition_metadata(name)):
+                    raise ProjectionError("committed projection partition changed")
         self.publish_watermark()
         return len(records)
 
@@ -801,7 +862,7 @@ def open_projection(data_root: Path, source: str, product: str):
         _regular_file(state_directory, "writer.lock", create=True) as lock,
     ):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with _write_index(state_directory) as db:
+        with _write_index(state_directory) as (db, index_fd):
             db.execute("PRAGMA synchronous=EXTRA")
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version == 0:
@@ -816,12 +877,20 @@ def open_projection(data_root: Path, source: str, product: str):
             elif version != 1:
                 raise ProjectionError("unsupported projection index version")
             projection = ProductProjection(
-                db, state, state_directory, catalog, source, product
+                db,
+                state,
+                state_directory,
+                catalog,
+                catalog_directory,
+                lock.fileno(),
+                index_fd,
+                source,
+                product,
             )
+            projection._check_writer()
             through, _ = projection._positions()
-            _backfill_market_index(
-                db, catalog, catalog_directory, (source, product), through
-            )
+            projection.check_tail(through)
+            _backfill_market_index(projection, through)
             projection.publish_watermark()
             yield projection
 

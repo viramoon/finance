@@ -13,7 +13,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from fertile_finance import market_projector
+from fertile_finance.data_layer import market_projector
 from fertile_finance.market_projector import (
     ProjectionError,
     WalRecord,
@@ -683,8 +683,8 @@ class MarketProjectionTests(unittest.TestCase):
         publish = market_projector._publish_parquet
         destinations = []
 
-        def fail_after_publish(path, rows):
-            publish(path, rows)
+        def fail_after_publish(path, rows, *, directory):
+            publish(path, rows, directory=directory)
             destinations.append(path)
             raise OSError("synthetic loss after publish")
 
@@ -722,8 +722,8 @@ class MarketProjectionTests(unittest.TestCase):
         committed = self.partitions()
         publish = market_projector._publish_parquet
 
-        def fail_after_publish(path, rows):
-            publish(path, rows)
+        def fail_after_publish(path, rows, *, directory):
+            publish(path, rows, directory=directory)
             raise OSError("synthetic loss after publish")
 
         with patch.object(
@@ -842,6 +842,215 @@ class MarketProjectionTests(unittest.TestCase):
                     projection.project_batch(wal, 1)
         self.assertEqual(self.watermark(), "0")
         self.assertEqual(self.partitions(), [])
+
+    def prepare_two_partitions(self):
+        wal = MemoryWal(self.first, self.second, self.correction)
+        for _ in range(2):
+            self.assertEqual(self.project(wal, 1), 1)
+        first, second = self.partitions()
+        self.catalog = first.path.parent
+        self.held_catalog = self.root / "held-catalog"
+        self.earlier = self.root / "earlier-catalog"
+        self.earlier.mkdir()
+        (self.earlier / first.path.name).write_bytes(first.path.read_bytes())
+        self.assertTrue(second.path.is_file())
+        return wal
+
+    def rotate_catalog(self):
+        self.catalog.rename(self.held_catalog)
+        self.earlier.rename(self.catalog)
+
+    def restore_catalog(self):
+        self.assertEqual(len(list(self.catalog.iterdir())), 1)
+        self.catalog.rename(self.earlier)
+        self.held_catalog.rename(self.catalog)
+
+    def checkpoint(self):
+        with closing(
+            sqlite3.connect(self.marker.with_name("projection.sqlite3"))
+        ) as db:
+            return db.execute(
+                "SELECT projected_through, pending_through FROM checkpoint"
+            ).fetchone()
+
+    def test_lost_writer_lock_stops_before_reading_wal(self):
+        wal = self.prepare_two_partitions()
+        lock = self.marker.with_name("writer.lock")
+        with open_projection(self.root, *self.product) as projection:
+            lock.rename(self.root / "previous-lock")
+            lock.touch()
+            with (
+                patch.object(wal, "read_after") as read,
+                self.assertRaisesRegex(ProjectionError, "changed"),
+            ):
+                projection.project_batch(wal, 1)
+            read.assert_not_called()
+        self.assertEqual(self.checkpoint(), ("2", None))
+
+    def test_lost_partition_during_publication_does_not_become_a_historical_gap(self):
+        wal = self.prepare_two_partitions()
+        previous = self.partitions()[-1].path
+        held = self.root / "previous-file"
+        advance = market_projector._advance_market_index
+
+        def remove_tail(db, position):
+            advance(db, position)
+            previous.rename(held)
+
+        with (
+            patch.object(market_projector, "_advance_market_index", remove_tail),
+            self.assertRaisesRegex(ProjectionError, "partition"),
+        ):
+            self.project(wal, 1)
+        self.assertEqual(self.checkpoint(), ("2", "3"))
+        self.assertEqual(self.watermark(), "2")
+        held.rename(previous)
+        self.assertEqual(self.project(wal, 1), 1)
+        self.assertEqual(self.latest(self.first), self.correction)
+
+    def test_catalog_changes_while_reading_wal(self):
+        wal = self.prepare_two_partitions()
+        read = wal.read_after
+
+        def rotate(*args):
+            self.rotate_catalog()
+            return read(*args)
+
+        with (
+            patch.object(wal, "read_after", rotate),
+            self.assertRaisesRegex(ProjectionError, "catalog"),
+        ):
+            self.project(wal, 1)
+        self.assertEqual(self.watermark(), "2")
+        self.assertEqual(self.checkpoint(), ("2", "3"))
+        self.restore_catalog()
+        self.assertEqual(self.project(wal, 1), 1)
+        self.assertEqual(self.latest(self.first), self.correction)
+        self.assertEqual(self.latest(self.second), self.second)
+
+    def test_older_directory_between_batches_cannot_skip_committed_tail(self):
+        wal = self.prepare_two_partitions()
+        wal.events.insert(2, self.second)
+        self.assertEqual(
+            self.project(wal, 1), 1
+        )  # No Parquet for duplicate position 3.
+        self.rotate_catalog()
+        with self.assertRaisesRegex(ProjectionError, "partition"):
+            self.project(wal, 1)
+        self.assertEqual(self.watermark(), "3")
+        self.assertEqual(self.checkpoint(), ("3", None))
+        self.restore_catalog()
+        with patch.object(pq, "ParquetFile", wraps=pq.ParquetFile) as reads:
+            self.assertEqual(self.project(wal, 1), 1)
+        reads.assert_not_called()
+        self.assertEqual(self.watermark(), "4")
+
+    def test_catalog_rotation_at_publication_keeps_pending_range_on_pinned_directory(
+        self,
+    ):
+        wal = self.prepare_two_partitions()
+        publish = market_projector._publish_parquet
+
+        def rotate(path, rows, *, directory):
+            self.rotate_catalog()
+            publish(path, rows, directory=directory)
+
+        with (
+            patch.object(market_projector, "_publish_parquet", rotate),
+            self.assertRaisesRegex(ProjectionError, "catalog"),
+        ):
+            self.project(wal, 1)
+        self.assertEqual(self.watermark(), "2")
+        self.assertEqual(self.checkpoint(), ("2", "3"))
+        self.restore_catalog()
+        wal.events.append(self.gap)
+        self.assertEqual(self.project(wal), 1)
+        self.assertEqual(self.project(wal), 1)
+        self.assertEqual(self.project(wal), 0)
+        self.assertEqual(self.watermark(), "4")
+        self.assertEqual([p.first_position for p in self.partitions()], [1, 2, 3, 4])
+        self.assertEqual(self.latest(self.first), self.correction)
+
+    def test_rotation_just_before_commit_rolls_back_duplicate_only_batch(self):
+        wal = self.prepare_two_partitions()
+        wal.events.insert(2, self.first)
+        advance = market_projector._advance_market_index
+
+        def rotate(db, position):
+            advance(db, position)
+            self.rotate_catalog()
+
+        with (
+            patch.object(market_projector, "_advance_market_index", rotate),
+            self.assertRaisesRegex(ProjectionError, "catalog"),
+        ):
+            self.project(wal, 1)
+        self.assertEqual(self.checkpoint(), ("2", "3"))
+        self.assertEqual(self.watermark(), "2")
+        self.restore_catalog()
+        self.assertEqual(self.project(wal), 1)
+        self.assertEqual(self.project(wal), 1)
+        self.assertEqual([p.first_position for p in self.partitions()], [1, 2, 4])
+
+    def test_rotation_during_backfill_preserves_completed_prefix(self):
+        wal = self.prepare_two_partitions()
+        path = self.marker.with_name("projection.sqlite3")
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript("""
+                DROP TABLE market_partition_positions;
+                DROP TABLE market_partition_directory;
+                DROP TABLE market_index_checkpoint;
+            """)
+        index_row = market_projector._index_partition
+
+        def rotate(db, record):
+            index_row(db, record)
+            if record.position == 2:
+                self.rotate_catalog()
+
+        with (
+            patch.object(market_projector, "_index_partition", rotate),
+            self.assertRaisesRegex(ProjectionError, "catalog"),
+        ):
+            self.project(wal, 1)
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(
+                db.execute(
+                    "SELECT indexed_through FROM market_index_checkpoint"
+                ).fetchone(),
+                ("1",),
+            )
+        self.assertEqual(self.checkpoint(), ("2", None))
+        self.assertEqual(self.watermark(), "2")
+        self.restore_catalog()
+        self.assertEqual(self.project(wal, 1), 1)
+        self.assertEqual(self.latest(self.first), self.correction)
+
+    def test_regular_index_or_lock_replaced_while_reading_wal(self):
+        wal = self.prepare_two_partitions()
+        read = wal.read_after
+        for name in ("writer.lock", "projection.sqlite3"):
+            with self.subTest(name=name):
+                current = self.marker.with_name(name)
+                held = self.root / name
+                copy = current.read_bytes()
+
+                def rotate(*args):
+                    current.rename(held)
+                    current.write_bytes(copy)
+                    return read(*args)
+
+                with (
+                    patch.object(wal, "read_after", rotate),
+                    self.assertRaisesRegex(ProjectionError, "changed"),
+                ):
+                    self.project(wal, 1)
+                self.assertEqual(current.read_bytes(), copy)
+                held.replace(current)
+                self.assertEqual(self.watermark(), "2")
+                self.assertEqual(self.checkpoint(), ("2", None))
+        self.assertEqual(self.project(wal, 1), 1)
+        self.assertEqual(self.latest(self.first), self.correction)
 
 
 if __name__ == "__main__":
