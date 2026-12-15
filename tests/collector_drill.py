@@ -28,6 +28,113 @@ def wait_for(check, timeout=30):
     raise TimeoutError(f"condition not reached in {timeout}s: {check}")
 
 
+def writer_drill(root):
+    """The writer can disappear between two bars, while the source is healthy."""
+    wrapper = root / "writer"
+    wrapper.write_text(
+        '#!/bin/sh\necho "$$" > "$FERTILE_DATA_ROOT/writer.pid"\n'
+        'exec "$DRILL_PYTHON" "$@"\n'
+    )
+    wrapper.chmod(0o700)
+    config = root / "quiet.yaml"
+    config.write_text(
+        Path("config/collector/stable.yaml").read_text() + "\n  limit: 1\n"
+    )
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    env = dict(
+        os.environ,
+        FERTILE_DATA_ROOT=str(root),
+        FINANCE_COLLECTOR_CONFIG=str(config),
+        FINANCE_COLLECTOR_BIND=f"127.0.0.1:{port}",
+        FINANCE_PYTHON=str(wrapper),
+        DRILL_PYTHON=sys.executable,
+    )
+    status = root / "finance-state/collector/status.json"
+
+    def ready():
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/healthz/ready", timeout=1
+        ) as response:
+            return response.status == 200
+
+    for interrupt in (True, False):
+        process = subprocess.Popen([os.environ["FINANCE_COLLECTOR_BIN"]], env=env)
+        try:
+            wait_for(ready)
+            if interrupt:
+                pid = int((root / "writer.pid").read_text())
+                duplicate = subprocess.run(
+                    [os.environ["FINANCE_COLLECTOR_BIN"]],
+                    env=env,
+                    capture_output=True,
+                    timeout=10,
+                )
+                assert duplicate.returncode != 0
+                assert b"collector state already in use" in duplicate.stderr
+                assert int((root / "writer.pid").read_text()) == pid
+                assert json.loads(status.read_text())["state"] == "ready"
+                os.kill(pid, signal.SIGKILL)
+                assert process.wait(5) != 0
+                failed = json.loads(status.read_text())
+                assert failed["state"] == "degraded", failed
+                checks = {c["name"]: c["ok"] for c in failed["checks"]}
+                assert not checks["catalog_writable"] and not checks["source_connected"]
+            else:
+                process.terminate()
+                assert process.wait(15) == 0
+                assert json.loads(status.read_text())["state"] == "stopped"
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+    rows = ParquetDataCatalog(root / "catalog").bars()
+    assert len(rows) == 1
+    print(
+        "idle writer loss revoked readiness and restart reconciled the bar", flush=True
+    )
+    protocol_drill(root, wrapper, config, env, status)
+
+
+def protocol_drill(root, wrapper, config, env, status):
+    # A managed writer ignores signals while it initializes. No batch is pending.
+    wrapper.write_text(
+        "#!/bin/sh\ntrap '' TERM INT\n"
+        'touch "$FERTILE_DATA_ROOT/starting"\nread -r line\n'
+    )
+    command = [os.environ["FINANCE_COLLECTOR_BIN"]]
+    process = subprocess.Popen(command, env=env, start_new_session=True)
+    try:
+        wait_for((root / "starting").exists)
+        os.killpg(process.pid, signal.SIGTERM)
+        assert process.wait(5) == 0
+        assert json.loads(status.read_text())["state"] == "stopped"
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+    # A missing or invalid reply must not be treated as a source disconnect.
+    config.write_text(config.read_text() + "\nwriter_timeout_seconds: 1\n")
+    for body, reason in (
+        ("read -r line", b"writer startup timed out"),
+        ("echo '{}'; read -r batch; read -r line", b"writer batch timed out"),
+        (
+            "echo '{}'; while read -r batch; do echo invalid; done",
+            b"invalid writer acknowledgement",
+        ),
+        (
+            "echo '{}'; while read -r batch; do echo '{}'; done",
+            b"writer did not confirm",
+        ),
+    ):
+        wrapper.write_text(f"#!/bin/sh\n{body}\n")
+        rejected = subprocess.run(command, env=env, capture_output=True, timeout=10)
+        assert rejected.returncode != 0
+        assert reason in rejected.stderr, rejected.stderr
+        assert json.loads(status.read_text())["state"] == "degraded"
+
+
 def drill(root):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -158,5 +265,7 @@ replay:
 
 
 if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as root:
+        writer_drill(Path(root))
     with tempfile.TemporaryDirectory() as root:
         drill(Path(root))

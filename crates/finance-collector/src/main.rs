@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use axum::{Json, Router, routing::get};
 use finance_collector::{
     config::Settings,
@@ -14,7 +14,7 @@ use std::{
 };
 use tokio::{
     sync::watch,
-    time::{MissedTickBehavior, interval, timeout},
+    time::{Instant, MissedTickBehavior, interval, timeout_at},
 };
 
 fn replay_origin(state: &Path) -> Result<i64> {
@@ -59,8 +59,17 @@ fn make_source(cfg: &Settings, state: &Path) -> Result<(Box<dyn BarSource>, i64)
         origin - 1,
     ))
 }
+#[derive(Debug)]
+struct CatalogWrite;
+
+impl std::fmt::Display for CatalogWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("catalog write was not acknowledged")
+    }
+}
+
 async fn flush(store: &mut Store, bars: &mut Vec<Bar>, health: &HealthState) -> Result<()> {
-    store.flush(bars).await?;
+    store.flush(bars).await.context(CatalogWrite)?;
     let mut p = health.live.write().expect("progress lock");
     p.marks = store.marks.clone();
     p.buffered = 0;
@@ -148,15 +157,16 @@ impl Collector<'_> {
                 .expect("progress lock")
                 .recovering();
             if let Err(e) = self.session(&mut stop).await {
-                if matches!(
-                    e.downcast_ref::<finance_ib::Error>(),
-                    Some(finance_ib::Error::UnsafeAccount | finance_ib::Error::WritableApi)
-                ) {
-                    self.store.close().await?;
+                // A new subscription cannot repair an interrupted writer protocol.
+                if e.is::<CatalogWrite>()
+                    || matches!(
+                        e.downcast_ref::<finance_ib::Error>(),
+                        Some(finance_ib::Error::UnsafeAccount | finance_ib::Error::WritableApi)
+                    )
+                {
                     return Err(e);
                 }
                 eprintln!("collector recovery: {e:#}");
-                self.store.check_process()?;
                 let mut progress = self.health.live.write().expect("progress lock");
                 progress.source.connected = false;
                 progress.recovering();
@@ -165,7 +175,7 @@ impl Collector<'_> {
                 tokio::select! {_=stop.changed()=>{},_=tokio::time::sleep(Duration::from_secs(1))=>{}}
             }
         }
-        self.store.close().await
+        Ok(())
     }
 }
 #[tokio::main]
@@ -187,11 +197,11 @@ async fn main() -> Result<()> {
     let state = data.join("finance-state/collector");
     let catalog = cfg.catalog(&data);
     fs::create_dir_all(&state)?;
+    // The process owns status.json from before the writer handshake until
+    // after the writer has exited. The writer's own locks cover less time.
+    let owner = fs::File::open(&state)?;
+    owner.try_lock().context("collector state already in use")?;
     fs::create_dir_all(&catalog)?;
-    let store = Store::start(&catalog, &state, &cfg.bar_spec, &cfg.source)
-        .await
-        .context("open collector store")?;
-    let (source, initial_from) = make_source(&cfg, &state)?;
     let health = HealthState {
         instruments: cfg.instruments.clone().into(),
         max_age_seconds: cfg.max_age_seconds,
@@ -202,13 +212,55 @@ async fn main() -> Result<()> {
                 detail: "starting".into(),
             },
             phase: "starting",
-            marks: store.marks.clone(),
+            marks: Default::default(),
             writable: false,
             buffered: 0,
             heartbeat: Default::default(),
         })),
         publish_now: Default::default(),
     };
+    let status_file = state.join("status.json");
+    health.publish(&status_file)?;
+    let result = run(&cfg, &state, catalog, &health, status_file.clone()).await;
+    {
+        let mut progress = health.live.write().expect("progress lock");
+        progress.phase = if result.is_ok() {
+            "stopped"
+        } else {
+            "degraded"
+        };
+        progress.source.connected = false;
+        progress.writable = false;
+    }
+    if let Err(error) = health.publish(&status_file) {
+        result.context(format!("cannot publish terminal status: {error:#}"))?;
+        return Err(error);
+    }
+    result
+}
+
+async fn run(
+    cfg: &Settings,
+    state: &Path,
+    catalog: PathBuf,
+    health: &HealthState,
+    heartbeat_path: PathBuf,
+) -> Result<()> {
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let signal = async {
+        tokio::select! { _ = term.recv() => {}, _ = interrupt.recv() => {} }
+    };
+    tokio::pin!(signal);
+    let writer_timeout = Duration::from_secs(cfg.writer_timeout_seconds.into());
+    let (store, writer) = tokio::select! {
+        // No source or pending writes until the initial watermark handshake.
+        _ = &mut signal => return Ok(()),
+        result = Store::start(&catalog, state, &cfg.bar_spec, &cfg.source, writer_timeout) =>
+            result.context("open collector store")?,
+    };
+    health.live.write().expect("progress lock").marks = store.marks.clone();
+    let (source, initial_from) = make_source(cfg, state)?;
     let app = Router::new()
         .route(
             "/healthz/live",
@@ -220,7 +272,7 @@ async fn main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
     let (shutdown, stop) = watch::channel(false);
     let mut listener_stop = stop.clone();
-    let server = tokio::spawn(async move {
+    let mut server = tokio::spawn(async move {
         axum::serve(listener, app)
             .with_graceful_shutdown(async move {
                 let _ = listener_stop.changed().await;
@@ -229,9 +281,7 @@ async fn main() -> Result<()> {
     });
     let mut heartbeat_stop = stop.clone();
     let heartbeat_state = health.clone();
-    let status_file = state.join("status.json");
-    let heartbeat_path = status_file.clone();
-    let heartbeat = tokio::spawn(async move {
+    let mut heartbeat = tokio::spawn(async move {
         let mut timer = interval(Duration::from_secs(1));
         loop {
             tokio::select! {
@@ -250,28 +300,33 @@ async fn main() -> Result<()> {
         Ok::<_, anyhow::Error>(())
     });
     let collector = Collector {
-        cfg: &cfg,
+        cfg,
         health: health.clone(),
         store,
         source,
         initial_from,
     };
-    let mut task = Box::pin(collector.run(stop));
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut heartbeat = heartbeat;
-    tokio::select! {
-        _=term.recv()=>{},
-        _=tokio::signal::ctrl_c()=>{},
-        result=&mut task=>return result,
-        result=&mut heartbeat=>{result??;anyhow::bail!("collector heartbeat stopped");}
-    }
-    shutdown.send(true)?;
-    timeout(Duration::from_secs(cfg.shutdown_seconds.into()), task)
-        .await
-        .context("collector shutdown timed out")??;
-    health.live.write().expect("progress lock").phase = "stopped";
+    let mut task = Box::pin(writer.supervise(collector.run(stop)));
+    let completed = tokio::select! {
+        _ = signal => None,
+        result = &mut task => Some(result),
+        result = &mut server => Some(result.context("health server task")
+            .and_then(|r| r.context("serve collector health"))
+            .and_then(|_| Err(anyhow::anyhow!("health server stopped")))),
+        result = &mut heartbeat => { result??; bail!("collector heartbeat stopped"); }
+    };
+    shutdown.send_replace(true);
+    let deadline = Instant::now() + Duration::from_secs(cfg.shutdown_seconds.into());
+    // Finish the last in-flight file sync before publishing a terminal state.
     heartbeat.await??;
-    health.publish(&status_file)?;
-    server.await??;
+    match completed {
+        Some(result) => return result,
+        None => timeout_at(deadline, task)
+            .await
+            .context("collector shutdown timed out")??,
+    }
+    timeout_at(deadline, server)
+        .await
+        .context("health server shutdown timed out")???;
     Ok(())
 }
