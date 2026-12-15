@@ -13,16 +13,18 @@ use finance_collector::{
         wal_root,
     },
     market_wal::{MAX_REPLAY_RECORDS, WalReader, WalRecord},
-    projection_read::{ProjectionArtifact, projection_read_path},
 };
 use finance_market_protocol::{Event, InstrumentId, MarketMessage, Message, Token, U64Text};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{io, path::Path, time::Duration};
+use std::{io, path::Path};
 use utoipa::{IntoParams, ToSchema};
 
 pub(crate) mod market_index;
+mod projection_index;
+
+use projection_index::IndexPath;
 
 const DEFAULT_LIST_LIMIT: usize = 100;
 const MAX_LIST_LIMIT: usize = 500;
@@ -305,17 +307,6 @@ fn projection_miss() -> ApiError {
     )
 }
 
-fn projection_index(index: &Path) -> Result<Connection, ApiError> {
-    let conn = Connection::open_with_flags(
-        index,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(|_| storage_error())?;
-    conn.busy_timeout(Duration::from_millis(250))
-        .map_err(|_| storage_error())?;
-    Ok(conn)
-}
-
 fn projection_match(
     conn: &Connection,
     query: &ProjectionQuery,
@@ -447,15 +438,9 @@ pub(crate) async fn projected(
         return Err(bad_query("Projection epoch must be greater than zero"));
     }
     read_local(state, move |root| {
-        let index = projection_read_path(
-            root,
-            &query.source,
-            &query.product,
-            ProjectionArtifact::Index,
-        )
-        .map_err(|error| projection_path_error(&error))?;
+        let index = IndexPath::locate(root, &query.source, &query.product)?;
         let access = require_recording(root, &query.source, &query.product)?;
-        let index = projection_index(index.as_deref().ok_or_else(projection_miss)?)?;
+        let index = index.ok_or_else(projection_miss)?.open()?;
         let matched = projection_match(&index, &query)?;
         let reader = open_wal(root, &access)?;
         if matched.through.get() > reader.durable_position() {

@@ -3,7 +3,7 @@ name = "fertile-finance"
 version = "0.0.0"
 description = "fertile finance 的 Nautilus 源码构建与回测作业"
 requires-python = ">=3.12,<3.13"
-dependencies = ["nautilus-trader", "exchange-calendars==4.13.3"]
+dependencies = ["nautilus-trader", "exchange-calendars==4.13.3", "apsw==3.55.0.0"]
 
 [tool.uv]
 package = false

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import closing, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass
+import errno
 import fcntl
 from hashlib import sha256
 import json
@@ -13,7 +14,6 @@ import os
 from pathlib import Path
 import re
 import signal
-import sqlite3
 import stat
 import subprocess
 import sys
@@ -24,6 +24,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
+from . import projection_sqlite as sqlite3
 from .collector_store import atomic_json
 from ..core.market_protocol import (
     BarClosed,
@@ -184,6 +185,10 @@ def _partition_path(catalog: Path, first: int, last: int) -> Path:
     return catalog / f"positions-{first:020d}-{last:020d}.parquet"
 
 
+class _Checkout(ProjectionError):
+    """A directory on the way to this product is a checkout."""
+
+
 def _reject_checkout(directory: int) -> None:
     try:
         marker = os.stat(".git", dir_fd=directory, follow_symlinks=False)
@@ -197,18 +202,25 @@ def _reject_checkout(directory: int) -> None:
             return
         finally:
             os.close(git)
-    raise ProjectionError("projection must stay outside Git worktrees")
+    raise _Checkout("projection must stay outside Git worktrees")
 
 
 @contextmanager
-def _projection_directory(path: Path, *, create: bool):
-    """Traverse and pin a writable destination without following directory links."""
-    anchor, *parts = path.absolute().parts
-    if ".." in parts:
+def _projection_directory(path: Path, *, create: bool, parent: int | None = None):
+    """Pin a directory one component at a time, optionally below an open root."""
+    if ".." in path.parts:
         raise ProjectionError("projection directory cannot traverse parent paths")
-    directory = os.open(anchor, _DIRECTORY_FLAGS)
+    if parent is None:
+        anchor, *parts = path.absolute().parts
+        directory = os.open(anchor, _DIRECTORY_FLAGS)
+    else:
+        if path.is_absolute():
+            raise ProjectionError("projection directory must be relative to its root")
+        parts = list(path.parts)
+        directory = os.dup(parent)
     try:
-        _reject_checkout(directory)
+        if parent is None:
+            _reject_checkout(directory)
         for part in parts:
             try:
                 child = os.open(part, _DIRECTORY_FLAGS, dir_fd=directory)
@@ -236,6 +248,10 @@ def _pinned_path(directory: int) -> Path:
 def _check_regular(
     metadata: os.stat_result, name: str, *, allow_unlinked: bool = False
 ) -> None:
+    if stat.S_ISLNK(metadata.st_mode):
+        raise ProjectionError(
+            f"invalid projection file {name}, symbolic links are forbidden"
+        )
     allowed_links = (0, 1) if allow_unlinked else (1,)
     if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink not in allowed_links:
         raise ProjectionError(f"invalid projection file {name}")
@@ -266,27 +282,30 @@ def _check_index_sidecars(directory: int) -> None:
 
 @contextmanager
 def _write_index(directory: int):
-    # SQLite may canonicalize its filename, so require a pre-opened existing
-    # index and verify the resolved inode before accessing its schema.
     _check_index_sidecars(directory)
-    with _regular_file(directory, _INDEX_NAME, create=True) as index:
-        path = _pinned_path(directory) / _INDEX_NAME
-        with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db:
-            resolved = Path(db.execute("PRAGMA database_list").fetchone()[2])
-            with _projection_directory(
-                resolved.parent, create=False
-            ) as resolved_directory:
-                same_directory = os.path.samestat(
-                    os.fstat(directory), os.fstat(resolved_directory)
-                )
-                metadata = os.stat(
-                    resolved.name, dir_fd=resolved_directory, follow_symlinks=False
-                )
-                if not same_directory or not os.path.samestat(
-                    os.fstat(index.fileno()), metadata
-                ):
-                    raise ProjectionError("projection index changed while opening")
-            yield db, index.fileno()
+    # Keep an identity handle, not another data descriptor whose close
+    # could release POSIX locks of concurrent SQLite connections.
+    try:
+        index = os.open(_INDEX_NAME, os.O_PATH | os.O_NOFOLLOW, dir_fd=directory)
+    except FileNotFoundError:
+        os.close(
+            os.open(
+                _INDEX_NAME,
+                os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o666,
+                dir_fd=directory,
+            )
+        )
+        index = os.open(_INDEX_NAME, os.O_PATH | os.O_NOFOLLOW, dir_fd=directory)
+    try:
+        _check_regular(os.fstat(index), _INDEX_NAME)
+        with closing(sqlite3.connect(directory, read_only=False)) as db:
+            metadata = os.stat(_INDEX_NAME, dir_fd=directory, follow_symlinks=False)
+            if not os.path.samestat(os.fstat(index), metadata):
+                raise ProjectionError("projection index changed while opening")
+            yield db, index
+    finally:
+        os.close(index)
 
 
 class WalCommand:
@@ -513,10 +532,12 @@ def _market_index_position(db: sqlite3.Connection) -> int | None:
         is None
     ):
         return None
-    (through,) = db.execute(
+    checkpoint = db.execute(
         "SELECT indexed_through FROM market_index_checkpoint WHERE singleton = 1"
     ).fetchone()
-    return _index_u64(through)
+    if checkpoint is None:
+        raise ProjectionError("missing market partition checkpoint")
+    return _index_u64(checkpoint[0])
 
 
 def _advance_market_index(db: sqlite3.Connection, through: int) -> None:
@@ -534,7 +555,6 @@ def _backfill_market_index(projection: ProductProjection, through: int) -> None:
     indexed = _market_index_position(db)
     if indexed is None:
         with projection.transaction():
-            db.execute("BEGIN IMMEDIATE")
             for statement in _MARKET_INDEX:
                 db.execute(statement)
         indexed = 0
@@ -664,7 +684,7 @@ class ProductProjection:
         self.product_key = (source, product)
 
     def _check_state(self) -> None:
-        # SQLite can use a resolved pathname for its journals.
+        # The held directory must still be the product currently published.
         with _projection_directory(self.state, create=False) as named_state:
             if not os.path.samestat(
                 os.fstat(named_state), os.fstat(self.state_directory)
@@ -687,11 +707,16 @@ class ProductProjection:
 
     @contextmanager
     def transaction(self):
-        # Check before entering SQLite and again before its context commits.
         self._check_writer()
-        with self.db:
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
             yield
             self._check_writer()
+            self.db.execute("COMMIT")
+        except BaseException:
+            if self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise
 
     def check_tail(self, through: int) -> tuple[str, os.stat_result] | None:
         # Duplicate-only batches have no file. Find the newest actual range
@@ -719,9 +744,12 @@ class ProductProjection:
         return metadata
 
     def _positions(self) -> tuple[int, int | None]:
-        through, pending = self.db.execute(
+        checkpoint = self.db.execute(
             "SELECT projected_through, pending_through FROM checkpoint WHERE singleton=1"
         ).fetchone()
+        if checkpoint is None:
+            raise ProjectionError("missing committed projection checkpoint")
+        through, pending = checkpoint
         return _index_u64(through), _index_u64(pending) if pending is not None else None
 
     def publish_watermark(self) -> None:
@@ -864,7 +892,7 @@ def open_projection(data_root: Path, source: str, product: str):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with _write_index(state_directory) as (db, index_fd):
             db.execute("PRAGMA synchronous=EXTRA")
-            version = db.execute("PRAGMA user_version").fetchone()[0]
+            version = db.pragma("user_version")
             if version == 0:
                 if any(
                     name.endswith(".parquet") for name in os.listdir(catalog_directory)
@@ -872,7 +900,7 @@ def open_projection(data_root: Path, source: str, product: str):
                     raise ProjectionError(
                         "Parquet exists without its projection index; rebuild both together"
                     )
-                db.executescript(_INITIALIZE)
+                db.execute(_INITIALIZE)
                 os.fsync(state_directory)
             elif version != 1:
                 raise ProjectionError("unsupported projection index version")
@@ -896,86 +924,84 @@ def open_projection(data_root: Path, source: str, product: str):
 
 
 @contextmanager
-def _read_index(root: Path, state: Path):
-    path = state / _INDEX_NAME
-    if not _read_directory(root, state) or not _checked_read_path(path, stat.S_ISREG):
-        yield None
-        return
-    for suffix in ("-journal", "-wal", "-shm"):
-        _checked_read_path(path.with_name(path.name + suffix), stat.S_ISREG)
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-        if db.execute("PRAGMA user_version").fetchone()[0] != 1:
-            raise ProjectionError("unsupported projection index version")
-        yield db
+def _read_directory(path: Path, parent: int | None = None):
+    # Catch only errors from traversing the directory, not errors raised
+    # by a consumer inside the context.
+    with ExitStack() as stack:
+        try:
+            directory = stack.enter_context(
+                _projection_directory(path, create=False, parent=parent)
+            )
+        except FileNotFoundError:
+            directory = None
+        except NotADirectoryError as exc:
+            raise ProjectionError(
+                "expected a directory, symbolic links are forbidden"
+            ) from exc
+        except _Checkout as exc:
+            raise ProjectionError(
+                "projection paths must be outside Git working trees"
+            ) from exc
+        yield directory
 
 
-def _checked_read_path(path: Path, expected_type) -> bool:
-    """Distinguish absence from a symlink, including a dangling symlink."""
+def _read_file_present(directory: int, name: str) -> bool:
     try:
-        mode = path.lstat().st_mode
+        metadata = os.stat(name, dir_fd=directory, follow_symlinks=False)
     except FileNotFoundError:
         return False
-    if stat.S_ISLNK(mode):
-        raise ProjectionError(
-            f"symbolic links are forbidden in projection paths: {path}"
-        )
-    if not expected_type(mode):
-        raise ProjectionError(f"unexpected file type in projection path: {path}")
+    _check_regular(metadata, name)
     return True
 
 
-def _reject_checkout_path(path: Path) -> None:
-    marker = path / ".git"
-    try:
-        mode = marker.lstat().st_mode
-        if stat.S_ISDIR(mode):
-            mode = (marker / "HEAD").lstat().st_mode
-    except FileNotFoundError:
+@contextmanager
+def _read_index(root: int | None, state: Path):
+    if root is None:
+        yield None
         return
-    if stat.S_ISREG(mode) or stat.S_ISLNK(mode):
-        raise ProjectionError(
-            f"projection paths must be outside Git working trees: {path}"
-        )
-
-
-def _read_root(data_root: Path) -> Path:
-    _checked_read_path(data_root, stat.S_ISDIR)
-    root = data_root.resolve()
-    for directory in (root, *root.parents):
-        _reject_checkout_path(directory)
-    return root
-
-
-def _read_directory(root: Path, directory: Path) -> bool:
-    path = root
-    for component in directory.relative_to(root).parts:
-        path /= component
-        if not _checked_read_path(path, stat.S_ISDIR):
-            return False
-        _reject_checkout_path(path)
-    return True
+    with _read_directory(state, root) as directory:
+        if directory is None or not _read_file_present(directory, _INDEX_NAME):
+            yield None
+            return
+        _check_index_sidecars(directory)
+        try:
+            with closing(sqlite3.connect(directory, read_only=True)) as db:
+                if db.pragma("user_version") != 1:
+                    raise ProjectionError("unsupported projection index version")
+                yield db
+        except sqlite3.CantOpenError as exc:
+            raise ProjectionError(
+                "cannot open projection index or sidecar, symbolic links are forbidden"
+            ) from exc
 
 
 def projected_partitions(
     data_root: Path, source: str, product: str
 ) -> list[ProjectedPartition]:
     """List the committed Parquet files in ascending local WAL order."""
-    root = _read_root(data_root)
+    root = data_root.absolute()
     state, catalog = _product_paths(root, source, product)
-    with _read_index(root, state) as db:
-        if db is None:
+    with (
+        _read_directory(root) as directory,
+        _read_index(directory, state.relative_to(root)) as db,
+    ):
+        if directory is None or db is None:
             return []
         partitions = []
-        catalog_exists = _read_directory(root, catalog)
-        for first, last, count in db.execute(
-            "SELECT first_position, last_position, row_count FROM partitions ORDER BY first_position"
-        ):
-            path = _partition_path(catalog, int(first), int(last))
-            if not catalog_exists or not _checked_read_path(path, stat.S_ISREG):
-                raise ProjectionError(
-                    f"committed projection file missing for WAL range {first}..{last}"
+        with _read_directory(catalog.relative_to(root), directory) as catalog_directory:
+            for first, last, count in db.execute(
+                "SELECT first_position, last_position, row_count FROM partitions ORDER BY first_position"
+            ):
+                path = _partition_path(catalog, int(first), int(last))
+                if catalog_directory is None or not _read_file_present(
+                    catalog_directory, path.name
+                ):
+                    raise ProjectionError(
+                        f"committed projection file missing for WAL range {first}..{last}"
+                    )
+                partitions.append(
+                    ProjectedPartition(path, int(first), int(last), count)
                 )
-            partitions.append(ProjectedPartition(path, int(first), int(last), count))
         return partitions
 
 
@@ -989,10 +1015,13 @@ def read_latest_event(
     seq: str,
 ) -> Event | None:
     """Read the original event or latest correction for a projected F1 position."""
-    root = _read_root(data_root)
+    root = data_root.absolute()
     state, catalog = _product_paths(root, source, product)
-    with _read_index(root, state) as db:
-        if db is None:
+    with (
+        _read_directory(root) as directory,
+        _read_index(directory, state.relative_to(root)) as db,
+    ):
+        if directory is None or db is None:
             return None
         # Read the watermark, revision and partition from one committed snapshot.
         db.execute("BEGIN")
@@ -1014,7 +1043,7 @@ def read_latest_event(
         ).fetchone()
         # Both seen entries and committed Parquet ranges are immutable. Do not
         # block a concurrent projection commit while decoding the file.
-        db.commit()
+        db.execute("COMMIT")
         if bounds is None:
             raise ProjectionError(
                 f"projection index has no file for WAL position {position}"
@@ -1025,23 +1054,26 @@ def read_latest_event(
                 f"WAL position {position} outside committed partition"
             )
         parquet = _partition_path(catalog, start, end)
-        if not _read_directory(root, catalog) or not _checked_read_path(
-            parquet, stat.S_ISREG
-        ):
-            raise ProjectionError(
-                f"committed projection file missing for WAL position {position}"
+        with ExitStack() as stack:
+            catalog_directory = stack.enter_context(
+                _read_directory(catalog.relative_to(root), directory)
             )
-        with open(
-            parquet,
-            "rb",
-            opener=lambda path, flags: os.open(
-                path, flags | os.O_NOFOLLOW | os.O_NONBLOCK
-            ),
-        ) as file:
-            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
-                raise ProjectionError(
-                    f"unexpected file type in projection path: {parquet}"
+            try:
+                if catalog_directory is None:
+                    raise FileNotFoundError
+                file = stack.enter_context(
+                    _regular_file(catalog_directory, parquet.name)
                 )
+            except FileNotFoundError as exc:
+                raise ProjectionError(
+                    f"committed projection file missing for WAL position {position}"
+                ) from exc
+            except OSError as exc:
+                if exc.errno not in (errno.ELOOP, errno.EISDIR):
+                    raise
+                raise ProjectionError(
+                    "expected a regular partition, symbolic links are forbidden"
+                ) from exc
             # Dataset scans can release Python-backed files or buffers on Arrow
             # workers after read_table returns, racing interpreter shutdown.
             with pq.ParquetFile(file, pre_buffer=False) as reader:

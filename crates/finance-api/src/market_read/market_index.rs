@@ -1,7 +1,8 @@
 //! Indexed discovery and bounded reads of a recorded market partition.
 
 use super::{
-    bad_query, check_license, limit, not_found, open_wal, parse_query, projection_path_error,
+    bad_query, check_license, limit, not_found, open_wal, parse_query,
+    projection_index::{Index, IndexPath},
     read_local, require_recording, storage_error,
 };
 use crate::{ApiError, AppState, ErrorBody};
@@ -11,17 +12,13 @@ use axum::{
     routing::get,
 };
 use chrono::{DateTime, Utc};
-use finance_collector::{
-    market_ingress::ProductPolicy,
-    market_wal::WalRecord,
-    projection_read::{ProjectionArtifact, projection_read_path},
-};
+use finance_collector::{market_ingress::ProductPolicy, market_wal::WalRecord};
 use finance_market_protocol::{
     AssetKind, Event, InstrumentId, MarketKind, MarketMessage, Message, Token, U64Text, Venue,
 };
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize, de::value::StrDeserializer};
-use std::{path::Path, time::Duration};
+use std::path::Path;
 use utoipa::{IntoParams, ToSchema};
 
 const DIRECTORY: &str = "/api/v1/market/projection/market-partitions";
@@ -52,18 +49,10 @@ fn missing_index() -> ApiError {
     )
 }
 
-fn index(root: &Path, source: &Token, product: &Token) -> Result<Connection, ApiError> {
-    let path = projection_read_path(root, source, product, ProjectionArtifact::Index)
-        .map_err(|error| projection_path_error(&error))?
-        .ok_or_else(missing_index)?;
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(|_| storage_error())?;
-    conn.busy_timeout(Duration::from_millis(250))
-        .map_err(|_| storage_error())?;
-    Ok(conn)
+fn index(root: &Path, source: &Token, product: &Token) -> Result<Index, ApiError> {
+    IndexPath::locate(root, source, product)?
+        .ok_or_else(missing_index)?
+        .open()
 }
 
 fn indexed_cutoff(conn: &Connection) -> Result<U64Text, ApiError> {
