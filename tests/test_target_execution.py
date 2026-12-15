@@ -597,6 +597,149 @@ os._exit(0)
             self.db.execute("SELECT filled FROM executions").fetchone(), (1,)
         )
 
+    def _rotation(self, offset=1, *, stamp=None, other_reduction=False):
+        self.policy = replace(
+            self.policy, contracts={SYMBOL: 37, "BUY.XNYS": 38, "CUT.XNYS": 39}
+        )
+        self.broker.positions.return_value = {37: 10}
+        self.add(0, offset=offset)
+        self.add(10, offset=offset, symbol="BUY.XNYS")
+        if other_reduction:
+            self.broker.positions.return_value[39] = 6
+            self.add(2, offset=offset, symbol="CUT.XNYS")
+        if stamp is None:
+            stamp = str(time.time_ns() - 1_000_000)
+        self.source.execute(
+            "UPDATE execution_targets SET signal_ns=?, available_ns=? WHERE replay_offset=?",
+            (stamp, stamp, offset),
+        )
+        return next(
+            t for t in execution.batch(self.source, offset) if t.symbol == SYMBOL
+        )
+
+    def _stop_rotation(self, status, filled, *, other_reduction=False):
+        sale = self._rotation(other_reduction=other_reduction)
+
+        def submit(ref, cid, delta, limit, previous, reserve):
+            self.assertEqual((ref, cid, delta), (sale.key(), 37, -10))
+            reservation = reserve()
+            if status == "not_sent":
+                reservation.abort()
+                raise Halt("position_changed")
+            if status == "pending":
+                raise TimeoutError
+            return status, filled
+
+        self.broker.submit.side_effect = submit
+        if status == "pending":
+            with self.assertRaises(TimeoutError):
+                self.execute()
+        else:
+            reason = "position_changed" if status == "not_sent" else "incomplete_fill"
+            with self.assertRaisesRegex(Halt, reason):
+                self.execute()
+        self.broker.submit.assert_called_once()
+        self.broker.submit.side_effect = self.submit
+        self.broker.positions.return_value = {37: 10 - (filled or 0)}
+        self.broker.reset_mock()
+        self.market.reset_mock()
+        return sale
+
+    def _assert_rotation_blocked(self, status, filled):
+        for _ in range(2):
+            with self.assertRaisesRegex(Halt, "incomplete_reduction"):
+                self.execute()
+        self.broker.prepare.assert_not_called()
+        self.market.book.assert_not_called()
+        self.broker.submit.assert_not_called()
+        self.assertEqual(
+            self.db.execute(
+                "SELECT instrument,status,filled FROM executions"
+            ).fetchall(),
+            [(SYMBOL, status, filled)],
+        )
+
+    def test_cancelled_reduction_blocks_increase_on_restart(self):
+        self._stop_rotation("Cancelled", 0)
+        self._assert_rotation_blocked("Cancelled", 0)
+
+    def test_partial_reduction_blocks_increase_on_restart(self):
+        self._stop_rotation("ApiCancelled", 3)
+        self._assert_rotation_blocked("ApiCancelled", 3)
+
+    def test_unsent_reduction_blocks_increase_on_restart(self):
+        self._stop_rotation("not_sent", 0)
+        self._assert_rotation_blocked("not_sent", 0)
+
+    def test_pending_reduction_reconciles_before_blocking_increase(self):
+        sale = self._stop_rotation("pending", None)
+        self.broker.reconcile.side_effect = Halt("order_unconfirmed")
+        with self.assertRaisesRegex(Halt, "order_unconfirmed"):
+            self.execute()
+        self.broker.reconcile.assert_called_once_with(sale.key(), 37, -10)
+        self.broker.positions.assert_not_called()
+        self.broker.reconcile.side_effect = None
+        self.broker.reconcile.return_value = ("Cancelled", 0)
+        with self.assertRaisesRegex(Halt, "incomplete_fill"):
+            self.execute()
+        self._assert_rotation_blocked("Cancelled", 0)
+        self.assertEqual(self.broker.reconcile.call_count, 2)
+
+    def test_incomplete_reduction_matches_same_signal_at_different_offset(self):
+        sale = self._rotation(offset=2)
+        with self.db:
+            execution.journal(
+                self.db,
+                replace(sale, offset=1),
+                10,
+                Decimal("9.99"),
+                "Cancelled",
+                0,
+                37,
+            )
+        self._assert_rotation_blocked("Cancelled", 0)
+
+    def test_incomplete_reduction_allows_other_reductions_only(self):
+        self._stop_rotation("Cancelled", 0, other_reduction=True)
+        self.broker.positions.return_value = {37: 10, 39: 6}
+        for _ in range(2):
+            with self.assertRaisesRegex(Halt, "incomplete_reduction"):
+                self.execute()
+        self.broker.prepare.assert_called_once_with("CUT.XNYS", 39)
+        self.market.book.assert_called_once_with("CUT.XNYS")
+        self.broker.submit.assert_called_once()
+        self.assertEqual(self.broker.submit.call_args.args[2], -4)
+
+    def test_reconciled_full_reduction_allows_remaining_increase_once(self):
+        self._stop_rotation("pending", None)
+        self.broker.reconcile.return_value = ("Filled", 10)
+        self.broker.positions.return_value = {}
+        self.assertEqual(self.execute(), 1)
+        self.assertEqual(self.execute(), 0)
+        self.broker.submit.assert_called_once()
+        self.assertEqual(self.broker.submit.call_args.args[1:3], (38, 10))
+
+    def test_cancel_after_full_reduction_allows_increase(self):
+        self._stop_rotation("pending", None)
+        self.broker.reconcile.return_value = ("Cancelled", 10)
+        self.broker.positions.return_value = {}
+        self.assertEqual(self.execute(), 1)
+        self.assertEqual(self.execute(), 0)
+        self.broker.submit.assert_called_once()
+        self.assertEqual(self.broker.submit.call_args.args[1:3], (38, 10))
+
+    def test_new_signal_after_partial_reduction_uses_current_holdings(self):
+        sale = self._stop_rotation("Cancelled", 3)
+        replacement = self._rotation(offset=2, stamp=str(int(sale.stamp) + 1))
+        self.assertNotEqual(sale.key(), replacement.key())
+        self.broker.positions.return_value = {37: 7}
+        self.assertEqual(self.execute(), 2)
+        self.assertEqual(self.execute(), 0)
+        self.assertEqual(
+            [call.args[1:3] for call in self.broker.submit.call_args_list],
+            [(37, -7), (38, 10)],
+        )
+
     def test_invalid_inputs_stop_before_order(self):
         for shares, price, age, symbol in [
             (-1, "10", 0, SYMBOL),

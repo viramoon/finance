@@ -314,8 +314,11 @@ def simulate(source, db, market: Market | None = None, venue="local", *, end=Non
     return count
 
 
+_FINAL_STATUSES = ("Filled", "Cancelled", "ApiCancelled")
+
+
 def settle(db, ref, status, filled):
-    require(status in ("Filled", "Cancelled", "ApiCancelled"), "order_unconfirmed")
+    require(status in _FINAL_STATUSES, "order_unconfirmed")
     (qty,) = db.execute(
         "SELECT abs(delta) FROM executions WHERE ref=?", (ref,)
     ).fetchone()
@@ -402,14 +405,22 @@ def paper(source, db, limits, broker, market: Market, *, expected_offset=None):
     require(expected_offset is None or offset == expected_offset, "superseded")
     targets = batch(source, offset)
     todo = []
+    incomplete_reduction = False
     for t in targets:
         prior = db.execute(
-            "SELECT target,con_id FROM executions WHERE ref=?", (t.key(),)
+            "SELECT target,con_id,delta,status,filled FROM executions WHERE ref=?",
+            (t.key(),),
         ).fetchone()
         if prior:
+            target, con_id, delta, status, filled = prior
             require(
-                prior == (t.shares, limits.contracts.get(t.symbol)), "target_changed"
+                target == t.shares and con_id == limits.contracts.get(t.symbol),
+                "target_changed",
             )
+            # The same signal can have a different replay offset on recovery.
+            # Deduplicating a sell does not prove that it released capacity.
+            if delta < 0 and (status not in _FINAL_STATUSES or filled != -delta):
+                incomplete_reduction = True
             continue
         limits.validate(t)
         todo.append(t)
@@ -427,6 +438,8 @@ def paper(source, db, limits, broker, market: Market, *, expected_offset=None):
         orders.append((t.shares - int(held), t, cid, int(held)))
     count = 0
     for delta, t, cid, previous in sorted(orders, key=lambda x: x[0]):
+        if delta > 0:
+            require(not incomplete_reduction, "incomplete_reduction")
         if not delta:
             with db:
                 require(checkpoint(source) == t.offset, "superseded")
