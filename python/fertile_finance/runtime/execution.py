@@ -187,9 +187,7 @@ def _target_rows(source, after, end):
     }
     # Legacy bundle rows are audit evidence. Do not execute them, even if a
     # newer decision process has since added other, constrained frames.
-    certificate = "NULL"
-    join = ""
-    parameters = ()
+    params = {"start": after + 1, "symbol": "", "end": end, "limit": _PAGE_SIZE + 1}
     if bundle_tables:
         columns = {
             row[1]
@@ -197,37 +195,91 @@ def _target_rows(source, after, end):
         }
         if "targets_sha256" not in columns:
             return
-        certificate = "frame.targets_sha256"
-        join = """JOIN bundle_execution_frames AS frame
-                    ON frame.replay_offset = target.replay_offset
-                   AND frame.plan_sha256 = target.plan_sha256
-                   AND frame.limits_version = ?"""
-        parameters = (BUNDLE_LIMITS_VERSION,)
-    start = (after + 1, "")
+        # Drive the range from the certificates. An unmatched LEFT JOIN row
+        # preserves an entirely missing frame until its own transaction.
+        # Seek into wide frames without excluding earlier IDs in later ones.
+        params["version"] = BUNDLE_LIMITS_VERSION
+        query = """
+            SELECT frame.replay_offset, target.instrument_id, target.plan_sha256,
+                   signal_ns, shares, reference, available_ns, frame.targets_sha256,
+                   CASE WHEN frame.plan_sha256 IS NOT target.plan_sha256
+                        THEN frame.plan_sha256 END
+            FROM bundle_execution_frames AS frame
+            LEFT JOIN execution_targets AS target
+              ON target.replay_offset = frame.replay_offset
+             AND target.instrument_id >=
+                 CASE WHEN frame.replay_offset = :start THEN :symbol ELSE '' END
+            WHERE frame.limits_version = :version
+              AND frame.replay_offset BETWEEN :start AND :end
+            ORDER BY frame.replay_offset, target.instrument_id LIMIT :limit"""
+    else:
+        query = """
+            SELECT replay_offset, instrument_id, plan_sha256, signal_ns,
+                   shares, reference, available_ns, NULL, NULL
+            FROM execution_targets
+            WHERE (replay_offset, instrument_id) >= (:start, :symbol)
+              AND replay_offset <= :end
+            ORDER BY replay_offset, instrument_id LIMIT :limit"""
     while True:
-        rows = source.execute(
-            f"""SELECT target.replay_offset, instrument_id, target.plan_sha256,
-                       signal_ns, shares, reference, available_ns, {certificate}
-                FROM execution_targets AS target {join}
-                WHERE (target.replay_offset, instrument_id) >= (?, ?)
-                  AND target.replay_offset <= ?
-                ORDER BY target.replay_offset, instrument_id LIMIT ?""",
-            (*parameters, *start, end, _PAGE_SIZE + 1),
-        ).fetchall()
+        rows = source.execute(query, params).fetchall()
         more = len(rows) > _PAGE_SIZE
         if more:
-            start = rows.pop()[:2]
+            offset, symbol = rows.pop()[:2]
+            params.update(start=offset, symbol=symbol or "")
         yield from rows
         if not more:
             return
 
 
-def _checked_frame(rows):
+def _original_plan(source, offset):
+    # Only consult the audit table on a missing target or a plan mismatch.
+    # The normal read path performs no lookup per decision.
+    if not source.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='bundle_decisions'"
+    ).fetchone():
+        return None
+    row = source.execute(
+        "SELECT plan_sha256 FROM bundle_decisions WHERE replay_offset=? LIMIT 1",
+        (offset,),
+    ).fetchone()
+    return row[0] if row else None
+
+
+def _checked_frame(source, rows):
     # Paper consumes a complete list before any submission. Simulation reads
     # through the same boundary inside one transaction, even across pages.
     digest = None
     expected = None
-    for offset, instrument, plan, stamp, shares, price, available, proof in rows:
+    skipped = False
+    for (
+        offset,
+        instrument,
+        plan,
+        stamp,
+        shares,
+        price,
+        available,
+        proof,
+        mismatch,
+    ) in rows:
+        if mismatch is not None:
+            # Ignore a foreign certificate, never a foreign row mixed into
+            # a verified frame. The original decision identifies which plan
+            # changed when no target matches the certificate.
+            if not skipped:
+                require(digest is None, "inconsistent_bundle_frame")
+                original = _original_plan(source, offset)
+                if instrument is None:
+                    if original is None or original == mismatch:
+                        require(
+                            proof == hashlib.sha256().hexdigest(),
+                            "inconsistent_bundle_frame",
+                        )
+                else:
+                    require(original != mismatch, "inconsistent_bundle_frame")
+                skipped = True
+            continue
+        require(not skipped, "inconsistent_bundle_frame")
         try:
             quantity = int(shares)
             if proof is not None:
@@ -249,7 +301,7 @@ def _checked_frame(rows):
 
 
 def batch(source, offset):
-    return list(_checked_frame(_target_rows(source, offset - 1, offset)))
+    return list(_checked_frame(source, _target_rows(source, offset - 1, offset)))
 
 
 def _ledger_offset(db):
@@ -275,7 +327,7 @@ def simulate(source, db, market: Market | None = None, venue="local", *, end=Non
         _target_rows(source, after, end), key=lambda row: row[0]
     ):
         with db:
-            for t in _checked_frame(frame):
+            for t in _checked_frame(source, frame):
                 row = holdings.get(t.symbol)
                 if row is None:
                     row = db.execute(

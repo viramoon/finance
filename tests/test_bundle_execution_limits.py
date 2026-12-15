@@ -544,3 +544,155 @@ class BundleExecutionLimitsTests(unittest.TestCase):
                 (len(old), digest, version),
             )
         self.assertEqual(execution.batch(db, len(old)), [])
+
+    def test_missing_only_exit_stops_before_later_buy_and_resumes(self):
+        plan = compile_plan(gross="0.4")
+        parts = [
+            session(plan, DAYS[0], members=(A, B)),
+            session(plan, DAYS[1], members=(A,)),
+            session(plan, DAYS[2], members=(), cash="60000", held={"rank": {A: 400}}),
+            session(plan, DAYS[3], members=(B,)),
+            session(plan, DAYS[4], members=(B,)),
+        ]
+        self.consume(plan, b"".join(parts))
+        db = self.source()
+        start, exit_at = len(parts[0] + parts[1]), len(b"".join(parts[:3]))
+        row = db.execute(
+            "SELECT * FROM execution_targets WHERE replay_offset=?", (exit_at,)
+        ).fetchone()
+        self.assertEqual((row[2], row[4]), (A, "0"))
+        with db:
+            db.execute(
+                "DELETE FROM execution_targets WHERE replay_offset=?", (exit_at,)
+            )
+        ledger = self.ledger()
+        history = "SELECT instrument,target FROM executions ORDER BY replay_offset"
+        for _ in range(2):
+            with self.assertRaisesRegex(Halt, "inconsistent_bundle_frame"):
+                execution.simulate(db, ledger)
+            self.assertEqual(ledger.execute(history).fetchall(), [(A, 400)])
+        # The bad frame lies outside either explicitly requested interval.
+        self.assertEqual(execution.simulate(db, ledger, end=start), 0)
+        self.assertEqual(self.net(db), {B: 400})
+        with db:
+            db.execute("INSERT INTO execution_targets VALUES(?,?,?,?,?,?,?)", row)
+        self.assertEqual(execution.simulate(db, ledger), 2)
+        self.assertEqual(
+            ledger.execute(history).fetchall(), [(A, 400), (A, 0), (B, 400)]
+        )
+        self.assertEqual(execution.simulate(db, ledger), 0)
+
+    def test_missing_entire_frame_after_exact_page_or_wide_frame(self):
+        plan = compile_plan(gross="0.4")
+        for size in (256, 260):
+            with self.subTest(size=size):
+                symbols = tuple(f"S{i:03}.XNYS" for i in range(size))
+                data = [session(plan, day, members=symbols) for day in DAYS[:3]]
+                path = self.root / str(size)
+                path.mkdir()
+                replay = path / "replay"
+                replay.write_bytes(b"".join(data))
+                store = path / decision.STATE_DIRECTORY / decision.DATABASE_NAME
+                decision._consume(
+                    plan, replay, store, follow=False, stopped=lambda: False
+                )
+                db = self.enterContext(closing(sqlite3.connect(store)))
+                offset = execution.checkpoint(db)
+                db.execute(
+                    "DELETE FROM execution_targets WHERE replay_offset=?", (offset,)
+                )
+                ledger = self.ledger()
+                with self.assertRaisesRegex(Halt, "inconsistent_bundle_frame"):
+                    execution.simulate(db, ledger)
+                counts = "SELECT count(*) FROM executions"
+                self.assertEqual(ledger.execute(counts).fetchone(), (size,))
+                db.rollback()
+                self.assertEqual(execution.simulate(db, ledger), 0)
+                self.assertEqual(ledger.execute(counts).fetchone(), (2 * size,))
+
+    def test_missing_latest_targets_reconcile_before_rejecting_paper_frame(self):
+        plan = compile_plan(asset="0.25")
+        db = self.frame(plan, members=(A, B))
+        db.execute("DELETE FROM execution_targets")
+        with self.assertRaisesRegex(Halt, "inconsistent_bundle_frame"):
+            execution.batch(db, execution.checkpoint(db))
+        ledger = self.ledger()
+        prior = execution.Target(1, canonical_sha256(plan), A, "1", 3, "100", "1")
+        with ledger:
+            execution.journal(ledger, prior, 0, Decimal(100), "pending", None, 11)
+        broker, market = Mock(), Mock()
+        broker.reconcile.return_value = ("Filled", 3)
+        with self.assertRaisesRegex(Halt, "inconsistent_bundle_frame"):
+            execution.paper(db, ledger, self.paper_policy(plan), broker, market)
+        broker.reconcile.assert_called_once_with(prior.key(), 11, 3)
+        broker.positions.assert_not_called()
+        broker.submit.assert_not_called()
+        market.book.assert_not_called()
+        self.assertEqual(
+            ledger.execute("SELECT status,filled FROM executions").fetchall(),
+            [("Filled", 3)],
+        )
+        with self.assertRaisesRegex(Halt, "inconsistent_bundle_frame"):
+            execution.simulate(db, self.ledger(), market=market)
+        market.book.assert_not_called()
+
+    def test_registered_noop_only_accepts_the_empty_digest(self):
+        plan = compile_plan()
+        db = self.frame(plan, members=())
+        offset = execution.checkpoint(db)
+        self.assertEqual(execution.batch(db, offset), [])
+        self.assertEqual(execution.simulate(db, self.ledger()), 0)
+        db.execute(
+            "INSERT INTO bundle_execution_frames VALUES(?,?,1,?)",
+            (offset, canonical_sha256(plan), sha256(b"").hexdigest()),
+        )
+        self.assertEqual(execution.batch(db, offset), [])
+        self.assertEqual(execution.simulate(db, self.ledger()), 0)
+        db.execute("UPDATE bundle_execution_frames SET targets_sha256=?", ("a" * 64,))
+        with self.assertRaisesRegex(Halt, "inconsistent_bundle_frame"):
+            execution.batch(db, offset)
+
+    def test_unknown_version_or_other_plan_with_no_targets_is_not_executable(self):
+        db = self.frame(compile_plan())
+        offset = execution.checkpoint(db)
+        for column, value in (("plan_sha256", "b" * 64), ("limits_version", 2)):
+            with self.subTest(column=column):
+                db.execute("DELETE FROM execution_targets")
+                db.execute(f"UPDATE bundle_execution_frames SET {column}=?", (value,))
+                self.assertEqual(execution.batch(db, offset), [])
+                self.assertEqual(execution.simulate(db, self.ledger()), 0)
+                db.rollback()
+
+    def test_extra_targets_cannot_hide_in_another_plan(self):
+        plan = compile_plan(asset="0.25")
+        db = self.frame(plan, members=(A, B))
+        offset = execution.checkpoint(db)
+        for other in (canonical_sha256(plan), "b" * 64):
+            for symbol in ("A.XNYS", "ZZZ.XNYS"):
+                with self.subTest(other=other, symbol=symbol):
+                    db.execute(
+                        """INSERT INTO execution_targets
+                           SELECT replay_offset,?, ?,signal_ns,'1',reference,available_ns
+                           FROM execution_targets WHERE instrument_id=?""",
+                        (other, symbol, A),
+                    )
+                    try:
+                        with self.assertRaisesRegex(Halt, "inconsistent_bundle_frame"):
+                            execution.batch(db, offset)
+                        ledger = self.ledger()
+                        with self.assertRaisesRegex(Halt, "inconsistent_bundle_frame"):
+                            execution.simulate(db, ledger)
+                        self.assertEqual(
+                            ledger.execute(
+                                "SELECT count(*) FROM executions"
+                            ).fetchone(),
+                            (0,),
+                        )
+                    finally:
+                        db.rollback()
+
+    def test_replacing_every_target_plan_is_detected_by_the_original_decision(self):
+        db = self.frame(compile_plan(), members=(A, B))
+        db.execute("UPDATE execution_targets SET plan_sha256=?", ("b" * 64,))
+        with self.assertRaisesRegex(Halt, "inconsistent_bundle_frame"):
+            execution.batch(db, execution.checkpoint(db))
