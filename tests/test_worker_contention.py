@@ -1,0 +1,489 @@
+"""Exercise the worker against real SQLite readers, writers and process locks."""
+
+from contextlib import closing
+import fcntl
+import json
+import os
+from pathlib import Path
+import signal
+import sqlite3
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import time
+import unittest
+from unittest.mock import patch
+
+from fertile_finance.runtime import worker
+from test_backtest_review_worker import SUMMARY
+from test_worker_leases import ENGINE
+
+
+class QueueContentionTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.directory = self.root / "finance-state" / "backtests"
+        self.directory.parent.mkdir()
+        self.db = self.enterContext(closing(worker.open_queue(self.directory)))
+        self.other = self.enterContext(closing(worker.open_queue(self.directory)))
+        self.insert(1)
+
+    def insert(self, job_id):
+        with self.db:
+            self.db.execute(
+                "INSERT INTO jobs(idem,request) VALUES (?,?)",
+                (str(job_id), json.dumps({"id": job_id})),
+            )
+
+    def rows(self):
+        return self.db.execute(
+            "SELECT status, attempt, error FROM jobs ORDER BY id"
+        ).fetchall()
+
+    def fixture(self, *, running=False):
+        self.db.execute("PRAGMA busy_timeout=0")
+        row = worker.claim(self.db, self.directory, 1)
+        assert row is not None
+        self.addCleanup(row.guard.close)
+        scratch = TemporaryDirectory(dir=self.directory, prefix=f"run-{row.job_id}-1-")
+        self.addCleanup(scratch.cleanup)
+        result = Path(scratch.name) / "result.json"
+        result.write_text(
+            json.dumps(
+                SUMMARY
+                | {
+                    "review": {
+                        "schema": worker.REVIEW_SCHEMA,
+                        "equity": [],
+                        "fills": [{"instrument_id": "SYN.XNYS"}],
+                        "blocked": [],
+                        "bars": {"SYN.XNYS": [{"session": "2025-01-01"}]},
+                    }
+                }
+            )
+        )
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import signal; signal.pause()" if running else "pass",
+            ],
+            start_new_session=True,
+        )
+        self.addCleanup(worker.kill_job, process)
+        if not running:
+            process.wait(timeout=5)
+        return row, worker.Running(process, result, scratch, time.monotonic() + 60)
+
+    def assert_held(self, row, job):
+        self.assertFalse(row.guard.closed)
+        self.assertTrue(job.result.is_file())
+        with worker.open_guard(worker.guard_path(self.directory, row.job_id)) as guard:
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def assert_clean(self):
+        self.assertEqual(self.db.execute("SELECT * FROM job_leases").fetchall(), [])
+        self.assertEqual(list(self.directory.glob("lease-*.lock")), [])
+        self.assertEqual(list(self.directory.glob("run-*")), [])
+
+    def test_busy_commit_rolls_back_review_and_keeps_the_original_result(self):
+        row, job = self.fixture()
+        jobs = {1: (row, job)}
+        # A rollback-journal reader allows BEGIN IMMEDIATE and all DML but
+        # prevents COMMIT. A guard unlinked inside the transaction is unsafe.
+        self.other.execute("BEGIN")
+        self.other.execute("SELECT * FROM jobs").fetchall()
+        with patch.object(worker, "job_result", wraps=worker.job_result) as result:
+            for _ in range(2):
+                with self.assertRaises(sqlite3.OperationalError) as ctx:
+                    worker.reap(self.db, jobs)
+                self.assertEqual(ctx.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
+                self.assertFalse(self.db.in_transaction)
+                self.assertEqual(self.rows(), [("running", 1, None)])
+                self.assert_held(row, job)
+                self.assertIn(1, jobs)
+                self.assertIsNone(
+                    self.db.execute("SELECT * FROM backtest_reviews").fetchone()
+                )
+            self.other.rollback()
+            with self.other:
+                self.other.execute("UPDATE job_leases SET expires_at_ms=0")
+            worker.recover(self.other, self.directory)
+            self.assertEqual(self.rows(), [("running", 1, None)])
+            worker.reap(self.db, jobs)
+            result.assert_called_once()
+        self.assertEqual(jobs, {})
+        self.assertEqual(self.rows(), [("succeeded", 1, None)])
+        for table in (
+            "backtest_reviews",
+            "backtest_review_orders",
+            "backtest_review_bars",
+        ):
+            self.assertEqual(
+                self.db.execute(f"SELECT count(*) FROM {table}").fetchone(), (1,)
+            )
+        self.assert_clean()
+
+    def test_writer_does_not_block_other_cancellations_or_late_cancel_fencing(self):
+        self.insert(2)
+        row, job = self.fixture()
+        other, active = self.fixture(running=True)
+        jobs = {1: (row, job), 2: (other, active)}
+        with self.other:
+            self.other.execute(
+                "UPDATE jobs SET status='failed',error='job_cancelled' WHERE id=2"
+            )
+        self.other.execute("BEGIN IMMEDIATE")
+        with self.assertRaises(sqlite3.OperationalError):
+            worker.reap(self.db, jobs)
+        self.assertEqual(active.process.poll(), -signal.SIGKILL)
+        self.assert_held(row, job)
+        self.assert_held(other, active)
+        with self.other:
+            self.other.execute(
+                "UPDATE jobs SET status='failed',error='job_cancelled' WHERE id=1"
+            )
+        worker.reap(self.db, jobs)
+        self.assertEqual(self.rows(), [("failed", 1, "job_cancelled")] * 2)
+        self.assertIsNone(self.db.execute("SELECT * FROM backtest_reviews").fetchone())
+        self.assert_clean()
+
+    def test_exclusive_lock_does_not_postpone_deadline_or_turn_timeout_into_engine_failure(
+        self,
+    ):
+        row, job = self.fixture(running=True)
+        job.deadline = 0
+        jobs = {1: (row, job)}
+        self.other.execute("BEGIN EXCLUSIVE")
+        with self.assertRaises(sqlite3.OperationalError):
+            worker.reap(self.db, jobs)
+        self.assertEqual(job.process.poll(), -signal.SIGKILL)
+        self.assert_held(row, job)
+        self.other.rollback()
+        worker.reap(self.db, jobs)
+        self.assertEqual(self.rows(), [("timed_out", 1, "job_timeout")])
+        self.assert_clean()
+
+    def test_recover_cleans_only_matching_post_commit_artifacts(self):
+        with self.db:
+            self.db.execute("UPDATE jobs SET status='succeeded',attempt=1,summary='{}'")
+        guard = worker.guard_path(self.directory, 1)
+        current = self.directory / "run-1-1-orphan"
+        other = self.directory / "run-1-2-unrelated"
+        current.mkdir()
+        other.mkdir()
+        with worker.open_guard(guard, create=True) as owner:
+            fcntl.flock(owner, fcntl.LOCK_EX)
+            worker.recover(self.db, self.directory)
+            self.assertTrue(current.is_dir())
+        worker.recover(self.db, self.directory)
+        self.assertTrue(other.is_dir())
+        self.assertFalse(guard.exists())
+        self.assertFalse(current.exists())
+        self.assertEqual(self.rows(), [("succeeded", 1, None)])
+
+    def test_launch_failed_is_retried_as_a_commit_only(self):
+        handlers = {}
+
+        def fail_launch(*args):
+            self.other.execute("BEGIN IMMEDIATE")
+            raise OSError("synthetic failure")
+
+        ticks = 0
+
+        def next_tick(*args):
+            nonlocal ticks
+            ticks += 1
+            self.assertLess(ticks, 5)
+            if ticks == 2:
+                handlers[signal.SIGTERM]()
+                self.other.rollback()
+
+        with (
+            patch.object(worker.signal, "signal", side_effect=handlers.__setitem__),
+            patch.object(worker, "launch", side_effect=fail_launch) as launch,
+            patch.object(worker.time, "sleep", side_effect=next_tick),
+            patch.object(worker, "open_queue", return_value=self.other_connection()),
+        ):
+            worker.run_worker(self.root, 1, 30, 128)
+        launch.assert_called_once()
+        self.assertEqual(self.rows(), [("failed", 1, "launch_failed")])
+        self.assert_clean()
+
+    def other_connection(self):
+        db = worker.open_queue(self.directory)
+        db.execute("PRAGMA busy_timeout=0")
+        return db
+
+    def test_permanent_error_is_not_retried_based_on_its_message(self):
+        with (
+            patch.object(worker.signal, "signal"),
+            patch.object(
+                worker,
+                "claim",
+                side_effect=sqlite3.OperationalError("database is locked"),
+            ) as claim,
+            patch.object(
+                worker.time, "sleep", side_effect=AssertionError("unexpected retry")
+            ),
+            self.assertRaisesRegex(sqlite3.OperationalError, "locked"),
+        ):
+            worker.run_worker(self.root, 1, 30, 128)
+        claim.assert_called_once()
+
+    def test_pinned_snapshot_retries_only_in_a_supervised_engine(self):
+        from fertile_finance.runtime.strategy_backtest_job import (
+            ResearchError,
+            _pinned_bytes,
+        )
+
+        queue = self.directory / "jobs.sqlite3"
+        digest = "a" * 64
+        with self.db:
+            self.db.execute(
+                "INSERT INTO strategy_backtest_snapshots VALUES (?,?)",
+                (digest, b"pinned"),
+            )
+        self.other.execute("BEGIN EXCLUSIVE")
+        connect = sqlite3.connect
+        reads = []
+
+        def read(*args, **kwargs):
+            if len(reads) == 2:
+                self.other.rollback()
+            db = connect(*args, **(kwargs | {"timeout": 0}))
+            reads.append(db)
+            return db
+
+        with (
+            patch.object(sqlite3, "connect", side_effect=read),
+            patch.dict(os.environ, {"FINANCE_WORKER_PID": ""}),
+        ):
+            with self.assertRaises(ResearchError) as ctx:
+                _pinned_bytes(digest, None, queue)
+            self.assertEqual(ctx.exception.code, "strategy_snapshot_missing")
+            self.assertEqual(len(reads), 1)
+            os.environ["FINANCE_WORKER_PID"] = str(os.getppid())
+            self.assertEqual(_pinned_bytes(digest, None, queue), b"pinned")
+        self.assertEqual(len(reads), 3)
+        for db in reads:
+            with self.assertRaises(sqlite3.ProgrammingError):
+                db.execute("SELECT 1")
+
+    def start_worker(self, *, isolated=False):
+        package = self.root / "engine" / "fertile_finance"
+        package.mkdir(parents=True, exist_ok=True)
+        (package / "__init__.py").touch()
+        (package / "backtest_job.py").write_text(ENGINE)
+        self.gate = self.directory / "fixture-gate"
+        self.audit = self.directory / "fixture-executions.jsonl"
+        self.log = self.root / "worker.log"
+        with self.log.open("w") as log:
+            process = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-B",
+                    "-c",
+                    "from pathlib import Path; import sys; from fertile_finance.runtime import worker; "
+                    "root = Path(sys.argv[1]); worker.REPO = root / 'engine'; "
+                    "worker.run_worker(root, 2, 30, 128, lease_seconds=1, isolated=sys.argv[2]=='True')",
+                    str(self.root),
+                    str(isolated),
+                ],
+                env={
+                    "PYTHONPATH": str(worker.REPO / "python"),
+                    "PYTHONDONTWRITEBYTECODE": "1",
+                },
+                stdout=log,
+                stderr=subprocess.STDOUT,
+            )
+
+        def stop():
+            self.other.rollback()
+            self.gate.touch()
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+
+        self.addCleanup(stop)
+        return process
+
+    def wait(self, check, timeout=3):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if check():
+                return
+            time.sleep(0.02)
+        self.fail(self.log.read_text())
+
+    def engines(self):
+        if not self.audit.exists():
+            return []
+        return [
+            json.loads(line)[2] for line in self.audit.read_text().splitlines() if line
+        ]
+
+    def test_busy_startup_can_stop_without_claiming(self):
+        self.other.execute("BEGIN EXCLUSIVE")
+        process = self.start_worker()
+        self.wait(lambda: "queue busy" in self.log.read_text())
+        process.terminate()
+        self.assertEqual(process.wait(timeout=3), 0)
+        self.other.rollback()
+        self.assertEqual(self.rows(), [("queued", 0, None)])
+        self.assert_clean()
+
+    def check_stop_during_claim(self, boundary, *, isolated=False):
+        db = self.other_connection()
+        handlers = {}
+        reached = False
+
+        def stop_on_statement(sql):
+            nonlocal reached
+            if not reached and sql.startswith(boundary):
+                handlers[signal.SIGTERM]()
+                reached = True
+
+        db.set_trace_callback(stop_on_statement)
+        with (
+            patch.object(worker.signal, "signal", side_effect=handlers.__setitem__),
+            patch.object(worker, "open_queue", return_value=db),
+            patch.object(worker, "launch", side_effect=AssertionError("late launch")),
+            patch.object(
+                worker.time, "sleep", side_effect=lambda _: self.assertTrue(reached)
+            ),
+        ):
+            worker.run_worker(self.root, 1, 30, 128, isolated=isolated)
+        self.assertTrue(reached)
+        self.assertEqual(self.db.execute("SELECT * FROM job_leases").fetchall(), [])
+
+    def test_shutdown_while_acquiring_the_queue_does_not_start_an_engine(self):
+        self.check_stop_during_claim("BEGIN IMMEDIATE")
+        self.assertEqual(self.rows(), [("queued", 0, None)])
+
+    def test_shutdown_before_claim_commit_does_not_consume_an_attempt(self):
+        self.check_stop_during_claim("INSERT INTO job_leases")
+        self.assertEqual(self.rows(), [("queued", 0, None)])
+
+    def test_isolated_shutdown_during_commit_settles_the_claim_without_launch(self):
+        self.check_stop_during_claim("COMMIT", isolated=True)
+        self.assertEqual(self.rows(), [("failed", 1, "worker_stopped")])
+        self.assert_clean()
+
+    def test_claim_defers_without_leaving_a_guard_or_counting_an_attempt(self):
+        self.other.execute("BEGIN IMMEDIATE")
+        process = self.start_worker()
+        self.wait(lambda: "queue busy" in self.log.read_text())
+        self.assertIn("finance-backtest-worker ready", self.log.read_text())
+        self.assertEqual(self.rows(), [("queued", 0, None)])
+        self.assert_clean()
+        self.other.rollback()
+        self.wait(lambda: len(self.engines()) == 1)
+        self.gate.touch()
+        process.terminate()
+        self.assertEqual(process.wait(timeout=5), 0)
+        self.assertEqual(self.rows(), [("succeeded", 1, None)])
+        self.assert_clean()
+
+    def test_busy_claim_commit_releases_the_guard_without_consuming_an_attempt(self):
+        self.db.execute("PRAGMA busy_timeout=0")
+        self.other.execute("BEGIN")
+        self.other.execute("SELECT * FROM jobs").fetchall()
+        with self.assertRaises(sqlite3.OperationalError) as ctx:
+            worker.claim(self.db, self.directory, 1)
+        self.assertEqual(ctx.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
+        self.assertFalse(self.db.in_transaction)
+        self.assertEqual(self.rows(), [("queued", 0, None)])
+        self.assertEqual(self.db.execute("SELECT * FROM job_leases").fetchall(), [])
+        # The rolled-back transaction no longer serializes other claimants.
+        # They must be able to lock and reuse the very same inode.
+        with worker.open_guard(worker.guard_path(self.directory, 1)) as guard:
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.other.rollback()
+            self.assertIsNone(worker.claim(self.other, self.directory, 1))
+            inode = os.fstat(guard.fileno()).st_ino
+        row = worker.claim(self.other, self.directory, 1)
+        if row is None:
+            self.fail("the rolled-back claim must remain available")
+        with row.guard:
+            self.assertEqual(os.fstat(row.guard.fileno()).st_ino, inode)
+            self.assertEqual(row.attempt, 1)
+            self.assertTrue(
+                worker.finish(self.other, row, "failed", error="job_timeout")
+            )
+        self.assert_clean()
+
+    def test_recovery_and_claim_wait_for_writer_without_consuming_an_attempt(self):
+        with self.db:
+            self.db.execute("UPDATE jobs SET status='running',attempt=1")
+        self.insert(2)
+        self.other.execute("BEGIN IMMEDIATE")
+        process = self.start_worker()
+        self.wait(lambda: "queue busy" in self.log.read_text())
+        self.assertEqual(self.engines(), [])
+        self.assertEqual(self.rows(), [("running", 1, None), ("queued", 0, None)])
+        self.other.rollback()
+        self.wait(lambda: len(self.engines()) == 2)
+        self.gate.touch()
+        process.terminate()
+        self.assertEqual(process.wait(timeout=5), 0)
+        self.assertEqual(self.rows(), [("succeeded", 2, None), ("succeeded", 1, None)])
+        self.assert_clean()
+
+    def test_busy_renewal_and_normal_shutdown_preserve_both_attempts(self):
+        self.insert(2)
+        self.insert(3)
+        process = self.start_worker()
+        self.wait(lambda: len(self.engines()) == 2)
+        self.other.execute("BEGIN IMMEDIATE")
+        self.wait(lambda: "queue busy" in self.log.read_text())
+        self.assertIsNone(process.poll())
+        self.assertTrue(all(Path(f"/proc/{pid}").exists() for pid in self.engines()))
+        process.terminate()
+        self.gate.touch()
+        self.wait(
+            lambda: all(not Path(f"/proc/{pid}").exists() for pid in self.engines())
+        )
+        self.assertEqual(len(list(self.directory.glob("run-*"))), 2)
+        self.other.rollback()
+        self.assertEqual(process.wait(timeout=5), 0)
+        self.assertEqual(
+            self.rows(), [("succeeded", 1, None)] * 2 + [("queued", 0, None)]
+        )
+        self.assertEqual(len(self.engines()), 2)
+        self.assert_clean()
+
+    def test_isolated_stop_kills_active_engine_before_exclusive_lock_is_released(self):
+        process = self.start_worker(isolated=True)
+        self.wait(lambda: len(self.engines()) == 1)
+        engine = self.engines()[0]
+        self.other.execute("BEGIN EXCLUSIVE")
+        self.wait(lambda: "queue busy" in self.log.read_text())
+        process.terminate()
+        self.wait(lambda: not Path(f"/proc/{engine}").exists())
+        self.other.rollback()
+        self.assertEqual(process.wait(timeout=5), 0)
+        self.assertEqual(self.rows(), [("failed", 1, "worker_stopped")])
+        self.assert_clean()
+
+    def test_worker_kill_before_publish_recovers_once_after_lock_release(self):
+        process = self.start_worker()
+        self.wait(lambda: len(self.engines()) == 1)
+        self.other.execute("BEGIN IMMEDIATE")
+        self.gate.touch()
+        self.wait(lambda: "queue busy" in self.log.read_text())
+        self.wait(lambda: not Path(f"/proc/{self.engines()[0]}").exists())
+        process.kill()
+        process.wait(timeout=5)
+        with self.other:
+            self.other.execute("UPDATE job_leases SET expires_at_ms=0")
+        follower = self.start_worker()
+        self.wait(lambda: self.rows() == [("succeeded", 2, None)])
+        follower.terminate()
+        self.assertEqual(follower.wait(timeout=5), 0)
+        self.assertEqual(len(self.engines()), 2)
+        self.assert_clean()

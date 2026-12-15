@@ -1,7 +1,7 @@
 """Lease queued jobs across local workers and fence result commits by attempt."""
 
 import argparse
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 import fcntl
@@ -21,6 +21,7 @@ import time
 from typing import BinaryIO
 
 from .backtest_job import STRATEGY_JOB_ERRORS, die_with_parent
+from .backtest_queue import POLL_SECONDS, queue_busy
 from .backtest_review import REVIEW_SCHEMA
 
 REPO = Path(__file__).resolve().parents[3]
@@ -33,10 +34,10 @@ _EXECUTION_ARTIFACT = re.compile(
 )
 
 
-def open_queue(directory: Path):
+def open_queue(directory: Path, *, timeout: float = 5):
     directory.mkdir(exist_ok=True)
     db = sqlite3.connect(
-        directory / "jobs.sqlite3", timeout=5, isolation_level="IMMEDIATE"
+        directory / "jobs.sqlite3", timeout=timeout, isolation_level="IMMEDIATE"
     )
     try:
         db.execute("PRAGMA foreign_keys=ON")
@@ -88,8 +89,8 @@ def recovery_candidates(db, directory):
             (now, CANCELLED_ERROR),
         )
     }
-    # Older cancelled jobs may have left execution files without a lease.
-    # Discover them from the files so recovery never scans cancelled history.
+    # A worker can die between the terminal commit and filesystem cleanup.
+    # Discover candidates from the files without scanning terminal history.
     artifact_jobs = {}
     with os.scandir(directory) as entries:
         for entry in entries:
@@ -108,9 +109,9 @@ def recovery_candidates(db, directory):
         placeholders = ",".join("?" for _ in ids)
         for job_id, attempt in db.execute(
             f"""SELECT id,attempt FROM jobs LEFT JOIN job_leases ON job_id=id
-                WHERE id IN ({placeholders}) AND status='failed' AND error=?
-                AND job_id IS NULL""",
-            (*ids, CANCELLED_ERROR),
+                WHERE id IN ({placeholders}) AND job_id IS NULL
+                AND status NOT IN ('queued','running')""",
+            ids,
         ):
             attempts = artifact_jobs[job_id]
             if None in attempts or attempt in attempts:
@@ -151,7 +152,8 @@ def recover(db, directory):
         for job_id in sorted(candidates):
             row = db.execute(
                 """SELECT attempt, status FROM jobs LEFT JOIN job_leases ON job_id=id
-                   WHERE id=?1 AND (status='running' OR (status='failed' AND error=?2))
+                   WHERE id=?1 AND (status='running' OR (status='failed' AND error=?2)
+                         OR (job_id IS NULL AND status NOT IN ('queued','running')))
                      AND (expires_at_ms IS NULL OR expires_at_ms<=?3)""",
                 (job_id, CANCELLED_ERROR, now),
             ).fetchone()
@@ -191,7 +193,7 @@ class Claim:
     guard: BinaryIO
 
 
-def claim(db, directory, lease_seconds):
+def claim(db, directory, lease_seconds, *, stop_requested=None):
     if (
         db.execute("SELECT 1 FROM jobs WHERE status='queued' LIMIT 1").fetchone()
         is None
@@ -201,6 +203,8 @@ def claim(db, directory, lease_seconds):
     try:
         with db:
             db.execute("BEGIN IMMEDIATE")
+            if stop_requested is not None and stop_requested():
+                return None
             with closing(
                 db.execute("SELECT id FROM jobs WHERE status='queued' ORDER BY id")
             ) as queued:
@@ -228,7 +232,13 @@ def claim(db, directory, lease_seconds):
                    ON CONFLICT(job_id) DO UPDATE SET expires_at_ms=excluded.expires_at_ms""",
                 (job_id, clock_ms() + lease_seconds * 1_000),
             )
+            if stop_requested is not None and stop_requested():
+                db.rollback()
+                guard.close()
+                return None
     except BaseException:
+        # Do not unlink on rollback. The transaction no longer serializes
+        # claimants and another worker may already have opened this inode.
         if guard is not None:
             guard.close()
         raise
@@ -326,7 +336,7 @@ def cancelled(db, claim):
     )
 
 
-def finish(db, claim, status, summary=None, error=None, *, review=None):
+def finish(db, claim, status, summary=None, error=None, *, review=None, scratch=None):
     if claim.guard.closed:
         return False
     with db:
@@ -343,7 +353,12 @@ def finish(db, claim, status, summary=None, error=None, *, review=None):
             write_review(db, claim.job_id, review)
         if update.rowcount or was_cancelled:
             db.execute("DELETE FROM job_leases WHERE job_id=?", (claim.job_id,))
-            Path(claim.guard.name).unlink(missing_ok=True)
+    # COMMIT itself can be busy even when all writes ran successfully.
+    # Keep the locked inode discoverable until both commit and cleanup finish.
+    if scratch is not None:
+        scratch.cleanup()
+    if update.rowcount or was_cancelled:
+        Path(claim.guard.name).unlink(missing_ok=True)
     outcome = (
         status if update.rowcount else ("cancelled" if was_cancelled else "lease_lost")
     )
@@ -459,31 +474,78 @@ def cancelled_attempts(db, jobs):
     )
 
 
-def reap(db, jobs):
+@dataclass
+class _Pending:
+    """An engine is no longer running. Only its fenced publication can retry."""
+
+    status: str
+    summary: str | None = None
+    error: str | None = None
+    review: dict | None = None
+    scratch: tempfile.TemporaryDirectory | None = None
+
+
+def reap(db, jobs, *, stop=False):
     if not jobs:
         return
-    # Keep the indexed point lookup for the default single job. A later
-    # cancellation still wins the conditional update in finish().
-    cancellations = cancelled_attempts(db, jobs) if len(jobs) > 1 else None
-    for job_id, (row, job) in list(jobs.items()):
+    # Even an exclusive database lock must not delay a local deadline or an
+    # isolated shutdown. Recheck cancellations on the next readable snapshot.
+    blocked = None
+    cancellations = None
+    single_cancelled = False
+    try:
+        if len(jobs) == 1:
+            single_cancelled = cancelled(db, next(iter(jobs.values()))[0])
+        else:
+            cancellations = cancelled_attempts(db, jobs)
+    except sqlite3.OperationalError as exc:
+        if not queue_busy(exc):
+            raise
+        blocked = exc
+
+    # Poll every engine before trying the first write. A busy first result
+    # must never hide the cancellation or deadline of a later process.
+    ready = []
+    for job_id, (row, job) in jobs.items():
+        if isinstance(job, _Pending):
+            ready.append((row, job, None))
+            continue
         was_cancelled = (
-            cancelled(db, row)
+            single_cancelled
             if cancellations is None
             else (job_id, row.attempt) in cancellations
         )
         code = job.process.poll()
-        if not was_cancelled and code is None and time.monotonic() < job.deadline:
-            continue
-        del jobs[job_id]
-        with row.guard:
-            review = None
-            if was_cancelled:
-                kill_job(job.process)
-                status, summary, error = "failed", None, CANCELLED_ERROR
-            else:
-                status, summary, error, review = job_result(job, code)
-            job.scratch.cleanup()
-            finish(db, row, status, summary, error, review=review)
+        if was_cancelled or (stop and code is None):
+            kill_job(job.process)
+            error = CANCELLED_ERROR if was_cancelled else "worker_stopped"
+            job = _Pending("failed", error=error, scratch=job.scratch)
+            jobs[job_id] = (row, job)
+        elif code is None:
+            if time.monotonic() < job.deadline:
+                continue
+            job = _Pending(*job_result(job, code), scratch=job.scratch)
+            jobs[job_id] = (row, job)
+        ready.append((row, job, code))
+
+    if blocked is not None:
+        raise blocked
+    for row, job, code in ready:
+        if not isinstance(job, _Pending):
+            # Parse large result files one at a time, once per attempt.
+            job = _Pending(*job_result(job, code), scratch=job.scratch)
+            jobs[row.job_id] = (row, job)
+        finish(
+            db,
+            row,
+            job.status,
+            job.summary,
+            job.error,
+            review=job.review,
+            scratch=job.scratch,
+        )
+        del jobs[row.job_id]
+        row.guard.close()
 
 
 def summary_time(value: str) -> tuple[datetime, int]:
@@ -596,8 +658,8 @@ def run_worker(
     directory = root / "finance-state/backtests"
     (root / "finance-state").mkdir(exist_ok=True)
     directory.mkdir(exist_ok=True)
-    with worker_lock(directory), closing(open_queue(directory)) as db:
-        recover(db, directory)
+    with worker_lock(directory), ExitStack() as stack:
+        db = None
         jobs = {}
         stopping = False
 
@@ -607,56 +669,92 @@ def run_worker(
 
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)
-        print("finance-backtest-worker ready", flush=True)
         heartbeat_interval = lease_seconds / 3
         recovery_interval = min(1, heartbeat_interval)
         next_heartbeat = time.monotonic() + heartbeat_interval
-        next_recovery = time.monotonic() + recovery_interval
+        next_recovery = 0
+        busy = False
         try:
-            while not stopping or (jobs and not isolated):
-                if time.monotonic() >= next_heartbeat:
-                    if jobs:
-                        lost = renew(
-                            db, (row for row, _ in jobs.values()), lease_seconds
+            while not stopping or jobs:
+                try:
+                    if db is None:
+                        # Bound each SQLite wait well below one polling interval.
+                        db = stack.enter_context(
+                            closing(open_queue(directory, timeout=0.025))
                         )
-                        for job_id in lost:
-                            row, job = jobs.pop(job_id)
-                            with row.guard:
+                    reap(db, jobs, stop=isolated and stopping)
+                    if time.monotonic() >= next_heartbeat:
+                        if jobs:
+                            lost = renew(
+                                db, (row for row, _ in jobs.values()), lease_seconds
+                            )
+                            for job_id in lost:
+                                row, job = jobs[job_id]
                                 kill_job(job.process)
-                                job.scratch.cleanup()
-                                if cancelled(db, row):
-                                    finish(db, row, "failed", error=CANCELLED_ERROR)
-                                else:
-                                    print(f"job={job_id} lease_lost", flush=True)
-                    next_heartbeat = time.monotonic() + heartbeat_interval
-                reap(db, jobs)
-                if not stopping and time.monotonic() >= next_recovery:
-                    recover(db, directory)
-                    next_recovery = time.monotonic() + recovery_interval
-                while not stopping and len(jobs) < concurrency:
-                    row = claim(db, directory, lease_seconds)
-                    if row is None:
-                        break
-                    try:
-                        job = launch(directory, row, timeout, memory_mb)
-                    except (OSError, subprocess.SubprocessError) as exc:
-                        print(f"job launch failed: {exc}", file=sys.stderr)
-                        with row.guard:
-                            finish(db, row, "failed", error="launch_failed")
-                    else:
-                        jobs[row.job_id] = (row, job)
-                        print(
-                            f"job={row.job_id} attempt={row.attempt} running pid={job.process.pid}",
-                            flush=True,
+                                # finish checks the attempt and lease again and
+                                # releases a cancelled lease in the same transaction.
+                                jobs[job_id] = (
+                                    row,
+                                    _Pending(
+                                        "failed",
+                                        error="lease_lost",
+                                        scratch=job.scratch,
+                                    ),
+                                )
+                        next_heartbeat = time.monotonic() + heartbeat_interval
+                    if not stopping and time.monotonic() >= next_recovery:
+                        recover(db, directory)
+                        if not next_recovery:
+                            print("finance-backtest-worker ready", flush=True)
+                        next_recovery = time.monotonic() + recovery_interval
+                    while not stopping and len(jobs) < concurrency:
+                        row = claim(
+                            db,
+                            directory,
+                            lease_seconds,
+                            stop_requested=lambda: stopping,
                         )
-                time.sleep(0.1)
+                        if row is None:
+                            break
+                        if stopping and isolated:
+                            # A signal can also arrive while COMMIT is in flight.
+                            jobs[row.job_id] = (
+                                row,
+                                _Pending("failed", error="worker_stopped"),
+                            )
+                            break
+                        try:
+                            job = launch(directory, row, timeout, memory_mb)
+                        except (OSError, subprocess.SubprocessError) as exc:
+                            print(f"job launch failed: {exc}", file=sys.stderr)
+                            jobs[row.job_id] = (
+                                row,
+                                _Pending("failed", error="launch_failed"),
+                            )
+                        else:
+                            jobs[row.job_id] = (row, job)
+                            print(
+                                f"job={row.job_id} attempt={row.attempt} running pid={job.process.pid}",
+                                flush=True,
+                            )
+                except sqlite3.OperationalError as exc:
+                    if not queue_busy(exc):
+                        raise
+                    if not busy:
+                        print(
+                            "backtest queue busy, retrying", file=sys.stderr, flush=True
+                        )
+                    busy = True
+                else:
+                    busy = False
+                time.sleep(POLL_SECONDS)
         finally:
             for row, job in jobs.values():
                 with row.guard:
-                    kill_job(job.process)
-                    job.scratch.cleanup()
-                    if isolated and stopping:
-                        finish(db, row, "failed", error="worker_stopped")
+                    if not isinstance(job, _Pending):
+                        kill_job(job.process)
+                    if job.scratch is not None:
+                        job.scratch.cleanup()
 
 
 def main():
