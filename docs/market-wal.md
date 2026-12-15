@@ -92,6 +92,8 @@ WAL 当前保留所有已封段文件。未来自动清理需要对同一 `sourc
 
 投影以 F1 流分区、epoch 和 seq 去重。同一秒或纳秒的不同 seq 分开保留，重复投递保留首次接收数据。位置相同却内容冲突、修订目标缺失、类型不符或修订号未递增时，该产品投影报错，游标停在上一成功批次。原事件与有效修订各自保留。完全重复的批次也推进 WAL 游标。
 
+投影器对每条投递只调用一次 `Event.to_dict()`，将已校验的事件转换为字典。去重时浅拷贝顶层字段，从副本移除 `receive_ts` 后按键排序计算摘要。首次接纳时用原字典生成与 `Event.to_json()` 字节相同的 `event_json`，保留接收时钟、字段顺序和十进制文本。重投只核对摘要，不再次生成正文。各投递独立转换，不跨批次缓存。
+
 Parquet schema 版本 `finance.market_projection.version=1`。文件含 WAL 位置、F1 产品、流、标的、种类、epoch、seq、revision、三个时钟、修订目标以及 `event_json`。位置、序号和时钟列为精确 `uint64`，行情价格与数量保存在 `event_json` 的原始十进制字符串中。读取端用 `projected_partitions(data_root, source, product)` 按 SQLite 已提交的范围枚举 Parquet。用 `read_latest_event(data_root, source, product, channel, instrument_id, epoch, seq)` 读取某原始位置的原事件或最新更正信封。需要重建时先停止该产品投影，保留旧投影供核对，在隔离根从已恢复的 WAL 重新投影。
 
 投影器在 SQLite v1 追加分区目录、按分区和行情时间索引的位置表，以及专用索引水位。新批次的三者与原投影游标在同一事务提交。升级既有产品时，投影器持产品锁，按已提交的 Parquet 分区逐批回填并提交水位。进程重启或切回旧版后再升级，回填从该水位继续。回填期间，按分区查询报告已完成索引的前缀。读取记录时按定位结果打开涉及的 WAL 段，每段内依次核对记录。[分区查询契约](api.md#首批读契约)
