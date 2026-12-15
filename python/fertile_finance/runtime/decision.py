@@ -42,6 +42,51 @@ class _Checkpoint:
     prefix_sha256: str
 
 
+@dataclass(slots=True)
+class _ReplayFile:
+    path: Path
+    fd: int
+    previous: os.stat_result
+    recheck_prefix: bool = False
+
+    def check(self, offset: int) -> None:
+        info = self.path.stat()
+        if not os.path.samestat(self.previous, info) or info.st_size < offset:
+            raise DecisionError("replay was replaced or truncated")
+        if info.st_size <= self.previous.st_size and (
+            info.st_mtime_ns != self.previous.st_mtime_ns
+            or info.st_ctime_ns != self.previous.st_ctime_ns
+        ):
+            # An ordinary append grows the file. A same-size modification can
+            # also be a harmless metadata update, so compare the prefix first.
+            self.recheck_prefix = True
+        self.previous = info
+
+    def verify(self, checkpoint: _Checkpoint, raw: bytes) -> None:
+        # Buffered readline can already hold later frames. Read exactly this
+        # frame again without moving the reader, even after a normal append.
+        actual = os.pread(self.fd, len(raw), checkpoint.offset - len(raw))
+        self.check(checkpoint.offset)
+        if actual != raw:
+            raise DecisionError("replay frame changed before commit")
+        if not self.recheck_prefix:
+            return
+        digest = sha256()
+        offset = 0
+        while offset < checkpoint.offset:
+            chunk = os.pread(
+                self.fd, min(_MAX_FRAME_BYTES, checkpoint.offset - offset), offset
+            )
+            if not chunk:
+                raise DecisionError("replay was replaced or truncated")
+            digest.update(chunk)
+            offset += len(chunk)
+        self.recheck_prefix = False
+        self.check(checkpoint.offset)
+        if self.recheck_prefix or digest.hexdigest() != checkpoint.prefix_sha256:
+            raise DecisionError("replay prefix changed before commit")
+
+
 def _open_store(connection: sqlite3.Connection, replay) -> _Checkpoint:
     connection.execute("""
         CREATE TABLE IF NOT EXISTS decision_checkpoint (
@@ -75,6 +120,9 @@ def _commit(
     checkpoint: _Checkpoint,
     frame,
     decision,
+    *,
+    source: _ReplayFile,
+    raw: bytes,
 ) -> None:
     with connection:
         updated = connection.execute(
@@ -104,6 +152,9 @@ def _commit(
         )
         if isinstance(replay, _SmaReplay):
             replay.certify(connection, checkpoint)
+        # Evaluation and SQLite writes can both block. Fail inside the
+        # transaction so no target from a displaced frame becomes visible.
+        source.verify(checkpoint, raw)
 
 
 def _replay_error_path(error: ProtocolError) -> str:
@@ -144,12 +195,6 @@ def _decode(
             f"{event.kind} at byte {offset} requires a reviewed replay baseline"
         )
     return event
-
-
-def _check_replay(path: Path, opened: os.stat_result, offset: int) -> None:
-    current = path.stat()
-    if not os.path.samestat(opened, current) or current.st_size < offset:
-        raise DecisionError("replay was replaced or truncated")
 
 
 class _SmaReplay:
@@ -303,6 +348,7 @@ def _consume(
         opened = os.fstat(replay.fileno())
         if not stat.S_ISREG(opened.st_mode):
             raise DecisionError("replay must be a regular file")
+        source = _ReplayFile(replay_path, replay.fileno(), opened)
         database.parent.parent.mkdir(exist_ok=True)
         database.parent.mkdir(exist_ok=True)
         with closing(sqlite3.connect(database)) as connection:
@@ -310,7 +356,7 @@ def _consume(
             digest = sha256()
             while not stopped():
                 start = replay.tell()
-                _check_replay(replay_path, opened, start)
+                source.check(start)
                 raw = replay.readline(_MAX_FRAME_BYTES + 1)
                 if len(raw) > _MAX_FRAME_BYTES:
                     raise DecisionError(
@@ -346,11 +392,11 @@ def _consume(
                     and consumed.offset > checkpoint.offset
                 ):
                     while not stopped() and available > time.time_ns():
-                        _check_replay(replay_path, opened, consumed.offset)
+                        source.check(consumed.offset)
                         time.sleep(_POLL_SECONDS)
                     if stopped():
                         return
-                    _check_replay(replay_path, opened, consumed.offset)
+                    source.check(consumed.offset)
                 try:
                     decision = adapter.evaluate(frame, start)
                 except InterruptedError:
@@ -360,13 +406,23 @@ def _consume(
                 if stopped():
                     return
                 if consumed.offset > checkpoint.offset:
-                    _commit(connection, adapter, checkpoint, consumed, frame, decision)
+                    _commit(
+                        connection,
+                        adapter,
+                        checkpoint,
+                        consumed,
+                        frame,
+                        decision,
+                        source=source,
+                        raw=raw,
+                    )
                     checkpoint = consumed
                 elif consumed == checkpoint and isinstance(adapter, _SmaReplay):
                     # A legacy store can be certified only after rebuilding
                     # its complete committed prefix and checking its digest.
                     with connection:
                         adapter.certify(connection, checkpoint)
+                        source.verify(checkpoint, raw)
 
 
 def main() -> int:
