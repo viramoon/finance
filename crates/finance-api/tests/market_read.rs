@@ -320,6 +320,83 @@ async fn projected_latest_checks_the_index_revision_position_and_version() {
 }
 
 #[tokio::test]
+async fn latest_rejects_other_wal_contents_at_the_same_committed_position() {
+    for (field, replacement) in [
+        ("/payload/price", "9999.00"),
+        ("/payload/price", "663.12"), // Scale is part of the F1 evidence.
+        ("/payload/quantity", "9"),
+        ("/payload/replacement/payload/price", "9998.00"),
+        ("/license", "fixture.other"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut access = policy(TRADES, true);
+        if field == "/license" {
+            // Both the WAL and the current policy agree, but the projection is older.
+            access.license = replacement.parse().unwrap();
+        }
+        let mut ingress = MarketIngress::open(root.path(), access).unwrap();
+        let correction = field.contains("/replacement/");
+        let indexes: &[usize] = if correction { &[0, 1, 2] } else { &[0] };
+        fixture::publish_with(&mut ingress, indexes, true, |index, event| {
+            if index == *indexes.last().unwrap() {
+                *event.pointer_mut(field).unwrap() = json!(replacement);
+            }
+        });
+        ingress.flush().unwrap();
+        let position = indexes.len() as u64;
+        let db = index_fixture(root.path(), &position.to_string());
+        let seq = "9007199254740992";
+        index_trade(&db, seq, if correction { "1" } else { "0" }, position);
+        let body = get(
+            &app(root.path()),
+            &format!("{LATEST}{seq}"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        )
+        .await;
+        assert_eq!(body["error"]["code"], "market_storage_error");
+        assert!(body.get("record").is_none());
+        assert!(!body.to_string().contains(replacement));
+    }
+}
+
+#[tokio::test]
+async fn latest_checks_correction_digest_and_permits_receipt_retries() {
+    let root = tempfile::tempdir().unwrap();
+    let mut ingress = MarketIngress::open(root.path(), policy(TRADES, true)).unwrap();
+    let events = fixture::publish_with(&mut ingress, &[0, 1, 2], true, |_, event| {
+        event["receive_ts"] = json!("1760001400000000001");
+    });
+    ingress.flush().unwrap();
+    let app = app(root.path());
+    // The original v1 tables predate market_partition_directory.
+    let db = index_fixture(root.path(), "3");
+    let target = "9007199254740992";
+    index_trade(&db, target, "1", 3);
+    index_trade(&db, "9007199254740993", "0", 2);
+    let corrected = format!("{LATEST}{target}");
+    let ordinary = format!("{LATEST}9007199254740993");
+    for (url, index) in [(&corrected, 2), (&ordinary, 1)] {
+        assert_eq!(
+            get(&app, url, StatusCode::OK).await["record"]["event"],
+            events[index]
+        );
+    }
+    for sql in [
+        "UPDATE seen SET fingerprint=zeroblob(32) WHERE seq='9007199254740994'",
+        "UPDATE seen SET fingerprint=zeroblob(31) WHERE seq='9007199254740994'",
+        "DELETE FROM seen WHERE seq='9007199254740994'",
+    ] {
+        db.execute(sql, []).unwrap();
+        let body = get(&app, &corrected, StatusCode::INTERNAL_SERVER_ERROR).await;
+        assert_eq!(body["error"]["code"], "market_storage_error");
+        assert!(body.get("record").is_none());
+        get(&app, &ordinary, StatusCode::OK).await;
+    }
+    db.execute_batch("DROP TABLE seen").unwrap();
+    get(&app, &ordinary, StatusCode::INTERNAL_SERVER_ERROR).await;
+}
+
+#[tokio::test]
 async fn projection_reads_reject_directory_and_file_symlinks() {
     let root = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();

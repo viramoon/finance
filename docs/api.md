@@ -162,6 +162,8 @@ WAL 的 `records[].event` 和投影的 `record.event` 保留原始 `schema_versi
 
 市场响应的 `access` 来自 F3 的落盘策略，含 `license`、`display_live`、`record_local`、`derive_non_display`、`backup_personal_drive`。事件另携带原 `license`。仅展示产品由生产者在内存处理，不进入这些查询和生成物。项目禁止再分发。参数不合法返回 `400 / market_query_invalid`。产品未登记或目标投影位置缺失返回 `404 / market_product_not_found` 或 `market_projection_not_found`。策略、索引或 WAL 损坏返回 `500 / market_storage_error`，响应省略本地路径和数据正文。
 
+`/market/projection/latest` 从同一份 SQLite v1 索引取得提交水位和最新位置，释放读事务后从 WAL 取一条记录。除核对当前许可、查询键、更正目标、种类和修订外，接口还按返回事件自身的通道、标的、epoch 和 seq 查找 `seen` 主键。更正信封使用自己的序号查摘要。摘要与 Python 投影器一致，去掉 `receive_ts` 后将所有对象按键排序，保留数组顺序、精确十进制文本和 UTF-8 字符，对紧凑 JSON 计算 SHA-256。重投仅改变接收时间时仍可读取。缺失、长度错误或不匹配的摘要返回 `500 / market_storage_error`，不返回事件正文。已有 SQLite v1 索引具备 `seen` 表即可核验，无需等待分区目录回填。
+
 分区记录的 `before` 是排除式上界，`through` 是包含式投影截点，续页使用同一 `through` 与上一页的 `next_before`。`next_before: null` 表示选定范围读完。`from_ns` 包含、`until_ns` 排除，使用精确 UTC 纳秒字符串。K 线及其更正按 K 线起始时点筛选，其他记录按交易所时钟或接收时钟筛选。`until_available_ns` 按 `first_available_ts` 提供独立的排除式上界，可供历史盘口查询应用当时已知的事件。F1 更正和流控制信封跟随记录返回，盘口快照位置是重建候选，消费者需检查后续重置和缺口。新索引尚未建立时查询返回 `404 / market_projection_not_found`。升级回填期间，两个接口的 `projected_through` 表示已完成分区索引的前缀。
 
 `/market/projection/latest` 和 `/market/watermarks` 读取投影时要求数据根位于 Git 工作树之外。投影路径包含符号链接或文件类型不符时返回 `500 / market_storage_error`，响应说明路径限制。[投影路径与发布约定](market-wal.md#parquet-与投影游标)

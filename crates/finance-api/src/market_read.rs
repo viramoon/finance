@@ -18,6 +18,7 @@ use finance_collector::{
 use finance_market_protocol::{Event, InstrumentId, MarketMessage, Message, Token, U64Text};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{io, path::Path, time::Duration};
 use utoipa::{IntoParams, ToSchema};
 
@@ -304,7 +305,7 @@ fn projection_miss() -> ApiError {
     )
 }
 
-fn projection_match(index: &Path, query: &ProjectionQuery) -> Result<ProjectionMatch, ApiError> {
+fn projection_index(index: &Path) -> Result<Connection, ApiError> {
     let conn = Connection::open_with_flags(
         index,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -312,6 +313,13 @@ fn projection_match(index: &Path, query: &ProjectionQuery) -> Result<ProjectionM
     .map_err(|_| storage_error())?;
     conn.busy_timeout(Duration::from_millis(250))
         .map_err(|_| storage_error())?;
+    Ok(conn)
+}
+
+fn projection_match(
+    conn: &Connection,
+    query: &ProjectionQuery,
+) -> Result<ProjectionMatch, ApiError> {
     let tx = conn.unchecked_transaction().map_err(|_| storage_error())?;
     let version: u32 = tx
         .query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -349,12 +357,49 @@ fn projection_match(index: &Path, query: &ProjectionQuery) -> Result<ProjectionM
         return Err(storage_error());
     }
     let revision = revision.parse().map_err(|_| storage_error())?;
+    // Keep the same index open, but release the read lock before the WAL read.
+    // The projector never updates a committed seen entry.
+    tx.commit().map_err(|_| storage_error())?;
     Ok(ProjectionMatch {
         through,
         position,
         revision,
         kind,
     })
+}
+
+fn projection_fingerprint(event: &Event) -> Result<[u8; 32], ApiError> {
+    // Match market_projector._fingerprint exactly. Transport retries may
+    // change receive_ts. Preserve decimal text, UTF-8 and array order.
+    let mut wire = serde_json::to_value(event).map_err(|_| storage_error())?;
+    wire.as_object_mut()
+        .and_then(|fields| fields.remove("receive_ts"))
+        .ok_or_else(storage_error)?;
+    wire.sort_all_objects();
+    let mut hash = Sha256::new();
+    serde_json::to_writer(&mut hash, &wire).map_err(|_| storage_error())?;
+    Ok(hash.finalize().into())
+}
+
+fn check_projection_fingerprint(index: &Connection, event: &Event) -> Result<(), ApiError> {
+    // A correction is registered under its own F1 identity, not its target's.
+    let expected: [u8; 32] = index
+        .query_row(
+            "SELECT fingerprint FROM seen
+             WHERE channel = ?1 AND instrument_id = ?2 AND epoch = ?3 AND seq = ?4",
+            params![
+                event.channel.as_str(),
+                event.instrument_id.as_str(),
+                event.epoch.get().to_string(),
+                event.seq.get().to_string()
+            ],
+            |row| row.get(0),
+        )
+        .map_err(|_| storage_error())?;
+    if projection_fingerprint(event)? != expected {
+        return Err(storage_error());
+    }
+    Ok(())
 }
 
 fn event_matches(query: &ProjectionQuery, matched: &ProjectionMatch, event: &Event) -> bool {
@@ -410,7 +455,8 @@ pub(crate) async fn projected(
         )
         .map_err(|error| projection_path_error(&error))?;
         let access = require_recording(root, &query.source, &query.product)?;
-        let matched = projection_match(index.as_deref().ok_or_else(projection_miss)?, &query)?;
+        let index = projection_index(index.as_deref().ok_or_else(projection_miss)?)?;
+        let matched = projection_match(&index, &query)?;
         let reader = open_wal(root, &access)?;
         if matched.through.get() > reader.durable_position() {
             return Err(storage_error());
@@ -425,6 +471,7 @@ pub(crate) async fn projected(
         if !event_matches(&query, &matched, &record.event) {
             return Err(storage_error());
         }
+        check_projection_fingerprint(&index, &record.event)?;
         Ok(ProjectedMarketEvent {
             as_of: Utc::now(),
             access,
@@ -566,6 +613,50 @@ pub(crate) async fn gaps(
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    #[test]
+    fn projection_fingerprints_match_python_wire_vectors() {
+        let v1: Value =
+            serde_json::from_str(include_str!("../../../protocol/v1/examples.json")).unwrap();
+        let v2: Value =
+            serde_json::from_str(include_str!("../../../protocol/v2/examples.json")).unwrap();
+        let mut v3: Value =
+            serde_json::from_str(include_str!("../../../protocol/v3/examples.json")).unwrap();
+        v3["events"][1]["cursor"] = json!("行情/東京\n🦀\u{2028}");
+        // Python market_projector._fingerprint covers precise decimal strings, nested
+        // book arrays, u64::MAX, nulls, booleans, omitted native_id and UTF-8.
+        for (raw, expected) in [
+            (
+                &v1["events"][8],
+                "3c5842784290cb5ed310f465f4f50731622f060766a641459fb637f0ce3317d3",
+            ),
+            (
+                &v1["events"][9],
+                "71b4f63f50c91f09aa3d107f13fdeb5cbc9c6d6e609d13a7fd04ed4063114668",
+            ),
+            (
+                &v1["events"][10],
+                "ed4abd34722419f74835c04bc365d437d61c1195e86b4845d63fb60459f9bf3a",
+            ),
+            (
+                &v2["events"][0],
+                "bd637b011aa18be4d62de5af6ce69e50513ba66afb8dce73c495b3b1bc0b4e26",
+            ),
+            (
+                &v3["events"][0],
+                "f12399f416cfcc596acb1e8cc58706de71d1198cd8ccb4842692802075fb9212",
+            ),
+            (
+                &v3["events"][1],
+                "f912d0b12228435723ba299ecfae209c06f07ef889d84aa8359c048af0671ab2",
+            ),
+        ] {
+            let event: Event = serde_json::from_value(raw.clone()).unwrap();
+            let digest = projection_fingerprint(&event)
+                .unwrap_or_else(|_| panic!("cannot fingerprint {}", event.seq.get()));
+            assert_eq!(digest.map(|byte| format!("{byte:02x}")).concat(), expected);
+        }
+    }
 
     #[test]
     fn projection_matches_separate_binance_context_observations() {

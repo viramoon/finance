@@ -385,7 +385,15 @@ class BundleSignalEvaluator:
 
     def limits(self, claims, prices, holdings, equity):
         equity = Fraction(equity)
-        uses = {key: prices[key[0]] for key in claims}
+        uses = {}
+        by_asset = defaultdict(dict)
+        by_sleeve = defaultdict(dict)
+        for key in claims:
+            instrument, recipe = key
+            price = prices[instrument]
+            uses[key] = price
+            by_asset[instrument][key] = price
+            by_sleeve[recipe][key] = price
         used_by_asset = defaultdict(Fraction)
         used_by_sleeve = defaultdict(Fraction)
         for (instrument, recipe), quantity in holdings.items():
@@ -399,17 +407,17 @@ class BundleSignalEvaluator:
                 uses,
             )
         ]
-        for instrument in sorted({key[0] for key in claims}):
+        for instrument in sorted(by_asset):
             limits.append(
                 Limit(
                     "portfolio_asset_limit",
                     max(
                         Fraction(), equity * self.asset_cap - used_by_asset[instrument]
                     ),
-                    {key: cost for key, cost in uses.items() if key[0] == instrument},
+                    by_asset[instrument],
                 )
             )
-        for recipe in sorted({key[1] for key in claims}):
+        for recipe in sorted(by_sleeve):
             sleeve = self.sleeves[recipe]
             limits.append(
                 Limit(
@@ -418,11 +426,11 @@ class BundleSignalEvaluator:
                         Fraction(),
                         equity * sleeve.maximum_gross - used_by_sleeve[recipe],
                     ),
-                    {key: cost for key, cost in uses.items() if key[1] == recipe},
+                    by_sleeve[recipe],
                 )
             )
             if self.margin or sleeve.maximum_asset < 1:
-                for key in (key for key in claims if key[1] == recipe):
+                for key in by_sleeve[recipe]:
                     limit = (
                         equity * sleeve.maximum_asset
                         - abs(holdings.get(key, 0)) * uses[key]

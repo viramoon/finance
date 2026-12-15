@@ -29,11 +29,21 @@ fn from_fixture<T: ProtocolJson>(value: &Value) -> T {
 }
 
 pub fn publish(ingress: &mut MarketIngress, indexes: &[usize], record_local: bool) -> Vec<Value> {
+    publish_with(ingress, indexes, record_local, |_, _| {})
+}
+
+pub fn publish_with(
+    ingress: &mut MarketIngress,
+    indexes: &[usize],
+    record_local: bool,
+    change: impl Fn(usize, &mut Value),
+) -> Vec<Value> {
     let examples: Value = serde_json::from_str(EXAMPLES).unwrap();
     indexes
         .iter()
         .map(|&index| {
-            let data = &examples["events"][index];
+            let mut data = examples["events"][index].clone();
+            change(index, &mut data);
             let instrument = examples["instruments"]
                 .as_array()
                 .unwrap()
@@ -50,7 +60,7 @@ pub fn publish(ingress: &mut MarketIngress, indexes: &[usize], record_local: boo
                 .unwrap();
             let outcome = ingress
                 .publish(
-                    from_fixture::<Event>(data),
+                    from_fixture::<Event>(&data),
                     &from_fixture::<Instrument>(instrument),
                     &from_fixture::<Capability>(capability),
                 )
@@ -60,7 +70,7 @@ pub fn publish(ingress: &mut MarketIngress, indexes: &[usize], record_local: boo
             } else {
                 assert_eq!(outcome, PublishResult::DisplayOnly);
             }
-            data.clone()
+            data
         })
         .collect()
 }
@@ -121,6 +131,14 @@ pub fn index_fixture(root: &Path, through: &str) -> Connection {
     index.execute_batch(
         "PRAGMA user_version = 1;
          CREATE TABLE checkpoint (singleton INTEGER PRIMARY KEY, projected_through TEXT NOT NULL);
+         CREATE TABLE seen (channel TEXT NOT NULL, instrument_id TEXT NOT NULL, epoch TEXT NOT NULL,
+         seq TEXT NOT NULL, fingerprint BLOB NOT NULL,
+         PRIMARY KEY (channel, instrument_id, epoch, seq)) WITHOUT ROWID;
+         -- Python market_projector._fingerprint for protocol/v1/examples.json events 0, 1, 2.
+         INSERT INTO seen VALUES
+         ('trades','SPY.ARCA','41','9007199254740992',x'8c89b41aa7be5d45c9525f560aeb6f5836e2ebc9e9a71af3f05b2ee75d2f8d6d'),
+         ('trades','SPY.ARCA','41','9007199254740993',x'9bc5a20e0d955089f303cb505150cc42c21853a3c0b200de6da8802b7575c678'),
+         ('trades','SPY.ARCA','41','9007199254740994',x'5ed00adf50d51602dfcc2a4bb400efe3cf5efce18f322ebb156c0f0394ea660f');
          CREATE TABLE latest (channel TEXT NOT NULL, instrument_id TEXT NOT NULL, epoch TEXT NOT NULL,
          seq TEXT NOT NULL, kind TEXT NOT NULL, revision TEXT NOT NULL, position TEXT NOT NULL,
          PRIMARY KEY (channel, instrument_id, epoch, seq)) WITHOUT ROWID;",
