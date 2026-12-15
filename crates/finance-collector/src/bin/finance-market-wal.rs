@@ -105,9 +105,16 @@ fn main() -> Result<()> {
     let product = product.context("missing --product")?;
     match command.to_str().context("command must be UTF-8")? {
         "read" => {
-            recording_policy(&data_root, &source, &product)?.context("WAL policy is missing")?;
+            let access = recording_policy(&data_root, &source, &product)?
+                .context("WAL policy is missing")?;
             let reader = WalReader::open(&wal_root(&data_root), source.as_str(), product.as_str())?;
-            for record in reader.read_after(after.unwrap_or(0), limit.unwrap_or(512))? {
+            let page = reader.read_after(after.unwrap_or(0), limit.unwrap_or(512))?;
+            // A later row must not invalidate an already emitted page prefix.
+            ensure!(
+                page.iter().all(|row| row.event.license == access.license),
+                "WAL event license differs from recording policy"
+            );
+            for record in page {
                 json_line(&mut output, &record)?;
             }
         }

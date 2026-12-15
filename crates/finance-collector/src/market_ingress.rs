@@ -178,6 +178,7 @@ impl MarketIngress {
                 data_root,
                 &policy.source,
                 &policy.product,
+                &policy.license,
                 |dir, allow_new| bind_policy(dir, &policy, allow_new),
             )?)
         } else {
@@ -227,10 +228,21 @@ impl MarketIngress {
     }
 
     pub fn seal(&mut self) -> Result<WalManifest> {
-        self.writer
+        let writer = self
+            .writer
             .as_mut()
-            .context("local WAL recording is disabled")?
-            .seal()
+            .context("local WAL recording is disabled")?;
+        let bound = read_policy(
+            writer.directory(),
+            &self.policy.source,
+            &self.policy.product,
+        )?;
+        ensure!(
+            bound.as_ref() == Some(&self.policy),
+            "WAL policy binding changed; use a separate data root"
+        );
+        writer.verify_sealed()?;
+        writer.seal()
     }
 
     pub fn seal_for_backup(&mut self) -> Result<BackupManifest> {
@@ -519,6 +531,7 @@ pub fn backup_manifest(
     let access = read_policy(&dir, source, product)?.context("WAL policy is missing")?;
     ensure_backup(&access)?;
     let reader = WalReader::from_directory(&dir, source, product)?;
+    reader.verify_sealed(&access.license)?;
     Ok(BackupManifest {
         access,
         wal: reader.manifest(),
