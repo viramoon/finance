@@ -124,6 +124,10 @@ def _commit(
     source: _ReplayFile,
     raw: bytes,
 ) -> None:
+    # Allocate only new frames. Rebuilding indicator history must neither
+    # certify legacy targets nor hold a database write lock during allocation.
+    sma = isinstance(replay, _SmaReplay)
+    executable = decision if sma else replay.execution_targets(frame, decision)
     with connection:
         updated = connection.execute(
             """UPDATE decision_checkpoint SET replay_offset = ?, replay_sha256 = ?
@@ -145,12 +149,10 @@ def _commit(
             checkpoint.offset,
             replay.plan_sha256,
             frame,
-            decision,
-            sma_available=replay.decision_ts
-            if isinstance(replay, _SmaReplay)
-            else None,
+            executable,
+            sma_available=replay.decision_ts if sma else None,
         )
-        if isinstance(replay, _SmaReplay):
+        if sma:
             replay.certify(connection, checkpoint)
         # Evaluation and SQLite writes can both block. Fail inside the
         # transaction so no target from a displaced frame becomes visible.

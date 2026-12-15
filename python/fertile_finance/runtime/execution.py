@@ -23,6 +23,7 @@ import sys
 import time
 
 from ..domain.strategy_evaluation import _unique_object
+from .targets import BUNDLE_LIMITS_VERSION, digest_row
 from .execution_checks import Halt, require
 from .execution_layer import (
     Book,
@@ -173,31 +174,82 @@ def checkpoint(source):
 _PAGE_SIZE = 256
 
 
-def _targets(source, after, end):
+def _target_rows(source, after, end):
     """Read an immutable committed prefix without holding a cursor over execution."""
     if after >= end:
         return
+    bundle_tables = {
+        name
+        for (name,) in source.execute(
+            """SELECT name FROM sqlite_schema WHERE type = 'table'
+               AND name IN ('bundle_decisions', 'bundle_execution_frames')"""
+        )
+    }
+    # Legacy bundle rows are audit evidence. Do not execute them, even if a
+    # newer decision process has since added other, constrained frames.
+    certificate = "NULL"
+    join = ""
+    parameters = ()
+    if bundle_tables:
+        columns = {
+            row[1]
+            for row in source.execute("PRAGMA table_info(bundle_execution_frames)")
+        }
+        if "targets_sha256" not in columns:
+            return
+        certificate = "frame.targets_sha256"
+        join = """JOIN bundle_execution_frames AS frame
+                    ON frame.replay_offset = target.replay_offset
+                   AND frame.plan_sha256 = target.plan_sha256
+                   AND frame.limits_version = ?"""
+        parameters = (BUNDLE_LIMITS_VERSION,)
     start = (after + 1, "")
     while True:
         rows = source.execute(
-            """SELECT replay_offset, instrument_id, plan_sha256, signal_ns, shares,
-                      reference, available_ns
-               FROM execution_targets
-               WHERE (replay_offset, instrument_id) >= (?, ?) AND replay_offset <= ?
-               ORDER BY replay_offset, instrument_id LIMIT ?""",
-            (*start, end, _PAGE_SIZE + 1),
+            f"""SELECT target.replay_offset, instrument_id, target.plan_sha256,
+                       signal_ns, shares, reference, available_ns, {certificate}
+                FROM execution_targets AS target {join}
+                WHERE (target.replay_offset, instrument_id) >= (?, ?)
+                  AND target.replay_offset <= ?
+                ORDER BY target.replay_offset, instrument_id LIMIT ?""",
+            (*parameters, *start, end, _PAGE_SIZE + 1),
         ).fetchall()
         more = len(rows) > _PAGE_SIZE
         if more:
             start = rows.pop()[:2]
-        for offset, instrument, plan, stamp, shares, price, available in rows:
-            yield Target(offset, plan, instrument, stamp, int(shares), price, available)
+        yield from rows
         if not more:
             return
 
 
+def _checked_frame(rows):
+    # Paper consumes a complete list before any submission. Simulation reads
+    # through the same boundary inside one transaction, even across pages.
+    digest = None
+    expected = None
+    for offset, instrument, plan, stamp, shares, price, available, proof in rows:
+        try:
+            quantity = int(shares)
+            if proof is not None:
+                if digest is None:
+                    digest = hashlib.sha256()
+                    expected = proof
+                digest_row(
+                    digest, (offset, plan, instrument, stamp, shares, price, available)
+                )
+        except (ValueError, TypeError, OverflowError):
+            raise Halt(
+                "inconsistent_bundle_frame"
+                if proof is not None
+                else "unsupported_quantity"
+            ) from None
+        yield Target(offset, plan, instrument, stamp, quantity, price, available)
+    if digest is not None:
+        require(digest.hexdigest() == expected, "inconsistent_bundle_frame")
+
+
 def batch(source, offset):
-    return list(_targets(source, offset - 1, offset))
+    return list(_checked_frame(_target_rows(source, offset - 1, offset)))
 
 
 def _ledger_offset(db):
@@ -217,9 +269,13 @@ def simulate(source, db, market: Market | None = None, venue="local", *, end=Non
     # One writer owns this ledger. A cache miss reads the latest journal entry,
     # including writes in the current transaction. A failed run discards the cache.
     holdings = {}
-    for offset, frame in groupby(_targets(source, after, end), key=lambda t: t.offset):
+    # Group raw rows so looking ahead never decodes a corrupt next frame
+    # inside the current frame's transaction.
+    for offset, frame in groupby(
+        _target_rows(source, after, end), key=lambda row: row[0]
+    ):
         with db:
-            for t in frame:
+            for t in _checked_frame(frame):
                 row = holdings.get(t.symbol)
                 if row is None:
                     row = db.execute(

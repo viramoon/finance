@@ -57,6 +57,10 @@ SMA CPU 求值器用两个有限窗口比较收盘均线，窗口和以 27 位�
 
 `execution_targets` 与原有目标和断点在同一事务中提交，按断点和标的保存计划哈希、信号和可用时间、净股数和参考收盘价。仅写入升级后新提交的目标。决策进程自身不会发单。可另行启动[内部模拟或 IBKR Paper 执行](target-execution.md)。
 
+现金组合在 `bundle_decisions` 保留各配方的原始收盘目标。写入可执行目标前，先固定退出、在途减仓和已受限的留仓，按收盘估值扣除留仓已用的额度。新增股数共用回测的组合总敞口、单标的限额、子组合预算和配方限额。按优先级、预算比例和稳定的整股余量规则分配，再按标的合并。缺失持仓估值时停止新增风险，保留已知的清仓和减仓意图。原始目标可大于最终可执行股数。
+
+有可执行目标的组合帧同时写入 `bundle_execution_frames`，记录偏移、计划哈希、分配规则版本和按标的排序的目标行 SHA-256。版本 1 的行摘要包含精确股数、参考价与时钟文本。摘要用来发现写入或恢复不一致，仍需使用可信数据库。重启回放已提交的前缀时只重建求值状态，历史帧不会补写执行标记。
+
 `$FERTILE_DATA_ROOT/finance-state/decisions/decisions.sqlite3` 中的 `decisions` 表记录 SMA 目标、计划哈希、源、产品、频道、标的、`license`、F1 `epoch`、`seq` 与 `cursor`，以及 `exchange_ts`、`first_available_ts`、`decision_ts` 和 `target_shares`。时钟与流位置使用十进制字符串，目标为精确整股的十进制字符串。`decision_ts` 为截至该 bar 的收盘和首次可用时间的最大值。
 
 `bundle_decisions` 保存配置策略的 `replay_offset`、`plan_sha256`、`session`、`signal_ts`、`recipe`、`instrument_id`、`target_shares` 和 `reason`。计划哈希覆盖完整编译计划的规范 JSON。目标股数与纳秒时钟为十进制字符串，`reason` 可为空。按 `replay_offset`、`recipe`、`instrument_id` 查询可得到稳定顺序。
