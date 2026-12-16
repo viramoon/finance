@@ -171,7 +171,9 @@ impl Window {
 }
 #[derive(Default)]
 pub struct Tape {
-    books: HashMap<Key, Book>,
+    session: Option<NaiveDate>,
+    books: HashMap<Key, (u32, Option<Book>)>,
+    pruned_ms: Option<u32>,
     windows: HashMap<Key, [Window; 2]>,
     seen: HashSet<PrintId>,
     queue: VecDeque<PrintId>,
@@ -219,14 +221,44 @@ fn decimal(v: &RawValue) -> Option<D> {
     positive_price(v.get().trim_matches('"'))
 }
 
+fn control(h: &Header<'_>) -> Option<FrameState> {
+    if h.r#type == "REQ_RESPONSE" && h.response != Some("SUBSCRIBED") {
+        return Some(FrameState::Refused);
+    }
+    if h.status.is_some_and(|s| s != "CONNECTED") || h.r#type == "ERROR" {
+        return Some(FrameState::Disconnected);
+    }
+    match h.r#type {
+        "STATUS" => Some(FrameState::Connected),
+        "REQ_RESPONSE" => Some(h.req_id.map_or(FrameState::Invalid, FrameState::Subscribed)),
+        "TRADE" | "QUOTE" => None,
+        _ => Some(FrameState::Ignored),
+    }
+}
+
 impl Tape {
+    /// Until the current request is acknowledged, never touch deduplication,
+    /// direction or sweep state, even for syntactically valid prints.
+    pub fn handshake(line: &[u8]) -> FrameState {
+        match serde_json::from_slice::<Frame>(line) {
+            Ok(f) => control(&f.header).unwrap_or(FrameState::Ignored),
+            Err(_) => FrameState::Invalid,
+        }
+    }
     /// A fresh book is required after reconnect. Preserve the sequence cache
     /// for short retransmissions but never match an old quote or a split sweep.
     pub fn disconnected(&mut self) {
         self.books.clear();
+        self.pruned_ms = None;
         self.windows.clear();
     }
     pub fn ingest(&mut self, line: &[u8], rules: &FlowRules<'_>, out: &mut Batch) -> FrameState {
+        if self.session != Some(rules.day) {
+            *self = Self {
+                session: Some(rules.day),
+                ..Default::default()
+            };
+        }
         let state = self.parse(line, rules, out).unwrap_or(FrameState::Invalid);
         if state == FrameState::Invalid {
             out.invalid += 1
@@ -238,19 +270,11 @@ impl Tape {
     }
     fn parse(&mut self, line: &[u8], rules: &FlowRules<'_>, out: &mut Batch) -> Option<FrameState> {
         let f: Frame = serde_json::from_slice(line).ok()?;
-        if f.header.r#type == "REQ_RESPONSE" && f.header.response != Some("SUBSCRIBED") {
-            self.disconnected();
-            return Some(FrameState::Refused);
-        }
-        if f.header.status.is_some_and(|s| s != "CONNECTED") || f.header.r#type == "ERROR" {
-            self.disconnected();
-            return Some(FrameState::Disconnected);
-        }
-        match f.header.r#type {
-            "STATUS" => return Some(FrameState::Connected),
-            "REQ_RESPONSE" => return Some(FrameState::Subscribed(f.header.req_id?)),
-            "TRADE" | "QUOTE" => {}
-            _ => return Some(FrameState::Ignored),
+        if let Some(state) = control(&f.header) {
+            if matches!(state, FrameState::Refused | FrameState::Disconnected) {
+                self.disconnected();
+            }
+            return Some(state);
         }
         let c = f.contract?;
         if c.security_type != "OPTION" {
@@ -271,26 +295,34 @@ impl Tape {
         };
         if f.header.r#type == "QUOTE" {
             let q = f.quote?;
-            if date(q.date) != Some(rules.day) || q.ms_of_day >= 86_400_000 {
+            let ms = q.ms_of_day;
+            if date(q.date) != Some(rules.day)
+                || ms >= 86_400_000
+                || ms > rules.now_ms.saturating_add(3_000)
+                || self.books.get(&key).is_some_and(|(latest, _)| ms < *latest)
+            {
                 return Some(FrameState::Ignored);
             }
-            // Never reuse an older good quote after a crossed/empty update.
-            self.books.remove(&key);
-            if let (Some(bid), Some(ask)) = (decimal(q.bid), decimal(q.ask))
-                && ask > bid
-            {
-                if self.books.len() >= MAX_WINDOWS {
-                    self.books.clear();
+            // Keep the timestamp even on a locked, crossed or empty update:
+            // delayed delivery of an older valid quote cannot revive the book.
+            let book = match (decimal(q.bid), decimal(q.ask)) {
+                (Some(bid), Some(ask)) if ask > bid => Some(Book { ms, bid, ask }),
+                _ => None,
+            };
+            if self.books.len() >= MAX_WINDOWS && !self.books.contains_key(&key) {
+                if self
+                    .pruned_ms
+                    .is_none_or(|at| rules.now_ms.saturating_sub(at) >= 250)
+                {
+                    self.books
+                        .retain(|_, (ts, _)| rules.now_ms.saturating_sub(*ts) <= 1_500);
+                    self.pruned_ms = Some(rules.now_ms);
                 }
-                self.books.insert(
-                    key,
-                    Book {
-                        ms: q.ms_of_day,
-                        bid,
-                        ask,
-                    },
-                );
+                if self.books.len() >= MAX_WINDOWS {
+                    return Some(FrameState::Ignored);
+                }
             }
+            self.books.insert(key, (ms, book));
             return Some(FrameState::Quote);
         }
         let t = f.trade?;
@@ -380,7 +412,7 @@ impl Tape {
         let book = self
             .books
             .get(&key)
-            .copied()
+            .and_then(|(_, book)| *book)
             .filter(|q| ts.checked_sub(q.ms).is_some_and(|dt| dt <= 1500));
         let weight = book
             .filter(|q| eligible && q.bid <= price && price <= q.ask)

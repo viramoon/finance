@@ -182,7 +182,7 @@ pub(super) async fn stream(
                     if last.elapsed()>Duration::from_secs(10){break}
                     if subscribed && !flush(&tx,day,&mut batch).await{return}
                     now=Clock::at(Utc::now(),&cfg);
-                    if day!=now.day{tape=Tape::default();day=now.day;next_session=super::session::next(day,&cfg);}
+                    if day!=now.day{day=now.day;next_session=super::session::next(day,&cfg);}
                     exp=zero.borrow().clone();
                 }
                 message=socket.next()=>{
@@ -190,13 +190,13 @@ pub(super) async fn stream(
                     if message.is_close(){break}
                     if !(message.is_text()||message.is_binary()){continue}
                     let rules=FlowRules{day,now_ms:now.ms,threshold,multipliers:&options.multipliers,zero:&exp,next_session};
-                    let state=tape.ingest(&message.into_data(),&rules,&mut batch);
+                    let bytes=message.into_data();
+                    let state=if subscribed {tape.ingest(&bytes,&rules,&mut batch)}else{Tape::handshake(&bytes)};
                     match state{
                         FrameState::Disconnected if !subscribed=>continue,
                         FrameState::Disconnected=>break,
                         FrameState::Refused=>{status=FeedState::Refused;attempts=6;break}
-                        FrameState::Subscribed(n) if n==id=>{
-                            if !subscribed{batch=Batch::default();tape.disconnected();}
+                        FrameState::Subscribed(n) if n==id && !subscribed=>{
                             subscribed=true;
                             attempts=0;
                             if tx.send(Event::Theta(FeedState::Connected)).await.is_err(){return}
@@ -204,7 +204,7 @@ pub(super) async fn stream(
                         FrameState::Invalid=>continue,
                         _=>{}
                     }
-                    if !subscribed{batch=Batch::default();continue}
+                    if !subscribed{continue}
                     last=Instant::now();
                     if batch.alerts.len()>=1000&&!flush(&tx,day,&mut batch).await{return}
                 }

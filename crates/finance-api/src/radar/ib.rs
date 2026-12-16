@@ -182,10 +182,19 @@ type Page = (String, bool, Result<Minutes>);
 /// session or throttling leaves the name retryable after the cooldown.
 #[derive(Default)]
 struct Backfill {
+    // Finite intraday requests outlive any one socket and its L1 handles.
+    requested: HashMap<String, Instant>,
     started: BTreeMap<String, (u8, Instant)>,
     finished: BTreeSet<String>,
 }
 impl Backfill {
+    fn due(&self, symbol: &str, now: Instant) -> bool {
+        !self.finished.contains(symbol)
+            && self
+                .requested
+                .get(symbol)
+                .is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(60))
+    }
     fn take(&mut self, candidates: &[String], cap: usize, now: Instant) -> Option<String> {
         let retry = self
             .started
@@ -247,7 +256,6 @@ async fn session(
     let mut lines = BTreeMap::<String, Active>::new();
     let mut pages = JoinSet::<Page>::new();
     let mut confirming = JoinSet::<(String, Result<RadarContract>)>::new();
-    let mut requested = HashMap::<String, Instant>::new();
     let mut blocked = HashMap::<String, Instant>::new();
 
     let mut pace = interval(Duration::from_millis(200));
@@ -336,12 +344,12 @@ async fn session(
             }
             let now=Clock::at(Utc::now(),cfg);
             if now.day!=day||now.settled()<=570||pages.len()>=3||Instant::now()<page_at{continue}
+            let at=Instant::now();
             let due=lines.iter()
-                .filter(|(s,_)|!plan.history_stopped.contains(*s)&& !attempted.finished.contains(*s))
-                .filter(|(s,_)|requested.get(*s).is_none_or(|t|t.elapsed()>=Duration::from_secs(60)))
-                .min_by_key(|(s,_)|requested.get(*s).copied());
+                .filter(|(s,_)|!plan.history_stopped.contains(*s) && attempted.due(s,at))
+                .min_by_key(|(s,_)|attempted.requested.get(*s).copied());
             let (name,target,backfill)=if let Some((s,active))=due{
-                requested.insert(s.clone(),Instant::now());
+                attempted.requested.insert(s.clone(),at);
                 (s.clone(),Some(active.contract.clone()),false)
             }else if let Some(s)=attempted.take(&plan.backfill,options.backfill,Instant::now()){
                 let (reply,rx)=oneshot::channel();
@@ -447,6 +455,18 @@ pub(super) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reconnect_keeps_each_contracts_minute_cooldown() {
+        let mut jobs = Backfill::default();
+        let now = Instant::now();
+        jobs.requested.insert("ALPHA".into(), now);
+        assert!(!jobs.due("ALPHA", now + Duration::from_secs(17)));
+        assert!(jobs.due("BETA", now + Duration::from_secs(17)));
+        assert!(jobs.due("ALPHA", now + Duration::from_secs(60)));
+        jobs.complete("ALPHA", &Err(MarketError::NotEntitled));
+        assert!(!jobs.due("ALPHA", now + Duration::from_secs(120)));
+    }
+
     #[test]
     fn index_has_the_full_opening_grace_period() {
         assert!(!silent_timeout(570 * 60 + 1));

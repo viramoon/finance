@@ -609,14 +609,13 @@ impl State {
         let result = self.pool.allocate(&self.universe, now.ms, &budget);
         self.ranked = result.ranked;
         self.overflow = result.protected_overflow;
+        // Admission may retain an expired catalyst for its holding period.
+        // Even on forced eviction it is already present in this cycle's rank.
+        let ranked: HashSet<_> = self.ranked.iter().map(|(s, _)| s.as_str()).collect();
         let mut inactive: Vec<_> = self
             .universe
             .iter()
-            .filter(|(s, c)| {
-                c.flow.alert_count > 0
-                    && c.rank(now.ms).is_none()
-                    && !self.pool.slots.contains_key(*s)
-            })
+            .filter(|(s, c)| c.flow.alert_count > 0 && !ranked.contains(s.as_str()))
             .map(|(s, c)| (s.clone(), c.flow.last_ms))
             .collect();
         inactive.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));

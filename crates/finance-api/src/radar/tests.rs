@@ -954,3 +954,64 @@ fn intraday_history_denial_survives_restart_without_blocking_l1_or_charging_back
         0
     );
 }
+
+#[test]
+fn forced_eviction_of_held_expired_catalyst_does_not_duplicate_a_candidate() {
+    let mut config = (*cfg()).clone();
+    config.budget.hold_minutes = 60;
+    config.core.clear();
+    config.watch.clear();
+    let cfg = Arc::new(config);
+    let dir = tempdir().unwrap();
+    let start = at("15:00:00");
+    let mut s = State::new(
+        start,
+        cfg.clone(),
+        Journal::open(dir.path(), &cfg).unwrap(),
+        watch::channel(Targets::default()).0,
+        watch::channel(Arc::default()).0,
+    )
+    .unwrap();
+    let pulses = HashMap::from([(
+        "FAR".into(),
+        Pulse {
+            trades: 1,
+            alert_count: 1,
+            last_ms: Some(start.ms),
+            catalyst_ms: Some(start.ms),
+            strength: 80,
+            ..Default::default()
+        },
+    )]);
+    s.handle(
+        start,
+        Trades(
+            start.day,
+            Batch {
+                pulses,
+                ..Default::default()
+            },
+        ),
+    )
+    .unwrap();
+    s.handle(start, Tick).unwrap();
+    let ready = at("15:01:00");
+    s.handle(ready, Tick).unwrap();
+    assert_eq!(view(&mut s, ready, Default::default()).totals.selected, 1);
+    let later = at("15:31:00");
+    s.handle(later, Limit(later.day, 0)).unwrap();
+    for _ in 0..2 {
+        let p = view(&mut s, later, Default::default());
+        assert_eq!(
+            (
+                p.totals.candidates,
+                p.totals.universe,
+                p.totals.selected,
+                p.rows.len()
+            ),
+            (1, 1, 0, 1)
+        );
+        assert_eq!(p.rows[0].symbol, "FAR");
+        s.handle(later, Tick).unwrap();
+    }
+}

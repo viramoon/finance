@@ -406,3 +406,52 @@ fn same_side_sweeps_slide_across_first_print_boundary_and_consume_once() {
     ingest(&mut tape, &trade(start + 1150, 9, 1, 18, "2.3"), &mut b);
     assert_eq!(b.alerts.len(), 2);
 }
+
+#[test]
+fn out_of_order_quotes_cannot_flip_a_trade_or_revive_a_locked_book() {
+    let mut tape = Tape::default();
+    let mut b = Batch::default();
+    let start = 36_000_000;
+    ingest(&mut tape, &quote(start + 100, "4", "4.10"), &mut b);
+    assert_eq!(
+        ingest(&mut tape, &quote(start + 50, "4.10", "4.20"), &mut b),
+        FrameState::Ignored
+    );
+    ingest(&mut tape, &trade(start + 110, 1, 1, 18, "4.10"), &mut b);
+    assert_eq!(b.alerts[0].taker, TakerSide::Buy);
+    assert_eq!(b.alerts[0].quote_age_ms, Some(10));
+    ingest(&mut tape, &quote(start + 200, "4.10", "4.10"), &mut b);
+    ingest(&mut tape, &quote(start + 150, "4", "4.10"), &mut b);
+    ingest(&mut tape, &trade(start + 210, 2, 1, 18, "4.10"), &mut b);
+    assert_eq!(b.alerts[1].taker, TakerSide::Unknown);
+    assert!(b.alerts[1].bid.is_none());
+}
+
+#[test]
+fn handshake_ignores_early_prints_and_reconnect_deduplication_stops_at_midnight() {
+    let mut tape = Tape::default();
+    let mut b = Batch::default();
+    let print = trade(36_000_010, 55, 3, 18, "5");
+    assert_eq!(Tape::handshake(print.as_bytes()), FrameState::Ignored);
+    assert_eq!(Tape::handshake(br#"{"header":{"type":"REQ_RESPONSE","req_id":4,"status":"CONNECTED","response":"SUBSCRIBED"}}"#),FrameState::Subscribed(4));
+    assert_eq!(ingest(&mut tape, &print, &mut b), FrameState::Trade);
+    tape.disconnected();
+    assert_eq!(ingest(&mut tape, &print, &mut b), FrameState::Ignored);
+    let next = day().succ_opt().unwrap();
+    let rules = FlowRules {
+        day: next,
+        now_ms: 36_000_020,
+        threshold: D::from(100000),
+        multipliers: &BTreeMap::new(),
+        zero: &HashSet::new(),
+        next_session: None,
+    };
+    let print = print.replace("20261216", "20261217");
+    let mut fresh = Batch::default();
+    assert_eq!(
+        tape.ingest(print.as_bytes(), &rules, &mut fresh),
+        FrameState::Trade
+    );
+    assert_eq!(fresh.alerts.len(), 1);
+    assert_eq!(fresh.alerts[0].session, next);
+}
