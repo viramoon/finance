@@ -90,6 +90,7 @@ pub struct RadarRow {
     pub latest: Option<Factors>,
     pub ready: bool,
     pub consecutive: u16,
+    pub history_stopped: bool,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, ToSchema)]
 pub struct RadarTotals {
@@ -182,6 +183,7 @@ pub(super) type Expiring = HashSet<(String, NaiveDate)>;
 pub(super) struct Targets {
     pub day: NaiveDate,
     pub lines: Vec<String>,
+    pub history_stopped: HashSet<String>,
     pub backfill: Vec<String>,
     pub run: bool,
 }

@@ -154,12 +154,16 @@ impl State {
         let bars = init(cfg.ib.is_some() || cfg.local.is_some());
         let backfill_plan = journal.recent(day, "backfill")?;
         let attempts = journal.entries::<Attempt>(day, "attempt")?;
-        let (filled, failed) = attempts.keys().cloned().partition(|s| {
-            minutes
-                .get(s)
-                .and_then(|m| bars::session_bar(m, now.close))
-                .is_some()
-        });
+        let (filled, failed) = attempts
+            .iter()
+            .filter(|(_, a)| a.count > 0)
+            .map(|(s, _)| s.clone())
+            .partition(|s| {
+                minutes
+                    .get(s)
+                    .and_then(|m| bars::session_bar(m, now.close))
+                    .is_some()
+            });
         let mut state = Self {
             day,
             cfg,
@@ -391,7 +395,7 @@ impl State {
         let bars = &self.minutes[s];
         if let Some(bar) = bars::session_bar(bars, now.close) {
             self.journal.persist(self.day, "daily", s, &bar)?;
-            if self.failed.remove(s) || self.attempts.contains_key(s) {
+            if self.failed.remove(s) || self.attempts.get(s).is_some_and(|a| a.count > 0) {
                 self.filled.insert(s.to_owned());
             }
         }
@@ -540,10 +544,11 @@ impl State {
                 let _ = reply.send(allowed);
             }
             Event::StopBackfill(day, symbol) if day == self.day => {
-                if let Some(a) = self.attempts.get_mut(&symbol) {
-                    a.stopped = true;
-                    self.journal.persist(self.day, "attempt", &symbol, a)?;
-                }
+                // Intraday denials stop only this symbol's finite history.
+                // A zero-count entry is not an after-hours attempt.
+                let a = self.attempts.entry(symbol.clone()).or_default();
+                a.stopped = true;
+                self.journal.persist(self.day, "attempt", &symbol, a)?;
             }
             Event::Bars {
                 day,
@@ -670,6 +675,12 @@ impl State {
             ..Default::default()
         };
         if now.monitor() {
+            target.history_stopped = self
+                .attempts
+                .iter()
+                .filter(|(_, a)| a.stopped)
+                .map(|(s, _)| s.clone())
+                .collect();
             target.lines = self
                 .ranked
                 .iter()
@@ -691,7 +702,9 @@ impl State {
             let add: Vec<_> = names
                 .into_iter()
                 .chain(remaining)
-                .filter(|s| !existing.contains(s))
+                .filter(|s| {
+                    !existing.contains(s) && !self.attempts.get(s).is_some_and(|a| a.stopped)
+                })
                 .filter(|s| {
                     self.minutes
                         .get(s)
@@ -840,6 +853,7 @@ impl State {
                 latest: latest.cloned(),
                 ready,
                 consecutive: scan.map_or(0, |a| a.contiguous),
+                history_stopped: self.attempts.get(s).is_some_and(|a| a.stopped),
             });
         }
         let review = if now.after() {

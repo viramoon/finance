@@ -169,6 +169,30 @@ fn sdk_query(query: &ContractQuery) -> Result<Contract, MarketError> {
     }
 }
 
+// HMDS reuses 162 and 165 for different failures. Never expose the notice
+// text, and never interpret an explicit denial as an empty trading session.
+fn minute_error(error: ibapi::Error) -> Option<MarketError> {
+    if let ibapi::Error::Notice(n) = &error {
+        match n.code {
+            162 | 165 => {
+                let text = n.message.to_ascii_lowercase();
+                if text.contains("pacing") {
+                    return Some(MarketError::Pacing);
+                }
+                if text.contains("permission") || text.contains("not subscribed") {
+                    return Some(MarketError::NotEntitled);
+                }
+                if text.contains("query returned no data") {
+                    return None;
+                }
+            }
+            10089 | 10090 | 10167 => return Some(MarketError::NotEntitled),
+            _ => {}
+        }
+    }
+    Some(transport_error(error))
+}
+
 fn transport_error(error: ibapi::Error) -> MarketError {
     match error {
         ibapi::Error::WritableApi => MarketError::WritableApi,
@@ -808,6 +832,39 @@ mod replay_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn radar_classifies_hmds_denial_without_losing_finite_page_pacing_or_empty_history() {
+        let issue = |code, msg: &str| {
+            super::minute_error(ibapi::Error::Notice(ibapi::Notice {
+                code,
+                message: msg.into(),
+                error_time: None,
+                advanced_order_reject_json: String::new(),
+            }))
+        };
+        for code in [162, 165] {
+            for message in ["No market data permissions", "Not subscribed"] {
+                assert!(matches!(
+                    issue(code, message),
+                    Some(super::MarketError::NotEntitled)
+                ));
+            }
+            assert!(matches!(
+                issue(code, "Historical pacing violation"),
+                Some(super::MarketError::Pacing)
+            ));
+            assert!(issue(code, "HMDS query returned no data").is_none());
+            assert!(matches!(
+                issue(code, "unknown"),
+                Some(super::MarketError::Transport)
+            ));
+        }
+        assert!(matches!(
+            issue(10089, "missing subscription"),
+            Some(super::MarketError::NotEntitled)
+        ));
+    }
+
     use super::*;
     use crate::market::MarketSession;
     use ibapi::market_data::realtime::TickPrice;

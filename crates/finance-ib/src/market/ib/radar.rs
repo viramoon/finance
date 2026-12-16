@@ -2,10 +2,10 @@
 //! A radar line has a distinct identity from an OPRA contract.
 use super::{Contract, ContractDetails, SecurityType};
 use super::{
-    MarketError, PaperMarket, PaperPeer, PaperSubscription, Product, bounded_request,
-    option_minutes, transport_error,
+    MarketError, PaperMarket, PaperPeer, PaperSubscription, Product, bounded_request, minute_error,
+    option_minutes,
 };
-use crate::historical::{OptionMinuteBar, no_history, read_bars, request_trade_minute_page};
+use crate::historical::{OptionMinuteBar, read_bars, request_trade_minute_page};
 use chrono::{DateTime, NaiveDate, Utc};
 use std::{
     sync::{Arc, Weak},
@@ -180,8 +180,7 @@ impl PaperMarket {
                 .await
                 .map_err(|_| MarketError::Timeout)?;
                 let bars = match result {
-                    Err(e) if no_history(&e) => return Ok(Vec::new()),
-                    Err(e) => return Err(transport_error(e)),
+                    Err(e) => return minute_error(e).map_or_else(|| Ok(Vec::new()), Err),
                     ok => read_bars(ok).map_err(|_| MarketError::IncompleteResponse)?,
                 };
                 let mut out = Vec::new();

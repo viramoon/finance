@@ -369,3 +369,40 @@ fn coverage_and_aggressor_conflicts_are_visible_but_not_signed() {
         (Some(36000001), Some(36000003), 1)
     );
 }
+
+#[test]
+fn same_side_sweeps_slide_across_first_print_boundary_and_consume_once() {
+    let mut tape = Tape::default();
+    let mut b = Batch::default();
+    let start = 36_000_000;
+    ingest(&mut tape, &quote(start, "2.2", "2.3"), &mut b);
+    for (offset, venue, price) in [
+        (10, 1, "2.3"),
+        (460, 1, "2.3"),
+        (500, 3, "2.2"),
+        (560, 2, "2.3"),
+    ] {
+        ingest(
+            &mut tape,
+            &trade(start + offset, i64::from(offset), venue, 18, price),
+            &mut b,
+        );
+    }
+    assert_eq!(b.alerts.len(), 1);
+    assert_eq!(b.alerts[0].ms, start + 560);
+    assert_eq!(b.alerts[0].cluster_premium.as_deref(), Some("115000"));
+    ingest(&mut tape, &trade(start + 590, 5, 1, 18, "2.3"), &mut b);
+    assert_eq!(b.alerts.len(), 1);
+    ingest(&mut tape, &trade(start + 1000, 6, 1, 18, "2.2"), &mut b);
+    assert_eq!(b.alerts.len(), 2);
+    assert_eq!(b.alerts[1].cluster_premium.as_deref(), Some("110000"));
+    assert_eq!(b.alerts[1].taker, TakerSide::Sell);
+    ingest(&mut tape, &trade(start + 1091, 7, 2, 18, "2.3"), &mut b);
+    assert_eq!(b.alerts.len(), 2);
+    ingest(&mut tape, &trade(start + 1090, 8, 1, 18, "2.3"), &mut b);
+    assert_eq!(b.alerts.len(), 2);
+    tape.disconnected();
+    ingest(&mut tape, &quote(start + 1100, "2.2", "2.3"), &mut b);
+    ingest(&mut tape, &trade(start + 1150, 9, 1, 18, "2.3"), &mut b);
+    assert_eq!(b.alerts.len(), 2);
+}

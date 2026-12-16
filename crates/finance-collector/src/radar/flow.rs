@@ -126,19 +126,53 @@ struct Book {
     bid: D,
     ask: D,
 }
+
+// Separate buy and sell windows. Each accepted leg has a matching entry
+// in the same bounded FIFO used for retransmission detection.
+#[derive(Default)]
 struct Window {
-    start: u32,
-    exchange: u16,
-    side: TakerSide,
+    prints: VecDeque<(u32, i64, u16, D)>,
+    venues: BTreeMap<u16, usize>,
     gross: D,
-    count: u32,
-    crossed: bool,
-    alerted: bool,
+}
+impl Window {
+    fn pop(&mut self) {
+        if let Some((_, _, venue, amount)) = self.prints.pop_front() {
+            self.gross = self.gross.saturating_sub(amount);
+            if let Some(count) = self.venues.get_mut(&venue) {
+                *count -= 1;
+                if *count == 0 {
+                    self.venues.remove(&venue);
+                }
+            }
+        }
+    }
+    fn record(&mut self, t: &Trade<'_>, premium: D, threshold: D) -> Option<String> {
+        let ts = t.ms_of_day;
+        // A late trade can still be an individual block, but the aggregate
+        // attached to it must never contain later exchange timestamps.
+        if self.prints.back().is_some_and(|p| p.0 > ts) {
+            return None;
+        }
+        while self.prints.front().is_some_and(|p| ts - p.0 > 500) {
+            self.pop();
+        }
+        self.prints.push_back((ts, t.sequence, t.exchange, premium));
+        *self.venues.entry(t.exchange).or_default() += 1;
+        self.gross = self.gross.saturating_add(premium);
+        if self.venues.len() < 2 || self.gross < threshold {
+            return None;
+        }
+        let total = exact(self.gross);
+        // A new alert must be supported entirely by new executions.
+        *self = Self::default();
+        Some(total)
+    }
 }
 #[derive(Default)]
 pub struct Tape {
     books: HashMap<Key, Book>,
-    windows: HashMap<Key, Window>,
+    windows: HashMap<Key, [Window; 2]>,
     seen: HashSet<PrintId>,
     queue: VecDeque<PrintId>,
 }
@@ -299,6 +333,19 @@ impl Tape {
             && let Some(old) = self.queue.pop_front()
         {
             self.seen.remove(&old);
+            if let Some(pair) = self.windows.get_mut(&old.0) {
+                for w in &mut *pair {
+                    if w.prints
+                        .front()
+                        .is_some_and(|p| (p.0, p.1, p.2) == (old.1, old.2, old.3))
+                    {
+                        w.pop();
+                    }
+                }
+                if pair.iter().all(|w| w.prints.is_empty()) {
+                    self.windows.remove(&old.0);
+                }
+            }
         }
         let symbol = underlying(c.root);
         let pulse = out.pulses.entry(symbol.to_owned()).or_default();
@@ -345,35 +392,13 @@ impl Tape {
             Some(v) if v <= D::new(-5, 1) && t.condition != 145 => TakerSide::Sell,
             _ => TakerSide::Unknown,
         };
-        let mut cluster = None;
-        if side != TakerSide::Unknown {
-            if self.windows.len() >= MAX_WINDOWS {
-                self.windows.retain(|_, w| w.start.abs_diff(ts) <= 500)
+        let cluster = match side {
+            TakerSide::Unknown => None,
+            _ => {
+                let pair = self.windows.entry(key.clone()).or_default();
+                pair[usize::from(side == TakerSide::Sell)].record(&t, premium, rules.threshold)
             }
-            if self.windows.len() >= MAX_WINDOWS {
-                self.windows.clear()
-            }
-            let init = || Window {
-                start: ts,
-                exchange: t.exchange,
-                side,
-                gross: D::ZERO,
-                count: 0,
-                crossed: false,
-                alerted: false,
-            };
-            let w = self.windows.entry(key.clone()).or_insert_with(init);
-            if w.side != side || ts < w.start || ts - w.start > 500 {
-                *w = init()
-            }
-            w.count += 1;
-            w.gross = w.gross.saturating_add(premium);
-            w.crossed |= w.exchange != t.exchange;
-            if w.crossed && w.count >= 2 && w.gross >= rules.threshold && !w.alerted {
-                cluster = Some(exact(w.gross));
-                w.alerted = true;
-            }
-        }
+        };
         if premium < rules.threshold && cluster.is_none() {
             return Some(FrameState::Trade);
         }

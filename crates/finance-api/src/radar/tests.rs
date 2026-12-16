@@ -839,3 +839,118 @@ fn interrupted_jobs_still_count_against_per_day_request_budget() {
         assert_eq!(rx.try_recv().unwrap(), expected);
     }
 }
+
+#[test]
+fn private_radar_file_has_one_owner_and_cannot_override_the_release() {
+    use crate::config::Settings;
+    use std::{
+        collections::BTreeMap,
+        fs,
+        os::unix::fs::{PermissionsExt, symlink},
+    };
+
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let write = |name: &str, text: &str| fs::write(root.join(name), text).unwrap();
+    write(
+        "base.yaml",
+        "api: {bind_host: 127.0.0.1, port: 1234}\npaths: {data_root: /isolated}\n",
+    );
+    write("cloudbox.yaml", "{}\n");
+    let path = root.join("radar.yaml");
+    let key = "FINANCE_MARKET_RADAR_FILE".to_owned();
+    let mut env = BTreeMap::from([(key.clone(), path.display().to_string())]);
+    assert!(Settings::load(&root, &env).is_err());
+    let local = "local: {source: local, product: ohlcv, license: fixture, display_live: true, record_local: true, derive_non_display: true, backup_personal_drive: false}";
+    write("radar.yaml", local);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(Settings::load(&root, &env).is_err());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let cfg = Settings::load(&root, &env)
+        .unwrap()
+        .api
+        .market_radar
+        .unwrap();
+    let attach = || {
+        Owner::attach(
+            &mut MarketReadSources::default(),
+            Some(cfg.clone()),
+            root.clone(),
+            || panic!("unexpected IB configuration"),
+        )
+    };
+    let owner = attach().unwrap().unwrap();
+    assert!(attach().is_err());
+    drop(owner);
+    assert!(attach().unwrap().is_some());
+    write(
+        "cloudbox.yaml",
+        &format!("api:\n  market_radar:\n    {local}\n"),
+    );
+    assert!(Settings::load(&root, &env).is_err());
+    write("cloudbox.yaml", "{}\n");
+    write("radar.yaml", &format!("{local}\napi: {{port: 9999}}"));
+    assert!(Settings::load(&root, &env).is_err());
+    write(
+        "radar.yaml",
+        &format!(
+            "{local}\nib:\n  client_id: 96\n  access: {{source: ibkr, product: underlying, license: fixture, display_live: true, record_local: true, derive_non_display: true, backup_personal_drive: false}}"
+        ),
+    );
+    env.insert("FERTILE_MARKET_SOURCE".into(), "replay".into());
+    assert!(Settings::load(&root, &env).is_err());
+    env.insert("FERTILE_MARKET_SOURCE".into(), "ib".into());
+    assert!(Settings::load(&root, &env).is_ok());
+    symlink(&path, root.join("link.yaml")).unwrap();
+    env.insert(key.clone(), root.join("link.yaml").display().to_string());
+    assert!(Settings::load(&root, &env).is_err());
+    env.insert(key, "radar.yaml".into());
+    assert!(Settings::load(&root, &env).is_err());
+}
+
+#[test]
+fn intraday_history_denial_survives_restart_without_blocking_l1_or_charging_backfill() {
+    let root = tempdir().unwrap();
+    let now = at("15:50:00");
+    let mut s = state(root.path(), now);
+    s.handle(now, StopBackfill(now.day, "ALPHA".into()))
+        .unwrap();
+    drop(s);
+    let (tx, rx) = watch::channel(Targets::default());
+    let mut s = State::new(
+        now,
+        cfg(),
+        Journal::open(root.path(), &cfg()).unwrap(),
+        tx,
+        watch::channel(Arc::default()).0,
+    )
+    .unwrap();
+    s.handle(now, Tick).unwrap();
+    assert!(rx.borrow().lines.contains(&"ALPHA".to_string()));
+    assert!(rx.borrow().history_stopped.contains("ALPHA"));
+    let result = view(&mut s, now, RadarQuery::default());
+    assert!(
+        result
+            .rows
+            .iter()
+            .any(|r| r.symbol == "ALPHA" && r.history_stopped)
+    );
+    assert_eq!(result.totals.backfill_errors, 0);
+    let after = at("21:06:00");
+    s.handle(after, Tick).unwrap();
+    assert!(!rx.borrow().backfill.contains(&"ALPHA".to_string()));
+    s.handle(
+        after,
+        Bars {
+            day: now.day,
+            symbol: "ALPHA".into(),
+            bars: Some(bars(960)),
+            backfill: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        view(&mut s, after, RadarQuery::default()).totals.backfilled,
+        0
+    );
+}

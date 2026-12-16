@@ -76,6 +76,14 @@ impl Directory {
     }
 }
 
+/// Keep the returned descriptor alive for the whole lifetime of the writer.
+/// Never place this advisory lock on a SQLite file itself.
+pub(crate) fn lock_directory(root: &Path, relative: &Path) -> io::Result<File> {
+    let dir = directory(root, relative, true)?.ok_or_else(invalid_path)?;
+    dir.fd.try_lock()?;
+    Ok(dir.fd)
+}
+
 pub(crate) fn open_file(root: &Path, relative: &Path) -> io::Result<Option<File>> {
     let Some((dir, name)) = Directory::split(root, relative, false)? else {
         return Ok(None);

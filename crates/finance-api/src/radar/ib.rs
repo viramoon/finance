@@ -203,7 +203,7 @@ impl Backfill {
             }
             candidates
                 .iter()
-                .find(|s| !self.started.contains_key(*s))
+                .find(|s| !self.started.contains_key(*s) && !self.finished.contains(*s))
                 .cloned()
         })?;
         let (tries, at) = self.started.entry(symbol.clone()).or_insert((0, now));
@@ -265,9 +265,11 @@ async fn session(
                     let (symbol,backfill,result)=done.map_err(|_|MarketError::Transport)?;
                     if backfill{
                         attempted.received(&symbol,&result,super::session::close(day,cfg));
-                        if result.is_err() && attempted.finished.contains(&symbol){
-                            let _=tx.send(Event::StopBackfill(day,symbol.clone())).await;
-                        }
+                    } else if result.is_err() {
+                        attempted.complete(&symbol,&result);
+                    }
+                    if result.is_err() && attempted.finished.contains(&symbol) {
+                        let _=tx.send(Event::StopBackfill(day,symbol.clone())).await;
                     }
                     if let Err(e)=&result{
                         if fatal(e)||matches!(e,MarketError::Disconnected){return result.map(|_|())}
@@ -334,7 +336,9 @@ async fn session(
             }
             let now=Clock::at(Utc::now(),cfg);
             if now.day!=day||now.settled()<=570||pages.len()>=3||Instant::now()<page_at{continue}
-            let due=lines.iter().filter(|(s,_)|requested.get(*s).is_none_or(|t|t.elapsed()>=Duration::from_secs(60)))
+            let due=lines.iter()
+                .filter(|(s,_)|!plan.history_stopped.contains(*s)&& !attempted.finished.contains(*s))
+                .filter(|(s,_)|requested.get(*s).is_none_or(|t|t.elapsed()>=Duration::from_secs(60)))
                 .min_by_key(|(s,_)|requested.get(*s).copied());
             let (name,target,backfill)=if let Some((s,active))=due{
                 requested.insert(s.clone(),Instant::now());

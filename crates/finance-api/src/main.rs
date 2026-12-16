@@ -111,6 +111,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 "FERTILE_PROFILE"
                     | "FERTILE_DATA_ROOT"
                     | "FERTILE_RESEARCH_ROOT"
+                    | "FERTILE_MARKET_SOURCE"
+                    | "FINANCE_MARKET_RADAR_FILE"
                     | "FINANCE_API_BIND_HOST"
                     | "FINANCE_API_PORT"
             )

@@ -40,6 +40,7 @@ pub struct Handle {
     tx: Sender,
 }
 pub struct Owner {
+    lease: std::fs::File,
     root: PathBuf,
     cfg: Arc<Config>,
     manager: Option<ConnectionManager<IbTransport>>,
@@ -75,6 +76,10 @@ impl Owner {
         } else {
             None
         };
+        // Different grants use separate journals but the Terminal connection
+        // and IB line budget still belong to a single owner per installation.
+        let lease = crate::read_store::lock_directory(&root, std::path::Path::new("market-radar"))
+            .map_err(|_| "market radar data directory unavailable or already in use")?;
         let journal = Journal::open(&root, &cfg)?;
         let (tx, rx) = mpsc::channel(1024);
         sources.radar = Some(Handle {
@@ -89,6 +94,7 @@ impl Owner {
                 .map(|reader| Arc::new(std::sync::Mutex::new(reader))),
         });
         Ok(Some(Self {
+            lease,
             root,
             cfg: Arc::new(cfg),
             manager,
@@ -99,6 +105,7 @@ impl Owner {
     }
     pub async fn run(self, mut stop: watch::Receiver<bool>) {
         let Self {
+            lease: _lease,
             root,
             cfg,
             manager,
