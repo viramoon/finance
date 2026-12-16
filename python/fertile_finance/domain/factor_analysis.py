@@ -1,15 +1,14 @@
 """Analyze research factor returns and cross-sectional ranks."""
 
-from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
-from decimal import Decimal, localcontext
-from itertools import groupby
+from decimal import localcontext
 
 import numpy as np
 import pandas as pd
 
 from ..core.research_decimal import RESEARCH_CONTEXT
+from .research_stats import rank_correlation as rank_correlation
 
 with localcontext(RESEARCH_CONTEXT):
     from ..data_layer.historical_factors import FrenchDaily
@@ -49,7 +48,7 @@ def analyze_factors(
 
     cutoff = _session_date(as_of) if as_of is not None else None
     french_input = isinstance(factors, FrenchDaily)
-    if french_input:
+    if isinstance(factors, FrenchDaily):
         factors = _french_frame(factors, cutoff)
     if not factors.columns.is_unique:
         raise ValueError("Factor columns must be unique")
@@ -57,17 +56,19 @@ def analyze_factors(
     if missing:
         raise ValueError(f"Missing factor columns: {', '.join(missing)}")
     returns = _date_indexed(returns, cutoff)
-    factors = _date_indexed(factors, cutoff)
+    daily = _date_indexed(factors, cutoff)
     if returns.empty:
-        factors = factors.iloc[:0]
+        daily = daily.iloc[:0]
     else:
-        factors = factors.loc[returns.index[0]:returns.index[-1]]
+        daily = daily.loc[returns.index[0] : returns.index[-1]]
 
     names = [*REQUIRED_FACTORS]
-    if "Mom" in factors.columns and (not french_input or factors["Mom"].notna().any()):
+    if "Mom" in daily.columns and (not french_input or daily["Mom"].notna().any()):
         names.append("Mom")
     with localcontext(RESEARCH_CONTEXT):
-        aligned = pd.concat([returns.rename("returns"), factors[names]], axis=1, join="outer").sort_index()
+        aligned = pd.concat(
+            [returns.rename("returns"), daily[names]], axis=1, join="outer"
+        ).sort_index()
         aligned = aligned.apply(pd.to_numeric)
         if np.iscomplexobj(aligned.to_numpy()):
             raise ValueError("Daily returns must be real numbers")
@@ -96,45 +97,15 @@ def analyze_factors(
     )
 
 
-def rank_correlation(left: Sequence[Decimal], right: Sequence[Decimal]) -> Decimal | None:
-    """Compute Spearman correlation on already paired scores using average ranks for ties."""
-    if len(left) != len(right):
-        raise ValueError("Rank correlation requires paired values")
-    count = len(left)
-    if count < 2:
-        return None
-    x = _doubled_average_ranks(left)
-    y = _doubled_average_ranks(right)
-    sum_x, sum_y = sum(x), sum(y)
-    variance_x = count * sum(rank**2 for rank in x) - sum_x**2
-    variance_y = count * sum(rank**2 for rank in y) - sum_y**2
-    if not variance_x or not variance_y:
-        return None
-    covariance = count * sum(a * b for a, b in zip(x, y, strict=True)) - sum_x * sum_y
-    with localcontext(RESEARCH_CONTEXT):
-        correlation = Decimal(covariance) / Decimal(variance_x * variance_y).sqrt()
-        return max(Decimal(-1), min(Decimal(1), correlation))
-
-
-def _doubled_average_ranks(values: Sequence[Decimal]) -> list[int]:
-    ranks = [0] * len(values)
-    first = 1
-    for _, indices in groupby(sorted(range(len(values)), key=values.__getitem__), key=values.__getitem__):
-        group = list(indices)
-        last = first + len(group) - 1
-        for index in group:
-            ranks[index] = first + last
-        first = last + 1
-    return ranks
-
-
 def _french_frame(batch: FrenchDaily, cutoff: date | None) -> pd.DataFrame:
     rows = [
         (row.session, row.mkt_rf, row.smb, row.hml, row.mom)
         for row in batch.rows
         if cutoff is None or row.available_on is None or row.available_on <= cutoff
     ]
-    return pd.DataFrame.from_records(rows, columns=["session", *REQUIRED_FACTORS, "Mom"]).set_index("session")
+    return pd.DataFrame.from_records(
+        rows, columns=["session", *REQUIRED_FACTORS, "Mom"]
+    ).set_index("session")
 
 
 def _session_date(value: date | str) -> date:
@@ -143,22 +114,33 @@ def _session_date(value: date | str) -> date:
         if parsed.isoformat() == value:
             return parsed
     elif isinstance(value, datetime):
-        if not pd.isna(value) and value.tzinfo is None and value == pd.Timestamp(value).normalize():
+        if (
+            not pd.isna(value)
+            and value.tzinfo is None
+            and value.time() == datetime.min.time()
+            and getattr(value, "nanosecond", 0) == 0
+        ):
             return value.date()
     elif isinstance(value, date):
         return value
-    raise ValueError(f"Expected an ISO date or a timezone-naive midnight label, got {value!r}")
+    raise ValueError(
+        f"Expected an ISO date or a timezone-naive midnight label, got {value!r}"
+    )
 
 
 def _date_indexed(frame, cutoff: date | None):
-    frame = frame.set_axis(pd.Index([_session_date(label) for label in frame.index], dtype=object))
+    frame = frame.set_axis(
+        pd.Index([_session_date(label) for label in frame.index], dtype=object)
+    )
     if not frame.index.is_unique:
         raise ValueError("Daily return dates must be unique")
     frame = frame.sort_index()
     return frame if cutoff is None else frame.loc[:cutoff]
 
 
-def _ols(outcome: pd.Series, factors: pd.DataFrame) -> tuple[FactorRegression | None, str]:
+def _ols(
+    outcome: pd.Series, factors: pd.DataFrame
+) -> tuple[FactorRegression | None, str]:
     if len(outcome) <= len(factors.columns) + 1:
         return None, "insufficient_observations"
     if outcome.nunique() <= 1:

@@ -2,7 +2,7 @@
 
 用于研究 notebook、数据分析和调用 Nautilus Python API，不负责重新实现 PyO3 绑定或交易核心。未来 notebook 需说明环境版本、输入 catalog 区间、参数、随机种子、成本和结果复现方式；可复用研究脚本需独立 issue 和必要验证。
 
-数据通过配置读取 Parquet catalog。原始数据、大结果、凭据和 notebook 的敏感输出不进 git。历史适配器测试使用 [构造的源格式样本](../tests/fixtures/historical)。研究环境沿用源码构建与依赖锁定。notebook 命名与结果保留期仍为 TBD，由后续 notebook 流程确定。当前 `fertile_finance/backtest_sample.py` 提供上游示例的批任务摘要包装，入口与来源规则见 [API](../docs/api.md)。
+数据通过配置读取 Parquet catalog。原始数据、大结果、凭据和 notebook 的敏感输出不进 git。历史适配器测试使用 [构造的源格式样本](../tests/fixtures/historical)。正式回测环境沿用源码构建与依赖锁定。独立的 [离线研究入口](../docs/colab-research.md) 用 Python 3.12 启动合成 CPU 计划，支持 Google Drive 交接及按次启动 Colab。试验 Notebook 在工作树外生成，保留期限按授权处理。当前 `fertile_finance/backtest_sample.py` 提供上游示例的批任务摘要包装，入口与来源规则见 [API](../docs/api.md)。
 
 finance-backtest-worker 使用已锁定源码环境，通过独立 Python 子进程调度上游示例和具名历史策略。接口请求、进程资源限制和恢复流程见 [回测作业](../docs/backtest-jobs.md)。
 

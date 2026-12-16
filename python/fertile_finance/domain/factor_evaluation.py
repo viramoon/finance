@@ -10,10 +10,9 @@ from statistics import mean, stdev
 from types import MappingProxyType
 from typing import Literal
 
-from .factor_analysis import rank_correlation
 from ..core.research_decimal import RESEARCH_CONTEXT
 from .research_factors import FactorDefinition, FactorSnapshotRow, PointInTimeFactor
-from .research_metrics import TRADING_DAYS
+from .research_stats import TRADING_DAYS, rank_correlation
 
 
 HORIZONS = (1, 5, 20)
@@ -184,10 +183,7 @@ def evaluate_factor(
     marks. Closes are decision-time marks for a hypothetical research portfolio.
     They are used to measure later returns, without modeling order execution.
     """
-    if not isinstance(cost_bps, Decimal) or not cost_bps.is_finite() or cost_bps < 0:
-        raise ValueError("cost_bps must be a nonnegative finite Decimal")
-    if type(quantiles) is not int or quantiles < 2:
-        raise ValueError("quantiles must be an integer of at least two")
+    _check_cost_and_quantiles(cost_bps, quantiles)
     if not isinstance(factor, PointInTimeFactor) or any(
         not isinstance(peer, PointInTimeFactor) for peer in peers
     ):
@@ -220,9 +216,32 @@ def evaluate_factor(
     )
 
 
-def _window_slices(
-    sessions: Sequence[EvaluationSession], windows: Sequence[EvaluationWindow]
-) -> list[slice]:
+def evaluate_fixed_window(
+    factor: PointInTimeFactor,
+    sessions: Sequence[EvaluationSession],
+    phase: Phase,
+    *,
+    cost_bps: Decimal,
+    quantiles: int = 5,
+) -> WindowEvaluation:
+    """Score one isolated partition without loading any subsequent observations."""
+    _check_cost_and_quantiles(cost_bps, quantiles)
+    _check_sessions(sessions)
+    if len(sessions) < 2 or not isinstance(factor, PointInTimeFactor):
+        raise ValueError("Supply a point-in-time factor and at least two sessions")
+    window = EvaluationWindow(phase, phase, sessions[0].session, sessions[-1].session)
+    with localcontext(RESEARCH_CONTEXT):
+        return _evaluate_window(factor, sessions, window, cost_bps, quantiles, {})
+
+
+def _check_cost_and_quantiles(cost_bps, quantiles):
+    if not isinstance(cost_bps, Decimal) or not cost_bps.is_finite() or cost_bps < 0:
+        raise ValueError("cost_bps must be a nonnegative finite Decimal")
+    if type(quantiles) is not int or quantiles < 2:
+        raise ValueError("quantiles must be an integer of at least two")
+
+
+def _check_sessions(sessions):
     if any(not isinstance(row, EvaluationSession) for row in sessions):
         raise ValueError("Evaluation sessions must contain EvaluationSession entries")
     if any(
@@ -232,6 +251,12 @@ def _window_slices(
         raise ValueError(
             "Evaluation dates and decision timestamps must be strictly increasing"
         )
+
+
+def _window_slices(
+    sessions: Sequence[EvaluationSession], windows: Sequence[EvaluationWindow]
+) -> list[slice]:
+    _check_sessions(sessions)
     if any(not isinstance(window, EvaluationWindow) for window in windows):
         raise ValueError("Evaluation windows must contain EvaluationWindow entries")
     phases = [window.phase for window in windows]
