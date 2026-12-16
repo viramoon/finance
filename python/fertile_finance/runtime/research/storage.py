@@ -256,4 +256,12 @@ class Drive(Folder):
         with NamedTemporaryFile(dir=self.root) as file:
             file.write(data)
             file.flush()
-            self._call("copyto", file.name, self.remote + _name(name), "--immutable")
+            # Some rclone versions replace existing single-file destinations
+            # despite --immutable. Skip those and let put() verify the bytes.
+            self._call(
+                "copyto",
+                file.name,
+                self.remote + _name(name),
+                "--ignore-existing",
+                "--immutable",
+            )

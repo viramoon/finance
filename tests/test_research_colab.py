@@ -112,6 +112,7 @@ class FakeDrive:
         self.copies = 0
         self.interrupt = ""
         self.duplicates = False
+        self.arrival: bytes | None = None
         self.truncate = False
 
     def __call__(self, argv, timeout, *, env):
@@ -135,6 +136,10 @@ class FakeDrive:
             _, name = argv[3].split(":", 1)
             if self.interrupt and name.endswith(self.interrupt):
                 raise RuntimeError("simulated upload interruption")
+            if self.arrival is not None:
+                self.objects[folder, name] = self.arrival
+            if "--ignore-existing" in argv and (folder, name) in self.objects:
+                return b""
             assert (folder, name) not in self.objects
             self.objects[folder, name] = Path(argv[2]).read_bytes()
             return b""
@@ -390,3 +395,11 @@ class ColabTest(unittest.TestCase):
         self.assertEqual(self.colab.allocations, 2)
         self.assertEqual(self.colab.uploads.count("holdout.bin"), 1)
         self.assertEqual(self.colab.uploads.count("trial.txt"), 3)
+
+    def test_intervening_drive_object_is_never_replaced_or_trusted(self):
+        drive = Drive(self.local, self.config, "research-out")
+        self.drive.arrival = b"first"
+        with self.assertRaisesRegex(ValueError, "Conflicting"):
+            drive.put("race.bin", b"other")
+        self.assertEqual(self.drive.objects["output_folder", "race.bin"], b"first")
+        drive.put("race.bin", b"first")
