@@ -6,7 +6,15 @@ import secrets
 import time
 from typing import Callable
 
-from ...core.research_plan import MAX_RECORD, Plan, decode, digest, encode, verify
+from ...core.research_plan import (
+    MAX_RECORD,
+    WORKER_PYTHONS,
+    Plan,
+    decode,
+    digest,
+    encode,
+    verify,
+)
 from ...data_layer.research_snapshot import panel
 from ...domain.daily_ridge import evaluate_trial, winner
 from .machine import Machine
@@ -144,7 +152,8 @@ def validated(plan: Plan, data: bytes, task: dict) -> dict:
     if (
         set(env) != {"device", "python", "torch", "cuda"}
         or env["device"] != plan.device
-        or not re.fullmatch(r"3\.12\.\d+", env["python"])
+        or not re.fullmatch(r"\d+\.\d+\.\d+", env["python"])
+        or env["python"].rpartition(".")[0] not in WORKER_PYTHONS
     ):
         raise ValueError("Incompatible research environment")
     if plan.device == "CPU":

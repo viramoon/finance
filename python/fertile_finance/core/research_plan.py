@@ -10,6 +10,8 @@ import time
 
 
 TEMPLATE = "daily-ridge-v1"
+# Only the standalone zipapp supports hosted interpreters outside pyproject.toml.
+WORKER_PYTHONS = ("3.12", "3.13")
 DEVICES = ("CPU", "T4", "L4", "A100", "H100")
 MAX_PART = 16 * 1024 * 1024
 MAX_RECORD = 64 * 1024

@@ -69,7 +69,7 @@ files.download(str(output))
                 "metadata": {},
                 "source": [
                     f"# 合成研究试验 {attempt} · {plan.device}\n",
-                    f"选择 Python 3.12 和 {plan.device}。"
+                    f"选择 Python 3.12 或 3.13，设备选 {plan.device}。"
                     + (
                         f"需预装带 CUDA 的 PyTorch {plan.torch_version}。"
                         if plan.torch_version

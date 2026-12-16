@@ -11,6 +11,7 @@ import sys
 from ...core.research_plan import (
     MAX_PART,
     MAX_RECORD,
+    WORKER_PYTHONS,
     Plan,
     check_int,
     decode,
@@ -23,8 +24,9 @@ from ...domain.daily_ridge import evaluate_trial
 
 
 def hardware(plan: Plan) -> tuple[dict, object]:
-    if sys.version_info[:2] != (3, 12):
-        raise RuntimeError("This research template requires Python 3.12")
+    version = platform.python_version()
+    if version.rpartition(".")[0] not in WORKER_PYTHONS:
+        raise RuntimeError("Expected Python 3.12 or 3.13 for the research worker")
     if shutil.disk_usage(".").free < 256 * 1024**2:
         raise RuntimeError("Insufficient temporary disk")
     if (
@@ -33,7 +35,7 @@ def hardware(plan: Plan) -> tuple[dict, object]:
     ):
         raise RuntimeError("Insufficient free memory")
     environment = {
-        "python": platform.python_version(),
+        "python": version,
         "device": plan.device,
         "torch": None,
         "cuda": None,

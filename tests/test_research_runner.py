@@ -470,3 +470,23 @@ class ResearchTest(unittest.TestCase):
         abandoned.write_bytes(b"{}")
         with self.assertRaisesRegex(ValueError, "Inconsistent manual"):
             self.call("run")
+
+    def test_controller_accepts_verified_hosted_worker_version(self):
+        real = Machine.submit
+
+        def hosted(machine, task):
+            record = decode(real(machine, task))["record"]
+            record["environment"]["python"] = "3.13.18"
+            machine.environment = record["environment"]
+            return encode({"record": record, "sha256": digest(encode(record))})
+
+        with patch("platform.python_version", return_value="3.13.18"):
+            self.assertEqual(hardware(self.plan)[0]["python"], "3.13.18")
+        with (
+            patch("platform.python_version", return_value="3.11.9"),
+            self.assertRaises(RuntimeError),
+        ):
+            hardware(self.plan)
+        with patch.object(Machine, "submit", hosted):
+            self.assertEqual(self.call("run")["attempts"], 3)
+        self.assertEqual(self.call("verify")["trials"], 3)
