@@ -1,4 +1,4 @@
-use super::{model::*, session::Clock};
+use super::model::*;
 use finance_collector::radar::{
     bars::{self, Scan, Signal},
     exact,
@@ -18,13 +18,13 @@ impl Review {
     /// live result from today's final ranking or from backfilled bars.
     pub fn replay(
         &mut self,
-        now: Clock,
+        close: u16,
         symbol: &str,
         bars: &Minutes,
         scan: &Scan,
         ledger: &Ledger,
     ) {
-        let complete = bars::session_bar(bars, now.close).is_some();
+        let complete = bars::session_bar(bars, close).is_some();
         let mut rows = Vec::new();
         let mut run = 0;
         let mut end = 0;
@@ -67,13 +67,13 @@ impl Review {
     }
     pub fn summary(
         &self,
-        now: Clock,
+        day: chrono::NaiveDate,
         universe: usize,
         ledger: &Ledger,
         filter: Option<&str>,
     ) -> RadarReview {
         let mut out = RadarReview {
-            session: now.day,
+            session: day,
             universe,
             ..Default::default()
         };

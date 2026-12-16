@@ -208,10 +208,16 @@ impl State {
             limit: None,
         };
         state.set_series(known);
-        state.tick(now)?;
+        state.handle(now, Event::Tick)?;
         Ok(state)
     }
-    pub fn roll(self, now: Clock) -> Result<Self> {
+    pub fn roll(mut self, now: Clock) -> Result<Self> {
+        // A suspended host can miss every post-close event. Finalize with
+        // the old session's calendar (it may have been an early close).
+        if now.day > self.day && !self.review_started {
+            self.start_review(super::session::close(self.day, &self.cfg))?;
+        }
+        self.flush()?;
         let mut next = Self::new(now, self.cfg, self.journal, self.targets, self.zero)?;
         next.theta_status(self.theta);
         next.ib = self.ib;
@@ -357,6 +363,17 @@ impl State {
                 &(self.invalid, self.corrections),
             )?;
         }
+        if self.review_started && self.review_dirty {
+            self.journal.persist(
+                self.day,
+                "review",
+                "recent",
+                &self
+                    .review
+                    .summary(self.day, self.universe.len(), &self.ledger, None),
+            )?;
+            self.review_dirty = false;
+        }
         Ok(())
     }
     fn line(&mut self, now: Clock, s: String, e: LineEvent) {
@@ -391,9 +408,20 @@ impl State {
             }
         }
     }
-    fn replay(&mut self, now: Clock, s: &str) -> Result<()> {
+    fn start_review(&mut self, close: u16) -> Result<()> {
+        if close == 0 || self.review_started {
+            return Ok(());
+        }
+        for s in self.minutes.keys().cloned().collect::<Vec<_>>() {
+            self.replay(close, &s)?;
+        }
+        self.review_started = true;
+        self.review_dirty = true;
+        Ok(())
+    }
+    fn replay(&mut self, close: u16, s: &str) -> Result<()> {
         let bars = &self.minutes[s];
-        if let Some(bar) = bars::session_bar(bars, now.close) {
+        if let Some(bar) = bars::session_bar(bars, close) {
             self.journal.persist(self.day, "daily", s, &bar)?;
             if self.failed.remove(s) || self.attempts.get(s).is_some_and(|a| a.count > 0) {
                 self.filled.insert(s.to_owned());
@@ -401,7 +429,7 @@ impl State {
         }
         self.review_dirty = true;
         self.review
-            .replay(now, s, bars, &self.scanned[s], &self.ledger);
+            .replay(close, s, bars, &self.scanned[s], &self.ledger);
         self.journal
             .persist(self.day, "outcomes", s, &self.review.recent(s))?;
         Ok(())
@@ -453,7 +481,7 @@ impl State {
         }
         self.scanned.insert(s.into(), scan);
         if now.after() {
-            self.replay(now, s)?;
+            self.replay(now.close, s)?;
         }
         Ok(())
     }
@@ -489,6 +517,11 @@ impl State {
         Ok(true)
     }
     pub fn handle(&mut self, now: Clock, event: Event) -> Result<()> {
+        // The first event after close can be a read or shutdown before a tick.
+        if now.after() {
+            self.start_review(now.close)?;
+        }
+        let known = self.universe.len();
         match event {
             Event::Tick => self.tick(now)?,
             Event::Read(q, reply) => {
@@ -584,6 +617,9 @@ impl State {
             }
             _ => {}
         }
+        // Late non-expiring prints and protected symbols also change the
+        // denominator, even when no new minute evidence arrived.
+        self.review_dirty |= self.universe.len() != known;
         Ok(())
     }
     fn tick(&mut self, now: Clock) -> Result<()> {
@@ -646,24 +682,6 @@ impl State {
             self.changes.truncate(500);
             self.journal
                 .persist(self.day, "changes", "recent", &self.changes)?;
-        }
-        if now.after() && !self.review_started {
-            for s in self.minutes.keys().cloned().collect::<Vec<_>>() {
-                self.replay(now, &s)?;
-            }
-            self.review_started = true;
-            self.review_dirty = true;
-        }
-        if now.after() && self.review_dirty {
-            self.review_dirty = false;
-            self.journal.persist(
-                self.day,
-                "review",
-                "recent",
-                &self
-                    .review
-                    .summary(now, self.universe.len(), &self.ledger, None),
-            )?;
         }
         let count = self.cfg.ib.as_ref().map_or(0, |b| b.backfill);
         let backfill =
@@ -856,10 +874,12 @@ impl State {
             });
         }
         let review = if now.after() {
-            Some(
-                self.review
-                    .summary(now, self.universe.len(), &self.ledger, q.symbol.as_deref()),
-            )
+            Some(self.review.summary(
+                self.day,
+                self.universe.len(),
+                &self.ledger,
+                q.symbol.as_deref(),
+            ))
         } else {
             let mut previous = self.previous.clone();
             if let (Some(r), Some(symbol)) = (&mut previous, q.symbol.as_deref()) {

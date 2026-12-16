@@ -290,6 +290,113 @@ fn after_close_unknown_and_partial_are_not_fabricated_zeroes() {
     assert!(view(&mut s, next, Default::default()).signals.is_empty());
 }
 #[test]
+fn final_review_includes_late_non_expiring_roots_held_and_bars_without_another_tick() {
+    for restart in [false, true] {
+        let dir = tempdir().unwrap();
+        let now = at("21:15:00");
+        let mut s = state(dir.path(), now);
+        let pulse = Pulse {
+            trades: 1,
+            last_ms: Some(now.ms),
+            ..Default::default()
+        };
+        s.handle(
+            now,
+            Trades(
+                now.day,
+                Batch {
+                    pulses: HashMap::from([("OUTSIDE".into(), pulse)]),
+                    ..Default::default()
+                },
+            ),
+        )
+        .unwrap();
+        s.handle(now, Tick).unwrap();
+        let stored: RadarReview = s.journal.recent(now.day, "review").unwrap();
+        assert_eq!((stored.universe, stored.unknown), (3, 3));
+        s.handle(now, Held(now.day, Some(["NEW".into()].into())))
+            .unwrap();
+        s.handle(now, Tick).unwrap();
+        let stored: RadarReview = s.journal.recent(now.day, "review").unwrap();
+        assert_eq!((stored.universe, stored.unknown), (4, 4));
+        s.handle(
+            now,
+            Bars {
+                day: now.day,
+                symbol: "BETA".into(),
+                bars: Some(bars(586)),
+                backfill: true,
+            },
+        )
+        .unwrap();
+        let next = Clock::at("2026-12-17T12:00:00Z".parse().unwrap(), &cfg());
+        let mut s = if restart {
+            s.handle(now, Stop).unwrap();
+            s.flush().unwrap();
+            drop(s);
+            state(dir.path(), next)
+        } else {
+            s.roll(next).unwrap()
+        };
+        let review = view(&mut s, next, Default::default()).review.unwrap();
+        assert_eq!(review.session, now.day);
+        assert_eq!((review.universe, review.unknown, review.partial), (4, 3, 1));
+        assert_eq!((review.missed, review.captured), (1, 0));
+    }
+}
+#[test]
+fn first_event_after_close_can_be_shutdown() {
+    let dir = tempdir().unwrap();
+    let before = at("20:59:30");
+    let mut s = state(dir.path(), before);
+    s.handle(
+        before,
+        Bars {
+            day: before.day,
+            symbol: "ALPHA".into(),
+            bars: Some(bars(586)),
+            backfill: false,
+        },
+    )
+    .unwrap();
+    s.flush().unwrap();
+    assert!(
+        s.journal
+            .recent::<Option<RadarReview>>(before.day, "review")
+            .unwrap()
+            .is_none()
+    );
+    s.handle(at("21:00:01"), Stop).unwrap();
+    s.flush().unwrap();
+    let stored: RadarReview = s.journal.recent(before.day, "review").unwrap();
+    assert_eq!((stored.partial, stored.unknown, stored.missed), (1, 1, 1));
+}
+#[test]
+fn resume_next_session_finalizes_only_observed_evidence_even_on_a_half_day() {
+    let dir = tempdir().unwrap();
+    let before = Clock::at("2026-11-27T17:59:30Z".parse().unwrap(), &cfg());
+    let mut s = state(dir.path(), before);
+    assert_eq!(before.close, 780);
+    s.handle(
+        before,
+        Bars {
+            day: before.day,
+            symbol: "ALPHA".into(),
+            bars: Some(bars(779)),
+            backfill: false,
+        },
+    )
+    .unwrap();
+    // Resume over the weekend before the first post-close tick.
+    let next = Clock::at("2026-11-30T13:00:00Z".parse().unwrap(), &cfg());
+    let mut s = s.roll(next).unwrap();
+    let r = view(&mut s, next, Default::default());
+    let review = r.review.unwrap();
+    assert_eq!(review.session, before.day);
+    assert_eq!((review.partial, review.complete, review.missed), (1, 0, 1));
+    assert!(r.rows.iter().all(|row| row.latest.is_none()));
+}
+#[test]
 fn merge_exact_flow_and_sort_outside_watchlist() {
     let dir = tempdir().unwrap();
     let start = at("14:30:00");

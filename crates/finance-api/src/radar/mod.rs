@@ -144,13 +144,13 @@ impl Owner {
             while let Some(event) = rx.blocking_recv() {
                 let now = Clock::at(Utc::now(), &config);
                 if now.day != state.day {
-                    state.flush()?;
                     state = state.roll(now)?;
                 }
-                if matches!(event, Event::Stop) {
+                let stop = matches!(event, Event::Stop);
+                state.handle(now, event)?;
+                if stop {
                     break;
                 }
-                state.handle(now, event)?;
             }
             state.flush()
         });
