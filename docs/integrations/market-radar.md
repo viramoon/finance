@@ -62,7 +62,9 @@ api:
         backup_personal_drive: false
 ```
 
-托管环境也可保持 release 只读，通过 `FINANCE_MARKET_RADAR_FILE` 指向安装目录之外的绝对路径。文件顶层只填以上 `market_radar` 下的字段，如 `core`、`local`、`theta`、`ib`。文件限 1 MiB、权限 0600，不可为链接，不可同时在 profile 和独立文件中配置。在 `FERTILE_MARKET_SOURCE=replay` 时只接受本机数据源。服务对数据根下的 `market-radar` 目录加独占锁，不同授权组合也不允许并行启动。切换进程时，候选健康检查不得加载雷达，正式启动前应等待旧所有者退出。独立数据目录之间仍需由部署者保证只分配一次 Terminal 连接与行情额度。
+托管环境也可保持 release 只读，通过 `FINANCE_MARKET_RADAR_FILE` 指向安装目录之外的绝对路径。文件顶层只填以上 `market_radar` 下的字段，如 `core`、`local`、`theta`、`ib`。文件限 1 MiB、属主为服务用户、权限 0600，不可为链接，不可同时在 profile 和独立文件中配置。在 `FERTILE_MARKET_SOURCE=replay` 时只接受本机数据源。服务对数据根下的 `market-radar` 目录加独占锁，不同授权组合也不允许并行启动。切换进程时，候选健康检查不得加载雷达，正式启动前应等待旧所有者退出。独立数据目录之间仍需由部署者保证只分配一次 Terminal 连接与行情额度。
+
+正式启动会以 0700 创建 `$FERTILE_DATA_ROOT/market-radar`，对已有目录校验属主与 0700 权限，不自动改权限。先导入 CSV 时也请按此方式建目录。使用目标版本的 `finance-api check-market-radar` 在相同运行环境中校验设置、来源授权、IB client ID 和已有目录，即使旧进程持有写锁也可检查。命令只读，不开监听端口、不申请订阅、不创建数据库。返回成功仅代表配置检查通过。实际数据可用性要看正式接口返回的来源状态、有效行情线数与最近更新。
 
 - IBKR 沿用 [Gateway 模式、账户校验与防写保护](ib.md)。单独指定正数 client ID，避开 probe、collector、trader 及其它已占用的 ID。启用 `ib` 时移除 `api.subscription_owner`。传统模式的期权链和 OPRA 观测仅在原所有者运行时可用。雷达的期权权限来自 Theta。不要在多进程之间重复分配同一份预算。
 - `protect_positions: true` 时每 30 秒读取 `$FERTILE_DATA_ROOT/market-radar/held.txt`，每行一个大写底层代码。文件缺失或格式错误时标记离线，同一交易日内保留上一次有效清单。空文件会清空清单。只读 SDK 禁止账户持仓查询。此处没有自动持仓同步，不填写账户、张数或成本。静态 `locked` 也会获得优先保护，`watch` 只加分。

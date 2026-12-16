@@ -880,9 +880,20 @@ fn private_radar_file_has_one_owner_and_cannot_override_the_release() {
         )
     };
     let owner = attach().unwrap().unwrap();
+    let data = root.join("market-radar");
+    assert_eq!(
+        fs::metadata(&data).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
     assert!(attach().is_err());
     drop(owner);
     assert!(attach().unwrap().is_some());
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o750)).unwrap();
+    assert!(attach().is_err());
+    assert_eq!(
+        fs::metadata(&data).unwrap().permissions().mode() & 0o777,
+        0o750
+    );
     write(
         "cloudbox.yaml",
         &format!("api:\n  market_radar:\n    {local}\n"),

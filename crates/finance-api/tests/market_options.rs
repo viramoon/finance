@@ -1190,3 +1190,59 @@ async fn live_exposure_labels_model_precision_without_rounding_observed_spot_or_
     )
     .await;
 }
+
+#[test]
+fn managed_radar_preflight_is_private_read_only_and_works_during_handoff() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let radar = root.join("market-radar");
+    let path = root.join("private.yaml");
+    let local = "local: {source: local, product: ohlcv, license: fixture, display_live: true, record_local: true, derive_non_display: true, backup_personal_drive: false}";
+    fs::write(&path, local).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let preflight = || {
+        Command::new(env!("CARGO_BIN_EXE_finance-api"))
+            .arg("check-market-radar")
+            .env_clear()
+            .env("FERTILE_MARKET_SOURCE", "replay")
+            .env("FERTILE_DATA_ROOT", &root)
+            .env("FINANCE_MARKET_RADAR_FILE", &path)
+            .env(
+                "FINANCE_CONFIG_DIR",
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config"),
+            )
+            .output()
+            .unwrap()
+    };
+    let result = preflight();
+    assert!(result.status.success(), "{:?}", result.stderr);
+    assert!(result.stdout.is_empty());
+    assert!(!radar.exists());
+    fs::create_dir(&radar).unwrap();
+    fs::set_permissions(&radar, fs::Permissions::from_mode(0o750)).unwrap();
+    assert!(!preflight().status.success());
+    assert_eq!(
+        fs::metadata(&radar).unwrap().permissions().mode() & 0o777,
+        0o750
+    );
+    fs::set_permissions(&radar, fs::Permissions::from_mode(0o700)).unwrap();
+    let incumbent = fs::File::open(&radar).unwrap();
+    incumbent.try_lock().unwrap();
+    assert!(preflight().status.success());
+    assert_eq!(fs::read_dir(&radar).unwrap().count(), 0);
+    fs::write(&path, "unknown: PRIVATE_FIXTURE_VALUE").unwrap();
+    let rejected = preflight();
+    assert!(!rejected.status.success());
+    assert!(!String::from_utf8_lossy(&rejected.stderr).contains("PRIVATE_FIXTURE_VALUE"));
+    fs::write(&path, "{}").unwrap();
+    assert!(!preflight().status.success());
+    fs::write(&path, local).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!preflight().status.success());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    drop(incumbent);
+    fs::remove_dir(&radar).unwrap();
+    symlink(&root, &radar).unwrap();
+    assert!(!preflight().status.success());
+}

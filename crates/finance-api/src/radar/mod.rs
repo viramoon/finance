@@ -49,18 +49,12 @@ pub struct Owner {
     journal: Journal,
 }
 impl Owner {
-    pub fn attach(
-        sources: &mut MarketReadSources,
-        config: Option<Config>,
-        root: PathBuf,
+    fn manager(
+        cfg: &Config,
         load: impl FnOnce() -> finance_ib::Result<IbConfig>,
-    ) -> Result<Option<Self>, Box<dyn Error>> {
-        let Some(cfg) = config else { return Ok(None) };
+    ) -> Result<Option<ConnectionManager<IbTransport>>, Box<dyn Error>> {
         cfg.validate()?;
-        let manager = if let Some(b) = &cfg.ib {
-            if sources.option_lines.is_some() {
-                return Err("competing IB market owners".into());
-            }
+        if let Some(b) = &cfg.ib {
             let mut settings = load()?;
             if [
                 settings.probe_client_id,
@@ -72,14 +66,42 @@ impl Owner {
                 return Err("radar requires a dedicated IB client ID".into());
             }
             settings.probe_client_id = b.client_id;
-            Some(ConnectionManager::new(settings, IbTransport)?)
+            Ok(Some(ConnectionManager::new(settings, IbTransport)?))
         } else {
-            None
-        };
+            Ok(None)
+        }
+    }
+
+    /// Validate the production settings with no writer lock, database, socket
+    /// or market subscription. Safe while the incumbent owns the directory.
+    pub fn check(
+        cfg: &Config,
+        root: &std::path::Path,
+        load: impl FnOnce() -> finance_ib::Result<IbConfig>,
+    ) -> Result<(), Box<dyn Error>> {
+        Self::manager(cfg, load)?;
+        if !root.is_dir() {
+            return Err("market radar data root unavailable".into());
+        }
+        crate::read_store::private_directory(root, std::path::Path::new("market-radar"), false)?;
+        Ok(())
+    }
+
+    pub fn attach(
+        sources: &mut MarketReadSources,
+        config: Option<Config>,
+        root: PathBuf,
+        load: impl FnOnce() -> finance_ib::Result<IbConfig>,
+    ) -> Result<Option<Self>, Box<dyn Error>> {
+        let Some(cfg) = config else { return Ok(None) };
+        if cfg.ib.is_some() && sources.option_lines.is_some() {
+            return Err("competing IB market owners".into());
+        }
+        let manager = Self::manager(&cfg, load)?;
         // Different grants use separate journals but the Terminal connection
         // and IB line budget still belong to a single owner per installation.
         let lease = crate::read_store::lock_directory(&root, std::path::Path::new("market-radar"))
-            .map_err(|_| "market radar data directory unavailable or already in use")?;
+            .map_err(|_| "market radar requires an available, user-owned 0700 directory and a single writer")?;
         let journal = Journal::open(&root, &cfg)?;
         let (tx, rx) = mpsc::channel(1024);
         sources.radar = Some(Handle {

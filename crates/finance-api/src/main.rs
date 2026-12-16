@@ -98,9 +98,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         )
         .await;
     }
-    if !args.is_empty() {
+    let check_radar = args == ["check-market-radar"];
+    if !args.is_empty() && !check_radar {
         return Err(
-            "usage: finance-api [export-openapi|export-read-stream DIRECTORY|serve-isolated DATA_ROOT RESEARCH_ROOT PORT]"
+            "usage: finance-api [check-market-radar|export-openapi|export-read-stream DIRECTORY|serve-isolated DATA_ROOT RESEARCH_ROOT PORT]"
                 .into(),
         );
     }
@@ -125,6 +126,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let profile = env
         .get("FERTILE_PROFILE")
         .map_or("cloudbox", String::as_str);
+    if check_radar {
+        let cfg = settings
+            .api
+            .market_radar
+            .as_ref()
+            .ok_or("market radar not configured")?;
+        return finance_api::radar::Owner::check(cfg, &settings.paths.data_root, || {
+            finance_ib::IbConfig::from_environment(&dir, profile)
+        });
+    }
     let binance_config = std::env::var_os("FINANCE_BINANCE_CONFIG")
         .map(PathBuf::from)
         .unwrap_or_else(|| dir.join("binance").join(format!("{profile}.yaml")));

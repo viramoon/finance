@@ -60,7 +60,7 @@ fn merge(base: &mut Value, overlay: Value) {
 // A managed release is immutable. This file can enable only the radar,
 // never replace the shared IB, listener, or data-root configuration.
 fn private_radar(path: &Path) -> Result<crate::radar::Config, Box<dyn Error>> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::MetadataExt;
 
     let relative = path
         .strip_prefix("/")
@@ -68,8 +68,11 @@ fn private_radar(path: &Path) -> Result<crate::radar::Config, Box<dyn Error>> {
     let file = crate::read_store::open_file(Path::new("/"), relative)?
         .ok_or("private radar configuration is missing")?;
     let meta = file.metadata()?;
-    if meta.permissions().mode() & 0o077 != 0 || meta.len() > 1024 * 1024 {
-        return Err("radar configuration requires a private file up to 1 MiB".into());
+    if meta.uid() != rustix::process::geteuid().as_raw()
+        || meta.mode() & 0o7777 != 0o600
+        || meta.len() > 1024 * 1024
+    {
+        return Err("radar configuration requires an owner-only 0600 file up to 1 MiB".into());
     }
     // A parse error can include the input value. Avoid echoing private settings.
     serde_yaml::from_reader(file).map_err(|_| "invalid private radar configuration".into())

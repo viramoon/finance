@@ -15,12 +15,12 @@ struct Directory {
     path: PathBuf,
 }
 
-fn directory(root: &Path, relative: &Path, create: bool) -> io::Result<Option<Directory>> {
+fn directory(root: &Path, relative: &Path, create: Option<Mode>) -> io::Result<Option<Directory>> {
     // The configured root itself is trusted. Descend from its descriptor so
     // opening or creating a child cannot cross a linked parent.
     let mut path = match fs::canonicalize(root) {
         Ok(path) => path,
-        Err(err) if !create && err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) if create.is_none() && err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
     };
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
@@ -30,14 +30,14 @@ fn directory(root: &Path, relative: &Path, create: bool) -> io::Result<Option<Di
             return Err(invalid_path());
         };
         let child = match openat(&fd, name, flags, Mode::empty()) {
-            Err(Errno::NOENT) if create => {
-                match mkdirat(&fd, name, Mode::from_bits_truncate(0o777)) {
+            Err(Errno::NOENT) => {
+                let Some(mode) = create else { return Ok(None) };
+                match mkdirat(&fd, name, mode) {
                     Ok(()) | Err(Errno::EXIST) => {}
                     Err(err) => return Err(err.into()),
                 }
                 openat(&fd, name, flags, Mode::empty())
             }
-            Err(Errno::NOENT) => return Ok(None),
             opened => opened,
         }?;
         fd = File::from(child);
@@ -58,7 +58,8 @@ impl Directory {
     ) -> io::Result<Option<(Self, &'a std::ffi::OsStr)>> {
         let parent = relative.parent().ok_or_else(invalid_path)?;
         let name = relative.file_name().ok_or_else(invalid_path)?;
-        Ok(directory(root, parent, create)?.map(|dir| (dir, name)))
+        let mode = create.then_some(Mode::from_bits_truncate(0o777));
+        Ok(directory(root, parent, mode)?.map(|dir| (dir, name)))
     }
 
     fn regular(&self, name: &std::ffi::OsStr) -> io::Result<Option<File>> {
@@ -76,12 +77,34 @@ impl Directory {
     }
 }
 
+/// The configured root may be shared. Check the opened child descriptor before
+/// creating the journal and never change permissions on an existing directory.
+pub(crate) fn private_directory(
+    root: &Path,
+    relative: &Path,
+    create: bool,
+) -> io::Result<Option<File>> {
+    use std::os::unix::fs::MetadataExt;
+
+    let Some(dir) = directory(root, relative, create.then_some(Mode::RWXU))? else {
+        return Ok(None);
+    };
+    let meta = dir.fd.metadata()?;
+    if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o777 != 0o700 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "expected a private 0700 directory",
+        ));
+    }
+    Ok(Some(dir.fd))
+}
+
 /// Keep the returned descriptor alive for the whole lifetime of the writer.
 /// Never place this advisory lock on a SQLite file itself.
 pub(crate) fn lock_directory(root: &Path, relative: &Path) -> io::Result<File> {
-    let dir = directory(root, relative, true)?.ok_or_else(invalid_path)?;
-    dir.fd.try_lock()?;
-    Ok(dir.fd)
+    let fd = private_directory(root, relative, true)?.ok_or_else(invalid_path)?;
+    fd.try_lock()?;
+    Ok(fd)
 }
 
 pub(crate) fn open_file(root: &Path, relative: &Path) -> io::Result<Option<File>> {
