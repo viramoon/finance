@@ -715,3 +715,127 @@ fn partial_backfill_needs_full_rth_and_feed_gaps_survive_restart() {
         (3, 2, 1)
     );
 }
+
+#[test]
+fn after_hours_attempts_survive_restarts_and_other_sources_repair_missing_bars() {
+    let cfg = cfg();
+    let root = tempdir().unwrap();
+    let start = at("21:06:00");
+    let make = |now: Clock| {
+        let (tx, plans) = watch::channel(Targets::default());
+        let mut s = State::new(
+            now,
+            cfg.clone(),
+            Journal::open(root.path(), &cfg).unwrap(),
+            tx,
+            watch::channel(Arc::default()).0,
+        )
+        .unwrap();
+        s.handle(
+            now,
+            Event::Archive(
+                now.day,
+                Some(store::Archive {
+                    daily: Some(Default::default()),
+                    minutes: None,
+                }),
+            ),
+        )
+        .unwrap();
+        s.handle(now, Expirations(now.day, Some(Default::default())))
+            .unwrap();
+        s.handle(now, Tick).unwrap();
+        (s, plans)
+    };
+    let reserve = |s: &mut State, now: Clock, symbol: &str| {
+        let (tx, mut rx) = oneshot::channel();
+        s.handle(now, ReserveBackfill(now.day, symbol.into(), tx))
+            .unwrap();
+        rx.try_recv().unwrap()
+    };
+    let (mut s, plans) = make(start);
+    assert!(plans.borrow().backfill.contains(&"ALPHA".to_owned()));
+    assert!(reserve(&mut s, start, "ALPHA"));
+    assert!(!reserve(&mut s, start, "ALPHA"));
+    s.handle(
+        start,
+        Bars {
+            day: start.day,
+            symbol: "ALPHA".into(),
+            backfill: true,
+            bars: Some(bars(959)),
+        },
+    )
+    .unwrap();
+    assert!(reserve(&mut s, start, "BETA"));
+    s.handle(start, StopBackfill(start.day, "BETA".into()))
+        .unwrap();
+    s.handle(
+        start,
+        Bars {
+            day: start.day,
+            symbol: "BETA".into(),
+            backfill: true,
+            bars: None,
+        },
+    )
+    .unwrap();
+    drop(s);
+    let (mut s, _) = make(start);
+    assert!(!reserve(&mut s, start, "ALPHA"));
+    let later = at("21:08:00");
+    assert!(!reserve(&mut s, later, "BETA"));
+    assert_eq!(
+        view(&mut s, later, RadarQuery::default())
+            .totals
+            .backfill_errors,
+        2
+    );
+    s.handle(
+        later,
+        Event::Archive(
+            later.day,
+            Some(store::Archive {
+                daily: None,
+                minutes: Some(HashMap::from([("ALPHA".into(), bars(960).split_off(&960))])),
+            }),
+        ),
+    )
+    .unwrap();
+    let summary = view(&mut s, later, RadarQuery::default()).totals;
+    assert_eq!((summary.backfilled, summary.backfill_errors), (1, 1));
+    drop(s);
+    let (mut s, _) = make(later);
+    let summary = view(&mut s, later, RadarQuery::default()).totals;
+    assert_eq!((summary.backfilled, summary.backfill_errors), (1, 1));
+    assert!(!reserve(&mut s, later, "ALPHA"));
+}
+#[test]
+fn interrupted_jobs_still_count_against_per_day_request_budget() {
+    let dir = tempdir().unwrap();
+    let mut c = (*cfg()).clone();
+    c.local = None;
+    c.theta = None;
+    c.ib.as_mut().unwrap().backfill = 1;
+    for (stamp, expected) in [
+        ("21:05:00", true),
+        ("21:05:59", false),
+        ("21:06:01", true),
+        ("21:07:02", true),
+        ("21:09:30", false),
+    ] {
+        let now = at(stamp);
+        let mut s = State::new(
+            now,
+            Arc::new(c.clone()),
+            Journal::open(dir.path(), &c).unwrap(),
+            watch::channel(Targets::default()).0,
+            watch::channel(Arc::default()).0,
+        )
+        .unwrap();
+        let (tx, mut rx) = oneshot::channel();
+        s.handle(now, ReserveBackfill(now.day, "ALPHA".into(), tx))
+            .unwrap();
+        assert_eq!(rx.try_recv().unwrap(), expected);
+    }
+}

@@ -192,9 +192,9 @@ impl Backfill {
             .iter()
             .find(|(s, (tries, at))| {
                 !self.finished.contains(*s)
-                    && candidates.contains(s)
                     && *tries < 3
                     && now.duration_since(*at) >= Duration::from_secs(60)
+                    && candidates.contains(s)
             })
             .map(|(s, _)| s.clone());
         let symbol = retry.or_else(|| {
@@ -263,7 +263,12 @@ async fn session(
                 error=market.disconnected()=>return Err(error),
                 Some(done)=pages.join_next(),if !pages.is_empty()=>{
                     let (symbol,backfill,result)=done.map_err(|_|MarketError::Transport)?;
-                    if backfill{attempted.received(&symbol,&result,super::session::close(day,cfg));}
+                    if backfill{
+                        attempted.received(&symbol,&result,super::session::close(day,cfg));
+                        if result.is_err() && attempted.finished.contains(&symbol){
+                            let _=tx.send(Event::StopBackfill(day,symbol.clone())).await;
+                        }
+                    }
                     if let Err(e)=&result{
                         if fatal(e)||matches!(e,MarketError::Disconnected){return result.map(|_|())}
                         if matches!(e,MarketError::Pacing){page_at=Instant::now()+Duration::from_secs(60);}
@@ -335,6 +340,9 @@ async fn session(
                 requested.insert(s.clone(),Instant::now());
                 (s.clone(),Some(active.contract.clone()),false)
             }else if let Some(s)=attempted.take(&plan.backfill,options.backfill,Instant::now()){
+                let (reply,rx)=oneshot::channel();
+                if tx.send(Event::ReserveBackfill(day,s.clone(),reply)).await.is_err(){return Ok(())}
+                if !rx.await.unwrap_or(false){continue}
                 (s,None,true)
             }else{continue};
             page_at=Instant::now()+Duration::from_millis(400);

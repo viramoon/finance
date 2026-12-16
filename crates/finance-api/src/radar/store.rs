@@ -156,6 +156,73 @@ impl Journal {
             CREATE TABLE IF NOT EXISTS minutes(
               session TEXT NOT NULL,symbol TEXT NOT NULL,end_minute INTEGER NOT NULL,value TEXT NOT NULL,
               PRIMARY KEY(session,symbol,end_minute)) WITHOUT ROWID;")?;
+        if conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 2 {
+            // Early local installations used the raw contract identity for
+            // ordering. Migrate it atomically, including duplicate replays.
+            let tx = conn.unchecked_transaction()?;
+            loop {
+                let keys = tx
+                    .prepare("SELECT session,ms,id FROM alerts WHERE instr(id,':')>0 LIMIT 512")?
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, u32>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                if keys.is_empty() {
+                    break;
+                }
+                for (day, ms, key) in keys {
+                    let hash = format!("{:x}", Sha256::digest(key.as_bytes()));
+                    tx.execute(
+                        "UPDATE OR IGNORE alerts SET id=?4 WHERE session=?1 AND ms=?2 AND id=?3",
+                        params![day, ms, key, hash],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM alerts WHERE session=?1 AND ms=?2 AND id=?3",
+                        params![day, ms, key],
+                    )?;
+                }
+            }
+            // Preserve the extent of already observed prints even if an
+            // earlier process recorded no connection counters. Do not invent
+            // continuous coverage or infer a direction against condition flags.
+            tx.execute_batch("UPDATE alerts SET value=json_set(value,
+                '$.taker','unknown','$.inferred_dealer_change',NULL,
+                '$.kind','block','$.cluster_premium',NULL)
+                WHERE (json_extract(value,'$.condition')=145 AND json_extract(value,'$.taker')='sell')
+                   OR (json_extract(value,'$.condition')=146 AND json_extract(value,'$.taker')='buy');")?;
+            let ranges = tx
+                .prepare("SELECT session,MIN(ms),MAX(ms) FROM alerts GROUP BY session")?
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, u32>(1)?,
+                        r.get::<_, u32>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (day, start, end) in ranges {
+                use rusqlite::OptionalExtension;
+                let body:Option<String>=tx.query_row("SELECT value FROM entries WHERE session=?1 AND kind='coverage' AND key='recent'",
+                    [&day],|r|r.get(0)).optional()?;
+                let mut coverage: super::alerts::RadarFlowCoverage = body
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()?
+                    .unwrap_or_default();
+                coverage.first_ms = Some(coverage.first_ms.unwrap_or(start).min(start));
+                coverage.last_ms = Some(coverage.last_ms.unwrap_or(end).max(end));
+                tx.execute(
+                    "INSERT OR REPLACE INTO entries VALUES(?1,'coverage','recent',?2)",
+                    params![day, serde_json::to_string(&coverage)?],
+                )?;
+            }
+            tx.pragma_update(None, "user_version", 2)?;
+            tx.commit()?;
+        }
         Ok(Self(conn))
     }
     pub fn prune(&self, day: NaiveDate) -> Result<()> {

@@ -218,6 +218,65 @@ mod tests {
     }
 
     #[test]
+    fn old_ledger_identity_is_migrated_once_and_never_used_as_a_cursor() {
+        let dir = tempdir().unwrap();
+        let cfg = cfg();
+        let day = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let source = Journal::open(dir.path(), &cfg).unwrap();
+        let mut entry = example(day, 9);
+        entry.kind = PrintKind::Cluster;
+        entry.condition = 145;
+        entry.taker = TakerSide::Sell;
+        entry.inferred_dealer_change = Some("400".into());
+        entry.cluster_premium = Some("300000".into());
+        source
+            .persist(
+                day,
+                "coverage",
+                "recent",
+                &RadarFlowCoverage {
+                    first_ms: Some(entry.ms + 20),
+                    last_ms: Some(entry.ms + 120),
+                    connections: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        source
+            .0
+            .execute(
+                "INSERT INTO alerts VALUES (?1,?2,?3,?4,?5)",
+                params![
+                    day.to_string(),
+                    entry.ms,
+                    format!("SYNTH:{}:80:P:12:9", entry.expiry),
+                    entry.symbol,
+                    serde_json::to_string(&entry).unwrap()
+                ],
+            )
+            .unwrap();
+        source.0.pragma_update(None, "user_version", 0).unwrap();
+        drop(source);
+        let source = Journal::open(dir.path(), &cfg).unwrap();
+        source.append_alerts(day, &[entry]).unwrap();
+        assert_eq!(source.alerts(day, None).unwrap().len(), 1);
+        let all = source.alerts(day, None).unwrap();
+        assert_eq!(all[0].kind, PrintKind::Block);
+        assert_eq!(all[0].taker, TakerSide::Unknown);
+        assert_eq!(all[0].cluster_premium, None);
+        assert_eq!(all[0].inferred_dealer_change, None);
+        let coverage: RadarFlowCoverage = source.recent(day, "coverage").unwrap();
+        assert_eq!(coverage.first_ms, Some(all[0].ms));
+        assert_eq!(coverage.last_ms, Some(all[0].ms + 120));
+        assert_eq!(coverage.connections, 1);
+        let id: String = source
+            .0
+            .query_row("SELECT id FROM alerts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(id.len(), 64);
+        assert!(!id.contains(':'));
+    }
+    #[test]
     fn archive_pages_all_same_millisecond_with_later_arrivals_and_server_filters() {
         let dir = tempdir().unwrap();
         let day = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();

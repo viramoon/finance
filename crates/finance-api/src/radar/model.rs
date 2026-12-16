@@ -196,6 +196,8 @@ pub(super) enum Event {
     Limit(NaiveDate, usize),
     Held(NaiveDate, Option<BTreeSet<String>>),
     Line(NaiveDate, String, LineEvent),
+    ReserveBackfill(NaiveDate, String, oneshot::Sender<bool>),
+    StopBackfill(NaiveDate, String),
     Bars {
         day: NaiveDate,
         symbol: String,

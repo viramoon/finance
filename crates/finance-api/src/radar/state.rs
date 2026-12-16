@@ -36,6 +36,20 @@ impl Line {
                 .is_some_and(|(at, _)| now.ms.checked_sub(*at).is_some_and(|age| age <= 90_000))
     }
 }
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Attempt {
+    count: u8,
+    last_ms: u32,
+    stopped: bool,
+}
+impl Attempt {
+    fn available(&self, now: Clock) -> bool {
+        !self.stopped
+            && self.count < 3
+            && (self.count == 0 || now.ms.saturating_sub(self.last_ms) >= 60_000)
+    }
+}
+
 pub(super) struct State {
     pub day: NaiveDate,
     pub cfg: Arc<Config>,
@@ -57,6 +71,8 @@ pub(super) struct State {
     startup_ms: u32,
     plan_refresh: bool,
     backfill_plan: Vec<String>,
+    attempts: HashMap<String, Attempt>,
+    fetching: HashSet<String>,
     changes: VecDeque<RadarMove>,
     signals: Vec<RadarSignal>,
     ib: FeedState,
@@ -137,6 +153,13 @@ impl State {
         let history = init(cfg.local.is_some());
         let bars = init(cfg.ib.is_some() || cfg.local.is_some());
         let backfill_plan = journal.recent(day, "backfill")?;
+        let attempts = journal.entries::<Attempt>(day, "attempt")?;
+        let (filled, failed) = attempts.keys().cloned().partition(|s| {
+            minutes
+                .get(s)
+                .and_then(|m| bars::session_bar(m, now.close))
+                .is_some()
+        });
         let mut state = Self {
             day,
             cfg,
@@ -158,6 +181,8 @@ impl State {
             startup_ms: now.ms,
             plan_refresh: true,
             backfill_plan,
+            attempts,
+            fetching: HashSet::new(),
             changes,
             signals,
             ib,
@@ -170,8 +195,8 @@ impl State {
             coverage_dirty: false,
             invalid,
             corrections,
-            filled: HashSet::new(),
-            failed: HashSet::new(),
+            filled,
+            failed,
             targets,
             zero,
             dirty: HashSet::new(),
@@ -366,6 +391,9 @@ impl State {
         let bars = &self.minutes[s];
         if let Some(bar) = bars::session_bar(bars, now.close) {
             self.journal.persist(self.day, "daily", s, &bar)?;
+            if self.failed.remove(s) || self.attempts.contains_key(s) {
+                self.filled.insert(s.to_owned());
+            }
         }
         self.review_dirty = true;
         self.review
@@ -425,6 +453,37 @@ impl State {
         }
         Ok(())
     }
+    // Account for attempts durably before any contract lookup or history
+    // request. An interrupted job counts against today's cap after a restart.
+    fn reserve(&mut self, now: Clock, symbol: &str) -> Result<bool> {
+        if !now.after()
+            || now.minute() < now.close + 3
+            || now.minute() >= 1200
+            || self.fetching.contains(symbol)
+            || self.filled.contains(symbol)
+            || !self
+                .backfill_plan
+                .iter()
+                .take(self.cfg.ib.as_ref().map_or(0, |b| b.backfill))
+                .any(|s| s == symbol)
+            || self
+                .minutes
+                .get(symbol)
+                .and_then(|m| bars::session_bar(m, now.close))
+                .is_some()
+        {
+            return Ok(false);
+        }
+        let a = self.attempts.entry(symbol.to_owned()).or_default();
+        if !a.available(now) {
+            return Ok(false);
+        }
+        a.count += 1;
+        a.last_ms = now.ms;
+        self.journal.persist(self.day, "attempt", symbol, a)?;
+        self.fetching.insert(symbol.to_owned());
+        Ok(true)
+    }
     pub fn handle(&mut self, now: Clock, event: Event) -> Result<()> {
         match event {
             Event::Tick => self.tick(now)?,
@@ -441,6 +500,11 @@ impl State {
                 self.ib = status;
                 if status != FeedState::Connected {
                     self.lines.clear();
+                    for s in self.fetching.drain() {
+                        if !self.filled.contains(&s) {
+                            self.failed.insert(s);
+                        }
+                    }
                 }
             }
             Event::Archive(d, archive) if d == self.day => self.apply_archive(now, archive)?,
@@ -471,12 +535,25 @@ impl State {
                 }
             }
             Event::Line(d, s, e) if d == self.day => self.line(now, s, e),
+            Event::ReserveBackfill(day, symbol, reply) => {
+                let allowed = day == self.day && self.reserve(now, &symbol)?;
+                let _ = reply.send(allowed);
+            }
+            Event::StopBackfill(day, symbol) if day == self.day => {
+                if let Some(a) = self.attempts.get_mut(&symbol) {
+                    a.stopped = true;
+                    self.journal.persist(self.day, "attempt", &symbol, a)?;
+                }
+            }
             Event::Bars {
                 day,
                 symbol,
                 bars,
                 backfill,
             } if day == self.day => {
+                if backfill {
+                    self.fetching.remove(&symbol);
+                }
                 if let Some(bars) = bars.filter(|v| !v.is_empty()) {
                     self.update_bars(now, &symbol, bars, !backfill)?;
                     if backfill {
@@ -494,7 +571,7 @@ impl State {
                     }
                     self.bars = FeedState::Connected;
                 } else {
-                    if backfill {
+                    if backfill && !self.filled.contains(&symbol) {
                         self.failed.insert(symbol);
                     }
                     self.bars = FeedState::Offline;
@@ -635,6 +712,8 @@ impl State {
                 .take(count)
                 .filter(|s| {
                     !self.filled.contains(*s)
+                        && !self.fetching.contains(*s)
+                        && self.attempts.get(*s).is_none_or(|a| a.available(now))
                         && self
                             .minutes
                             .get(*s)
@@ -642,7 +721,7 @@ impl State {
                 })
                 .cloned()
                 .collect();
-            target.run = !target.backfill.is_empty();
+            target.run = !target.backfill.is_empty() || !self.fetching.is_empty();
         }
         self.targets.send_if_modified(|current| {
             if *current != target {
