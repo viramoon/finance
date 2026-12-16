@@ -659,3 +659,59 @@ fn after_close_distinct_symbol_cap_survives_restart() {
     let (_s, plans) = open();
     assert!(plans.borrow().backfill.is_empty());
 }
+
+#[test]
+fn partial_backfill_needs_full_rth_and_feed_gaps_survive_restart() {
+    let dir = tempdir().unwrap();
+    let now = at("21:05:00");
+    let mut s = state(dir.path(), now);
+    for status in [
+        FeedState::Connected,
+        FeedState::Offline,
+        FeedState::Offline,
+        FeedState::Connected,
+    ] {
+        s.handle(now, Theta(status)).unwrap();
+    }
+    s.handle(
+        now,
+        Trades(
+            now.day,
+            Batch {
+                first_ms: Some(35_000_001),
+                last_ms: Some(35_000_002),
+                late: 3,
+                ..Default::default()
+            },
+        ),
+    )
+    .unwrap();
+    let mut first = bars(960);
+    let last = first.split_off(&960);
+    for (part, expected) in [(first, (0, 1)), (last, (1, 0))] {
+        s.handle(
+            now,
+            Bars {
+                day: now.day,
+                symbol: "ALPHA".into(),
+                bars: Some(part),
+                backfill: true,
+            },
+        )
+        .unwrap();
+        let totals = view(&mut s, now, RadarQuery::default()).totals;
+        assert_eq!((totals.backfilled, totals.backfill_errors), expected);
+    }
+    s.flush().unwrap();
+    drop(s);
+    let file = Journal::reader(dir.path(), &cfg()).unwrap();
+    let coverage: alerts::RadarFlowCoverage = file.recent(now.day, "coverage").unwrap();
+    assert_eq!(
+        (coverage.first_ms, coverage.last_ms),
+        (Some(35_000_001), Some(35_000_002))
+    );
+    assert_eq!(
+        (coverage.late, coverage.connections, coverage.interruptions),
+        (3, 2, 1)
+    );
+}

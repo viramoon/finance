@@ -95,6 +95,7 @@ pub struct RadarRow {
 pub struct RadarTotals {
     pub universe: usize,
     pub candidates: usize,
+    pub daily_ready: usize,
     pub selected: usize,
     pub subscribed: usize,
     pub effective_capacity: usize,

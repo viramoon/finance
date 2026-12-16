@@ -342,3 +342,30 @@ fn prints_fill_catalog_gaps_but_complex_legs_do_not_boost_expiry_scores() {
         assert_eq!(out.pulses[symbol].eligible_zero_volume, 0);
     }
 }
+
+#[test]
+fn coverage_and_aggressor_conflicts_are_visible_but_not_signed() {
+    let mut tape = Tape::default();
+    let mut b = Batch::default();
+    ingest(&mut tape, &quote(36000000, "4", "4.1"), &mut b);
+    for (i, condition, price) in [(1, 145, "4"), (2, 146, "4.1"), (3, 145, "4.1")] {
+        ingest(
+            &mut tape,
+            &trade(36000000 + i, i.into(), 1, condition, price),
+            &mut b,
+        );
+    }
+    for a in &b.alerts[..2] {
+        assert_eq!(a.taker, TakerSide::Unknown);
+        assert_eq!(a.inferred_dealer_change, None);
+    }
+    assert_eq!(b.alerts[2].taker, TakerSide::Buy);
+    assert_eq!(
+        ingest(&mut tape, &trade(35000000, 5, 1, 18, "4.1"), &mut b),
+        FrameState::Ignored
+    );
+    assert_eq!(
+        (b.first_ms, b.last_ms, b.late),
+        (Some(36000001), Some(36000003), 1)
+    );
+}

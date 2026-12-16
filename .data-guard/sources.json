@@ -252,6 +252,12 @@
       "generator": "scripts/export-radar-review-source.sh",
       "seed": "fixed",
       "source": "美股日历和提前收盘的固定规则表与公历复活节算法。源码内的月份、日期常数触发数值检测，无采集样本。用 sh scripts/export-radar-review-source.sh 导出，运行 cargo test --locked -p finance-api --lib eastern_clock 验证。"
+    },
+    "crates/finance-api/src/radar/ib.rs": {
+      "sha256": "cfccf584c66b5a1ee3f48f182f792eac899dbe9e50c91542abf3d62a5a9472ae",
+      "generator": "crates/finance-api/src/radar/tests.rs",
+      "seed": "fixed",
+      "source": "代码与只读采集测试在进程内构造空分钟页、虚构标的和固定递进时钟，验证回补重试、额度和开盘缓冲。运行 cargo test --workspace --locked radar，无真实账户或行情样本。"
     }
   }
 }

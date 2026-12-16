@@ -173,6 +173,9 @@ pub struct Batch {
     pub alerts: Vec<RadarAlert>,
     pub corrections: u64,
     pub invalid: u64,
+    pub first_ms: Option<u32>,
+    pub last_ms: Option<u32>,
+    pub late: u32,
 }
 
 fn date(d: u32) -> Option<NaiveDate> {
@@ -261,9 +264,12 @@ impl Tape {
         if ts >= 86_400_000
             || date(t.date) != Some(rules.day)
             || ts > rules.now_ms.saturating_add(3_000)
-            || rules.now_ms.saturating_sub(ts) > 60_000
             || key.expiry < rules.day
         {
+            return Some(FrameState::Ignored);
+        }
+        if rules.now_ms.saturating_sub(ts) > 60_000 {
+            out.late = out.late.saturating_add(1);
             return Some(FrameState::Ignored);
         }
         if matches!(t.condition, 40..=44 | 117) {
@@ -296,6 +302,8 @@ impl Tape {
         }
         let symbol = underlying(c.root);
         let pulse = out.pulses.entry(symbol.to_owned()).or_default();
+        out.first_ms = Some(out.first_ms.unwrap_or(ts).min(ts));
+        out.last_ms = Some(out.last_ms.unwrap_or(ts).max(ts));
         pulse.trades += 1;
         pulse.gross = pulse.gross.saturating_add(premium);
         let zero = rules.zero.contains(&(c.root.to_owned(), key.expiry))
@@ -331,8 +339,10 @@ impl Tape {
             .filter(|q| eligible && q.bid <= price && price <= q.ask)
             .and_then(|q| ((price - q.bid) - (q.ask - price)).checked_div(q.ask - q.bid));
         let side = match weight {
-            Some(v) if v >= D::new(5, 1) => TakerSide::Buy,
-            Some(v) if v <= D::new(-5, 1) => TakerSide::Sell,
+            // A price heuristic must not contradict explicit aggressor
+            // conditions. Keep a conflicting trade visible but unsigned.
+            Some(v) if v >= D::new(5, 1) && t.condition != 146 => TakerSide::Buy,
+            Some(v) if v <= D::new(-5, 1) && t.condition != 145 => TakerSide::Sell,
             _ => TakerSide::Unknown,
         };
         let mut cluster = None;

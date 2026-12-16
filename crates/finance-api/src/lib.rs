@@ -284,6 +284,7 @@ fn router_with_read_sources(
         market_options::lines::open_interest,
         radar::market_radar,
         radar::interest::radar_interest,
+        radar::alerts::radar_alerts,
         market_options::analytics::exposure,
         market_options::analytics::history,
         market_options::flow::observations,

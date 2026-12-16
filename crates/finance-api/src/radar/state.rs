@@ -1,5 +1,6 @@
 use super::{
     Config,
+    alerts::RadarFlowCoverage,
     model::*,
     review::{Ledger, Review},
     session::{Clock, prior},
@@ -64,6 +65,8 @@ pub(super) struct State {
     history: FeedState,
     positions: FeedState,
     bars: FeedState,
+    coverage: RadarFlowCoverage,
+    coverage_dirty: bool,
     invalid: u64,
     corrections: u64,
     filled: HashSet<String>,
@@ -120,6 +123,7 @@ impl State {
             .transpose()?
             .flatten();
         let (invalid, corrections) = journal.recent(day, "counters")?;
+        let coverage = journal.recent(day, "coverage")?;
         let init = |enabled: bool| {
             if enabled {
                 FeedState::Connecting
@@ -162,6 +166,8 @@ impl State {
             history,
             positions,
             bars,
+            coverage,
+            coverage_dirty: false,
             invalid,
             corrections,
             filled: HashSet::new(),
@@ -178,7 +184,7 @@ impl State {
     }
     pub fn roll(self, now: Clock) -> Result<Self> {
         let mut next = Self::new(now, self.cfg, self.journal, self.targets, self.zero)?;
-        next.theta = self.theta;
+        next.theta_status(self.theta);
         next.ib = self.ib;
         Ok(next)
     }
@@ -245,7 +251,25 @@ impl State {
         self.zero.send_replace(Arc::new(set));
         self.review_dirty = true;
     }
+    fn theta_status(&mut self, status: FeedState) {
+        if (self.theta == FeedState::Connected) != (status == FeedState::Connected) {
+            let count = if status == FeedState::Connected {
+                &mut self.coverage.connections
+            } else {
+                &mut self.coverage.interruptions
+            };
+            *count = count.saturating_add(1);
+            self.coverage_dirty = true;
+        }
+        self.theta = status;
+    }
     fn update_trades(&mut self, batch: Batch) -> Result<()> {
+        if let Some(first) = batch.first_ms {
+            self.coverage.first_ms = Some(self.coverage.first_ms.unwrap_or(first).min(first));
+            self.coverage.last_ms = self.coverage.last_ms.max(batch.last_ms);
+        }
+        self.coverage.late = self.coverage.late.saturating_add(batch.late);
+        self.coverage_dirty |= batch.first_ms.is_some() || batch.late > 0;
         if !batch.expiring.is_empty() && !batch.expiring.is_subset(&self.zero.borrow()) {
             let mut set = self.zero.borrow().as_ref().clone();
             set.extend(batch.expiring);
@@ -278,6 +302,11 @@ impl State {
         Ok(())
     }
     fn save_alerts(&mut self) -> Result<()> {
+        if self.coverage_dirty {
+            self.journal
+                .persist(self.day, "coverage", "recent", &self.coverage)?;
+            self.coverage_dirty = false;
+        }
         self.journal.append_alerts(self.day, &self.alerts)?;
         self.alerts.clear();
         Ok(())
@@ -403,7 +432,7 @@ impl State {
                 self.save_alerts()?;
                 let _ = reply.send(self.view(now, q)?);
             }
-            Event::Theta(status) => self.theta = status,
+            Event::Theta(status) => self.theta_status(status),
             Event::Limit(d, n) if d == self.day => {
                 self.limit = Some((n, now.ms + 60000));
                 self.tick(now)?;
@@ -451,8 +480,17 @@ impl State {
                 if let Some(bars) = bars.filter(|v| !v.is_empty()) {
                     self.update_bars(now, &symbol, bars, !backfill)?;
                     if backfill {
-                        self.failed.remove(&symbol);
-                        self.filled.insert(symbol);
+                        if self
+                            .minutes
+                            .get(&symbol)
+                            .and_then(|m| bars::session_bar(m, now.close))
+                            .is_some()
+                        {
+                            self.failed.remove(&symbol);
+                            self.filled.insert(symbol);
+                        } else {
+                            self.failed.insert(symbol);
+                        }
                     }
                     self.bars = FeedState::Connected;
                 } else {
@@ -656,6 +694,8 @@ impl State {
         };
         let mut trades = 0u64;
         for c in self.universe.values() {
+            totals.daily_ready +=
+                usize::from(c.premarket.as_ref().is_some_and(|d| d.rsi.is_some()));
             totals.alerts = totals.alerts.saturating_add(c.flow.alert_count);
             trades = trades.saturating_add(c.flow.trades);
         }

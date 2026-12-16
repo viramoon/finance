@@ -192,6 +192,7 @@ impl Backfill {
             .iter()
             .find(|(s, (tries, at))| {
                 !self.finished.contains(*s)
+                    && candidates.contains(s)
                     && *tries < 3
                     && now.duration_since(*at) >= Duration::from_secs(60)
             })
@@ -209,6 +210,17 @@ impl Backfill {
         *at = now;
         *tries += 1;
         Some(symbol)
+    }
+    fn received(&mut self, s: &str, result: &Result<Minutes>, close: u16) {
+        // A partial or empty response may be retried after cooldown. If it
+        // fills the remaining holes the owner removes it from the next plan.
+        if result
+            .as_ref()
+            .is_ok_and(|bars| finance_collector::radar::bars::session_bar(bars, close).is_none())
+        {
+            return;
+        }
+        self.complete(s, result);
     }
     fn complete(&mut self, s: &str, result: &Result<Minutes>) {
         if matches!(
@@ -251,7 +263,7 @@ async fn session(
                 error=market.disconnected()=>return Err(error),
                 Some(done)=pages.join_next(),if !pages.is_empty()=>{
                     let (symbol,backfill,result)=done.map_err(|_|MarketError::Transport)?;
-                    if backfill{attempted.complete(&symbol,&result);}
+                    if backfill{attempted.received(&symbol,&result,super::session::close(day,cfg));}
                     if let Err(e)=&result{
                         if fatal(e)||matches!(e,MarketError::Disconnected){return result.map(|_|())}
                         if matches!(e,MarketError::Pacing){page_at=Instant::now()+Duration::from_secs(60);}
@@ -428,6 +440,19 @@ mod tests {
         assert!(!silent_timeout(570 * 60 + 1));
         assert!(!silent_timeout(573 * 60 - 1));
         assert!(silent_timeout(573 * 60));
+    }
+    #[test]
+    fn incomplete_pages_retry_only_while_missing_from_the_merged_session() {
+        let mut jobs = Backfill::default();
+        let names = ["PART".to_owned()];
+        let now = Instant::now();
+        for attempt in 0..3 {
+            let at = now + Duration::from_secs(61 * attempt);
+            assert_eq!(jobs.take(&[], 1, at), None);
+            assert_eq!(jobs.take(&names, 1, at).as_deref(), Some("PART"));
+            jobs.received("PART", &Ok(Minutes::new()), 960);
+        }
+        assert_eq!(jobs.take(&names, 1, now + Duration::from_secs(240)), None);
     }
     #[test]
     fn retries_are_bounded_and_count_distinct_names() {

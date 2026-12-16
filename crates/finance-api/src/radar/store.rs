@@ -126,11 +126,21 @@ impl Archive {
         })
     }
 }
-pub(super) struct Journal(Connection);
+pub(super) struct Journal(pub(super) Connection);
 impl Journal {
-    pub fn open(root: &Path, config: &Config) -> Result<Self> {
+    fn name(config: &Config) -> Result<String> {
         let id = Sha256::digest(serde_json::to_vec(&config.policies())?);
-        let file = format!("market-radar/{id:x}.sqlite");
+        Ok(format!("market-radar/{id:x}.sqlite"))
+    }
+    pub fn reader(root: &Path, config: &Config) -> Result<Self> {
+        let file = Self::name(config)?;
+        let conn = read_store::open(root, Path::new(&file))
+            .map_err(|_| anyhow::anyhow!("private ledger unavailable"))?
+            .context("private ledger missing")?;
+        Ok(Self(conn))
+    }
+    pub fn open(root: &Path, config: &Config) -> Result<Self> {
+        let file = Self::name(config)?;
         let conn = read_store::open_queue(root, Path::new(&file))
             .map_err(|_| anyhow::anyhow!("private ledger unavailable"))?;
         conn.execute_batch("
@@ -324,6 +334,9 @@ impl Journal {
                     "{}:{}:{}:{}:{}:{}",
                     a.root, a.expiry, a.strike, a.right, a.exchange, a.sequence
                 );
+                // The key is a stable tie-breaker. Never put contract details
+                // or a raw provider sequence in a pagination cursor.
+                let id = format!("{:x}", Sha256::digest(id.as_bytes()));
                 put.execute(params![date, a.ms, id, a.symbol, serde_json::to_string(a)?])?;
             }
         }

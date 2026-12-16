@@ -1,4 +1,5 @@
 //! Opt-in, private, read-only market radar.
+pub(crate) mod alerts;
 mod config;
 mod ib;
 pub(crate) mod interest;
@@ -35,6 +36,7 @@ use tokio::{
 pub struct Handle {
     config: Arc<Config>,
     interest: interest::Interest,
+    alerts: Option<Arc<std::sync::Mutex<Journal>>>,
     tx: Sender,
 }
 pub struct Owner {
@@ -79,6 +81,12 @@ impl Owner {
             tx: tx.clone(),
             config: Arc::new(cfg.clone()),
             interest: Default::default(),
+            alerts: cfg
+                .theta
+                .as_ref()
+                .map(|_| Journal::reader(&root, &cfg))
+                .transpose()?
+                .map(|reader| Arc::new(std::sync::Mutex::new(reader))),
         });
         Ok(Some(Self {
             root,

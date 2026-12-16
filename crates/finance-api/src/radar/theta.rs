@@ -117,7 +117,7 @@ fn request(id: u32, add: bool) -> Message {
     )
 }
 async fn flush(tx: &Sender, day: NaiveDate, batch: &mut Batch) -> bool {
-    (batch.pulses.is_empty() && batch.invalid == 0 && batch.corrections == 0)
+    (batch.pulses.is_empty() && batch.invalid == 0 && batch.corrections == 0 && batch.late == 0)
         || tx
             .send(Event::Trades(day, std::mem::take(batch)))
             .await
