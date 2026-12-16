@@ -59,6 +59,8 @@ struct GatewayState {
     pace_on_failed_open: bool,
     fail_next_cancel: bool,
     throttle_next_option: bool,
+    // Enabled only by the cross-session receipt test (timestamp, call OI, put OI).
+    interest_replay: Option<(chrono::DateTime<Utc>, u32, u32)>,
     first_equity_timeouts: usize,
     first_equity_timeout_delay: Option<Duration>,
     option_underlying: Option<i32>,
@@ -333,9 +335,41 @@ impl MarketDataSource for FakeSession {
                 field: QuoteField::LastPrice,
                 value: Some("100".parse().unwrap()),
                 delayed: false,
-                received_at: Utc::now(),
+                received_at: state
+                    .interest_replay
+                    .map(|row| row.0)
+                    .unwrap_or_else(Utc::now),
             },
         ]);
+        if let Some((received_at, call, put)) = state.interest_replay
+            && let ContractKind::Option(confirmed) = &request.contract().kind
+        {
+            let value = match confirmed.right {
+                OptionRight::Call => call,
+                OptionRight::Put => put,
+            };
+            events.push_back(MarketEvent::OpenInterest {
+                right: confirmed.right,
+                value: Some(value.to_string().parse().unwrap()),
+                received_at,
+            });
+            let greek = Some("0.1".parse().unwrap());
+            events.push_back(MarketEvent::Greeks(Box::new(
+                finance_ib::market::OptionGreeks {
+                    source: finance_ib::market::GreeksSource::Model,
+                    delayed: false,
+                    received_at,
+                    implied_volatility: None,
+                    delta: greek.clone(),
+                    gamma: greek.clone(),
+                    vega: greek.clone(),
+                    theta: greek,
+                    option_price: None,
+                    underlying_price: None,
+                    pv_dividend: None,
+                },
+            )));
+        }
         if key.product == Product::Opra && std::mem::take(&mut state.throttle_next_option) {
             events.push_back(MarketEvent::Notice(MarketNotice::Pacing));
         }
@@ -1529,4 +1563,219 @@ async fn handshake_failure_waits_for_conservative_cooldown_without_notice() {
         stop.send(true).unwrap();
         task.await.unwrap().unwrap();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn zero_dte_revisits_wait_five_minutes_and_yield_to_the_ordinary_sweep() {
+    let config = BudgetConfig::default();
+    let gateway = Gateway::new(4, &config);
+    let mut scheduler = LineScheduler::new(config, vec![]).unwrap();
+    Arc::get_mut(&mut scheduler.shared).unwrap().start = "2025-03-10T14:00:00Z".parse().unwrap();
+    let mut online = Online::new(&scheduler);
+    let now = Instant::now();
+    online.refresh = now + Duration::from_secs(3600);
+    let today = option_market_date(scheduler.shared.now()).unwrap();
+    let session = gateway
+        .open(scheduler.shared.pacing.notices.clone())
+        .await
+        .unwrap();
+    for id in 1..=4 {
+        let contract = ConfirmedContract {
+            con_id: id,
+            symbol: "SYNTH".into(),
+            primary_exchange: None,
+            kind: ContractKind::Option(OptionContract {
+                expiry: if id < 3 {
+                    today
+                } else {
+                    today.succ_opt().unwrap()
+                },
+                strike: "100".parse().unwrap(),
+                right: OptionRight::Call,
+                multiplier: "100".parse().unwrap(),
+                underlying_con_id: 101,
+            }),
+            liquid_hours: Vec::new(),
+        };
+        session.confirmed.lock().unwrap().insert(id);
+        online.eligible.insert(id);
+        scheduler
+            .shared
+            .state
+            .lock()
+            .unwrap()
+            .options
+            .insert(id, contract);
+    }
+    online.swept.extend([1, 2]);
+    online.zero_dte_turns.extend([(1, now), (2, now)]);
+    online.ordinary_turns = 2;
+    let pick = |online: &mut Online<'_>, time| {
+        let Some(Action::Start(contract, LinePool::Rotation, false)) = online.action(time).unwrap()
+        else {
+            panic!("expected a rotation start")
+        };
+        contract
+    };
+    assert_eq!(pick(&mut online, now + Duration::from_secs(299)).con_id, 3);
+    advance(Duration::from_secs(300)).await;
+    let due = Instant::now();
+    let first = pick(&mut online, due);
+    assert_eq!(first.con_id, 1);
+    online
+        .execute(&session, Action::Start(first, LinePool::Rotation, false))
+        .await
+        .unwrap();
+    assert_eq!(online.ordinary_turns, 0);
+    assert_eq!(pick(&mut online, due).con_id, 3);
+    assert_eq!(online.swept.len(), 2);
+    assert_eq!(scheduler.handle().status().rotation_lines, 1);
+    online
+        .execute(&session, Action::Cancel(option_key(1)))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn eastern_midnight_reopens_new_zero_dte_without_restarting_the_rest_of_the_sweep() {
+    let mut scheduler = LineScheduler::new(BudgetConfig::default(), vec![]).unwrap();
+    Arc::get_mut(&mut scheduler.shared).unwrap().start = "2025-07-09T03:59:59Z".parse().unwrap();
+    let mut online = Online::new(&scheduler);
+    let now = Instant::now();
+    online.refresh = now + Duration::from_secs(3600);
+    let today = option_market_date(scheduler.shared.now()).unwrap();
+    for id in 1..=3 {
+        let contract = ConfirmedContract {
+            con_id: id,
+            symbol: "SYNTH".into(),
+            primary_exchange: None,
+            kind: ContractKind::Option(OptionContract {
+                expiry: today + TimeDelta::days(i64::from(id) - 1),
+                strike: "100".parse().unwrap(),
+                right: OptionRight::Call,
+                multiplier: "100".parse().unwrap(),
+                underlying_con_id: 100,
+            }),
+            liquid_hours: Vec::new(),
+        };
+        scheduler
+            .shared
+            .state
+            .lock()
+            .unwrap()
+            .options
+            .insert(id, contract);
+        online.eligible.insert(id);
+        online.swept.insert(id);
+    }
+    assert!(matches!(
+        online.action(now).unwrap(),
+        Some(Action::Start(_, _, true))
+    ));
+    advance(Duration::from_secs(1)).await;
+    let Some(Action::Start(next, LinePool::Rotation, false)) =
+        online.action(Instant::now()).unwrap()
+    else {
+        panic!("new 0DTE must be eligible at midnight");
+    };
+    assert_eq!(next.con_id, 2);
+    assert_eq!(online.swept, HashSet::from([3]));
+    assert!(!online.eligible.contains(&1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn shared_rotation_survives_a_holiday_reconnect_and_serves_oi_and_zero_dte_from_the_same_lines()
+ {
+    use crate::line_budget::interest::InterestRequest;
+    use crate::option_exposure::{DealerScenario, TimingPolicy, evaluate};
+
+    let early: chrono::DateTime<Utc> = "2098-12-31T14:31:00Z".parse().unwrap();
+    let expiry: chrono::DateTime<Utc> = "2099-01-02T14:31:00Z".parse().unwrap();
+    let config = compact_config();
+    let step = config.request_interval;
+    let gateway = Gateway::new(2, &config);
+    gateway.state.lock().unwrap().interest_replay = Some((early, 4, 0));
+    let mut scheduler = LineScheduler::new(config, vec![watchlist()[0].clone()]).unwrap();
+    Arc::get_mut(&mut scheduler.shared).unwrap().start = early;
+    let handle = scheduler.handle();
+    let (stop, stopped) = watch::channel(false);
+    let fake = gateway.clone();
+    let task = tokio::spawn(scheduler.run(move |pacing| fake.clone().open(pacing), stopped));
+    let query = InterestRequest {
+        expiry: Some(expiry.date_naive()),
+        ..Default::default()
+    };
+    until(50, step, || {
+        handle
+            .option_interest(&query)
+            .unwrap()
+            .current
+            .points
+            .last()
+            .is_some_and(|p| p.observed_contracts == 2)
+    })
+    .await;
+    let earlier = handle.option_interest(&query).unwrap();
+    assert_eq!(earlier.current.points[0].puts.as_deref(), Some("0"));
+    assert!(earlier.previous.is_none());
+    let instrument = earlier.underlyings[0].instrument_id.clone().unwrap();
+    assert_eq!(handle.status().hot_lines, 0);
+    assert_eq!(handle.status().rotation_lines, 1);
+    gateway.disconnect(0);
+    until(8, step, || {
+        handle.status().phase == SchedulerPhase::Reconnecting
+    })
+    .await;
+    assert!(handle.live_exposure(&instrument).is_none());
+    assert_eq!(
+        handle.option_interest(&query).unwrap().current.points.len(),
+        1
+    );
+    gateway.state.lock().unwrap().interest_replay = Some((expiry, 8, 3));
+    tick((expiry - handle.status().as_of).to_std().unwrap()).await;
+    until(50, step, || {
+        handle
+            .option_interest(&InterestRequest::default())
+            .unwrap()
+            .latest_change
+            .as_ref()
+            .is_some_and(|change| change.matched_contracts == 2)
+    })
+    .await;
+
+    let before = gateway.calls().len();
+    let window = handle.option_interest(&InterestRequest::default()).unwrap();
+    assert_eq!(window.current.session_date, expiry.date_naive());
+    assert_eq!(window.previous.unwrap().session_date, early.date_naive());
+    assert_eq!(window.current.points[0].minute, 570);
+    let difference = window.current.points[0].change.as_ref().unwrap();
+    assert_eq!(difference.calls.as_deref(), Some("4"));
+    assert_eq!(difference.puts.as_deref(), Some("3"));
+    let input = handle.live_exposure(&instrument).unwrap();
+    let report = evaluate(
+        &input,
+        DealerScenario::Absolute,
+        TimingPolicy {
+            max_spot_age_seconds: 60,
+            max_gamma_age_seconds: 300,
+            max_spot_gamma_skew_seconds: 60,
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(report.zero_dte.coverage.valid_contracts, 2);
+    assert_eq!(
+        report
+            .zero_dte
+            .coverage
+            .total_open_interest
+            .unwrap()
+            .as_str(),
+        "11"
+    );
+    assert_eq!(gateway.calls().len(), before);
+    assert_eq!(gateway.state.lock().unwrap().peak, 2);
+    check_request_spacing(&gateway, step);
+    stop.send(true).unwrap();
+    task.await.unwrap().unwrap();
 }

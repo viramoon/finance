@@ -3,6 +3,8 @@
 #[path = "chain.rs"]
 mod chain;
 mod option_minutes;
+mod radar;
+pub use radar::RadarContract;
 
 use super::{
     ConfirmedContract, ContractKind, ContractQuery, GreeksSource, LiquidHours, MarketDataSource,
@@ -246,7 +248,19 @@ impl MarketDataSource for PaperMarket {
             (_, false) => None,
         };
         let contract = sdk_market_contract(confirmed);
-        let mut builder = self.peer.client.market_data(&contract).streaming();
+        self.open_l1(&contract, confirmed.product(), interest_right)
+            .await
+    }
+}
+
+impl PaperMarket {
+    async fn open_l1(
+        &self,
+        contract: &Contract,
+        product: Product,
+        interest_right: Option<OptionRight>,
+    ) -> Result<PaperSubscription, MarketError> {
+        let mut builder = self.peer.client.market_data(contract).streaming();
         if interest_right.is_some() {
             builder = builder.generic_ticks(&[generic_tick::OPTION_OPEN_INTEREST]);
         }
@@ -262,9 +276,10 @@ impl MarketDataSource for PaperMarket {
             peer: self.peer.clone(),
             timeout: self.timeout,
             request_id,
-            product: confirmed.product(),
+            product,
             interest_right,
             pending: None,
+            line_limit: false,
         })
     }
 }
@@ -397,7 +412,13 @@ fn check_expiry(expiry: NaiveDate, now: DateTime<Utc>) -> Result<(), MarketError
 
 /// Eastern civil date used for U.S. equity option expiries.
 pub fn option_market_date(now: DateTime<Utc>) -> Result<NaiveDate, MarketError> {
+    option_market_time(now).map(|local| local.date())
+}
+
+/// Clock used to align U.S. option observations across Eastern daylight changes.
+pub fn option_market_time(now: DateTime<Utc>) -> Result<chrono::NaiveDateTime, MarketError> {
     // U.S. option dates are Eastern civil dates, including in summer.
+    let nanos = now.timestamp_subsec_nanos();
     let now = time::OffsetDateTime::from_unix_timestamp(now.timestamp())
         .map_err(|_| MarketError::InvalidRequest)?
         .to_timezone(timezones::db::america::NEW_YORK);
@@ -406,6 +427,14 @@ pub fn option_market_date(now: DateTime<Utc>) -> Result<NaiveDate, MarketError> 
         u32::from(u8::from(now.month())),
         u32::from(now.day()),
     )
+    .and_then(|day| {
+        day.and_hms_nano_opt(
+            now.hour().into(),
+            now.minute().into(),
+            now.second().into(),
+            nanos,
+        )
+    })
     .ok_or(MarketError::InvalidRequest)
 }
 
@@ -507,6 +536,7 @@ pub struct PaperSubscription {
     product: Product,
     interest_right: Option<OptionRight>,
     pending: Option<MarketEvent>,
+    line_limit: bool,
 }
 
 // An interrupted stream request or cancellation may already be on the wire.
@@ -544,11 +574,15 @@ impl Drop for PaperSubscription {
 
 #[async_trait]
 impl MarketSubscription for PaperSubscription {
+    fn capacity_exhausted(&self) -> bool {
+        self.line_limit
+    }
     fn request_id(&self) -> i32 {
         self.request_id
     }
 
     async fn next(&mut self) -> Result<Option<MarketEvent>, MarketError> {
+        self.line_limit = false;
         self.peer
             .while_connected(async {
                 if let Some(event) = self.pending.take() {
@@ -576,6 +610,7 @@ impl MarketSubscription for PaperSubscription {
                             if crate::invalidates_market_session(notice.code) {
                                 return Err(MarketError::Disconnected);
                             }
+                            self.line_limit = notice.code == 101;
                             return Ok(Some(MarketEvent::Notice(request_notice_kind(&notice))));
                         }
                         Err(error) => return Err(transport_error(error)),

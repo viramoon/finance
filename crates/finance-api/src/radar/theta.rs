@@ -1,0 +1,226 @@
+//! One local Theta Terminal connection. Only selected metrics cross the
+//! bounded channel to the projection worker; raw trades are never journaled.
+use super::{
+    Config,
+    model::*,
+    session::{Clock, expires},
+};
+use anyhow::{Result, ensure};
+use chrono::{NaiveDate, Utc};
+use finance_collector::radar::{
+    flow::{Batch, FlowRules, FrameState, Tape},
+    positive_price, valid_root,
+};
+use futures_util::{SinkExt, StreamExt};
+use http_body_util::{BodyExt, Empty, Limited};
+use hyper::{Request, body::Bytes};
+use hyper_util::{client::legacy::Client, rt::TokioExecutor};
+use serde::Deserialize;
+use std::{sync::Arc, time::Duration};
+use tokio::{
+    sync::watch,
+    time::{Instant, MissedTickBehavior, interval, sleep, timeout},
+};
+use tokio_tungstenite::{
+    connect_async_with_config,
+    tungstenite::{Message, protocol::WebSocketConfig},
+};
+
+pub(super) async fn csv(port: u16, uri: &str, max: usize) -> Result<Bytes> {
+    timeout(Duration::from_secs(45), async {
+        let client = Client::builder(TokioExecutor::new()).build_http::<Empty<Bytes>>();
+        let request = Request::get(format!("http://127.0.0.1:{port}{uri}"))
+            .header("Connection", "close")
+            .body(Empty::<Bytes>::new())?;
+        let response = client.request(request).await?;
+        if response.status().as_u16() == 472 && uri.starts_with("/v3/option/history/open_interest?")
+        {
+            return Ok(Bytes::new());
+        }
+        ensure!(response.status().is_success(), "terminal rejected request");
+        let body = Limited::new(response.into_body(), max)
+            .collect()
+            .await
+            .map_err(|_| anyhow::anyhow!("invalid terminal response"))?
+            .to_bytes();
+
+        Ok(body)
+    })
+    .await?
+}
+pub(super) fn date(v: &str) -> Option<NaiveDate> {
+    v.parse()
+        .ok()
+        .or_else(|| NaiveDate::parse_from_str(v, "%Y%m%d").ok())
+}
+#[derive(Deserialize)]
+struct Expiration {
+    symbol: String,
+    expiration: String,
+}
+fn list(body: &[u8], day: NaiveDate, cfg: &Config) -> Result<Expiring> {
+    let mut out = Expiring::new();
+    let mut reader = csv::ReaderBuilder::new()
+        .trim(csv::Trim::All)
+        .from_reader(body);
+    let mut valid = false;
+    for r in reader.deserialize::<Expiration>() {
+        let record = r?;
+        let Some(exp) = date(&record.expiration) else {
+            anyhow::bail!("invalid expiration")
+        };
+        if !valid_root(&record.symbol) {
+            continue;
+        }
+        valid = true;
+        if exp >= day && (exp - day).num_days() <= 10 && expires(&record.symbol, exp, day, cfg) {
+            out.insert((record.symbol, exp));
+        }
+    }
+    ensure!(valid, "no expiration records");
+    Ok(out)
+}
+pub(super) async fn expirations(config: Arc<Config>, tx: Sender) {
+    let port = config.theta.as_ref().unwrap().http_port;
+    let mut last = None;
+    loop {
+        let now = Clock::at(Utc::now(), &config);
+        let bucket = (now.day, now.minute() / 180);
+        if last != Some(bucket) {
+            let data = csv(
+                port,
+                "/v3/option/list/expirations?symbol=*&format=csv",
+                128 * 1024 * 1024,
+            )
+            .await;
+            let cfg = config.clone();
+            let set = tokio::task::spawn_blocking(move || list(&data?, now.day, &cfg))
+                .await
+                .ok()
+                .and_then(Result::ok);
+            if set.is_some() {
+                last = Some(bucket);
+            }
+            if tx.send(Event::Expirations(now.day, set)).await.is_err() {
+                return;
+            }
+        }
+        sleep(Duration::from_secs(60)).await;
+    }
+}
+fn request(id: u32, add: bool) -> Message {
+    Message::Text(
+        serde_json::json!({"msg_type":"STREAM_BULK","sec_type":"OPTION",
+        "req_type":"TRADE","add":add,"id":id})
+        .to_string()
+        .into(),
+    )
+}
+async fn flush(tx: &Sender, day: NaiveDate, batch: &mut Batch) -> bool {
+    (batch.pulses.is_empty() && batch.invalid == 0 && batch.corrections == 0)
+        || tx
+            .send(Event::Trades(day, std::mem::take(batch)))
+            .await
+            .is_ok()
+}
+pub(super) async fn stream(
+    cfg: Arc<Config>,
+    tx: Sender,
+    zero: watch::Receiver<Arc<Expiring>>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let options = cfg.theta.as_ref().unwrap();
+    let url = format!("ws://127.0.0.1:{}/v1/events", options.stream_port);
+    let threshold = positive_price(&options.premium).expect("validated premium");
+    let mut tape = Tape::default();
+    let mut id = 0u32;
+    let mut attempts = 0;
+    loop {
+        if *stop.borrow() || tx.is_closed() {
+            return;
+        }
+        if attempts > 0 {
+            tokio::select! {
+                _=stop.changed()=>return,
+                _=sleep(Duration::from_secs(1<<attempts.min(6)))=>{}
+            }
+        }
+        attempts += 1;
+        tape.disconnected();
+        let _ = tx.send(Event::Theta(FeedState::Connecting)).await;
+        let ws_config = WebSocketConfig::default()
+            .max_message_size(Some(65_536))
+            .max_frame_size(Some(65_536));
+        let connection = tokio::select! {
+            _=stop.changed()=>return,
+            v=timeout(Duration::from_secs(8),connect_async_with_config(&url,Some(ws_config),true))=>v,
+        };
+        let Ok(Ok((mut socket, _))) = connection else {
+            let _ = tx.send(Event::Theta(FeedState::Offline)).await;
+            continue;
+        };
+        id = id.wrapping_add(2);
+        if socket.send(request(id, true)).await.is_err() {
+            continue;
+        }
+        let mut now = Clock::at(Utc::now(), &cfg);
+        let mut day = now.day;
+        let mut next_session = super::session::next(day, &cfg);
+        let mut exp = zero.borrow().clone();
+        let mut batch = Batch::default();
+        let mut clock = interval(Duration::from_millis(100));
+        clock.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut subscribed = false;
+        let mut last = Instant::now();
+        let mut stopping = false;
+        let mut status = FeedState::Offline;
+        loop {
+            tokio::select! {
+                biased;
+                _=stop.changed()=>{stopping=true;break}
+                _=clock.tick()=>{
+                    if last.elapsed()>Duration::from_secs(10){break}
+                    if subscribed && !flush(&tx,day,&mut batch).await{return}
+                    now=Clock::at(Utc::now(),&cfg);
+                    if day!=now.day{tape=Tape::default();day=now.day;next_session=super::session::next(day,&cfg);}
+                    exp=zero.borrow().clone();
+                }
+                message=socket.next()=>{
+                    let Some(Ok(message))=message else{break};
+                    if message.is_close(){break}
+                    if !(message.is_text()||message.is_binary()){continue}
+                    let rules=FlowRules{day,now_ms:now.ms,threshold,multipliers:&options.multipliers,zero:&exp,next_session};
+                    let state=tape.ingest(&message.into_data(),&rules,&mut batch);
+                    match state{
+                        FrameState::Disconnected if !subscribed=>continue,
+                        FrameState::Disconnected=>break,
+                        FrameState::Refused=>{status=FeedState::Refused;attempts=6;break}
+                        FrameState::Subscribed(n) if n==id=>{
+                            if !subscribed{batch=Batch::default();tape.disconnected();}
+                            subscribed=true;
+                            attempts=0;
+                            if tx.send(Event::Theta(FeedState::Connected)).await.is_err(){return}
+                        }
+                        FrameState::Invalid=>continue,
+                        _=>{}
+                    }
+                    if !subscribed{batch=Batch::default();continue}
+                    last=Instant::now();
+                    if batch.alerts.len()>=1000&&!flush(&tx,day,&mut batch).await{return}
+                }
+            }
+        }
+        if subscribed {
+            let _ = flush(&tx, day, &mut batch).await;
+        }
+        let _ = tx.send(Event::Theta(status)).await;
+        let _ = timeout(Duration::from_secs(2), async {
+            let _ = socket.send(request(id.wrapping_add(1), false)).await;
+            let _ = socket.close(None).await;
+        })
+        .await;
+        if stopping {
+            return;
+        }
+    }
+}

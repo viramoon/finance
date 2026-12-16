@@ -101,7 +101,7 @@ fn check_cutoff(
     Ok(now_ns)
 }
 
-fn option_bar(
+pub(super) fn option_bar(
     raw: historical::Bar,
     page: &Range<u64>,
 ) -> Result<Option<OptionMinuteBar>, MarketError> {

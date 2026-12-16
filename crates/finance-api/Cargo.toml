@@ -6,6 +6,13 @@ publish = false
 default-run = "finance-api"
 
 [dependencies]
+anyhow = "1"
+csv = "1"
+tokio-tungstenite = "0.29"
+hyper = { version = "1", features = ["client", "http1"] }
+http-body-util = "0.1"
+hyper-util = { version = "0.1", features = ["tokio","client-legacy","http1"] }
+time = "0.3"
 axum = { version = "0.8", features = ["ws"] }
 chrono = { version = "0.4", features = ["serde"] }
 finance-collector = { path = "../finance-collector" }
@@ -34,5 +41,4 @@ rustix = { version = "1.1", features = ["process"] }
 [dev-dependencies]
 tempfile = "3"
 tokio = { version = "1", features = ["io-util"] }
-tokio-tungstenite = "0.29"
 tower = { version = "0.5", features = ["util"] }

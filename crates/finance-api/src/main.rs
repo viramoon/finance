@@ -93,6 +93,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             },
             MarketReadSources::default(),
             None,
+            None,
             true,
         )
         .await;
@@ -133,6 +134,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
         PaperSubscriptionOwner::attach(&mut sources, settings.api.subscription_owner, || {
             finance_ib::IbConfig::from_environment(&dir, profile)
         })?;
+    let radar = finance_api::radar::Owner::attach(
+        &mut sources,
+        settings.api.market_radar,
+        settings.paths.data_root.clone(),
+        || finance_ib::IbConfig::from_environment(&dir, profile),
+    )?;
     let listener =
         tokio::net::TcpListener::bind((settings.api.bind_host, settings.api.port)).await?;
     serve(
@@ -143,6 +150,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         },
         sources,
         owner,
+        radar,
         false,
     )
     .await
@@ -153,6 +161,7 @@ async fn serve(
     state: AppState,
     sources: MarketReadSources,
     owner: Option<PaperSubscriptionOwner>,
+    radar: Option<finance_api::radar::Owner>,
     isolated: bool,
 ) -> Result<(), Box<dyn Error>> {
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -164,6 +173,7 @@ async fn serve(
     }
     let (stop_owner, owner_shutdown) = tokio::sync::watch::channel(false);
     let (stop_streams, stream_shutdown) = tokio::sync::watch::channel(false);
+    let radar = radar.map(|r| tokio::spawn(r.run(owner_shutdown.clone())));
     let owner = owner.map(|owner| {
         tokio::spawn(async move {
             if let Err(error) = owner.run(owner_shutdown).await {
@@ -184,7 +194,11 @@ async fn serve(
             stop_streams.send_replace(true);
         })
         .await;
+    stop_owner.send_replace(true);
     drop(stop_owner);
+    if let Some(radar) = radar {
+        radar.await?;
+    }
     if let Some(owner) = owner {
         owner.await?;
     }

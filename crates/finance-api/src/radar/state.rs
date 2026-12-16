@@ -1,0 +1,775 @@
+use super::{
+    Config,
+    model::*,
+    review::{Ledger, Review},
+    session::{Clock, prior},
+    store::{Archive, Journal},
+};
+use anyhow::Result;
+use chrono::NaiveDate;
+use finance_collector::radar::{
+    bars::{self, Scan},
+    exact,
+    flow::{Batch, RadarAlert},
+    pool::{Candidate, Pool, Rank},
+    underlying, valid_root,
+};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    sync::Arc,
+};
+use tokio::sync::watch;
+
+#[derive(Default)]
+struct Line {
+    open_ms: u32,
+    last: Option<(u32, String)>,
+    delayed: bool,
+}
+impl Line {
+    fn fresh(&self, now: Clock) -> bool {
+        !self.delayed
+            && self
+                .last
+                .as_ref()
+                .is_some_and(|(at, _)| now.ms.checked_sub(*at).is_some_and(|age| age <= 90_000))
+    }
+}
+pub(super) struct State {
+    pub day: NaiveDate,
+    pub cfg: Arc<Config>,
+    pub journal: Journal,
+    universe: HashMap<String, Candidate>,
+    pool: Pool,
+    ranked: Vec<(String, Rank)>,
+    overflow: usize,
+    lines: HashMap<String, Line>,
+    minutes: HashMap<String, Minutes>,
+    scanned: HashMap<String, Scan>,
+    ledger: Ledger,
+    review: Review,
+    previous: Option<RadarReview>,
+    review_started: bool,
+    review_dirty: bool,
+    alerts: Vec<RadarAlert>,
+    series: HashMap<String, Vec<RadarExpiry>>,
+    startup_ms: u32,
+    plan_refresh: bool,
+    backfill_plan: Vec<String>,
+    changes: VecDeque<RadarMove>,
+    signals: Vec<RadarSignal>,
+    ib: FeedState,
+    theta: FeedState,
+    expirations: FeedState,
+    history: FeedState,
+    positions: FeedState,
+    bars: FeedState,
+    invalid: u64,
+    corrections: u64,
+    filled: HashSet<String>,
+    failed: HashSet<String>,
+    targets: watch::Sender<Targets>,
+    zero: watch::Sender<Arc<Expiring>>,
+    dirty: HashSet<String>,
+
+    limit: Option<(usize, u32)>,
+}
+impl State {
+    pub fn new(
+        now: Clock,
+        cfg: Arc<Config>,
+        journal: Journal,
+        targets: watch::Sender<Targets>,
+        zero: watch::Sender<Arc<Expiring>>,
+    ) -> Result<Self> {
+        let day = now.day;
+        journal.prune(day)?;
+        let mut universe = HashMap::<String, Candidate>::new();
+        for s in &cfg.core {
+            universe.entry(s.clone()).or_default().core = true;
+        }
+        for s in &cfg.locked {
+            universe.entry(s.clone()).or_default().locked = true;
+        }
+        for s in &cfg.watch {
+            universe.entry(s.clone()).or_default().manual = true;
+        }
+        for (s, pulse) in journal.entries(day, "pulse")? {
+            universe.entry(s).or_default().flow = pulse;
+        }
+        for (s, bars) in journal.series(day)? {
+            universe.entry(s).or_default().premarket = super::store::screen(bars, day, &cfg);
+        }
+        let minutes = journal.minutes(now)?;
+        let scanned = minutes
+            .iter()
+            .map(|(s, b)| {
+                universe.entry(s.clone()).or_default();
+                (s.clone(), bars::scan(b, now.settled()))
+            })
+            .collect();
+        let signals: Vec<RadarSignal> = journal.recent(day, "signals")?;
+        let ledger = signals
+            .iter()
+            .map(|v| ((v.symbol.clone(), v.minute, v.signal), v.clone()))
+            .collect();
+        let known: Expiring = journal.recent(day, "series")?;
+        let changes = journal.recent(day, "changes")?;
+        let previous = prior(day, &cfg)
+            .map(|d| journal.recent(d, "review"))
+            .transpose()?
+            .flatten();
+        let (invalid, corrections) = journal.recent(day, "counters")?;
+        let init = |enabled: bool| {
+            if enabled {
+                FeedState::Connecting
+            } else {
+                FeedState::Disabled
+            }
+        };
+        let ib = init(cfg.ib.is_some());
+        let theta = init(cfg.theta.is_some());
+        let positions = init(cfg.ib.as_ref().is_some_and(|c| c.protect_positions));
+        let history = init(cfg.local.is_some());
+        let bars = init(cfg.ib.is_some() || cfg.local.is_some());
+        let backfill_plan = journal.recent(day, "backfill")?;
+        let mut state = Self {
+            day,
+            cfg,
+            journal,
+            universe,
+            pool: Pool::default(),
+            ranked: vec![],
+            overflow: 0,
+            lines: HashMap::new(),
+            minutes,
+            scanned,
+            ledger,
+            previous,
+            review: Review::default(),
+            review_started: false,
+            review_dirty: false,
+            alerts: Vec::new(),
+            series: HashMap::new(),
+            startup_ms: now.ms,
+            plan_refresh: true,
+            backfill_plan,
+            changes,
+            signals,
+            ib,
+            theta,
+            expirations: theta,
+            history,
+            positions,
+            bars,
+            invalid,
+            corrections,
+            filled: HashSet::new(),
+            failed: HashSet::new(),
+            targets,
+            zero,
+            dirty: HashSet::new(),
+
+            limit: None,
+        };
+        state.set_series(known);
+        state.tick(now)?;
+        Ok(state)
+    }
+    pub fn roll(self, now: Clock) -> Result<Self> {
+        let mut next = Self::new(now, self.cfg, self.journal, self.targets, self.zero)?;
+        next.theta = self.theta;
+        next.ib = self.ib;
+        Ok(next)
+    }
+    fn apply_archive(&mut self, now: Clock, archive: Option<Archive>) -> Result<()> {
+        self.review_dirty = true;
+        let Some(archive) = archive else {
+            self.history = FeedState::Refused;
+            if now.after() {
+                self.bars = FeedState::Refused;
+            }
+            return Ok(());
+        };
+        for c in self.universe.values_mut() {
+            c.premarket = None;
+        }
+        self.plan_refresh |= self.history != FeedState::Connected && archive.daily.is_some();
+        self.history = if archive.daily.is_some() {
+            FeedState::Connected
+        } else {
+            FeedState::Offline
+        };
+        {
+            let mut daily = archive.daily.unwrap_or_default();
+            for (s, history) in self.journal.series(self.day)? {
+                let target = daily.entry(s).or_default();
+                for (d, b) in history {
+                    target.entry(d).or_insert(b);
+                }
+            }
+            for (symbol, history) in daily {
+                self.universe.entry(symbol).or_default().premarket =
+                    super::store::screen(history, self.day, &self.cfg);
+            }
+        }
+        if let Some(data) = archive.minutes {
+            for (s, bars) in data {
+                self.update_bars(now, &s, bars, false)?;
+            }
+            self.bars = FeedState::Connected;
+        } else if now.after() && self.cfg.ib.is_none() {
+            self.bars = FeedState::Offline;
+        }
+        Ok(())
+    }
+    fn set_series(&mut self, set: Expiring) {
+        for c in self.universe.values_mut() {
+            c.expiring = false;
+        }
+        self.series.clear();
+        for (root, expiry) in &set {
+            let s = underlying(root);
+            self.universe.entry(s.into()).or_default().expiring = true;
+            self.series
+                .entry(s.to_string())
+                .or_default()
+                .push(RadarExpiry {
+                    root: root.clone(),
+                    expiry: *expiry,
+                });
+        }
+        for list in self.series.values_mut() {
+            list.sort_by(|a, b| (a.expiry, &a.root).cmp(&(b.expiry, &b.root)));
+        }
+        self.zero.send_replace(Arc::new(set));
+        self.review_dirty = true;
+    }
+    fn update_trades(&mut self, batch: Batch) -> Result<()> {
+        if !batch.expiring.is_empty() && !batch.expiring.is_subset(&self.zero.borrow()) {
+            let mut set = self.zero.borrow().as_ref().clone();
+            set.extend(batch.expiring);
+            self.journal.persist(self.day, "series", "recent", &set)?;
+            self.set_series(set);
+        }
+        self.invalid = self.invalid.saturating_add(batch.invalid);
+        self.corrections = self.corrections.saturating_add(batch.corrections);
+        for (s, p) in batch.pulses {
+            let c = self.universe.entry(s.clone()).or_default();
+            let f = &mut c.flow;
+            f.trades = f.trades.saturating_add(p.trades);
+            f.zero_volume = f.zero_volume.saturating_add(p.zero_volume);
+            f.eligible_zero_volume = f
+                .eligible_zero_volume
+                .saturating_add(p.eligible_zero_volume);
+            f.gross = f.gross.saturating_add(p.gross);
+            f.last_ms = f.last_ms.max(p.last_ms);
+            f.alert_count = f.alert_count.saturating_add(p.alert_count);
+            if p.catalyst_ms.is_some() && p.catalyst_ms >= f.catalyst_ms {
+                f.strength = p.strength;
+                f.catalyst_ms = p.catalyst_ms;
+            }
+            self.dirty.insert(s);
+        }
+        self.alerts.extend(batch.alerts);
+        if self.alerts.len() >= 1000 {
+            self.save_alerts()?;
+        }
+        Ok(())
+    }
+    fn save_alerts(&mut self) -> Result<()> {
+        self.journal.append_alerts(self.day, &self.alerts)?;
+        self.alerts.clear();
+        Ok(())
+    }
+    pub fn flush(&mut self) -> Result<()> {
+        if !self.dirty.is_empty() {
+            self.journal.flows(
+                self.day,
+                self.dirty.iter().map(|s| (s, &self.universe[s].flow)),
+            )?;
+            self.dirty.clear();
+        }
+        self.save_alerts()?;
+        if self.invalid > 0 || self.corrections > 0 {
+            self.journal.persist(
+                self.day,
+                "counters",
+                "recent",
+                &(self.invalid, self.corrections),
+            )?;
+        }
+        Ok(())
+    }
+    fn line(&mut self, now: Clock, s: String, e: LineEvent) {
+        match e {
+            LineEvent::Open => {
+                self.lines.insert(
+                    s,
+                    Line {
+                        open_ms: now.ms,
+                        ..Default::default()
+                    },
+                );
+            }
+            LineEvent::Last { ms, price } => {
+                if let Some(l) = self.lines.get_mut(&s) {
+                    l.delayed = false;
+                    l.last = Some((ms, price));
+                }
+            }
+            LineEvent::Delayed => {
+                if let Some(l) = self.lines.get_mut(&s) {
+                    l.delayed = true;
+                    l.last = None;
+                }
+            }
+            LineEvent::Denied => {
+                self.lines.remove(&s);
+                self.pool.blocked_until.insert(s, now.ms + 15 * 60000);
+            }
+            LineEvent::Closed => {
+                self.lines.remove(&s);
+            }
+        }
+    }
+    fn replay(&mut self, now: Clock, s: &str) -> Result<()> {
+        let bars = &self.minutes[s];
+        if let Some(bar) = bars::session_bar(bars, now.close) {
+            self.journal.persist(self.day, "daily", s, &bar)?;
+        }
+        self.review_dirty = true;
+        self.review
+            .replay(now, s, bars, &self.scanned[s], &self.ledger);
+        self.journal
+            .persist(self.day, "outcomes", s, &self.review.recent(s))?;
+        Ok(())
+    }
+    fn update_bars(&mut self, now: Clock, s: &str, mut data: Minutes, live: bool) -> Result<()> {
+        self.universe.entry(s.into()).or_default();
+        let series = self.minutes.entry(s.into()).or_default();
+        data.retain(|m, bar| *m > bars::OPEN && *m <= now.settled() && series.get(m) != Some(bar));
+        if data.is_empty() {
+            return Ok(());
+        }
+        // Only the forward edge is eligible. Revisions, filled gaps and a later
+        // fresh quote must not turn an old, missed event into a live alert.
+        let previous_end = series.last_key_value().map_or(0, |(t, _)| *t);
+        self.journal.write_bars(now.day, s, &data)?;
+        series.append(&mut data);
+        let scan = bars::scan(series, now.settled());
+        // A warm-up, an archived bar or a late correction cannot create a
+        // retrospective live alert. Both membership and a real quote are required.
+        if live
+            && self.ib == FeedState::Connected
+            && let Some(a) = self.pool.slots.get(s)
+            && let Some(l) = self.lines.get(s).filter(|l| l.fresh(now))
+        {
+            for &(m, signal) in &scan.signals {
+                let end = u32::from(m) * 60000;
+                if m <= previous_end
+                    || now.ms > end + 90_000
+                    || a.since_ms.max(l.open_ms) > end - 60000
+                {
+                    continue;
+                }
+                let key = (s.to_string(), m, signal);
+                if self.ledger.contains_key(&key) {
+                    continue;
+                }
+                let event = RadarSignal {
+                    symbol: s.to_string(),
+                    minute: m,
+                    signal,
+                    group: a.admitted_by,
+                    emitted_ms: now.ms,
+                };
+                self.ledger.insert(key, event.clone());
+                self.signals.push(event);
+                self.journal
+                    .persist(self.day, "signals", "recent", &self.signals)?;
+            }
+        }
+        self.scanned.insert(s.into(), scan);
+        if now.after() {
+            self.replay(now, s)?;
+        }
+        Ok(())
+    }
+    pub fn handle(&mut self, now: Clock, event: Event) -> Result<()> {
+        match event {
+            Event::Tick => self.tick(now)?,
+            Event::Read(q, reply) => {
+                self.save_alerts()?;
+                let _ = reply.send(self.view(now, q)?);
+            }
+            Event::Theta(status) => self.theta = status,
+            Event::Limit(d, n) if d == self.day => {
+                self.limit = Some((n, now.ms + 60000));
+                self.tick(now)?;
+            }
+            Event::Broker(status) => {
+                self.ib = status;
+                if status != FeedState::Connected {
+                    self.lines.clear();
+                }
+            }
+            Event::Archive(d, archive) if d == self.day => self.apply_archive(now, archive)?,
+            Event::Trades(d, batch) if d == self.day => self.update_trades(batch)?,
+            Event::Expirations(d, zero) if d == self.day => {
+                if let Some(mut set) = zero {
+                    set.extend(self.zero.borrow().iter().cloned());
+                    self.journal.persist(self.day, "series", "recent", &set)?;
+                    self.set_series(set);
+                    self.plan_refresh |= self.expirations != FeedState::Connected;
+                    self.expirations = FeedState::Connected;
+                } else {
+                    self.expirations = FeedState::Offline;
+                }
+            }
+            Event::Held(d, held) if d == self.day => {
+                if let Some(names) = held {
+                    for c in self.universe.values_mut() {
+                        c.held = false;
+                    }
+                    for s in names.iter().filter(|s| valid_root(s)) {
+                        self.universe.entry(underlying(s).into()).or_default().held = true;
+                    }
+                    self.plan_refresh |= self.positions != FeedState::Connected;
+                    self.positions = FeedState::Connected;
+                } else {
+                    self.positions = FeedState::Offline;
+                }
+            }
+            Event::Line(d, s, e) if d == self.day => self.line(now, s, e),
+            Event::Bars {
+                day,
+                symbol,
+                bars,
+                backfill,
+            } if day == self.day => {
+                if let Some(bars) = bars.filter(|v| !v.is_empty()) {
+                    self.update_bars(now, &symbol, bars, !backfill)?;
+                    if backfill {
+                        self.failed.remove(&symbol);
+                        self.filled.insert(symbol);
+                    }
+                    self.bars = FeedState::Connected;
+                } else {
+                    if backfill {
+                        self.failed.insert(symbol);
+                    }
+                    self.bars = FeedState::Offline;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    fn tick(&mut self, now: Clock) -> Result<()> {
+        self.flush()?;
+        let old = self.pool.slots.clone();
+        let mut budget = self.cfg.budget.clone();
+        if let Some((mut cap, retry)) = self.limit {
+            if now.ms >= retry {
+                cap += 1;
+                self.limit = (cap < budget.available()).then_some((cap, now.ms + 60000));
+            }
+            budget.lines = budget.reserve + cap.min(budget.available()) as u16;
+        }
+        // Initial directories arrive independently. Do not let a partial
+        // projection claim a 15-minute hold on every unfilled group.
+        let starting = now.ms.saturating_sub(self.startup_ms) < 45000
+            && [self.expirations, self.history, self.positions].contains(&FeedState::Connecting);
+        if self.plan_refresh || starting || !now.monitor() {
+            budget.hold_minutes = 0;
+            budget.replacement_margin = 0;
+        }
+        self.plan_refresh = starting;
+        let result = self.pool.allocate(&self.universe, now.ms, &budget);
+        self.ranked = result.ranked;
+        self.overflow = result.protected_overflow;
+        let mut inactive: Vec<_> = self
+            .universe
+            .iter()
+            .filter(|(s, c)| {
+                c.flow.alert_count > 0
+                    && c.rank(now.ms).is_none()
+                    && !self.pool.slots.contains_key(*s)
+            })
+            .map(|(s, c)| (s.clone(), c.flow.last_ms))
+            .collect();
+        inactive.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        self.ranked.extend(inactive.into_iter().map(|(s, _)| {
+            (
+                s,
+                Rank {
+                    score: 0,
+                    priority: false,
+                    group: finance_collector::radar::pool::RadarGroup::Flow,
+                },
+            )
+        }));
+        if now.monitor() && (!result.removed.is_empty() || !result.added.is_empty()) {
+            for (symbols, joined, slots) in [
+                (result.removed, false, &old),
+                (result.added, true, &self.pool.slots),
+            ] {
+                for s in symbols {
+                    self.changes.push_front(RadarMove {
+                        group: slots[&s].group,
+                        symbol: s,
+                        minute: now.minute(),
+                        joined,
+                    });
+                }
+            }
+            self.changes.truncate(500);
+            self.journal
+                .persist(self.day, "changes", "recent", &self.changes)?;
+        }
+        if now.after() && !self.review_started {
+            for s in self.minutes.keys().cloned().collect::<Vec<_>>() {
+                self.replay(now, &s)?;
+            }
+            self.review_started = true;
+            self.review_dirty = true;
+        }
+        if now.after() && self.review_dirty {
+            self.review_dirty = false;
+            self.journal.persist(
+                self.day,
+                "review",
+                "recent",
+                &self
+                    .review
+                    .summary(now, self.universe.len(), &self.ledger, None),
+            )?;
+        }
+        let count = self.cfg.ib.as_ref().map_or(0, |b| b.backfill);
+        let backfill =
+            now.after() && now.minute() >= now.close + 3 && now.minute() < 1200 && count > 0;
+        let mut target = Targets {
+            day: self.day,
+            run: now.monitor() || backfill,
+            ..Default::default()
+        };
+        if now.monitor() {
+            target.lines = self
+                .ranked
+                .iter()
+                .filter(|(s, _)| self.pool.slots.contains_key(s))
+                .map(|(s, _)| s.clone())
+                .collect();
+        }
+        if backfill && !starting && self.backfill_plan.len() < count {
+            let existing = self.backfill_plan.iter().cloned().collect::<HashSet<_>>();
+            let mut remaining: BTreeSet<_> = self.universe.keys().cloned().collect();
+            let names = self
+                .ranked
+                .iter()
+                .map(|(s, _)| s.clone())
+                .collect::<Vec<_>>();
+            for name in &names {
+                remaining.remove(name);
+            }
+            let add: Vec<_> = names
+                .into_iter()
+                .chain(remaining)
+                .filter(|s| !existing.contains(s))
+                .filter(|s| {
+                    self.minutes
+                        .get(s)
+                        .is_none_or(|b| b.len() < usize::from(now.close - bars::OPEN))
+                })
+                .take(count - existing.len())
+                .collect();
+            if !add.is_empty() {
+                self.backfill_plan.extend(add);
+                self.journal
+                    .persist(self.day, "backfill", "recent", &self.backfill_plan)?;
+            }
+        }
+        if backfill {
+            target.backfill = self
+                .backfill_plan
+                .iter()
+                .take(count)
+                .filter(|s| {
+                    !self.filled.contains(*s)
+                        && self
+                            .minutes
+                            .get(*s)
+                            .is_none_or(|b| b.len() < usize::from(now.close - bars::OPEN))
+                })
+                .cloned()
+                .collect();
+            target.run = !target.backfill.is_empty();
+        }
+        self.targets.send_if_modified(|current| {
+            if *current != target {
+                *current = target;
+                true
+            } else {
+                false
+            }
+        });
+        Ok(())
+    }
+    fn status(&self, now: Clock, s: &str) -> LineState {
+        if self.pool.blocked_until.contains_key(s) {
+            return LineState::Blocked;
+        }
+        if !self.pool.slots.contains_key(s) {
+            return LineState::Waiting;
+        }
+        if !now.monitor() {
+            return LineState::Closed;
+        }
+        let Some(line) = self.lines.get(s) else {
+            return LineState::Pending;
+        };
+        if line.delayed {
+            LineState::Delayed
+        } else if line.last.is_none() {
+            LineState::Subscribed
+        } else if line.fresh(now) {
+            LineState::Live
+        } else {
+            LineState::Stale
+        }
+    }
+    fn view(&self, now: Clock, q: RadarQuery) -> Result<RadarResponse> {
+        let mut totals = RadarTotals {
+            universe: self.universe.len(),
+            candidates: self.ranked.len(),
+            selected: self.pool.slots.len(),
+            subscribed: self.lines.len(),
+            effective_capacity: self.limit.map_or(self.cfg.budget.available(), |(n, _)| n),
+            blocked: self.pool.blocked_until.len(),
+            protected_overflow: self.overflow,
+            invalid: self.invalid.to_string(),
+            corrections: self.corrections.to_string(),
+            backfilled: self.filled.len(),
+            backfill_errors: self.failed.len(),
+            ..Default::default()
+        };
+        let mut trades = 0u64;
+        for c in self.universe.values() {
+            totals.alerts = totals.alerts.saturating_add(c.flow.alert_count);
+            trades = trades.saturating_add(c.flow.trades);
+        }
+        totals.trades = trades.to_string();
+        let matches = |s: &str| q.symbol.as_ref().is_none_or(|v| v == s);
+        let (offset, limit) = (q.offset.unwrap_or(0), q.limit.unwrap_or(50));
+        let mut matched = 0;
+        let mut rows = Vec::new();
+        for (s, r) in &self.ranked {
+            let c = &self.universe[s];
+            let state = self.status(now, s);
+            let live = state == LineState::Live;
+            let selected = self.pool.slots.get(s);
+            let scan = self.scanned.get(s);
+            let latest = scan.and_then(|a| a.latest.as_ref());
+            let ready = live
+                && now.regular()
+                && latest.is_some_and(|b| {
+                    b.rsi_1m.is_some()
+                        && now.ms.saturating_sub(u32::from(b.end_minute) * 60000) <= 90_000
+                });
+            let pre = c.premarket.as_ref().is_some_and(|p| p.priority > 0) || c.manual;
+            totals.ready += usize::from(ready);
+            totals.live += usize::from(live);
+            totals.expiring += usize::from(c.expiring);
+            totals.premarket += usize::from(pre);
+            if !matches(s)
+                || !match q.scope.unwrap_or_default() {
+                    RadarScope::All => true,
+                    RadarScope::Selected => selected.is_some(),
+                    RadarScope::Live => live,
+                    RadarScope::Expiring => c.expiring,
+                    RadarScope::Flow => c.flow.alert_count > 0,
+                    RadarScope::Premarket => pre,
+                    RadarScope::Waiting => selected.is_none(),
+                }
+            {
+                continue;
+            }
+            matched += 1;
+            if matched <= offset || rows.len() >= limit {
+                continue;
+            }
+            let quote = self.lines.get(s).and_then(|l| l.last.as_ref());
+            rows.push(RadarRow {
+                symbol: s.clone(),
+                group: r.group,
+                score: r.score,
+                core: c.core,
+                locked: c.locked || c.held,
+                watched: c.manual,
+                expiring: c.expiring,
+                series: self.series.get(s).cloned().unwrap_or_default(),
+                premarket: c.premarket.clone(),
+                flow_at: c.flow.last_ms,
+                alert_count: c.flow.alert_count,
+                zero_volume: c.flow.zero_volume.to_string(),
+                gross_premium: exact(c.flow.gross),
+                selected_since: selected.map(|a| a.since_ms),
+                state,
+                price: quote.map(|v| v.1.clone()),
+                quote_ms: quote.map(|v| v.0),
+                latest: latest.cloned(),
+                ready,
+                consecutive: scan.map_or(0, |a| a.contiguous),
+            });
+        }
+        let review = if now.after() {
+            Some(
+                self.review
+                    .summary(now, self.universe.len(), &self.ledger, q.symbol.as_deref()),
+            )
+        } else {
+            let mut previous = self.previous.clone();
+            if let (Some(r), Some(symbol)) = (&mut previous, q.symbol.as_deref()) {
+                r.outcomes = self.journal.prior_outcomes(r.session, symbol)?;
+            }
+            previous
+        };
+        Ok(RadarResponse {
+            access: self.cfg.policies(),
+            generated_at: now.utc,
+            session: self.day,
+            minute: now.minute(),
+            close_minute: now.close,
+            regular: now.regular(),
+            budget: self.cfg.budget.clone(),
+            ib: self.ib,
+            theta: self.theta,
+            expirations: self.expirations,
+            history: self.history,
+            minutes: self.bars,
+            positions: self.positions,
+            totals,
+            matched,
+            offset,
+            rows,
+            alerts: self.journal.alerts(self.day, q.symbol.as_deref())?,
+            changes: self
+                .changes
+                .iter()
+                .filter(|e| matches(&e.symbol))
+                .take(100)
+                .cloned()
+                .collect(),
+            signals: self
+                .signals
+                .iter()
+                .rev()
+                .filter(|e| matches(&e.symbol))
+                .take(100)
+                .cloned()
+                .collect(),
+            review,
+        })
+    }
+}

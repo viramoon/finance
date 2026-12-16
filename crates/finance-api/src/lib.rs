@@ -13,6 +13,7 @@ pub mod market_context_metrics;
 pub mod market_options;
 mod market_read;
 pub mod option_flow_stream;
+pub mod radar;
 mod read_store;
 pub mod read_stream;
 pub mod research;
@@ -280,6 +281,9 @@ fn router_with_read_sources(
         market_options::demand::get_subscription_demand,
         market_options::demand::put_subscription_demand,
         market_options::lines::chain,
+        market_options::lines::open_interest,
+        radar::market_radar,
+        radar::interest::radar_interest,
         market_options::analytics::exposure,
         market_options::analytics::history,
         market_options::flow::observations,
@@ -289,6 +293,7 @@ fn router_with_read_sources(
         option_flow_stream::snapshot
     ),
     components(schemas(
+        radar::RadarScope,
         BacktestSummary,
         ErrorBody,
         ErrorDetail,

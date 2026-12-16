@@ -1,0 +1,213 @@
+use chrono::{DateTime, NaiveDate, Utc};
+use finance_collector::{
+    market_ingress::ProductPolicy,
+    radar::{
+        bars::{Bar, DailyScreen, Factors, Signal},
+        flow::{Batch, RadarAlert},
+        pool::{RadarBudget, RadarGroup},
+    },
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use tokio::sync::oneshot;
+use utoipa::{IntoParams, ToSchema};
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RadarScope {
+    #[default]
+    All,
+    Selected,
+    Live,
+    Expiring,
+    Flow,
+    Premarket,
+    Waiting,
+}
+
+#[derive(Default, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in=Query)]
+pub struct RadarQuery {
+    pub scope: Option<RadarScope>,
+    #[param(max_length = 24)]
+    pub symbol: Option<String>,
+    #[param(minimum = 0, maximum = 100000)]
+    pub offset: Option<usize>,
+    #[param(minimum = 1, maximum = 100)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedState {
+    #[default]
+    Disabled,
+    Connecting,
+    Connected,
+    Offline,
+    Refused,
+    Paused,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LineState {
+    Waiting,
+    Pending,
+    Subscribed,
+    Live,
+    Stale,
+    Delayed,
+    Blocked,
+    Closed,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct RadarExpiry {
+    pub root: String,
+    pub expiry: NaiveDate,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct RadarRow {
+    pub symbol: String,
+    pub group: RadarGroup,
+    pub score: u16,
+    pub core: bool,
+    pub locked: bool,
+    pub watched: bool,
+    pub expiring: bool,
+    pub series: Vec<RadarExpiry>,
+    pub premarket: Option<DailyScreen>,
+    pub flow_at: Option<u32>,
+    pub alert_count: u32,
+    pub zero_volume: String,
+    pub gross_premium: String,
+    pub selected_since: Option<u32>,
+    pub state: LineState,
+    pub price: Option<String>,
+    pub quote_ms: Option<u32>,
+    pub latest: Option<Factors>,
+    pub ready: bool,
+    pub consecutive: u16,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize, ToSchema)]
+pub struct RadarTotals {
+    pub universe: usize,
+    pub candidates: usize,
+    pub selected: usize,
+    pub subscribed: usize,
+    pub effective_capacity: usize,
+    pub live: usize,
+    pub ready: usize,
+    pub blocked: usize,
+    pub protected_overflow: usize,
+    pub expiring: usize,
+    pub premarket: usize,
+    pub alerts: u32,
+    pub trades: String,
+    pub corrections: String,
+    pub invalid: String,
+    pub backfilled: usize,
+    pub backfill_errors: usize,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct RadarMove {
+    pub symbol: String,
+    pub minute: u16,
+    pub joined: bool,
+    pub group: RadarGroup,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct RadarSignal {
+    pub symbol: String,
+    pub minute: u16,
+    pub signal: Signal,
+    pub group: RadarGroup,
+    pub emitted_ms: u32,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct RadarOutcome {
+    pub symbol: String,
+    pub minute: u16,
+    pub signal: Signal,
+    pub captured: bool,
+    pub group: Option<RadarGroup>,
+    pub return_15m_pct: Option<String>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize, ToSchema)]
+pub struct RadarReview {
+    pub session: NaiveDate,
+    pub universe: usize,
+    pub complete: usize,
+    pub partial: usize,
+    pub unknown: usize,
+    pub detected: usize,
+    pub captured: usize,
+    pub missed: usize,
+    pub via_premarket: usize,
+    pub via_flow: usize,
+    pub revised: usize,
+    pub outcomes: Vec<RadarOutcome>,
+}
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RadarResponse {
+    pub access: Vec<ProductPolicy>,
+    pub generated_at: DateTime<Utc>,
+    pub session: NaiveDate,
+    pub minute: u16,
+    pub close_minute: u16,
+    pub regular: bool,
+    pub budget: RadarBudget,
+    pub ib: FeedState,
+    pub theta: FeedState,
+    pub expirations: FeedState,
+    pub history: FeedState,
+    pub positions: FeedState,
+    pub minutes: FeedState,
+    pub totals: RadarTotals,
+    pub matched: usize,
+    pub offset: usize,
+    pub rows: Vec<RadarRow>,
+    pub alerts: Vec<RadarAlert>,
+    pub signals: Vec<RadarSignal>,
+    pub changes: Vec<RadarMove>,
+    pub review: Option<RadarReview>,
+}
+
+pub(super) type Minutes = BTreeMap<u16, Bar>;
+pub(super) type Expiring = HashSet<(String, NaiveDate)>;
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Targets {
+    pub day: NaiveDate,
+    pub lines: Vec<String>,
+    pub backfill: Vec<String>,
+    pub run: bool,
+}
+pub(super) enum Event {
+    Tick,
+    Stop,
+    Read(RadarQuery, oneshot::Sender<RadarResponse>),
+    Theta(FeedState),
+    Expirations(NaiveDate, Option<Expiring>),
+    Trades(NaiveDate, Batch),
+    Broker(FeedState),
+    Limit(NaiveDate, usize),
+    Held(NaiveDate, Option<BTreeSet<String>>),
+    Line(NaiveDate, String, LineEvent),
+    Bars {
+        day: NaiveDate,
+        symbol: String,
+        bars: Option<Minutes>,
+        backfill: bool,
+    },
+    Archive(NaiveDate, Option<super::store::Archive>),
+}
+pub(super) enum LineEvent {
+    Open,
+    Last { ms: u32, price: String },
+    Delayed,
+    Denied,
+    Closed,
+}
+pub(super) type Sender = tokio::sync::mpsc::Sender<Event>;

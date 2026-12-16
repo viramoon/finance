@@ -20,7 +20,7 @@ use tokio::{
 use super::{
     LinePool, LineScheduler, SchedulerPhase, SubscriptionDemand,
     depth::drive_depth,
-    policy::{DEFAULT_PACING_COOLDOWN, rank_options},
+    policy::{DEFAULT_PACING_COOLDOWN, option_rank},
     unexpired,
     worker::{Feed, Worker},
 };
@@ -141,7 +141,12 @@ impl LineScheduler {
                     for worker in online.active.values_mut() {
                         worker.abort().await;
                     }
-                    self.shared.state.lock().expect("line state").live.clear();
+                    {
+                        let mut state = self.shared.state.lock().expect("line state");
+                        state.live.clear();
+                        state.live_quotes.clear();
+                        state.model_gamma.clear();
+                    }
                     if online_since.elapsed() >= config.reconnect_max {
                         backoff = config.reconnect_initial;
                     }
@@ -239,6 +244,8 @@ struct Online<'a> {
     active: HashMap<RequestKey, Worker>,
     suppressed: HashSet<RequestKey>,
     swept: HashSet<i32>,
+    zero_dte_turns: HashMap<i32, Instant>,
+    ordinary_turns: u8,
     discovery: VecDeque<Discover>,
     seen: HashSet<i32>,
     eligible: HashSet<i32>,
@@ -246,6 +253,7 @@ struct Online<'a> {
     refresh: Instant,
     prefer_discovery: bool,
     expiry_check: Instant,
+    market_date: Option<chrono::NaiveDate>,
     demand: SubscriptionDemand,
 }
 
@@ -275,6 +283,8 @@ impl<'a> Online<'a> {
             active: Default::default(),
             suppressed: HashSet::new(),
             swept: HashSet::new(),
+            zero_dte_turns: HashMap::new(),
+            ordinary_turns: 0,
             discovery: VecDeque::new(),
             seen: HashSet::new(),
             eligible: HashSet::new(),
@@ -282,6 +292,7 @@ impl<'a> Online<'a> {
             refresh: Instant::now(),
             prefer_discovery: true,
             expiry_check: Instant::now(),
+            market_date: None,
             demand: SubscriptionDemand::default(),
         }
     }
@@ -366,12 +377,36 @@ impl<'a> Online<'a> {
         let wall = shared.now();
         let today = option_market_date(wall)?;
         let mut state = shared.state.lock().expect("line state");
+        if self
+            .market_date
+            .replace(today)
+            .is_some_and(|day| day != today)
+        {
+            // Yesterday's near-term turns must not postpone today's first 0DTE
+            // pass until the entire far-dated chain has been visited.
+            self.swept.retain(|id| {
+                state.options.get(id).is_some_and(|contract|
+                matches!(&contract.kind, ContractKind::Option(option) if option.expiry > today)
+            )
+            });
+            self.zero_dte_turns.clear();
+            self.expiry_check = now;
+        }
         if now >= self.expiry_check {
+            state.interest.prune(today);
             state
                 .options
                 .retain(|_, contract| unexpired(contract, today));
+            let super::State {
+                model_gamma,
+                options,
+                ..
+            } = &mut *state;
+            model_gamma.retain(|id, _| options.contains_key(id));
             self.eligible.retain(|id| state.options.contains_key(id));
             self.swept.retain(|id| state.options.contains_key(id));
+            self.zero_dte_turns
+                .retain(|id, _| state.options.contains_key(id));
             self.expiry_check = now + Duration::from_secs(60);
         }
 
@@ -386,7 +421,8 @@ impl<'a> Online<'a> {
         // Retire stale subscriptions before promoting or allocating new ones.
         if let Some(key) = state.live.iter().find_map(|(&key, line)| {
             let worker = &self.active[&key];
-            let retire = matches!(worker.feed(), Feed::Denied | Feed::Throttled)
+            let retire = line.invalidated
+                || matches!(worker.feed(), Feed::Denied | Feed::Throttled)
                 || (key.product == Product::Opra && !state.options.contains_key(&key.con_id))
                 || (line.pool == LinePool::Hot && !hot.contains(&key));
             retire.then_some(key)
@@ -453,6 +489,8 @@ impl<'a> Online<'a> {
             self.seen.clear();
             self.discovery_failed = false;
             state.discovery_complete = self.discovery.is_empty() && self.discovery_succeeded();
+            let complete = state.discovery_complete;
+            state.interest.discovery(today, complete);
             self.refresh = now + config.chain_refresh;
         }
         let discovery = self.discovery.front().cloned().map(Action::Discover);
@@ -472,64 +510,82 @@ impl<'a> Online<'a> {
             return Ok(discovery);
         }
         if count < config.rotation_lines {
-            let mut ranked = rank_options(
-                state
-                    .options
-                    .values()
-                    .filter(|contract| {
-                        let key = option_key(contract.con_id);
-                        self.eligible.contains(&key.con_id)
-                            && !hot.contains(&key)
-                            && !self.suppressed.contains(&key)
-                    })
-                    .cloned(),
-                state.selection.focus,
-                &state.spots,
-                today,
-            );
-            if !self.demand.watchlist().is_empty() {
-                let wanted: HashSet<_> = self
-                    .stocks
+            // A full sweep can take hours. Revisit the oldest due 0DTE line
+            // at most once per three starts, using only existing rotation slots.
+            if self.ordinary_turns >= 2
+                && let Some(contract) = self
+                    .zero_dte_turns
                     .iter()
-                    .filter(|stock| self.wanted_stock(stock))
-                    .map(|stock| stock.con_id)
-                    .collect();
-                ranked.sort_by_key(|contract| {
-                    let ContractKind::Option(option) = &contract.kind else {
-                        unreachable!("ranked options")
-                    };
-                    (
-                        Some(option.underlying_con_id) != state.selection.focus,
-                        !wanted.contains(&option.underlying_con_id),
-                    )
-                });
+                    .filter_map(|(&id, &last)| {
+                        let key = option_key(id);
+                        if now < last + Duration::from_secs(300)
+                            || !self.swept.contains(&id)
+                            || !self.eligible.contains(&id)
+                            || hot.contains(&key)
+                            || self.active.contains_key(&key)
+                            || self.suppressed.contains(&key)
+                        {
+                            return None;
+                        }
+                        let row = state.options.get(&id)?;
+                        matches!(&row.kind, ContractKind::Option(option) if option.expiry == today)
+                            .then_some((last, row))
+                    })
+                    .min_by_key(|(last, row)| (*last, row.con_id))
+                    .map(|(_, row)| row)
+            {
+                return Ok(Some(Action::Start(
+                    contract.clone(),
+                    LinePool::Rotation,
+                    false,
+                )));
             }
-            if let Some((contract, new_sweep)) = self.next_option(ranked) {
-                return Ok(Some(Action::Start(contract, LinePool::Rotation, new_sweep)));
+            let watched = self
+                .stocks
+                .iter()
+                .filter(|stock| self.wanted_stock(stock))
+                .map(|stock| stock.con_id)
+                .collect();
+            // Scan by reference once. Active lines may straddle sweeps: an active
+            // unswept contract still prevents us from restarting a sweep early.
+            let mut has_unseen = false;
+            let best = state
+                .options
+                .values()
+                .filter_map(|contract| {
+                    let key = option_key(contract.con_id);
+                    if !self.eligible.contains(&key.con_id)
+                        || hot.contains(&key)
+                        || self.suppressed.contains(&key)
+                    {
+                        return None;
+                    }
+                    let swept = self.swept.contains(&key.con_id);
+                    if has_unseen && swept {
+                        return None;
+                    }
+                    let rank = option_rank(
+                        contract,
+                        state.selection.focus,
+                        &watched,
+                        &state.spots,
+                        today,
+                    )?;
+                    has_unseen |= !swept;
+                    (!self.active.contains_key(&key)).then_some((swept, rank, contract))
+                })
+                .min_by_key(|(swept, rank, _)| (*swept, *rank));
+            if let Some((new_sweep, _, contract)) = best
+                && (!new_sweep || !has_unseen)
+            {
+                return Ok(Some(Action::Start(
+                    contract.clone(),
+                    LinePool::Rotation,
+                    new_sweep,
+                )));
             }
         }
         Ok(discovery.or(ready_stock.map(Action::ConfirmStock)))
-    }
-
-    fn next_option(&self, ranked: Vec<ConfirmedContract>) -> Option<(ConfirmedContract, bool)> {
-        let available =
-            |contract: &ConfirmedContract| !self.active.contains_key(&option_key(contract.con_id));
-        let unseen = |contract: &ConfirmedContract| !self.swept.contains(&contract.con_id);
-        if let Some(contract) = ranked
-            .iter()
-            .filter(|contract| unseen(contract))
-            .find(|contract| available(contract))
-        {
-            return Some((contract.clone(), false));
-        }
-        // Active lines can straddle two sweeps. Give them their turn before repeating.
-        if ranked.iter().any(unseen) {
-            return None;
-        }
-        ranked
-            .into_iter()
-            .find(available)
-            .map(|contract| (contract, true))
     }
 
     fn discovery_succeeded(&self) -> bool {
@@ -554,6 +610,12 @@ impl<'a> Online<'a> {
                 let result = session.confirm(&self.watchlist[index].query).await;
                 match result {
                     Ok(equity) if equity.product() == Product::EquityL1 && equity.con_id > 0 => {
+                        shared
+                            .state
+                            .lock()
+                            .expect("line state")
+                            .interest
+                            .equity(&equity);
                         if let Some(stock) = self
                             .stocks
                             .iter_mut()
@@ -608,7 +670,16 @@ impl<'a> Online<'a> {
                     if new_sweep {
                         self.swept.clear();
                     }
-                    self.swept.insert(key.con_id);
+                    if self.swept.insert(key.con_id) {
+                        self.ordinary_turns = self.ordinary_turns.saturating_add(1);
+                    } else {
+                        self.ordinary_turns = 0;
+                    }
+                    let today = option_market_date(shared.now())?;
+                    if matches!(&request.contract().kind, ContractKind::Option(option) if option.expiry == today)
+                    {
+                        self.zero_dte_turns.insert(key.con_id, Instant::now());
+                    }
                     self.prefer_discovery = true;
                 }
                 match session.subscribe(&request).await {
@@ -648,6 +719,7 @@ impl<'a> Online<'a> {
         task: Discover,
     ) -> Result<(), MarketError> {
         let shared = &self.owner.shared;
+        let definitions = matches!(task, Discover::Definitions(_));
         match task {
             Discover::Definitions(equity) => match session.option_series(&equity).await {
                 Ok(series) => {
@@ -668,16 +740,19 @@ impl<'a> Online<'a> {
                         let now = shared.now();
                         let today = option_market_date(now)?;
                         let mut state = shared.state.lock().expect("line state");
-                        for contract in contracts.into_iter().filter(|contract| {
-                        unexpired(contract, today) && matches!(&contract.kind, ContractKind::Option(option)
-                            if option.underlying_con_id == equity.con_id && option.expiry == series.expiry)
-                    }) {
-                        let con_id = contract.con_id;
-                        self.seen.insert(con_id);
-                        self.eligible.insert(con_id);
-                        state.coverage.track(option_key(con_id), now);
-                        state.options.insert(con_id, contract);
-                    }
+                        for contract in contracts {
+                            if !unexpired(&contract, today)
+                                || !matches!(&contract.kind, ContractKind::Option(option)
+                                if option.underlying_con_id == equity.con_id && option.expiry == series.expiry)
+                            {
+                                continue;
+                            }
+                            let con_id = contract.con_id;
+                            self.seen.insert(con_id);
+                            self.eligible.insert(con_id);
+                            state.coverage.track(option_key(con_id), now);
+                            state.confirm_option(today, contract);
+                        }
                     }
                     Err(error) if unavailable(error) || incomplete_metadata(error) => {
                         self.discovery_failed = true
@@ -687,13 +762,35 @@ impl<'a> Online<'a> {
             }
         }
         self.discovery.pop_front();
+        if definitions && matches!(self.discovery.front(), Some(Discover::Series(_, _))) {
+            // Discover near expiries across the watchlist before far-dated chains.
+            // Stable ties preserve focus and watchlist order.
+            self.discovery
+                .make_contiguous()
+                .sort_by_key(|task| match task {
+                    Discover::Definitions(_) => None,
+                    Discover::Series(_, series) => Some(series.expiry),
+                });
+        }
         if self.discovery.is_empty() {
             let mut state = shared.state.lock().expect("line state");
             state.discovery_complete = self.discovery_succeeded();
+            let today = option_market_date(shared.now())?;
+            state.interest.discovery(today, self.discovery_succeeded());
             if state.discovery_complete {
                 state.options.retain(|id, _| self.seen.contains(id));
+                state.model_gamma.retain(|id, _| self.seen.contains(id));
                 self.eligible.retain(|id| self.seen.contains(id));
                 self.swept.retain(|id| self.seen.contains(id));
+                self.zero_dte_turns.retain(|id, _| self.seen.contains(id));
+                // Discovery can straddle Eastern midnight. Include the full
+                // confirmed roster in the new day before claiming completion.
+                let super::State {
+                    options, interest, ..
+                } = &mut *state;
+                for contract in options.values() {
+                    interest.confirm(today, contract);
+                }
             }
             self.refresh = Instant::now() + shared.config.chain_refresh;
         }

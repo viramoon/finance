@@ -1,0 +1,661 @@
+//! Synthetic fixtures only. Time, feed connectivity and coverage are independent.
+use super::*;
+use axum::{
+    body::Body,
+    http::{Request, StatusCode},
+};
+use chrono::NaiveDate;
+use finance_collector::radar::{
+    bars::{Bar, Signal},
+    flow::{Batch, Pulse},
+};
+use futures_util::{SinkExt, StreamExt};
+use model::Event::*;
+use std::{collections::HashMap, path::Path};
+use tempfile::tempdir;
+use tokio_tungstenite::{accept_async, tungstenite::Message};
+use tower::ServiceExt;
+
+pub(super) fn cfg() -> Arc<Config> {
+    let cfg: Config = serde_yaml::from_str(
+        r#"
+core: [ALPHA]
+watch: [BETA]
+budget: {lines: 7, reserve: 5}
+local:
+  source: local
+  product: ohlcv
+  license: synthetic
+  display_live: true
+  record_local: true
+  derive_non_display: true
+  backup_personal_drive: false
+theta:
+  access:
+    source: thetadata
+    product: options
+    license: synthetic
+    display_live: true
+    record_local: true
+    derive_non_display: true
+    backup_personal_drive: false
+ib:
+  client_id: 98
+  backfill: 10
+  access:
+    source: ibkr
+    product: underlying
+    license: synthetic
+    display_live: true
+    record_local: true
+    derive_non_display: true
+    backup_personal_drive: false
+"#,
+    )
+    .unwrap();
+    cfg.validate().unwrap();
+    Arc::new(cfg)
+}
+fn at(hms: &str) -> Clock {
+    Clock::at(format!("2026-12-16T{hms}Z").parse().unwrap(), &cfg())
+}
+fn state(root: &Path, now: Clock) -> State {
+    let cfg = cfg();
+    let journal = Journal::open(root, &cfg).unwrap();
+    State::new(
+        now,
+        cfg,
+        journal,
+        watch::channel(Targets::default()).0,
+        watch::channel(Arc::default()).0,
+    )
+    .unwrap()
+}
+fn view(s: &mut State, now: Clock, q: RadarQuery) -> RadarResponse {
+    let (tx, mut rx) = oneshot::channel();
+    s.handle(now, Read(q, tx)).unwrap();
+    rx.try_recv().unwrap()
+}
+fn bars(end: u16) -> Minutes {
+    (571..=end)
+        .map(|minute| {
+            let p = if minute >= 586 { "90" } else { "100" };
+            (minute, Bar::parse(p, p, p, p, "2").unwrap())
+        })
+        .collect()
+}
+#[test]
+fn eastern_clock_dst_and_settlement_are_explicit() {
+    let cfg = cfg();
+    let d = |s: &str| s.parse::<NaiveDate>().unwrap();
+    assert_eq!(session::close(d("2026-11-27"), &cfg), 780);
+    assert_eq!(session::close(d("2026-04-03"), &cfg), 0);
+    assert_eq!(session::prior(d("2026-04-06"), &cfg), Some(d("2026-04-02")));
+    assert!(session::expires(
+        "VIXW",
+        d("2026-12-16"),
+        d("2026-12-15"),
+        &cfg
+    ));
+    assert!(!session::expires(
+        "VIX",
+        d("2026-12-16"),
+        d("2026-12-16"),
+        &cfg
+    ));
+    assert!(session::expires(
+        "SPXW",
+        d("2026-12-16"),
+        d("2026-12-16"),
+        &cfg
+    ));
+    let summer = Clock::at("2026-06-16T13:30:00Z".parse().unwrap(), &cfg);
+    assert_eq!(summer.minute(), at("14:30:00").minute());
+    assert_eq!(at("14:30:00.987").ms, 570 * 60000 + 987);
+    assert_eq!(
+        Clock::at("2026-06-16T13:30:00.123Z".parse().unwrap(), &cfg).ms,
+        570 * 60000 + 123
+    );
+    assert!(!at("14:29:59").regular());
+    assert!(at("14:30:00").regular());
+    assert!(!at("21:00:00").regular());
+}
+#[test]
+fn authorization_and_storage_bind_to_source_grants() {
+    let mut config = (*cfg()).clone();
+    let dir = tempdir().unwrap();
+    let journal = Journal::open(dir.path(), &config).unwrap();
+    let d = at("14:30:00").day;
+    journal.persist(d, "test", "recent", &"A").unwrap();
+    config.ib.as_mut().unwrap().access.license = "other".parse().unwrap();
+    let other = Journal::open(dir.path(), &config).unwrap();
+    assert_eq!(other.recent::<String>(d, "test").unwrap(), "");
+    config.ib.as_mut().unwrap().access.backup_personal_drive = true;
+    assert!(config.validate().is_err());
+    assert!(serde_yaml::from_str::<Config>("unknown_setting: true").is_err());
+    config = (*cfg()).clone();
+    config.theta.as_mut().unwrap().access.derive_non_display = false;
+    assert!(config.validate().is_err());
+}
+#[test]
+fn candidates_subscriptions_and_fresh_data_are_distinct() {
+    let dir = tempdir().unwrap();
+    let now = at("14:30:00");
+    let mut s = state(dir.path(), now);
+    let zero = [("SPXW".into(), now.day), ("SYNTH".into(), now.day)]
+        .into_iter()
+        .collect();
+    s.handle(now, Expirations(now.day, Some(zero))).unwrap();
+    s.handle(now, Tick).unwrap();
+    let response = view(
+        &mut s,
+        now,
+        RadarQuery {
+            scope: Some(RadarScope::Expiring),
+            limit: Some(1),
+            ..Default::default()
+        },
+    );
+    assert_eq!(response.matched, 2);
+    assert_eq!(response.rows.len(), 1);
+    assert_eq!(response.totals.selected, 2);
+    assert_eq!(response.totals.live, 0);
+    s.handle(now, Broker(FeedState::Connected)).unwrap();
+    s.handle(now, Line(now.day, "ALPHA".into(), LineEvent::Open))
+        .unwrap();
+    assert_eq!(view(&mut s, now, Default::default()).totals.subscribed, 1);
+    s.handle(
+        now,
+        Line(
+            now.day,
+            "ALPHA".into(),
+            LineEvent::Last {
+                ms: now.ms,
+                price: "123".into(),
+            },
+        ),
+    )
+    .unwrap();
+    let r = view(&mut s, now, Default::default());
+    assert_eq!((r.totals.live, r.totals.ready), (1, 0));
+    assert_eq!(
+        view(&mut s, at("14:31:31"), Default::default()).totals.live,
+        0
+    );
+    s.handle(now, Line(now.day, "ALPHA".into(), LineEvent::Delayed))
+        .unwrap();
+    let r = view(&mut s, now, Default::default());
+    assert_eq!(r.rows[0].state, LineState::Delayed);
+    assert_eq!(r.rows[0].price, None);
+    s.handle(now, Broker(FeedState::Offline)).unwrap();
+    assert_eq!(view(&mut s, now, Default::default()).totals.subscribed, 0);
+}
+#[test]
+fn replay_only_credits_actual_live_emissions_not_late_warmup_or_backfill() {
+    let dir = tempdir().unwrap();
+    let early = at("14:31:00");
+    let mut s = state(dir.path(), early);
+    let day = early.day;
+    s.handle(early, Broker(FeedState::Connected)).unwrap();
+    s.handle(early, Line(day, "ALPHA".into(), LineEvent::Open))
+        .unwrap();
+    let now = at("14:46:05");
+    s.handle(now, Line(day, "BETA".into(), LineEvent::Open))
+        .unwrap();
+    for symbol in ["ALPHA", "BETA"] {
+        s.handle(
+            now,
+            Line(
+                day,
+                symbol.into(),
+                LineEvent::Last {
+                    ms: now.ms,
+                    price: "90".into(),
+                },
+            ),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            s.handle(
+                now,
+                Bars {
+                    day,
+                    symbol: symbol.into(),
+                    bars: Some(bars(601)),
+                    backfill: false,
+                },
+            )
+            .unwrap();
+        }
+    }
+    let intraday = view(&mut s, now, Default::default());
+    assert_eq!(intraday.totals.ready, 2);
+    assert_eq!(intraday.signals.len(), 1);
+    assert_eq!(intraday.signals[0].symbol, "ALPHA");
+    assert_eq!(intraday.signals[0].signal, Signal::Rsi1m);
+    assert_eq!(intraday.rows[0].latest.as_ref().unwrap().end_minute, 586);
+    let after = at("21:04:00");
+    s.handle(after, Tick).unwrap();
+    for symbol in ["ALPHA", "BETA", "OUTSIDE"] {
+        s.handle(
+            after,
+            Bars {
+                day,
+                symbol: symbol.into(),
+                bars: Some(bars(960)),
+                backfill: true,
+            },
+        )
+        .unwrap();
+    }
+    let result = view(&mut s, after, Default::default()).review.unwrap();
+    assert_eq!((result.detected, result.captured, result.missed), (3, 1, 2));
+    assert_eq!(result.complete, 3);
+    assert!(
+        result
+            .outcomes
+            .iter()
+            .all(|r| r.return_15m_pct.as_deref() == Some("0"))
+    );
+    drop(s);
+    let mut restored = state(dir.path(), after);
+    let restored = view(&mut restored, after, Default::default())
+        .review
+        .unwrap();
+    assert_eq!(restored.detected, 3);
+    assert_eq!(restored.captured, 1);
+    assert_eq!(restored.via_flow, 0);
+}
+#[test]
+fn after_close_unknown_and_partial_are_not_fabricated_zeroes() {
+    let dir = tempdir().unwrap();
+    let now = at("21:15:00");
+    let mut s = state(dir.path(), now);
+    s.handle(
+        now,
+        Bars {
+            day: now.day,
+            symbol: "BETA".into(),
+            bars: Some(bars(586)),
+            backfill: true,
+        },
+    )
+    .unwrap();
+    let review = view(&mut s, now, Default::default()).review.unwrap();
+    assert_eq!((review.unknown, review.partial, review.complete), (1, 1, 0));
+    assert_eq!(review.outcomes[0].return_15m_pct, None);
+    assert_eq!(review.missed, 1);
+    let next = Clock::at("2026-12-17T12:00:00Z".parse().unwrap(), &cfg());
+    let mut s = s.roll(next).unwrap();
+    assert!(view(&mut s, next, Default::default()).signals.is_empty());
+}
+#[test]
+fn merge_exact_flow_and_sort_outside_watchlist() {
+    let dir = tempdir().unwrap();
+    let start = at("14:30:00");
+    let mut s = state(dir.path(), start);
+    let now = at("14:50:00");
+    for _ in 0..2 {
+        let pulses = HashMap::from([(
+            "FAR".to_owned(),
+            Pulse {
+                trades: 1,
+                alert_count: 1,
+                catalyst_ms: Some(now.ms),
+                strength: 80,
+                gross: "9007199254740993.123".parse().unwrap(),
+                ..Default::default()
+            },
+        )]);
+        s.handle(
+            now,
+            Trades(
+                now.day,
+                Batch {
+                    pulses,
+                    ..Default::default()
+                },
+            ),
+        )
+        .unwrap();
+    }
+    s.handle(now, Tick).unwrap();
+    let response = view(
+        &mut s,
+        now,
+        RadarQuery {
+            symbol: Some("FAR".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(response.rows[0].gross_premium, "18014398509481986.246");
+    assert_eq!(response.rows[0].alert_count, 2);
+    assert!(response.rows[0].selected_since.is_some());
+    assert_eq!(response.totals.live, 0);
+}
+#[test]
+fn archive_handles_databento_start_time_and_rejects_conflicts_and_linked_files() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let folder = root.join("market-radar/minutes");
+    std::fs::create_dir_all(&folder).unwrap();
+    let daily = root.join("market-radar/daily.csv");
+    std::fs::write(&daily,"symbol,ts_event,open,high,low,close,volume\nSYNTH,2026-12-15T00:00:00Z,1,2,1,2,99\nSYNTH,2026-12-16T00:00:00Z,3,4,3,4,44\n").unwrap();
+    let file = folder.join("2026-12-16.csv");
+    std::fs::write(
+        &file,
+        "symbol,ts_event,open,high,low,close,volume\nSYNTH,2026-12-16T14:30:00Z,1,2,1,2,99\n",
+    )
+    .unwrap();
+    let archive = store::Archive::load(root, at("21:02:00")).unwrap();
+    assert_eq!(archive.daily.unwrap()["SYNTH"].len(), 1);
+    assert!(archive.minutes.unwrap()["SYNTH"].contains_key(&571));
+    std::fs::write(
+        &file,
+        "symbol,minute,open,high,low,close,volume\nSYNTH,571,1,2,1,2,99\nSYNTH,571,1,2,1,1,99\n",
+    )
+    .unwrap();
+    assert!(store::Archive::load(root, at("21:02:00")).is_err());
+    std::fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(&daily, &file).unwrap();
+    assert!(store::Archive::load(root, at("21:02:00")).is_err());
+}
+#[tokio::test]
+async fn optional_private_route_rejects_unsupported_scope_or_missing_owner() {
+    let dir = tempdir().unwrap();
+    let app = crate::router(crate::AppState {
+        data_root: dir.path().into(),
+        research_root: dir.path().into(),
+    });
+    for (query, status) in [
+        ("limit=0", 400),
+        ("scope=everything", 400),
+        ("symbol=%2F", 400),
+        ("unknown=x", 400),
+        ("offset=100001", 400),
+        ("limit=10", 503),
+    ] {
+        let request = Request::builder()
+            .uri(format!("/api/v1/market/radar?{query}"))
+            .body(Body::empty())
+            .unwrap();
+        let result = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(result.status(), StatusCode::from_u16(status).unwrap());
+    }
+}
+#[tokio::test]
+async fn local_terminal_subscription_ack_then_clean_unsubscribe() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut cfg = (*cfg()).clone();
+    cfg.theta.as_mut().unwrap().stream_port = listener.local_addr().unwrap().port();
+    let (tx, mut rx) = mpsc::channel(16);
+    let (stop, shutdown) = watch::channel(false);
+    let zero = watch::channel(Arc::default()).1;
+    let task = tokio::spawn(theta::stream(Arc::new(cfg), tx, zero, shutdown));
+    timeout(Duration::from_secs(5),async{
+        let (socket,_)=listener.accept().await.unwrap();
+        let mut ws=accept_async(socket).await.unwrap();
+        let message=ws.next().await.unwrap().unwrap();
+        let request:serde_json::Value=serde_json::from_slice(&message.into_data()).unwrap();
+        assert_eq!(request["msg_type"],"STREAM_BULK");
+        assert_eq!(request["sec_type"],"OPTION");
+        assert_eq!(request["add"],true);
+        let response=serde_json::json!({"header":{"type":"REQ_RESPONSE","status":"CONNECTED","response":"SUBSCRIBED","req_id":request["id"]}});
+        ws.send(Message::Text(response.to_string().into())).await.unwrap();
+        assert!(matches!(rx.recv().await,Some(Theta(FeedState::Connecting))));
+        assert!(matches!(rx.recv().await,Some(Theta(FeedState::Connected))));
+        stop.send_replace(true);
+        let msg=ws.next().await.unwrap().unwrap();
+        let end:serde_json::Value=serde_json::from_slice(&msg.into_data()).unwrap();
+        assert_eq!(end["add"],false);
+        task.await.unwrap();
+    }).await.unwrap();
+}
+
+#[test]
+fn only_forward_bars_can_emit_after_a_feed_gap() {
+    let dir = tempdir().unwrap();
+    let start = at("14:31:00");
+    let day = start.day;
+    let mut s = state(dir.path(), start);
+    s.handle(start, Broker(FeedState::Connected)).unwrap();
+    s.handle(start, Line(day, "ALPHA".into(), LineEvent::Open))
+        .unwrap();
+    let now = at("14:46:05");
+    s.handle(
+        now,
+        Bars {
+            day,
+            symbol: "ALPHA".into(),
+            bars: Some(bars(586)),
+            backfill: false,
+        },
+    )
+    .unwrap();
+    let next = at("14:47:03");
+    s.handle(
+        next,
+        Line(
+            day,
+            "ALPHA".into(),
+            LineEvent::Last {
+                ms: next.ms,
+                price: "90".into(),
+            },
+        ),
+    )
+    .unwrap();
+    s.handle(
+        next,
+        Bars {
+            day,
+            symbol: "ALPHA".into(),
+            bars: Some(bars(587)),
+            backfill: false,
+        },
+    )
+    .unwrap();
+    assert!(view(&mut s, next, Default::default()).signals.is_empty());
+}
+#[test]
+fn capacity_probe_is_gradual_and_does_not_clear_other_lines() {
+    let dir = tempdir().unwrap();
+    let now = at("14:30:00");
+    let mut s = state(dir.path(), now);
+    s.handle(now, Broker(FeedState::Connected)).unwrap();
+    s.handle(now, Line(now.day, "ALPHA".into(), LineEvent::Open))
+        .unwrap();
+    s.handle(now, Limit(now.day, 1)).unwrap();
+    let r = view(&mut s, now, Default::default());
+    assert_eq!(
+        (
+            r.totals.effective_capacity,
+            r.totals.selected,
+            r.totals.subscribed
+        ),
+        (1, 1, 1)
+    );
+    let later = at("14:31:00");
+    s.handle(later, Tick).unwrap();
+    let r = view(&mut s, later, Default::default());
+    assert_eq!(
+        (
+            r.totals.effective_capacity,
+            r.totals.selected,
+            r.totals.subscribed
+        ),
+        (2, 2, 1)
+    );
+}
+#[test]
+fn local_holdings_never_accept_account_records_and_are_highest_priority() {
+    let dir = tempdir().unwrap();
+    let now = at("14:30:00");
+    let mut s = state(dir.path(), now);
+    let path = dir.path().join("market-radar/held.txt");
+    std::fs::write(&path, "ALPHA,100,55\n").unwrap();
+    assert!(store::protected(dir.path()).is_err());
+    for prefix in ["U", "DU"] {
+        std::fs::write(&path, format!("{prefix}{}", 1234567)).unwrap();
+        assert!(store::protected(dir.path()).is_err());
+    }
+    std::fs::write(&path, "OTHER\nSYNTH\n").unwrap();
+    s.handle(
+        now,
+        Held(now.day, Some(store::protected(dir.path()).unwrap())),
+    )
+    .unwrap();
+    s.handle(now, Tick).unwrap();
+    let r = view(
+        &mut s,
+        now,
+        RadarQuery {
+            scope: Some(RadarScope::Selected),
+            ..Default::default()
+        },
+    );
+    assert!(r.rows.iter().all(|v| v.locked));
+    assert_eq!(r.totals.protected_overflow, 1);
+}
+#[test]
+fn calendar_gaps_cannot_stitch_an_old_initialization_to_yesterday() {
+    let cfg = cfg();
+    let now = at("14:31:00");
+    let mut prices = std::collections::BTreeMap::new();
+    let mut d = session::prior(now.day, &cfg).unwrap();
+    let bar = Bar::parse("5", "6", "4", "5", "1").unwrap();
+    for _ in 0..30 {
+        prices.insert(d, bar);
+        d = session::prior(d, &cfg).unwrap();
+    }
+    assert!(
+        store::screen(prices.clone(), now.day, &cfg)
+            .unwrap()
+            .rsi
+            .is_some()
+    );
+    prices.remove(&"2026-12-14".parse::<NaiveDate>().unwrap());
+    let screen = store::screen(prices, now.day, &cfg).unwrap();
+    assert!(screen.rsi.is_none() && screen.atr.is_none());
+    assert_eq!(screen.priority, 0);
+}
+#[test]
+fn live_connections_survive_midnight_but_day_data_does_not() {
+    let dir = tempdir().unwrap();
+    let now = at("20:31:00");
+    let mut s = state(dir.path(), now);
+    s.handle(now, Theta(FeedState::Connected)).unwrap();
+    s.handle(now, Broker(FeedState::Refused)).unwrap();
+    s.handle(
+        now,
+        Expirations(
+            now.day,
+            Some([("SPXW".into(), now.day)].into_iter().collect()),
+        ),
+    )
+    .unwrap();
+    s.handle(now, Tick).unwrap();
+    let r = view(
+        &mut s,
+        now,
+        RadarQuery {
+            symbol: Some("SPX".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(r.rows[0].series[0].root, "SPXW");
+    let next = Clock::at("2026-12-17T10:00:00Z".parse().unwrap(), &cfg());
+    let mut s = s.roll(next).unwrap();
+    let r = view(&mut s, next, Default::default());
+    assert_eq!(r.theta, FeedState::Connected);
+    assert_eq!(r.ib, FeedState::Refused);
+    assert_eq!(r.totals.expiring, 0);
+}
+
+#[test]
+fn final_startup_source_gets_a_fresh_allocation_before_hold_applies() {
+    let mut config = (*cfg()).clone();
+    config.core.clear();
+    config.watch.clear();
+    let config = Arc::new(config);
+    let first = at("14:30:00");
+    let dir = tempdir().unwrap();
+    let journal = Journal::open(dir.path(), &config).unwrap();
+    let mut s = State::new(
+        first,
+        config.clone(),
+        journal,
+        watch::channel(Targets::default()).0,
+        watch::channel(Arc::default()).0,
+    )
+    .unwrap();
+    let zero = ["AA", "BB"]
+        .into_iter()
+        .map(|name| (name.to_string(), first.day))
+        .collect();
+    s.handle(first, Expirations(first.day, Some(zero))).unwrap();
+    s.handle(first, Tick).unwrap();
+    let mut history = std::collections::BTreeMap::new();
+    let mut day = first.day;
+    for i in 0..25 {
+        day = session::prior(day, &config).unwrap();
+        let p = (10 + i).to_string();
+        history.insert(day, Bar::parse(&p, &p, &p, &p, "2").unwrap());
+    }
+    let last = at("14:30:05");
+    let data = store::Archive {
+        daily: Some(HashMap::from([("PRE".into(), history)])),
+        minutes: None,
+    };
+    s.handle(last, Archive(first.day, Some(data))).unwrap();
+    s.handle(last, Tick).unwrap();
+    let response = view(
+        &mut s,
+        last,
+        RadarQuery {
+            scope: Some(RadarScope::Selected),
+            ..Default::default()
+        },
+    );
+    assert_eq!(response.rows.len(), 2);
+    assert!(response.rows.iter().any(|r| r.symbol == "PRE"));
+}
+#[test]
+fn after_close_distinct_symbol_cap_survives_restart() {
+    let dir = tempdir().unwrap();
+    let now = at("21:05:00");
+    let mut config = (*cfg()).clone();
+    config.local = None;
+    config.theta = None;
+    config.ib.as_mut().unwrap().backfill = 1;
+    let open = || {
+        let (tx, plans) = watch::channel(Targets::default());
+        let journal = Journal::open(dir.path(), &config).unwrap();
+        (
+            State::new(
+                now,
+                Arc::new(config.clone()),
+                journal,
+                tx,
+                watch::channel(Arc::default()).0,
+            )
+            .unwrap(),
+            plans,
+        )
+    };
+    let (mut s, plans) = open();
+    assert_eq!(plans.borrow().backfill, ["ALPHA"]);
+    s.handle(
+        now,
+        Bars {
+            day: now.day,
+            symbol: "ALPHA".into(),
+            bars: Some(bars(960)),
+            backfill: true,
+        },
+    )
+    .unwrap();
+    drop(s);
+    let (_s, plans) = open();
+    assert!(plans.borrow().backfill.is_empty());
+}

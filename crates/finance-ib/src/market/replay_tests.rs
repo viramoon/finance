@@ -1,7 +1,7 @@
 use super::*;
 use crate::entitlements::{ProbeOptions, probe_open_market};
 use crate::market::RequestParameters;
-use ibapi::replay::{MarketReplay, MarketWrite};
+use ibapi::replay::{MarketReplay, MarketWrite, ReplayHistoricalBar};
 use tokio::time::sleep;
 
 const WAIT: Duration = Duration::from_secs(1);
@@ -368,5 +368,115 @@ async fn global_protobuf_pacing_notices_are_latched_without_disconnecting() {
         timeout(WAIT, disconnected).await.unwrap(),
         MarketError::Disconnected
     );
+    market.close().await;
+}
+
+async fn radar_market() -> (MarketReplay, PaperMarket) {
+    let (replay, client) =
+        MarketReplay::open_with_builder(crate::IbTransport::paper_client_builder()).unwrap();
+    let notices = client.notice_stream().unwrap();
+    let market = PaperMarket::new(Arc::new(PaperPeer::new(client, notices)), WAIT)
+        .await
+        .unwrap();
+    (replay, market)
+}
+
+#[tokio::test]
+async fn confirmed_identity_required_for_stream_and_closed_history() {
+    let (replay, peer) = radar_market().await;
+    let (_, other) = radar_market().await;
+    tokio::time::timeout(WAIT, async {
+        let (target, ()) = tokio::join!(peer.radar_contract("SYNTH", None), async {
+            replay.wait_for_writes(2).await;
+            let MarketWrite::Confirm(Some(id)) = replay.writes()[1] else {
+                panic!("missing confirmation")
+            };
+            replay
+                .equity_contract(id, 91020, "SYNTH", "NASDAQ")
+                .await
+                .unwrap();
+        });
+        let target = target.unwrap();
+        assert!(matches!(
+            other.radar_subscribe(&target).await,
+            Err(MarketError::UnconfirmedContract)
+        ));
+        let mut line = peer.radar_subscribe(&target).await.unwrap();
+        let id = line.request_id();
+        assert!(matches!(
+            replay.writes()[2],
+            MarketWrite::Subscribe {
+                con_id: Some(91020),
+                snapshot: false,
+                ..
+            }
+        ));
+        line.cancel().await.unwrap();
+        assert_eq!(replay.writes()[3], MarketWrite::Cancel(Some(id)));
+        let cutoff = "2026-12-16T14:31:40Z".parse::<DateTime<Utc>>().unwrap();
+        let (bars, ()) = tokio::join!(peer.radar_minutes(&target, cutoff), async {
+            replay.wait_for_writes(5).await;
+            let MarketWrite::Historical {
+                request_id: Some(id),
+                use_rth: true,
+                keep_up_to_date: false,
+                ref bar_size,
+                ..
+            } = replay.writes()[4]
+            else {
+                panic!("expected finite RTH request")
+            };
+            assert_eq!(bar_size.as_deref(), Some("1 min"));
+            let rows = [100, 40]
+                .into_iter()
+                .map(|delta| ReplayHistoricalBar {
+                    date: Some((cutoff.timestamp() - delta).to_string()),
+                    open: Some(2.125),
+                    high: Some(2.5),
+                    low: Some(2.0),
+                    close: Some(2.25),
+                    volume: Some("100".into()),
+                    ..Default::default()
+                })
+                .collect();
+            replay
+                .historical_bars(id, rows, "20261216 14:30:00 UTC", "20261216 14:31:40 UTC")
+                .await
+                .unwrap();
+        });
+        let bars = bars.unwrap();
+        assert_eq!(bars.len(), 1);
+        assert_eq!(bars[0].data.close.as_str(), "2.25");
+    })
+    .await
+    .unwrap();
+    peer.close().await;
+    other.close().await;
+}
+
+#[tokio::test]
+async fn radar_capacity_notice_is_scoped_to_one_request() {
+    let (replay, market) = paper_market().await;
+    let a = request(&market, 91001, ContractKind::Equity).await;
+    let b = request(&market, 91002, ContractKind::Equity).await;
+    let mut first = market.subscribe(&a).await.unwrap();
+    let mut second = market.subscribe(&b).await.unwrap();
+    replay.notice(second.request_id(), 101).await.unwrap();
+    assert_eq!(
+        next_event(&mut second).await,
+        MarketEvent::Notice(MarketNotice::Pacing)
+    );
+    assert!(second.capacity_exhausted());
+    second.cancel().await.unwrap();
+    replay
+        .market_data_type(first.request_id(), 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        next_event(&mut first).await,
+        MarketEvent::DataType(Some(MarketDataType::Realtime))
+    );
+    assert!(!first.capacity_exhausted());
+    first.cancel().await.unwrap();
     market.close().await;
 }

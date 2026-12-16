@@ -8,6 +8,10 @@ fertile 的主项目与 submodule，基于 NautilusTrader 的交易与数据系�
 
 `finance_collector::line_budget` 为美股 L1 和 OPRA 提供进程内订阅调度、分批期权链轮询、共享读者和覆盖查询。使用方显式启动调度器，默认分配 9 个股票行、16 个热点期权行、45 个轮换行并预留 30 行。[IBKR 行情线预算](docs/integrations/ib-line-budget.md)
 
+期权 [两日持仓量与 0DTE](docs/integrations/ib-line-budget.md#两日持仓量与-0dte) 使用同一组 OPRA 订阅。按美东观测日对齐同一标的、到期日的看涨与看跌持仓量，保留未知值、覆盖数和可比合约变化。私有展示窗口仅在进程内保留。
+
+新接入可选用[市场雷达](docs/integrations/market-radar.md)。盘前本地筛选、Theta 全市场期权异动和 IBKR 动态底层行情线分别记录候选与实际覆盖。
+
 期权流接口从共享 OPRA L1 识别待核验的放量和报价线索，并通过 IBKR 只读历史逐笔核验指定合约和交易时窗。获准记录的历史报价与成交证据通过 F3 发布。[期权流观察与历史核验](docs/option-flow.md)
 
 第四批 HTTP 读契约提供期权流观察和历史核验分页，保留产品许可、观察覆盖、逐笔核验状态和 F3 证据水位。共享行情所有者提供已取得的结果，独立 API 未接入时返回 503。[第四批读契约](docs/api.md#第四批期权流读契约)

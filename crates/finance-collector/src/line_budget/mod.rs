@@ -3,6 +3,7 @@
 mod coverage;
 mod demand;
 mod depth;
+pub mod interest;
 mod pacing;
 mod policy;
 mod session;
@@ -190,6 +191,36 @@ impl LineHandle {
         )
     }
 
+    /// Seek directly to the caller's continuation key. Copy only the selected
+    /// page (plus any lookahead requested by the caller), never the full roster.
+    pub fn option_chain_candidates(
+        &self,
+        underlying: i32,
+        expiry: Option<NaiveDate>,
+        after: Option<i32>,
+        count: usize,
+    ) -> (DateTime<Utc>, bool, Vec<ConfirmedContract>) {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let state = self.0.state.lock().expect("line state");
+        let as_of = self.0.now();
+        let Ok(today) = option_market_date(as_of) else {
+            return (as_of, false, Vec::new());
+        };
+        let rows = state
+            .options
+            .range((Excluded(after.unwrap_or(0)), Unbounded))
+            .map(|(_, contract)| contract)
+            .filter(|contract| {
+                matches!(&contract.kind, ContractKind::Option(option)
+                if option.underlying_con_id == underlying && option.expiry >= today
+                    && expiry.is_none_or(|date| date == option.expiry))
+            })
+            .take(count)
+            .cloned()
+            .collect();
+        (as_of, state.discovery_complete, rows)
+    }
+
     /// Coverage of the scheduler's shared OPRA line including the OI request.
     pub fn option_coverage(
         &self,
@@ -247,11 +278,14 @@ impl LineScheduler {
         );
         let (updates, _) = broadcast::channel(4096);
         let state = State {
+            interest: interest::InterestBook::default(),
             coverage: Coverage::new(config.coverage_retention),
             phase: SchedulerPhase::Starting,
             options: BTreeMap::new(),
             live: HashMap::new(),
             spots: HashMap::new(),
+            live_quotes: HashMap::new(),
+            model_gamma: HashMap::new(),
             selection: Selection::default(),
             discovery_complete: false,
             generation: 0,
@@ -311,17 +345,40 @@ struct Selection {
 }
 
 struct State {
+    interest: interest::InterestBook,
     coverage: Coverage,
     phase: SchedulerPhase,
     options: BTreeMap<i32, ConfirmedContract>,
     live: HashMap<RequestKey, LiveLine>,
     spots: HashMap<i32, DecimalText>,
+    live_quotes: HashMap<i32, crate::option_exposure::DecimalObservation>,
+    model_gamma: HashMap<i32, crate::option_exposure::DecimalObservation>,
     selection: Selection,
     discovery_complete: bool,
     generation: u64,
 }
 
 impl State {
+    fn confirm_option(&mut self, day: NaiveDate, contract: ConfirmedContract) {
+        let id = contract.con_id;
+        if let Some(old) = self.options.get(&id)
+            && !matches!((&old.kind, &contract.kind),
+                (ContractKind::Option(a), ContractKind::Option(b))
+                    if a.underlying_con_id == b.underlying_con_id && a.expiry == b.expiry
+                        && a.right == b.right && a.strike.value() == b.strike.value()
+                        && a.multiplier.value() == b.multiplier.value())
+        {
+            // Bind a subscription to the contract as originally confirmed.
+            // Quarantine callbacks until the paced cancellation has completed.
+            self.model_gamma.remove(&id);
+            if let Some(line) = self.live.get_mut(&session::option_key(id)) {
+                line.invalidated = true;
+            }
+        }
+        self.interest.confirm(day, &contract);
+        self.options.insert(id, contract);
+    }
+
     fn current_options(&self, as_of: DateTime<Utc>) -> impl Iterator<Item = &ConfirmedContract> {
         let today = option_market_date(as_of).ok();
         self.options
@@ -339,6 +396,9 @@ struct LiveLine {
     pool: LinePool,
     generation: u64,
     receiving: bool,
+    invalidated: bool,
+    sampled_oi: bool,
+    sampled_greeks: bool,
 }
 
 #[cfg(test)]
@@ -371,6 +431,63 @@ mod tests {
             }),
             liquid_hours: Vec::new(),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn chain_page_seeks_past_cursor_and_filters_before_limiting_a_large_roster() {
+        let mut scheduler = LineScheduler::new(BudgetConfig::default(), Vec::new()).unwrap();
+        let clock = Utc.with_ymd_and_hms(2025, 7, 9, 3, 59, 59).unwrap();
+        Arc::get_mut(&mut scheduler.shared).unwrap().start = clock;
+        let today = NaiveDate::from_ymd_opt(2025, 7, 8).unwrap();
+        let handle = scheduler.handle();
+        {
+            let mut state = handle.0.state.lock().unwrap();
+            for id in 1..=10_000 {
+                let mut row = option(
+                    id,
+                    match id % 4 {
+                        1 => today.pred_opt().unwrap(),
+                        2 => today.succ_opt().unwrap(),
+                        _ => today,
+                    },
+                );
+                if id % 4 == 3
+                    && let ContractKind::Option(fields) = &mut row.kind
+                {
+                    fields.underlying_con_id = 2;
+                }
+                state.options.insert(id, row);
+            }
+            state.discovery_complete = true;
+        }
+        let (at, complete, rows) = handle.option_chain_candidates(1, Some(today), Some(9000), 3);
+        assert_eq!(at, clock);
+        assert!(complete);
+        let ids = |rows: Vec<ConfirmedContract>| {
+            rows.into_iter().map(|row| row.con_id).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(rows), [9004, 9008, 9012]);
+        assert_eq!(
+            ids(handle.option_chain_candidates(1, None, Some(9997), 3).2),
+            [9998, 10000]
+        );
+        assert!(
+            handle
+                .option_chain_candidates(1, None, Some(i32::MAX), 1)
+                .2
+                .is_empty()
+        );
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        assert!(
+            handle
+                .option_chain_candidates(1, Some(today), None, 1)
+                .2
+                .is_empty()
+        );
+        assert_eq!(
+            ids(handle.option_chain_candidates(1, None, None, 2).2),
+            [2, 6]
+        );
     }
 
     #[tokio::test(start_paused = true)]

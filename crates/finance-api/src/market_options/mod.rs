@@ -37,6 +37,7 @@ use std::{path::PathBuf, sync::Arc};
 
 #[derive(Default)]
 pub struct MarketReadSources {
+    pub radar: Option<crate::radar::Handle>,
     pub binance_config: Option<PathBuf>,
     pub option_lines: Option<Licensed<Arc<dyn OptionLineSource>>>,
     pub depth: Option<Licensed<DepthFrames>>,
@@ -82,6 +83,11 @@ pub(crate) fn routes(sources: MarketReadSources) -> Router<AppState> {
             "/api/v1/market/binance/status",
             get(crate::binance_read::binance_status),
         )
+        .route("/api/v1/market/radar", get(crate::radar::market_radar))
+        .route(
+            "/api/v1/market/radar/interest",
+            get(crate::radar::interest::radar_interest),
+        )
         .route("/api/v1/market/book", get(book))
         .route("/api/v1/market/subscriptions", get(subscriptions))
         .route("/api/v1/market/subscriptions/coverage", get(coverage))
@@ -90,6 +96,7 @@ pub(crate) fn routes(sources: MarketReadSources) -> Router<AppState> {
             get(demand::get_subscription_demand).put(demand::put_subscription_demand),
         )
         .route("/api/v1/options/chain", get(chain))
+        .route("/api/v1/options/open-interest", get(lines::open_interest))
         .route("/api/v1/options/exposure", get(exposure))
         .route("/api/v1/options/history", get(history))
         .route("/api/v1/options/flow/observations", get(flow::observations))

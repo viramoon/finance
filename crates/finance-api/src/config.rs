@@ -23,6 +23,7 @@ pub struct Settings {
 pub struct Api {
     pub bind_host: IpAddr,
     pub port: u16,
+    pub market_radar: Option<crate::radar::Config>,
     pub subscription_owner: Option<SubscriptionOwnerConfig>,
 }
 
@@ -89,6 +90,14 @@ impl Settings {
             || !settings.paths.research_root.is_absolute()
         {
             return Err("port must be nonzero and data_root/research_root must be absolute".into());
+        }
+        if let Some(cfg) = &settings.api.market_radar {
+            cfg.validate()?;
+            if !settings.api.bind_host.is_loopback()
+                || (settings.api.subscription_owner.is_some() && cfg.ib.is_some())
+            {
+                return Err("market radar requires loopback and one IB owner".into());
+            }
         }
         Ok(settings)
     }

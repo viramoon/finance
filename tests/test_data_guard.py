@@ -137,6 +137,31 @@ class FixtureGenerationTest(unittest.TestCase):
                 digest = hashlib.sha256(archive.extractfile(member).read()).hexdigest()
                 self.assertEqual(digest, sources[fixture]["sha256"])
 
+    def test_interest_review_archive_only_exports_committed_synthetic_source(self):
+        script = "scripts/export-interest-review-sources.sh"
+        fixture = "crates/finance-collector/src/line_budget/interest/tests.rs"
+        _, tree = data_guard.staged_trees(cwd=REPO)
+        sources = data_guard.load_sources(tree, required=True, cwd=REPO)
+        self.assertEqual([path for path, row in sources.items() if row["generator"] == script], [fixture])
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory) / "checkout"
+            data_guard.git("init", "-q", "--template=", repo)
+            for path in (script, fixture):
+                dest = repo / path
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(data_guard.blob(tree[path], cwd=REPO))
+            data_guard.git("add", "--", script, fixture, cwd=repo)
+            data_guard.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                           "commit", "-qm", "Synthetic interest callbacks", cwd=repo)
+            (repo / fixture).write_bytes(b"dirty tree")
+            output = subprocess.check_output(["sh", repo / script], cwd=directory, env=data_guard.GIT_ENV)
+            with tarfile.open(fileobj=io.BytesIO(output), mode="r:") as archive:
+                files = [entry for entry in archive if not entry.isdir()]
+                self.assertEqual([item.name for item in files], [fixture])
+                self.assertTrue(files[0].isfile())
+                digest = hashlib.sha256(archive.extractfile(files[0]).read()).hexdigest()
+                self.assertEqual(digest, sources[fixture]["sha256"])
+
     def fixture_file(self, root, name):
         candidate = root / name
         self.assertTrue(candidate.is_relative_to(root), "fixture path escapes its root")

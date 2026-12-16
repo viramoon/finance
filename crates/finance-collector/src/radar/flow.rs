@@ -1,0 +1,411 @@
+//! Read the local Theta Terminal US options full trade stream. All timestamps
+//! here are exchange-local. A print is evidence of a trade, not a dealer position.
+use super::{exact, positive_price, underlying, valid_root};
+use chrono::NaiveDate;
+use rust_decimal::Decimal as D;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use utoipa::ToSchema;
+
+const HISTORY: usize = 100_000;
+const MAX_WINDOWS: usize = 100_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PrintKind {
+    Block,
+    Sweep,
+    Cluster,
+    Complex,
+    Auction,
+    Unclassified,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TakerSide {
+    Buy,
+    Sell,
+    Unknown,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct RadarAlert {
+    pub symbol: String,
+    pub root: String,
+    pub session: NaiveDate,
+    pub expiry: NaiveDate,
+    pub strike: String,
+    pub right: String,
+    pub ms: u32,
+    pub sequence: String,
+    pub exchange: u16,
+    pub condition: u16,
+    pub kind: PrintKind,
+    pub taker: TakerSide,
+    pub contracts: String,
+    pub price: String,
+    pub premium_estimate: String,
+    pub bid: Option<String>,
+    pub ask: Option<String>,
+    pub quote_age_ms: Option<u32>,
+    pub inferred_dealer_change: Option<String>,
+    pub cluster_premium: Option<String>,
+}
+
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
+pub struct Pulse {
+    pub trades: u64,
+    pub zero_volume: u64,
+    #[serde(default)]
+    pub eligible_zero_volume: u64,
+    pub gross: D,
+    pub alert_count: u32,
+    pub last_ms: Option<u32>,
+    pub catalyst_ms: Option<u32>,
+    pub strength: u16,
+}
+
+#[derive(Deserialize)]
+struct Frame<'a> {
+    #[serde(borrow)]
+    header: Header<'a>,
+    #[serde(borrow)]
+    contract: Option<Contract<'a>>,
+    #[serde(borrow)]
+    quote: Option<Quote<'a>>,
+    #[serde(borrow)]
+    trade: Option<Trade<'a>>,
+}
+#[derive(Deserialize)]
+struct Header<'a> {
+    r#type: &'a str,
+    status: Option<&'a str>,
+    response: Option<&'a str>,
+    req_id: Option<u32>,
+}
+#[derive(Deserialize)]
+struct Contract<'a> {
+    security_type: &'a str,
+    root: &'a str,
+    expiration: u32,
+    strike: u64,
+    right: &'a str,
+}
+#[derive(Deserialize)]
+struct Quote<'a> {
+    date: u32,
+    ms_of_day: u32,
+    #[serde(borrow)]
+    bid: &'a RawValue,
+    #[serde(borrow)]
+    ask: &'a RawValue,
+}
+#[derive(Deserialize)]
+struct Trade<'a> {
+    date: u32,
+    ms_of_day: u32,
+    sequence: i64,
+    condition: u16,
+    exchange: u16,
+    size: u64,
+    #[serde(borrow)]
+    price: &'a RawValue,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct Key {
+    root: String,
+    expiry: NaiveDate,
+    strike: u64,
+    call: bool,
+}
+#[derive(Clone, Copy)]
+struct Book {
+    ms: u32,
+    bid: D,
+    ask: D,
+}
+struct Window {
+    start: u32,
+    exchange: u16,
+    side: TakerSide,
+    gross: D,
+    count: u32,
+    crossed: bool,
+    alerted: bool,
+}
+#[derive(Default)]
+pub struct Tape {
+    books: HashMap<Key, Book>,
+    windows: HashMap<Key, Window>,
+    seen: HashSet<PrintId>,
+    queue: VecDeque<PrintId>,
+}
+type PrintId = (Key, u32, i64, u16);
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum FrameState {
+    Connected,
+    Subscribed(u32),
+    Refused,
+    Disconnected,
+    Ignored,
+    Quote,
+    Trade,
+    Invalid,
+    Correction,
+}
+
+pub struct FlowRules<'a> {
+    pub day: NaiveDate,
+    pub now_ms: u32,
+    pub threshold: D,
+    pub multipliers: &'a BTreeMap<String, u32>,
+    pub zero: &'a HashSet<(String, NaiveDate)>,
+    /// Actual trading date for AM-settled contracts is the preceding session.
+    pub next_session: Option<NaiveDate>,
+}
+#[derive(Default)]
+pub struct Batch {
+    pub pulses: HashMap<String, Pulse>,
+    pub expiring: HashSet<(String, NaiveDate)>,
+    pub alerts: Vec<RadarAlert>,
+    pub corrections: u64,
+    pub invalid: u64,
+}
+
+fn date(d: u32) -> Option<NaiveDate> {
+    NaiveDate::from_ymd_opt((d / 10000) as i32, (d / 100) % 100, d % 100)
+}
+fn decimal(v: &RawValue) -> Option<D> {
+    positive_price(v.get().trim_matches('"'))
+}
+
+impl Tape {
+    /// A fresh book is required after reconnect. Preserve the sequence cache
+    /// for short retransmissions but never match an old quote or a split sweep.
+    pub fn disconnected(&mut self) {
+        self.books.clear();
+        self.windows.clear();
+    }
+    pub fn ingest(&mut self, line: &[u8], rules: &FlowRules<'_>, out: &mut Batch) -> FrameState {
+        let state = self.parse(line, rules, out).unwrap_or(FrameState::Invalid);
+        if state == FrameState::Invalid {
+            out.invalid += 1
+        }
+        if state == FrameState::Correction {
+            out.corrections += 1
+        }
+        state
+    }
+    fn parse(&mut self, line: &[u8], rules: &FlowRules<'_>, out: &mut Batch) -> Option<FrameState> {
+        let f: Frame = serde_json::from_slice(line).ok()?;
+        if f.header.r#type == "REQ_RESPONSE" && f.header.response != Some("SUBSCRIBED") {
+            self.disconnected();
+            return Some(FrameState::Refused);
+        }
+        if f.header.status.is_some_and(|s| s != "CONNECTED") || f.header.r#type == "ERROR" {
+            self.disconnected();
+            return Some(FrameState::Disconnected);
+        }
+        match f.header.r#type {
+            "STATUS" => return Some(FrameState::Connected),
+            "REQ_RESPONSE" => return Some(FrameState::Subscribed(f.header.req_id?)),
+            "TRADE" | "QUOTE" => {}
+            _ => return Some(FrameState::Ignored),
+        }
+        let c = f.contract?;
+        if c.security_type != "OPTION" {
+            return Some(FrameState::Ignored);
+        }
+        if !valid_root(c.root)
+            || !matches!(c.right, "C" | "P")
+            || c.strike == 0
+            || c.strike > 100_000_000_000
+        {
+            return None;
+        }
+        let key = Key {
+            root: c.root.to_owned(),
+            expiry: date(c.expiration)?,
+            strike: c.strike,
+            call: c.right == "C",
+        };
+        if f.header.r#type == "QUOTE" {
+            let q = f.quote?;
+            if date(q.date) != Some(rules.day) || q.ms_of_day >= 86_400_000 {
+                return Some(FrameState::Ignored);
+            }
+            // Never reuse an older good quote after a crossed/empty update.
+            self.books.remove(&key);
+            if let (Some(bid), Some(ask)) = (decimal(q.bid), decimal(q.ask))
+                && ask > bid
+            {
+                if self.books.len() >= MAX_WINDOWS {
+                    self.books.clear();
+                }
+                self.books.insert(
+                    key,
+                    Book {
+                        ms: q.ms_of_day,
+                        bid,
+                        ask,
+                    },
+                );
+            }
+            return Some(FrameState::Quote);
+        }
+        let t = f.trade?;
+        let ts = t.ms_of_day;
+        if ts >= 86_400_000
+            || date(t.date) != Some(rules.day)
+            || ts > rules.now_ms.saturating_add(3_000)
+            || rules.now_ms.saturating_sub(ts) > 60_000
+            || key.expiry < rules.day
+        {
+            return Some(FrameState::Ignored);
+        }
+        if matches!(t.condition, 40..=44 | 117) {
+            return Some(FrameState::Correction);
+        }
+        if t.size == 0 || t.size > 1_000_000_000 {
+            return None;
+        }
+        let price = decimal(t.price)?;
+        let Some(multiplier) = rules
+            .multipliers
+            .get(c.root)
+            .copied()
+            .or_else(|| (!c.root.bytes().any(|b| b.is_ascii_digit())).then_some(100))
+        else {
+            return Some(FrameState::Ignored);
+        };
+        let premium = price
+            .checked_mul(D::from(t.size))?
+            .checked_mul(D::from(multiplier))?;
+        let id = (key.clone(), ts, t.sequence, t.exchange);
+        if !self.seen.insert(id.clone()) {
+            return Some(FrameState::Ignored);
+        }
+        self.queue.push_back(id);
+        if self.queue.len() > HISTORY
+            && let Some(old) = self.queue.pop_front()
+        {
+            self.seen.remove(&old);
+        }
+        let symbol = underlying(c.root);
+        let pulse = out.pulses.entry(symbol.to_owned()).or_default();
+        pulse.trades += 1;
+        pulse.gross = pulse.gross.saturating_add(premium);
+        let zero = rules.zero.contains(&(c.root.to_owned(), key.expiry))
+            || rules.next_session.is_some_and(|next| {
+                if super::morning_settlement(c.root) {
+                    key.expiry == next
+                } else {
+                    key.expiry == rules.day
+                }
+            });
+        if zero {
+            out.expiring.insert((c.root.to_owned(), key.expiry));
+            pulse.zero_volume = pulse.zero_volume.saturating_add(t.size);
+        }
+        pulse.last_ms = Some(ts.max(pulse.last_ms.unwrap_or(0)));
+        let kind = match t.condition {
+            35..=38 | 130..=144 | 147 => PrintKind::Complex,
+            92 | 125..=126 => PrintKind::Auction,
+            95 => PrintKind::Sweep,
+            0 | 18 | 145 | 146 => PrintKind::Block,
+            _ => PrintKind::Unclassified,
+        };
+        let eligible = matches!(kind, PrintKind::Block | PrintKind::Sweep);
+        if zero && eligible {
+            pulse.eligible_zero_volume = pulse.eligible_zero_volume.saturating_add(t.size);
+        }
+        let book = self
+            .books
+            .get(&key)
+            .copied()
+            .filter(|q| ts.checked_sub(q.ms).is_some_and(|dt| dt <= 1500));
+        let weight = book
+            .filter(|q| eligible && q.bid <= price && price <= q.ask)
+            .and_then(|q| ((price - q.bid) - (q.ask - price)).checked_div(q.ask - q.bid));
+        let side = match weight {
+            Some(v) if v >= D::new(5, 1) => TakerSide::Buy,
+            Some(v) if v <= D::new(-5, 1) => TakerSide::Sell,
+            _ => TakerSide::Unknown,
+        };
+        let mut cluster = None;
+        if side != TakerSide::Unknown {
+            if self.windows.len() >= MAX_WINDOWS {
+                self.windows.retain(|_, w| w.start.abs_diff(ts) <= 500)
+            }
+            if self.windows.len() >= MAX_WINDOWS {
+                self.windows.clear()
+            }
+            let init = || Window {
+                start: ts,
+                exchange: t.exchange,
+                side,
+                gross: D::ZERO,
+                count: 0,
+                crossed: false,
+                alerted: false,
+            };
+            let w = self.windows.entry(key.clone()).or_insert_with(init);
+            if w.side != side || ts < w.start || ts - w.start > 500 {
+                *w = init()
+            }
+            w.count += 1;
+            w.gross = w.gross.saturating_add(premium);
+            w.crossed |= w.exchange != t.exchange;
+            if w.crossed && w.count >= 2 && w.gross >= rules.threshold && !w.alerted {
+                cluster = Some(exact(w.gross));
+                w.alerted = true;
+            }
+        }
+        if premium < rules.threshold && cluster.is_none() {
+            return Some(FrameState::Trade);
+        }
+        let kind = if cluster.is_some() {
+            PrintKind::Cluster
+        } else {
+            kind
+        };
+        pulse.alert_count = pulse.alert_count.saturating_add(1);
+        if eligible {
+            let strength = if matches!(kind, PrintKind::Sweep | PrintKind::Cluster) {
+                80
+            } else {
+                50
+            };
+            pulse.strength = pulse.strength.max(strength);
+            pulse.catalyst_ms = Some(ts.max(pulse.catalyst_ms.unwrap_or(0)));
+        }
+        out.alerts.push(RadarAlert {
+            symbol: symbol.to_owned(),
+            root: c.root.to_owned(),
+            session: rules.day,
+            expiry: key.expiry,
+            strike: exact(D::from(c.strike) / D::from(1000)),
+            right: c.right.to_owned(),
+            ms: ts,
+            exchange: t.exchange,
+            sequence: t.sequence.to_string(),
+            condition: t.condition,
+            kind,
+            taker: side,
+            contracts: t.size.to_string(),
+            price: exact(price),
+            premium_estimate: exact(premium),
+            bid: book.map(|q| exact(q.bid)),
+            ask: book.map(|q| exact(q.ask)),
+            quote_age_ms: book.map(|q| ts - q.ms),
+            inferred_dealer_change: weight
+                .filter(|_| side != TakerSide::Unknown)
+                .map(|w| exact((-w * D::from(t.size)).round_dp(6))),
+            cluster_premium: cluster,
+        });
+        Some(FrameState::Trade)
+    }
+}
