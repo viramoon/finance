@@ -4,9 +4,6 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import date
 
-import pandas as pd
-from nautilus_trader.core.datetime import as_utc_index
-
 
 EPOCH = date(1970, 1, 1)
 MAX_UNIX_NS = 2**63 - 1
@@ -14,7 +11,9 @@ MAX_UNIX_NS = 2**63 - 1
 
 def unix_nanos(value):
     if type(value) is not int or not 0 <= value <= MAX_UNIX_NS:
-        raise ValueError("expected Unix nanoseconds at or after the epoch, within int64")
+        raise ValueError(
+            "expected Unix nanoseconds at or after the epoch, within int64"
+        )
     return value
 
 
@@ -60,16 +59,25 @@ def require_bar_timestamps(bars):
 
 def process_bar_frame(process, frame, *, mode="reject", ts_init_delta=0, **kwargs):
     """Guard a DatetimeIndex before invoking a bound Nautilus wrangler process method."""
+    import pandas as pd
+    from nautilus_trader.core.datetime import as_utc_index
+
     if not isinstance(frame.index, pd.DatetimeIndex) or frame.index.hasnans:
         raise ValueError("bar data must have a DatetimeIndex without NaT")
     unix_nanos(ts_init_delta)
     # Use Nautilus's UTC and nanosecond normalization before reading signed values.
     frame = as_utc_index(frame)
     ns = frame.index.asi8.tolist()
-    keep, dropped = filter_pre_epoch(range(len(ns)), timestamp=ns.__getitem__, mode=mode)
+    keep, dropped = filter_pre_epoch(
+        range(len(ns)), timestamp=ns.__getitem__, mode=mode
+    )
     if not keep:
         return [], dropped
     unix_nanos(max(ns[i] for i in keep) + ts_init_delta)
-    bars = process(frame.iloc[keep] if dropped.count else frame, ts_init_delta=ts_init_delta, **kwargs)
+    bars = process(
+        frame.iloc[keep] if dropped.count else frame,
+        ts_init_delta=ts_init_delta,
+        **kwargs,
+    )
     require_bar_timestamps(bars)
     return bars, dropped

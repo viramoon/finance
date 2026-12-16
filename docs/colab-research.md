@@ -1,0 +1,151 @@
+# 用临时 Colab 跑离线因子研究
+
+云端研究者（例如 Codex）给出候选窗口、时间划分、成本、设备和预算。获授权的发布端把参数和数据冻结成计划。控制端在申请机器前验证输入，Colab 从空目录启动，只接收本轮运行包和输入。一次运行完成后，控制端检查结果并释放运行时。下一轮由研究者根据审核通过的摘要决定。
+
+| 位置 | 负责的内容 | 持久化与权限 |
+| --- | --- | --- |
+| 发布端 | 从受信源取得已审查的日线面板，运行 `prepare`、`publish` | 仅在专用输入区发布并读回，保留原始来源和许可依据 |
+| 控制端 | 检查指定计划、锁定预算，启动 CLI、逐项核验、回传、释放 | 保留同一私有本地目录，输入区只读、成果区读写 |
+| 临时 Colab | 校验环境和输入，训练、评价 | 无生产权限和 Drive 令牌，临时盘可丢弃 |
+| 研究者 | 定参数、解释获准的汇总 | 不需要交易仓库、账户权限或原始行情 |
+| 正式回测端 | 对获准候选验证订单、成交、费用、滑点、保证金和持仓约束 | 使用[固定源码构建](build.md)和相匹配的历史口径 |
+
+控制端和发布端可合机，分别使用受控账户和独立目录。不要让研究进程读取 Gateway、交易库、WAL、队列、生产凭据、个人网盘或整栈备份。路径使用 Git 工作树外的绝对实体目录，控制根权限 `0700`，凭据及授权文件为当前用户独占的普通文件（`0600`）。使用本机文件系统，目录锁只对同一持久根生效。不要在 Drive 挂载目录或网络盘上运行账本。
+
+## 先在本机跑通
+
+在 finance 根目录用 Python 3.12（项目锁定 3.12.13），Linux 或 macOS。下面的本地演练不需要登录、安装 NautilusTrader、PyTorch 或 PyArrow。用 `python -S` 明确禁用所有第三方包。
+
+```bash
+export PYTHONPATH=python
+ROOT=$(cd "$(mktemp -d)" && pwd -P)
+research() { python3 -B -S -m fertile_finance.research_runner "$@"; }
+PLAN=$(research prepare --root "$ROOT" --seed 42 --lookbacks 2 5 10)
+research inspect --root "$ROOT" --plan "$PLAN"
+research run --root "$ROOT" --plan "$PLAN" --validation-only
+research status --root "$ROOT" --plan "$PLAN"
+research run --root "$ROOT" --plan "$PLAN"
+research verify --root "$ROOT" --plan "$PLAN"
+```
+
+默认合成数据有 12 个标的和 120 个模拟工作日，训练 60、验证 30、留出 30。首条 `run` 用 3 次尝试确定窗口 2，下一条用第 4 次尝试评价留出集。最后应见 `cpu_verified` 和 `trials: 4`。重复运行同一计划会读回并复核，已完成的试验不再提交给临时机。合成收益仅用于回归测试。
+
+每次 `prepare` 默认设置 24 小时有效期，重新生成通常会得到不同计划。续跑使用原 SHA-256 和原根目录。要重复制备，显式传相同的 `--expires-at`（UTC Unix 秒）、数据、参数及代码。真实操作需把示例的临时根换成持久私有目录。
+
+## 计划与计算约定
+
+- 唯一模板 `daily-ridge-v1`。计划是规范化 JSON，绑定源码白名单生成的 zipapp 哈希、输入源及两份分片 SHA-256、价格口径、种子、三个结束日、候选、成本、运行环境、预算和到期时间。拒绝未知字段、浮点、重复键和未核准代码。计划不能指定任意命令、包源或下载地址。发布端和控制端使用相同版本的 finance，控制端从本机源码重新生成运行包并核验。
+- `--train`、`--validation` 是连续会话数，剩余会话全部留出。日历、截面和复权由发布端负责。按升序提供 1 至 12 个互异 `--lookbacks`，范围 2 至 252，训练窗至少比最大窗口多 3 个会话，验证和留出各至少 3 个。成本 `--cost-bps` 默认 `5`，上限 `1000`。种子只影响合成输入，拟合本身无随机采样。
+- 对每个候选，使用过去该窗口和过去一会话的价格变化预测下一会话收益。模型特征与目标以百万分之一为单位，精确比值半偶舍入一次，限幅至正负一百万。训练标签的终点也在训练窗内。两特征无截距岭回归，正则项为样本数乘以一基点的平方。原始收盘估值不受模型限幅影响。训练指标是样本内诊断。
+- 各窗单独使用 [F8](factor-research.md) 的五分组、成分、逐期权重漂移、换手和交易费。报告最高组费前和费后累计收益、等权基准净收益、换手、费用、最大回撤（非正值）、年化波动、零无风险利率 Sharpe、费后信息比率、覆盖率和 1/5/20 会话的秩 IC 及 ICIR。使用 252 会话年化和 34 位 Decimal 上下文。跨接口精确值是字符串，未定义的比率为 `null`。收益以决策时的估值计算，不模拟订单。
+- 验证集 1 会话平均秩 IC 最大者胜出，同分取较短窗口。全部不可计算时停止。只向候选进程交付训练和验证分片。控制端事前核验两份输入，独立 CPU 复算每份结果，再锁定胜出权重和结果哈希，最后交付留出分片并应用原模型。新一轮调参只分析验证摘要。已揭示的留出期不再用作后续独立检验。
+- 独立 zipapp 允许 Python 3.12 或 3.13，控制端和整个 finance 项目仍锁定 Python 3.12。允许列表随代码哈希冻结，回执记录实际补丁版本。版本选择参考 [Colab 公布的运行环境清单](https://github.com/googlecolab/backend-info)，按实机探测验收。CPU 路径只有标准库。GPU 计划须显式选择 `--device T4`、`L4`、`A100` 或 `H100`，并用 `--torch-version` 固定目标环境已安装的 PyTorch 2.x.y 版本（不含 CUDA 后缀）。GPU 计算拟合所需的五个 int64 乘积和，特征、系数求解、F8 指标和留出评价在 CPU 上完成。核对 Python、CLI 机型、CUDA 设备和内存，记录实际版本，缺失时停止。没有静默降级或自动安装。小样本一般直接用 CPU，当前 CPU 复核也有计算成本。
+
+## 通过 Google Drive 交接
+
+两端安装支持 Drive `backend copyid` 的 rclone。专用研究账号的私有配置文件只放 `research-in` 和 `research-out` 两个 Drive remote，发布者只需前者。用 rclone 的交互式配置在授权主机登录。每个 remote 的 `type` 必须是 `drive`，`root_folder_id` 指向各自独立的文件夹。其他允许字段是 `scope`、`token`、`team_drive`、`client_id` 和 `client_secret`。用 Drive 的真实 ACL 分开读写权限。目录 ID 本身无法证明账号、隔离权限或禁止上层共享。
+
+发布机和控制机都使用同一版源码。在两台机器的 finance 根目录各自定义下面的入口。路径变量按各端实际情况设置。使用私有持久根，演练使用全新计划，避免将本地已运行的计划切换到远端账本。
+
+```bash
+export PYTHONPATH=python
+research() { python3 -B -m fertile_finance.research_runner "$@"; }
+# 发布端，PUBLISH 和 INPUT_CONF 均为已配置的绝对路径
+PLAN=$(research prepare --root "$PUBLISH" --lookbacks 2 5 10 --retries 2 --attempt-seconds 600)
+research publish --root "$PUBLISH" --plan "$PLAN" --drive-config "$INPUT_CONF"
+```
+
+每个输入区同一时刻只由一个发布进程写入。同一计划只用一个持久控制根和一个成果区。写入时跳过已存在的目标，再读回核验内容。这个过程无法提供跨机原子互斥。
+
+通过独立可信渠道交给控制端完整的计划 SHA-256 和参数审批信息。只上传两个分片和最后的计划，控制端按摘要定位，拒绝同名歧义，通过 Drive 文件 ID 下载并校验内容。分片复用按内容摘要判断，计划不依赖“最新”文件名。输出区包含模型、试验和回执，按原数据保护。只把经独立审查允许出域的单份摘要交给研究者。
+
+```bash
+# 控制端，CONTROL、DRIVE_CONF、PLAN 由授权环境提供
+job() { research "$1" --root "$CONTROL" --plan "$PLAN" --drive-config "$DRIVE_CONF" "${@:2}"; }
+job inspect
+```
+
+`inspect` 校验分片和运行包，不申请机器。可在新的 CPU 计划上执行 `job run` 试验控制机本地计算、Drive 接收的组合。不要把控制端凭据、研究目录和 CLI 历史带入云端对话。
+
+## 官方 CLI 按次启动和释放
+
+只在已获授权的控制端使用 [google-colab-cli](https://github.com/googlecolab/google-colab-cli) 0.8.1。单独虚拟环境安装 `python3 -m pip install google-colab-cli==0.8.1`，将其 `colab` 加入 PATH。用专用 OS 账号在本机完成交互授权，核对 `colab version`、`colab whoami`、`colab sessions`、`colab usage` 和实际额度。不要在 CI 登录。CLI 版本和托管环境会变，先做[合成验收](../RUNBOOK.md#临时研究机验收)。
+
+```bash
+# 只有这些命令会授权申请 Colab 运行时，可能消耗付费额度
+job run --allow-colab --colab-account "$RESEARCH_ACCOUNT" --validation-only
+job status
+# 确认提交最终候选后再运行。一次完成整轮也可只执行这一条 run
+job run --allow-colab --colab-account "$RESEARCH_ACCOUNT"
+job verify
+```
+
+控制端按次检查身份和预算，使用独立 `--config` 会话文件，依次调用 `new`、`upload`、`exec`、`download`、`stop`。在 `/content` 校验包、环境和数据，每个试验由单独的 Python 进程执行。结束及可捕获异常都尝试释放，核对服务端的会话名、端点和活动数量。只操作本次申请的会话。没有常驻调度、空闲保活或自动购买。浏览器断开并不表示内核已停。
+
+### 进度和故障
+
+- 一次候选和一次最终评估各占一项。尝试总数上限为候选数加一再加 `--retries`（0 至 4，默认 2）。每项 `--attempt-seconds` 为 30 至 1800 秒，默认 600，分配前预扣，至少预留五分之一做校验和持久化。失败或失联不退回尝试次数。控制端与远端子进程都有限时，释放、平台延迟或控制端失联会增加实际计费时长，预算不是账单硬上限。
+- 先持久化尝试，再投递。控制端复算后，先存本机待上传内容，Drive 创建后按 ID 读回逐字节核验，最后写完成回执。只有已提交的试验可跳过。已核验成果的待发回执可在同一根补传，遗漏的短试验按新尝试重算。恢复时核对尝试链、已完成试验、候选锁和已发布的摘要。未提交的孤立输出不作为成功依据。回滚、未知记录、缺损或状态冲突会停止。最终摘要在停机核验后提交。重跑同一条 `run` 可补齐遗失的最终回执，无需新开机器。
+- 控制端崩溃、断网或关闭终端时应立即检查托管端。发现待释放记录，用原身份执行 `research release --root "$CONTROL"`。若创建时连端点都未确认，先在 Colab 侧核实没有遗留或迟到分配。只有在人工核实完毕后才可追加 `--confirm-inactive`。仍有不明新增端点时继续阻断。不要删除 `active.json`、清空账本、换目录重新计费或用 `stop --all`。
+- 控制端根不可丢失，备份、保留与恢复需独立获批。状态丢失无法仅凭 Drive 重新取得预算所有权。恢复前核对版本、身份、权限和当前有效期。撤销或到期后停止读取和上传，仍可清场。授权人按约删除临时目录、Drive 文件及版本、缓存和日志。程序不承诺能远程收回已下载副本。
+
+## 手动 Notebook 演练
+
+仅支持合成数据。使用同一个控制端和同一计划，每次生成下一个短试验。文件留在私有控制根。生成时即占用一次尝试，未结时重复生成返回同一个文件。手工方式无法限制用户在平台重复执行同一份文件，控制端只接收一次。
+
+```bash
+research notebook --root "$ROOT" --plan "$PLAN"
+# 打开返回的 .ipynb，按说明选择环境，运行一次，下载 .txt 并断开、删除运行时
+research accept --root "$ROOT" --plan "$PLAN" --result "$RESULT" --confirm-stopped
+```
+
+用尚有未完成试验的计划。已全部完成时返回汇总。使用 Drive 的计划沿用对应的 `--drive-config`。未接收结果期间自动运行会拒绝再开机器。若手工结果丢失，先确认原运行时已删除，再执行 `research abandon --root "$ROOT" --plan "$PLAN" --attempt "$N" --confirm-stopped`，原尝试计入预算。手工路径不挂载 Drive。
+
+## 已批准的历史快照
+
+合成输入为默认路径。真实数据由可信发布者和控制端操作，不能把研究者提供的文件当作授权。遵守[按产品的数据边界](data-guard.md)，不得覆盖项目的禁止再分发规则。私人灾备资格不能推导出 Drive 研究存放、海外托管、模型训练或摘要外发资格。无法满足地域、留存、网络、受托方、模型可见性等要求时保留在获准环境，仅用合成数据做交接验证。
+
+发布端使用锁定的 PyArrow 26.0.1 读取预先按点时投影的单份 Parquet。原始 F11、Nautilus catalog、整栈备份及供应商原始文件不能直接作为输入。源端负责固定版本、市场日历、修订可见时间、历史成分和复权截止，留存证据。只接受跨会话可比的同一价格单位。发生未处理拆股、缺上市前或退市后必要估值、缺整日、无法还原当时成分时停止。不得按今天的成分补齐历史，或用未来复权信息填补缺口。
+
+| 列顺序 | Arrow 类型 | 约束 |
+| --- | --- | --- |
+| `decision_ts` | `timestamp[us, tz=UTC]` | 同一会话统一决策时刻，逐日唯一 |
+| `asset_id` | `string` | 稳定 ID，每会话每标的一行 |
+| `close` | `decimal128(34, 16)` | 正数，精确到 16 位小数 |
+| `observation_ts` | 同上时间类型 | 同 UTC 日，不能晚于首次可用时间 |
+| `first_available_ts` | 同上时间类型 | 该估值版本的真实可见时刻，不晚于决策 |
+| `is_member` | `bool` | 该时点是否进入研究截面 |
+| `membership_effective_ts` | 同上时间类型 | 成分生效时间，不晚于决策 |
+| `membership_available_ts` | 同上时间类型 | 成分披露时间，不晚于决策 |
+
+只接收无空值、各日标的集合一致且每日最少 5 名成员的日线面板。历史资格允许变化。同一成分版本不得矛盾，按生效与披露时间排序后版本不得倒退。原始 Parquet 至多 60,000 行、16 MiB。发布端仅抽取上表字段，按日期与标的排序，转换为两个规范 JSON 分片，每份最多 16 MiB。这样临时机无需安装 Arrow。这个限制适用于短试验，超限须在源端重新审批、更小范围制备。
+
+### 独立授权文件
+
+可信审核方为每份源文件准备私有 UTF-8 JSON 对象。由专用 OS 账号控制文件及命令入参，禁止让不受信任的任务修改配置、代码或授权路径。文件权限检查不能代替许可审核、数字签名或网络隔离。
+
+| 阶段 | 必备字段与核验 |
+| --- | --- |
+| 读取前 | `evidence` 为独立核验依据的非空引用，`source_sha256` 绑定原文件，`price_basis` 取 `unadjusted` 或 `point_in_time_adjusted`，`expires_at` 为 UTC Unix 秒且覆盖整个计划 |
+| 读取前 | `record_local`、`derive_non_display`、`prices_comparable`、`retain_research_outputs` 均须为布尔真，`redistribute` 必须为布尔假。保存输出包括模型权重和检查点 |
+| 发布端制备 | `calendar_sha256` 来自独立确认的完整交易日历。对按时序排列的 UTC 决策时间字符串数组做 `digest(encode(stamps))`，函数位于 `fertile_finance.core.research_plan`。时间字符串用 UTC 的 `datetime.isoformat()`，尾部为 `+00:00`。不得以实际到齐数据反推日历 |
+| 冻结后 | 审核方逐项核对计划、目标、代码和预算后补入 `plan`（本轮完整 SHA-256）、`drive_input`（批准的输入文件夹 ID），控制端还要有 `drive_output`（批准的成果文件夹 ID）及 `controller`（控制端登记摘要）。纯本地时两个目标都填 `local` |
+| 额外用途 | GPU 计划要求 `gpu: true`。托管执行还须 `hosted_colab: true` 与 `colab_account_sha256`，后者取小写专用邮箱 UTF-8 字节的 SHA-256。运行最终评价或复验需要 `final_evaluation: true` |
+
+```bash
+# 控制端先在唯一持久目录登记，审批者保存返回的摘要
+research controller --root "$CONTROL"
+# 发布端已取得读取批准，参数仅作接口演示
+PLAN=$(research prepare --root "$PUBLISH" --parquet "$PANEL" --grant "$PUBLISH_GRANT" \
+    --price-basis point_in_time_adjusted --train 252 --validation 63 \
+    --lookbacks 5 20 60 --expires-at "$EXPIRY")
+# 审核者核对生成的 plan-<摘要>.json 后补齐目标、控制身份和计划批准
+research publish --root "$PUBLISH" --plan "$PLAN" --grant "$PUBLISH_GRANT" --drive-config "$INPUT_CONF"
+# 控制端通过可信渠道设置同一个 PLAN，沿用上文 job 函数
+job inspect --grant "$CONTROL_GRANT"
+job run --grant "$CONTROL_GRANT" --validation-only --allow-colab --colab-account "$RESEARCH_ACCOUNT"
+```
+
+真实计划的每条数据操作都要提供对应的 `--grant`。控制端终端默认只输出状态，私有成果根里的 `run-<计划摘要>-validation.json` 和 `run-<计划摘要>-summary.json` 分别供验证和最终复核。只交付获准的部分，禁止将原始输入、权重、账号、令牌或完整结果区共享给 Agent、Git 或 CI。审批撤销时立即停止控制进程并核对释放。先按受信摘要取得计划描述文件，再核对用途和目的地。随后逐项复核权限并限制传输时长，已在执行的外部调用不能提供实时撤销保证。
+
+[决策记录](adr/ADR-0154-disposable-research.md) · [重新验收](../RUNBOOK.md#临时研究机验收)

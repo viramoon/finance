@@ -148,6 +148,22 @@ PYTHONPATH=python /path/to/research/venv/bin/python -m unittest discover -s test
 
 报告复算时固定因子版、数据版、交易会话、各段区间、分位数和成本档。用逐期参考权重及目标权重复算换手、费用及费前费后收益，再核对复利汇总。遇到未来披露诊断时核对数据源的真实发布时间和该版修订的可见区间。停止新回测选择时将相应因子版本退回 `observe_only`，记录理由并保留原报告引用。入参、状态和历史证据见 [因子研究接口](docs/factor-research.md)。
 
+## 临时研究机验收
+
+从 finance 根目录使用 Python 3.12 运行。第一条命令只用标准库，跳过 PyArrow 发布和 PyTorch 整数对照。第二条在有可选依赖的隔离环境执行。
+
+```bash
+PYTHONPATH=python:tests python3 -B -S -m unittest test_research_runner test_research_colab -v
+PYTHONPATH=python:tests python3 -B -m unittest test_research_runner test_research_colab test_factor_evaluation test_factor_pit -v
+```
+
+按[临时 Colab 研究手册](docs/colab-research.md)先运行本地合成计划。测试使用独立目录、真实运行包及引导脚本，Drive、Colab CLI 和中断均由本地替身模拟。切换平台、账号或 CLI 版本后，需另获授权再执行以下平台验收。
+
+1. 用专用账号发布全新合成 CPU 计划，核对目标机 `inspect` 与发布机的计划摘要。确认无交易凭据和个人网盘挂载。
+2. 先执行 `--validation-only`。至少提交一次后中断，核实旧机已释放，必要时执行 `release`。在原持久根使用同一计划重开，核对已提交试验未重复、剩余次数未重置、留出分片未提前上传。
+3. 按计划完成最终评价，确认端点已消失，`status` 和 `verify` 通过，再重复 `run` 确认无新分配。失败时保留账本，检查角色权限、机型、余量及活动实例。不要在状态不明时重复申请。
+4. 另行批准 GPU 额度后，用相同输入及参数创建绑定目标机型和 PyTorch 版本的新计划。核对 CPU 复算，以及两计划候选、权重和指标一致。不同设备的计划和回执摘要会不同。
+
 ## 离线期权敞口验收
 
 用锁定的 Rust 工具链在仓库根目录运行合成期权链测试。

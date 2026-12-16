@@ -5,14 +5,12 @@ from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal, localcontext
 from itertools import pairwise
-from statistics import mean, stdev
 from typing import Literal
 
 from ..core.research_decimal import RESEARCH_CONTEXT
 from ..data_layer.historical_factors import FrenchDaily, FrenchRiskFree
+from .research_stats import TRADING_DAYS, sharpe_ratio as sharpe_ratio
 
-
-TRADING_DAYS = Decimal(252)
 _EPOCH = date(1970, 1, 1)
 _NS_PER_DAY = 86_400_000_000_000
 
@@ -178,15 +176,3 @@ def excess_returns(
             else:
                 result.append(_close_return(start_value, end_value) - daily_rate)
     return tuple(result)
-
-
-def sharpe_ratio(returns: Sequence[Decimal | None]) -> Decimal | None:
-    """Annualize daily excess returns using sample standard deviation and 252 sessions."""
-    available = [value for value in returns if value is not None]
-    if len(available) < 2 or len(available) != len(returns):
-        return None
-    with localcontext(RESEARCH_CONTEXT):
-        volatility = stdev(available)
-        return (
-            mean(available) / volatility * TRADING_DAYS.sqrt() if volatility else None
-        )
