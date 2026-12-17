@@ -295,6 +295,7 @@ fn router_with_read_sources(
     ),
     components(schemas(
         radar::RadarScope,
+        radar::RadarFocus,
         BacktestSummary,
         ErrorBody,
         ErrorDetail,

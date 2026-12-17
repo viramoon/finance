@@ -480,3 +480,104 @@ async fn radar_capacity_notice_is_scoped_to_one_request() {
     first.cancel().await.unwrap();
     market.close().await;
 }
+
+#[tokio::test]
+async fn radar_scanner_on_a_protected_session_routes_whole_batches_and_separate_cancels() {
+    let (replay, market) = radar_market().await;
+    replay.check_trading_header_guard().await.unwrap();
+    let catalog = r#"<ScanParameterResponse><InstrumentList>
+        <Instrument><type>STK</type></Instrument></InstrumentList>
+        <LocationTree><Location><locationCode>STK.US.MAJOR</locationCode><instruments>STK</instruments></Location></LocationTree>
+        <ScanTypeList><ScanType><scanCode>TOP_PERC_GAIN</scanCode><instruments>STK</instruments></ScanType>
+        <ScanType><scanCode>TOP_VOLUME_RATE</scanCode><instruments>STK</instruments></ScanType></ScanTypeList></ScanParameterResponse>"#;
+    let answer = async {
+        timeout(WAIT, replay.wait_for_writes(2)).await.unwrap();
+        assert_eq!(replay.writes()[1], MarketWrite::ScannerParameters);
+        replay.scanner_parameters(catalog).await.unwrap();
+    };
+    let wanted = ScannerCode::DEFAULTS;
+    let (supported, ()) = tokio::join!(market.scanner_codes(&wanted), answer);
+    let codes = supported.unwrap();
+    assert_eq!(codes.len(), 2);
+    assert!(codes.contains(&ScannerCode::DayGain) && codes.contains(&ScannerCode::VolumeRate));
+    let mut a = market
+        .radar_scanner(ScannerCode::DayGain, 20)
+        .await
+        .unwrap();
+    let mut b = market
+        .radar_scanner(ScannerCode::VolumeRate, 50)
+        .await
+        .unwrap();
+    let request = |index: usize, board: &str, n: i32| {
+        let writes = replay.writes();
+        let MarketWrite::Scanner {
+            request_id: Some(id),
+            instrument,
+            location,
+            code,
+            rows,
+            filtered,
+        } = &writes[index]
+        else {
+            panic!("missing scanner write")
+        };
+        assert_eq!(instrument.as_deref(), Some("STK"));
+        assert_eq!(location.as_deref(), Some("STK.US.MAJOR"));
+        assert_eq!(code.as_deref(), Some(board));
+        assert_eq!(*rows, Some(n));
+        assert!(!filtered);
+        *id
+    };
+    let first = request(2, "TOP_PERC_GAIN", 20);
+    let second = request(3, "TOP_VOLUME_RATE", 50);
+    assert_ne!(first, second);
+    replay.notice(first, 2104).await.unwrap();
+    replay
+        .scanner_batch(second, &[(49, 52, "SYNTH")])
+        .await
+        .unwrap();
+    replay
+        .scanner_batch(first, &[(0, 51, "CL A")])
+        .await
+        .unwrap();
+    assert_eq!(
+        timeout(WAIT, a.batch()).await.unwrap().unwrap()[0],
+        ScannerListing {
+            symbol: "CL.A".into(),
+            con_id: 51,
+            rank: 1
+        }
+    );
+    assert_eq!(timeout(WAIT, b.batch()).await.unwrap().unwrap()[0].rank, 50);
+    replay.notice(second, 354).await.unwrap();
+    assert!(matches!(
+        timeout(WAIT, b.batch()).await.unwrap(),
+        Err(MarketError::NotEntitled)
+    ));
+    b.cancel().await.unwrap();
+    replay.scanner_batch(first, &[]).await.unwrap();
+    assert!(timeout(WAIT, a.batch()).await.unwrap().unwrap().is_empty());
+    a.cancel().await.unwrap();
+    assert_eq!(
+        &replay.writes()[4..],
+        &[
+            MarketWrite::CancelScanner(Some(second)),
+            MarketWrite::CancelScanner(Some(first))
+        ]
+    );
+    replay.check_trading_header_guard().await.unwrap();
+    market.close_read_only().await.unwrap();
+}
+
+#[tokio::test]
+async fn radar_failed_scanner_cancel_invalidates_peer() {
+    let (replay, market) = radar_market().await;
+    let line = market.radar_scanner(ScannerCode::IvGain, 10).await.unwrap();
+    replay.fail_next_write();
+    assert!(line.cancel().await.is_err());
+    assert!(matches!(
+        market.radar_scanner(ScannerCode::DayLoss, 10).await,
+        Err(MarketError::Disconnected)
+    ));
+    market.close().await;
+}

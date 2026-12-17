@@ -1,4 +1,5 @@
 //! Synthetic fixtures only. Time, feed connectivity and coverage are independent.
+mod scanner_cases;
 use super::*;
 use axum::{
     body::Body,

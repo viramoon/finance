@@ -5,12 +5,13 @@ mod ib;
 pub(crate) mod interest;
 mod model;
 mod review;
+mod scanner;
 mod session;
 mod state;
 mod store;
 mod theta;
 pub use config::Config;
-pub(crate) use model::RadarScope;
+pub(crate) use model::{RadarFocus, RadarScope};
 
 use crate::{
     ApiError, ErrorBody,

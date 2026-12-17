@@ -71,6 +71,43 @@ api:
 - Theta Terminal v3 在本机独立运行，单一 WebSocket 连接使用 [Options Pro 全市场逐笔](https://thetadata.net/docs/Streaming/US-Options/Full-Trade-Stream.html) 和 [请求确认](https://thetadata.net/docs/Streaming/Verify-Stream-Requests.html)。已有另一个 WebSocket 消费者时先解决单连接冲突。HTTP 从本机请求 [到期目录](https://thetadata.net/docs/operations/option_list_expirations.html) 和 [OI](https://thetadata.net/docs/operations/option_history_open_interest.html)。API 不持有 Theta 登录凭证。
 - 股票合约须唯一确认 USD、SMART 和主交易所，重名用 `venues` 指定。SPX、RUT、XSP、VIX、VVIX、NDX 按指数处理。用 `VX-YYYYMMDD` 显式指定 CFE VIX 期货，要求合约到期日完全一致、乘数为 1000。指数和期货需分别核实行情权限。VIX 期权不代表 VIX 期货行情。没有自动换月。
 
+## IBKR 市场扫描
+
+在上面同一个已获授权的 `ib` 内增加 `scanner: {}`，启用默认十榜。省略 `scanner` 时原来的分配逻辑不变。若其它程序也在用 Scanner，须减少本进程的榜单数。这里没有额外的行情购买、账户查询或交易操作。确认授权包括榜单展示、派生计算与本机保存。示例只列可选子段，按需替换默认组合。
+
+```yaml
+scanner:
+  rows: 50
+  codes:
+    - TOP_PERC_GAIN
+    - TOP_PERC_LOSE
+    - HOT_BY_VOLUME
+    - MOST_ACTIVE
+    - TOP_OPEN_PERC_GAIN
+    - TOP_OPEN_PERC_LOSE
+    - TOP_TRADE_RATE
+    - TOP_VOLUME_RATE
+    - HOT_BY_OPT_VOLUME
+    - TOP_OPT_IMP_VOLAT_GAIN
+```
+
+| 方向 | 可选代码 | 解释 |
+| --- | --- | --- |
+| 日内涨跌、开盘以来涨跌 | `TOP_PERC_GAIN`、`TOP_PERC_LOSE`、`TOP_OPEN_PERC_GAIN`、`TOP_OPEN_PERC_LOSE` | 前收盘与当日开盘是两种比较基准 |
+| 股票量能 | `HOT_BY_VOLUME`、`MOST_ACTIVE`、`MOST_ACTIVE_USD` | 相对量、股数、美元成交额各有不同排序 |
+| 近期交易 | `TOP_TRADE_RATE`、`TOP_VOLUME_RATE`、`HIGH_STVOLUME_5MIN` | 成交笔数速率、量速率、近期五分钟成交量，均不表达涨跌方向 |
+| 开盘跳空 | `HIGH_OPEN_GAP`、`LOW_OPEN_GAP` | 前收盘至开盘向上或向下跳空 |
+| 区间位置 | `HIGH_VS_13W_HL`、`LOW_VS_13W_HL` | 接近区间高低端，也可将 13 换为 26 或 52 |
+| 期权相对成交量、波动率 | `HOT_BY_OPT_VOLUME`、`TOP_OPT_IMP_VOLAT_GAIN`、`TOP_OPT_IMP_VOLAT_LOSE`、`HIGH_OPT_IMP_VOLAT_OVER_HIST` | 按底层股票发现异动。IB 的 IV 排名不能推断做市商方向 |
+| 期权量 Put/Call 比 | `HIGH_OPT_VOLUME_PUT_CALL_RATIO`、`LOW_OPT_VOLUME_PUT_CALL_RATIO` | 不含分到期日、逐笔大单或持仓信息 |
+
+- [扫描器上限及字段](https://www.interactivebrokers.com/docs/tws-api/doc/market-scanner/understanding-market-scanners)限定 1 至 10 个不同代码，每个 1 至 50 行。仅请求 STK 的 STK.US.MAJOR，运行时逐项核对[参数目录](https://www.interactivebrokers.com/docs/tws-api/doc/market-scanner/parameters)，以实际返回为准。[榜单含义](https://www.ibkrguides.com/traderworkstation/market-scanner-types.htm)依券商定义。某些 TWS 项目未开放给 API，新增过滤条件也可能要求行情订阅。本实现不发额外过滤条件。接口只提供合约与本批名次，时效和覆盖均不同于全市场逐笔。
+- 仅美股常规时段运行。每批覆盖旧排行，空批清榜。排名从 1 开始。前一批缺席、身份变化、中断、换日后连续次数重新算。每榜分别显示等候、接收中、目录不支持、拒绝、离线、超时、限频或时段外暂停。180 秒无新批失效，临时故障至少等待 60 秒再试。拒绝和不支持项等新会话。全局限频先冷却。取消写入故障使该连接失效，重新核验再建立新会话。
+- 按底层合并同名命中，排除不同合约身份冲突。每个候选的榜单分数为 51 减最佳排名，第二和第三张榜各加 12，最佳榜连续出现每增加一次加 3（最多 12），最佳榜名次上升每位加 1（最多 10）。持仓、锁定、常驻优先，期权异动和到期组保留原有分组优先级。扫描发现可为它们额外加分。开盘和重连收到第一批后的 30 秒，扫描组暂时不享受保留期及替换加分。退榜即撤销该榜加分。到收盘清榜，已入选的扫描标的保留原有两分钟收尾窗口。
+- 开启后沿用 100 条预算时，默认预留 5、常驻 20、锁定 10、盘前 15、到期 15、期权异动 15、扫描 20。空位可借，出现扫描候选时超出本组份额的临时席位重新竞争。自定义 `budget.scanner` 时请一并设置 `premarket` 和 `flow`，配额为偏好，保护名单、实际权限和总上限优先。未显式指定时从盘前和期权异动份额依次划出最多 15 和 5 个。配置 `budget.scanner` 但未启用扫描会拒绝启动。100 条与扫描数量独立，不因十个榜就多出 500 条实时线。
+- 本地急涨急跌监控使用当前实时且有四个连续闭合收盘价的标的。3 分钟变化百分比等于末价除以三分钟前收盘价减一再乘 100，向零保留最多六位，达到正负 1% 归入相应列表。末柱结束须在 2 至 90 秒前，延迟、过期、断柱和盘外不参与。入池后按已有分钟快照预热。没有覆盖时无法扫描全市场三分钟收益或 RSI。
+- 当日最优名次和入池时主要命中在原有私有账本保存。重启只恢复当日范围、历史切换与复盘，等新批次再上榜。盘后补录先按已有候选，再按其余上榜标的的最佳名次，最后处理剩余标的。复盘的 `via_scanner` 只按信号发出时的原始入池组计算。切回不识别 scanner 枚举的旧版前先停机，在原许可下隔离账本或恢复升级前副本，禁止两个版本同时写。
+
 ## 本地数据与时钟
 
 不发起新的 Databento 下载。将已授权的普通 CSV 放在数据根的 `market-radar` 目录，通过同目录的临时文件原子替换。目录和文件均不接受符号链接。原始 DBN 应先导出含 symbol 映射、实际美元价格的 OHLCV。不要传原始定点整数或混用拆分复权口径。
@@ -97,6 +134,7 @@ api:
 ## 私有只读接口与维护
 
 - `GET /api/v1/market/radar` 可选 `scope=all|selected|live|waiting|expiring|flow|premarket`、精确大写 `symbol`、`offset`（0 至 100000）和 `limit`（1 至 100）。筛选限定候选页和标的明细，汇总保持全池口径。最近异动、切换、信号和复盘各返回至多 100 条。收盘前展示已存的上一交易日复盘。
+- 主查询还支持 `board=TOP_PERC_GAIN` 等榜单代码，和 `focus=scanned|multiple|rapid_up|rapid_down`（在榜、多榜、急涨、急跌）。可与原筛选取交集。单榜按名次排序后分页。全池的 `scanner` 区分当日见过、当前上榜、已入池、实时及多榜，分榜的 `updated_ms` 为最近接收时刻，明细 `scan_hits` 保留名次、上批名次与连续次数。`motion` 给出可计算、急涨、急跌数量。无上榜信息和无有效涨跌值时省略对应明细。
 - `GET /api/v1/market/radar/alerts` 必填纽约日 `session_date`（当天或之前 14 个自然日）。可选底层 `symbol`、`expiry`、`kind`、`taker`、整美元下限 `min_premium`（最多 12 位）。扫单聚合按整组金额筛选。服务端先筛选后按毫秒和稳定键倒序返回 100 条。将 `next_cursor` 原样作为 `before` 并保留相同条件继续，空游标表示结束。只读连接与采集写入隔离。后补的更新时刻可能出现在刚读过的页面，回到头页查看新单。只写入满足采集阈值的告警，降低查询门槛不能还原小额逐笔。
 - `coverage` 保留该日首末接受成交的美东毫秒数、建立订阅次数、观察到的中断及迟到超过 60 秒的丢弃数。首末时间不代表期间连续覆盖。盘中启动、中断、停机、数据损坏和未获权限时都有漏报风险，重连不会追补逐笔。无记录与没有交易不同。IB 的 `quote_ms` 是回调接收时间，不能用它判断最后一笔交易发生时刻。
 - `GET /api/v1/market/radar/interest` 必填实际 `root`、`expiry`，可指定 `session_date` 和更早的 `compare_date`。Theta 的 OI 按公布日显示，持仓业务日依上一交易日推定。按同根、到期日、行权价和方向配对，只在两日可比集合上求差。无记录和零持仓分开。按变化绝对值返回前 500 个合约，汇总取完整集合。成功读取可缓存五分钟。需要日内接收时间轴时使用原有 IBKR OPRA 观测接口，切勿将一次公布插值成逐分钟持仓。

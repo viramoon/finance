@@ -57,3 +57,9 @@ F9e 实时观察测试用固定输入生成合成行情回调。测试调用触�
 finance 将账户核验规则按模式应用于每次物理连接。paper 默认兼容原有纸账户验证，live 要求单个白名单账户。运行时关闭 finance 私有会话的 SDK 原始报文记录，日志只使用脱敏或固定字段。SDK 泛用接口的其余调用方继续使用原有设置。
 
 在支持配置查询的协议版本上（服务器版本 219 起），finance 私有会话发送 `ReqConfig`，从 `ConfigResponse` 读取 `api.settings.read_only_api`。显式非只读状态使会话失败。连接探针和权限探针在等待 SDK 分发任务退出后复查记录的状态，对关闭期间检测到的可写 API 同样报告失败。旧协议或没有返回该字段时，只读由 fertile 强制并核验 Gateway 的 `ReadOnlyApi=yes`。SDK 标识符限于 `finance-ib` 内部白名单文件，对外数据类型和错误在适配边界转换。账户模式、服务边界和探针兼容约定见接入文档。[issue #89](https://github.com/viramoon/finance/issues/89) · [IBKR 只读接入](../integrations/ib.md)
+
+## 市场扫描请求
+
+[issue 158](https://github.com/viramoon/finance/issues/158) 在私有会话请求清单仅新增 `RequestScannerParameters`、`RequestScannerSubscription`、`CancelScannerSubscription`。继续使用原有账户核验、只读配置、脱敏与断线策略。扫描由同一已验证会话管理。每个请求的排名只用于发现股票，独立确认合约后才使用行情额度。[雷达配置与口径](../integrations/market-radar.md#ibkr-市场扫描)
+
+在项目已有的本地 SDK 补丁中扩展内存回放。运行 `cargo test --locked -p finance-ib --lib radar` 验证私有清单、参数请求、不同请求编号的整批响应、拒权、普通通知、空批和取消写入。扫描前后检查交易报文仍被阻止。不保存实际会话参数目录或市场报文。

@@ -4,7 +4,9 @@
 mod chain;
 mod option_minutes;
 mod radar;
+mod scanner;
 pub use radar::RadarContract;
+pub use scanner::{ScannerCode, ScannerListing, ScannerStream};
 
 use super::{
     ConfirmedContract, ContractKind, ContractQuery, GreeksSource, LiquidHours, MarketDataSource,
@@ -16,6 +18,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, Utc};
 use finance_market_protocol::DecimalText;
 use ibapi::{
+    Error as SdkError,
     contracts::{
         Contract, ContractDetails, OptionComputation, OptionRight as IbRight, SecurityType,
         tick_types::TickType,
@@ -25,6 +28,7 @@ use ibapi::{
         realtime::{ExactTickTypes, TickTypes, generic_tick},
     },
     prelude::StreamExt,
+    scanner::{ScannerData, ScannerSubscription},
     subscriptions::{Subscription, SubscriptionItem},
 };
 use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
