@@ -28,16 +28,59 @@ def _native():
     )
 
 
+def endpoint():
+    # The normal collector can only point to its paper reader.  A writable
+    # peer has an independent opt-in address and no fallback on failure.
+    default = "127.0.0.1:4002"
+    target = os.environ.get("IB_PAPER_GATEWAY_ADDRESS", default)
+    require(
+        os.environ.get("IB_GATEWAY_ADDRESS", default) == default
+        and target in (default, "127.0.0.1:4003"),
+        "paper_endpoint_required",
+    )
+    return int(target.rsplit(":", 1)[1])
+
+
+def clients():
+    trader, quote = (
+        os.environ.get("IB_TRADER_CLIENT_ID", "93"),
+        os.environ.get("IB_QUOTE_CLIENT_ID", "94"),
+    )
+    require(
+        all(
+            re.fullmatch("[0-9]{1,10}", s) and 0 < int(s) < 2**31 - 1
+            for s in (trader, quote)
+        ),
+        "invalid_client_id",
+    )
+    require(int(trader) != int(quote), "client_id_conflict")
+    return int(trader), int(quote)
+
+
 def regular_session(info):
     # IB contract details include holiday closures and short sessions.
     require(
         info.timeZoneId in ("US/Eastern", "America/New_York", "EST"), "unknown_timezone"
     )
-    now = datetime.now(ZoneInfo("America/New_York")).strftime("%Y%m%d:%H%M")
-    return any(
-        start <= now < end
-        for start, end in re.findall(r"(\d{8}:\d{4})-(\d{8}:\d{4})", info.liquidHours)
+    now = datetime.now(ZoneInfo("America/New_York"))
+    today = now.strftime("%Y%m%d")
+    schedule = getattr(info, "liquidHours", None)
+    if not isinstance(schedule, str):
+        raise Halt("unknown_session")
+    hours = [entry for entry in schedule.split(";") if entry.startswith(today + ":")]
+    require(len(hours) == 1, "unknown_session")
+    if hours[0] == today + ":CLOSED":
+        return False
+    # Only support US equity RTH with an explicit same-day interval.
+    # An absent, stale or malformed schedule must not loop as a holiday.
+    period = re.fullmatch(
+        today + r":([01]\d[0-5]\d)-" + today + r":([01]\d[0-5]\d)", hours[0]
     )
+    if period is None:
+        raise Halt("unknown_session")
+    start, end = period.groups()
+    require(now.weekday() < 5 and "0930" <= start < end <= "1600", "unknown_session")
+    return start <= now.strftime("%H%M") < end
 
 
 class _Session:
@@ -49,13 +92,12 @@ class _Session:
             "paper_account_required",
         )
         self.account = account
-        trader = int(os.environ.get("IB_TRADER_CLIENT_ID", "93"))
-        self.client_id = (
-            int(os.environ.get("IB_QUOTE_CLIENT_ID", "94")) if quotes else trader
-        )
-        require(not quotes or self.client_id != trader, "client_id_conflict")
-        require(0 < self.client_id < 2**31, "invalid_client_id")
+        self.port = endpoint()
+        trader, quote = clients()
+        self.client_id = quote if quotes else trader
         wrapper, client, self.contract, self.order = _native()
+        constants = import_module("ibapi.const")
+        unset_price = Decimal(str(constants.UNSET_DOUBLE))
         self.cv = threading.Condition()
         self.failure = None
         self.next_id = None
@@ -64,6 +106,8 @@ class _Session:
         self.open = set()
         self.completed = {}
         self.orders = {}
+        self.sent = {}
+        self.permanent = {}
         self.done = set()
         self.request_id = 1000000
         self.details = []
@@ -86,7 +130,24 @@ class _Session:
                 advancedOrderRejectJson="",
             ):
                 if errorCode not in (2104, 2106, 2107, 2108, 2158, 202):
-                    gateway._fail("broker_error")
+                    gateway._fail(
+                        {
+                            103: "duplicate_order_id",
+                            201: "order_rejected",
+                            326: "client_id_in_use",
+                            354: "quote_permission",
+                            502: "gateway_unavailable",
+                            504: "disconnected",
+                            10167: "quote_permission",
+                            10168: "quote_permission",
+                            10089: "quote_permission",
+                            10090: "quote_permission",
+                            10091: "quote_permission",
+                            1100: "disconnected",
+                            1101: "disconnected",
+                            1300: "disconnected",
+                        }.get(errorCode, "broker_error")
+                    )
 
             def managedAccounts(self, accountsList):
                 if accountsList.rstrip(",") != gateway.account:
@@ -94,23 +155,65 @@ class _Session:
                 else:
                     gateway._set("confirmed", True)
 
+            # SDK 219 calls these hooks before silently dropping incomplete
+            # messages or replacing a missing order/conId with zero.
+            def nextValidIdProtoBuf(self, nextValidIdProto):
+                if not nextValidIdProto.HasField("orderId"):
+                    gateway._fail("invalid_order_id")
+
+            def positionProtoBuf(self, positionProto):
+                if not all(
+                    positionProto.HasField(field)
+                    for field in ("account", "contract", "position")
+                ) or not positionProto.contract.HasField("conId"):
+                    gateway._fail("invalid_position")
+
+            def openOrderProtoBuf(self, openOrderProto):
+                if not all(
+                    openOrderProto.HasField(field)
+                    for field in ("orderId", "contract", "order", "orderState")
+                ):
+                    gateway._fail("invalid_open_order")
+
             def nextValidId(self, orderId):
-                gateway._set("next_id", orderId)
+                with gateway.cv:
+                    if type(orderId) is not int or not 0 <= orderId < 2**31 - 1:
+                        gateway._fail("invalid_order_id")
+                    else:
+                        gateway._set("next_id", max(gateway.next_id or 0, orderId))
 
             def position(self, account, contract, position, avgCost):
                 if account != gateway.account:
                     gateway._fail("account_mismatch")
                     return
+                con_id = getattr(contract, "conId", None)
+                if type(con_id) is not int or not 0 < con_id < 2**31 - 1:
+                    gateway._fail("invalid_position")
+                    return
                 with gateway.cv:
-                    gateway.held[contract.conId] = position
+                    gateway.held[con_id] = position
 
             def positionEnd(self):
                 gateway._done("positions")
 
             def openOrder(self, orderId, contract, order, orderState):
                 with gateway.cv:
-                    if orderId not in gateway.orders:
+                    expected = gateway.sent.get(orderId)
+                    if expected is None:
                         gateway.open.add(orderId)
+                    elif (
+                        getattr(order, "clientId", None) != gateway.client_id
+                        or getattr(order, "account", None) != gateway.account
+                        or (
+                            getattr(order, "orderRef", None),
+                            getattr(contract, "conId", None),
+                            getattr(order, "action", None),
+                            getattr(order, "totalQuantity", None),
+                        )
+                        != expected
+                    ):
+                        gateway.open.add(orderId)
+                        gateway._fail("order_mismatch")
 
             def openOrderEnd(self):
                 gateway._done("open")
@@ -155,16 +258,23 @@ class _Session:
             def tickPrice(self, reqId, tickType, price, attrib):
                 with gateway.cv:
                     if reqId == gateway.request_id and tickType in (1, 2):
-                        gateway.prices[tickType] = (
-                            Decimal(str(price)),
-                            time.monotonic_ns(),
-                        )
+                        amount = Decimal(str(price))
+                        if not amount.is_finite() or amount == unset_price:
+                            gateway.prices.pop(tickType, None)
+                        else:
+                            gateway.prices[tickType] = (amount, time.monotonic_ns())
                         gateway.cv.notify_all()
 
             def tickSize(self, reqId, tickType, size):
                 with gateway.cv:
                     if reqId == gateway.request_id and tickType in (0, 3):
-                        gateway.sizes[tickType] = (size, time.monotonic_ns())
+                        # A missing protobuf size is a large *positive*
+                        # sentinel. It also invalidates the last good size.
+                        amount = Decimal(size)
+                        if not amount.is_finite() or amount == constants.UNSET_DECIMAL:
+                            gateway.sizes.pop(tickType, None)
+                        else:
+                            gateway.sizes[tickType] = (amount, time.monotonic_ns())
                         gateway.cv.notify_all()
 
             def orderStatus(
@@ -182,14 +292,41 @@ class _Session:
                 mktCapPrice,
             ):
                 with gateway.cv:
-                    if (
-                        clientId == gateway.client_id
-                        and orderId in gateway.orders
-                        and status
-                        in ("Filled", "Cancelled", "ApiCancelled", "Inactive")
+                    if orderId not in gateway.sent:
+                        return
+                    if clientId != gateway.client_id:
+                        gateway._fail("order_mismatch")
+                        return
+                    # A missing protobuf permId is UNSET_LONG until IB assigns it.
+                    if permId not in (0, constants.UNSET_LONG) and (
+                        type(permId) is not int
+                        or not 0 < permId < constants.UNSET_LONG
+                        or gateway.permanent.setdefault(orderId, permId) != permId
                     ):
-                        gateway.orders[orderId] = (status, filled)
-                        gateway.cv.notify_all()
+                        gateway._fail("order_mismatch")
+                        return
+                    if status not in (
+                        "Filled",
+                        "Cancelled",
+                        "ApiCancelled",
+                        "Inactive",
+                    ):
+                        return
+                    quantity = gateway.sent[orderId][3]
+                    result = (status, filled)
+                    if (
+                        not Decimal(filled).is_finite()
+                        or not Decimal(remaining).is_finite()
+                        or not 0 <= filled <= quantity
+                        or int(filled) != filled
+                        or remaining not in (0, quantity - filled)
+                        or (status == "Filled" and (remaining or filled != quantity))
+                        or gateway.orders[orderId] not in (None, result)
+                    ):
+                        gateway._fail("inconsistent_fill")
+                        return
+                    gateway.orders[orderId] = result
+                    gateway.cv.notify_all()
 
         self.client = client(Callbacks())
 
@@ -204,7 +341,9 @@ class _Session:
             self.cv.notify_all()
 
     def _fail(self, code):
-        self._set("failure", code)
+        with self.cv:
+            if self.failure is None:
+                self._set("failure", code)
 
     def _wait(self, predicate):
         with self.cv:
@@ -215,7 +354,7 @@ class _Session:
 
     def _serve(self):
         try:
-            self.client.connect("127.0.0.1", 4002, self.client_id)
+            self.client.connect("127.0.0.1", self.port, self.client_id)
             self.client.run()
         except Exception:
             self._fail("gateway_unavailable")
@@ -348,12 +487,22 @@ class Gateway(_Session):
         require(len(self.details) == 1, "ambiguous_contract")
         info = self.details[0]
         contract = info.contract
+        code, _, venue = symbol.rpartition(".")
+        exchanges_by_venue = {
+            "XNYS": "NYSE",
+            "XNAS": "NASDAQ",
+            "ARCX": "ARCA",
+            "ARCA": "ARCA",
+            "NASDAQ": "NASDAQ",
+            "NYSE": "NYSE",
+        }
         require(
             contract.conId == cid
-            and contract.symbol == symbol.removesuffix(".XNYS")
+            and contract.symbol == code
+            and venue in exchanges_by_venue
             and contract.currency == "USD"
             and contract.secType == "STK"
-            and contract.primaryExchange == "NYSE",
+            and contract.primaryExchange == exchanges_by_venue[venue],
             "contract_mismatch",
         )
         require(regular_session(info), "outside_regular_session")
@@ -415,7 +564,7 @@ class Gateway(_Session):
         with self.cv:
             self._check_submission(cid, previous, limit)
             oid = self.next_id
-            if oid is None or not 0 <= oid < 2**31 - 1:
+            if oid is None or not 0 <= oid < 2**31 - 1 or oid in self.orders:
                 raise Halt("invalid_order_id")
             message = proto(oid, self.selected, order)
             require(
@@ -434,6 +583,7 @@ class Gateway(_Session):
                 reservation.check_fresh()
                 self.next_id = oid + 1
                 self.orders[oid] = None
+                self.sent[oid] = (ref, cid, order.action, order.totalQuantity)
                 # Once the SDK is invoked even an exception can mean sent.
                 unsent.pop_all()
                 self.client.placeOrder(oid, self.selected, order)

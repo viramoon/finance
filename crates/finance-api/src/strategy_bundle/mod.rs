@@ -11,7 +11,7 @@ pub use bindings::{Binding, BindingError, MemoryBindings, SqliteBindings, Versio
 pub use catalog::{Availability, Bars, Catalog, Universe, example_catalog};
 pub use compile::{
     CompiledComponent, CompiledPlan, CompiledSleeve, ConflictRules, ResolvedInputs, compile,
-    compile_legacy_sma,
+    compile_legacy_sma, compile_paper_sma,
 };
 pub(crate) use compile::{diagnose_version_conflict, legacy_sma_parameters_valid};
 pub use parse::{InputFormat, MAX_BYTES};

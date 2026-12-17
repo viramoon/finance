@@ -2,7 +2,7 @@
 
 import argparse
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from hashlib import sha256
 import json
@@ -14,7 +14,7 @@ import stat
 import sys
 import time
 
-from . import targets
+from . import targets, trial
 from ..core.market_protocol import AssetKind, BarClosed, Event, Kind, ProtocolError
 from ..domain.strategy_evaluation import (
     ClosedBar,
@@ -110,6 +110,7 @@ def _open_store(connection: sqlite3.Connection, replay) -> _Checkpoint:
         )
     replay.initialize(connection)
     targets.initialize(connection)
+    trial.setup(connection, decisions=True)
     return _Checkpoint(offset, digest)
 
 
@@ -123,6 +124,7 @@ def _commit(
     *,
     source: _ReplayFile,
     raw: bytes,
+    follow: bool,
 ) -> None:
     # Allocate only new frames. Rebuilding indicator history must neither
     # certify legacy targets nor hold a database write lock during allocation.
@@ -151,6 +153,22 @@ def _commit(
             frame,
             executable,
             sma_available=replay.decision_ts if sma else None,
+        )
+        trial.record_frame(
+            connection,
+            checkpoint.offset,
+            replay.plan_sha256,
+            (
+                frame.exchange_ts.integer
+                if isinstance(frame.payload, BarClosed)
+                else None
+            )
+            if sma
+            else frame.ts_event,
+            "session"
+            if not sma
+            else ("ib_minutes" if replay.minute_catalog is not None else "other"),
+            follow,
         )
         if sma:
             replay.certify(connection, checkpoint)
@@ -206,6 +224,7 @@ class _SmaReplay:
         self.checkpoint_identity = self.plan_sha256
         self.evaluator = open_evaluator(plan)
         self.previous = None
+        self.minute_catalog = None
         self.decision_ts = 0
         self.license = None
 
@@ -265,6 +284,17 @@ class _SmaReplay:
             self.license = event.license
         elif event.license != self.license:
             raise DecisionError(f"replay license changed at byte {offset}")
+        catalog = trial.minute_catalog(event, self.plan_sha256)
+        if self.previous is None:
+            self.minute_catalog = catalog if event.seq.integer == 1 else None
+        elif catalog != self.minute_catalog or (
+            self.previous.exchange_ts is None
+            or event.exchange_ts is None
+            or event.exchange_ts.integer <= self.previous.exchange_ts.integer
+        ):
+            # Once a stream contains a different source, the later bars may
+            # still be replayed but cannot authorize intraday execution.
+            self.minute_catalog = None
         self.previous = event
         if isinstance(event.payload, BarClosed):
             if event.exchange_ts is None:
@@ -353,10 +383,16 @@ def _consume(
         source = _ReplayFile(replay_path, replay.fileno(), opened)
         database.parent.parent.mkdir(exist_ok=True)
         database.parent.mkdir(exist_ok=True)
-        with closing(sqlite3.connect(database)) as connection:
+        with closing(sqlite3.connect(database)) as connection, ExitStack() as lifecycle:
             checkpoint = _open_store(connection, adapter)
+            progress = lifecycle.enter_context(
+                trial.Decisions(connection, adapter.plan_sha256, follow)
+            )
+            progress.offset = checkpoint.offset
             digest = sha256()
             while not stopped():
+                if follow and replay.tell() < checkpoint.offset:
+                    progress.beat("rebuilding", checkpoint.offset)
                 start = replay.tell()
                 source.check(start)
                 raw = replay.readline(_MAX_FRAME_BYTES + 1)
@@ -374,8 +410,12 @@ def _consume(
                             raise DecisionError(
                                 f"unterminated replay frame at byte {start}"
                             )
+                        progress.beat("finished", checkpoint.offset)
                         return
                     replay.seek(start)
+                    progress.beat(
+                        "partial_input" if raw else "following", checkpoint.offset
+                    )
                     time.sleep(_POLL_SECONDS)
                     continue
 
@@ -395,6 +435,7 @@ def _consume(
                 ):
                     while not stopped() and available > time.time_ns():
                         source.check(consumed.offset)
+                        progress.beat("awaiting_time", checkpoint.offset)
                         time.sleep(_POLL_SECONDS)
                     if stopped():
                         return
@@ -417,14 +458,19 @@ def _consume(
                         decision,
                         source=source,
                         raw=raw,
+                        follow=follow,
                     )
                     checkpoint = consumed
+                    progress.offset = checkpoint.offset
+                    if follow:
+                        progress.beat("following", checkpoint.offset)
                 elif consumed == checkpoint and isinstance(adapter, _SmaReplay):
                     # A legacy store can be certified only after rebuilding
                     # its complete committed prefix and checking its digest.
                     with connection:
                         adapter.certify(connection, checkpoint)
                         source.verify(checkpoint, raw)
+            progress.beat("stopped", checkpoint.offset)
 
 
 def main() -> int:

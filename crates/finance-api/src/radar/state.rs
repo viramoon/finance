@@ -1,3 +1,4 @@
+pub(super) mod trial;
 use super::{
     Config,
     alerts::RadarFlowCoverage,
@@ -55,6 +56,7 @@ pub(super) struct State {
     pub day: NaiveDate,
     pub cfg: Arc<Config>,
     pub journal: Journal,
+    trial: trial::Record,
     universe: HashMap<String, Candidate>,
     pool: Pool,
     book: Book,
@@ -167,7 +169,9 @@ impl State {
                     .and_then(|m| bars::session_bar(m, now.close))
                     .is_some()
             });
+        let trial = trial::Record::load(&journal, day, &cfg)?;
         let mut state = Self {
+            trial,
             day,
             cfg,
             journal,
@@ -299,10 +303,12 @@ impl State {
             };
             *count = count.saturating_add(1);
             self.coverage_dirty = true;
+            self.trial.dirty |= self.review_started;
         }
         self.theta = status;
     }
     fn update_trades(&mut self, batch: Batch) -> Result<()> {
+        self.trial.dirty |= self.review_started;
         if let Some(first) = batch.first_ms {
             self.coverage.first_ms = Some(self.coverage.first_ms.unwrap_or(first).min(first));
             self.coverage.last_ms = self.coverage.last_ms.max(batch.last_ms);
@@ -321,6 +327,9 @@ impl State {
             let c = self.universe.entry(s.clone()).or_default();
             let f = &mut c.flow;
             f.trades = f.trades.saturating_add(p.trades);
+            f.eligible_trades = f.eligible_trades.saturating_add(p.eligible_trades);
+            f.fresh_books = f.fresh_books.saturating_add(p.fresh_books);
+            f.signed_trades = f.signed_trades.saturating_add(p.signed_trades);
             f.zero_volume = f.zero_volume.saturating_add(p.zero_volume);
             f.eligible_zero_volume = f
                 .eligible_zero_volume
@@ -369,17 +378,15 @@ impl State {
             )?;
         }
         if self.review_started && self.review_dirty {
-            self.journal.persist(
-                self.day,
-                "review",
-                "recent",
-                &self
-                    .review
-                    .summary(self.day, self.universe.len(), &self.ledger, None),
-            )?;
+            let summary = self
+                .review
+                .summary(self.day, self.universe.len(), &self.ledger, None);
+            self.journal
+                .persist(self.day, "review", "recent", &summary)?;
+            self.trial.review(&summary, &self.scanned, &self.ledger);
             self.review_dirty = false;
         }
-        Ok(())
+        self.save_trial()
     }
     fn line(&mut self, now: Clock, s: String, e: LineEvent) {
         match e {
@@ -451,7 +458,7 @@ impl State {
         let previous_end = series.last_key_value().map_or(0, |(t, _)| *t);
         self.journal.write_bars(now.day, s, &data)?;
         series.append(&mut data);
-        let scan = bars::scan(series, now.settled());
+        let scan;
         // A warm-up, an archived bar or a late correction cannot create a
         // retrospective live alert. Both membership and a real quote are required.
         if live
@@ -459,12 +466,19 @@ impl State {
             && let Some(a) = self.pool.slots.get(s)
             && let Some(l) = self.lines.get(s).filter(|l| l.fresh(now))
         {
-            for &(m, signal) in &scan.signals {
+            let eligible = |m| {
                 let end = u32::from(m) * 60000;
-                if m <= previous_end
-                    || now.ms > end + 90_000
-                    || a.since_ms.max(l.open_ms) > end - 60000
-                {
+                m > previous_end
+                    && now.ms <= end + 90_000
+                    && a.since_ms.max(l.open_ms) <= end - 60000
+            };
+            scan = bars::scan_observing(series, now.settled(), |m, signal| {
+                if eligible(m) {
+                    self.trial.evaluated(signal);
+                }
+            });
+            for &(m, signal) in &scan.signals {
+                if !eligible(m) {
                     continue;
                 }
                 let key = (s.to_string(), m, signal);
@@ -480,9 +494,16 @@ impl State {
                 };
                 self.ledger.insert(key, event.clone());
                 self.signals.push(event);
+                self.trial.emitted(signal);
+                let tx = self.journal.0.unchecked_transaction()?;
                 self.journal
                     .persist(self.day, "signals", "recent", &self.signals)?;
+                self.journal
+                    .persist(self.day, "trial", "recent", &self.trial)?;
+                tx.commit()?;
             }
+        } else {
+            scan = bars::scan(series, now.settled());
         }
         self.scanned.insert(s.into(), scan);
         if now.after() {
@@ -519,6 +540,7 @@ impl State {
         a.last_ms = now.ms;
         self.journal.persist(self.day, "attempt", symbol, a)?;
         self.fetching.insert(symbol.to_owned());
+        self.trial.dirty = true;
         Ok(true)
     }
     pub fn handle(&mut self, now: Clock, event: Event) -> Result<()> {
@@ -537,6 +559,7 @@ impl State {
         }
         match event {
             Event::Tick => self.tick(now)?,
+            Event::Stop => self.trial.dirty = true,
             Event::Read(q, reply) => {
                 self.save_alerts()?;
                 let _ = reply.send(self.view(now, q)?);
@@ -654,6 +677,7 @@ impl State {
             } if day == self.day => {
                 if backfill {
                     self.fetching.remove(&symbol);
+                    self.trial.dirty = true;
                 }
                 if let Some(bars) = bars.filter(|v| !v.is_empty()) {
                     self.update_bars(now, &symbol, bars, !backfill)?;
@@ -855,7 +879,7 @@ impl State {
                 false
             }
         });
-        Ok(())
+        self.sample_trial(now)
     }
     fn status(&self, now: Clock, s: &str) -> LineState {
         if self.pool.blocked_until.contains_key(s) {
@@ -950,9 +974,7 @@ impl State {
                 None
             };
             if let (Some(summary), Some(p)) = (&mut motion, pct) {
-                summary.measured += 1;
-                summary.up += usize::from(p >= rust_decimal::Decimal::ONE);
-                summary.down += usize::from(p <= -rust_decimal::Decimal::ONE);
+                summary.record(p);
             }
             if !matches(s)
                 || !scanner::include(&q, &hits, pct)

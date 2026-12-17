@@ -198,11 +198,54 @@ pub fn compile_legacy_sma(
     if !crate::research::instrument_valid(instrument_id) {
         return Err("Choose an XNYS instrument ID.");
     }
+    sma_plan(
+        instrument_id,
+        fast_period,
+        slow_period,
+        shares,
+        "fertile.finance/sma-crossover-plan/v1",
+    )
+}
+
+/// Paper observation plans keep their original venue and never expand the research catalog.
+pub fn compile_paper_sma(
+    instrument_id: &str,
+    fast_period: u16,
+    slow_period: u16,
+    shares: u16,
+) -> Result<Value, &'static str> {
+    if crate::research::instrument_valid(instrument_id) {
+        return compile_legacy_sma(instrument_id, fast_period, slow_period, shares);
+    }
+    let Some((symbol, "ARCX" | "ARCA" | "XNAS" | "NASDAQ" | "NYSE")) =
+        instrument_id.rsplit_once('.')
+    else {
+        return Err("Choose a US stock or ETF with its primary exchange.");
+    };
+    if !crate::research::instrument_valid(&format!("{symbol}.XNYS")) {
+        return Err("Invalid US equity symbol.");
+    }
+    sma_plan(
+        instrument_id,
+        fast_period,
+        slow_period,
+        shares,
+        "fertile.finance/paper-sma-crossover-plan/v1",
+    )
+}
+
+fn sma_plan(
+    instrument_id: &str,
+    fast_period: u16,
+    slow_period: u16,
+    shares: u16,
+    version: &str,
+) -> Result<Value, &'static str> {
     if !legacy_sma_parameters_valid(fast_period, slow_period, shares) {
         return Err("Require 2 <= fast_period < slow_period <= 250 and 1..1000 shares.");
     }
     let mut plan = serde_json::json!({
-        "plan_version": "fertile.finance/sma-crossover-plan/v1",
+        "plan_version": version,
         "strategy": "SmaCrossover",
         "instrument_id": instrument_id,
         "parameters": { "fast_period": fast_period, "slow_period": slow_period, "shares": shares },

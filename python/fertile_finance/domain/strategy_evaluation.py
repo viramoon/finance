@@ -13,7 +13,8 @@ from ..core.research_decimal import RESEARCH_CONTEXT
 
 SMA_STRATEGY = "SmaCrossover"
 _SMA_PLAN_VERSION = "fertile.finance/sma-crossover-plan/v1"
-_XNYS_ID = re.compile(r"[A-Z][A-Z0-9-]{0,15}\.XNYS")
+_PAPER_SMA_PLAN_VERSION = "fertile.finance/paper-sma-crossover-plan/v1"
+_EQUITY_ID = re.compile(r"[A-Z][A-Z0-9-]{0,15}\.(XNYS|XNAS|ARCX|ARCA|NASDAQ|NYSE)")
 _PRICE_DECIMAL_PLACES = (
     27  # F1 prices have at most 28 digits, including the integer part.
 )
@@ -38,10 +39,10 @@ class SmaCrossoverPlan:
     content_sha256: str = field(init=False)
 
     def __post_init__(self):
-        if not isinstance(self.instrument_id, str) or not _XNYS_ID.fullmatch(
+        if not isinstance(self.instrument_id, str) or not _EQUITY_ID.fullmatch(
             self.instrument_id
         ):
-            raise ValueError("Choose a catalog XNYS stock or ETF")
+            raise ValueError("Choose a US stock or ETF with its primary venue")
         if any(
             type(value) is not int
             for value in (self.fast_period, self.slow_period, self.shares)
@@ -58,7 +59,9 @@ class SmaCrossoverPlan:
 
     def _payload(self) -> dict:
         return {
-            "plan_version": _SMA_PLAN_VERSION,
+            "plan_version": _SMA_PLAN_VERSION
+            if self.instrument_id.endswith(".XNYS")
+            else _PAPER_SMA_PLAN_VERSION,
             "strategy": SMA_STRATEGY,
             "instrument_id": self.instrument_id,
             "parameters": {
@@ -87,7 +90,7 @@ class SmaCrossoverPlan:
                 "parameters",
                 "content_sha256",
             }
-            or plan["plan_version"] != _SMA_PLAN_VERSION
+            or plan["plan_version"] not in (_SMA_PLAN_VERSION, _PAPER_SMA_PLAN_VERSION)
             or plan["strategy"] != SMA_STRATEGY
         ):
             raise ValueError("Unsupported compiled strategy plan")
@@ -99,6 +102,8 @@ class SmaCrossoverPlan:
         }:
             raise ValueError("Invalid compiled SMA parameters")
         result = cls(plan["instrument_id"], **params)
+        if plan["plan_version"] != result._payload()["plan_version"]:
+            raise ValueError("Unsupported compiled strategy plan")
         if plan["content_sha256"] != result.content_sha256:
             raise ValueError("Compiled SMA plan content hash mismatch")
         return result

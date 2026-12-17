@@ -78,3 +78,35 @@ SMA CPU 求值器用两个有限窗口比较收盘均线，窗口和以 27 位�
 ## 后续集成
 
 - F3 已提供 `projected_partitions`，可按 WAL 顺序枚举已提交的 Parquet 分区。准备回放时，按一个 F1 流分区导出 `event_json`，保留原始可用时间与控制帧，核对计算许可 `derive_non_display` 和覆盖质量报告。`read_latest_event` 返回最新修订，适用于点查。直接跟随投影需将断点绑定到投影源和已提交位置，并明确缺口、更正和保留边界。当前决策入口使用追加式 NDJSON 的字节断点。见 [F3 投影接口](market-wal.md#parquet-与投影游标)。
+
+## 专用 Paper 分钟输入
+
+现有 IB 采集器写入 Nautilus Parquet。启动采集器本身不会产生 `--replay` 文件。可显式运行 `scripts/finance-paper-feed`，在源码构建的 `FINANCE_PYTHON` 环境下从当前已授权的 IB 实时采集目录读取单个已收盘分钟，使用本机时间记首次可用时刻。该入口不会连接 IB、占用额外行情线或提交委托。雷达名单与扫描命中不会设定目标。
+
+1. 采集源为 `ib`，规格为 `1-MINUTE-LAST`，使用 `$FERTILE_DATA_ROOT/catalog` 和 `$FERTILE_DATA_ROOT/finance-state/collector`。只用已订阅且成交连续的标的。IB 采集配置使用 IB 的主交易所后缀，如 `SPY.ARCA`。请用准确的 ETF 或股票分类，保持计划、采集配置和执行白名单一致。
+2. 在数据根与备份树之外创建本机专用 0700 目录。私有 `grant.json` 必须 0600，内容为此标的确有授权的 IB 产品策略。下例仅示意结构，合成许可不能替代真实授权。许可必须允许本地留存与非展示计算，个人网盘备份关闭。产品记录不写入仓库。
+3. 先编译并核对计划。新增 `compile-paper-sma` 保留原有 XNYS 计划及摘要，其他可选后缀为 NYSE、XNAS、NASDAQ、ARCX 和 ARCA，使用 `fertile.finance/paper-sma-crossover-plan/v1`。后缀参与计划摘要。历史研究和组合会话的市场限制保持不变。
+
+```json
+{"source":"ibkr","product":"underlying","license":"synthetic","display_live":true,"derive_non_display":true,"record_local":true,"backup_personal_drive":false}
+```
+
+```sh
+umask 077
+export FERTILE_MARKET_SOURCE=ib
+export SESSION="$HOME/paper-observation"
+mkdir -p -m 700 "$SESSION"
+finance-strategy compile-paper-sma SPY.ARCA 10 30 1 > "$SESSION/plan.json"
+scripts/finance-paper-feed --plan "$SESSION/plan.json" --asset etf \
+  --grant "$SESSION/grant.json" --replay "$SESSION/stream.ndjson" --follow
+```
+
+另开同环境进程运行决策。执行器需要额外的[独立配置与授权](target-execution.md)。
+
+```sh
+scripts/finance-decision --plan "$SESSION/plan.json" --replay "$SESSION/stream.ndjson" --follow
+```
+
+转换进程使用项目交易日历的常规时段，按一分钟收盘时刻追加。首次仅接最新可用的一根，从此处预热。确认目录与水位属于同一 IB 来源、状态为实时且写入完成、采集心跳未过期、分钟距现在不超过 90 秒。每两秒检查一次，休市、状态未就绪或水位尚未落稳时等待。单次运行去掉 `--follow`，`no_new_regular_minute` 表示本轮无新增行。每个文件只允许一个写者。目录身份、计划、资产类别、许可和事件序号必须延续。发生常规时段分钟缺口会以 `minute_gap` 停止。先停执行并核对行情与仓位，使用审核过的回放修复或建立独立基线，不将追补历史当成实时新单。该入口不处理盘前盘后交易、期权或多标的组合。
+
+`trial_frames` 和目标、检查点同事务提交，预热和控制帧也可核对。仅闭合柱或会话记录输入时钟。跟随模式、来源类别和当时目标条数用于区分离线重放、积压与按时输入。`trial_heartbeat` 和 `trial_lifecycle` 记录进程状态及退出情况。核对计划时用实际的 `plan_sha256`，组合求值器的检查点身份另含求值版本。没有目标帧、目标不变和目标变化各自单列。

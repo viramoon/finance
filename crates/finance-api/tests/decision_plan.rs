@@ -46,3 +46,42 @@ fn cli_rejects_invalid_legacy_sma_instruments_and_parameters() {
         assert!(!output.stderr.is_empty());
     }
 }
+
+#[test]
+fn paper_sma_venues_have_distinct_hashes_shared_with_the_runtime() {
+    for (id, expected) in [
+        (
+            "TEST.XNAS",
+            "44884a3041a3591877b1e654db163ff5f0c755a6a210c7b3f9e4155a34d41c3b",
+        ),
+        (
+            "TEST.ARCA",
+            "ddddb871160271bfa71486dbb68f13d13569b40057bf0d020bfe067f9cc7be8b",
+        ),
+        (
+            "TEST.ARCX",
+            "8b94991646f0e0f2099e5e34796aa3d3b036713bd0c56fbd550500da876cec0f",
+        ),
+        (
+            "TEST.XNYS",
+            "ac3016ed6fc3cbb89f897599c0bf506edfc7fdea2045afeb5b4c20bd17385564",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_finance-strategy"))
+            .args(["compile-paper-sma", id, "2", "3", "10"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let plan: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(plan["content_sha256"], expected);
+        assert_eq!(plan["instrument_id"], id);
+    }
+    for id in ["TEST.SMART", "TEST.OPRA", "TEST.XCME", "A.BAD.ARCA"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_finance-strategy"))
+            .args(["compile-paper-sma", id, "2", "3", "1"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+    }
+}
