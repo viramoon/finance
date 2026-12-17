@@ -10,7 +10,9 @@ use serde::Serialize;
 use std::{ops::Range, path::Path};
 
 pub(crate) use ib::request_notice_kind as market_notice_kind;
-pub use ib::{PaperDepthSubscription, PaperMarket, option_market_date};
+pub use ib::{
+    PaperDepthSubscription, PaperMarket, RadarContract, option_market_date, option_market_time,
+};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -239,6 +241,10 @@ pub trait OptionMinuteSource: MarketDataSource {
 
 #[async_trait]
 pub trait MarketSubscription: Send {
+    /// The most recent pacing notice referred to the shared account line cap.
+    fn capacity_exhausted(&self) -> bool {
+        false
+    }
     fn request_id(&self) -> i32;
     async fn next(&mut self) -> Result<Option<MarketEvent>, MarketError>;
     async fn cancel(&mut self) -> Result<(), MarketError>;

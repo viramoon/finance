@@ -223,6 +223,7 @@ finance-api 读取现有 `FERTILE_DATA_ROOT` 下的 `finance-state/bars/v1/<sour
 | `/market/subscriptions` | 无 | `SubscriptionBudget`。账户上限、预留、各池实际占用、确认数、观察数和发现状态。 |
 | `/market/subscriptions/coverage` | 正整数 OPRA `con_id`，UTC RFC3339 的 `start`、`end` | `SubscriptionCoverage`。半开区间内的 `covered`、`uncovered`、`unknown`，以及最近一次观察时间。未知合约在有效区间内返回 `unknown`。报告键须匹配所查合约和带 OI 的共享 OPRA 行。 |
 | `/options/chain` | 正整数 `underlying_con_id`，可选 `expiry`（YYYY-MM-DD）、排他游标 `after_con_id` 和 `limit` | `OptionChainPage`。返回已确认未过期的合约、乘数与执行价等，按 `con_id` 升序。API 在分页前排除早于候选集 `as_of` 对应美东日期的到期日，保留当日到期合约。每页默认 100 条，最大 500 条，`next_after_con_id: null` 表示查询到末页。 |
+| `/options/open-interest` | `underlying_con_id` 或 `symbol`，可选 `expiry`、`session_date`、`compare_date` | `OptionInterestResponse` 的 `window` 包含已确认标的、保留期内的到期日及观测日、两日五分钟观测、合约明细、覆盖和同合约变化。[采集与比较口径](integrations/ib-line-budget.md#两日持仓量与-0dte) |
 | `/options/exposure` | F1 `underlying_id`，可选 UTC RFC3339 `as_of` 和 `scenario` | `OptionExposureResponse` 包装 `ExposureReport`，包含情景、估值时点、`all`、`zero_dte`、`later` 的 GEX、wall、`GammaFlip` 和 `ExposureCoverage`。默认 `absolute`，另有 `dealer_short`、`dealer_long` 和 `call_long_put_short`。 |
 | `/options/history` | 正整数 `underlying_con_id`，UTC Unix 纳秒字符串 `start`、`end`，可选 `offset`、`limit` | `OptionHistoryPage`。每个 `HistoricalOptionResult` 保留 `available`、`no_bars`、`expired` 或 `request_failed`，可用时附一分钟 `OptionMinuteBar`（F1 `ClosedBar` 外加 `close_ts`）。按已发布批次的合约顺序分页，默认 20 条，最多 50 条，`next_offset: null` 表示末页。 |
 
@@ -237,6 +238,8 @@ IBKR 响应的 `access` 是 API 的显示用途许可，来源为 `ibkr`，产�
 独立 `finance-api` 进程提供本地 bars、Binance profile 和 F3 记录查询。期权链、预算、覆盖和深度可由 [IBKR 只读行情所有者](#行情订阅需求)提供。嵌入 API 的已授权接入方也可以通过 `router_with_market_reads` 提供 `MarketReadSources`。
 
 - 期权链和预算接入现有 `LineHandle`（实现 `OptionLineSource`），GET 不分配行情行。
+- OI 查询不指定标的时优先 SPY，其次按代码排序的首只已确认股票。按 `symbol` 查找时忽略大小写，找不到时不替换为其他标的。日期格式为 YYYY-MM-DD。默认观察日取美东今天与所选到期日中较早的一天，默认到期日等于观察日。比较日必须早于观察日，省略时取该到期日上一个有 OI 记录的日期。观察日不可晚于美东今天或到期日。无样本时返回空点列，`previous: null` 表示未指定比较日且没有更早的观察。
+- 只读订阅所有者为最新敞口提供同日现价、模型 gamma 和持仓量。仅使用实时行情，现价最大年龄 60 秒，gamma 最大年龄 300 秒，二者时差上限 60 秒。没有现价时不提供估值，也不倒推历史估值或价格网格。若高精度模型 gamma 使敞口超出 F1 表示范围，仅实时展示模型可将 gamma 按十进制四舍六入五成双保留十位小数后重算，标为 `gex-v1-ibkr-model-gamma-10dp`。非零值舍入为零的行按缺 gamma 排除。价格及 OI 不变，仍无法表示时估值不可用。已有自定义 `ExposureSource` 保持优先并使用原精度策略。
 - 场所深度将 `run_depth` 的显示回调交给 `DepthFrames::publish`，包括 reset、inactive 和冷启动空簿。
 - 敞口由 `ExposureSource` 查找估值快照、时序阈值和可选价格网格，计算走 F9d 的 `evaluate`。历史由 `HistorySource` 查找 F12 的 `ContractHistory` 结果。两个查找接口读取内存，由所有者提供生命周期与留存策略。
 
@@ -353,3 +356,7 @@ GET /api/v1/backtests/datasets 返回具名日线 catalog 的可选标的、来�
 GET /api/v1/backtests/by-key 使用提交时的同一 `Idempotency-Key` 请求头。存在时返回原作业 ID，不存在时返回 404。经 web 查询时也使用提交凭据。详情继续用 GET /api/v1/backtests/{id}。回测条件和风险边界见 [历史回测](historical-backtest.md)。
 
 通过独立的本机 API 实例验收官方历史作业时，提交和轮询仍使用上述路由。使用方法见 [隔离运行官方历史作业](backtest-jobs.md#隔离运行官方历史作业)。
+
+## 市场雷达
+
+私有接口 `GET /api/v1/market/radar` 和 `GET /api/v1/market/radar/interest` 由显式配置的本地投影提供。筛选、分页、授权、两日公布值和盘后复盘口径见[市场雷达](integrations/market-radar.md)。

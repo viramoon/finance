@@ -8,7 +8,8 @@ use chrono::{DateTime, Utc};
 use finance_collector::{
     market_ingress::ProductPolicy,
     option_exposure::{
-        self, DealerScenario, ExposureReport, GammaGrid, OptionChainSnapshot, TimingPolicy,
+        self, DealerScenario, ExposureError, ExposureReport, GammaGrid, OptionChainSnapshot,
+        TimingPolicy,
     },
     option_history::{BarWindow, ContractHistory, OptionBars, TradeBar},
 };
@@ -60,29 +61,83 @@ pub(crate) async fn exposure(
     query: Result<Query<OptionExposureQuery>, QueryRejection>,
 ) -> Result<Json<OptionExposureResponse>, ApiError> {
     let query = parse(query)?;
-    let source = sources.exposure.as_ref().ok_or_else(unavailable)?;
-    let input = (source.source)(&query.underlying_id, query.as_of).ok_or_else(missing)?;
-    if input.chain.underlying_id != query.underlying_id
-        || query.as_of.is_some_and(|time| input.chain.as_of != time)
-    {
-        return Err(failed());
-    }
     let scenario = query.scenario.unwrap_or(DealerScenario::Absolute);
-    let report = tokio::task::spawn_blocking(move || {
-        option_exposure::evaluate(
-            &input.chain,
-            scenario,
-            input.timing,
-            input.gamma_grid.as_ref(),
-        )
+    let response = tokio::task::spawn_blocking(move || {
+        let (access, report) = if let Some(source) = &sources.exposure {
+            let input = (source.source)(&query.underlying_id, query.as_of).ok_or_else(missing)?;
+            if input.chain.underlying_id != query.underlying_id
+                || query.as_of.is_some_and(|time| input.chain.as_of != time)
+            {
+                return Err(failed());
+            }
+            let report = option_exposure::evaluate(
+                &input.chain,
+                scenario,
+                input.timing,
+                input.gamma_grid.as_ref(),
+            )
+            .map_err(|_| failed())?;
+            (source.access(OPRA), report)
+        } else {
+            let lines = sources.option_lines.as_ref().ok_or_else(unavailable)?;
+            if query.as_of.is_some() {
+                return Err(missing());
+            }
+            let chain = lines
+                .source
+                .live_exposure(&query.underlying_id)
+                .ok_or_else(missing)?;
+            if chain.underlying_id != query.underlying_id {
+                return Err(failed());
+            }
+            (lines.access(OPRA), live_report(chain, scenario)?)
+        };
+        Ok(OptionExposureResponse { access, report })
     })
     .await
-    .map_err(|_| failed())?
-    .map_err(|_| failed())?;
-    Ok(Json(OptionExposureResponse {
-        access: source.access(OPRA),
-        report,
-    }))
+    .map_err(|_| failed())??;
+    Ok(Json(response))
+}
+
+// A full-precision IB model gamma can exceed F1's 28-digit arithmetic when
+// multiplied by spot². Only the live display model may retry at a declared
+// precision. Keep observed prices, counts and the caller's model untouched.
+fn live_report(
+    mut chain: OptionChainSnapshot,
+    scenario: DealerScenario,
+) -> Result<ExposureReport, ApiError> {
+    let timing = TimingPolicy {
+        max_spot_age_seconds: 60,
+        max_gamma_age_seconds: 300,
+        max_spot_gamma_skew_seconds: 60,
+    };
+    match option_exposure::evaluate(&chain, scenario, timing, None) {
+        Ok(report) => return Ok(report),
+        Err(ExposureError::Arithmetic(_)) => {}
+        Err(_) => return Err(failed()),
+    }
+    for contract in &mut chain.contracts {
+        if let Some(gamma) = &mut contract.gamma {
+            let original = gamma.value.value();
+            let rounded = original.round_dp(10);
+            if rounded.is_zero() && !original.is_zero() {
+                contract.gamma = None;
+            } else {
+                gamma.value = rounded
+                    .normalize()
+                    .to_string()
+                    .parse()
+                    .map_err(|_| failed())?;
+            }
+        }
+    }
+    let mut report =
+        option_exposure::evaluate(&chain, scenario, timing, None).map_err(|err| match err {
+            ExposureError::Arithmetic(_) => missing(),
+            _ => failed(),
+        })?;
+    report.model_version = "gex-v1-ibkr-model-gamma-10dp";
+    Ok(report)
 }
 
 /// A private lookup of an already obtained F12 chain window. GET requests

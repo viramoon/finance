@@ -9,6 +9,7 @@ pub mod option_exposure;
 pub mod option_flow;
 pub mod option_history;
 pub mod projection_read;
+pub mod radar;
 pub mod source;
 pub mod store;
 

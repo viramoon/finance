@@ -1,0 +1,505 @@
+//! Dedicated verified, read-only IB session. The admission plan is a target,
+//! never evidence of connectivity, entitlements, or an active line.
+use super::{Config, model::*, session::Clock};
+use chrono::{DateTime, NaiveDate, Timelike, Utc};
+use finance_collector::radar::{bars::Bar, positive_price};
+use finance_ib::{
+    ConnectionManager, IbTransport,
+    market::{
+        MarketDataType, MarketError, MarketEvent, MarketNotice, MarketSubscription, PaperMarket,
+        QuoteField, RadarContract, option_market_time,
+    },
+};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    sync::{oneshot, watch},
+    task::{JoinHandle, JoinSet},
+    time::{Instant, MissedTickBehavior, interval, sleep},
+};
+
+type Result<T> = std::result::Result<T, MarketError>;
+fn fatal(e: &MarketError) -> bool {
+    matches!(
+        e,
+        MarketError::UnsafeAccount | MarketError::WritableApi | MarketError::InvalidConfiguration
+    )
+}
+#[derive(Debug, PartialEq, Eq)]
+enum Release {
+    Closed,
+    Limit,
+    Paced,
+}
+
+// Do not expel a silent index just as its first market opens.
+fn silent_timeout(second: u32) -> bool {
+    second >= 573 * 60
+}
+async fn listen(
+    mut line: impl MarketSubscription,
+    day: NaiveDate,
+    s: String,
+    tx: Sender,
+    mut cancel: oneshot::Receiver<()>,
+) -> Result<Release> {
+    let send = |e| tx.send(Event::Line(day, s.clone(), e));
+    let mut real = false;
+    let mut denied = false;
+    let mut delayed = false;
+    let mut release = Release::Closed;
+    let mut stale_at = Instant::now() + Duration::from_secs(180);
+    let _ = send(LineEvent::Open).await;
+    let result = loop {
+        let next = tokio::select! {
+            biased;
+            _=&mut cancel=>break Ok(()),
+            _=tokio::time::sleep_until(stale_at)=>{
+                // An index may remain entirely silent until the opening bell.
+                if delayed||option_market_time(Utc::now()).is_ok_and(|t|silent_timeout(t.num_seconds_from_midnight())){
+                    denied=true;
+                    break Ok(())
+                }
+                stale_at=Instant::now()+Duration::from_secs(180);
+                continue
+            }
+            message=line.next()=>message,
+        };
+        let action = match next {
+            Ok(Some(MarketEvent::DataType(ty))) => {
+                real = ty == Some(MarketDataType::Realtime);
+                delayed = !real;
+                if !real {
+                    stale_at = stale_at.min(Instant::now() + Duration::from_secs(10));
+                }
+                (!real).then_some(LineEvent::Delayed)
+            }
+            Ok(Some(MarketEvent::Quote { delayed: true, .. })) => {
+                real = false;
+                delayed = true;
+                stale_at = stale_at.min(Instant::now() + Duration::from_secs(10));
+                Some(LineEvent::Delayed)
+            }
+            Ok(Some(MarketEvent::Quote {
+                field: QuoteField::LastPrice,
+                value: Some(price),
+                received_at,
+                ..
+            })) if real && positive_price(price.as_str()).is_some() => {
+                let Ok(t) = option_market_time(received_at) else {
+                    continue;
+                };
+                if t.date() != day {
+                    continue;
+                }
+                let ms = t.num_seconds_from_midnight() * 1000 + t.nanosecond() / 1_000_000;
+                stale_at = Instant::now() + Duration::from_secs(180);
+                Some(LineEvent::Last {
+                    ms,
+                    price: price.as_str().into(),
+                })
+            }
+            Ok(Some(MarketEvent::Notice(MarketNotice::Pacing))) => {
+                release = if line.capacity_exhausted() {
+                    Release::Limit
+                } else {
+                    Release::Paced
+                };
+                break Ok(());
+            }
+            Ok(Some(MarketEvent::Notice(
+                MarketNotice::NotEntitled
+                | MarketNotice::CompetingSession
+                | MarketNotice::DelayedAvailable,
+            )))
+            | Err(MarketError::NotEntitled) => {
+                denied = true;
+                break Ok(());
+            }
+            Ok(None) => break Err(MarketError::Disconnected),
+            Err(error) => break Err(error),
+            _ => None,
+        };
+        if let Some(e) = action
+            && send(e).await.is_err()
+        {
+            break Ok(());
+        }
+    };
+    let cancelled = line.cancel().await;
+    let _ = send(if denied {
+        LineEvent::Denied
+    } else {
+        LineEvent::Closed
+    })
+    .await;
+    cancelled.and(result).map(|()| release)
+}
+struct Active {
+    contract: RadarContract,
+    cancel: oneshot::Sender<()>,
+    task: JoinHandle<Result<Release>>,
+}
+impl Active {
+    async fn close(self) -> Result<Release> {
+        let _ = self.cancel.send(());
+        self.task.await.map_err(|_| MarketError::Transport)?
+    }
+}
+async fn history(market: &PaperMarket, target: &RadarContract, now: Clock) -> Result<Minutes> {
+    let rows = market
+        .radar_minutes(target, now.utc - chrono::Duration::seconds(2))
+        .await?;
+    let mut out = Minutes::new();
+    for item in rows {
+        let stamp = i64::try_from(item.close_ts.get()).map_err(|_| MarketError::Transport)?;
+        let t = option_market_time(DateTime::from_timestamp_nanos(stamp))?;
+        let end = (t.num_seconds_from_midnight() / 60) as u16;
+        if t.date() != now.day || end <= 570 || end > now.settled() {
+            continue;
+        }
+        let b = item.data;
+        let bar = Bar::parse(
+            b.open.as_str(),
+            b.high.as_str(),
+            b.low.as_str(),
+            b.close.as_str(),
+            b.volume.as_str(),
+        )
+        .ok_or(MarketError::Transport)?;
+        if out.insert(end, bar).is_some_and(|v| v != bar) {
+            return Err(MarketError::Transport);
+        }
+    }
+    Ok(out)
+}
+type Page = (String, bool, Result<Minutes>);
+
+/// The daily cap counts distinct symbols, including failed attempts. A lost
+/// session or throttling leaves the name retryable after the cooldown.
+#[derive(Default)]
+struct Backfill {
+    // Finite intraday requests outlive any one socket and its L1 handles.
+    requested: HashMap<String, Instant>,
+    started: BTreeMap<String, (u8, Instant)>,
+    finished: BTreeSet<String>,
+}
+impl Backfill {
+    fn due(&self, symbol: &str, now: Instant) -> bool {
+        !self.finished.contains(symbol)
+            && self
+                .requested
+                .get(symbol)
+                .is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(60))
+    }
+    fn take(&mut self, candidates: &[String], cap: usize, now: Instant) -> Option<String> {
+        let retry = self
+            .started
+            .iter()
+            .find(|(s, (tries, at))| {
+                !self.finished.contains(*s)
+                    && *tries < 3
+                    && now.duration_since(*at) >= Duration::from_secs(60)
+                    && candidates.contains(s)
+            })
+            .map(|(s, _)| s.clone());
+        let symbol = retry.or_else(|| {
+            if self.started.len() >= cap {
+                return None;
+            }
+            candidates
+                .iter()
+                .find(|s| !self.started.contains_key(*s) && !self.finished.contains(*s))
+                .cloned()
+        })?;
+        let (tries, at) = self.started.entry(symbol.clone()).or_insert((0, now));
+        *at = now;
+        *tries += 1;
+        Some(symbol)
+    }
+    fn received(&mut self, s: &str, result: &Result<Minutes>, close: u16) {
+        // A partial or empty response may be retried after cooldown. If it
+        // fills the remaining holes the owner removes it from the next plan.
+        if result
+            .as_ref()
+            .is_ok_and(|bars| finance_collector::radar::bars::session_bar(bars, close).is_none())
+        {
+            return;
+        }
+        self.complete(s, result);
+    }
+    fn complete(&mut self, s: &str, result: &Result<Minutes>) {
+        if matches!(
+            result,
+            Ok(_)
+                | Err(MarketError::UnconfirmedContract
+                    | MarketError::NotEntitled
+                    | MarketError::InvalidRequest)
+        ) {
+            self.finished.insert(s.to_string());
+        }
+    }
+}
+async fn session(
+    market: Arc<PaperMarket>,
+    cfg: &Config,
+    tx: &Sender,
+    plans: &mut watch::Receiver<Targets>,
+    stop: &mut watch::Receiver<bool>,
+    attempted: &mut Backfill,
+) -> Result<()> {
+    let options = cfg.ib.as_ref().unwrap();
+    let day = plans.borrow().day;
+    let mut lines = BTreeMap::<String, Active>::new();
+    let mut pages = JoinSet::<Page>::new();
+    let mut confirming = JoinSet::<(String, Result<RadarContract>)>::new();
+    let mut blocked = HashMap::<String, Instant>::new();
+
+    let mut pace = interval(Duration::from_millis(200));
+    let mut page_at = Instant::now();
+    let mut resume = Instant::now();
+    let notices = market.pacing_notices();
+    pace.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let outcome: Result<()> = async {
+        loop{
+            tokio::select!{
+                biased;
+                _=stop.changed()=>return Ok(()),
+                error=market.disconnected()=>return Err(error),
+                Some(done)=pages.join_next(),if !pages.is_empty()=>{
+                    let (symbol,backfill,result)=done.map_err(|_|MarketError::Transport)?;
+                    if backfill{
+                        attempted.received(&symbol,&result,super::session::close(day,cfg));
+                    } else if result.is_err() {
+                        attempted.complete(&symbol,&result);
+                    }
+                    if result.is_err() && attempted.finished.contains(&symbol) {
+                        let _=tx.send(Event::StopBackfill(day,symbol.clone())).await;
+                    }
+                    if let Err(e)=&result{
+                        if fatal(e)||matches!(e,MarketError::Disconnected){return result.map(|_|())}
+                        if matches!(e,MarketError::Pacing){page_at=Instant::now()+Duration::from_secs(60);}
+                    }
+                    let _=tx.send(Event::Bars{day,symbol,backfill,bars:result.ok()}).await;
+                    continue
+                }
+                _=pace.tick()=>{}
+            }
+            let plan=plans.borrow_and_update().clone();
+            if *stop.borrow()||tx.is_closed()||!plan.run||plan.day!=day{return Ok(())}
+            // Wait for the previous request to be cancelled before reusing a slot.
+            if let Some(s)=lines.iter().find(|(s,l)| !plan.lines.contains(*s)||l.task.is_finished()).map(|(s,_)|s.clone()){
+                let active=lines.remove(&s).unwrap();
+                if active.task.is_finished(){blocked.insert(s,Instant::now());}
+                match active.close().await?{
+                    Release::Limit=>{
+                        let _=tx.send(Event::Limit(day,lines.len())).await;
+                        resume=Instant::now()+Duration::from_secs(2);
+                    }
+                    Release::Paced=>resume=Instant::now()+Duration::from_secs(60),
+                    Release::Closed=>{}
+                }
+                continue
+            }
+            if Instant::now()<resume||notices.borrow().is_some_and(|t|t.elapsed()<Duration::from_secs(60)){continue}
+            blocked.retain(|_,t|t.elapsed()<Duration::from_secs(30));
+            if let Some(done)=confirming.try_join_next(){
+                let (s,result)=done.map_err(|_|MarketError::Transport)?;
+                if result.as_ref().is_err_and(fatal){return result.map(|_|())}
+                if plan.lines.contains(&s)&&lines.len()<plan.lines.len(){
+                    let admission=async{
+                        let target=result?;
+                        if lines.values().any(|v|v.contract.con_id()==target.con_id()){
+                            return Err(MarketError::UnconfirmedContract);
+                        }
+                        let subscription=market.radar_subscribe(&target).await?;
+                        let (cancel,rx)=oneshot::channel();
+                        let task=tokio::spawn(listen(subscription,day,s.clone(),tx.clone(),rx));
+                        Ok(Active{contract:target,cancel,task})
+                    }.await;
+                    match admission {
+                        Ok(active)=>{lines.insert(s.clone(),active);}
+                        Err(MarketError::NotEntitled|MarketError::UnconfirmedContract|MarketError::InvalidRequest|MarketError::Timeout)=>{
+                            blocked.insert(s.clone(),Instant::now());
+                            let _=tx.send(Event::Line(day,s,LineEvent::Denied)).await;
+                        }
+                        Err(e)=>return Err(e),
+                    }
+                }
+            }
+            // Contract metadata is independent of finite history. No failed
+            // lookup or backlog can starve already subscribed instruments.
+            if confirming.is_empty()&&let Some(s)=plan.lines.iter().find(|s|!lines.contains_key(*s)&&!blocked.contains_key(*s)){
+                if lines.len()>=cfg.budget.available(){return Err(MarketError::InvalidConfiguration)}
+                let peer=market.clone();
+                let venue=options.venues.get(s).cloned();
+                let symbol=s.clone();
+                confirming.spawn(async move{
+                    let result=peer.radar_contract(&symbol,venue.as_deref()).await;
+                    (symbol,result)
+                });
+            }
+            let now=Clock::at(Utc::now(),cfg);
+            if now.day!=day||now.settled()<=570||pages.len()>=3||Instant::now()<page_at{continue}
+            let at=Instant::now();
+            let due=lines.iter()
+                .filter(|(s,_)|!plan.history_stopped.contains(*s) && attempted.due(s,at))
+                .min_by_key(|(s,_)|attempted.requested.get(*s).copied());
+            let (name,target,backfill)=if let Some((s,active))=due{
+                attempted.requested.insert(s.clone(),at);
+                (s.clone(),Some(active.contract.clone()),false)
+            }else if let Some(s)=attempted.take(&plan.backfill,options.backfill,Instant::now()){
+                let (reply,rx)=oneshot::channel();
+                if tx.send(Event::ReserveBackfill(day,s.clone(),reply)).await.is_err(){return Ok(())}
+                if !rx.await.unwrap_or(false){continue}
+                (s,None,true)
+            }else{continue};
+            page_at=Instant::now()+Duration::from_millis(400);
+            let peer=market.clone();
+            let venue=options.venues.get(&name).cloned();
+            pages.spawn(async move{
+                let result=async{
+                    let contract=match target{Some(v)=>v,None=>peer.radar_contract(&name,venue.as_deref()).await?};
+                    history(&peer,&contract,now).await
+                }.await;
+                (name,backfill,result)
+            });
+        }
+    }.await;
+    confirming.shutdown().await;
+    pages.shutdown().await;
+    let mut failed = None;
+    for (_, active) in lines {
+        if let Err(e) = active.close().await {
+            failed = Some(e);
+        }
+    }
+    outcome.and(failed.map_or(Ok(()), Err))
+}
+
+pub(super) async fn run(
+    manager: ConnectionManager<IbTransport>,
+    cfg: Arc<Config>,
+    tx: Sender,
+    mut plans: watch::Receiver<Targets>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let (notices, _) = watch::channel(None);
+    let mut attempted = Backfill::default();
+    let mut day = NaiveDate::default();
+    loop {
+        if *stop.borrow() || tx.is_closed() {
+            return;
+        }
+        if !plans.borrow().run {
+            let _ = tx.send(Event::Broker(FeedState::Paused)).await;
+            tokio::select! {
+                _=stop.changed()=>return,
+                result=plans.changed()=>if result.is_err(){return},
+            }
+            continue;
+        }
+        if day != plans.borrow().day {
+            day = plans.borrow().day;
+            attempted = Backfill::default();
+        }
+        let _ = tx.send(Event::Broker(FeedState::Connecting)).await;
+        let result = match manager.open_market_with_pacing(&notices).await {
+            Err(e) => Err(e),
+            Ok(m) => {
+                let peer = Arc::new(m);
+                let _ = tx.send(Event::Broker(FeedState::Connected)).await;
+                let r = session(
+                    peer.clone(),
+                    &cfg,
+                    &tx,
+                    &mut plans,
+                    &mut stop,
+                    &mut attempted,
+                )
+                .await;
+                let closed = peer.close_read_only().await;
+                if closed.as_ref().is_err_and(fatal) {
+                    closed
+                } else {
+                    r.and(closed)
+                }
+            }
+        };
+        if *stop.borrow() || tx.is_closed() {
+            return;
+        }
+        if let Err(error) = result {
+            if fatal(&error) {
+                let _ = tx.send(Event::Broker(FeedState::Refused)).await;
+                return;
+            }
+            let _ = tx.send(Event::Broker(FeedState::Offline)).await;
+            let wait = if matches!(error, MarketError::Pacing | MarketError::HandshakeFailed)
+                || notices
+                    .borrow()
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+            {
+                60
+            } else {
+                15
+            };
+            tokio::select! {_=stop.changed()=>return,_=sleep(Duration::from_secs(wait))=>{}}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reconnect_keeps_each_contracts_minute_cooldown() {
+        let mut jobs = Backfill::default();
+        let now = Instant::now();
+        jobs.requested.insert("ALPHA".into(), now);
+        assert!(!jobs.due("ALPHA", now + Duration::from_secs(17)));
+        assert!(jobs.due("BETA", now + Duration::from_secs(17)));
+        assert!(jobs.due("ALPHA", now + Duration::from_secs(60)));
+        jobs.complete("ALPHA", &Err(MarketError::NotEntitled));
+        assert!(!jobs.due("ALPHA", now + Duration::from_secs(120)));
+    }
+
+    #[test]
+    fn index_has_the_full_opening_grace_period() {
+        assert!(!silent_timeout(570 * 60 + 1));
+        assert!(!silent_timeout(573 * 60 - 1));
+        assert!(silent_timeout(573 * 60));
+    }
+    #[test]
+    fn incomplete_pages_retry_only_while_missing_from_the_merged_session() {
+        let mut jobs = Backfill::default();
+        let names = ["PART".to_owned()];
+        let now = Instant::now();
+        for attempt in 0..3 {
+            let at = now + Duration::from_secs(61 * attempt);
+            assert_eq!(jobs.take(&[], 1, at), None);
+            assert_eq!(jobs.take(&names, 1, at).as_deref(), Some("PART"));
+            jobs.received("PART", &Ok(Minutes::new()), 960);
+        }
+        assert_eq!(jobs.take(&names, 1, now + Duration::from_secs(240)), None);
+    }
+    #[test]
+    fn retries_are_bounded_and_count_distinct_names() {
+        let mut jobs = Backfill::default();
+        let names = ["A".into(), "B".into()];
+        let now = Instant::now();
+        assert_eq!(jobs.take(&names, 1, now).as_deref(), Some("A"));
+        jobs.complete("A", &Err(MarketError::Pacing));
+        assert_eq!(jobs.take(&names, 1, now), None);
+        assert_eq!(
+            jobs.take(&names, 1, now + Duration::from_secs(61))
+                .as_deref(),
+            Some("A")
+        );
+        jobs.complete("A", &Ok(Minutes::new()));
+        assert_eq!(jobs.take(&names, 1, now + Duration::from_secs(122)), None);
+    }
+}

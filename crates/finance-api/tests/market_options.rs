@@ -230,6 +230,25 @@ impl Default for ReplayLines {
 }
 
 impl OptionLineSource for ReplayLines {
+    fn live_exposure(
+        &self,
+        id: &finance_market_protocol::InstrumentId,
+    ) -> Option<OptionChainSnapshot> {
+        (id.as_str() == "SYNTH.XNAS").then(|| {
+            serde_json::from_value(json!({
+                "underlying_id": "SYNTH.XNAS", "as_of": AS_OF, "session_date": "2025-03-07",
+                "spot": {"value": "617.43", "observed_at": AS_OF}, "universe_complete": true,
+                "contracts": [{
+                    "instrument_id": "SYNTH-1.OPRA", "right": "call", "expiry": "2025-03-07",
+                    "strike": "620", "multiplier": "100",
+                    "open_interest": {"value": "4567", "observed_at": AS_OF, "business_date": null},
+                    "gamma": {"value": "0.012345678901234567", "observed_at": AS_OF}
+                }]
+            }))
+            .unwrap()
+        })
+    }
+
     fn option_chain(&self) -> (DateTime<Utc>, bool, Vec<ConfirmedContract>) {
         let contracts = [
             (29, 8, "2025-03-14"),
@@ -923,10 +942,64 @@ async fn historical_chain_retains_f12_outcomes_and_exact_nanosecond_and_decimal_
 }
 
 #[tokio::test]
+async fn interest_reads_are_private_bounded_and_do_not_allocate_lines_or_files() {
+    let root = tempfile::tempdir().unwrap();
+    let scheduler = LineScheduler::new(BudgetConfig::default(), Vec::new()).unwrap();
+    let app = app(
+        root.path(),
+        MarketReadSources {
+            option_lines: Some(licensed::<Arc<dyn OptionLineSource>>(Arc::new(
+                scheduler.handle(),
+            ))),
+            ..Default::default()
+        },
+    );
+    let path = "/api/v1/options/open-interest";
+    let body = get(&app, path, StatusCode::OK).await;
+    assert_private_access(&body, "opra");
+    let window = &body["window"];
+    assert_eq!(window["expiry"], window["market_date"]);
+    assert_eq!(window["current"]["session_date"], window["expiry"]);
+    assert_eq!(window["current"]["points"], json!([]));
+    assert!(window["previous"].is_null());
+    assert!(window["latest_change"].is_null());
+    let selection = get(&app, &format!("{path}?underlying_con_id=8&expiry=2025-03-10&session_date=2025-03-07&compare_date=2025-03-06"), StatusCode::OK).await;
+    assert_eq!(selection["window"]["underlying_con_id"], 8);
+    assert_eq!(
+        selection["window"]["previous"]["session_date"],
+        "2025-03-06"
+    );
+    assert_eq!(selection["window"]["current"]["session_date"], "2025-03-07");
+    assert_eq!(selection["window"]["expiry"], "2025-03-10");
+    for query in [
+        "unknown=0",
+        "underlying_con_id=0",
+        "underlying_con_id=1&symbol=SYNTH",
+        "symbol=BAD%20SYMBOL",
+        "expiry=2025-02-30",
+        "session_date=9999-01-01",
+        "expiry=2025-03-07&session_date=2025-03-10",
+        "session_date=2025-03-07&compare_date=2025-03-07",
+        "session_date=2025-03-07&compare_date=2025-03-10",
+        "expiry=2025-03-07&expiry=2025-03-08",
+    ] {
+        let body = get(&app, &format!("{path}?{query}"), StatusCode::BAD_REQUEST).await;
+        assert_eq!(body["error"]["code"], "market_read_query_invalid");
+    }
+    let status = scheduler.handle().status();
+    assert_eq!(
+        status.stock_lines + status.hot_lines + status.rotation_lines,
+        0
+    );
+    assert!(fs::read_dir(root.path()).unwrap().next().is_none());
+}
+
+#[tokio::test]
 async fn standalone_options_requires_licensed_owner_and_exposes_only_read_routes() {
     let root = tempfile::tempdir().unwrap();
     let app = app(root.path(), MarketReadSources::default());
     for path in [
+        "/api/v1/options/open-interest?underlying_con_id=8",
         "/api/v1/options/chain?underlying_con_id=8",
         "/api/v1/market/subscriptions",
         "/api/v1/market/subscriptions/coverage?con_id=20&start=2025-03-07T16:00:00Z&end=2025-03-07T16:02:00Z",
@@ -961,6 +1034,7 @@ fn batch3_openapi_matches_routes_and_typed_schemas() {
             "SubscriptionCoverage",
         ),
         ("/api/v1/options/chain", "OptionChainPage"),
+        ("/api/v1/options/open-interest", "OptionInterestResponse"),
         ("/api/v1/options/exposure", "OptionExposureResponse"),
         ("/api/v1/options/history", "OptionHistoryPage"),
     ] {
@@ -1075,4 +1149,100 @@ fn batch3_openapi_exports_flip_variants_and_market_read_errors() {
     for key in ["code", "message"] {
         assert_eq!(schemas["ErrorDetail"]["properties"][key]["type"], "string");
     }
+}
+
+#[tokio::test]
+async fn live_exposure_labels_model_precision_without_rounding_observed_spot_or_interest() {
+    let root = tempfile::tempdir().unwrap();
+    let app = app(
+        root.path(),
+        MarketReadSources {
+            option_lines: Some(licensed::<Arc<dyn OptionLineSource>>(Arc::new(
+                ReplayLines::default(),
+            ))),
+            ..Default::default()
+        },
+    );
+    let path = "/api/v1/options/exposure?underlying_id=SYNTH.XNAS";
+    let body = get(&app, path, StatusCode::OK).await;
+    assert_private_access(&body, "opra");
+    let report = &body["report"];
+    assert_eq!(report["model_version"], "gex-v1-ibkr-model-gamma-10dp");
+    assert_eq!(report["spot"]["value"], "617.43");
+    assert_eq!(
+        report["zero_dte"]["coverage"]["total_open_interest"],
+        "4567"
+    );
+    assert_eq!(
+        report["zero_dte"]["totals"]["absolute"],
+        "21494207.81648048486787"
+    );
+    get(
+        &app,
+        &format!("{path}&as_of={AS_OF}"),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    get(
+        &app,
+        "/api/v1/options/exposure?underlying_id=OTHER.XNAS",
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+}
+
+#[test]
+fn managed_radar_preflight_is_private_read_only_and_works_during_handoff() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let radar = root.join("market-radar");
+    let path = root.join("private.yaml");
+    let local = "local: {source: local, product: ohlcv, license: fixture, display_live: true, record_local: true, derive_non_display: true, backup_personal_drive: false}";
+    fs::write(&path, local).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let preflight = || {
+        Command::new(env!("CARGO_BIN_EXE_finance-api"))
+            .arg("check-market-radar")
+            .env_clear()
+            .env("FERTILE_MARKET_SOURCE", "replay")
+            .env("FERTILE_DATA_ROOT", &root)
+            .env("FINANCE_MARKET_RADAR_FILE", &path)
+            .env(
+                "FINANCE_CONFIG_DIR",
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config"),
+            )
+            .output()
+            .unwrap()
+    };
+    let result = preflight();
+    assert!(result.status.success(), "{:?}", result.stderr);
+    assert!(result.stdout.is_empty());
+    assert!(!radar.exists());
+    fs::create_dir(&radar).unwrap();
+    fs::set_permissions(&radar, fs::Permissions::from_mode(0o750)).unwrap();
+    assert!(!preflight().status.success());
+    assert_eq!(
+        fs::metadata(&radar).unwrap().permissions().mode() & 0o777,
+        0o750
+    );
+    fs::set_permissions(&radar, fs::Permissions::from_mode(0o700)).unwrap();
+    let incumbent = fs::File::open(&radar).unwrap();
+    incumbent.try_lock().unwrap();
+    assert!(preflight().status.success());
+    assert_eq!(fs::read_dir(&radar).unwrap().count(), 0);
+    fs::write(&path, "unknown: PRIVATE_FIXTURE_VALUE").unwrap();
+    let rejected = preflight();
+    assert!(!rejected.status.success());
+    assert!(!String::from_utf8_lossy(&rejected.stderr).contains("PRIVATE_FIXTURE_VALUE"));
+    fs::write(&path, "{}").unwrap();
+    assert!(!preflight().status.success());
+    fs::write(&path, local).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!preflight().status.success());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    drop(incumbent);
+    fs::remove_dir(&radar).unwrap();
+    symlink(&root, &radar).unwrap();
+    assert!(!preflight().status.success());
 }

@@ -1,0 +1,278 @@
+//! Opt-in, private, read-only market radar.
+pub(crate) mod alerts;
+mod config;
+mod ib;
+pub(crate) mod interest;
+mod model;
+mod review;
+mod session;
+mod state;
+mod store;
+mod theta;
+pub use config::Config;
+pub(crate) use model::RadarScope;
+
+use crate::{
+    ApiError, ErrorBody,
+    market_options::{MarketReadSources, ReadSources, invalid, parse, unavailable},
+};
+use axum::{
+    Extension, Json,
+    extract::{Query, rejection::QueryRejection},
+};
+use chrono::Utc;
+use finance_collector::radar::valid_root;
+use finance_ib::{ConnectionManager, IbConfig, IbTransport};
+use model::*;
+use session::Clock;
+use state::State;
+use std::{error::Error, path::PathBuf, sync::Arc, time::Duration};
+use store::{Archive, Journal};
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    time::{sleep, timeout},
+};
+
+pub struct Handle {
+    config: Arc<Config>,
+    interest: interest::Interest,
+    alerts: Option<Arc<std::sync::Mutex<Journal>>>,
+    tx: Sender,
+}
+pub struct Owner {
+    lease: std::fs::File,
+    root: PathBuf,
+    cfg: Arc<Config>,
+    manager: Option<ConnectionManager<IbTransport>>,
+    tx: Sender,
+    rx: mpsc::Receiver<Event>,
+    journal: Journal,
+}
+impl Owner {
+    fn manager(
+        cfg: &Config,
+        load: impl FnOnce() -> finance_ib::Result<IbConfig>,
+    ) -> Result<Option<ConnectionManager<IbTransport>>, Box<dyn Error>> {
+        cfg.validate()?;
+        if let Some(b) = &cfg.ib {
+            let mut settings = load()?;
+            if [
+                settings.probe_client_id,
+                settings.collector_client_id,
+                settings.trader_client_id,
+            ]
+            .contains(&b.client_id)
+            {
+                return Err("radar requires a dedicated IB client ID".into());
+            }
+            settings.probe_client_id = b.client_id;
+            Ok(Some(ConnectionManager::new(settings, IbTransport)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Validate the production settings with no writer lock, database, socket
+    /// or market subscription. Safe while the incumbent owns the directory.
+    pub fn check(
+        cfg: &Config,
+        root: &std::path::Path,
+        load: impl FnOnce() -> finance_ib::Result<IbConfig>,
+    ) -> Result<(), Box<dyn Error>> {
+        Self::manager(cfg, load)?;
+        if !root.is_dir() {
+            return Err("market radar data root unavailable".into());
+        }
+        crate::read_store::private_directory(root, std::path::Path::new("market-radar"), false)?;
+        Ok(())
+    }
+
+    pub fn attach(
+        sources: &mut MarketReadSources,
+        config: Option<Config>,
+        root: PathBuf,
+        load: impl FnOnce() -> finance_ib::Result<IbConfig>,
+    ) -> Result<Option<Self>, Box<dyn Error>> {
+        let Some(cfg) = config else { return Ok(None) };
+        if cfg.ib.is_some() && sources.option_lines.is_some() {
+            return Err("competing IB market owners".into());
+        }
+        let manager = Self::manager(&cfg, load)?;
+        // Different grants use separate journals but the Terminal connection
+        // and IB line budget still belong to a single owner per installation.
+        let lease = crate::read_store::lock_directory(&root, std::path::Path::new("market-radar"))
+            .map_err(|_| "market radar requires an available, user-owned 0700 directory and a single writer")?;
+        let journal = Journal::open(&root, &cfg)?;
+        let (tx, rx) = mpsc::channel(1024);
+        sources.radar = Some(Handle {
+            tx: tx.clone(),
+            config: Arc::new(cfg.clone()),
+            interest: Default::default(),
+            alerts: cfg
+                .theta
+                .as_ref()
+                .map(|_| Journal::reader(&root, &cfg))
+                .transpose()?
+                .map(|reader| Arc::new(std::sync::Mutex::new(reader))),
+        });
+        Ok(Some(Self {
+            lease,
+            root,
+            cfg: Arc::new(cfg),
+            manager,
+            tx,
+            rx,
+            journal,
+        }))
+    }
+    pub async fn run(self, mut stop: watch::Receiver<bool>) {
+        let Self {
+            lease: _lease,
+            root,
+            cfg,
+            manager,
+            tx,
+            mut rx,
+            journal,
+        } = self;
+        let (targets, plans) = watch::channel(Targets::default());
+        let (zero, expiring) = watch::channel(Arc::default());
+        let config = cfg.clone();
+        let mut worker = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let now = Clock::at(Utc::now(), &config);
+            let mut state = State::new(now, config.clone(), journal, targets, zero)?;
+            while let Some(event) = rx.blocking_recv() {
+                let now = Clock::at(Utc::now(), &config);
+                if now.day != state.day {
+                    state = state.roll(now)?;
+                }
+                let stop = matches!(event, Event::Stop);
+                state.handle(now, event)?;
+                if stop {
+                    break;
+                }
+            }
+            state.flush()
+        });
+        let (done, shutdown) = watch::channel(false);
+        let broker = manager
+            .map(|m| tokio::spawn(ib::run(m, cfg.clone(), tx.clone(), plans, shutdown.clone())));
+        let stream = cfg
+            .theta
+            .as_ref()
+            .map(|_| tokio::spawn(theta::stream(cfg.clone(), tx.clone(), expiring, shutdown)));
+        let dates = cfg
+            .theta
+            .as_ref()
+            .map(|_| tokio::spawn(theta::expirations(cfg.clone(), tx.clone())));
+        let held = cfg
+            .ib
+            .as_ref()
+            .filter(|b| b.protect_positions)
+            .map(|_| tokio::spawn(protected_symbols(root.clone(), cfg.clone(), tx.clone())));
+        let archives = cfg
+            .local
+            .as_ref()
+            .map(|_| tokio::spawn(load_archive(root, cfg.clone(), tx.clone())));
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let failed = loop {
+            tokio::select! {
+                _=&mut worker=>break true,
+                _=stop.changed()=>break false,
+                _=tick.tick()=>{let _=tx.try_send(Event::Tick);}
+            }
+        };
+        done.send_replace(true);
+        for task in [dates, archives, held].into_iter().flatten() {
+            task.abort();
+        }
+        for task in [stream, broker].into_iter().flatten() {
+            let _ = task.await;
+        }
+        if !failed {
+            let _ = tx.send(Event::Stop).await;
+            if matches!(worker.await, Ok(Ok(()))) {
+                return;
+            }
+        }
+        eprintln!("Market radar stopped: local projection unavailable");
+    }
+}
+
+async fn load_archive(root: PathBuf, cfg: Arc<Config>, tx: Sender) {
+    let mut last = None;
+    loop {
+        let now = Clock::at(Utc::now(), &cfg);
+        let key = (
+            now.day,
+            if now.minute() < 570 || now.after() {
+                now.minute() / 15
+            } else {
+                38
+            },
+            now.after(),
+        );
+        if last != Some(key) {
+            let dir = root.clone();
+            let archive = tokio::task::spawn_blocking(move || Archive::load(&dir, now))
+                .await
+                .ok()
+                .and_then(Result::ok);
+            if archive.is_some() {
+                last = Some(key);
+            }
+            if tx.send(Event::Archive(now.day, archive)).await.is_err() {
+                return;
+            }
+        }
+        sleep(Duration::from_secs(30)).await;
+    }
+}
+#[utoipa::path(
+    get,path="/api/v1/market/radar",params(RadarQuery),
+    responses((status=200,body=RadarResponse),(status=400,body=ErrorBody),(status=503,body=ErrorBody))
+)]
+pub(crate) async fn market_radar(
+    Extension(sources): ReadSources,
+    query: Result<Query<RadarQuery>, QueryRejection>,
+) -> Result<Json<RadarResponse>, ApiError> {
+    let q = parse(query)?;
+    if q.symbol.as_ref().is_some_and(|s| !valid_root(s))
+        || q.offset.unwrap_or(0) > 100000
+        || !(1..=100).contains(&q.limit.unwrap_or(50))
+    {
+        return Err(invalid());
+    }
+    let handle = sources.radar.as_ref().ok_or_else(unavailable)?;
+    let (reply, rx) = oneshot::channel();
+    handle
+        .tx
+        .try_send(Event::Read(q, reply))
+        .map_err(|_| unavailable())?;
+    let result = timeout(Duration::from_secs(4), rx)
+        .await
+        .map_err(|_| unavailable())?
+        .map_err(|_| unavailable())?;
+    Ok(Json(result))
+}
+
+#[cfg(test)]
+mod tests;
+
+// The verified IB transport permits market data only. Accept roots, never
+// sensitive position records, from a user-maintained local list.
+async fn protected_symbols(root: PathBuf, cfg: Arc<Config>, tx: Sender) {
+    loop {
+        let now = Clock::at(Utc::now(), &cfg);
+        let dir = root.clone();
+        let roots = tokio::task::spawn_blocking(move || store::protected(&dir))
+            .await
+            .ok()
+            .and_then(Result::ok);
+        if tx.send(Event::Held(now.day, roots)).await.is_err() {
+            break;
+        }
+        sleep(Duration::from_secs(30)).await;
+    }
+}

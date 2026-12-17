@@ -1,9 +1,4 @@
-use std::{
-    collections::{HashMap, HashSet},
-    error::Error,
-    fmt,
-    time::Duration,
-};
+use std::{collections::HashMap, error::Error, fmt, time::Duration};
 
 use chrono::NaiveDate;
 use finance_ib::market::{ConfirmedContract, ContractKind, ContractQuery};
@@ -132,43 +127,66 @@ pub fn watchlist() -> Vec<ContractQuery> {
     .collect()
 }
 
-/// Rank eligible contracts for a sweep. The scheduler tracks turns across priority changes.
-pub(super) fn rank_options(
+/// Sort known distances before unknown ones without cloning contract metadata.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct OptionRank {
+    unfocused: bool,
+    later_expiry: bool,
+    unwatched: bool,
+    expiry: NaiveDate,
+    distance: (u128, u128),
+    con_id: i32,
+}
+
+pub(super) fn option_rank(
+    contract: &ConfirmedContract,
+    focus: Option<i32>,
+    watched: &std::collections::HashSet<i32>,
+    spots: &HashMap<i32, DecimalText>,
+    today: NaiveDate,
+) -> Option<OptionRank> {
+    let ContractKind::Option(option) = &contract.kind else {
+        return None;
+    };
+    let strike = option.strike.value();
+    if option.expiry < today || strike <= Decimal::ZERO {
+        return None;
+    }
+    let distance = spots
+        .get(&option.underlying_con_id)
+        .map(DecimalText::value)
+        .filter(|spot| *spot > Decimal::ZERO)
+        .map(|spot| exact_distance(strike, spot));
+    Some(OptionRank {
+        unfocused: focus != Some(option.underlying_con_id),
+        later_expiry: option.expiry != today,
+        unwatched: !watched.contains(&option.underlying_con_id),
+        expiry: option.expiry,
+        distance: distance.unwrap_or((u128::MAX, u128::MAX)),
+        con_id: contract.con_id,
+    })
+}
+
+#[cfg(test)]
+fn rank_options(
     options: impl IntoIterator<Item = ConfirmedContract>,
     focus: Option<i32>,
     spots: &HashMap<i32, DecimalText>,
     today: NaiveDate,
 ) -> Vec<ConfirmedContract> {
+    let watched = std::collections::HashSet::new();
     let mut ranked: Vec<_> = options
         .into_iter()
         .filter_map(|contract| {
-            let ContractKind::Option(option) = &contract.kind else {
-                return None;
-            };
-            let strike = option.strike.value();
-            if option.expiry < today || strike <= Decimal::ZERO {
-                return None;
-            }
-            let distance = spots
-                .get(&option.underlying_con_id)
-                .map(DecimalText::value)
-                .filter(|spot| *spot > Decimal::ZERO)
-                .map(|spot| exact_distance(strike, spot));
-            let rank = (
-                focus != Some(option.underlying_con_id),
-                option.expiry,
-                distance.is_none(),
-                distance,
-                contract.con_id,
-            );
+            let rank = option_rank(&contract, focus, &watched, spots, today)?;
             Some((rank, contract))
         })
         .collect();
     ranked.sort_unstable_by_key(|(rank, _)| *rank);
-    let mut seen = HashSet::new();
+    let mut seen = std::collections::HashSet::new();
     ranked
         .into_iter()
-        .filter_map(|(_, contract)| seen.insert(contract.con_id).then_some(contract))
+        .filter_map(|(_, row)| seen.insert(row.con_id).then_some(row))
         .collect()
 }
 
@@ -298,6 +316,28 @@ mod tests {
             .map(|contract| contract.con_id)
             .collect::<Vec<_>>();
         assert_eq!(ids, [9, 7, 8, 2, 3, 5]);
+    }
+
+    #[test]
+    fn first_zero_dte_visit_precedes_far_dated_watchlist_after_explicit_focus() {
+        let today = NaiveDate::from_ymd_opt(2031, 1, 1).unwrap();
+        let tomorrow = today.succ_opt().unwrap();
+        let watched = std::collections::HashSet::from([1]);
+        let spots = HashMap::new();
+        let rank = |stock, day| {
+            option_rank(
+                &option(stock, stock, day, "110"),
+                Some(3),
+                &watched,
+                &spots,
+                today,
+            )
+            .unwrap()
+        };
+        assert!(rank(3, tomorrow) < rank(1, today));
+        assert!(rank(1, today) < rank(2, today));
+        assert!(rank(2, today) < rank(1, tomorrow));
+        assert!(rank(1, tomorrow) < rank(2, tomorrow));
     }
 
     #[test]

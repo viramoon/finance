@@ -32,14 +32,20 @@ with patch.object(sys, "path", [str(REPO), *sys.path]):
 
 def png():
     def chunk(kind, data):
-        return (struct.pack(">I", len(data)) + kind + data
-                + struct.pack(">I", zlib.crc32(kind + data)))
+        return (
+            struct.pack(">I", len(data))
+            + kind
+            + data
+            + struct.pack(">I", zlib.crc32(kind + data))
+        )
 
-    return (b"\x89PNG\r\n\x1a\n"
-            + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
-            + chunk(b"tEXt", b"Comment\0" + MARKER)
-            + chunk(b"IDAT", zlib.compress(b"\0\0\0\0"))
-            + chunk(b"IEND", b""))
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+        + chunk(b"tEXt", b"Comment\0" + MARKER)
+        + chunk(b"IDAT", zlib.compress(b"\0\0\0\0"))
+        + chunk(b"IEND", b"")
+    )
 
 
 def forbidden_examples():
@@ -52,14 +58,31 @@ def forbidden_examples():
         entry.size = len(MARKER)
         handle.addfile(entry, io.BytesIO(MARKER))
     return (
-        ("missing.csv", b"symbol,price\nDEMO,12.34\n" + MARKER, b"fixture-source-required"),
-        ("table.md", b"time,price,volume\n2025-01-01,1.00,2\n2025-01-02,2.00,3\n" + MARKER,
-         b"fixture-source-required"),
-        ("renamed-quotes.txt", b"symbol,venue,event_time,bid,ask,bid_size,ask_size\n"
-         b"DEMO,SIM,2025-01-01T00:00:00Z,11.00,11.25,2,3\n"
-         + MARKER + b",SIM,2025-01-01T00:00:01Z,11.25,11.50,2,3\n", b"fixture-source-required"),
-        ("quotes.txt", b'{"bars":[{"open":"1","high":"2","low":"1","close":"2"}],"note":"'
-         + MARKER + b'"}', b"fixture-source-required"),
+        (
+            "missing.csv",
+            b"symbol,price\nDEMO,12.34\n" + MARKER,
+            b"fixture-source-required",
+        ),
+        (
+            "table.md",
+            b"time,price,volume\n2025-01-01,1.00,2\n2025-01-02,2.00,3\n" + MARKER,
+            b"fixture-source-required",
+        ),
+        (
+            "renamed-quotes.txt",
+            b"symbol,venue,event_time,bid,ask,bid_size,ask_size\n"
+            b"DEMO,SIM,2025-01-01T00:00:00Z,11.00,11.25,2,3\n"
+            + MARKER
+            + b",SIM,2025-01-01T00:00:01Z,11.25,11.50,2,3\n",
+            b"fixture-source-required",
+        ),
+        (
+            "quotes.txt",
+            b'{"bars":[{"open":"1","high":"2","low":"1","close":"2"}],"note":"'
+            + MARKER
+            + b'"}',
+            b"fixture-source-required",
+        ),
         ("looks-like-csv.csv", b"PAR1" + MARKER + b"PAR1", b"blocked-magic"),
         ("renamed-parquet.txt", b"PAR1" + MARKER + b"PAR1", b"blocked-magic"),
         ("renamed-zip.txt", archive.getvalue(), b"blocked-magic"),
@@ -68,8 +91,16 @@ def forbidden_examples():
         ("renamed-screenshot.txt", png(), b"blocked-magic"),
         ("renamed-db.txt", b"SQLite format 3\0" + MARKER, b"blocked-magic"),
         ("renamed-dump.txt", b"PGDMP" + MARKER, b"blocked-magic"),
-        ("renamed-sql.txt", b"--\n-- PostgreSQL database dump\n--\n" + MARKER, b"blocked-magic"),
-        ("renamed-lfs.txt", b"version https://git-lfs.github.com/spec/v1\n" + MARKER, b"blocked-magic"),
+        (
+            "renamed-sql.txt",
+            b"--\n-- PostgreSQL database dump\n--\n" + MARKER,
+            b"blocked-magic",
+        ),
+        (
+            "renamed-lfs.txt",
+            b"version https://git-lfs.github.com/spec/v1\n" + MARKER,
+            b"blocked-magic",
+        ),
         ("archive.ZIP", MARKER, b"blocked-extension"),
         ("nested/LoGs/hint.txt", MARKER, b"blocked-path"),
         ("payload.txt", b"\0" + MARKER, b"non-text"),
@@ -85,7 +116,11 @@ class FixtureGenerationTest(unittest.TestCase):
         script = "scripts/export-ib-review-sources.sh"
         _, tree = data_guard.staged_trees(cwd=REPO)
         sources = data_guard.load_sources(tree, required=True, cwd=REPO)
-        digests = {path: row["sha256"] for path, row in sources.items() if row["generator"] == script}
+        digests = {
+            path: row["sha256"]
+            for path, row in sources.items()
+            if row["generator"] == script
+        }
         self.assertEqual(len(digests), 3)
 
         with tempfile.TemporaryDirectory() as directory:
@@ -95,20 +130,36 @@ class FixtureGenerationTest(unittest.TestCase):
             for path in (script, SOURCES, *digests):
                 target = repo / path
                 target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(data_guard.blob(tree[path], cwd=REPO))
+                blob = data_guard.blob(tree[path], cwd=REPO)
+                if blob is None:
+                    self.fail("missing committed fixture")
+                target.write_bytes(blob)
             data_guard.git("add", "--", script, SOURCES, *digests, cwd=repo)
-            data_guard.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-                           "commit", "-qm", "Isolated review tree", cwd=repo)
+            data_guard.git(
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-qm",
+                "Isolated review tree",
+                cwd=repo,
+            )
             for path in digests:
                 (repo / path).write_bytes(b"uncommitted edit\n")
 
-            output = subprocess.check_output(["sh", repo / script], cwd=directory, env=data_guard.GIT_ENV)
+            output = subprocess.check_output(
+                ["sh", repo / script], cwd=directory, env=data_guard.GIT_ENV
+            )
             with tarfile.open(fileobj=io.BytesIO(output), mode="r:") as archive:
                 files = [member for member in archive if not member.isdir()]
                 self.assertCountEqual([member.name for member in files], digests)
                 for member in files:
                     self.assertTrue(member.isfile())
-                    digest = hashlib.sha256(archive.extractfile(member).read()).hexdigest()
+                    stream = archive.extractfile(member)
+                    if stream is None:
+                        self.fail("missing review archive payload")
+                    digest = hashlib.sha256(stream.read()).hexdigest()
                     self.assertEqual(digest, digests[member.name])
 
     def test_option_flow_review_export_from_an_isolated_commit(self):
@@ -116,25 +167,88 @@ class FixtureGenerationTest(unittest.TestCase):
         fixture = "crates/finance-collector/src/option_flow/observation/tests.rs"
         _, tree = data_guard.staged_trees(cwd=REPO)
         sources = data_guard.load_sources(tree, required=True, cwd=REPO)
-        self.assertEqual([path for path, row in sources.items() if row["generator"] == script], [fixture])
+        self.assertEqual(
+            [path for path, row in sources.items() if row["generator"] == script],
+            [fixture],
+        )
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory) / "checkout"
             data_guard.git("init", "-q", "--template=", repo)
             for path in (script, fixture):
                 target = repo / path
                 target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(data_guard.blob(tree[path], cwd=REPO))
+                blob = data_guard.blob(tree[path], cwd=REPO)
+                if blob is None:
+                    self.fail("missing committed fixture")
+                target.write_bytes(blob)
             data_guard.git("add", "--", script, fixture, cwd=repo)
-            data_guard.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-                           "commit", "-qm", "Isolated option flow source", cwd=repo)
+            data_guard.git(
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-qm",
+                "Isolated option flow source",
+                cwd=repo,
+            )
             (repo / fixture).write_bytes(b"uncommitted edit\n")
 
-            output = subprocess.check_output(["sh", repo / script], cwd=directory, env=data_guard.GIT_ENV)
+            output = subprocess.check_output(
+                ["sh", repo / script], cwd=directory, env=data_guard.GIT_ENV
+            )
             with tarfile.open(fileobj=io.BytesIO(output), mode="r:") as archive:
-                member, = (entry for entry in archive if not entry.isdir())
+                (member,) = (entry for entry in archive if not entry.isdir())
                 self.assertEqual(member.name, fixture)
                 self.assertTrue(member.isfile())
-                digest = hashlib.sha256(archive.extractfile(member).read()).hexdigest()
+                stream = archive.extractfile(member)
+                if stream is None:
+                    self.fail("missing option flow archive payload")
+                digest = hashlib.sha256(stream.read()).hexdigest()
+                self.assertEqual(digest, sources[fixture]["sha256"])
+
+    def test_interest_review_archive_only_exports_committed_synthetic_source(self):
+        script = "scripts/export-interest-review-sources.sh"
+        fixture = "crates/finance-collector/src/line_budget/interest/tests.rs"
+        _, tree = data_guard.staged_trees(cwd=REPO)
+        sources = data_guard.load_sources(tree, required=True, cwd=REPO)
+        self.assertEqual(
+            [path for path, row in sources.items() if row["generator"] == script],
+            [fixture],
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory) / "checkout"
+            data_guard.git("init", "-q", "--template=", repo)
+            for path in (script, fixture):
+                dest = repo / path
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                blob = data_guard.blob(tree[path], cwd=REPO)
+                if blob is None:
+                    self.fail("missing committed fixture")
+                dest.write_bytes(blob)
+            data_guard.git("add", "--", script, fixture, cwd=repo)
+            data_guard.git(
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-qm",
+                "Synthetic interest callbacks",
+                cwd=repo,
+            )
+            (repo / fixture).write_bytes(b"dirty tree")
+            output = subprocess.check_output(
+                ["sh", repo / script], cwd=directory, env=data_guard.GIT_ENV
+            )
+            with tarfile.open(fileobj=io.BytesIO(output), mode="r:") as archive:
+                files = [entry for entry in archive if not entry.isdir()]
+                self.assertEqual([item.name for item in files], [fixture])
+                self.assertTrue(files[0].isfile())
+                stream = archive.extractfile(files[0])
+                if stream is None:
+                    self.fail("missing interest archive payload")
+                digest = hashlib.sha256(stream.read()).hexdigest()
                 self.assertEqual(digest, sources[fixture]["sha256"])
 
     def fixture_file(self, root, name):
@@ -150,31 +264,56 @@ class FixtureGenerationTest(unittest.TestCase):
     def verify_fixtures(self, repo):
         _, tree = data_guard.staged_trees(cwd=repo)
         sources = data_guard.load_sources(tree, required=True, cwd=repo)
-        required = set(sources) | {info["generator"] for info in sources.values()} | {GENERATOR}
+        required = (
+            set(sources)
+            | {info["generator"] for info in sources.values()}
+            | {GENERATOR}
+        )
         for path in required:
             entry = tree.get(path)
-            self.assertTrue(entry is not None and entry.mode in data_guard.REGULAR_MODES,
-                            "fixture or generator must be a regular Git blob")
+            self.assertTrue(
+                entry is not None and entry.mode in data_guard.REGULAR_MODES,
+                "fixture or generator must be a regular Git blob",
+            )
 
         with tempfile.TemporaryDirectory() as directory:
             generator = Path(directory) / "generate_synthetic_fixtures.py"
-            generator.write_bytes(data_guard.blob(tree[GENERATOR], cwd=repo))
+            source = data_guard.blob(tree[GENERATOR], cwd=repo)
+            if source is None:
+                self.fail("missing committed generator")
+            generator.write_bytes(source)
             output = Path(directory) / "output"
-            subprocess.run([sys.executable, "-I", "-B", generator, output], cwd=directory,
-                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(
+                [sys.executable, "-I", "-B", generator, output],
+                cwd=directory,
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
             produced = {
-                path.relative_to(output).as_posix() for path in output.rglob("*")
+                path.relative_to(output).as_posix()
+                for path in output.rglob("*")
                 if path.is_symlink() or path.is_file()
             }
-            expected = {path for path, info in sources.items() if info["generator"] == GENERATOR}
-            self.assertTrue(produced == expected, "generated fixture inventory mismatch")
+            expected = {
+                path for path, info in sources.items() if info["generator"] == GENERATOR
+            }
+            self.assertTrue(
+                produced == expected, "generated fixture inventory mismatch"
+            )
             for path, info in sources.items():
                 original = data_guard.blob(tree[path], cwd=repo)
-                self.assertTrue(hashlib.sha256(original).hexdigest() == info["sha256"],
-                                "fixture digest mismatch")
+                if original is None:
+                    self.fail("missing committed fixture")
+                self.assertTrue(
+                    hashlib.sha256(original).hexdigest() == info["sha256"],
+                    "fixture digest mismatch",
+                )
                 if path in produced:
-                    self.assertTrue(original == self.fixture_file(output, path).read_bytes(),
-                                    "generated fixture bytes mismatch")
+                    self.assertTrue(
+                        original == self.fixture_file(output, path).read_bytes(),
+                        "generated fixture bytes mismatch",
+                    )
 
     def init_fixture_repo(self, repo):
         data_guard.git("init", "-q", "--template=", repo)
@@ -190,19 +329,33 @@ class FixtureGenerationTest(unittest.TestCase):
     def stage_manifest(self, repo, path, data=MARKER):
         manifest = repo / SOURCES
         manifest.parent.mkdir(parents=True, exist_ok=True)
-        manifest.write_text(json.dumps({"version": 1, "fixtures": {path: {
-            "sha256": hashlib.sha256(data).hexdigest(),
-            "generator": GENERATOR,
-            "seed": "fixed",
-            "source": "Synthetic fixture for the verifier regression.",
-        }}}), encoding="utf-8")
+        manifest.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "fixtures": {
+                        path: {
+                            "sha256": hashlib.sha256(data).hexdigest(),
+                            "generator": GENERATOR,
+                            "seed": "fixed",
+                            "source": "Synthetic fixture for the verifier regression.",
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
         data_guard.git("add", "--", SOURCES, cwd=repo)
 
-    def assert_manifest_rejected_before_reading_fixtures(self, repo, path, error, message):
+    def assert_manifest_rejected_before_reading_fixtures(
+        self, repo, path, error, message
+    ):
         self.stage_manifest(repo, path)
         _, tree = data_guard.staged_trees(cwd=repo)
         with patch.object(data_guard, "blob", wraps=data_guard.blob) as read_blob:
-            with patch.object(Path, "read_bytes", side_effect=AssertionError("worktree read")) as read_file:
+            with patch.object(
+                Path, "read_bytes", side_effect=AssertionError("worktree read")
+            ) as read_file:
                 with self.assertRaises(error) as failure:
                     self.verify_fixtures(repo)
             self.assertTrue(str(failure.exception).endswith(message))
@@ -213,7 +366,11 @@ class FixtureGenerationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory) / "work"
             self.init_fixture_repo(repo)
-            for path in (str(repo.parent / "synthetic.csv"), "../synthetic.csv", "..\\synthetic.csv"):
+            for path in (
+                str(repo.parent / "synthetic.csv"),
+                "../synthetic.csv",
+                "..\\synthetic.csv",
+            ):
                 with self.subTest(path=path):
                     self.assert_manifest_rejected_before_reading_fixtures(
                         repo, path, data_guard.GuardError, "invalid-sources"
@@ -231,7 +388,10 @@ class FixtureGenerationTest(unittest.TestCase):
             for path in ("link/synthetic.csv", "link.csv"):
                 with self.subTest(path=path):
                     self.assert_manifest_rejected_before_reading_fixtures(
-                        repo, path, AssertionError, "fixture or generator must be a regular Git blob"
+                        repo,
+                        path,
+                        AssertionError,
+                        "fixture or generator must be a regular Git blob",
                     )
 
     def test_fixture_verifier_rejects_files_outside_the_index_tree(self):
@@ -245,7 +405,10 @@ class FixtureGenerationTest(unittest.TestCase):
             for path in paths:
                 with self.subTest(path=path):
                     self.assert_manifest_rejected_before_reading_fixtures(
-                        repo, path, AssertionError, "fixture or generator must be a regular Git blob"
+                        repo,
+                        path,
+                        AssertionError,
+                        "fixture or generator must be a regular Git blob",
                     )
 
     def test_fixture_verifier_reads_staged_blobs_with_dirty_worktree(self):
@@ -256,7 +419,9 @@ class FixtureGenerationTest(unittest.TestCase):
             data_guard.git("add", "--", "synthetic.csv", cwd=repo)
             self.stage_manifest(repo, "synthetic.csv")
             (repo / SOURCES).write_bytes(b"unstaged manifest")
-            (repo / GENERATOR).write_bytes(b"raise RuntimeError('unstaged generator')\n")
+            (repo / GENERATOR).write_bytes(
+                b"raise RuntimeError('unstaged generator')\n"
+            )
             (repo / "synthetic.csv").write_bytes(b"unstaged fixture")
             self.verify_fixtures(repo)
 
@@ -284,11 +449,19 @@ class GitGuardTest(unittest.TestCase):
         self.root = Path(tmp.name) / "work"
         self.root.mkdir()
         self.remote = Path(tmp.name) / "remote.git"
-        self.env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        self.env = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith("GIT_")
+        }
         self.env.update(
-            GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_ALLOW_PROTOCOL="file",
-            GIT_AUTHOR_NAME="Fixture Test", GIT_AUTHOR_EMAIL="fixture@example.invalid",
-            GIT_COMMITTER_NAME="Fixture Test", GIT_COMMITTER_EMAIL="fixture@example.invalid",
+            GIT_CONFIG_GLOBAL=os.devnull,
+            GIT_CONFIG_NOSYSTEM="1",
+            GIT_ALLOW_PROTOCOL="file",
+            GIT_AUTHOR_NAME="Fixture Test",
+            GIT_AUTHOR_EMAIL="fixture@example.invalid",
+            GIT_COMMITTER_NAME="Fixture Test",
+            GIT_COMMITTER_EMAIL="fixture@example.invalid",
         )
         for name in (RULES, GUARD, INSTALLER, *HOOKS):
             dest = self.root / name
@@ -307,8 +480,14 @@ class GitGuardTest(unittest.TestCase):
         self.install()
 
     def run_command(self, *args, success=True, input=None):
-        result = subprocess.run(args, cwd=self.root, env=self.env, capture_output=True,
-                                input=input, timeout=20)
+        result = subprocess.run(
+            args,
+            cwd=self.root,
+            env=self.env,
+            capture_output=True,
+            input=input,
+            timeout=20,
+        )
         if success:
             self.assertEqual(result.returncode, 0, f"command failed: {args[:3]}")
         return result
@@ -342,24 +521,41 @@ class GitGuardTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         output = result.stdout + result.stderr
         self.assertTrue(reason in output, f"missing diagnostic: {reason!r}")
-        self.assertFalse(MARKER in output, "diagnostics disclosed synthetic content or redacted path")
+        self.assertFalse(
+            MARKER in output, "diagnostics disclosed synthetic content or redacted path"
+        )
 
     def register(self, path, data, generator="make_fixture.py"):
-        self.write_json(SOURCES, {"version": 1, "fixtures": {path: {
-            "sha256": hashlib.sha256(data).hexdigest(),
-            "generator": generator,
-            "seed": "31",
-            "source": "Generated from the seed and fixed inputs without external data.",
-        }}})
+        self.write_json(
+            SOURCES,
+            {
+                "version": 1,
+                "fixtures": {
+                    path: {
+                        "sha256": hashlib.sha256(data).hexdigest(),
+                        "generator": generator,
+                        "seed": "31",
+                        "source": "Generated from the seed and fixed inputs without external data.",
+                    }
+                },
+            },
+        )
         self.git("add", SOURCES)
 
     def head(self):
         return self.git("rev-parse", "HEAD").stdout.strip().decode("ascii")
 
     def stage_published(self, *commits):
-        self.write_json(PUBLISHED, {"version": 1, "commits": {
-            commit: "Synthetic history published before enforcement." for commit in commits
-        }})
+        self.write_json(
+            PUBLISHED,
+            {
+                "version": 1,
+                "commits": {
+                    commit: "Synthetic history published before enforcement."
+                    for commit in commits
+                },
+            },
+        )
         self.git("add", PUBLISHED)
 
     def approve_on_default_branch(self, *commits):
@@ -376,17 +572,36 @@ class GitGuardTest(unittest.TestCase):
         self.git("add", RULES)
 
     def stage_relaxed_rules(self):
-        self.stage_rules(max_blob_bytes=524288, blocked_path_components=[], blocked_suffixes=[],
-                         blocked_magic=[], fixture_paths=[], fixture_suffixes=[])
+        self.stage_rules(
+            max_blob_bytes=524288,
+            blocked_path_components=[],
+            blocked_suffixes=[],
+            blocked_magic=[],
+            fixture_paths=[],
+            fixture_suffixes=[],
+        )
 
     def stage_rule_change_examples(self):
         # Fixed synthetic bytes. The JSON text exercises content detection even
         # after removing every path and suffix that requires fixture provenance.
-        examples = tuple(item for item in forbidden_examples() if item[0] in {
-            "oversize.txt", "nested/LoGs/hint.txt", "archive.ZIP", "renamed-parquet.txt", "quotes.txt",
-        }) + (
+        examples = tuple(
+            item
+            for item in forbidden_examples()
+            if item[0]
+            in {
+                "oversize.txt",
+                "nested/LoGs/hint.txt",
+                "archive.ZIP",
+                "renamed-parquet.txt",
+                "quotes.txt",
+            }
+        ) + (
             ("plain.csv", MARKER, b"fixture-source-required"),
-            ("tests/fixtures/plain.json", b'{"synthetic":true}', b"fixture-source-required"),
+            (
+                "tests/fixtures/plain.json",
+                b'{"synthetic":true}',
+                b"fixture-source-required",
+            ),
         )
         for path, data, _ in examples:
             self.stage(path, data)
@@ -412,31 +627,54 @@ class GitGuardTest(unittest.TestCase):
         self.stage_relaxed_rules()
         self.check("staged")
         examples = self.stage_rule_change_examples()
-        result = self.git("commit", "-qm", "Try to loosen initial checks", success=False)
+        result = self.git(
+            "commit", "-qm", "Try to loosen initial checks", success=False
+        )
         self.assert_rule_change_rejected(result, examples)
 
-    def test_pre_push_enforces_tracking_default_rules_over_candidate_and_advertised_ref(self):
+    def test_pre_push_enforces_tracking_default_rules_over_candidate_and_advertised_ref(
+        self,
+    ):
         self.git("switch", "-qc", "candidate")
         self.stage_relaxed_rules()
         self.git("commit", "-qm", "Propose rule changes on a topic branch")
         self.git("push", "-q", "origin", "candidate")
         advertised = self.head()
         examples = self.stage_rule_change_examples()
-        self.git("commit", "--no-verify", "-qm", "Simulate synthetic violations on the topic branch")
+        self.git(
+            "commit",
+            "--no-verify",
+            "-qm",
+            "Simulate synthetic violations on the topic branch",
+        )
         for destination in ("candidate", "candidate:new-candidate"):
             with self.subTest(destination=destination):
                 result = self.git("push", "-q", "origin", destination, success=False)
                 self.assert_rule_change_rejected(result, examples)
-        refs = self.git("--git-dir", self.remote, "for-each-ref", "--format=%(objectname) %(refname)").stdout
-        self.assertEqual(refs.decode("ascii").splitlines(), [
-            f"{advertised} refs/heads/candidate", f"{self.base} refs/heads/main",
-        ])
+        refs = self.git(
+            "--git-dir",
+            self.remote,
+            "for-each-ref",
+            "--format=%(objectname) %(refname)",
+        ).stdout
+        self.assertEqual(
+            refs.decode("ascii").splitlines(),
+            [
+                f"{advertised} refs/heads/candidate",
+                f"{self.base} refs/heads/main",
+            ],
+        )
 
     def test_ci_enforces_pr_base_rules_in_merge_tree_and_branch_history(self):
         self.git("switch", "-qc", "candidate")
         self.stage_relaxed_rules()
         examples = self.stage_rule_change_examples()
-        self.git("commit", "--no-verify", "-qm", "Simulate a PR with relaxed rules and synthetic violations")
+        self.git(
+            "commit",
+            "--no-verify",
+            "-qm",
+            "Simulate a PR with relaxed rules and synthetic violations",
+        )
         self.git("switch", "-q", "main")
         self.git("merge", "--no-ff", "-qm", "Simulate CI merge commit", "candidate")
         result = self.check("range", self.base, "HEAD", success=False)
@@ -456,7 +694,15 @@ class GitGuardTest(unittest.TestCase):
     def test_rule_schema_is_checked_by_all_entries_and_in_intermediate_commits(self):
         invalid_json = b'{"version":1,"version":' + MARKER + b"}"
         original = self.git("show", f"{self.base}:{RULES}").stdout
-        for case in ("malformed", "duplicate", "unknown-text-switch", "oversize", "deleted", "symlink", "directory"):
+        for case in (
+            "malformed",
+            "duplicate",
+            "unknown-text-switch",
+            "oversize",
+            "deleted",
+            "symlink",
+            "directory",
+        ):
             with self.subTest(case=case):
                 self.git("reset", "--hard", self.base)
                 if case == "malformed":
@@ -473,20 +719,39 @@ class GitGuardTest(unittest.TestCase):
                         (self.root / RULES).symlink_to("sources.json")
                         self.git("add", RULES)
                     elif case == "directory":
-                        self.stage(RULES + "/nested.txt", b"A rules file must be a regular blob.\n")
-                self.rejected(self.git("commit", "-qm", "Try invalid rules", success=False), b"invalid-rules")
+                        self.stage(
+                            RULES + "/nested.txt",
+                            b"A rules file must be a regular blob.\n",
+                        )
+                self.rejected(
+                    self.git("commit", "-qm", "Try invalid rules", success=False),
+                    b"invalid-rules",
+                )
                 self.git("commit", "--no-verify", "-qm", "Simulate unchecked rules")
-                self.rejected(self.git("push", "-q", "origin", "HEAD:candidate", success=False), b"invalid-rules")
-                self.rejected(self.check("range", self.base, "HEAD", success=False), b"invalid-rules")
+                self.rejected(
+                    self.git("push", "-q", "origin", "HEAD:candidate", success=False),
+                    b"invalid-rules",
+                )
+                self.rejected(
+                    self.check("range", self.base, "HEAD", success=False),
+                    b"invalid-rules",
+                )
 
         self.git("restore", f"--source={self.base}", "--staged", "--worktree", RULES)
         self.git("commit", "--no-verify", "-qm", "Restore valid rules at the tip")
-        self.rejected(self.check("range", self.base, "HEAD", success=False), b"invalid-rules")
-        self.rejected(self.git("push", "-q", "origin", "HEAD:candidate", success=False), b"invalid-rules")
+        self.rejected(
+            self.check("range", self.base, "HEAD", success=False), b"invalid-rules"
+        )
+        self.rejected(
+            self.git("push", "-q", "origin", "HEAD:candidate", success=False),
+            b"invalid-rules",
+        )
 
     def test_reviewed_rules_apply_to_followup_changes_after_merge(self):
         self.git("switch", "-qc", "policy")
-        suffixes = json.loads(self.git("show", f"{self.base}:{RULES}").stdout)["blocked_suffixes"]
+        suffixes = json.loads(self.git("show", f"{self.base}:{RULES}").stdout)[
+            "blocked_suffixes"
+        ]
         self.stage_rules(blocked_suffixes=[*suffixes, ".sample"])
         self.git("commit", "-qm", "Propose a narrower policy")
         self.git("push", "-q", "origin", "policy")
@@ -494,47 +759,90 @@ class GitGuardTest(unittest.TestCase):
         self.git("merge", "--no-ff", "-qm", "Simulate review and merge", "policy")
         self.check("range", self.base, "HEAD")
         self.git("push", "-q", "origin", "HEAD:reviewed")
-        self.git("--git-dir", self.remote, "symbolic-ref", "HEAD", "refs/heads/reviewed")
+        self.git(
+            "--git-dir", self.remote, "symbolic-ref", "HEAD", "refs/heads/reviewed"
+        )
         self.git("remote", "set-head", "origin", "reviewed")
         reviewed = self.head()
 
         self.stage("generated.sample", MARKER)
-        self.rejected(self.git("commit", "-qm", "Try a newly disallowed suffix", success=False),
-                      b"blocked-extension")
-        self.git("commit", "--no-verify", "-qm", "Simulate a later PR using that suffix")
+        self.rejected(
+            self.git("commit", "-qm", "Try a newly disallowed suffix", success=False),
+            b"blocked-extension",
+        )
+        self.git(
+            "commit", "--no-verify", "-qm", "Simulate a later PR using that suffix"
+        )
         self.check("range", self.base, "HEAD")
-        self.rejected(self.check("range", reviewed, "HEAD", success=False), b"blocked-extension")
-        self.rejected(self.git("push", "-q", "origin", "HEAD:candidate", success=False), b"blocked-extension")
+        self.rejected(
+            self.check("range", reviewed, "HEAD", success=False), b"blocked-extension"
+        )
+        self.rejected(
+            self.git("push", "-q", "origin", "HEAD:candidate", success=False),
+            b"blocked-extension",
+        )
 
     def test_pre_push_rejects_clean_push_when_configured_default_is_missing(self):
         self.git("switch", "-qc", "candidate")
         self.stage("safe.md", b"Ordinary synthetic content.\n")
         self.git("commit", "-qm", "Add a safe document")
         self.git("remote", "set-head", "origin", "-d")
-        self.git("push", "-q", "origin", "candidate")  # Exact main fallback for an unset remote HEAD.
-        self.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/missing")
-        self.rejected(self.git("push", "-q", "origin", "HEAD:new-candidate", success=False),
-                      b"missing-trusted-ref")
+        self.git(
+            "push", "-q", "origin", "candidate"
+        )  # Exact main fallback for an unset remote HEAD.
+        self.git(
+            "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/missing"
+        )
+        self.rejected(
+            self.git("push", "-q", "origin", "HEAD:new-candidate", success=False),
+            b"missing-trusted-ref",
+        )
 
     def test_pre_commit_requires_rules_when_head_exists_even_if_tree_is_empty(self):
         self.git("switch", "--orphan", "initial")
-        self.git("commit", "--no-verify", "--allow-empty", "-qm", "Simulate a HEAD predating rules")
+        self.git(
+            "commit",
+            "--no-verify",
+            "--allow-empty",
+            "-qm",
+            "Simulate a HEAD predating rules",
+        )
         for path in (GUARD, SOURCES, RULES):
             self.stage(path, self.git("show", f"{self.base}:{path}").stdout)
-        self.rejected(self.git("commit", "-qm", "Try to shadow missing HEAD rules", success=False),
-                      b"invalid-rules")
+        self.rejected(
+            self.git(
+                "commit", "-qm", "Try to shadow missing HEAD rules", success=False
+            ),
+            b"invalid-rules",
+        )
 
     def test_valid_candidate_cannot_replace_invalid_trusted_rules(self):
         self.stage_rules(version=2)
-        self.git("commit", "--no-verify", "-qm", "Simulate malformed rules in a trusted tree")
+        self.git(
+            "commit", "--no-verify", "-qm", "Simulate malformed rules in a trusted tree"
+        )
         self.git("push", "--no-verify", "-q", "origin", "main")
         trusted = self.head()
         self.stage_rules()
-        self.rejected(self.git("commit", "-qm", "Try to shadow malformed trusted rules", success=False),
-                      b"invalid-rules")
-        self.git("commit", "--no-verify", "-qm", "Simulate a candidate repairing the trusted rules")
-        self.rejected(self.check("range", trusted, "HEAD", success=False), b"invalid-rules")
-        self.rejected(self.git("push", "-q", "origin", "HEAD:candidate", success=False), b"invalid-rules")
+        self.rejected(
+            self.git(
+                "commit", "-qm", "Try to shadow malformed trusted rules", success=False
+            ),
+            b"invalid-rules",
+        )
+        self.git(
+            "commit",
+            "--no-verify",
+            "-qm",
+            "Simulate a candidate repairing the trusted rules",
+        )
+        self.rejected(
+            self.check("range", trusted, "HEAD", success=False), b"invalid-rules"
+        )
+        self.rejected(
+            self.git("push", "-q", "origin", "HEAD:candidate", success=False),
+            b"invalid-rules",
+        )
 
     def test_pr_cannot_approve_its_own_history(self):
         self.git("switch", "-qc", "candidate")
@@ -547,7 +855,9 @@ class GitGuardTest(unittest.TestCase):
         self.git("switch", "-q", "main")
         self.git("merge", "--no-ff", "-qm", "Simulate CI merge commit", "candidate")
 
-        self.rejected(self.check("range", self.base, "HEAD", success=False), b"blocked-magic")
+        self.rejected(
+            self.check("range", self.base, "HEAD", success=False), b"blocked-magic"
+        )
 
     def test_pre_push_trusts_default_branch_instead_of_advertised_ref(self):
         self.git("switch", "-qc", "legacy")
@@ -564,30 +874,43 @@ class GitGuardTest(unittest.TestCase):
         self.git("merge", "--no-ff", "-qm", "Include the legacy branch", "legacy")
         for refspec in ("candidate", "candidate:refs/heads/new-candidate"):
             with self.subTest(refspec=refspec):
-                self.rejected(self.git("push", "-q", "origin", refspec, success=False), b"blocked-magic")
+                self.rejected(
+                    self.git("push", "-q", "origin", refspec, success=False),
+                    b"blocked-magic",
+                )
 
         self.approve_on_default_branch(violation)
         self.git("switch", "-q", "candidate")
-        self.git("push", "-q", "origin", "candidate", "candidate:refs/heads/new-candidate")
+        self.git(
+            "push", "-q", "origin", "candidate", "candidate:refs/heads/new-candidate"
+        )
 
     def test_pre_commit_reads_head_and_checks_candidate_even_with_an_exemption(self):
         self.stage(PUBLISHED, b'{"version":2,"commits":{}}\n')
         self.git("commit", "--no-verify", "-qm", "Simulate malformed trusted metadata")
         self.stage_published(self.head())
-        self.rejected(self.git("commit", "-qm", "Try to shadow HEAD metadata", success=False),
-                      b"invalid-published")
+        self.rejected(
+            self.git("commit", "-qm", "Try to shadow HEAD metadata", success=False),
+            b"invalid-published",
+        )
 
         self.git("reset", "--hard", self.base)
         self.stage_published(self.head())
         self.stage("tests/fixtures/unregistered.csv", b"price,volume\n1.00,2\n")
-        self.rejected(self.git("commit", "-qm", "Try to exempt staged content", success=False),
-                      b"fixture-source-required")
+        self.rejected(
+            self.git("commit", "-qm", "Try to exempt staged content", success=False),
+            b"fixture-source-required",
+        )
 
-    def test_published_ancestry_is_exempt_but_new_transient_violations_are_checked(self):
+    def test_published_ancestry_is_exempt_but_new_transient_violations_are_checked(
+        self,
+    ):
         self.git("switch", "-qc", "legacy")
         self.git("rm", "-q", SOURCES)
         self.stage("historical.txt", b"PAR1" + MARKER)
-        self.git("commit", "--no-verify", "-qm", "Add synthetic content before enforcement")
+        self.git(
+            "commit", "--no-verify", "-qm", "Add synthetic content before enforcement"
+        )
         self.git("rm", "-q", "historical.txt")
         self.git("commit", "--no-verify", "-qm", "Remove the historical violation")
         base = self.approve_on_default_branch(self.head())
@@ -600,15 +923,24 @@ class GitGuardTest(unittest.TestCase):
         self.git("commit", "--no-verify", "-qm", "Add a new synthetic violation")
         self.git("rm", "-q", "new.txt")
         self.git("commit", "-qm", "Remove the new violation from the tip")
-        self.rejected(self.check("range", base, "HEAD", success=False), b"blocked-magic")
-        self.rejected(self.git("push", "-q", "origin", "legacy", success=False), b"blocked-magic")
+        self.rejected(
+            self.check("range", base, "HEAD", success=False), b"blocked-magic"
+        )
+        self.rejected(
+            self.git("push", "-q", "origin", "legacy", success=False), b"blocked-magic"
+        )
 
     def test_net_diff_checks_all_remaining_paths_even_when_tip_is_exempt(self):
         self.git("switch", "-qc", "legacy")
         examples = forbidden_examples()
         for path, data, _ in examples:
             self.stage(path, data)
-        self.git("commit", "--no-verify", "-qm", "Add synthetic violations before enforcement")
+        self.git(
+            "commit",
+            "--no-verify",
+            "-qm",
+            "Add synthetic violations before enforcement",
+        )
         legacy = self.head()
         base = self.approve_on_default_branch(legacy)
 
@@ -623,17 +955,25 @@ class GitGuardTest(unittest.TestCase):
     def test_net_diff_requires_target_sources_and_checks_registered_digest(self):
         self.git("switch", "-qc", "legacy")
         self.git("rm", "-q", SOURCES)
-        self.git("commit", "--no-verify", "-qm", "Simulate a branch without fixture sources")
+        self.git(
+            "commit", "--no-verify", "-qm", "Simulate a branch without fixture sources"
+        )
         no_sources = self.head()
         path = "tests/fixtures/legacy.csv"
         self.stage(path, b"price,volume\n1.00,2\n")
         self.stage("make_fixture.py", b'print("price,volume\\n1.00,3")\n')
         self.register(path, b"price,volume\n1.00,3\n")
-        self.git("commit", "--no-verify", "-qm", "Add a fixture with an incorrect digest")
+        self.git(
+            "commit", "--no-verify", "-qm", "Add a fixture with an incorrect digest"
+        )
         wrong_digest = self.head()
         base = self.approve_on_default_branch(wrong_digest)
-        self.rejected(self.check("range", base, no_sources, success=False), b"invalid-sources")
-        self.rejected(self.check("range", base, wrong_digest, success=False), b"fixture-digest")
+        self.rejected(
+            self.check("range", base, no_sources, success=False), b"invalid-sources"
+        )
+        self.rejected(
+            self.check("range", base, wrong_digest, success=False), b"fixture-digest"
+        )
 
         self.git("switch", "-q", "legacy")
         self.stage(path, self.run_command(sys.executable, "make_fixture.py").stdout)
@@ -644,7 +984,9 @@ class GitGuardTest(unittest.TestCase):
         self.git("switch", "-qc", "candidate")
         self.stage("temporary.txt", b"PAR1" + MARKER)
         self.git("commit", "--no-verify", "-qm", "Add a synthetic violation")
-        blob = self.git("rev-parse", "HEAD:temporary.txt").stdout.strip().decode("ascii")
+        blob = (
+            self.git("rev-parse", "HEAD:temporary.txt").stdout.strip().decode("ascii")
+        )
         self.git("rm", "-q", "temporary.txt")
         self.git("commit", "-qm", "Remove the violation")
         base = self.approve_on_default_branch("f" * 40, "f" * 64, blob)
@@ -678,8 +1020,10 @@ class GitGuardTest(unittest.TestCase):
         for case, data in cases.items():
             with self.subTest(case=case):
                 self.stage(PUBLISHED, data)
-                self.rejected(self.git("commit", "-qm", "Try invalid metadata", success=False),
-                              b"invalid-published")
+                self.rejected(
+                    self.git("commit", "-qm", "Try invalid metadata", success=False),
+                    b"invalid-published",
+                )
 
         self.stage(PUBLISHED, valid.ljust(data_guard.MAX_POLICY_BYTES))
         self.check("staged")
@@ -688,16 +1032,20 @@ class GitGuardTest(unittest.TestCase):
         self.git("add", PUBLISHED)
         self.rejected(self.check("staged", success=False), b"invalid-published")
         self.unstage(PUBLISHED)
-        self.stage(PUBLISHED + "/nested.txt", b"A directory cannot be the exemption list.\n")
+        self.stage(
+            PUBLISHED + "/nested.txt", b"A directory cannot be the exemption list.\n"
+        )
         self.rejected(self.check("staged", success=False), b"invalid-published")
         self.git("commit", "--no-verify", "-qm", "Simulate invalid metadata in a PR")
-        self.rejected(self.check("range", self.base, "HEAD", success=False), b"invalid-published")
+        self.rejected(
+            self.check("range", self.base, "HEAD", success=False), b"invalid-published"
+        )
 
     def test_generated_fixture_passes_commit_push_and_ci(self):
         recipe = (
-            b'import random\n'
+            b"import random\n"
             b'print("price,volume")\n'
-            b'rng = random.Random(31)\n'
+            b"rng = random.Random(31)\n"
             b'print(f"100.25,{rng.randrange(10)}")\n'
         )
         self.stage("make_fixture.py", recipe)
@@ -712,7 +1060,9 @@ class GitGuardTest(unittest.TestCase):
     def test_pre_commit_sees_index_and_ignores_unstaged_or_intent_to_add(self):
         self.stage("review.md", b"PAR1" + MARKER)
         self.write("review.md", b"An innocuous unstaged document.\n")
-        self.rejected(self.git("commit", "-qm", "Attempt", success=False), b"blocked-magic")
+        self.rejected(
+            self.git("commit", "-qm", "Attempt", success=False), b"blocked-magic"
+        )
         self.git("add", "review.md")
         self.write("review.md", b"PAR1" + MARKER)
         self.write("not-staged.csv", MARKER)
@@ -723,16 +1073,27 @@ class GitGuardTest(unittest.TestCase):
         for path, data, reason in forbidden_examples():
             with self.subTest(path=path):
                 self.stage(path, data)
-                self.rejected(self.git("commit", "-qm", "Attempt", success=False), reason)
+                self.rejected(
+                    self.git("commit", "-qm", "Attempt", success=False), reason
+                )
                 self.unstage(path)
 
     def test_source_code_and_json_schema_can_be_committed(self):
-        self.stage("make_fixture.py", b'quotes = {\n    "open": "1, 2, 3", "high": "2, 3, 4",\n'
-                   b'    "low": "1, 2, 3", "close": "2, 3, 4",\n}\n')
-        self.write_json("bars.schema.json", {
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "properties": {field: {"type": "string"} for field in ("open", "high", "low", "close")},
-        })
+        self.stage(
+            "make_fixture.py",
+            b'quotes = {\n    "open": "1, 2, 3", "high": "2, 3, 4",\n'
+            b'    "low": "1, 2, 3", "close": "2, 3, 4",\n}\n',
+        )
+        self.write_json(
+            "bars.schema.json",
+            {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "properties": {
+                    field: {"type": "string"}
+                    for field in ("open", "high", "low", "close")
+                },
+            },
+        )
         self.git("add", "bars.schema.json")
         self.git("commit", "-qm", "Add a recipe and schema as source code")
 
@@ -744,14 +1105,24 @@ class GitGuardTest(unittest.TestCase):
                 self.git("commit", "--no-verify", "-qm", "Introduce a violation")
                 self.git("rm", "-q", path)
                 self.git("commit", "-qm", "Remove the violation from the tip")
-                self.rejected(self.git("push", "-q", "origin", "feature", success=False), reason)
                 self.rejected(
-                    self.git("push", "-q", "origin", "feature:main", success=False), reason
+                    self.git("push", "-q", "origin", "feature", success=False), reason
+                )
+                self.rejected(
+                    self.git("push", "-q", "origin", "feature:main", success=False),
+                    reason,
                 )
                 self.git("reset", "--hard", self.base)
-        advertised = self.git("--git-dir", self.remote, "for-each-ref", "--format=%(refname)").stdout
+        advertised = self.git(
+            "--git-dir", self.remote, "for-each-ref", "--format=%(refname)"
+        ).stdout
         self.assertEqual(advertised, b"refs/heads/main\n")
-        self.assertEqual(self.git("--git-dir", self.remote, "rev-parse", "main").stdout.strip().decode(), self.base)
+        self.assertEqual(
+            self.git("--git-dir", self.remote, "rev-parse", "main")
+            .stdout.strip()
+            .decode(),
+            self.base,
+        )
 
     def test_ci_rejects_merge_history_without_reporting_names_or_contents(self):
         self.git("switch", "-qc", "side")
@@ -796,12 +1167,18 @@ class GitGuardTest(unittest.TestCase):
         self.write(generator, b'print("price,volume\\n1.00,2")\n')
         self.register(fixture, data, generator)
         self.git("add", "-N", generator)
-        self.rejected(self.git("commit", "-qm", "Attempt", success=False), b"fixture-source-missing")
+        self.rejected(
+            self.git("commit", "-qm", "Attempt", success=False),
+            b"fixture-source-missing",
+        )
         self.git("add", generator)
         self.git("commit", "-qm", "Commit the fixture with its generator")
         self.git("rm", "--cached", generator)
         self.git("add", "-N", generator)
-        self.rejected(self.git("commit", "-qm", "Attempt", success=False), b"fixture-source-missing")
+        self.rejected(
+            self.git("commit", "-qm", "Attempt", success=False),
+            b"fixture-source-missing",
+        )
 
     def test_missing_or_malformed_policy_is_rejected_without_details(self):
         self.stage(RULES, b'{"version":1,"version":' + MARKER + b"}")
@@ -833,24 +1210,36 @@ class GitGuardTest(unittest.TestCase):
         self.git("switch", "-qc", "safe", self.base)
         self.stage("docs.md", b"An ordinary document.\n")
         self.git("commit", "-qm", "Add an ordinary document")
-        self.rejected(self.git("push", "-q", "origin", "safe", "unsafe", success=False), b"blocked-magic")
+        self.rejected(
+            self.git("push", "-q", "origin", "safe", "unsafe", success=False),
+            b"blocked-magic",
+        )
         self.git("tag", "image", "unsafe:unreviewed.txt")
-        self.rejected(self.git("push", "-q", "origin", "refs/tags/image", success=False), b"git-read-failed")
-        advertised = self.git("--git-dir", self.remote, "for-each-ref", "--format=%(refname)").stdout
+        self.rejected(
+            self.git("push", "-q", "origin", "refs/tags/image", success=False),
+            b"git-read-failed",
+        )
+        advertised = self.git(
+            "--git-dir", self.remote, "for-each-ref", "--format=%(refname)"
+        ).stdout
         self.assertEqual(advertised, b"refs/heads/main\n")
 
     def test_installer_is_idempotent_and_preserves_config_and_existing_hooks(self):
         config = (self.root / ".git/config").read_bytes()
         self.install()
         self.assertTrue((self.root / ".git/config").read_bytes() == config)
-        pre_commit, pre_push = (self.root / ".git/hooks" / Path(item).name for item in HOOKS)
+        pre_commit, pre_push = (
+            self.root / ".git/hooks" / Path(item).name for item in HOOKS
+        )
         pre_commit.unlink()
         pre_push.write_bytes(b"#!/bin/sh\nexit 0\n")
         self.rejected(self.install(success=False), b"existing pre-push hook")
         self.assertFalse(pre_commit.exists())
         self.assertTrue(pre_push.read_bytes() == b"#!/bin/sh\nexit 0\n")
         self.git("config", "--local", "core.hooksPath", "other-hooks")
-        self.rejected(self.install(success=False), b"requires the default hook directory")
+        self.rejected(
+            self.install(success=False), b"requires the default hook directory"
+        )
 
     def test_new_ref_without_remote_tracking_scans_full_history(self):
         empty = self.remote.with_name("empty.git")
@@ -863,7 +1252,9 @@ class GitGuardTest(unittest.TestCase):
         self.git("commit", "--no-verify", "-qm", "Initial commit with a forbidden blob")
         self.git("rm", "-q", "historical.md")
         self.git("commit", "--no-verify", "-qm", "Remove the forbidden blob")
-        self.rejected(self.git("push", "-q", "empty", "orphan", success=False), b"blocked-magic")
+        self.rejected(
+            self.git("push", "-q", "empty", "orphan", success=False), b"blocked-magic"
+        )
 
 
 if __name__ == "__main__":

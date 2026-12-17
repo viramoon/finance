@@ -8,13 +8,15 @@ use axum::{
 };
 use chrono::{DateTime, NaiveDate, Utc};
 use finance_collector::{
+    line_budget::interest::{InterestError, InterestRequest, InterestWindow},
     line_budget::{BudgetStatus, CoverageInterval, CoverageReport, LineHandle, SchedulerPhase},
     market_ingress::ProductPolicy,
+    option_exposure::OptionChainSnapshot,
 };
 use finance_ib::market::{
     ConfirmedContract, ContractKind, OptionRight, Product, option_market_date,
 };
-use finance_market_protocol::DecimalText;
+use finance_market_protocol::{DecimalText, InstrumentId};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
@@ -23,6 +25,23 @@ pub trait OptionLineSource: Send + Sync {
     /// Confirmed contracts and the clock for this roster. HTTP filters expiry
     /// against the Eastern date of this clock before serving the page.
     fn option_chain(&self) -> (DateTime<Utc>, bool, Vec<ConfirmedContract>);
+    /// Sources with a sorted roster can return just the matching rows.
+    /// Keep the complete-roster fallback for existing read adapters.
+    fn option_chain_candidates(
+        &self,
+        _underlying: i32,
+        _expiry: Option<NaiveDate>,
+        _after: Option<i32>,
+        _count: usize,
+    ) -> (DateTime<Utc>, bool, Vec<ConfirmedContract>) {
+        self.option_chain()
+    }
+    fn option_interest(&self, _request: &InterestRequest) -> Result<InterestWindow, InterestError> {
+        Err(InterestError::Unavailable)
+    }
+    fn live_exposure(&self, _instrument: &InstrumentId) -> Option<OptionChainSnapshot> {
+        None
+    }
     fn status(&self) -> BudgetStatus;
     /// Coverage for the requested conId on the shared OPRA line with OI enabled.
     fn option_coverage(
@@ -34,8 +53,26 @@ pub trait OptionLineSource: Send + Sync {
 }
 
 impl OptionLineSource for LineHandle {
+    fn live_exposure(&self, instrument: &InstrumentId) -> Option<OptionChainSnapshot> {
+        self.live_exposure(instrument)
+    }
+
+    fn option_interest(&self, request: &InterestRequest) -> Result<InterestWindow, InterestError> {
+        self.option_interest(request)
+    }
+
     fn option_chain(&self) -> (DateTime<Utc>, bool, Vec<ConfirmedContract>) {
         self.option_chain()
+    }
+
+    fn option_chain_candidates(
+        &self,
+        underlying: i32,
+        expiry: Option<NaiveDate>,
+        after: Option<i32>,
+        count: usize,
+    ) -> (DateTime<Utc>, bool, Vec<ConfirmedContract>) {
+        self.option_chain_candidates(underlying, expiry, after, count)
     }
 
     fn status(&self) -> BudgetStatus {
@@ -50,6 +87,67 @@ impl OptionLineSource for LineHandle {
     ) -> Option<CoverageReport> {
         self.option_coverage(con_id, start, end)
     }
+}
+
+#[derive(Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub(crate) struct OptionInterestQuery {
+    /// Confirmed equity identifier. Omit both selectors for the default underlying.
+    #[param(minimum = 1)]
+    underlying_con_id: Option<i32>,
+    /// Equity symbol alternative to underlying_con_id.
+    #[param(max_length = 32)]
+    symbol: Option<String>,
+    /// Defaults to the selected Eastern date (0DTE).
+    expiry: Option<NaiveDate>,
+    /// Later observation day. Defaults to the earlier of today ET and expiry.
+    session_date: Option<NaiveDate>,
+    /// Earlier day. Defaults to the preceding date with OI for this expiry.
+    compare_date: Option<NaiveDate>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(crate) struct OptionInterestResponse {
+    access: ProductPolicy,
+    window: InterestWindow,
+}
+
+#[utoipa::path(
+    get, path = "/api/v1/options/open-interest", params(OptionInterestQuery),
+    responses(
+        (status = 200, body = OptionInterestResponse),
+        (status = 400, body = ErrorBody),
+        (status = 500, body = ErrorBody),
+        (status = 503, body = ErrorBody)
+    )
+)]
+pub(crate) async fn open_interest(
+    Extension(sources): ReadSources,
+    query: Result<Query<OptionInterestQuery>, QueryRejection>,
+) -> Result<Json<OptionInterestResponse>, ApiError> {
+    let query = parse(query)?;
+    let lines = sources.option_lines.as_ref().ok_or_else(unavailable)?;
+    let source = Arc::clone(&lines.source);
+    let request = InterestRequest {
+        underlying_con_id: query.underlying_con_id,
+        symbol: query.symbol,
+        expiry: query.expiry,
+        session_date: query.session_date,
+        compare_date: query.compare_date,
+    };
+    let window = tokio::task::spawn_blocking(move || source.option_interest(&request))
+        .await
+        .map_err(|_| failed())?
+        .map_err(|error| match error {
+            InterestError::InvalidQuery => invalid(),
+            InterestError::Unavailable => unavailable(),
+            InterestError::Clock => failed(),
+        })?;
+    Ok(Json(OptionInterestResponse {
+        access: lines.access(OPRA),
+        window,
+    }))
 }
 
 #[derive(Deserialize, IntoParams)]
@@ -149,7 +247,17 @@ pub(crate) async fn chain(
         return Err(invalid());
     }
     let lines = sources.option_lines.as_ref().ok_or_else(unavailable)?;
-    let (as_of, discovery_complete, mut contracts) = lines.source.option_chain();
+    let source = Arc::clone(&lines.source);
+    let (as_of, discovery_complete, mut contracts) = tokio::task::spawn_blocking(move || {
+        source.option_chain_candidates(
+            query.underlying_con_id,
+            query.expiry,
+            query.after_con_id,
+            limit + 1,
+        )
+    })
+    .await
+    .map_err(|_| failed())?;
     let market_date = option_market_date(as_of).map_err(|_| failed())?;
     contracts.sort_unstable_by_key(|contract| contract.con_id);
     let mut matching = contracts

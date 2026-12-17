@@ -93,13 +93,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
             },
             MarketReadSources::default(),
             None,
+            None,
             true,
         )
         .await;
     }
-    if !args.is_empty() {
+    let check_radar = args == ["check-market-radar"];
+    if !args.is_empty() && !check_radar {
         return Err(
-            "usage: finance-api [export-openapi|export-read-stream DIRECTORY|serve-isolated DATA_ROOT RESEARCH_ROOT PORT]"
+            "usage: finance-api [check-market-radar|export-openapi|export-read-stream DIRECTORY|serve-isolated DATA_ROOT RESEARCH_ROOT PORT]"
                 .into(),
         );
     }
@@ -110,6 +112,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 "FERTILE_PROFILE"
                     | "FERTILE_DATA_ROOT"
                     | "FERTILE_RESEARCH_ROOT"
+                    | "FERTILE_MARKET_SOURCE"
+                    | "FINANCE_MARKET_RADAR_FILE"
                     | "FINANCE_API_BIND_HOST"
                     | "FINANCE_API_PORT"
             )
@@ -122,6 +126,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let profile = env
         .get("FERTILE_PROFILE")
         .map_or("cloudbox", String::as_str);
+    if check_radar {
+        let cfg = settings
+            .api
+            .market_radar
+            .as_ref()
+            .ok_or("market radar not configured")?;
+        return finance_api::radar::Owner::check(cfg, &settings.paths.data_root, || {
+            finance_ib::IbConfig::from_environment(&dir, profile)
+        });
+    }
     let binance_config = std::env::var_os("FINANCE_BINANCE_CONFIG")
         .map(PathBuf::from)
         .unwrap_or_else(|| dir.join("binance").join(format!("{profile}.yaml")));
@@ -133,6 +147,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
         PaperSubscriptionOwner::attach(&mut sources, settings.api.subscription_owner, || {
             finance_ib::IbConfig::from_environment(&dir, profile)
         })?;
+    let radar = finance_api::radar::Owner::attach(
+        &mut sources,
+        settings.api.market_radar,
+        settings.paths.data_root.clone(),
+        || finance_ib::IbConfig::from_environment(&dir, profile),
+    )?;
     let listener =
         tokio::net::TcpListener::bind((settings.api.bind_host, settings.api.port)).await?;
     serve(
@@ -143,6 +163,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         },
         sources,
         owner,
+        radar,
         false,
     )
     .await
@@ -153,6 +174,7 @@ async fn serve(
     state: AppState,
     sources: MarketReadSources,
     owner: Option<PaperSubscriptionOwner>,
+    radar: Option<finance_api::radar::Owner>,
     isolated: bool,
 ) -> Result<(), Box<dyn Error>> {
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -164,6 +186,7 @@ async fn serve(
     }
     let (stop_owner, owner_shutdown) = tokio::sync::watch::channel(false);
     let (stop_streams, stream_shutdown) = tokio::sync::watch::channel(false);
+    let radar = radar.map(|r| tokio::spawn(r.run(owner_shutdown.clone())));
     let owner = owner.map(|owner| {
         tokio::spawn(async move {
             if let Err(error) = owner.run(owner_shutdown).await {
@@ -184,7 +207,11 @@ async fn serve(
             stop_streams.send_replace(true);
         })
         .await;
+    stop_owner.send_replace(true);
     drop(stop_owner);
+    if let Some(radar) = radar {
+        radar.await?;
+    }
     if let Some(owner) = owner {
         owner.await?;
     }

@@ -1,0 +1,104 @@
+# 盘前候选、期权雷达与盘后复盘
+
+[决策](../adr/ADR-0156-event-driven-radar.md) · [旧有 IBKR 行情线和两日 OI](ib-line-budget.md)
+
+## 启用和权限
+
+默认关闭。在私有 profile 覆盖配置中添加 `api.market_radar`。只允许回环地址和私有管理端读取。示例给出可独立删减的三个来源，每个开启的来源均须确认允许当前用途。下列 license 值只是占位的授权标识，请用已核实的非敏感标识替换，切勿填入密钥、账户或用户名。配置不会购买权限。未获授权的源应整段省略，至少保留一个已获授权的源。数据根必须已存在，仅服务账户可读写。
+
+```yaml
+api:
+  bind_host: 127.0.0.1
+  market_radar:
+    budget:
+      lines: 100
+      reserve: 5
+      core: 20
+      locked: 10
+      premarket: 30
+      expiring: 15
+      flow: 20
+      hold_minutes: 15
+      replacement_margin: 10
+    # 省略 core 时使用 20 个常驻项。VX 须逐月更新确切到期日。
+    core: [SPY, QQQ, IWM, SPX, NDX, VIX, VVIX]
+    locked: []
+    watch: []
+    # 特殊休市填 0，提前收盘填美东午夜起算的分钟
+    sessions: {}
+    local:
+      source: local
+      product: ohlcv
+      license: private-history
+      display_live: true
+      record_local: true
+      derive_non_display: true
+      backup_personal_drive: false
+    theta:
+      stream_port: 25520
+      http_port: 25503
+      premium: "100000"
+      multipliers: {}
+      access:
+        source: thetadata
+        product: options
+        license: private-options
+        display_live: true
+        record_local: true
+        derive_non_display: true
+        backup_personal_drive: false
+    ib:
+      client_id: 96
+      protect_positions: false
+      venues: {}
+      backfill: 500
+      access:
+        source: ibkr
+        product: underlying
+        license: private-underlying
+        display_live: true
+        record_local: true
+        derive_non_display: true
+        backup_personal_drive: false
+```
+
+托管环境也可保持 release 只读，通过 `FINANCE_MARKET_RADAR_FILE` 指向安装目录之外的绝对路径。文件顶层只填以上 `market_radar` 下的字段，如 `core`、`local`、`theta`、`ib`。文件限 1 MiB、属主为服务用户、权限 0600，不可为链接，不可同时在 profile 和独立文件中配置。在 `FERTILE_MARKET_SOURCE=replay` 时只接受本机数据源。服务对数据根下的 `market-radar` 目录加独占锁，不同授权组合也不允许并行启动。切换进程时，候选健康检查不得加载雷达，正式启动前应等待旧所有者退出。独立数据目录之间仍需由部署者保证只分配一次 Terminal 连接与行情额度。
+
+正式启动会以 0700 创建 `$FERTILE_DATA_ROOT/market-radar`，对已有目录校验属主与 0700 权限，不自动改权限。先导入 CSV 时也请按此方式建目录。使用目标版本的 `finance-api check-market-radar` 在相同运行环境中校验设置、来源授权、IB client ID 和已有目录，即使旧进程持有写锁也可检查。命令只读，不开监听端口、不申请订阅、不创建数据库。返回成功仅代表配置检查通过。实际数据可用性要看正式接口返回的来源状态、有效行情线数与最近更新。
+
+- IBKR 沿用 [Gateway 模式、账户校验与防写保护](ib.md)。单独指定正数 client ID，避开 probe、collector、trader 及其它已占用的 ID。启用 `ib` 时移除 `api.subscription_owner`。传统模式的期权链和 OPRA 观测仅在原所有者运行时可用。雷达的期权权限来自 Theta。不要在多进程之间重复分配同一份预算。
+- `protect_positions: true` 时每 30 秒读取 `$FERTILE_DATA_ROOT/market-radar/held.txt`，每行一个大写底层代码。文件缺失或格式错误时标记离线，同一交易日内保留上一次有效清单。空文件会清空清单。只读 SDK 禁止账户持仓查询。此处没有自动持仓同步，不填写账户、张数或成本。静态 `locked` 也会获得优先保护，`watch` 只加分。
+- Theta Terminal v3 在本机独立运行，单一 WebSocket 连接使用 [Options Pro 全市场逐笔](https://thetadata.net/docs/Streaming/US-Options/Full-Trade-Stream.html) 和 [请求确认](https://thetadata.net/docs/Streaming/Verify-Stream-Requests.html)。已有另一个 WebSocket 消费者时先解决单连接冲突。HTTP 从本机请求 [到期目录](https://thetadata.net/docs/operations/option_list_expirations.html) 和 [OI](https://thetadata.net/docs/operations/option_history_open_interest.html)。API 不持有 Theta 登录凭证。
+- 股票合约须唯一确认 USD、SMART 和主交易所，重名用 `venues` 指定。SPX、RUT、XSP、VIX、VVIX、NDX 按指数处理。用 `VX-YYYYMMDD` 显式指定 CFE VIX 期货，要求合约到期日完全一致、乘数为 1000。指数和期货需分别核实行情权限。VIX 期权不代表 VIX 期货行情。没有自动换月。
+
+## 本地数据与时钟
+
+不发起新的 Databento 下载。将已授权的普通 CSV 放在数据根的 `market-radar` 目录，通过同目录的临时文件原子替换。目录和文件均不接受符号链接。原始 DBN 应先导出含 symbol 映射、实际美元价格的 OHLCV。不要传原始定点整数或混用拆分复权口径。
+
+| 相对路径 | CSV 字段 | 时间语义 |
+| --- | --- | --- |
+| `daily.csv` | `symbol`、`date`、`open`、`high`、`low`、`close`、`volume` | ISO 交易日，只用严格早于当前美东日期的值 |
+| `minutes/YYYY-MM-DD.csv` | `symbol`、`minute`、`open`、`high`、`low`、`close`、`volume` | 收盘后读取，minute 是美东结束分钟，首根为 571 |
+
+两者可分别以 `ts_event` 代替 date 或 minute，接受 UTC 纳秒或带时区时间戳。日线取 UTC 起始日期，一分钟柱用起始时间转美东并加一分钟。扩展时段会被过滤。同键冲突、非法 OHLCV 或跨日分钟文件会拒绝该次导入。美股常规时段为 09 时 30 分至 16 时，内置节假日和常见提前收盘规则，例外可通过 sessions 覆盖。不同场所的延长时段不纳入分钟指标。
+
+历史日线每标的最多保留最近 260 根用于筛选，优先本地日线，再补充本服务完整交易时段的分钟合成日线。只使用截至上一交易日的连续尾段。盘前和盘后每 15 分钟检查文件，盘中启动也会读取。请统一量的单位。缺失最近交易日或样本不足时不跨缺口推算 RSI。
+
+## 信号和调度口径
+
+1. 盘前计算 Wilder RSI14、跌至 RSI 30 的参考价、ATR14、触发距离、20 日高低与均线。已超卖或靠近参考价、区间边界、均线会加分。手动 watch 也可参与。盘中不对未覆盖的股票宣称实时 RSI 筛选。`totals.daily_ready` 表示实际拥有连续日线、可计算日 RSI 的标的数。与 `universe` 对照可看出初始化结束后因日线缺口损失的覆盖。
+2. 0DTE 候选按最后可交易日确定。SPX、NDX、RUT、VIX、VIXW 按上午结算的前一交易日，SPXW、NDXP、RUTW 等按当日。保留实际期权根和到期日，底层合并去重。到期目录失败仍可由当天已观察的成交补足部分候选。超出上述根的特殊合约日历须另行核实。
+3. 全市场逐笔覆盖所有到期日，默认按单笔美元权利金估算值达到 10 万告警。普通合约乘数假设为 100，带数字的根需显式声明 `multipliers`。同一精确合约按主动买卖侧分别维护最近 500 毫秒的滑动窗口。跨场所累计达阈值时标为疑似扫单并消耗该组，下一组只加入新成交。乱序的早期成交不与已收到的未来成交聚合，仍可独立触发单笔大单。保留条件码，组合、拍卖及未分类大单只展示，不能作为方向催化。取消、更正单单列计数，不回写已发布的估计。收到匹配的订阅确认后才开始接收。仅在同一纽约日最近十万笔缓存内按合约、时间、序列与场所去重。同日重连保留去重记录，跨日清空。
+4. 使用成交前最近的有效 NBBO，最大年龄 1500 毫秒。仅对区间内、单腿可分类成交，按距中价相对半价差的偏移估算主动方。绝对偏移小于 0.5、锁盘、交叉、超时或缺报价均保留未知。条件码 145（买方主动）或 146（卖方主动）与价格推测方向相反时也保留未知，不参与同侧聚合。假设对侧为做市商时，反向张数等于负偏移乘成交张数。该值不能确认交易者身份、开平仓、持仓或市场总 GEX。乱序早到时间戳不会覆盖较新的报价或恢复已锁盘的报价。断线前报价不参与重连后的推断。
+5. 行情线在开盘前 15 分钟开始申请，收盘后两分钟停止。额度包含其它 TWS 及 API 占用，实际可用数应由部署者调整。持仓、手动锁定、常驻依次优先，其余按分组配额和分数分配，空位可借，预留不可借。异动强度 15 分钟后减半，30 分钟后消退。行情线超限时降低有效上限，每分钟逐条试探。先取消再复用，同一会话按已确认合约去重。计划入选、实际订阅、真实类型且本机 90 秒内收到最新价回调、闭合 RSI 就绪各自计数。
+6. 盘中按选中标的请求有限一天 RTH TRADES 一分钟快照，每标的间隔至少一分钟，同日连接重建沿用上一次请求时间，最多三个并发、启动间隔至少 400 毫秒；遇节流退避。历史接口和行情线是不同约束。历史查询明确拒权、合约无法确认或请求无效时停止当日该标的分钟请求，候选行显示 `history_stopped`。拒权状态跨重启保留，不影响已获许可的 L1 行情。盘中停查不会占用盘后尝试次数。延迟或缺柱会降低捕获率。两秒闭合缓冲后用完整柱计算 1 分钟和 5 分钟 RSI14 下穿 30、典型价估算的日内 VWAP 上穿、突破前 20 根最高价且成交量达到均量两倍。缺口重置滚动窗口，全天 VWAP 要求从开盘连续，指数不以缺失成交量触发量价事件。
+7. 盘后可用 `backfill` 指定最多尝试的不同标的数，默认为 0。收盘后三分钟到美东 20 时，优先候选后补其余已知标的，最多三次尝试。仅当合并得到完整交易日的每根 RTH 分钟柱才记作 `backfilled`。空页、局部页或错误计入 `backfill_errors`，后续补齐会从该计数移除。尝试前先按交易日记录标的、时间和次数，重启后仍计算在内。间隔至少 60 秒，遇拒权或不可识别的合约立即停止该标的。当日本地补录与 IBKR 合并后完整的已尝试标的也计入完成。按现有权限和时间尽力补齐。没有完整交易时段的标的分为部分可评估与未知。复盘按标的、结束分钟、策略逐条匹配实际发出记录，保留入池原因和同日 15 分钟后收盘回报。后补或修订不会追记实时捕获。已发出且在重算中消失的信号计入 revised。盘后首次观测的期权标的和新增受保护标的也计入复盘总数。跨日或正常停机时保存最后一轮盘后补录，次日开盘前可见。运行中的主机若休眠跨过收盘和午夜，恢复时用原交易日的收盘时间处理已有数据，缺少的分钟不会补零。
+
+## 私有只读接口与维护
+
+- `GET /api/v1/market/radar` 可选 `scope=all|selected|live|waiting|expiring|flow|premarket`、精确大写 `symbol`、`offset`（0 至 100000）和 `limit`（1 至 100）。筛选限定候选页和标的明细，汇总保持全池口径。最近异动、切换、信号和复盘各返回至多 100 条。收盘前展示已存的上一交易日复盘。
+- `GET /api/v1/market/radar/alerts` 必填纽约日 `session_date`（当天或之前 14 个自然日）。可选底层 `symbol`、`expiry`、`kind`、`taker`、整美元下限 `min_premium`（最多 12 位）。扫单聚合按整组金额筛选。服务端先筛选后按毫秒和稳定键倒序返回 100 条。将 `next_cursor` 原样作为 `before` 并保留相同条件继续，空游标表示结束。只读连接与采集写入隔离。后补的更新时刻可能出现在刚读过的页面，回到头页查看新单。只写入满足采集阈值的告警，降低查询门槛不能还原小额逐笔。
+- `coverage` 保留该日首末接受成交的美东毫秒数、建立订阅次数、观察到的中断及迟到超过 60 秒的丢弃数。首末时间不代表期间连续覆盖。盘中启动、中断、停机、数据损坏和未获权限时都有漏报风险，重连不会追补逐笔。无记录与没有交易不同。IB 的 `quote_ms` 是回调接收时间，不能用它判断最后一笔交易发生时刻。
+- `GET /api/v1/market/radar/interest` 必填实际 `root`、`expiry`，可指定 `session_date` 和更早的 `compare_date`。Theta 的 OI 按公布日显示，持仓业务日依上一交易日推定。按同根、到期日、行权价和方向配对，只在两日可比集合上求差。无记录和零持仓分开。按变化绝对值返回前 500 个合约，汇总取完整集合。成功读取可缓存五分钟。需要日内接收时间轴时使用原有 IBKR OPRA 观测接口，切勿将一次公布插值成逐分钟持仓。
+- 未配置时接口返回 503。上游断线时查看各源状态、实时数量与最后观测时间。SQLite 按授权组合在同一私有目录分库。分钟线、告警和复盘保留约 14 天，合成日线约 400 天。停用授权后停服并按许可处理相应存储。禁止将本机文件加入仓库或网盘备份。
+- 无账户验证可运行 `cargo test --locked --workspace radar` 和 `cargo test --locked -p finance-ib --test read_only_market`。测试包含合成 SDK 回放、本地 WebSocket、SQLite 恢复和资金精度。

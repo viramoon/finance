@@ -100,6 +100,8 @@ cargo test --locked --offline -p finance-api --test bars --test market_options -
 
 若 `/api/v1/market/binance/status` 返回 `disabled_by_profile`，核对 API 的 `FINANCE_BINANCE_CONFIG` 和 `FERTILE_PROFILE`。若配置已启用，采集端实际状态查看独立日志，数据持久进度查看 F3 水位。独立 API 的期权查询返回 `market_read_source_unavailable` 时，检查部署是否接入获准的共享行情所有者。接入后，深度的 `permission_unconfirmed` 表示须核对 L1、TotalView 和 EDS，`reset` 时清空两侧。历史窗口 404 时核对所有者取得的窗口，`expired` 表示该合约在 F12 读取时已不可得。[第三批接口与权限](docs/api.md#第三批读契约)
 
+核对两日持仓量时，先查看 `GET /api/v1/options/open-interest` 返回的 `phase`、`started_at`、`retained_from` 和标的目录。选定同一股票与到期日后，用 `available_dates` 选择两个有记录的美东日期。两个日期之间可以跨周末。若当天无到期合约，0DTE 为空。若有合约但无观测，依次检查 OPRA 授权、实时类型、发现状态、轮换进度和截断标记。进程重启会清空展示窗口，历史成交分钟线不能补回持仓量。断线期间只参考带时间戳的历史读数。
+
 排查期权链时，按快照 `as_of` 的美东日期核对到期日。订阅覆盖返回 `500 / market_read_failed` 时，在行情所有者侧核对响应键的 `con_id`、OPRA 产品和 OI 请求参数。
 
 ## 第四批期权流读契约验收
@@ -502,3 +504,7 @@ PY
 "$FINANCE_PYTHON" -m fertile_finance.convert_research_csv --help
 "$FINANCE_PYTHON" -m fertile_finance.research_catalog --help
 ```
+
+## 市场雷达验收
+
+默认关闭。按[市场雷达](docs/integrations/market-radar.md)先只启用已授权的本地历史，再分别核对 Theta 到期目录和全市场流、IBKR 专用只读连接。先看各源状态和有效额度，再比对已选、实际订阅、新鲜行情与指标就绪。复盘时检查完整、部分和未知标的数。停用前停止该实例，移除 `api.market_radar` 后重启，确认两个雷达接口恢复 503。
