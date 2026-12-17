@@ -534,3 +534,25 @@ fn scanner_grace_survives_multiple_allocations_even_with_a_daily_score() {
     pool.allocate(&names, 1_320_000, &plan);
     assert!(pool.slots.contains_key("WARM"));
 }
+
+#[test]
+fn direction_coverage_counts_small_prints_quiet_books_and_deduplicates() {
+    let mut tape = Tape::default();
+    let mut b = Batch::default();
+    ingest(&mut tape, &quote(36000000, "1.00", "1.10"), &mut b);
+    for (ms, seq, condition, price) in [
+        (36000001, 1, 18, "1.05"),
+        (36000002, 2, 18, "1.10"),
+        (36000002, 2, 18, "1.10"),
+        (36000003, 3, 35, "1.10"),
+        (36002000, 4, 18, "1.00"),
+    ] {
+        ingest(&mut tape, &trade(ms, seq, 1, condition, price), &mut b);
+    }
+    let v = &b.pulses["SYNTH"];
+    assert_eq!(
+        (v.trades, v.eligible_trades, v.fresh_books, v.signed_trades),
+        (4, 3, 2, 1)
+    );
+    assert!(b.alerts.is_empty());
+}

@@ -230,7 +230,7 @@
       "source": "使用 protocol/v1/examples.json 的固定合成事件与手写序号、修订及价格，在临时根生成并替换合成 Parquet 行，校验最新查询、目录代际切换、挂起批次重试和旧索引回填。执行 sh scripts/export-projection-review-source.sh 可导出当前提交的测试源码和输入。"
     },
     "tests/test_target_execution.py": {
-      "sha256": "2e13936e69b2ee3ae8f4ce7b836c04a3d2767bc0bdb3b23bc7848fd645e90452",
+      "sha256": "7546089e8bee8d9f4c67e731f551eb69d1227546f47ae089b425cc44a12d967e",
       "generator": "scripts/export-execution-review-source.sh",
       "seed": "fixed",
       "source": "手写合成的闭合行情、股数、报价及临界值，在临时 SQLite 中验证目标执行和 SDK 回报。用 sh scripts/export-execution-review-source.sh 导出提交的测试源码。 预约完成后的边界测试以固定纳秒、断点、临时报价文件及本地 SDK 回调构造，不连接网关。 多标的恢复测试以固定合成目标和离线回报验证减仓取消、部分成交及重启，未接入外部账户。"

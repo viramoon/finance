@@ -12,6 +12,7 @@ mod store;
 mod theta;
 pub use config::Config;
 pub(crate) use model::{RadarFocus, RadarScope};
+pub use state::trial::evidence;
 
 use crate::{
     ApiError, ErrorBody,

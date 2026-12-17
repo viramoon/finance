@@ -204,6 +204,8 @@ pub enum Signal {
 pub struct Scan {
     pub latest: Option<Factors>,
     pub signals: Vec<(u16, Signal)>,
+    /// Comparisons with all required inputs, including negative results.
+    pub evaluated: BTreeMap<Signal, u16>,
     pub contiguous: u16,
 }
 
@@ -221,7 +223,21 @@ pub fn session_bar(bars: &BTreeMap<u16, Bar>, end: u16) -> Option<Bar> {
 /// Rebuild from at most one session so that historical revisions are honored.
 /// Gaps reset the rolling window. An incomplete day cannot produce a session VWAP.
 pub fn scan(bars: &BTreeMap<u16, Bar>, cutoff: u16) -> Scan {
+    scan_observing(bars, cutoff, |_, _| {})
+}
+
+/// Count the actual comparisons. The caller can restrict its own live counts
+/// to forward edges without retaining an extra time series for every symbol.
+pub fn scan_observing(
+    bars: &BTreeMap<u16, Bar>,
+    cutoff: u16,
+    mut observe: impl FnMut(u16, Signal),
+) -> Scan {
     let mut out = Scan::default();
+    let mut evaluated = |t, signal| {
+        *out.evaluated.entry(signal).or_default() += 1;
+        observe(t, signal);
+    };
     let cutoff = cutoff.min(CLOSE);
     if cutoff <= OPEN {
         return out;
@@ -248,12 +264,18 @@ pub fn scan(bars: &BTreeMap<u16, Bar>, cutoff: u16) -> Scan {
         last = t;
         out.contiguous += 1;
         let rsi = one.push(bar.close);
+        if prev1.is_some() && rsi.is_some() {
+            evaluated(t, Signal::Rsi1m);
+        }
         if cross_below(prev1, rsi) {
             out.signals.push((t, Signal::Rsi1m))
         }
         prev1 = rsi;
         if (t - OPEN).is_multiple_of(5) && out.contiguous >= 5 {
             let r = five.push(bar.close);
+            if prev5.is_some() && r.is_some() {
+                evaluated(t, Signal::Rsi5m);
+            }
             if cross_below(prev5, r) {
                 out.signals.push((t, Signal::Rsi5m))
             }
@@ -268,6 +290,9 @@ pub fn scan(bars: &BTreeMap<u16, Bar>, cutoff: u16) -> Scan {
                 high = high.max(b.high);
             }
             ratio = (bar.volume * D::from(20)).checked_div(sum);
+            if ratio.is_some() {
+                evaluated(t, Signal::Breakout);
+            }
             if bar.close > high && ratio.is_some_and(|r| r >= D::from(2)) {
                 out.signals.push((t, Signal::Breakout))
             }
@@ -279,6 +304,9 @@ pub fn scan(bars: &BTreeMap<u16, Bar>, cutoff: u16) -> Scan {
             vwap = weighted.checked_div(volume);
             if let Some(avg) = vwap {
                 let above = bar.close > avg;
+                if above_vwap.is_some() {
+                    evaluated(t, Signal::VwapReclaim);
+                }
                 if above && above_vwap == Some(false) {
                     out.signals.push((t, Signal::VwapReclaim))
                 }

@@ -8,7 +8,7 @@ use finance_ib::market::ScannerCode;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
@@ -26,7 +26,7 @@ pub struct Config {
     pub theta: Option<Theta>,
     pub ib: Option<Broker>,
 }
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Theta {
     pub access: ProductPolicy,
@@ -39,7 +39,7 @@ pub struct Theta {
     #[serde(default)]
     pub multipliers: BTreeMap<String, u32>,
 }
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Broker {
     pub access: ProductPolicy,
@@ -53,7 +53,7 @@ pub struct Broker {
     #[serde(default)]
     pub backfill: usize,
 }
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Scanner {
     pub codes: Vec<ScannerCode>,

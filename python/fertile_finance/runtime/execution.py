@@ -19,10 +19,12 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import sys
 import time
 
 from ..domain.strategy_evaluation import _unique_object
+from . import trial
 from .targets import BUNDLE_LIMITS_VERSION, digest_row
 from .execution_checks import Halt, require
 from .execution_layer import (
@@ -70,9 +72,11 @@ class Limits:
         )
         for name, con_id in self.contracts.items():
             require(
-                re.fullmatch(r"[A-Z][A-Z0-9-]{0,15}\.XNYS", name)
+                re.fullmatch(
+                    r"[A-Z][A-Z0-9-]{0,15}\.(XNYS|XNAS|ARCX|ARCA|NASDAQ|NYSE)", name
+                )
                 and type(con_id) is int
-                and 0 < con_id < 2**31,
+                and 0 < con_id < 2**31 - 1,
                 "invalid_contract",
             )
         require(
@@ -138,6 +142,7 @@ def initialize(db):
             con_id INTEGER, created_ns TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS by_offset ON executions(replay_offset);
+        CREATE INDEX IF NOT EXISTS by_pending ON executions(status) WHERE status='pending';
         CREATE INDEX IF NOT EXISTS by_instrument ON executions(instrument, replay_offset);
     """)
 
@@ -387,10 +392,23 @@ def settle(db, ref, status, filled):
     require(filled == qty, "incomplete_fill")
 
 
+def _active_decision(source, plan):
+    row = source.execute(
+        "SELECT state,plan_sha256,following,at_ns FROM trial_heartbeat WHERE id=1"
+    ).fetchone()
+    require(
+        row is not None
+        and row[:3] == ("following", plan, 1)
+        and 0 <= time.time_ns() - row[3] <= 45_000_000_000,
+        "inactive_decision",
+    )
+
+
 class PaperVenue:
     """Apply broker constraints to an already selected market book."""
 
-    def __init__(self, source, db, limits, broker, target, cid):
+    def __init__(self, source, db, limits, broker, target, cid, *, intraday=False):
+        self.intraday = intraday
         self.source, self.db, self.limits, self.broker = source, db, limits, broker
         self.target, self.cid = target, cid
 
@@ -410,6 +428,8 @@ class PaperVenue:
 
         def validate():
             require(checkpoint(self.source) == t.offset, "superseded")
+            if self.intraday:
+                _active_decision(self.source, self.limits.plan_sha256)
             check_signal()
 
         def reserve():
@@ -445,17 +465,55 @@ class PaperVenue:
         settle(self.db, t.key(), *outcome)
 
 
-def paper(source, db, limits, broker, market: Market, *, expected_offset=None):
+def reconcile_pending(db, broker):
     # Reconcile even when a newer decision superseded an uncertain submission.
     broker.check_open_orders()
     for ref, con_id, delta in db.execute(
         "SELECT ref,con_id,delta FROM executions WHERE status='pending'"
     ).fetchall():
         settle(db, ref, *broker.reconcile(ref, con_id, delta))
+
+
+def paper(
+    source,
+    db,
+    limits,
+    broker,
+    market: Market,
+    *,
+    expected_offset=None,
+    inspect_idle=False,
+    intraday=False,
+):
+    reconcile_pending(db, broker)
     offset = checkpoint(source)
     require(_ledger_offset(db) <= offset, "checkpoint_regressed")
     require(expected_offset is None or offset == expected_offset, "superseded")
     targets = batch(source, offset)
+    observed = None
+    if source.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='trial_frames'"
+    ).fetchone():
+        observed = source.execute(
+            "SELECT plan_sha256,targets,input_kind,following,event_ns FROM trial_frames WHERE replay_offset=?",
+            (offset,),
+        ).fetchone()
+        if observed is not None:
+            require(observed[0] == limits.plan_sha256, "unapproved_target")
+            require(observed[1] == len(targets), "inconsistent_target_count")
+    if intraday and offset:
+        if observed is None or observed[2] != "ib_minutes" or observed[3] != 1:
+            raise Halt("live_minute_required")
+        require(
+            all(t.stamp == observed[4] for t in targets), "inconsistent_target_time"
+        )
+        if db.execute(
+            """SELECT 1 FROM trial_attempts WHERE replay_offset=? AND plan_sha256=?
+            AND result='closed_skip' LIMIT 1""",
+            (offset, limits.plan_sha256),
+        ).fetchone():
+            _checked_positions(broker, limits)
+            raise Halt("outside_regular_session")
     todo = []
     incomplete_reduction = False
     for t in targets:
@@ -476,20 +534,19 @@ def paper(source, db, limits, broker, market: Market, *, expected_offset=None):
             continue
         limits.validate(t)
         todo.append(t)
-    if not todo:
+    if not todo and not inspect_idle:
         return 0
 
-    holdings = broker.positions()
+    holdings = _checked_positions(broker, limits)
     orders = []
     for t in todo:
         cid = limits.contracts[t.symbol]
         held = holdings.get(cid, 0)
-        require(
-            0 <= held <= limits.max_shares and held == int(held), "unsupported_position"
-        )
         orders.append((t.shares - int(held), t, cid, int(held)))
     count = 0
-    for delta, t, cid, previous in sorted(orders, key=lambda x: x[0]):
+    # Complete reductions before increasing exposure. A no-op must not
+    # create a write that makes a pre-submission closed session ambiguous.
+    for delta, t, cid, previous in sorted(orders, key=lambda x: (x[0] == 0, x[0])):
         if delta > 0:
             require(not incomplete_reduction, "incomplete_reduction")
         if not delta:
@@ -497,9 +554,15 @@ def paper(source, db, limits, broker, market: Market, *, expected_offset=None):
                 require(checkpoint(source) == t.offset, "superseded")
                 journal(db, t, previous, None, "unchanged", 0, cid)
             continue
+        if intraday:
+            _active_decision(source, limits.plan_sha256)
         intent = Intent("ibkr", t.symbol, previous, t.shares)
         broker.prepare(t.symbol, cid)
-        route(intent, market, PaperVenue(source, db, limits, broker, t, cid))
+        route(
+            intent,
+            market,
+            PaperVenue(source, db, limits, broker, t, cid, intraday=intraday),
+        )
         count += 1
     return count
 
@@ -519,7 +582,319 @@ def quiet_sdk():
         logging.disable(previous)
 
 
-def run(root, policy, follow, *, market=None, venue=None):
+def _paper_setup(policy, *, strict=False):
+    from .paper_gateway import clients, endpoint
+
+    account = os.environ.get("IB_ALLOWED_ACCOUNT", "")
+    require(
+        os.environ.get("IB_ACCOUNT_MODE") == "paper"
+        and re.fullmatch(r"DU[0-9]+", account),
+        "paper_account_required",
+    )
+    endpoint()
+    clients()
+    require(policy.is_absolute(), "invalid_policy")
+    try:
+        require(policy.parent.resolve() == policy.parent, "unsafe_policy")
+        fd = os.open(policy, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            meta = os.fstat(fd)
+            require(
+                stat.S_ISREG(meta.st_mode)
+                and meta.st_uid == os.getuid()
+                and meta.st_nlink == 1
+                and (
+                    stat.S_IMODE(meta.st_mode) == 0o600
+                    or (
+                        not strict
+                        and not meta.st_mode & 0o022
+                        and policy.parent.stat().st_uid == os.getuid()
+                        and stat.S_IMODE(policy.parent.stat().st_mode) == 0o700
+                    )
+                ),
+                "unsafe_policy",
+            )
+            data = stream.read(65537)
+        require(len(data) <= 65536, "invalid_policy")
+        limits = Limits(**json.loads(data, object_pairs_hook=_unique_object))
+    except (OSError, TypeError, ValueError, RecursionError):
+        raise Halt("invalid_policy") from None
+    name = "paper-" + hashlib.sha256(account.encode()).hexdigest()[:24]
+    return account, name, limits
+
+
+def preflight(root, policy, symbol, market=None):
+    """Neither path creates an execution ledger, settles orders, or calls submit."""
+    from .paper_gateway import Gateway, IBQuotes, _native, endpoint
+
+    account, name, limits = _paper_setup(policy, strict=True)
+    directory = root / "finance-state/decisions"
+    path = directory / (name + ".sqlite3")
+    require(
+        directory.resolve().is_relative_to(root) and not path.is_symlink(),
+        "unsafe_path",
+    )
+    if path.exists():
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            require(
+                db.execute(
+                    "SELECT 1 FROM executions WHERE status='pending' LIMIT 1"
+                ).fetchone()
+                is None,
+                "order_unconfirmed",
+            )
+    with quiet_sdk():
+        _native()
+        if symbol is not None:
+            require(symbol in limits.contracts, "unapproved_target")
+            cid = limits.contracts[symbol]
+            with ExitStack() as stack:
+                gw = stack.enter_context(Gateway(account))
+                _inspect(gw, limits)
+                gw.prepare(symbol, cid)
+                feed = (
+                    market
+                    if market is not None
+                    else stack.enter_context(IBQuotes(account, limits.contracts))
+                )
+                book = feed.book(symbol)
+                bid, ask = book.bid, book.ask
+                require(0 < bid <= ask, "invalid_quote")
+                require(
+                    (ask - bid) * 10000 <= bid * limits.max_deviation_bps,
+                    "price_deviation",
+                )
+                for price in (bid, ask):
+                    tick = gw.tick_size(price)
+                    require(tick > 0 and price % tick == 0, "invalid_increment")
+                book.verify()
+                with gw.cv:
+                    require(
+                        gw.confirmed
+                        and not gw.failure
+                        and not gw.open
+                        and gw.client.isConnected(),
+                        "session_changed",
+                    )
+    return {
+        "mode": "paper",
+        "port": endpoint(),
+        "approved": len(limits.contracts),
+        "check": "account_and_book" if symbol is not None else "offline",
+        "order_permission": "unverified",
+        "orders": 0,
+    }
+
+
+def _inspect(gateway, limits):
+    gateway.check_open_orders()
+    _checked_positions(gateway, limits)
+
+
+def _checked_positions(gateway, limits):
+    holdings = gateway.positions()
+    for cid in limits.contracts.values():
+        held = holdings.get(cid, 0)
+        require(
+            0 <= held <= limits.max_shares and int(held) == held, "unsupported_position"
+        )
+    return holdings
+
+
+def _follow_paper(
+    source, db, account, limits, follow, market, wait_for_open, verify_every, intraday
+):
+    from .paper_gateway import Gateway, IBQuotes, endpoint, clients
+
+    quote = market.source if isinstance(market, Snapshot) else None
+    policy = hashlib.sha256(
+        json.dumps(
+            [
+                vars(limits),
+                endpoint(),
+                clients(),
+                quote,
+                wait_for_open,
+                verify_every,
+                intraday,
+            ],
+            sort_keys=True,
+        ).encode()
+    ).hexdigest()
+    trial.setup(db, decisions=False, policy=policy)
+    progress = trial.Progress(db, limits.plan_sha256, follow)
+    seen, waiting = None, None
+    retry_probe = False
+    retry_at = 0
+    verify_at = 0
+    offset = 0
+    target_count = None
+    try:
+        while True:
+            current = checkpoint(source)
+            require(current >= offset, "checkpoint_regressed")
+            offset = current
+            target_count = None
+            now = time.monotonic()
+            if waiting == offset and now < retry_at:
+                progress.beat("waiting_session", offset)
+            elif seen is not None and (retry_probe or seen == offset):
+                if verify_every and now >= verify_at:
+                    progress.beat("verifying", seen)
+                    try:
+                        with quiet_sdk(), Gateway(account) as gateway:
+                            _inspect(gateway, limits)
+                    except Halt as exc:
+                        # A known idle, read-only probe can straddle the nightly
+                        # reset. Do not advance or re-send any execution here.
+                        if str(exc) not in (
+                            "gateway_timeout",
+                            "gateway_unavailable",
+                            "disconnected",
+                        ):
+                            raise
+                        progress.beat(
+                            "reconnecting", seen, result="probe_offline", count=0
+                        )
+                        retry_probe = True
+                        verify_at = time.monotonic() + 60
+                    else:
+                        progress.beat("following", seen, result="verified", count=0)
+                        retry_probe = False
+                        verify_at = time.monotonic() + verify_every
+                else:
+                    progress.beat("reconnecting" if retry_probe else "following", seen)
+            else:
+                target_count = source.execute(
+                    "SELECT count(*) FROM execution_targets WHERE replay_offset=?",
+                    (offset,),
+                ).fetchone()[0]
+                progress.beat("checking", offset)
+                before = db.total_changes
+                try:
+                    with quiet_sdk(), ExitStack() as stack:
+                        gateway = stack.enter_context(Gateway(account))
+                        feed = (
+                            market
+                            if market is not None
+                            else stack.enter_context(
+                                IBQuotes(account, limits.contracts)
+                            )
+                        )
+                        count = paper(
+                            source,
+                            db,
+                            limits,
+                            gateway,
+                            feed,
+                            expected_offset=offset,
+                            inspect_idle=True,
+                            intraday=intraday,
+                        )
+                except Halt as exc:
+                    # Only a closed session found BEFORE any write can wait.
+                    # Never retry a reservation, a recovery or an ambiguous send.
+                    if not (
+                        (wait_for_open or intraday)
+                        and str(exc) == "outside_regular_session"
+                        and db.total_changes == before
+                        and not db.in_transaction
+                    ):
+                        raise
+                    if intraday:
+                        # The last closed minute is valid for indicator history.
+                        # Never carry its unexecuted intent to the next session.
+                        progress.beat(
+                            "following",
+                            offset,
+                            result="closed_skip",
+                            count=0,
+                            targets=target_count,
+                        )
+                        seen, waiting = offset, None
+                        verify_at = time.monotonic() + verify_every
+                    else:
+                        progress.beat(
+                            "waiting_session",
+                            offset,
+                            result="closed",
+                            count=0,
+                            targets=target_count,
+                        )
+                        waiting = offset
+                        retry_at = time.monotonic() + 60
+                else:
+                    progress.beat(
+                        "following" if follow else "finished",
+                        offset,
+                        result="checked",
+                        count=count,
+                        targets=target_count,
+                    )
+                    print(
+                        json.dumps(
+                            {
+                                "mode": "paper",
+                                "venue": "ibkr",
+                                "offset": offset,
+                                "orders": count,
+                            }
+                        ),
+                        flush=True,
+                    )
+                    seen, waiting = offset, None
+                    verify_at = time.monotonic() + verify_every
+            if not follow:
+                return
+            time.sleep(1)
+    except KeyboardInterrupt:
+        if db.in_transaction:
+            db.rollback()
+        progress.beat("stopped", offset)
+        raise
+    except Exception as exc:
+        # Preserve pending rows on disconnect. Do not log broker text.
+        if db.in_transaction:
+            db.rollback()
+        reason = str(exc) if isinstance(exc, Halt) else "execution_unavailable"
+        progress.beat("halted", offset, result=reason, targets=target_count)
+        raise
+
+
+def reconcile_only(root, policy):
+    from .paper_gateway import Gateway
+
+    account, name, _ = _paper_setup(policy, strict=True)
+    path = root / "finance-state/decisions" / (name + ".sqlite3")
+    require(
+        path.resolve().is_relative_to(root)
+        and path.is_file()
+        and not path.is_symlink(),
+        "missing_paper_ledger",
+    )
+    with (
+        open(path, "rb") as lock,
+        closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db,
+    ):
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        db.execute("PRAGMA synchronous=FULL")
+        with quiet_sdk(), Gateway(account) as gateway:
+            reconcile_pending(db, gateway)
+        return {"mode": "paper", "check": "reconciled", "orders": 0}
+
+
+def run(
+    root,
+    policy,
+    follow,
+    *,
+    market=None,
+    venue=None,
+    wait_for_open=False,
+    intraday=False,
+    verify_every=0,
+    strict=False,
+):
     directory = root / "finance-state/decisions"
     source_path = directory / "decisions.sqlite3"
     require(
@@ -540,20 +915,20 @@ def run(root, policy, follow, *, market=None, venue=None):
     account = ""
     limits = None
     if policy is not None:
-        account = os.environ.get("IB_ALLOWED_ACCOUNT", "")
+        account, name, limits = _paper_setup(policy, strict=strict)
+    require(
+        not (wait_for_open or verify_every or intraday)
+        or (follow and limits is not None),
+        "paper_follow_required",
+    )
+    if intraday:
         require(
-            os.environ.get("IB_ACCOUNT_MODE") == "paper"
-            and re.fullmatch(r"DU[0-9]+", account),
-            "paper_account_required",
+            not wait_for_open
+            and limits is not None
+            and limits.max_signal_age_seconds <= 180,
+            "intraday_policy_required",
         )
-        require(
-            os.environ.get("IB_GATEWAY_ADDRESS", "127.0.0.1:4002") == "127.0.0.1:4002",
-            "paper_endpoint_required",
-        )
-        name += "-" + hashlib.sha256(account.encode()).hexdigest()[:24]
-        limits = Limits(
-            **json.loads(policy.read_text(), object_pairs_hook=_unique_object)
-        )
+    require(verify_every == 0 or 60 <= verify_every <= 3600, "invalid_probe_interval")
     path = directory / (name + ".sqlite3")
     require(not path.is_symlink(), "unsafe_path")
     with (
@@ -565,28 +940,24 @@ def run(root, policy, follow, *, market=None, venue=None):
         ctx.prec = 80
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         initialize(db)
+        if limits is not None:
+            _follow_paper(
+                source,
+                db,
+                account,
+                limits,
+                follow,
+                market,
+                wait_for_open,
+                verify_every,
+                intraday,
+            )
+            return
         seen = None
         while True:
             offset = checkpoint(source)
             if seen != offset:
-                if limits is None:
-                    count = simulate(source, db, market, venue, end=offset)
-                else:
-                    # Never forward native SDK diagnostics, including exception payloads.
-                    from .paper_gateway import Gateway, IBQuotes
-
-                    with quiet_sdk(), ExitStack() as stack:
-                        gateway = stack.enter_context(Gateway(account))
-                        feed = (
-                            market
-                            if market is not None
-                            else stack.enter_context(
-                                IBQuotes(account, limits.contracts)
-                            )
-                        )
-                        count = paper(
-                            source, db, limits, gateway, feed, expected_offset=offset
-                        )
+                count = simulate(source, db, market, venue, end=offset)
                 print(
                     json.dumps(
                         {
@@ -605,7 +976,7 @@ def run(root, policy, follow, *, market=None, venue=None):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--mode", choices=("simulate", "paper"), default="simulate")
     parser.add_argument("--policy", type=Path)
     parser.add_argument("--venue", help="simulation venue name, or ibkr for paper")
@@ -616,7 +987,54 @@ def main():
         "--quote-source", help="expected publisher of the external snapshot"
     )
     parser.add_argument("--follow", action="store_true")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument(
+        "--check",
+        action="store_true",
+        help="validate Paper settings and installed SDK offline, never submit",
+    )
+    action.add_argument(
+        "--probe",
+        metavar="SYMBOL",
+        help="read the Paper account, contract and quote, never submit",
+    )
+    action.add_argument(
+        "--reconcile-only",
+        action="store_true",
+        help="settle pending Paper references without submitting new orders",
+    )
+    session = parser.add_mutually_exclusive_group()
+    session.add_argument(
+        "--intraday",
+        action="store_true",
+        help="IB minute follow only. Skip closed-session targets permanently.",
+    )
+    session.add_argument(
+        "--wait-for-open",
+        action="store_true",
+        help="in Paper follow mode, wait on pre-submit closed sessions only",
+    )
+    parser.add_argument(
+        "--verify-every",
+        type=int,
+        default=0,
+        metavar="SECONDS",
+        help="optional read-only account check while following (60-3600)",
+    )
     args = parser.parse_args()
+    checking = args.check or args.probe is not None or args.reconcile_only
+    if checking and (
+        args.mode != "paper"
+        or args.follow
+        or args.wait_for_open
+        or args.verify_every
+        or args.intraday
+    ):
+        parser.error("Paper checks cannot be combined with execution or follow options")
+    if (args.wait_for_open or args.verify_every or args.intraday) and not (
+        args.mode == "paper" and args.follow
+    ):
+        parser.error("session options and --verify-every require --mode paper --follow")
     if (args.mode == "paper") != (args.policy is not None):
         parser.error("--policy is required only in paper mode")
     if (args.quote_file is None) != (args.quote_source is None):
@@ -630,7 +1048,25 @@ def main():
             if args.quote_file is not None
             else None
         )
-        run(root.resolve(), args.policy, args.follow, market=market, venue=args.venue)
+        if checking:
+            require(args.venue in (None, "ibkr"), "unsupported_venue")
+            if args.reconcile_only:
+                result = reconcile_only(root.resolve(), args.policy)
+            else:
+                result = preflight(root.resolve(), args.policy, args.probe, market)
+            print(json.dumps(result), flush=True)
+            return 0
+        run(
+            root.resolve(),
+            args.policy,
+            args.follow,
+            market=market,
+            venue=args.venue,
+            wait_for_open=args.wait_for_open,
+            intraday=args.intraday,
+            verify_every=args.verify_every,
+            strict=True,
+        )
         return 0
     except Halt as exc:
         print(str(exc), file=sys.stderr)

@@ -165,6 +165,65 @@ class ExecutionTests(unittest.TestCase):
             )
         self.assertFalse(list(path.parent.glob("paper-*")))
 
+    def test_committed_frames_include_warm_up_and_survive_restart(self):
+        replay = self.root / "paper-bars"
+        path = self.root / decision.STATE_DIRECTORY / decision.DATABASE_NAME
+        instrument = "TEST.ARCA"
+        plan = SmaCrossoverPlan(instrument, 2, 3, 10)
+        self.assertEqual(
+            plan.content_sha256,
+            "ddddb871160271bfa71486dbb68f13d13569b40057bf0d020bfe067f9cc7be8b",
+        )
+        decoded = SmaCrossoverPlan.from_json(json.dumps(plan.as_dict()))
+        self.assertEqual(decoded, plan)
+        legacy = SmaCrossoverPlan(SYMBOL, 2, 3, 10)
+        with self.assertRaises(ValueError):
+            SmaCrossoverPlan.from_json(
+                json.dumps(
+                    {**plan.as_dict(), "plan_version": legacy.as_dict()["plan_version"]}
+                )
+            )
+        replay.write_text(
+            "".join(
+                bar(i, p).replace(SYMBOL, instrument).replace("XNYS", "ARCA")
+                for i, p in enumerate([10, 11, 12, 13, 8])
+            )
+        )
+        for _ in range(2):
+            decision._consume(plan, replay, path, follow=False, stopped=lambda: False)
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(
+                db.execute(
+                    "SELECT event_ns,targets FROM trial_frames ORDER BY replay_offset"
+                ).fetchall(),
+                [("100", 0), ("101", 0), ("102", 1), ("103", 1), ("104", 1)],
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT state,following,plan_sha256 FROM trial_heartbeat"
+                ).fetchone(),
+                ("finished", 0, plan.content_sha256),
+            )
+            db.execute(
+                "CREATE TRIGGER fail_evidence BEFORE INSERT ON trial_frames BEGIN SELECT RAISE(ABORT, 'stop'); END"
+            )
+            committed = replay.stat().st_size
+            with replay.open("a") as stream:
+                stream.write(
+                    bar(5, 9).replace(SYMBOL, instrument).replace("XNYS", "ARCA")
+                )
+            with self.assertRaises(sqlite3.IntegrityError):
+                decision._consume(
+                    plan, replay, path, follow=False, stopped=lambda: False
+                )
+            self.assertEqual(
+                db.execute("SELECT replay_offset FROM decision_checkpoint").fetchone(),
+                (committed,),
+            )
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM execution_targets").fetchone(), (3,)
+            )
+
     def test_target_insert_failure_rolls_back_checkpoint_and_decision(self):
         replay = self.root / "bars"
         replay.write_text("".join(bar(i, p) for i, p in enumerate([10, 11, 12])))
@@ -944,6 +1003,703 @@ class PaperAdapterTests(unittest.TestCase):
                 return_value=(wrapper, OfflineClient, contract, order),
             )
         )
+
+    def _policy_file(self, root):
+        policy = root / "private.json"
+        policy.write_text(
+            json.dumps(vars(execution.Limits(PLAN, {SYMBOL: 37}, 50, "1000", 100, 60)))
+        )
+        policy.chmod(0o600)
+        return policy
+
+    def test_early_decoder_exits_and_reconnect_failures(self):
+        decoder = paper_gateway.import_module("ibapi.decoder")
+        position = decoder.PositionProto(account=ACCOUNT, position="5")
+        position.contract.symbol = "ONE"
+        order = decoder.OpenOrderProto(orderId=5)
+        order.contract.conId = 37
+        order.order.account = ACCOUNT
+        for message, callback, failure in [
+            (position, "processPositionMsgProtoBuf", "invalid_position"),
+            (decoder.PositionProto(), "processPositionMsgProtoBuf", "invalid_position"),
+            (order, "processOpenOrderMsgProtoBuf", "invalid_open_order"),
+            (
+                decoder.NextValidIdProto(),
+                "processNextValidIdMsgProtoBuf",
+                "invalid_order_id",
+            ),
+        ]:
+            with self.subTest(failure), paper_gateway.Gateway(ACCOUNT) as gw:
+                parser = decoder.Decoder(gw.client.wrapper, 219)
+                getattr(parser, callback)(message.SerializeToString())
+                self.assertEqual(gw.failure, failure)
+        for code, expected in [
+            (502, "gateway_unavailable"),
+            (504, "disconnected"),
+            (326, "client_id_in_use"),
+        ]:
+            with self.subTest(code), paper_gateway.Gateway(ACCOUNT) as gw:
+                gw.client.wrapper.error(-1, 0, code, "do not log this")
+                self.assertEqual(gw.failure, expected)
+        self.assertFalse(self.messages)
+
+    def test_parent_symlink_is_not_an_approved_policy(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        policy = self._policy_file(root)
+        (root / "link").symlink_to(root, target_is_directory=True)
+        with self.assertRaisesRegex(Halt, "unsafe_policy"):
+            execution.preflight(root, root / "link" / policy.name, None)
+        self.trade.connect.assert_not_called()
+
+    def test_pinned_decoder_pending_missing_permanent_id_then_real_fill(self):
+        decoder = paper_gateway.import_module("ibapi.decoder")
+        with paper_gateway.Gateway(ACCOUNT) as gw:
+            parser = decoder.Decoder(gw.client.wrapper, 219)
+
+            def respond(msg):
+                pending = decoder.OrderStatusProto(
+                    orderId=msg.orderId,
+                    clientId=93,
+                    filled="0",
+                    remaining="3",
+                    status="PendingSubmit",
+                )
+                parser.processOrderStatusMsgProtoBuf(pending.SerializeToString())
+                self.assertNotIn(msg.orderId, gw.permanent)
+                pending.status = "Filled"
+                pending.filled = "3"
+                pending.remaining = "0"
+                pending.permId = 301
+                parser.processOrderStatusMsgProtoBuf(pending.SerializeToString())
+
+            with patch.object(gw.client, "placeOrderProtoBuf", side_effect=respond):
+                self.assertEqual(self._send_to_fixture(gw), ("Filled", 3))
+            self.assertEqual(gw.permanent[4], 301)
+            gw.client.wrapper.orderStatus(
+                4, "Filled", Decimal(3), Decimal(0), 0, 302, 0, 0, 93, "", 0
+            )
+            self.assertEqual(gw.failure, "order_mismatch")
+
+    def test_sdk_reserved_ids_and_unknown_schedules_cannot_pass(self):
+        self.assertFalse(self.messages)
+        with self.assertRaisesRegex(Halt, "invalid_contract"):
+            execution.Limits(PLAN, {SYMBOL: 2**31 - 1}, 50, "1000", 100, 60)
+        os.environ["IB_TRADER_CLIENT_ID"] = str(2**31 - 1)
+        with self.assertRaisesRegex(Halt, "invalid_client_id"):
+            paper_gateway.clients()
+        for bad in [
+            "",
+            "20251127:CLOSED",
+            "20251128:0000-20251128:9999",
+            "20251128:0930-20251128:1600;20251128:CLOSED",
+        ]:
+            with self.subTest(bad), self.assertRaisesRegex(Halt, "unknown_session"):
+                paper_gateway.regular_session(
+                    SimpleNamespace(timeZoneId="US/Eastern", liquidHours=bad)
+                )
+        self.assertFalse(
+            paper_gateway.regular_session(
+                SimpleNamespace(timeZoneId="US/Eastern", liquidHours="20251128:CLOSED")
+            )
+        )
+        self.trade.connect.assert_not_called()
+
+    def _trial_files(self, root, *, empty=False):
+        policy = self._policy_file(root)
+        path = root / decision.STATE_DIRECTORY / decision.DATABASE_NAME
+        path.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(path)) as source, source:
+            targets.initialize(source)
+            source.execute(
+                "CREATE TABLE decision_checkpoint(id INTEGER PRIMARY KEY,replay_offset INTEGER)"
+            )
+            source.execute("INSERT INTO decision_checkpoint VALUES (1,7)")
+            if not empty:
+                stamp = str(time.time_ns())
+                source.execute(
+                    "INSERT INTO execution_targets VALUES (?,?,?,?,?,?,?)",
+                    (7, PLAN, SYMBOL, stamp, 5, "10.00", stamp),
+                )
+        return policy, path
+
+    def test_private_collector_feed_followed_by_approved_paper_frame(self):
+        from fertile_finance.runtime import paper_feed as feed
+        from datetime import timezone
+
+        root = Path(self.enterContext(TemporaryDirectory()))
+        data = root / "data"
+        private = root / "local"
+        private.mkdir(mode=0o700)
+        catalog = data / "catalog/.finance-collector"
+        catalog.mkdir(parents=True)
+        state = data / "finance-state/collector"
+        state.mkdir(parents=True)
+        metadata = {
+            "id": "00000000-0000-4000-a000-000000000001",
+            "source": "ib",
+            "spec": feed.SPEC,
+        }
+        for path in (catalog / "source.json", state / "catalog.json"):
+            path.write_text(json.dumps(metadata))
+        grant = private / "grant"
+        grant.write_text(
+            json.dumps(
+                dict(
+                    source="ibkr",
+                    product="underlying",
+                    license="synthetic",
+                    record_local=True,
+                    derive_non_display=True,
+                    display_live=True,
+                    backup_personal_drive=False,
+                )
+            )
+        )
+        grant.chmod(0o600)
+        plan = SmaCrossoverPlan(SYMBOL, 2, 3, 5)
+        path = private / "minutes"
+        reader = Mock()
+        clock = Mock(wraps=time)
+        start = feed.timestamp("2025-11-28T14:30:00Z")
+
+        class Range:
+            def __getitem__(self, key):
+                by_date = {
+                    "open": SimpleNamespace(value=start),
+                    "close": SimpleNamespace(value=start + 210 * feed.MINUTE),
+                }
+                return SimpleNamespace(iterrows=lambda: [(None, by_date)])
+
+        calendar = SimpleNamespace(schedule=SimpleNamespace(loc=Range()))
+
+        def advance(n, price):
+            end = start + n * feed.MINUTE
+            dt = datetime.fromtimestamp(end // feed.NS, timezone.utc).isoformat()
+            (state / "status.json").write_text(
+                json.dumps(
+                    dict(
+                        updated_at=dt,
+                        state="ready",
+                        source="ib-realtime",
+                        instruments=[
+                            dict(instrument=SYMBOL, last_bar_at=dt, stale=False)
+                        ],
+                    )
+                )
+            )
+            (state / "watermarks.json").write_text(json.dumps({SYMBOL: end}))
+            clock.time_ns.return_value = end + feed.NS
+            value = SimpleNamespace(as_decimal=lambda: Decimal(price))
+            reader.bars.return_value = [
+                SimpleNamespace(
+                    ts_event=end,
+                    ts_init=end,
+                    bar_type=f"{SYMBOL}-{feed.SPEC}-EXTERNAL",
+                    open=value,
+                    high=value,
+                    low=value,
+                    close=value,
+                    volume=value,
+                )
+            ]
+            with patch.object(feed, "time", clock):
+                feed.publish(data, plan, "stock", grant, path, False, reader, calendar)
+
+        for n, price in enumerate(["9.98", "9.99", "10.00"], 1):
+            advance(n, price)
+        advance(3, "10.00")
+        self.assertEqual(reader.bars.call_count, 3)
+        original = path.read_bytes()
+        first, second, third = original.splitlines()
+        from fertile_finance.runtime import trial
+
+        for changes in [
+            {"product": "other"},
+            {
+                "payload": {
+                    **json.loads(third)["payload"],
+                    "open_ts": str(start + 3 * feed.MINUTE - feed.NS),
+                }
+            },
+            {"cursor": "not-a-feed"},
+            {"first_available_ts": str(start + 3 * feed.MINUTE + 2 * feed.NS)},
+        ]:
+            row = json.dumps({**json.loads(third), **changes}).encode()
+            with self.subTest(fields=list(changes)):
+                self.assertIsNone(
+                    trial.minute_catalog(feed.Event.from_json(row), plan.content_sha256)
+                )
+                path.write_bytes(first + b"\n" + second + b"\n" + row + b"\n")
+                with self.assertRaisesRegex(
+                    (Halt, ValueError), "feed_changed|successor|stream"
+                ):
+                    advance(4, "10")
+        path.write_bytes(
+            first
+            + b"\n"
+            + json.dumps({**json.loads(third), "seq": "2"}).encode()
+            + b"\n"
+        )
+        with self.assertRaisesRegex(Halt, "minute_gap"):
+            advance(4, "10")
+        path.write_bytes(original)
+
+        def move(**kwargs):
+            (state / "watermarks.json").write_text("{}")
+            return reader.bars.return_value
+
+        reader.bars.side_effect = move
+        with self.assertRaisesRegex(Halt, "collector_changed"):
+            advance(4, "10")
+        reader.bars.side_effect = None
+        self.assertEqual(path.read_bytes(), original)
+        with self.assertRaisesRegex(Halt, "minute_gap"):
+            advance(5, "10.01")
+        self.assertEqual(len(path.read_bytes().splitlines()), 3)
+        db_path = data / decision.STATE_DIRECTORY / decision.DATABASE_NAME
+        stop = threading.Event()
+        clock.sleep.side_effect = lambda _: stop.set()
+        with patch.object(decision, "time", clock):
+            decision._consume(plan, path, db_path, follow=True, stopped=stop.is_set)
+        with closing(sqlite3.connect(db_path)) as db:
+            self.assertEqual(
+                db.execute("SELECT state FROM trial_heartbeat").fetchone(), ("stopped",)
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT input_kind,targets FROM trial_frames ORDER BY replay_offset"
+                ).fetchall(),
+                [("ib_minutes", 0), ("ib_minutes", 0), ("ib_minutes", 1)],
+            )
+        policy = self._policy_file(root)
+        values = json.loads(policy.read_text())
+        values["plan_sha256"] = plan.content_sha256
+        policy.write_text(json.dumps(values))
+        clock.sleep.side_effect = KeyboardInterrupt
+        clock.time_ns.return_value = start + 3 * feed.MINUTE + feed.NS
+        with patch.object(execution, "time", clock):
+            with self.assertRaisesRegex(Halt, "inactive_decision"):
+                execution.run(data, policy, True, intraday=True, strict=True)
+            with closing(sqlite3.connect(db_path)) as db, db:
+                db.execute(
+                    "UPDATE trial_heartbeat SET state='following', at_ns=?",
+                    (clock.time_ns() - 46 * feed.NS,),
+                )
+            with self.assertRaisesRegex(Halt, "inactive_decision"):
+                execution.run(data, policy, True, intraday=True, strict=True)
+            self.assertFalse(self.messages)
+            with closing(sqlite3.connect(db_path)) as db, db:
+                db.execute("UPDATE trial_heartbeat SET at_ns=?", (clock.time_ns(),))
+            for _ in range(2):
+                with self.assertRaises(KeyboardInterrupt):
+                    execution.run(data, policy, True, intraday=True, strict=True)
+        self.assertEqual(len(self.messages), 1)
+        for source in ("replay", "ib-delayed"):
+            (state / "catalog.json").write_text(
+                json.dumps({**metadata, "source": source})
+            )
+            with self.assertRaisesRegex(Halt, "wrong_collector"):
+                advance(4, "10")
+        grant.chmod(0o644)
+        with self.assertRaisesRegex(Halt, "unsafe_grant"):
+            advance(4, "10")
+        self.assertEqual(len(path.read_bytes().splitlines()), 3)
+
+    def test_intraday_closed_skip_is_durable_and_requires_minute_follow(self):
+        from fertile_finance.runtime import trial
+
+        root = Path(self.enterContext(TemporaryDirectory()))
+        policy, path = self._trial_files(root)
+        with closing(sqlite3.connect(path)) as db, db:
+            trial.setup(db, decisions=True)
+            stamp = db.execute("SELECT signal_ns FROM execution_targets").fetchone()[0]
+            trial.record_frame(db, 7, PLAN, stamp, "ib_minutes", True)
+            trial.Progress(db, PLAN, True).beat("following", 7)
+        self.clock.now.return_value = datetime(2025, 11, 28, 13, 0)
+        clock = Mock(wraps=time)
+        clock.sleep.side_effect = KeyboardInterrupt
+        with patch.object(execution, "time", clock):
+            with self.assertRaises(KeyboardInterrupt):
+                execution.run(root, policy, True, intraday=True)
+            self.clock.now.return_value = datetime(2025, 11, 28, 10, 0)
+            with self.assertRaises(KeyboardInterrupt):
+                execution.run(root, policy, True, intraday=True)
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("UPDATE trial_frames SET input_kind='other'")
+            with self.assertRaisesRegex(Halt, "live_minute_required"):
+                execution.run(root, policy, True, intraday=True)
+        (ledger,) = path.parent.glob("paper-*.sqlite3")
+        with closing(sqlite3.connect(ledger)) as db:
+            self.assertEqual(
+                db.execute(
+                    "SELECT result FROM trial_attempts ORDER BY rowid"
+                ).fetchall(),
+                [("closed_skip",), ("closed_skip",), ("live_minute_required",)],
+            )
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM executions").fetchone(), (0,)
+            )
+        self.assertFalse(self.messages)
+
+    def test_missing_follow_input_plan_mismatch_must_never_be_marked_checked(self):
+        from fertile_finance.runtime import trial
+
+        root = Path(self.enterContext(TemporaryDirectory()))
+        policy, path = self._trial_files(root, empty=True)
+        with closing(sqlite3.connect(path)) as db, db:
+            trial.setup(db, decisions=True)
+            trial.record_frame(db, 7, "c" * 64, 100, "ib_minutes", True)
+        with self.assertRaisesRegex(Halt, "unapproved_target"):
+            execution.run(root, policy, False)
+        self.assertFalse(self.messages)
+
+    def test_follow_verifies_positions_even_during_warmup_and_idle(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            policy, path = self._trial_files(root, empty=True)
+            clock = Mock(wraps=time)
+            clock.monotonic.side_effect = [1, 1, 62, 62]
+
+            def idle(_):
+                (active,) = path.parent.glob("paper-*.sqlite3")
+                with closing(sqlite3.connect(active)) as reader:
+                    self.assertEqual(
+                        reader.execute(
+                            "SELECT state,following,verified_ns>0 FROM trial_heartbeat"
+                        ).fetchone(),
+                        ("following", 1, 1),
+                    )
+                if clock.sleep.call_count == 2:
+                    raise KeyboardInterrupt
+
+            clock.sleep.side_effect = idle
+            with (
+                patch.object(execution, "time", clock),
+                patch.object(
+                    paper_gateway.Gateway, "positions", return_value={}
+                ) as verify,
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                execution.run(root, policy, True, verify_every=60)
+            self.assertEqual(verify.call_count, 2)
+            (ledger,) = path.parent.glob("paper-*.sqlite3")
+            with closing(sqlite3.connect(ledger)) as db:
+                self.assertEqual(
+                    db.execute(
+                        "SELECT result,submitted,targets FROM trial_attempts ORDER BY rowid"
+                    ).fetchall(),
+                    [("checked", 0, 0), ("verified", 0, None)],
+                )
+                self.assertEqual(
+                    db.execute(
+                        "SELECT state,following,verified_ns>0 FROM trial_heartbeat"
+                    ).fetchone(),
+                    ("stopped", 1, 1),
+                )
+            self.assertFalse(self.messages)
+
+    def test_only_idle_read_probe_can_reconnect_and_cannot_place_orders(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            policy, path = self._trial_files(root, empty=True)
+            clock = Mock(wraps=time)
+            clock.monotonic.side_effect = [1, 1, 62, 62, 63, 123, 123]
+            clock.sleep.side_effect = [None, None, None, KeyboardInterrupt]
+            with (
+                patch.object(execution, "time", clock),
+                patch.object(
+                    paper_gateway.Gateway,
+                    "positions",
+                    side_effect=[{}, Halt("disconnected"), {}],
+                ) as positions,
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                execution.run(root, policy, True, verify_every=60)
+            self.assertEqual(positions.call_count, 3)
+            (active,) = path.parent.glob("paper-*.sqlite3")
+            with closing(sqlite3.connect(active)) as reader:
+                self.assertEqual(
+                    reader.execute(
+                        "SELECT result FROM trial_attempts ORDER BY rowid"
+                    ).fetchall(),
+                    [("checked",), ("probe_offline",), ("verified",)],
+                )
+            self.assertFalse(self.messages)
+
+    def test_closed_session_waits_only_before_any_reservation_and_refreshes(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            policy, path = self._trial_files(root)
+            data = json.loads(policy.read_text())
+            data["contracts"]["FLAT.XNYS"] = 38
+            policy.write_text(json.dumps(data))
+            with closing(sqlite3.connect(path)) as db, db:
+                stamp = str(time.time_ns())
+                db.execute(
+                    "INSERT INTO execution_targets VALUES (?,?,?,?,?,?,?)",
+                    (7, PLAN, "FLAT.XNYS", stamp, 0, "10.00", stamp),
+                )
+            self.clock.now.return_value = datetime(2025, 11, 28, 8)
+            clock = Mock(wraps=time)
+            clock.monotonic.side_effect = [1, 1, 62, 62]
+
+            def poll(_):
+                if self.messages:
+                    raise KeyboardInterrupt
+                self.clock.now.return_value = datetime(2025, 11, 28, 10)
+
+            clock.sleep.side_effect = poll
+            with (
+                patch.object(execution, "time", clock),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                execution.run(root, policy, True, wait_for_open=True)
+            (ledger,) = path.parent.glob("paper-*.sqlite3")
+            with closing(sqlite3.connect(ledger)) as db:
+                self.assertEqual(
+                    db.execute(
+                        "SELECT result,submitted FROM trial_attempts ORDER BY rowid"
+                    ).fetchall(),
+                    [("closed", 0), ("checked", 1)],
+                )
+                self.assertEqual(
+                    db.execute(
+                        "SELECT status,filled FROM executions ORDER BY rowid"
+                    ).fetchall(),
+                    [("Filled", 3), ("unchanged", 0)],
+                )
+            self.assertEqual(len(self.messages), 1)
+
+    def test_reconcile_only_keeps_unknown_order_and_never_sends_latest_target(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            policy, path = self._trial_files(root)
+            _, name, _ = execution._paper_setup(policy, strict=True)
+            ledger = path.parent / (name + ".sqlite3")
+            with closing(sqlite3.connect(ledger)) as db, db:
+                execution.initialize(db)
+                t = execution.Target(2, PLAN, SYMBOL, "100", 5, "10", "100")
+                execution.journal(db, t, 2, Decimal("10.01"), "pending", None, 37)
+            with self.assertRaisesRegex(Halt, "order_unconfirmed"):
+                execution.preflight(root, policy, None)
+            with self.assertRaisesRegex(Halt, "order_unconfirmed"):
+                execution.reconcile_only(root, policy)
+            self.completed.append(
+                (
+                    SimpleNamespace(conId=37),
+                    SimpleNamespace(
+                        account=ACCOUNT,
+                        orderRef=t.key(),
+                        action="BUY",
+                        totalQuantity=Decimal(3),
+                        filledQuantity=Decimal(3),
+                    ),
+                    SimpleNamespace(status="Filled"),
+                )
+            )
+            self.assertEqual(execution.reconcile_only(root, policy)["orders"], 0)
+            with closing(sqlite3.connect(ledger)) as db:
+                self.assertEqual(
+                    db.execute(
+                        "SELECT replay_offset,status,filled FROM executions"
+                    ).fetchall(),
+                    [(2, "Filled", 3)],
+                )
+            self.assertFalse(self.messages)
+
+    def test_failure_persists_fixed_code_without_sdk_message(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            policy, path = self._trial_files(root)
+            self.open = True
+            with self.assertRaisesRegex(Halt, "open_orders"):
+                execution.run(root, policy, True, wait_for_open=True)
+            (ledger,) = path.parent.glob("paper-*.sqlite3")
+            with closing(sqlite3.connect(ledger)) as db:
+                self.assertEqual(
+                    db.execute(
+                        "SELECT state,verified_ns FROM trial_heartbeat"
+                    ).fetchone(),
+                    ("halted", None),
+                )
+                self.assertEqual(
+                    db.execute("SELECT result,targets FROM trial_attempts").fetchall(),
+                    [("open_orders", 1)],
+                )
+            self.assertFalse(self.messages)
+
+    def test_offline_preflight_and_account_probe_never_submit_or_open_a_ledger(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            policy = self._policy_file(root)
+            os.environ["IB_PAPER_GATEWAY_ADDRESS"] = "127.0.0.1:4003"
+            offline = execution.preflight(root, policy, None)
+            self.assertEqual(offline["check"], "offline")
+            self.trade.connect.assert_not_called()
+            result = execution.preflight(root, policy, SYMBOL)
+            self.assertEqual(
+                [c.args for c in self.trade.connect.call_args_list],
+                [("127.0.0.1", 4003, 93), ("127.0.0.1", 4003, 94)],
+            )
+            self.assertEqual(result["orders"], 0)
+            self.assertEqual(result["order_permission"], "unverified")
+            for name in (SYMBOL, ACCOUNT, PLAN):
+                self.assertNotIn(name, json.dumps(result))
+            self.assertFalse(self.messages)
+            self.assertFalse((root / decision.STATE_DIRECTORY).exists())
+            self.open = True
+            with self.assertRaisesRegex(Halt, "open_orders"):
+                execution.preflight(root, policy, SYMBOL)
+            self.assertFalse(self.messages)
+
+    def test_no_fallback_from_unapproved_endpoints_clients_and_policies(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            policy = self._policy_file(root)
+            for var, value in [
+                ("IB_GATEWAY_ADDRESS", "127.0.0.1:4001"),
+                ("IB_PAPER_GATEWAY_ADDRESS", "127.0.0.1:4001"),
+                ("IB_PAPER_GATEWAY_ADDRESS", "127.0.0.1:7496"),
+                ("IB_PAPER_GATEWAY_ADDRESS", "127.0.0.2:4003"),
+                ("IB_QUOTE_CLIENT_ID", "93"),
+                ("IB_TRADER_CLIENT_ID", "-1"),
+                ("IB_ACCOUNT_MODE", "live"),
+                ("IB_ALLOWED_ACCOUNT", ACCOUNT[1:]),
+            ]:
+                with (
+                    self.subTest(var=var),
+                    patch.dict(os.environ, {var: value}),
+                    self.assertRaises(Halt),
+                ):
+                    execution.preflight(root, policy, SYMBOL)
+            policy.chmod(0o644)
+            with self.assertRaisesRegex(Halt, "unsafe_policy"):
+                execution.preflight(root, policy, SYMBOL)
+            policy.chmod(0o600)
+            (root / "link").symlink_to(policy)
+            with self.assertRaisesRegex(Halt, "invalid_policy"):
+                execution.preflight(root, root / "link", SYMBOL)
+            self.trade.connect.assert_not_called()
+
+    def test_pinned_decoder_unset_quote_invalidates_previous_quantity_or_price(self):
+        decoder = paper_gateway.import_module("ibapi.decoder")
+        with paper_gateway.IBQuotes(ACCOUNT, {SYMBOL: 37}) as feed:
+            for key in ("size", "price"):
+                book = feed.book(SYMBOL)
+                session = feed.session
+                assert session is not None
+                wrapper = session.client.wrapper
+                tick = decoder.TickPriceProto(
+                    reqId=session.request_id, tickType=1, price=10, size="1", attrMask=1
+                )
+                tick.ClearField(key)
+                decoder.Decoder(wrapper, 219).processTickPriceMsgProtoBuf(
+                    tick.SerializeToString()
+                )
+                self.assertNotIn(
+                    0 if key == "size" else 1,
+                    session.sizes if key == "size" else session.prices,
+                )
+                with self.assertRaisesRegex(Halt, "quote_changed"):
+                    book.verify()
+            for text in ("Infinity", "NaN"):
+                book = feed.book(SYMBOL)
+                wrapper.tickSize(session.request_id, 3, Decimal(text))
+                with self.assertRaisesRegex(Halt, "quote_changed"):
+                    book.verify()
+        self.assertFalse(self.messages)
+
+    def _send_to_fixture(self, gw, ref="synthetic"):
+        gw.positions()
+        gw.prepare(SYMBOL, 37)
+        ask = Decimal("10.01")
+        return gw.submit(
+            ref,
+            37,
+            3,
+            ask,
+            2,
+            Book(Decimal("9.99"), ask, lambda: None).guard(3, ask, lambda: None),
+        )
+
+    def test_order_ids_never_rewind_and_conflicting_open_order_blocks(self):
+        with paper_gateway.Gateway(ACCOUNT) as gw:
+            self._send_to_fixture(gw)
+            gw.client.wrapper.nextValidId(4)
+            self.assertEqual(gw.next_id, 5)
+            self._send_to_fixture(gw, "second")
+            self.assertEqual([m.orderId for m in self.messages], [4, 5])
+            own = SimpleNamespace(
+                account=ACCOUNT,
+                clientId=93,
+                orderRef="second",
+                action="BUY",
+                totalQuantity=Decimal(3),
+            )
+            gw.client.wrapper.openOrder(5, SimpleNamespace(conId=37), own, None)
+            self.assertFalse(gw.open)
+            own.clientId = 94
+            gw.client.wrapper.openOrder(5, SimpleNamespace(conId=37), own, None)
+            self.assertIn(5, gw.open)
+            self.assertEqual(gw.failure, "order_mismatch")
+            with self.assertRaises(Halt):
+                self._send_to_fixture(gw, "third")
+        self.assertEqual(len(self.messages), 2)
+
+    def test_inconsistent_terminal_is_not_a_fill_and_duplicates_are_idempotent(self):
+        for samples, reason in [
+            ([(3, 1)], "inconsistent_fill"),
+            ([(2, 0)], "inconsistent_fill"),
+            ([(3, 0), (2, 1)], "inconsistent_fill"),
+            ([(3, 0), (3, 0)], None),
+        ]:
+            with self.subTest(samples=samples), paper_gateway.Gateway(ACCOUNT) as gw:
+
+                def respond(msg):
+                    for filled, remaining in samples:
+                        gw.client.wrapper.orderStatus(
+                            msg.orderId,
+                            "Filled",
+                            Decimal(filled),
+                            Decimal(remaining),
+                            0,
+                            21,
+                            0,
+                            0,
+                            93,
+                            "",
+                            0,
+                        )
+
+                with patch.object(gw.client, "placeOrderProtoBuf", side_effect=respond):
+                    if reason:
+                        with self.assertRaisesRegex(Halt, reason):
+                            self._send_to_fixture(gw)
+                    else:
+                        self.assertEqual(self._send_to_fixture(gw), ("Filled", 3))
+
+    def test_distinct_contract_venues_and_intended_rejections(self):
+        with paper_gateway.Gateway(ACCOUNT) as gw:
+            for venue, exchange in (("XNAS", "NASDAQ"), ("ARCX", "ARCA")):
+                symbol = "SYN." + venue
+                execution.Limits(PLAN, {symbol: 37}, 50, "1000", 100, 60)
+                with self.assertRaisesRegex(Halt, "contract_mismatch"):
+                    gw.prepare(symbol, 37)
+                original = gw.client.wrapper.contractDetails
+
+                def details(rid, info):
+                    info.contract.primaryExchange = exchange
+                    original(rid, info)
+
+                with patch.object(
+                    gw.client.wrapper, "contractDetails", side_effect=details
+                ):
+                    gw.prepare(symbol, 37)
+                    self.assertEqual(gw.selected.primaryExchange, exchange)
+            for bad in ("SYN.SMART", "SYN.OPRA", "SYN.USD", "SYN.XCME"):
+                with self.assertRaisesRegex(Halt, "invalid_contract"):
+                    execution.Limits(PLAN, {bad: 37}, 50, "1000", 100, 60)
+        self.assertFalse(self.messages)
 
     def test_pinned_sdk_serializes_limit_and_exact_account_after_reservation(self):
         with (

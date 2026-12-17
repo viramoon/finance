@@ -11,7 +11,7 @@ use utoipa::ToSchema;
 const HISTORY: usize = 100_000;
 const MAX_WINDOWS: usize = 100_000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PrintKind {
     Block,
@@ -56,6 +56,12 @@ pub struct RadarAlert {
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 pub struct Pulse {
     pub trades: u64,
+    #[serde(default)]
+    pub eligible_trades: u64,
+    #[serde(default)]
+    pub fresh_books: u64,
+    #[serde(default)]
+    pub signed_trades: u64,
     pub zero_volume: u64,
     #[serde(default)]
     pub eligible_zero_volume: u64,
@@ -424,6 +430,13 @@ impl Tape {
             Some(v) if v <= D::new(-5, 1) && t.condition != 145 => TakerSide::Sell,
             _ => TakerSide::Unknown,
         };
+        // Count observations before applying the premium threshold. An
+        // unsigned trade cannot contribute to a directional cluster.
+        if eligible {
+            pulse.eligible_trades += 1;
+            pulse.fresh_books += u64::from(book.is_some());
+            pulse.signed_trades += u64::from(side != TakerSide::Unknown);
+        }
         let cluster = match side {
             TakerSide::Unknown => None,
             _ => {

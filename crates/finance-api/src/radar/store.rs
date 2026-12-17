@@ -141,6 +141,7 @@ impl Journal {
     }
     pub fn open(root: &Path, config: &Config) -> Result<Self> {
         let file = Self::name(config)?;
+        read_store::private_directory(root, Path::new("market-radar"), true)?;
         let conn = read_store::open_queue(root, Path::new(&file))
             .map_err(|_| anyhow::anyhow!("private ledger unavailable"))?;
         conn.execute_batch("
@@ -232,8 +233,12 @@ impl Journal {
         self.0
             .execute("DELETE FROM minutes WHERE session < ?1", [&cutoff])?;
         self.0.execute(
-            "DELETE FROM entries WHERE session < ?1 AND kind <> 'daily'",
+            "DELETE FROM entries WHERE session < ?1 AND kind NOT IN ('daily','trial','trial_prints')",
             [&cutoff],
+        )?;
+        self.0.execute(
+            "DELETE FROM entries WHERE session < ?1 AND kind IN ('trial','trial_prints')",
+            [(day - chrono::Days::new(62)).to_string()],
         )?;
         self.0.execute(
             "DELETE FROM entries WHERE session < ?1",
@@ -393,6 +398,9 @@ impl Journal {
             return Ok(());
         }
         let tx = self.0.unchecked_transaction()?;
+        // Use the same transaction and deduplication key as the alert journal.
+        let mut counts: BTreeMap<finance_collector::radar::flow::PrintKind, u64> =
+            self.recent(day, "trial_prints")?;
         let date = day.to_string();
         {
             let mut put =
@@ -405,9 +413,12 @@ impl Journal {
                 // The key is a stable tie-breaker. Never put contract details
                 // or a raw provider sequence in a pagination cursor.
                 let id = format!("{:x}", Sha256::digest(id.as_bytes()));
-                put.execute(params![date, a.ms, id, a.symbol, serde_json::to_string(a)?])?;
+                if put.execute(params![date, a.ms, id, a.symbol, serde_json::to_string(a)?])? == 1 {
+                    *counts.entry(a.kind).or_default() += 1;
+                }
             }
         }
+        self.persist(day, "trial_prints", "recent", &counts)?;
         tx.commit()?;
         Ok(())
     }

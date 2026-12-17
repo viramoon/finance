@@ -8,7 +8,7 @@
 | 内部模拟 | `scripts/finance-execute` 或显式加 `--mode simulate` | 独立模拟账本，从零仓位开始 |
 | IBKR 模拟账户成交 | 配好专用 Gateway 后运行 `scripts/finance-execute --mode paper --policy "$HOME/paper-policy.json"` | 该模拟账户当前的整股净持仓 |
 
-两个执行模式都默认单次运行。`--follow` 每秒检查一次新断点。成功时输出模式、断点字节位置和本次委托数。错误会打印简短代码并停止。日线信号在收盘后产生，Paper 请安排到下一常规交易时段再运行，并核对信号有效期。进程遇到休市会退出。
+两个执行模式都默认单次运行。`--follow` 每秒检查一次新断点。成功时输出模式、断点字节位置和本次委托数。错误会打印简短代码并停止。默认遇到休市退出。Paper 跟随可为收盘策略选择 `--wait-for-open`，或为 IB 分钟策略选择 `--intraday`，两者互斥。首次部署先做下文零委托检查。
 
 ## 输入与模拟
 
@@ -63,7 +63,7 @@ scripts/finance-execute --mode paper --venue ibkr --policy "$HOME/paper-policy.j
 
 ## 配置 IBKR Paper
 
-1. 使用隔离的本机 IB Gateway，登录专用的单一 Paper 账户，确认其允许 Paper API 下单。使用默认 IBKR 行情时还需要实时顶档权限。执行器只连接 `127.0.0.1:4002`。既有 [finance-ib 采集 Gateway](integrations/ib.md) 保持只读。两者监听地址冲突时应隔离到不同主机或网络命名空间。
+1. 使用隔离的本机 IB Gateway，登录专用的单一 Paper 账户，确认其允许 Paper API 下单。使用默认 IBKR 行情时还需要实时顶档权限。既有 [finance-ib 采集 Gateway](integrations/ib.md) 保持只读。同机使用独立的可写 Paper 实例时，仅在执行进程设置 `IB_PAPER_GATEWAY_ADDRESS=127.0.0.1:4003`。未设置时沿用 `127.0.0.1:4002`，与同端口只读网关需分开网络命名空间。只接受这两个回环端点，失败不会切换。通用 `IB_GATEWAY_ADDRESS` 必须未设置或是 `127.0.0.1:4002`。
 2. 在仓库根目录用独立环境安装锁定的 SDK。由私有环境注入 `IB_ALLOWED_ACCOUNT`，仅接受 DU 后跟数字的模拟账号。凭据只在 Gateway 使用，账号及登录信息均勿写入仓库或聊天。保持单进程独占此账户，勿并行手工交易或从其它数据根下单。
 3. 核对计划、合约、行情许可和风险限额，保存私有策略文件，权限设为 0600。每次启动都需显式指定 Paper 和策略文件。
 
@@ -72,8 +72,9 @@ python3.12 -m venv "$HOME/finance-paper"
 "$HOME/finance-paper/bin/python" -m pip install -r scripts/requirements-paper.txt
 export FINANCE_EXECUTION_PYTHON="$HOME/finance-paper/bin/python"
 export IB_ACCOUNT_MODE=paper
-export IB_TRADER_CLIENT_ID=93
-scripts/finance-execute --mode paper --policy "$HOME/paper-policy.json"
+export IB_PAPER_GATEWAY_ADDRESS=127.0.0.1:4003
+export IB_TRADER_CLIENT_ID=93 IB_QUOTE_CLIENT_ID=94
+scripts/finance-execute --mode paper --policy "$HOME/paper-policy.json" --check
 ```
 
 下列配置只演示字段。哈希、标的和合约号为合成示例。用已审核计划的哈希和在 IBKR 独立核对过的合约号替换它们。SMA 使用 `content_sha256`，组合使用完整编译计划的规范 JSON 哈希。两者都可与 `execution_targets.plan_sha256` 交叉核对。
@@ -85,12 +86,12 @@ scripts/finance-execute --mode paper --policy "$HOME/paper-policy.json"
   "max_shares": 50,
   "max_order_usd": "1000.00",
   "max_deviation_bps": 100,
-  "max_signal_age_seconds": 86400
+  "max_signal_age_seconds": 120
 }
 ```
 
 - Paper 仅检查最新已提交断点。该帧无目标时不补发旧帧。检查信号已可用且未过期，最长有效期为 96 小时。切换模式不会复制内部持仓。
-- 仅支持 NYSE 主上市的 USD 股票合约，使用 SMART 路由。白名单最多 100 项，标的与合约号一一对应。账户清单须与指定账户完全一致，发现未结订单时暂停。
+- 仅支持 USD、`STK` 股票和 ETF，使用 SMART 路由。必须核对合约号、代码、币种、类型及主上市地。`XNYS` / `NYSE` 对应 NYSE，`XNAS` / `NASDAQ` 对应 NASDAQ，`ARCX` / `ARCA` 对应 ARCA。计划、授权表和输入保持同一个后缀，不自动改名。白名单最多 100 项，标的与合约号一一对应。账户清单须与指定账户完全一致，发现未结订单时暂停。
 - 按目标减当前持仓计算差额，先卖后买。只做多，当前股数、目标股数及单笔股数都须符合 `max_shares`。每笔限价金额不超过 `max_order_usd`，该项使用十进制字符串。上限按单笔计算，未设置组合总额限制。
 - 买入取卖一，卖出取买一。仅接受实时、双边有量、最近 3 秒内收到的报价。限价须符合市场最小变动单位。相对信号收盘价的限价偏差与买卖价差均受 `max_deviation_bps` 限制，最多 1000 基点。仅在合约常规交易时段发送 IOC 限价单，未成交部分即时取消。
 - 使用 IBKR 行情时，买卖两侧的价格和数量分别记录接收时刻。提交前四项都须在有效期内，且与取价时的观测一致。只更新价格不能延长数量的有效期。出现 `quote_changed` 时停止，核对下文所述账本状态后再运行。行情订阅保留至该笔复核完成，在下一次取价或断开前取消。
@@ -125,3 +126,43 @@ Paper 重启时先核对所有 `pending`，再检查最新帧。对该帧已处�
 例如，同一帧要求卖出 A 的 10 股并买入 B 的 10 股。A 成交 3 股后取消，首次执行以 `incomplete_fill` 停止。重启该帧不会补卖 A 或买入 B。请核对账本、成交与实际持仓。后续新信号按最新目标和实际持仓重新计算差额，仍先卖后买。若下一信号仍要求 A 清仓且实际剩余 7 股，则按 7 股减仓。这项保护只检查当前帧对应的减仓引用，未改变内部模拟规则或增加跨帧组合限额。
 
 [执行边界与验证](adr/ADR-0107-paper-execution.md)
+
+## 首次试跑与零委托检查
+
+`finance-execute` 使用专用操作系统用户的本地私有目录。策略文件必须是该用户所有、单硬链接、权限 0600 的常规文件，使用未经过符号链接的绝对路径。账户标识只通过该用户的执行进程环境注入。不要把交易环境复制进服务管理器的通用运行环境。不同用户名和 Paper 登录的行情共享与并发登录限制需在 IBKR 账户端核实。配置不同端口不能解决同一用户名被踢下线的问题。
+
+先核对 `IB_ALLOWED_ACCOUNT`、`FERTILE_DATA_ROOT`、计划摘要和一一对应的合约号。以下三条命令都不调用提交接口。每次只选一条，线上探测将占用独立客户端和临时行情线。
+
+| 参数 | 实际检查 | 不能证明 |
+| --- | --- | --- |
+| `--check` | 离线检查 Paper 环境、独立端口、不同客户端 ID、私有策略、SDK 版本和本地未决记录 | Gateway 身份、写权限、报价与成交 |
+| `--probe SPY.ARCA` | 盘中只读核对唯一受管账户、未结委托、白名单持仓、该合约、时段、最小变动、双边价量和价差 | API 可以发单、足额成交或信号对应策略计划 |
+| `--reconcile-only` | 仅在停掉跟随进程后使用。独占原账本，只核对未决引用，必要时更新本地终态 | 未返回记录已撤销、最新目标已执行 |
+
+`--probe` 需要标的已在策略文件内。使用外部报价时附带和正式执行一样的报价参数。探测结果中的 `order_permission` 始终为 `unverified`。只读会话也可能通过。请在专用 Paper 登录里确认 API 写权限。未决结果无法唯一确认时保持停机，核对券商成交和取消记录。IB 的已完成订单查询窗口有限，不保证跨日返回。不要删除账本、换数据根或改订单引用绕过保护。
+
+### 两种跟随方式
+
+先完成上述零委托检查，核对账户与风控后才运行下列命令之一。**这些命令有权发出 Paper 委托**。同时保持对应的[决策输入](decision-process.md)运行。
+
+```sh
+scripts/finance-execute --mode paper --policy "$HOME/paper-policy.json" \
+  --follow --intraday --verify-every 300
+```
+
+`--intraday` 要求信号有效期不超过 180 秒，上例为 120 秒。提交前复核决策仍在跟随，心跳不超过 45 秒。仅认可连续同源、按分钟对齐的 `ibkr` / `underlying` / `bars.1m` 收盘柱，游标包含同一采集目录 UUID、审批计划和收盘时间。本地格式校验无法独立认证数据来源。须使用受保护的 `finance-paper-feed` 和实际获授权的输入。收盘柱正常参与计算。券商返回当天已休市且本次尚未写入账本时，记录 `closed_skip`，此断点不跨日重发。它不自动平仓、不保证隔夜无仓位。旧版输入或过期目标会停机。
+
+```sh
+scripts/finance-execute --mode paper --policy "$HOME/session-policy.json" \
+  --follow --wait-for-open --verify-every 300
+```
+
+`--wait-for-open` 适合日线策略。单独准备日线策略文件，例如将 `max_signal_age_seconds` 设为 `86400`，需覆盖下一个开盘时段。IB 明确标注当天休市或当前在已知有效时段之外，且本轮尚未写入账本时，约每 60 秒重新核对当前最新目标。跨周末和节假日需要独立评估有效期，上限 96 小时。超过即停止。临时断线、日程缺失、减仓未完成或结果不明不能按休市处理。
+
+两种模式均可选择 `--verify-every 60` 至 `3600` 秒。未指定时空闲期间不主动探测，无法用于连续连接验收。每轮核对单账户、未结订单和白名单持仓。只有已处理断点上的空闲只读探测遇到临时传输中断时才进入重连，等 60 秒再探测。恢复前不推进执行断点。已进入执行、核对未决、报价异常或账户变更时仍停止。停止后请检查故障原因，避免用无条件重启循环启动下单进程。
+
+### 证据与迁移
+
+`paper-<摘要>.sqlite3` 保留 `trial_heartbeat`、本机账本随机标识与策略配置摘要、`trial_attempts`。空闲心跳约 15 秒一次。只读核验、休市等待、跳过、检查成功、断线和停机分开记录。未发单可能源于预热、仓位不变、同信号去重、策略拦截或只读探测。按引用及 `filled` 与 `abs(delta)` 的关系核定最终结果。SDK 的缺值哨兵不能当作盘口数量或真实订单号。重复同内容回报可接受，矛盾的回报需停机核对。
+
+IBKR 的 [Paper 说明](https://www.interactivebrokers.com/campus/glossary-terms/paper-trading-account/) 与 [TWS API 委托文档](https://www.interactivebrokers.com/docs/tws-api/doc/orders/place-order) 说明了共用 API 与模拟成交的边界。可迁移策略、信号校验和订单状态机。Paper 撮合基于顶档，队列位置、深度、冲击、复杂单和真实清算需另验。当前版本拒绝 Live 写入，切换账户变量不会开放实盘。期权、VIX 期货和多腿委托均不在执行范围内。雷达、0DTE、异常单与推断方向分别验收，均不会绕过审批计划直接发单。
