@@ -11,7 +11,8 @@ use std::{ops::Range, path::Path};
 
 pub(crate) use ib::request_notice_kind as market_notice_kind;
 pub use ib::{
-    PaperDepthSubscription, PaperMarket, RadarContract, option_market_date, option_market_time,
+    PaperDepthSubscription, PaperMarket, RadarContract, ScannerCode, ScannerListing, ScannerStream,
+    option_market_date, option_market_time,
 };
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize)]

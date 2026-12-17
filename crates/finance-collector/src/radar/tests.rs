@@ -4,6 +4,49 @@ use chrono::{Days, NaiveDate};
 use rust_decimal::Decimal as D;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+#[test]
+fn scanner_reclaims_borrowed_seats_without_churning_protected_or_reserved_lines() {
+    let mut plan = budget(4);
+    plan.premarket = 1;
+    plan.scanner = Some(1);
+    let mut names = HashMap::from([
+        (
+            "KEEP".into(),
+            Candidate {
+                held: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "CORE".into(),
+            Candidate {
+                core: true,
+                ..Default::default()
+            },
+        ),
+        ("BEST".into(), candidate(45)),
+        ("LOAN".into(), candidate(30)),
+    ]);
+    let mut pool = Pool::default();
+    assert_eq!(pool.allocate(&names, 100, &plan).added.len(), 4);
+    names.insert(
+        "BOARD".into(),
+        Candidate {
+            scanner: 1,
+            ..Default::default()
+        },
+    );
+    let update = pool.allocate(&names, 500, &plan);
+    assert_eq!(update.added, ["BOARD"]);
+    assert_eq!(update.removed, ["LOAN"]);
+    assert_eq!(pool.slots.len(), 4);
+    assert_eq!(pool.slots["BOARD"].admitted_by, RadarGroup::Scanner);
+    names.get_mut("BOARD").unwrap().scanner = 0;
+    assert_eq!(pool.allocate(&names, 750, &plan).removed, ["BOARD"]);
+    assert_eq!(pool.slots["CORE"].since_ms, 100);
+    assert_eq!(pool.slots["KEEP"].since_ms, 100);
+}
+
 fn day() -> NaiveDate {
     NaiveDate::from_ymd_opt(2026, 12, 16).unwrap()
 }
@@ -454,4 +497,40 @@ fn handshake_ignores_early_prints_and_reconnect_deduplication_stops_at_midnight(
     );
     assert_eq!(fresh.alerts.len(), 1);
     assert_eq!(fresh.alerts[0].session, next);
+}
+
+#[test]
+fn scanner_grace_survives_multiple_allocations_even_with_a_daily_score() {
+    let mut plan = budget(2);
+    plan.premarket = 0;
+    plan.scanner = Some(1);
+    let mut names = HashMap::from([
+        (
+            "CORE".into(),
+            Candidate {
+                core: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "SELECTED".into(),
+            Candidate {
+                scanner: 50,
+                ..candidate(5)
+            },
+        ),
+        ("WARM".into(), candidate(40)),
+    ]);
+    let mut pool = Pool::default();
+    pool.allocate(&names, 0, &plan);
+    assert_eq!(pool.slots["SELECTED"].group, RadarGroup::Scanner);
+    names.get_mut("SELECTED").unwrap().scanner = 0;
+    pool.scanner_phase = ScannerPhase::Closing;
+    for ts in [1_200_000, 1_202_000, 1_210_000] {
+        pool.allocate(&names, ts, &plan);
+        assert_eq!(pool.slots["SELECTED"].group, RadarGroup::Scanner);
+    }
+    pool.scanner_phase = ScannerPhase::Normal;
+    pool.allocate(&names, 1_320_000, &plan);
+    assert!(pool.slots.contains_key("WARM"));
 }

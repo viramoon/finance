@@ -4,6 +4,7 @@ use finance_collector::{
     market_ingress::ProductPolicy,
     radar::{pool::RadarBudget, positive_price, valid_root},
 };
+use finance_ib::market::ScannerCode;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -43,6 +44,7 @@ pub struct Theta {
 pub struct Broker {
     pub access: ProductPolicy,
     pub client_id: i32,
+    pub scanner: Option<Scanner>,
     #[serde(default)]
     pub protect_positions: bool,
     #[serde(default)]
@@ -51,6 +53,21 @@ pub struct Broker {
     #[serde(default)]
     pub backfill: usize,
 }
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Scanner {
+    pub codes: Vec<ScannerCode>,
+    pub rows: u16,
+}
+impl Default for Scanner {
+    fn default() -> Self {
+        Self {
+            codes: ScannerCode::DEFAULTS.to_vec(),
+            rows: 50,
+        }
+    }
+}
+
 fn stream() -> u16 {
     25520
 }
@@ -84,8 +101,37 @@ impl Config {
             .cloned()
             .collect()
     }
+    pub fn scanner(&self) -> Option<&Scanner> {
+        self.ib.as_ref()?.scanner.as_ref()
+    }
+    pub fn capacity(&self) -> RadarBudget {
+        let mut b = self.budget.clone();
+        if self.scanner().is_some() && b.scanner.is_none() {
+            // Enabling discovery with the stock defaults keeps 95 usable
+            // lines and gives up to 20 of those to scanner candidates.
+            let seats = 20.min(b.lines.saturating_sub(b.reserve));
+            let pre = 15.min(seats).min(b.premarket);
+            b.premarket -= pre;
+            b.flow = b.flow.saturating_sub(seats - pre);
+            b.scanner = Some(seats);
+        }
+        b
+    }
     pub fn validate(&self) -> Result<()> {
         self.budget.validate()?;
+        if let Some(scan) = self.scanner() {
+            ensure!(
+                (1..=50).contains(&scan.rows)
+                    && (1..=10).contains(&scan.codes.len())
+                    && scan.codes.iter().collect::<BTreeSet<_>>().len() == scan.codes.len(),
+                "radar scanner requires 1 to 10 distinct boards with 1 to 50 rows"
+            );
+        } else {
+            ensure!(
+                self.budget.scanner.is_none(),
+                "scanner quota requires IB scanner"
+            );
+        }
         ensure!(
             !self.policies().is_empty(),
             "radar requires an authorized data source"

@@ -78,6 +78,25 @@ pub enum MarketWrite {
     },
     /// Cancellation for the given request ID.
     Cancel(Option<i32>),
+    /// Request for the session scanner catalog.
+    ScannerParameters,
+    /// A stock discovery subscription.
+    Scanner {
+        /// Subscription's assigned request ID.
+        request_id: Option<i32>,
+        /// Scanner instrument type.
+        instrument: Option<String>,
+        /// Market universe.
+        location: Option<String>,
+        /// Requested ranking.
+        code: Option<String>,
+        /// Maximum number of rows requested.
+        rows: Option<i32>,
+        /// Whether optional filters were sent.
+        filtered: bool,
+    },
+    /// Cancel exactly one discovery subscription.
+    CancelScanner(Option<i32>),
     /// A depth request for a contract routed to the named exchange.
     SubscribeDepth {
         /// Subscription's assigned request ID.
@@ -247,6 +266,31 @@ impl MarketReplay {
         }
         let client = Client::new(metadata, bus.clone())?;
         Ok((Self { stream, bus }, client))
+    }
+
+    /// Provide synthetic scanner capabilities to the shared response channel.
+    pub async fn scanner_parameters(&self, xml: &str) -> Result<(), Error> {
+        self.inject(IncomingMessages::ScannerParameters, proto::ScannerParameters { xml: Some(xml.to_owned()) }).await
+    }
+
+    /// Send a whole synthetic ranked batch to the production decoder.
+    pub async fn scanner_batch(&self, request_id: i32, rows: &[(i32, i32, &str)]) -> Result<(), Error> {
+        let scanner_data_element = rows
+            .iter()
+            .map(|&(rank, id, symbol)| proto::ScannerDataElement {
+                rank: Some(rank),
+                contract: Some(proto::Contract {
+                    con_id: Some(id),
+                    symbol: Some(symbol.to_owned()),
+                    sec_type: Some("STK".into()),
+                    exchange: Some("SMART".into()),
+                    currency: Some("USD".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .collect();
+        self.inject(IncomingMessages::ScannerData, proto::ScannerData { req_id: Some(request_id), scanner_data_element }).await
     }
 
     /// Answer an equity confirmation from synthetic SMART contract metadata.
@@ -671,6 +715,9 @@ fn decode_write(frame: &[u8]) -> MarketWrite {
     const DISCOVER_OPTIONS: i32 = OutgoingMessages::RequestSecurityDefinitionOptionalParameters as i32;
     const SUBSCRIBE: i32 = OutgoingMessages::RequestMarketData as i32;
     const CANCEL: i32 = OutgoingMessages::CancelMarketData as i32;
+    const SCANNER_PARAMS: i32 = OutgoingMessages::RequestScannerParameters as i32;
+    const SCANNER: i32 = OutgoingMessages::RequestScannerSubscription as i32;
+    const CANCEL_SCANNER: i32 = OutgoingMessages::CancelScannerSubscription as i32;
     const SUBSCRIBE_DEPTH: i32 = OutgoingMessages::RequestMarketDepth as i32;
     const CANCEL_DEPTH: i32 = OutgoingMessages::CancelMarketDepth as i32;
     const HISTORICAL_TICKS: i32 = OutgoingMessages::RequestHistoricalTicks as i32;
@@ -715,6 +762,20 @@ fn decode_write(frame: &[u8]) -> MarketWrite {
             }
         }
         CANCEL => MarketWrite::Cancel(proto::CancelMarketData::decode(body).unwrap().req_id),
+        SCANNER_PARAMS => MarketWrite::ScannerParameters,
+        SCANNER => {
+            let request = proto::ScannerSubscriptionRequest::decode(body).unwrap();
+            let scan = request.scanner_subscription.unwrap_or_default();
+            MarketWrite::Scanner {
+                request_id: request.req_id,
+                instrument: scan.instrument,
+                location: scan.location_code,
+                code: scan.scan_code,
+                rows: scan.number_of_rows,
+                filtered: !scan.scanner_subscription_filter_options.is_empty() || !scan.scanner_subscription_options.is_empty(),
+            }
+        }
+        CANCEL_SCANNER => MarketWrite::CancelScanner(proto::CancelScannerSubscription::decode(body).unwrap().req_id),
         SUBSCRIBE_DEPTH => {
             let request = proto::MarketDepthRequest::decode(body).unwrap();
             let contract = request.contract.unwrap();

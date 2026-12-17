@@ -26,6 +26,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json"] }
 utoipa = { version = "5", features = ["chrono"] }
+xml-rs = "0.8"
 
 [dev-dependencies]
 ibapi = { version = "=3.2.0", features = ["test-support"] }

@@ -37,5 +37,5 @@ utoipa = { version = "5", features = ["chrono"] }
 
 [dev-dependencies]
 tempfile = "3"
-tokio = { version = "1", features = ["io-util"] }
+tokio = { version = "1", features = ["io-util", "test-util"] }
 tower = { version = "0.5", features = ["util"] }

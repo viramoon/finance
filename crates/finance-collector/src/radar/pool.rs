@@ -16,6 +16,8 @@ pub struct RadarBudget {
     pub premarket: u16,
     pub expiring: u16,
     pub flow: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scanner: Option<u16>,
     pub hold_minutes: u16,
     pub replacement_margin: u16,
 }
@@ -29,6 +31,7 @@ impl Default for RadarBudget {
             premarket: 30,
             expiring: 15,
             flow: 20,
+            scanner: None,
             hold_minutes: 15,
             replacement_margin: 10,
         }
@@ -39,6 +42,9 @@ impl RadarBudget {
         ensure!(
             self.lines > self.reserve
                 && self.lines <= 2000
+                && self
+                    .scanner
+                    .is_none_or(|n| usize::from(n) <= self.available())
                 && self.hold_minutes <= 390
                 && self.replacement_margin <= 100,
             "invalid radar capacity or hysteresis"
@@ -55,6 +61,7 @@ impl RadarBudget {
             RadarGroup::Premarket => self.premarket,
             RadarGroup::Expiring => self.expiring,
             RadarGroup::Flow => self.flow,
+            RadarGroup::Scanner => self.scanner.unwrap_or(0),
         })
     }
 }
@@ -65,6 +72,7 @@ pub enum RadarGroup {
     Locked,
     Core,
     Flow,
+    Scanner,
     Expiring,
     Premarket,
 }
@@ -78,6 +86,8 @@ pub struct Candidate {
     pub premarket: Option<DailyScreen>,
     pub flow: Pulse,
     pub manual: bool,
+    /// Current board score only. A retired board does not extend a hold.
+    pub scanner: u16,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -87,6 +97,15 @@ pub struct Rank {
     pub priority: bool,
 }
 impl Candidate {
+    pub fn independent_source(&self) -> bool {
+        self.core
+            || self.locked
+            || self.held
+            || self.manual
+            || self.expiring
+            || self.premarket.is_some()
+            || self.flow.trades > 0
+    }
     pub fn rank(&self, now_ms: u32) -> Option<Rank> {
         let alpha = self.premarket.as_ref().map_or(0, |d| d.priority);
         let age = self
@@ -116,6 +135,8 @@ impl Candidate {
             RadarGroup::Flow
         } else if self.expiring {
             RadarGroup::Expiring
+        } else if self.scanner > 0 {
+            RadarGroup::Scanner
         } else if alpha > 0 || self.manual {
             RadarGroup::Premarket
         } else {
@@ -125,6 +146,7 @@ impl Candidate {
         let score = alpha
             + activity
             + strength
+            + self.scanner.min(100)
             + u16::from(self.manual) * 40
             + u16::from(self.held) * 500
             + u16::from(self.locked) * 300
@@ -144,8 +166,17 @@ pub struct Admission {
     pub group: RadarGroup,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum ScannerPhase {
+    #[default]
+    Normal,
+    Settling,
+    Closing,
+}
+
 #[derive(Default)]
 pub struct Pool {
+    pub scanner_phase: ScannerPhase,
     pub slots: BTreeMap<String, Admission>,
     pub blocked_until: HashMap<String, u32>,
 }
@@ -171,7 +202,11 @@ impl Pool {
         let holding = |s: &str| {
             self.slots
                 .get(s)
-                .is_some_and(|a| now.saturating_sub(a.since_ms) < hold_ms)
+                .is_some_and(|a| match (a.group, self.scanner_phase) {
+                    (RadarGroup::Scanner, ScannerPhase::Settling) => false,
+                    (RadarGroup::Scanner, ScannerPhase::Closing) => true,
+                    _ => now.saturating_sub(a.since_ms) < hold_ms,
+                })
         };
         let mut ranked: Vec<_> = universe
             .iter()
@@ -179,20 +214,38 @@ impl Pool {
                 if !valid_root(s) {
                     return None;
                 }
-                let r = c.rank(now).or_else(|| {
+                let mut r = c.rank(now).or_else(|| {
                     let old = self.slots.get(s)?;
-                    holding(s).then_some(Rank {
+                    ((old.group != RadarGroup::Scanner
+                        || self.scanner_phase == ScannerPhase::Closing)
+                        && holding(s))
+                    .then_some(Rank {
                         group: old.group,
                         priority: false,
                         score: 0,
                     })
                 })?;
+                // A secondary daily score must not erase the closing grace
+                // period after the first post-close allocation.
+                if self.scanner_phase == ScannerPhase::Closing
+                    && !r.priority
+                    && self
+                        .slots
+                        .get(s)
+                        .is_some_and(|a| a.group == RadarGroup::Scanner)
+                {
+                    r.group = RadarGroup::Scanner;
+                }
                 Some((s.clone(), r))
             })
             .collect();
         let boosted = |s: &str, r: Rank| {
             r.score
-                + if self.slots.contains_key(s) && !r.priority {
+                + if self.slots.contains_key(s)
+                    && !r.priority
+                    && !(r.group == RadarGroup::Scanner
+                        && self.scanner_phase == ScannerPhase::Settling)
+                {
                     budget.replacement_margin
                 } else {
                     0
@@ -217,6 +270,13 @@ impl Pool {
                 ))
                 .then(s.cmp(t))
         });
+        // While the scanner has claims, unprotected groups can keep their
+        // own held seats first. Borrowed seats compete again after quotas.
+        let reclaim = self.scanner_phase != ScannerPhase::Closing
+            && budget.scanner.is_some_and(|n| n > 0)
+            && ranked.iter().any(|(s, r)| {
+                r.group == RadarGroup::Scanner && !self.blocked_until.contains_key(s)
+            });
         let mut next = BTreeMap::new();
         let mut counts = BTreeMap::new();
         for pass in 0..3 {
@@ -228,7 +288,9 @@ impl Pool {
                     continue;
                 }
                 let count = counts.entry(r.group).or_insert(0usize);
-                if (pass == 0 && !r.priority && !holding(s))
+                if (pass == 0
+                    && !r.priority
+                    && (!holding(s) || (reclaim && *count >= budget.quota(r.group))))
                     || (pass == 1 && *count >= budget.quota(r.group))
                 {
                     continue;

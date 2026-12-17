@@ -3,6 +3,7 @@ use super::{
     alerts::RadarFlowCoverage,
     model::*,
     review::{Ledger, Review},
+    scanner::{self, Book},
     session::{Clock, prior},
     store::{Archive, Journal},
 };
@@ -12,7 +13,7 @@ use finance_collector::radar::{
     bars::{self, Scan},
     exact,
     flow::{Batch, RadarAlert},
-    pool::{Candidate, Pool, Rank},
+    pool::{Candidate, Pool, RadarGroup, Rank},
     underlying, valid_root,
 };
 use std::{
@@ -56,6 +57,7 @@ pub(super) struct State {
     pub journal: Journal,
     universe: HashMap<String, Candidate>,
     pool: Pool,
+    book: Book,
     ranked: Vec<(String, Rank)>,
     overflow: usize,
     lines: HashMap<String, Line>,
@@ -119,6 +121,7 @@ impl State {
         for (s, bars) in journal.series(day)? {
             universe.entry(s).or_default().premarket = super::store::screen(bars, day, &cfg);
         }
+        let book = Book::load(cfg.scanner(), day, &journal, &mut universe)?;
         let minutes = journal.minutes(now)?;
         let scanned = minutes
             .iter()
@@ -170,6 +173,7 @@ impl State {
             journal,
             universe,
             pool: Pool::default(),
+            book,
             ranked: vec![],
             overflow: 0,
             lines: HashMap::new(),
@@ -348,8 +352,9 @@ impl State {
     }
     pub fn flush(&mut self) -> Result<()> {
         if !self.dirty.is_empty() {
-            self.journal.flows(
+            self.journal.write_entries(
                 self.day,
+                "pulse",
                 self.dirty.iter().map(|s| (s, &self.universe[s].flow)),
             )?;
             self.dirty.clear();
@@ -522,6 +527,14 @@ impl State {
             self.start_review(now.close)?;
         }
         let known = self.universe.len();
+        // Completed bars can precede the next allocation tick.
+        if matches!(event, Event::Bars { .. })
+            && self
+                .book
+                .refresh(now, self.ib, &mut self.universe, &self.journal)?
+        {
+            self.tick(now)?;
+        }
         match event {
             Event::Tick => self.tick(now)?,
             Event::Read(q, reply) => {
@@ -533,10 +546,60 @@ impl State {
                 self.limit = Some((n, now.ms + 60000));
                 self.tick(now)?;
             }
+            Event::Confirmed(d, s, id) if d == self.day => {
+                let conflict = self
+                    .book
+                    .identity(&s)
+                    .is_some_and(|expected| expected != id);
+                self.book.confirmed(s.clone(), id);
+                if conflict {
+                    // A separately eligible name may immediately re-enter on
+                    // its own merits, never on the unverified admission.
+                    if self
+                        .pool
+                        .slots
+                        .get(&s)
+                        .is_some_and(|a| a.admitted_by == RadarGroup::Scanner)
+                    {
+                        self.pool.slots.remove(&s);
+                        self.changes.push_front(RadarMove {
+                            symbol: s,
+                            minute: now.minute(),
+                            joined: false,
+                            group: RadarGroup::Scanner,
+                            scan_hit: None,
+                        });
+                        self.changes.truncate(500);
+                        self.journal
+                            .persist(self.day, "changes", "recent", &self.changes)?;
+                    }
+                    self.tick(now)?;
+                }
+            }
+            Event::Board(d, code, status)
+                if d == self.day && now.regular() && self.ib == FeedState::Connected =>
+            {
+                self.book.status(code, status);
+                self.tick(now)?;
+            }
+            Event::Rankings(d, code, ms, listings)
+                if d == self.day && self.ib == FeedState::Connected =>
+            {
+                self.book.replace(now, code, ms, listings);
+                // Keep even the final pre-close batch if the next event is
+                // a withdrawal, a disconnect, shutdown or a new trading day.
+                self.tick(now)?;
+            }
             Event::Broker(status) => {
                 self.ib = status;
                 if status != FeedState::Connected {
                     self.lines.clear();
+                    if self
+                        .book
+                        .refresh(now, self.ib, &mut self.universe, &self.journal)?
+                    {
+                        self.tick(now)?;
+                    }
                     for s in self.fetching.drain() {
                         if !self.filled.contains(&s) {
                             self.failed.insert(s);
@@ -624,8 +687,11 @@ impl State {
     }
     fn tick(&mut self, now: Clock) -> Result<()> {
         self.flush()?;
+        self.book
+            .refresh(now, self.ib, &mut self.universe, &self.journal)?;
+        self.pool.scanner_phase = self.book.phase(now);
         let old = self.pool.slots.clone();
-        let mut budget = self.cfg.budget.clone();
+        let mut budget = self.cfg.capacity();
         if let Some((mut cap, retry)) = self.limit {
             if now.ms >= retry {
                 cap += 1;
@@ -673,6 +739,11 @@ impl State {
                 for s in symbols {
                     self.changes.push_front(RadarMove {
                         group: slots[&s].group,
+                        scan_hit: if joined {
+                            self.book.hits(&s).first().cloned()
+                        } else {
+                            None
+                        },
                         symbol: s,
                         minute: now.minute(),
                         joined,
@@ -689,6 +760,7 @@ impl State {
         let mut target = Targets {
             day: self.day,
             run: now.monitor() || backfill,
+            scan: now.regular() && self.cfg.scanner().is_some(),
             ..Default::default()
         };
         if now.monitor() {
@@ -708,7 +780,7 @@ impl State {
         if backfill && !starting && self.backfill_plan.len() < count {
             let existing = self.backfill_plan.iter().cloned().collect::<HashSet<_>>();
             let mut remaining: BTreeSet<_> = self.universe.keys().cloned().collect();
-            let names = self
+            let mut names = self
                 .ranked
                 .iter()
                 .map(|(s, _)| s.clone())
@@ -716,6 +788,12 @@ impl State {
             for name in &names {
                 remaining.remove(name);
             }
+            names.extend(
+                self.book
+                    .backfill_order()
+                    .into_iter()
+                    .filter(|s| remaining.remove(s)),
+            );
             let add: Vec<_> = names
                 .into_iter()
                 .chain(remaining)
@@ -752,6 +830,22 @@ impl State {
                 .cloned()
                 .collect();
             target.run = !target.backfill.is_empty() || !self.fetching.is_empty();
+        }
+        for s in target.lines.iter().chain(&target.backfill) {
+            let by_scanner = if backfill {
+                !self
+                    .universe
+                    .get(s)
+                    .is_some_and(Candidate::independent_source)
+            } else {
+                self.pool
+                    .slots
+                    .get(s)
+                    .is_some_and(|a| a.group == RadarGroup::Scanner)
+            };
+            if by_scanner && let Some(id) = self.book.identity(s) {
+                target.scanner_ids.insert(s.clone(), id);
+            }
         }
         self.targets.send_if_modified(|current| {
             if *current != target {
@@ -813,7 +907,25 @@ impl State {
         let (offset, limit) = (q.offset.unwrap_or(0), q.limit.unwrap_or(50));
         let mut matched = 0;
         let mut rows = Vec::new();
-        for (s, r) in &self.ranked {
+        let scanner = self.book.summary(now, self.ib, |s| {
+            (
+                self.pool.slots.contains_key(s),
+                self.status(now, s) == LineState::Live,
+            )
+        });
+        let mut motion = self.cfg.ib.as_ref().map(|_| RadarMotion::default());
+        let mut ordered: Vec<_> = self.ranked.iter().collect();
+        if let Some(code) = q.board {
+            // Preserve absolute board order across all pages and filters.
+            ordered.sort_by_cached_key(|(s, _)| {
+                self.book
+                    .hits(s)
+                    .iter()
+                    .find(|h| h.code == code)
+                    .map_or(u16::MAX, |h| h.rank)
+            });
+        }
+        for (s, r) in ordered {
             let c = &self.universe[s];
             let state = self.status(now, s);
             let live = state == LineState::Live;
@@ -831,7 +943,19 @@ impl State {
             totals.live += usize::from(live);
             totals.expiring += usize::from(c.expiring);
             totals.premarket += usize::from(pre);
+            let hits = self.book.current_hits(now, self.ib, s);
+            let pct = if live {
+                self.minutes.get(s).and_then(|b| scanner::move_pct(now, b))
+            } else {
+                None
+            };
+            if let (Some(summary), Some(p)) = (&mut motion, pct) {
+                summary.measured += 1;
+                summary.up += usize::from(p >= rust_decimal::Decimal::ONE);
+                summary.down += usize::from(p <= -rust_decimal::Decimal::ONE);
+            }
             if !matches(s)
+                || !scanner::include(&q, &hits, pct)
                 || !match q.scope.unwrap_or_default() {
                     RadarScope::All => true,
                     RadarScope::Selected => selected.is_some(),
@@ -852,7 +976,7 @@ impl State {
             rows.push(RadarRow {
                 symbol: s.clone(),
                 group: r.group,
-                score: r.score,
+                score: r.score.saturating_sub(c.scanner) + scanner::score(&hits),
                 core: c.core,
                 locked: c.locked || c.held,
                 watched: c.manual,
@@ -871,6 +995,8 @@ impl State {
                 ready,
                 consecutive: scan.map_or(0, |a| a.contiguous),
                 history_stopped: self.attempts.get(s).is_some_and(|a| a.stopped),
+                scan_hits: (!hits.is_empty()).then(|| hits.to_vec()),
+                move_3m_pct: pct.map(exact),
             });
         }
         let review = if now.after() {
@@ -894,7 +1020,9 @@ impl State {
             minute: now.minute(),
             close_minute: now.close,
             regular: now.regular(),
-            budget: self.cfg.budget.clone(),
+            budget: self.cfg.capacity(),
+            scanner,
+            motion,
             ib: self.ib,
             theta: self.theta,
             expirations: self.expirations,

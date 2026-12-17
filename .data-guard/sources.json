@@ -68,7 +68,7 @@
       "source": "MarketReplay 从固定合约、模拟账户标识、价量及通知码生成内存 Protobuf，验证 paper 保护、精确解码和请求生命周期。用 sh scripts/export-totalview-review-sources.sh 从当前提交导出测试源码。"
     },
     "crates/finance-ib/src/market/replay_tests.rs": {
-      "sha256": "60f21c25f77a0e666af9f3679fff9d1e799e105a757968816c3a15bef625e85e",
+      "sha256": "0946f7e16b9fea6682a5a9bed58ff6f2e5e7b9df9910249f9230e8db9c846762",
       "generator": "scripts/export-ib-review-sources.sh",
       "seed": "fixed",
       "source": "手写的内存回放测试用固定合成合约及回调验证 SDK 路由，包括无请求 ID 的 100、101、420 节流通知和 1100 断连通知。相邻的 request 调用含数字参数，触发表格检测。用 sh scripts/export-ib-review-sources.sh 从当前检出提交导出原始 Rust 源文件。"
@@ -254,7 +254,7 @@
       "source": "美股日历和提前收盘的固定规则表与公历复活节算法。源码内的月份、日期常数触发数值检测，无采集样本。用 sh scripts/export-radar-review-source.sh 导出，运行 cargo test --locked -p finance-api --lib eastern_clock 验证。"
     },
     "crates/finance-api/src/radar/ib.rs": {
-      "sha256": "c11d982c1a05026dc6ba1456ccda6957eb90b229dbf096ffd30b3e32c7251efb",
+      "sha256": "43d33d64e4850adf83c651c881e58d2bf5fabbe854bc5d1a94c35aa7d77e408c",
       "generator": "crates/finance-api/src/radar/tests.rs",
       "seed": "fixed",
       "source": "代码与只读采集测试在进程内构造空分钟页、虚构标的和固定递进时钟，验证回补重试、额度和开盘缓冲。运行 cargo test --workspace --locked radar，无真实账户或行情样本。"

@@ -7,6 +7,7 @@ use finance_collector::{
         pool::{RadarBudget, RadarGroup},
     },
 };
+use finance_ib::market::{ScannerCode, ScannerListing};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use tokio::sync::oneshot;
@@ -25,11 +26,22 @@ pub enum RadarScope {
     Waiting,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RadarFocus {
+    Scanned,
+    Multiple,
+    RapidUp,
+    RapidDown,
+}
+
 #[derive(Default, Deserialize, IntoParams)]
 #[serde(deny_unknown_fields)]
 #[into_params(parameter_in=Query)]
 pub struct RadarQuery {
     pub scope: Option<RadarScope>,
+    pub focus: Option<RadarFocus>,
+    pub board: Option<ScannerCode>,
     #[param(max_length = 24)]
     pub symbol: Option<String>,
     #[param(minimum = 0, maximum = 100000)]
@@ -68,6 +80,50 @@ pub struct RadarExpiry {
     pub root: String,
     pub expiry: NaiveDate,
 }
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BoardState {
+    Paused,
+    Connecting,
+    Active,
+    Unsupported,
+    Refused,
+    Offline,
+    Stale,
+    Paced,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct RadarHit {
+    pub code: ScannerCode,
+    pub rank: u16,
+    pub previous_rank: Option<u16>,
+    pub streak: u16,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct RadarBoard {
+    pub code: ScannerCode,
+    pub state: BoardState,
+    pub updated_ms: Option<u32>,
+    pub matched: u16,
+    pub selected: u16,
+    pub live: u16,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct RadarScanner {
+    pub rows_per_board: u16,
+    pub boards: Vec<RadarBoard>,
+    pub seen: usize,
+    pub matched: u16,
+    pub selected: u16,
+    pub live: u16,
+    pub multiple: u16,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize, ToSchema)]
+pub struct RadarMotion {
+    pub measured: usize,
+    pub up: usize,
+    pub down: usize,
+}
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
 pub struct RadarRow {
     pub symbol: String,
@@ -91,6 +147,10 @@ pub struct RadarRow {
     pub ready: bool,
     pub consecutive: u16,
     pub history_stopped: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scan_hits: Option<Vec<RadarHit>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub move_3m_pct: Option<String>,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, ToSchema)]
 pub struct RadarTotals {
@@ -119,6 +179,8 @@ pub struct RadarMove {
     pub minute: u16,
     pub joined: bool,
     pub group: RadarGroup,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scan_hit: Option<RadarHit>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
 pub struct RadarSignal {
@@ -149,6 +211,8 @@ pub struct RadarReview {
     pub missed: usize,
     pub via_premarket: usize,
     pub via_flow: usize,
+    #[serde(default)]
+    pub via_scanner: usize,
     pub revised: usize,
     pub outcomes: Vec<RadarOutcome>,
 }
@@ -168,6 +232,10 @@ pub struct RadarResponse {
     pub positions: FeedState,
     pub minutes: FeedState,
     pub totals: RadarTotals,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scanner: Option<RadarScanner>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub motion: Option<RadarMotion>,
     pub matched: usize,
     pub offset: usize,
     pub rows: Vec<RadarRow>,
@@ -183,6 +251,8 @@ pub(super) type Expiring = HashSet<(String, NaiveDate)>;
 pub(super) struct Targets {
     pub day: NaiveDate,
     pub lines: Vec<String>,
+    pub scanner_ids: BTreeMap<String, i32>,
+    pub scan: bool,
     pub history_stopped: HashSet<String>,
     pub backfill: Vec<String>,
     pub run: bool,
@@ -195,6 +265,9 @@ pub(super) enum Event {
     Expirations(NaiveDate, Option<Expiring>),
     Trades(NaiveDate, Batch),
     Broker(FeedState),
+    Confirmed(NaiveDate, String, i32),
+    Board(NaiveDate, ScannerCode, BoardState),
+    Rankings(NaiveDate, ScannerCode, u32, Vec<ScannerListing>),
     Limit(NaiveDate, usize),
     Held(NaiveDate, Option<BTreeSet<String>>),
     Line(NaiveDate, String, LineEvent),

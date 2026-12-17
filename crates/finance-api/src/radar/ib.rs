@@ -1,5 +1,6 @@
 //! Dedicated verified, read-only IB session. The admission plan is a target,
 //! never evidence of connectivity, entitlements, or an active line.
+mod scans;
 use super::{Config, model::*, session::Clock};
 use chrono::{DateTime, NaiveDate, Timelike, Utc};
 use finance_collector::radar::{bars::Bar, positive_price};
@@ -255,6 +256,9 @@ async fn session(
     let day = plans.borrow().day;
     let mut lines = BTreeMap::<String, Active>::new();
     let mut pages = JoinSet::<Page>::new();
+    let mut scanning = JoinSet::new();
+    let mut scanner_started = false;
+    let (stop_scan, scan_stop) = watch::channel(false);
     let mut confirming = JoinSet::<(String, Result<RadarContract>)>::new();
     let mut blocked = HashMap::<String, Instant>::new();
 
@@ -269,6 +273,9 @@ async fn session(
                 biased;
                 _=stop.changed()=>return Ok(()),
                 error=market.disconnected()=>return Err(error),
+                Some(done)=scanning.join_next(),if !scanning.is_empty()=>{
+                    done.map_err(|_|MarketError::Transport)??;
+                }
                 Some(done)=pages.join_next(),if !pages.is_empty()=>{
                     let (symbol,backfill,result)=done.map_err(|_|MarketError::Transport)?;
                     if backfill{
@@ -290,6 +297,13 @@ async fn session(
             }
             let plan=plans.borrow_and_update().clone();
             if *stop.borrow()||tx.is_closed()||!plan.run||plan.day!=day{return Ok(())}
+            if scanner_started && !plan.scan {
+                stop_scan.send_replace(true);
+            }
+            if plan.scan && !scanner_started && let Some(scan)=&options.scanner {
+                scanner_started=true;
+                scanning.spawn(scans::run(market.clone(),day,scan.clone(),tx.clone(),scan_stop.clone()));
+            }
             // Wait for the previous request to be cancelled before reusing a slot.
             if let Some(s)=lines.iter().find(|(s,l)| !plan.lines.contains(*s)||l.task.is_finished()).map(|(s,_)|s.clone()){
                 let active=lines.remove(&s).unwrap();
@@ -310,6 +324,15 @@ async fn session(
                 let (s,result)=done.map_err(|_|MarketError::Transport)?;
                 if result.as_ref().is_err_and(fatal){return result.map(|_|())}
                 if plan.lines.contains(&s)&&lines.len()<plan.lines.len(){
+                    if options.scanner.is_some() && let Ok(target)=&result{
+                        let _=tx.send(Event::Confirmed(day,s.clone(),target.con_id())).await;
+                        if plan.scanner_ids.get(&s).is_some_and(|id|*id!=target.con_id()){
+                            // Discard the scanner attribution and let the next plan
+                            // reconsider any independent source for this symbol.
+                            blocked.insert(s,Instant::now());
+                            continue
+                        }
+                    }
                     let admission=async{
                         let target=result?;
                         if lines.values().any(|v|v.contract.con_id()==target.con_id()){
@@ -360,18 +383,26 @@ async fn session(
             page_at=Instant::now()+Duration::from_millis(400);
             let peer=market.clone();
             let venue=options.venues.get(&name).cloned();
+            let expected=plan.scanner_ids.get(&name).copied();
             pages.spawn(async move{
                 let result=async{
                     let contract=match target{Some(v)=>v,None=>peer.radar_contract(&name,venue.as_deref()).await?};
+                    if backfill && expected.is_some_and(|id|id!=contract.con_id()){return Err(MarketError::UnconfirmedContract);}
                     history(&peer,&contract,now).await
                 }.await;
                 (name,backfill,result)
             });
         }
     }.await;
+    stop_scan.send_replace(true);
     confirming.shutdown().await;
     pages.shutdown().await;
     let mut failed = None;
+    while let Some(done) = scanning.join_next().await {
+        if let Err(error) = done.unwrap_or(Err(MarketError::Transport)) {
+            failed = Some(error);
+        }
+    }
     for (_, active) in lines {
         if let Err(e) = active.close().await {
             failed = Some(e);

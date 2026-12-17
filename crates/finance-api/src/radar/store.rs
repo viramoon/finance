@@ -4,7 +4,7 @@ use super::{Config, model::*, session::Clock};
 use crate::read_store;
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, NaiveDate, Timelike, Utc};
-use finance_collector::radar::{bars::Bar, flow::Pulse, valid_root};
+use finance_collector::radar::{bars::Bar, valid_root};
 use finance_ib::market::option_market_time;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -294,18 +294,19 @@ impl Journal {
         )?;
         Ok(())
     }
-    pub fn flows<'a>(
+    pub fn write_entries<'a, T: Serialize + 'a>(
         &self,
         day: NaiveDate,
-        iter: impl Iterator<Item = (&'a String, &'a Pulse)>,
+        kind: &str,
+        iter: impl Iterator<Item = (&'a String, &'a T)>,
     ) -> Result<()> {
         let tx = self.0.unchecked_transaction()?;
         let date = day.to_string();
         {
             let mut put =
-                tx.prepare_cached("INSERT OR REPLACE INTO entries VALUES(?1,'pulse',?2,?3)")?;
+                tx.prepare_cached("INSERT OR REPLACE INTO entries VALUES(?1,?2,?3,?4)")?;
             for (name, v) in iter {
-                put.execute(params![date, name, serde_json::to_string(v)?])?;
+                put.execute(params![date, kind, name, serde_json::to_string(v)?])?;
             }
         }
         tx.commit()?;

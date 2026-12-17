@@ -88,6 +88,7 @@ impl Review {
                 out.captured += usize::from(event.captured);
                 out.via_premarket += usize::from(event.group == Some(RadarGroup::Premarket));
                 out.via_flow += usize::from(event.group == Some(RadarGroup::Flow));
+                out.via_scanner += usize::from(event.group == Some(RadarGroup::Scanner));
                 if filter.is_none_or(|s| s == symbol) {
                     out.outcomes.push(event.clone());
                 }

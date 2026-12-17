@@ -36,7 +36,7 @@ impl RadarContract {
     }
 }
 
-fn query(name: &str, venue: Option<&str>) -> Result<Contract, MarketError> {
+pub(super) fn query(name: &str, venue: Option<&str>) -> Result<Contract, MarketError> {
     if !(1..=24).contains(&name.len())
         || !name.as_bytes()[0].is_ascii_uppercase()
         || !name
