@@ -7,6 +7,9 @@ use super::{
 
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct Book {
+    /// Order of delivery within this connection and ET day, including
+    /// same-millisecond updates which cannot be sorted by timestamp.
+    pub quote_order: u64,
     pub ms_of_day: u32,
     pub bid: String,
     pub ask: String,
@@ -20,6 +23,8 @@ pub struct Book {
 
 #[derive(Serialize, Debug)]
 pub struct Print {
+    pub stream_start_ns: i64,
+    pub trade_order: u64,
     pub root: String,
     pub expiry: NaiveDate,
     pub strike_millis: u64,
@@ -63,6 +68,7 @@ pub struct Recorder {
     books: HashMap<Key, Observation>,
     recent: BTreeMap<u64, Key>,
     arrival: u64,
+    stream_start_ns: Option<i64>,
     day: Option<NaiveDate>,
     pub prints: Vec<Print>,
     pub rejected: u64,
@@ -117,6 +123,8 @@ impl Recorder {
                         && t.ms_of_day < 86_400_000
                         && t.ms_of_day <= rules.now_ms.saturating_add(3000)
                     {
+                        // A rejected quote also needs a unique cache position.
+                        self.arrival = self.arrival.saturating_add(1);
                         self.remember(&key, t.ms_of_day, None);
                     }
                 } else if let Some(old) = self.books.remove(&key) {
@@ -133,6 +141,7 @@ impl Recorder {
         self.books.clear();
         self.recent.clear();
         self.arrival = 0;
+        self.stream_start_ns = None;
     }
     fn align(&mut self, rules: &FlowRules<'_>) {
         if self.day != Some(rules.day) {
@@ -140,8 +149,19 @@ impl Recorder {
             self.day = Some(rules.day);
         }
     }
-    pub(super) fn quote(&mut self, key: &Key, q: &Quote<'_>, rules: &FlowRules<'_>) {
+    fn advance(&mut self, rules: &FlowRules<'_>, received_ns: i64) {
         self.align(rules);
+        self.stream_start_ns.get_or_insert(received_ns);
+        self.arrival = self.arrival.saturating_add(1);
+    }
+    pub(super) fn quote(
+        &mut self,
+        key: &Key,
+        q: &Quote<'_>,
+        rules: &FlowRules<'_>,
+        received_ns: i64,
+    ) {
+        self.advance(rules, received_ns);
         let ms = q.ms_of_day;
         if date(q.date) != self.day || ms >= 86_400_000 || ms > rules.now_ms.saturating_add(3000) {
             return;
@@ -153,6 +173,7 @@ impl Recorder {
             .and_then(price)
             .zip(q.ask.and_then(price))
             .map(|(bid, ask)| Book {
+                quote_order: self.arrival,
                 ms_of_day: ms,
                 bid,
                 ask,
@@ -169,7 +190,6 @@ impl Recorder {
         // A busy minute can exceed the entire cache. Admit the new NBBO
         // immediately, evicting only the least recently updated contract.
         // Arrival order breaks ties when many quotes share a millisecond.
-        self.arrival += 1;
         if let Some(prev) = self.books.get_mut(key)
             && prev.at > ms
         {
@@ -207,7 +227,7 @@ impl Recorder {
         rules: &FlowRules<'_>,
         received_ns: i64,
     ) {
-        self.align(rules);
+        self.advance(rules, received_ns);
         let Some(price) = price(t.price).filter(|_| {
             date(t.date) == self.day
                 && t.ms_of_day < 86_400_000
@@ -233,6 +253,8 @@ impl Recorder {
             })
             .cloned();
         self.prints.push(Print {
+            stream_start_ns: self.stream_start_ns.unwrap_or(received_ns),
+            trade_order: self.arrival,
             root: key.root.clone(),
             expiry: key.expiry,
             strike_millis: key.strike,

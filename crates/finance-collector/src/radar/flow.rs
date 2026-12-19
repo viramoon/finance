@@ -328,7 +328,7 @@ impl Tape {
         // filters. A correction remains evidence, never an executable signal.
         if let Some((recorder, received_ns)) = recording {
             if f.header.r#type == "QUOTE" {
-                recorder.quote(&key, f.quote.as_ref()?, rules);
+                recorder.quote(&key, f.quote.as_ref()?, rules, received_ns);
             } else {
                 recorder.trade(&key, f.trade.as_ref()?, rules, received_ns);
             }

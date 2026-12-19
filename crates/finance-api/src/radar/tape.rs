@@ -101,6 +101,7 @@ impl Store {
                 VALUES(?1,?2,1,?3,?4,?5,?5) ON CONFLICT(day,symbol) DO UPDATE SET
                 trades=trades+1,unpaired=unpaired+excluded.unpaired,corrections=corrections+excluded.corrections,
                 first_ms=min(first_ms,excluded.first_ms),last_ms=max(last_ms,excluded.last_ms)")?;
+            let mut changed = std::collections::BTreeMap::new();
             for p in &block.rows {
                 let symbol = p.symbol();
                 let contract = p.contract();
@@ -135,6 +136,16 @@ impl Store {
                     continue;
                 }
                 count.execute(params![day, symbol, p.quote.is_none(), p.correction(), ms])?;
+                *changed
+                    .entry((p.root.as_str(), ms / 60_000))
+                    .or_insert(0_i64) += 1;
+            }
+            let mut note = tx.prepare_cached(
+                "INSERT INTO tape_minutes VALUES(?1,?2,?3,?4) ON CONFLICT(day,root,minute)
+                 DO UPDATE SET revision=revision+excluded.revision",
+            )?;
+            for ((root, minute), count) in changed {
+                note.execute(params![day, root, minute, count])?;
             }
         }
         if let Some(reason) = match block.edge {

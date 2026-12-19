@@ -518,3 +518,7 @@ PY
 若遇持续限速、断线或磁盘不足，先保留原账本和覆盖证据，核实授权、Gateway 或 Terminal 状态和可用容量。不可删除不完整或未完成双副本校验的采集数据。正常停止后移除 `ib.full_market`、`theta.capture_trades` 及对应的独立进程即可停用。回退旧版本前也须移除新配置项。
 
 默认关闭。按[市场雷达](docs/integrations/market-radar.md)先只启用已授权的本地历史，再分别核对 Theta 到期目录和全市场流、IBKR 专用只读连接。先看各源状态和有效额度，再比对已选、实际订阅、新鲜行情与指标就绪。复盘时检查完整、部分和未知标的数。停用前停止该实例，移除 `api.market_radar` 后重启，确认两个雷达接口恢复 503。
+
+## 期权研究
+
+见[初始化、补录与 Paper 验收](docs/integrations/option-history.md)。先对少量重点根运行 plan 与限量 sync，再核实磁盘和请求速度。停止跟随任务后可执行 retry、project 或 restore。只读 status 和 audit 允许与写者同时运行。研究任务独立于交易，回退时先停写者并保留本地证据。

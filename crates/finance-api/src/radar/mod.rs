@@ -5,6 +5,7 @@ mod ib;
 pub(crate) mod interest;
 mod minute_sync;
 mod model;
+pub(crate) mod options;
 mod review;
 mod scanner;
 mod session;
@@ -38,6 +39,7 @@ use tokio::{
 };
 
 pub struct Handle {
+    options: options::Reader,
     config: Arc<Config>,
     interest: interest::Interest,
     alerts: Option<Arc<std::sync::Mutex<Journal>>>,
@@ -150,6 +152,7 @@ impl Owner {
         let tape_store = tape::Store::open(&root, &cfg)?;
         let (tx, rx) = mpsc::channel(1024);
         sources.radar = Some(Handle {
+            options: options::Reader::new(root.clone()),
             tx: tx.clone(),
             config: Arc::new(cfg.clone()),
             interest: Default::default(),
@@ -217,7 +220,7 @@ impl Owner {
                 queue.clone(),
             ))
         });
-        let stream = cfg.theta.as_ref().map(|_| match tape_store {
+        let stream = cfg.theta_stream().map(|_| match tape_store {
             Some(store) => tokio::spawn(theta::record(
                 cfg.clone(),
                 tx.clone(),
@@ -228,8 +231,7 @@ impl Owner {
             None => tokio::spawn(theta::stream(cfg.clone(), tx.clone(), expiring, shutdown)),
         });
         let dates = cfg
-            .theta
-            .as_ref()
+            .theta_stream()
             .map(|_| tokio::spawn(theta::expirations(cfg.clone(), tx.clone())));
         let held = cfg
             .ib

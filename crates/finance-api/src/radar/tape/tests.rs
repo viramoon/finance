@@ -91,6 +91,9 @@ fn exact_quotes_late_corrections_and_reconnect_do_not_depend_on_alerts() {
     assert_eq!(q.bid, "1.000001");
     assert_eq!(q.ask_size, Some(7));
     assert_eq!(q.ask_condition, Some(21));
+    assert_eq!(q.quote_order, 1);
+    assert_eq!(rows[0].trade_order, 2);
+    assert_eq!(rows[4].trade_order, 1);
     assert_eq!(rows[0].sequence, -44);
     assert_eq!(rows[0].price, "1.000007");
     assert!(rows[1].quote.is_none());
@@ -161,6 +164,14 @@ fn reopen_keeps_expired_records_and_counts_exact_replays_and_conflicts() {
         1
     );
     let mut changed = config.clone();
+    assert_eq!(
+        store
+            .0
+            .query_row("SELECT SUM(revision) FROM tape_minutes", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        5
+    );
     changed.theta.as_mut().unwrap().access.license =
         serde_json::from_str(r#""unrelated""#).unwrap();
     assert!(Store::check(dir.path(), &changed).is_err());
@@ -302,6 +313,12 @@ async fn locked_release_retains_the_original_batch_and_drains_in_order() {
         )
         .unwrap();
     assert_eq!(got, (0, 0, 0, 5));
+    assert_eq!(
+        db.query_row("SELECT SUM(revision) FROM tape_minutes", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        5
+    );
 }
 
 #[test]
@@ -331,6 +348,10 @@ fn reject_only_the_bad_contract_and_pair_an_explicit_delayed_quote() {
     ingest("QUOTE", 35_999_900, 0);
     ingest("TRADE", 35_999_920, 1);
     ingest("TRADE", 35_999_999, 2);
+    assert_eq!(recorder.prints[0].quote.as_ref().unwrap().quote_order, 2);
+    assert_eq!(recorder.prints[0].trade_order, 4);
+    assert_eq!(recorder.prints[1].quote.as_ref().unwrap().quote_order, 1);
+    assert_eq!(recorder.prints[1].trade_order, 5);
     assert_eq!(
         recorder.prints[0].quote.as_ref().unwrap().ms_of_day,
         35_999_910
@@ -356,9 +377,11 @@ fn reject_only_the_bad_contract_and_pair_an_explicit_delayed_quote() {
     };
     trade(&mut recorder, 4);
     assert!(recorder.prints[2].quote.is_some());
+    assert_eq!(recorder.prints[2].trade_order, 7);
     recorder.invalidate(invalid.as_bytes(), &rules);
     trade(&mut recorder, 5);
     assert!(recorder.prints[3].quote.is_none());
+    assert_eq!(recorder.prints[3].trade_order, 9);
     recorder.reset_quotes();
     let raw = String::from_utf8(frame("20251128", 35_999_910, "QUOTE", 0, 18)).unwrap();
     let tombstone = raw.replace("1.000001", "null").into_bytes();
