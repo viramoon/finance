@@ -1,0 +1,97 @@
+# 期权链、逐笔证据与实收对账
+
+这套只读研究服务从 [ThetaData v3](https://thetadata.net/docs/) 和[原始实收账本](market-ingest.md)取数。看板查询只打开已落地数据。期权记录、许可、登录和私有配置都留在部署目录之外。研究输出不发单，也不改变 IBKR 行情池。
+
+## 数据范围与许可
+
+| 范围 | 入口与最低产品档位 | 何时有用 |
+| --- | --- | --- |
+| 开合约目录与每日 OI | [按日目录](https://thetadata.net/docs/operations/option_list_contracts.html) 与 [OI](https://thetadata.net/docs/operations/option_history_open_interest.html)，Value | 构建市场基础面。公布日的 OI 对应上一个交易日的清算结果 |
+| 日终 Greeks 与成交量 | [EOD Greeks](https://thetadata.net/docs/operations/option_history_greeks_eod.html)，Standard | 收盘后约 17:15 ET 生成，默认使用标的收盘价。只使用实际返回的 Gamma 和 IV |
+| 重点根逐笔与 NBBO | [Trade Quote](https://thetadata.net/docs/operations/option_history_trade_quote.html)，Standard | 系统运行前的成交、当日补录与次日两种时间配对 |
+| 重点根一分钟 Greeks | [Second Order](https://thetadata.net/docs/operations/option_history_greeks_second_order.html)，Pro | 用已完成分钟的流量估算当日 GEX。附带标的价格与时刻，不含完整正股 OHLCV |
+| 全市场实时逐笔 | [Full Trade Stream](https://thetadata.net/docs/Streaming/US-Options/Full-Trade-Stream.html)，Pro | 复用雷达唯一连接，保存阈值以下的成交和此前收到的报价 |
+
+开通前复核最新产品目录、历史年限、当地许可与交易所权限。期权根精确匹配。SPX、SPXW 与 VIX、VIXW 独立处理。VIX 期权和 VX 期货分开采集。这里不获取 CFE 期货、订单簿深度、券商成交回报或做市商真实账户。公开成交也无法识别开平仓。任何外部带参与者身份或开平标记的审计数据都需另行授权并核对场所覆盖。
+
+## 初次设置
+
+1. 使用与 finance 一致的 Python 3.12 环境及已登录的本机 v3 Terminal。启用雷达时配置 `theta.access`，产品为 `thetadata/options`，`backup_personal_drive` 关闭。只有 Standard 时可设 `theta.history_only: true`，防止启动 Full Trade Stream 与自动到期日轮询。此模式与 `capture_trades: true` 互斥。Pro 实收设置见[长期采集](market-ingest.md)。
+2. 在仓库外建立所有者专用配置文件，权限 0600。以下是小规模 Standard 示例，只有实际明确获得相应许可时才可使用。许可标识与雷达、实收库、可选归档必须相同。
+
+```json
+{
+  "license": "private-options",
+  "record_local": true,
+  "derive_non_display": true,
+  "display_live": true,
+  "focus": ["SPY", "QQQ", "SPXW", "VIX", "VIXW"],
+  "http_port": 25503,
+  "interval_ms": 500,
+  "premium": "100000",
+  "all_roots": false,
+  "minutes": false,
+  "daily_greeks": true,
+  "slice_minutes": 10,
+  "min_free_mb": 2048
+}
+```
+
+3. 先小范围评估响应大小、占盘和处理速度。按需将 `all_roots` 打开，以每日有报价或成交的期权目录并集为全市场范围，只补 OI 和日终 Greeks。目录本身未出现的合约没有覆盖保证。所有重点根按全部到期日和行权价分片，不设近月或虚实值截断。分钟 Greeks 需显式开启 `minutes`。缩小重点列表或降档后重启，旧任务会暂停，恢复配置后可继续。若调整行权乘数、阈值或时间窗口，另建数据根重新计算，以免拼接不同口径。
+4. 默认从 09:30 ET 起，按交易日历取常规收盘，含收盘毫秒，处理提前收市。支持 `start_minute` 与按根的 `extra_minutes`，例如有许可且合约适用时给特定根增加 15 分钟。此窗口不跨午夜，不保证含全部延长时段。默认每张 100，带数字的调整合约无默认乘数。特殊交割和非标准合约须用 `multipliers` 显式核准，例如 `{"TEST1": 50}`。未核准时仍保留价量和方向，不报金额和 GEX。
+
+## 初始化与持续运行
+
+```sh
+export FINANCE_PYTHON=/private/build/venv/bin/python
+export FERTILE_DATA_ROOT=/private/data
+option_study() {
+  scripts/finance-options --data-root "$FERTILE_DATA_ROOT" --config /private/options.json "$@"
+}
+option_study plan --start 2025-10-01 --end 2025-11-28 --daily-only
+option_study plan --start 2025-11-24 --end 2025-11-28
+option_study sync --limit 50
+option_study status --root SPY --start 2025-11-24 --end 2025-11-28
+```
+
+- `plan` 只写可重入队列，不访问供应商。`listings` 会请求尚未过期的重点根到期日及各到期日历史成交日期，按根对日期取并集后排队，可用于系统启动前的历史重建。它无法发现只有报价的日期。用显式日期区间补充历史已到期合约、只报价日和首日的前一交易日。
+- `sync --follow` 会前台持续运行。首次规划最近两个交易日，重启从上次交易日续排。早上 06:45 后取 OI，盘中同步实收、请求已完成的时段，盘后规划全市场，17:20 后取 EOD。次日 01:30 后分别请求历史严格和含同毫秒配对。每五个任务保留一次给较早日期。默认两次 Terminal 请求至少相隔 500 毫秒，服务端与客户端负载都会造成延迟。查看每小时完成量和最早积压日决定覆盖规模。
+- 仅允许一个研究写者，独立于实收采集。一次性操作前先停同一数据根的跟随任务。`status` 和 API 可并发只读。数据库位于 `market-radar/options-v1.sqlite`，以 WAL 提交分片，断电后未完成分片会重试。先保留实收盘空间，跌破水位时跟随任务退避，检查 `storage_low`。不要在线复制单个 SQLite 主文件。研究库不自动同步个人网盘。
+- 429、断网、截断或未发布按退避重试。570 或超大交易、分钟请求按整分钟拆分，最小分片仍失败会阻塞。权限或参数错误需先修复。用 `retry --root SPY --start ... --end ...` 重排该根失败和空片，`--root '*'` 只选市场目录。`--all-denied` 可在明确恢复许可后重排这一日期范围的全部拒绝任务。已错过的当日顺序片保留过期记录。
+- `project --root SPY --start ... --end ...` 重新扫描指定日期实收记录并发布读模型。正常同步通过各分钟修订号捕获迟到记录，旧库首次读取会扫描原始分区。当日新增实收若缺同键补录，会重开对应分片。实收已释放且此前未进入研究库时，使用下列命令通过[双副本历史库](../history-archive.md)本机核验回执并还原，按闭市交易日逐日执行。只接受同一许可的原生 `option.trade_quote`。缺归档、回执变更或同键异值都会中止。已恢复的根和日期固定到首次核验的分区回执。新机只有逐笔归档而无对应实收连接记录时，中断次数未知，涉及 live 的验收返回 unknown_interruptions。
+
+```sh
+option_study restore --root SPY --archive-config /private/history.json --series prints --start 2025-11-28 --end 2025-11-28
+option_study sync --follow
+```
+
+## 配对与估算口径
+
+同一笔由纽约交易日、实际根、到期日、千分位行权价、Call/Put、成交毫秒、有符号序号、场所和条件共同定位。保留原始序号的符号，不按序号猜测跨场所到达顺序。以下四份证据分别落地，重复请求不改变第一次可用时刻。
+
+| 证据 | 配对规则 |
+| --- | --- |
+| `live` | 每次连接内记录开始时刻、报价和成交先后顺序。只配对该合约已送达且时钟不晚于成交的报价。重连不沿用旧盘口 |
+| `ordered` | 当日全到期日请求使用供应商交付顺序。设 `use_time_based_trade_quote=false`，当日通配请求的 `exclusive` 不生效 |
+| `strict` | 过去交易日设 `exclusive=true`，只允许早于成交毫秒的报价 |
+| `inclusive` | 过去交易日设 `exclusive=false`，允许同毫秒报价，可能与当时顺序不同 |
+
+实收优先，其次当日顺序、历史严格、历史含同毫秒。冲突和更正留作核查，不计入可用成交。更正不会逆推或抹掉另一笔原始成交，故逐笔汇总可能偏离供应商日终量。缺报、报价陈旧超过 1500 毫秒、单边量为零、非正常报价、锁盘、倒挂、超出价差、中间区域、条件受限、单份时间配对或来源相互矛盾均不计入有方向流量。仅凭历史配对无法恢复严格的当时消息顺序。
+
+有效成交的偏移 `w = (2 × 成交价 − bid − ask) ÷ (ask − bid)`。绝对值达到 0.5 才推断主动侧。对侧等效张数为 `−w × 张数`，保留六位小数。异常大单按单笔美元权利金或同合约同向 500 毫秒内跨场所组合的总权利金触发。组合是线索，不重复计入成交，也无法确认来自同一张委托。
+
+- OI 变化仅比较完全相同合约的相邻两次公布。任意一边缺失时不补零。
+- 每 1% 变动的美元敞口为 `Gamma × 标的价² × 乘数 × 张数 ÷ 100`。按非负 OI 得到绝对值，Call 正 Put 负是方向情景。流量 GEX 使用当日截至估值之前已结束分钟的有方向对侧等效张数，与 OI 分开。不会把历年成交累积视为当前持仓。
+- 标的报价与估值参考相差过久或晚于原始 Greeks 时禁用。EOD 报告使用常规收盘和原始报告时刻中较早者截断流量与 OI，并分别披露首次可用时刻。不同来源、估值时刻、价格或缺失输入的合约不混入同一情景。历史读数可含以后才取得的回补，回测还须按首次可用时间过滤。
+- Gamma Flip 仅为重点根重估有正 OI、相同参考价与时钟、IV 可用的适格合约。用零利率、零股息、按自然时间至到期收盘的冻结 IV 欧式模型。现价上下 10% 每 1% 一点，增补最多 80 个近期 0DTE 行权价。返回所有采样反号区间，不外推唯一点位。AM 结算、到期后的合约或不足以重估时不生成曲线。使用近似模型，可能遗漏网格内窄穿越。
+
+## Paper 验收
+
+```sh
+option_study audit --root SPY --start 2025-11-03 --end 2025-11-28 \
+  --pair live_ordered --min-signed 100 --coverage 0.95 --agreement 0.90 --weighted 0.90
+```
+
+运行时选已结束的日期区间。命令只读，默认每日至少 1 笔双侧可判向样本，阈值分别为 0.95、0.90、0.90。示例提高到 100 笔，正式使用按流动性设定。可改用 `live_strict`、`live_inclusive`、`ordered_strict`、`ordered_inclusive` 或 `strict_inclusive`。日历内无报告、待发布、中断、冲突、拒收、未完成分片、样本不足或比率未达标时输出原因并返回 2。0 表示所选核验通过，1 表示运行错误。它不验证券商成交质量、策略收益或系统全部触发器。检查其他任务时继续执行 Paper 运行手册。
+
+覆盖率为价格和数量相同的匹配笔数除以右侧来源的可比成交数。报价一致率只比较双方有有效报价时的买一卖一价格。方向一致率分母为双方均能判向的成交，权利金加权按成交额加权。没有分母时返回空。跨日先汇总分子、分母再算比率。另报最大单笔权重与有效样本数 `(Σ金额)² ÷ Σ金额²`。方向高度一致不能证明对侧就是做市商。

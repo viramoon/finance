@@ -1,0 +1,277 @@
+"""Single-writer private research ledger. Only completed projections are public to the API."""
+
+from __future__ import annotations
+
+from contextlib import closing, contextmanager
+from dataclasses import dataclass, field
+from datetime import date, timedelta
+from decimal import Decimal
+from functools import lru_cache
+import fcntl
+import os
+from pathlib import Path
+import re
+import sqlite3
+import shutil
+import stat
+
+from ...core.market_protocol import DecimalText
+from ..history_partitions import TOKEN, canonical, document, sessions
+from ..history_storage import external, private
+from ..ingest_minutes import OPTIONS, ledger, session_for
+
+NAME = "options-v1.sqlite"
+SCHEMA = Path(__file__).resolve().parents[4] / "sql/option-research.sql"
+ROOT = re.compile(r"(?!DU[0-9]+$)(?!U[0-9]+$)(?!.*\.\.)[A-Z][A-Z0-9.\-]{0,23}")
+MORNING = {"SPX", "VIX", "VIXW", "NDX", "RUT"}
+ALIASES = {
+    "SPXW": "SPX",
+    "SPXPM": "SPX",
+    "SPXQ": "SPX",
+    "NDXP": "NDX",
+    "VIXW": "VIX",
+    "RUTW": "RUT",
+}
+VARIANTS = ("live", "ordered", "strict", "inclusive")
+MS = 1_000_000
+DAY = 86_400_000
+
+
+def exact(n: Decimal | int | None) -> str:
+    if n is None:
+        raise ValueError("missing decimal")
+    if not n:
+        return "0"
+    s = format(n, "f")
+    return s.rstrip("0").rstrip(".") if "." in s else s
+
+
+def root_name(text: str) -> str:
+    if not isinstance(text, str) or not ROOT.fullmatch(text):
+        raise ValueError("invalid option root")
+    return text
+
+
+def integer(value, lower, upper):
+    if type(value) is not int or not lower <= value <= upper:
+        raise ValueError("invalid integer setting")
+    return value
+
+
+@dataclass(frozen=True)
+class Settings:
+    license: str
+    focus: tuple[str, ...]
+    http_port: int = 25503
+    interval_ms: int = 500
+    premium: str = "100000"
+    multipliers: dict[str, int] = field(default_factory=dict)
+    minutes: bool = False
+    all_roots: bool = False
+    daily_greeks: bool = True
+    # Include the close print. Some index and ETF options trade beyond 16:00.
+    extra_minutes: dict[str, int] = field(default_factory=dict)
+    start_minute: int = 570
+    slice_minutes: int = 10
+    min_free_mb: int = 2048
+
+    def multiplier(self, root: str):
+        return self.multipliers.get(
+            root, None if any(x.isdigit() for x in root) else 100
+        )
+
+    @classmethod
+    def load(cls, path: Path):
+        obj = document(private(path))
+        for flag in ("record_local", "derive_non_display", "display_live"):
+            if obj.pop(flag, None) is not True:
+                raise ValueError("local option license required")
+        roots = obj.get("focus")
+        if not isinstance(roots, list) or not 1 <= len(roots) <= 500:
+            raise ValueError("expected option focus list")
+        obj["focus"] = tuple(root_name(x) for x in roots)
+        cfg = cls(**obj)
+        if not TOKEN.fullmatch(cfg.license) or len(set(roots)) != len(roots):
+            raise ValueError("invalid settings")
+        integer(cfg.http_port, 1, 65535)
+        integer(cfg.interval_ms, 250, 60000)
+        integer(cfg.start_minute, 0, 570)
+        integer(cfg.slice_minutes, 1, 1440)
+        integer(cfg.min_free_mb, 128, 10_000_000)
+        if any(
+            type(b) is not bool for b in (cfg.all_roots, cfg.minutes, cfg.daily_greeks)
+        ):
+            raise ValueError("invalid switches")
+        if not Decimal(0) < DecimalText(cfg.premium).decimal <= 10**15:
+            raise ValueError("invalid threshold")
+        for mapping, lower, upper in (
+            (cfg.multipliers, 1, 1000000),
+            (cfg.extra_minutes, 0, 479),
+        ):
+            if not isinstance(mapping, dict):
+                raise ValueError("invalid root overrides")
+            for root, value in mapping.items():
+                root_name(root)
+                integer(value, lower, upper)
+        return cfg
+
+    def projection_version(self):
+        return canonical(
+            [
+                self.premium,
+                self.multipliers,
+                self.start_minute,
+                self.extra_minutes,
+                self.slice_minutes,
+            ]
+        ).decode()
+
+    def bounds(self, day: date, root: str) -> tuple[int, int]:
+        close = close_minute(day) + self.extra_minutes.get(root, 0)
+        return self.start_minute * 60000, close * 60000 + 1
+
+
+@lru_cache(maxsize=8192)
+def prior(day: date):
+    return sessions(day - timedelta(days=16), day - timedelta(days=1))[-1].day
+
+
+@lru_cache(maxsize=8192)
+def following(day: date):
+    return sessions(day + timedelta(days=1), day + timedelta(days=16))[0].day
+
+
+@lru_cache(maxsize=8192)
+def close_minute(day: date):
+    s = session_for(day)
+    return 570 + (s.closes - s.opens) // (60000 * MS)
+
+
+def midnight(day: date) -> int:
+    return session_for(day).opens - 570 * 60_000 * MS
+
+
+def last_trade(root: str, expiry: date):
+    return prior(expiry) if root in MORNING else expiry
+
+
+class StorageLow(RuntimeError):
+    """Do not compete with the live recorder for the reserved disk space."""
+
+
+def require_space(base, cfg, reserve=0):
+    if shutil.disk_usage(base).free < cfg.min_free_mb * 1024**2 + reserve:
+        raise StorageLow("storage_low")
+
+
+def writable(db, cfg):
+    path = db.execute("PRAGMA database_list").fetchone()[2]
+    if path:
+        require_space(Path(path).parent, cfg)
+
+
+def apply_scope(db, cfg, *, force=False):
+    """Suspend stale requests on entitlement changes, retaining all past evidence."""
+    key = canonical(
+        [sorted(cfg.focus), cfg.daily_greeks, cfg.minutes, cfg.all_roots]
+    ).decode()
+    if (
+        not force
+        and db.execute("SELECT 1 FROM active_scope WHERE identity=?", (key,)).fetchone()
+    ):
+        return
+    with db:
+        db.execute("CREATE TEMP TABLE IF NOT EXISTS selected(root TEXT PRIMARY KEY)")
+        db.execute("DELETE FROM selected")
+        db.executemany("INSERT INTO selected VALUES(?)", ((r,) for r in cfg.focus))
+        allowed = """CASE
+            WHEN kind IN ('quotes','trades') THEN ?1
+            WHEN kind='oi' THEN ?1 OR root IN selected
+            WHEN kind='eod' THEN ?2 AND (?1 OR root IN selected)
+            WHEN kind='minute' THEN ?3 AND root IN selected
+            ELSE root IN selected END"""
+        flags = (cfg.all_roots, cfg.daily_greeks, cfg.minutes)
+        db.execute(
+            f"UPDATE work SET state='paused' WHERE state IN ('retry','waiting') AND NOT ({allowed})",
+            flags,
+        )
+        db.execute(
+            f"UPDATE work SET state='waiting' WHERE state='paused' AND ({allowed})",
+            flags,
+        )
+        db.execute("DELETE FROM active_scope")
+        db.execute("INSERT INTO active_scope VALUES(?)", (key,))
+
+
+def verify_tape(tape, cfg):
+    row = tape.execute(
+        "SELECT license FROM tape_owner WHERE id=1 AND version=1"
+    ).fetchone()
+    if row is None or row[0] != cfg.license:
+        raise ValueError("tape grant mismatch")
+
+
+@contextmanager
+def research(base: Path, cfg: Settings, *, write: bool):
+    """Serialize writers with a crash-released lock, never lock the live tape."""
+    path = external(base / NAME)
+    if (base / OPTIONS).exists():
+        with ledger(base, OPTIONS) as tape:
+            verify_tape(tape, cfg)
+    lock = None
+    try:
+        if write:
+            require_space(base, cfg)
+            lock = os.open(
+                external(base / "options-writer.lock"),
+                os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_RDWR | os.O_NONBLOCK,
+                0o600,
+            )
+            info = os.fstat(lock)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1
+                or info.st_uid != os.getuid()
+                or info.st_mode & 0o077
+            ):
+                raise ValueError("unsafe writer lock")
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if not path.exists():
+                path.touch(mode=0o600, exist_ok=False)
+        info = path.lstat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o077
+        ):
+            raise ValueError("unsafe options database")
+        mode = "rw" if write else "ro"
+        with closing(
+            sqlite3.connect(f"{path.as_uri()}?mode={mode}", uri=True, timeout=5)
+        ) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA cache_size=-65536")
+            if write:
+                db.execute("PRAGMA journal_mode=WAL")
+                db.execute("PRAGMA synchronous=FULL")
+                db.executescript(SCHEMA.read_text())
+                with db:
+                    db.execute(
+                        "INSERT OR IGNORE INTO option_owner VALUES(1,1,?,?)",
+                        (cfg.license, cfg.projection_version()),
+                    )
+            else:
+                db.execute("PRAGMA query_only=ON")
+            row = db.execute(
+                "SELECT license,settings FROM option_owner WHERE id=1 AND version=1"
+            ).fetchone()
+            if not row or tuple(row) != (cfg.license, cfg.projection_version()):
+                raise ValueError("incompatible option owner or settings")
+            if write:
+                apply_scope(db, cfg)
+            yield db
+    finally:
+        if lock is not None:
+            os.close(lock)
