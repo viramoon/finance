@@ -981,6 +981,37 @@ class Case(unittest.TestCase):
         self.assertIsNone(cell["gex"])
         self.assertEqual(cell["eod_volume"], "117")
 
+    def test_only_an_intentional_follow_stop_exits_cleanly_with_prior_failures(self):
+        from unittest.mock import patch
+        from fertile_finance.runtime import options
+
+        stats = dict(attempted=3, failures=dict(terminal=1))
+        for follow, stop_requested, expected in [
+            (False, True, 2),
+            (True, False, 2),
+            (True, True, 0),
+        ]:
+            stop = Event()
+            if stop_requested:
+                stop.set()
+            argv = ["--data-root", str(self.home), "--config", "unused", "sync"]
+            if follow:
+                argv.append("--follow")
+            with (
+                patch.object(options.Settings, "load", return_value=self.cfg),
+                patch.object(
+                    options,
+                    "research",
+                    return_value=closing(sqlite3.connect(":memory:")),
+                ),
+                patch.object(options, "drain", return_value=stats),
+                patch.object(options, "emit") as emit,
+            ):
+                self.assertEqual(
+                    options.run(options.parser().parse_args(argv), stop), expected
+                )
+                emit.assert_called_once_with(stats)
+
     def test_storage_low_on_start_is_interruptible_in_follow_mode(self):
         from unittest.mock import patch
         from fertile_finance.runtime import options

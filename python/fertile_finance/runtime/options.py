@@ -113,7 +113,9 @@ def run(args, stop):
                     db, cfg, base, stop, limit=args.limit, follow=args.follow, emit=emit
                 )
                 emit(stats)
-                if stats["failures"]:
+                # A requested service stop is successful even after a resolved
+                # retry. Historical failures remain in the emitted counters.
+                if stats["failures"] and not (args.follow and stop.is_set()):
                     return 2
             case "project":
                 seen = 0

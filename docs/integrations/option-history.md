@@ -66,6 +66,8 @@ option_study restore --root SPY --archive-config /private/history.json --series 
 option_study sync --follow
 ```
 
+一次性 `sync` 遇到拒绝、限流或未发布等失败时输出分类计数并返回 2。`sync --follow` 收到正常停机请求会保留失败计数并正常退出，避免将先前发生的可恢复错误误判为停机故障。用心跳、任务状态和逐日对账核查数据是否完整。
+
 ## 配对与估算口径
 
 同一笔由纽约交易日、实际根、到期日、千分位行权价、Call/Put、成交毫秒、有符号序号、场所和条件共同定位。保留原始序号的符号，不按序号猜测跨场所到达顺序。以下四份证据分别落地，重复请求不改变第一次可用时刻。

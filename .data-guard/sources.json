@@ -314,7 +314,7 @@
       "source": "说明文档只列出 OHLCV 文件的字段名、固定演示日期和虚构标的，不含行情样本。用 scripts/finance-ingest --help 核对参数。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
     },
     "tests/test_option_history.py": {
-      "sha256": "0d9324c0f3049a2527f4a5a763589abbed4848299967f7adf59861e9f0fba9b3",
+      "sha256": "feaeb813191f59687f0841a34f9fce2b9bccc3d394cfdd4f35640c2f7518a63a",
       "generator": "scripts/export-option-history-review-sources.sh",
       "seed": "fixed",
       "source": "手工设定的虚构合约、固定时钟和十进制成交，用临时 SQLite、双目录和回环 CSV 替身核验各配对及恢复。用 sh scripts/export-option-history-review-sources.sh 导出审查源码。"
