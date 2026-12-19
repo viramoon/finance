@@ -76,6 +76,7 @@ finance/
 - [HTTP 与代码导出](docs/api.md)
 - [行情标的、事件与流协议](docs/market-protocol.md)
 - [历史价量补拉与逐笔归档](docs/historical-pull.md)
+- [策略历史分区归档、预取和按需读取](docs/history-archive.md)
 - [本地行情 WAL、投影与封段接口](docs/market-wal.md)
 - [统一指标与回放口径](docs/indicators.md)
 - [期权 GEX、gamma wall、flip 与 0DTE 计算接口](docs/option-exposure.md)

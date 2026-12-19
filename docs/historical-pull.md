@@ -48,6 +48,10 @@ export FERTILE_DATA_ROOT=/path/to/authorized/history-data
 
 命令在 stdout 输出 JSON。退出 `0` 对应已完成当前闭合窗口、尚无已闭合窗口或 Binance 已禁用。退出 `2` 表示报告中仍有缺口，命令行参数错误也使用 `2` 并在 stderr 给出用法。退出 `1` 表示运行失败。读取 bar 用现有 `ParquetDataCatalog` 接口。批任务对账时核对扫描进度、实际水位、缺口与退出状态。
 
+## 已收盘的 IBKR 分钟归档
+
+获准进行异地归档的 IBKR 分钟数据可通过 [finance-history import-ibkr](history-archive.md) 只读导出。它核对来源、精度策略、会话完整性及批次实际可用时刻，逐日发布和校验，不改变本目录的水位、可补拉范围或交易权限。
+
 ## 读取 Binance 逐笔日归档
 
 日归档是 F11 独立发布的本地 Parquet。用 PyArrow 读取，以文件元数据的 `instrument_id` 和行中的原生 `trade_id` 标识成交。与 [F3 WAL](market-wal.md) 的接入留给后续项。

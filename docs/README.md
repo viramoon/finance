@@ -44,6 +44,7 @@ fertile 以 git submodule 引入 finance、web、frontend，agent 单独维护�
 - [HTTP 与代码导出](api.md)
 - [行情标的、事件与流协议](market-protocol.md)
 - [历史价量补拉与逐笔归档](historical-pull.md)
+- [策略历史分区归档、预取和按需读取](history-archive.md)
 - [本地行情 WAL、投影与封段接口](market-wal.md)
 - [成交与盘口指标](market-analytics.md)
 - [统一指标与回放口径](indicators.md)
@@ -70,3 +71,4 @@ fertile 以 git submodule 引入 finance、web、frontend，agent 单独维护�
 - [回测现金与保证金账户](adr/ADR-0095-backtest-margin-accounts.md)
 - [决策目标与 Paper 执行隔离](adr/ADR-0107-paper-execution.md)
 - [持久控制端与临时研究机](adr/ADR-0154-disposable-research.md)
+- [历史数据归档与决策重启](adr/ADR-0163-history-archive.md)
