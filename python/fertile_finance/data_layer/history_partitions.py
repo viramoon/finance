@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import date
 from functools import lru_cache
 import hashlib
+from io import FileIO
 import json
 from pathlib import Path
 import re
@@ -29,7 +30,7 @@ HOT_SESSIONS = {
 }
 TOKEN = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
 VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@-]{0,159}")
-INSTRUMENT = re.compile(r"[A-Z][A-Z0-9.-]{0,63}")
+INSTRUMENT = re.compile(r"(?=.{1,129}\Z)[A-Z0-9][A-Z0-9_-]*(?:\.[A-Z0-9][A-Z0-9_-]*)*")
 SCHEMA = pa.schema(
     [
         ("exchange_ts", pa.int64()),
@@ -264,7 +265,9 @@ def _option(raw: bytes, part: Partition) -> tuple[int, int]:
     return timestamp, available
 
 
-def pack(stream: BinaryIO, part: Partition, output: Path, now: int) -> tuple[int, int]:
+def pack(
+    stream: BinaryIO, part: Partition, output: FileIO, now: int
+) -> tuple[int, int]:
     """Validate one closed partition before either replica sees it."""
     session, series = part.session, part.series
     if session.closes > now:
@@ -286,6 +289,9 @@ def pack(stream: BinaryIO, part: Partition, output: Path, now: int) -> tuple[int
                     != (series.source, series.product, series.channel, part.instrument)
                     or event.license != series.license
                     or event.asset_kind not in (AssetKind.STOCK, AssetKind.ETF)
+                    or (
+                        previous is not None and previous.asset_kind != event.asset_kind
+                    )
                     or not isinstance(event.payload, BarClosed)
                     or event.exchange_ts is None
                     or event.exchange_ts.integer != last + step

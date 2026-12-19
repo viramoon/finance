@@ -23,6 +23,7 @@ def _bundle_frames(archive, name, days, members, recipes, cutoff):
     # holdings, pending orders, plan or account state is uploaded to a remote.
     if not isinstance(members, dict) or members.keys() != {str(s.day) for s in days}:
         raise ValueError("history requires point-in-time members for each session")
+    kinds = {}
     for session in days:
         day = str(session.day)
         snapshot = members[day]
@@ -41,6 +42,8 @@ def _bundle_frames(archive, name, days, members, recipes, cutoff):
             event = Event.from_json(raw)
             if not isinstance(event.payload, BarClosed):
                 raise ValueError("expected daily history bars")
+            if kinds.setdefault(symbol, event.asset_kind) != event.asset_kind:
+                raise ValueError("historical asset kind changed")
             bars[symbol] = {
                 **{
                     field: str(getattr(event.payload, field))
@@ -113,10 +116,15 @@ def prepare(config: Path, window: Path, plan, adapter, stopped):
 
     offset = 0
     fingerprint = sha256()
+    kind = None
     for raw in rows:
         if stopped():
             raise InterruptedError("history preparation interrupted")
         frame, _ = adapter.decode(raw, offset)
+        if sma:
+            if kind is not None and frame.asset_kind != kind:
+                raise ValueError("historical asset kind changed")
+            kind = frame.asset_kind
         adapter.evaluate(frame, offset)  # deliberately no record/commit/target
         fingerprint.update(raw)
         offset += len(raw)

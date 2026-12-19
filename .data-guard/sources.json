@@ -224,7 +224,7 @@
       "source": "合成 FRED 初版、缺值及修订使用固定日期和手写数值。测试在临时目录生成 JSON 并校验截点、版本区间及缺值。用 sh scripts/export-fred-vintage-review-source.sh 导出当前提交的测试源码。"
     },
     "tests/test_history_archive.py": {
-      "sha256": "4bcf10ead8cad38917da6712fd785aea5602ed569ec2d57be9668581c85433df",
+      "sha256": "fce939ae17e97662923b69156e76858558510b448e59a1cfe98ebef7819f06f2",
       "generator": "scripts/export-history-review-sources.sh",
       "seed": "fixed",
       "source": "用固定交易日、手工价量和顺序编号生成合成股票、期权成交、报价和 OI。在临时目录验证分区归档、损坏恢复、预取、容量和决策重启。随机密钥仅在临时目录生成。 用 sh scripts/export-history-review-sources.sh 导出提交的测试源码。"

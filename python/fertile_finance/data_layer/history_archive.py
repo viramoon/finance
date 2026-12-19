@@ -6,6 +6,7 @@ from datetime import date
 import fcntl
 import hashlib
 import hmac
+from io import FileIO
 import os
 from pathlib import Path
 import re
@@ -16,6 +17,7 @@ from tempfile import TemporaryDirectory
 from time import time_ns
 from typing import BinaryIO, Iterator
 
+from ..core.epoch import unix_nanos
 from .history_partitions import (
     INSTRUMENT,
     TOKEN,
@@ -41,6 +43,30 @@ from .history_storage import (
 MAX_RECEIPT = 4096
 MAX_PARTITION = 8 * 1024**3
 SECOND = 1_000_000_000
+
+
+class _StagingFile(FileIO):
+    """Bound even the in-progress Parquet, including row groups and the footer."""
+
+    def __init__(self, path: Path, limit: int, critical: int):
+        super().__init__(path, "xb")
+        self.limit = limit
+        self.critical = critical
+
+    def write(self, b):
+        size = memoryview(b).nbytes
+        if self.tell() + size > self.limit:
+            raise ValueError("history partition too large")
+        usage = shutil.disk_usage(self.fileno())
+        if (
+            usage.free < size
+            or 100 * (usage.used + size) >= self.critical * usage.total
+        ):
+            raise ValueError("history disk under pressure; publication suspended")
+        written = super().write(b)
+        if written != size:
+            raise OSError("incomplete history staging write")
+        return written
 
 
 @dataclass(frozen=True)
@@ -225,7 +251,10 @@ class History:
         key = part.key
         with _locked(self._lock(key)), TemporaryDirectory(dir=self.root) as temp:
             body = Path(temp) / "body"
-            count, latest = pack(stream, part, body, time_ns())
+            with _StagingFile(
+                body, min(MAX_PARTITION, self.budget), self.levels[3]
+            ) as output:
+                count, latest = pack(stream, part, output, time_ns())
             item = Receipt(key, digest(body), body.stat().st_size, count, latest)
             if item.size > min(MAX_PARTITION, self.budget):
                 raise ValueError("history partition too large")
@@ -293,7 +322,8 @@ class History:
         """Pin one partition, including across processes and concurrent cleanup."""
         self._authorize(part)
         key = part.key
-        cutoff = time_ns() if as_of is None else as_of
+        cutoff = time_ns() if as_of is None else unix_nanos(as_of)
+        unix_nanos(hold)
         if cutoff < part.session.closes:
             raise ValueError("history session is not closed at strategy time")
         path = self._object(key)
@@ -410,7 +440,9 @@ class History:
         ):
             return False
         held = self._protected()
-        return symbol not in held and symbol.split(".")[0] not in held
+        # F1 separates the venue at the last dot. A share class can itself
+        # contain a dot, so TEST.B must protect TEST.B.XNYS.
+        return symbol not in held and symbol.rsplit(".", 1)[0] not in held
 
     def _evict(self, key: str, cutoffs: dict[str, str], now: int) -> int:
         path = self._object(key)

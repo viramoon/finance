@@ -141,6 +141,48 @@ class ArchiveFixture(unittest.TestCase):
 
 
 class HistoryTests(ArchiveFixture):
+    def test_share_class_protection_uses_full_local_symbol(self):
+        symbol = "TEST.B.XNYS"
+        held = self.root / "held"
+        held.write_text("TEST.B\n")
+        held.chmod(0o600)
+        self.settings["held_file"] = str(held)
+        self.reset_config()
+        self.history.publish(
+            self.part(symbol=symbol),
+            BytesIO(bar(self.days[0], 1, symbol=symbol)),
+        )
+        self.publish()
+        state = self.history.trim(all_cold=True)
+        self.assertEqual(state["partitions"], 1)
+        self.assertTrue(self.history._object(self.part(symbol=symbol).key).exists())
+        held.write_text("")
+        self.settings["protected"] = ["TEST.B"]
+        self.reset_config()
+        self.assertEqual(self.history.trim(all_cold=True)["partitions"], 1)
+
+    def test_invalid_as_of_rejected_before_retrieval_or_cache_access(self):
+        self.publish()
+        for _ in range(2):
+            with patch.object(Mounted, "fetch", side_effect=AssertionError):
+                for invalid in (float("nan"), True, -1, 2**63, "bad"):
+                    with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                        self.read(as_of=invalid)
+            self.history.trim(all_cold=True)
+
+    def test_bound_parquet_staging_before_upload(self):
+        usage = type(shutil.disk_usage(self.root))(100000, 96000, 4000)
+        with patch("shutil.disk_usage", return_value=usage):
+            with self.assertRaisesRegex(ValueError, "publication suspended"):
+                self.publish()
+        self.settings["max_bytes"] = 256
+        self.reset_config()
+        with self.assertRaisesRegex(ValueError, "partition too large"):
+            self.publish()
+        self.assertEqual(self.history.status()["partitions"], 0)
+        for path in (self.a, self.b, self.history.objects):
+            self.assertEqual(list(path.iterdir()), [])
+
     def test_stream_larger_than_cache_and_detect_replacement_in_use(self):
         items = [self.publish(i) for i in range(len(self.days))]
         self.settings["max_bytes"] = 2 * max(item.size for item in items)
@@ -551,6 +593,16 @@ class DecisionHistoryTests(ArchiveFixture):
         self.tail.write_bytes(self.raw[2])
         self.consume()
         self.assertEqual(len(self.rows("execution_targets")), 1)
+
+    def test_asset_kind_changes_cannot_silently_warm_a_strategy(self):
+        self.publish()
+        self.history.publish(
+            self.part(1), BytesIO(bar(self.days[1], 2, asset_kind="etf"))
+        )
+        self.tail.write_bytes(bar(self.days[2], 1, asset_kind="etf"))
+        with self.assertRaisesRegex(ValueError, "asset kind"):
+            self.consume()
+        self.assertFalse(self.db.exists())
 
     def test_cli_exact_committed_prefix_does_not_duplicate_or_skip_targets(self):
         replay = self.root / "full"
