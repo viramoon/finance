@@ -654,3 +654,100 @@ class IngestRecoveryTests(unittest.TestCase):
             f.history.trim(all_cold=True)
             for root in ("SPX", "SPXW"):
                 self.assertEqual(len(list(f.history.read(name, root, DAY, DAY))), 1)
+
+    def test_one_legacy_index_conflict_does_not_starve_a_verified_weekly_root(self):
+        from fertile_finance.data_layer.history_storage import Mounted
+
+        days = self.seed_individual_roots(2)
+        f = self.f
+        for name in ("chain", "oi"):
+            (part,) = f.history.window(name, "SPX", DAY, DAY)
+            path = Mounted(f.a).path(part.key + ".json")
+            index = path.read_bytes()
+            path.write_bytes(b"bad index")
+            rep = self.archive(name)
+            self.assertEqual((rep["errors"], rep["released"], rep["rows"]), (1, 1, 1))
+            with days._store(f.base) as (db, _):
+                kept = [
+                    row[0]
+                    for row in db.execute(
+                        f"SELECT root FROM snapshots WHERE {name} IS NOT NULL"
+                    )
+                ]
+                self.assertEqual(kept, ["SPX"])
+            path.write_bytes(index)
+            self.assertEqual(self.archive(name)["released"], 1)
+
+    def replacement(self):
+        f = self.f
+        mounts = (f.root / "new-primary", f.root / "new-backup")
+        for path in mounts:
+            path.mkdir(mode=0o700)
+        f.settings.update(
+            storage=dict(primary=str(mounts[0]), backup=str(mounts[1])),
+            cache=str(f.root / "empty-cache"),
+        )
+        f.config.write_text(json.dumps(f.settings))
+        return History(f.config), mounts
+
+    def test_replacement_mounts_cannot_publish_unverified_changed_prints(self):
+        f = self.f
+        f.tape()
+        self.assertEqual(publish(f.base, f.history, "prints")["rows"], 3)
+        f.history.trim(all_cold=True)
+        new, mounts = self.replacement()
+        with ledger(f.base, OPTIONS, write=True) as db, db:
+            prior = db.execute("SELECT payload FROM prints WHERE seq=1").fetchone()[0]
+            db.execute(
+                "UPDATE prints SET payload=json_set(payload,'$.price','1.15') WHERE seq=1"
+            )
+        rep = publish(f.base, new, "prints", release=True)
+        self.assertEqual((rep["released"], rep["errors"]), (0, 1))
+        self.assertTrue(all(not list(path.iterdir()) for path in mounts))
+        self.assertEqual(new.status()["partitions"], 0)
+        with ledger(f.base, OPTIONS, write=True) as db, db:
+            db.execute("UPDATE prints SET payload=? WHERE seq=1", (prior,))
+        self.assertEqual(publish(f.base, new, "prints", release=True)["released"], 1)
+        self.assertEqual(
+            list(new.read("prints", "SYN", DAY, DAY)),
+            list(f.history.read("prints", "SYN", DAY, DAY)),
+        )
+
+    def test_replacement_mounts_require_exact_previous_snapshot_markers(self):
+        days = self.seed_individual_roots(2)
+        f = self.f
+        new, mounts = self.replacement()
+        with days._store(f.base) as (db, _), db:
+            db.execute("UPDATE snapshots SET chain_ns=chain_ns+1,oi_ns=oi_ns+1")
+        for name in ("chain", "oi"):
+            rep = days.archive_daily(f.base, new, name, limit=10, release=True)
+            self.assertEqual((rep["errors"], rep["released"]), (2, 0))
+        self.assertTrue(all(not list(path.iterdir()) for path in mounts))
+        self.assertEqual(new.status()["partitions"], 0)
+        with days._store(f.base) as (db, _), db:
+            db.execute("UPDATE snapshots SET chain_ns=chain_ns-1,oi_ns=oi_ns-1")
+        for name in ("chain", "oi"):
+            self.assertEqual(
+                days.archive_daily(f.base, new, name, limit=10, release=True)[
+                    "released"
+                ],
+                2,
+            )
+
+    def test_replacement_mounts_repair_only_original_minute_payload(self):
+        f = self.f
+        f.init()
+        self.assertEqual(publish(f.base, f.history, "seed")["rows"], 210)
+        f.history.trim(all_cold=True)
+        new, mounts = self.replacement()
+        with ledger(f.base, MINUTES, write=True) as db, db:
+            db.execute("UPDATE jobs SET updated_ns=updated_ns+1")
+        self.assertEqual(publish(f.base, new, "seed", release=True)["errors"], 1)
+        self.assertTrue(all(not list(path.iterdir()) for path in mounts))
+        with ledger(f.base, MINUTES, write=True) as db, db:
+            db.execute("UPDATE jobs SET updated_ns=updated_ns-1")
+        self.assertEqual(publish(f.base, new, "seed", release=True)["released"], 1)
+        self.assertEqual(
+            list(new.read("seed", "TEST.B.NYSE", DAY, DAY)),
+            list(f.history.read("seed", "TEST.B.NYSE", DAY, DAY)),
+        )

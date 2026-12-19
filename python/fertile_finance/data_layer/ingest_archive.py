@@ -11,7 +11,7 @@ from typing import BinaryIO, Iterator, cast
 
 from ..core.epoch import unix_nanos
 from ..core.market_protocol import Event
-from .history_archive import History
+from .history_archive import History, RevisionMismatch
 from .history_partitions import (
     MINUTE,
     Partition,
@@ -478,7 +478,11 @@ def publish(
                         db, series, symbol, day, row["trades"]
                     )
                 (part,) = history.window(alias, instrument, day, day)
-                if bars and (series.source == "databento" or row["con_id"] is not None):
+                if (
+                    bars
+                    and row[marker] is None
+                    and (series.source == "databento" or row["con_id"] is not None)
+                ):
                     frames = iter(
                         _staged_bars(history, part, row, imported_ns, time_ns())
                     )
@@ -486,7 +490,19 @@ def publish(
                     part.key + ":"
                 ):
                     raise ValueError("different history version")
-                receipt = history.publish(part, cast(BinaryIO, Lines(frames)))
+                try:
+                    receipt = history.publish(
+                        part, cast(BinaryIO, Lines(frames)), expected_marker=row[marker]
+                    )
+                except RevisionMismatch:
+                    # Re-create old producer bytes even on empty replacement
+                    # storage, but only under the exact existing marker.
+                    if not bars or row[marker] is None:
+                        raise
+                    legacy = _bars(row, series, instrument, imported_ns, legacy=True)
+                    receipt = history.publish(
+                        part, cast(BinaryIO, Lines(legacy)), expected_marker=row[marker]
+                    )
                 mark = f"{receipt.key}:{receipt.sha256}"
                 if row[marker] is not None and row[marker] != mark:
                     raise ValueError("refusing to release a different archive revision")

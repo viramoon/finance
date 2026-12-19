@@ -46,6 +46,10 @@ MAX_PARTITION = 8 * 1024**3
 SECOND = 1_000_000_000
 
 
+class RevisionMismatch(ValueError):
+    """The staged bytes do not match the producer's committed receipt."""
+
+
 class _StagingFile(FileIO):
     """Bound even the in-progress Parquet, including row groups and the footer."""
 
@@ -266,7 +270,9 @@ class History:
                 ),
             )
 
-    def publish(self, part: Partition, stream: BinaryIO) -> Receipt:
+    def publish(
+        self, part: Partition, stream: BinaryIO, *, expected_marker: str | None = None
+    ) -> Receipt:
         self._authorize(part)
         key = part.key
         with _locked(self._lock(key)), TemporaryDirectory(dir=self.root) as temp:
@@ -276,6 +282,13 @@ class History:
             ) as output:
                 count, latest = pack(stream, part, output, time_ns())
             item = Receipt(key, digest(body), body.stat().st_size, count, latest)
+            # An empty replacement store has no receipt to contradict a
+            # revision. The producer ledger still binds the original digest.
+            if (
+                expected_marker is not None
+                and expected_marker != f"{key}:{item.sha256}"
+            ):
+                raise RevisionMismatch("staged data differs from committed history")
             if item.size > min(MAX_PARTITION, self.budget):
                 raise ValueError("history partition too large")
             index = Path(temp) / "receipt"

@@ -438,9 +438,13 @@ def _daily_frames(rows, field, part):
 def _daily_parts(history: History, alias, day, symbol, rows, field):
     """Resume the immutable per-root layout used by older daily writers."""
     (group,) = history.window(alias, symbol, day, day)
+    marker = field + "_receipt"
+    if any(
+        row[marker] is not None and not isinstance(row[marker], str) for row in rows
+    ):
+        raise ValueError("invalid snapshot marker")
     if symbol not in ROOT_GROUPS:
         return [(group, rows)]
-    marker = field + "_receipt"
     parts = {r["root"]: history.window(alias, r["root"], day, day)[0] for r in rows}
     prior = {row[marker] for row in rows}
     if (
@@ -484,7 +488,7 @@ def _publish_daily(db, history, part, day, rows, field, release):
     ):
         raise ValueError("different snapshot version")
     lines = _daily_frames(rows, field, part)
-    receipt = history.publish(part, cast(BinaryIO, Lines(lines)))
+    receipt = history.publish(part, cast(BinaryIO, Lines(lines)), expected_marker=prior)
     key = f"{receipt.key}:{receipt.sha256}"
     if prior not in (None, key):
         raise ValueError("different snapshot revision")
@@ -498,6 +502,17 @@ def _publish_daily(db, history, part, day, rows, field, release):
             if updated.rowcount != 1:
                 raise ValueError("snapshot staging changed during archive")
     return receipt.rows
+
+
+_PARTITION_ERRORS = (
+    ValueError,
+    KeyError,
+    TypeError,
+    OverflowError,
+    OSError,
+    zlib.error,
+    sqlite3.Error,
+)
 
 
 def archive_daily(
@@ -542,25 +557,25 @@ def archive_daily(
                 if not rows:
                     continue
                 d = date.fromisoformat(day)
-                for part, batch in _daily_parts(history, alias, d, symbol, rows, field):
-                    if result["partitions"] >= limit or (
-                        stop is not None and stop.is_set()
-                    ):
-                        return result
-                    if not release and batch[0][field + "_receipt"] is not None:
-                        continue
+                parts = _daily_parts(history, alias, d, symbol, rows, field)
+            except _PARTITION_ERRORS:
+                result["errors"] += 1
+                continue
+            for part, batch in parts:
+                if result["partitions"] >= limit or (
+                    stop is not None and stop.is_set()
+                ):
+                    return result
+                if not release and batch[0][field + "_receipt"] is not None:
+                    continue
+                # Old roots have independent immutable receipts. A bad copy
+                # must not starve another root sharing the same underlying.
+                try:
                     result["rows"] += _publish_daily(
                         db, history, part, day, batch, field, release
                     )
                     result["partitions"] += 1
                     result["released"] += int(release)
-            except (
-                ValueError,
-                KeyError,
-                TypeError,
-                OSError,
-                zlib.error,
-                sqlite3.Error,
-            ):
-                result["errors"] += 1
+                except _PARTITION_ERRORS:
+                    result["errors"] += 1
     return result
