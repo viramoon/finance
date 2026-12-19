@@ -314,7 +314,7 @@
       "source": "说明文档只列出 OHLCV 文件的字段名、固定演示日期和虚构标的，不含行情样本。用 scripts/finance-ingest --help 核对参数。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
     },
     "tests/test_ingest_recovery.py": {
-      "sha256": "ed66a850ef818f8472c6efb41a1a1225d5ceb552dae3f98825e3453a108d56e2",
+      "sha256": "0b6ec62a09f86a432ecaa8b66be14b8530fabebe282bb66787b94ce3bd7be1ea",
       "generator": "scripts/export-ingest-review-sources.sh",
       "seed": "fixed",
       "source": "只用固定日期、手写分钟与虚构标的在临时目录验证名录、合约冲突、交接复核、锁竞争、期权快照、归档和释放。使用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"

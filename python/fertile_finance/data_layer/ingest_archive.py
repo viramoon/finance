@@ -11,7 +11,7 @@ from typing import BinaryIO, Iterator, cast
 
 from ..core.epoch import unix_nanos
 from ..core.market_protocol import Event
-from .history_archive import History, RevisionMismatch
+from .history_archive import History, PublicationBudget, RevisionMismatch
 from .history_partitions import (
     MINUTE,
     Partition,
@@ -378,13 +378,13 @@ def _minute_dependency(history, alias, license_id, instrument, day, marker):
     return None
 
 
-def _restore_minutes(history, db, part, row):
+def _restore_minutes(history, db, part, row, budget):
     marker = row["minute_archive"]
     frames = _aggregates(
         db, part.series, part.instrument, part.session.day, row["trades"]
     )
     restored = history.publish(
-        part, cast(BinaryIO, Lines(frames)), expected_marker=marker
+        part, cast(BinaryIO, Lines(frames)), expected_marker=marker, budget=budget
     )
     history.verify_copies(part, marker)
     return restored.rows
@@ -398,7 +398,7 @@ def publish(
     limit: int = 100,
     release: bool = False,
     require_minutes: bool | str = False,
-    minute_budget: int | None = None,
+    minute_budget: PublicationBudget | None = None,
     stop: Stop | None = None,
     start: date | None = None,
     end: date | None = None,
@@ -409,8 +409,9 @@ def publish(
     trades = series.channel == "option.trade_quote"
     if not 1 <= limit <= 100_000 or (start and end and start > end):
         raise ValueError("invalid archive batch size")
-    remaining = limit if minute_budget is None else minute_budget
-    if not 0 <= remaining <= limit:
+    if minute_budget is None:
+        minute_budget = PublicationBudget(limit)
+    if not 0 <= minute_budget.remaining <= limit:
         raise ValueError("invalid option minute recovery budget")
     if bars:
         _check_bars(series)
@@ -519,7 +520,10 @@ def publish(
                     raise ValueError("different history version")
                 try:
                     receipt = history.publish(
-                        part, cast(BinaryIO, Lines(frames)), expected_marker=row[marker]
+                        part,
+                        cast(BinaryIO, Lines(frames)),
+                        expected_marker=row[marker],
+                        budget=minute_budget if series.channel == "option.1m" else None,
                     )
                 except RevisionMismatch:
                     # Re-create old producer bytes even on empty replacement
@@ -543,9 +547,10 @@ def publish(
                             day,
                             row["minute_archive"],
                         )
-                        if missing is not None and remaining:
-                            remaining -= 1
-                            recovered = _restore_minutes(history, db, missing, row)
+                        if missing is not None and minute_budget.remaining:
+                            recovered = _restore_minutes(
+                                history, db, missing, row, minute_budget
+                            )
                             status["partitions"] += 1
                             status["rows"] += recovered
                         elif missing is not None:

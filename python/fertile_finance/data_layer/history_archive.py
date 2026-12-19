@@ -50,6 +50,18 @@ class RevisionMismatch(ValueError):
     """The staged bytes do not match the producer's committed receipt."""
 
 
+@dataclass
+class PublicationBudget:
+    """Shared by sequential publishers within one batch and series."""
+
+    remaining: int
+
+    def reserve(self) -> None:
+        if self.remaining <= 0:
+            raise ValueError("archive batch limit reached")
+        self.remaining -= 1
+
+
 class _StagingFile(FileIO):
     """Bound even the in-progress Parquet, including row groups and the footer."""
 
@@ -271,7 +283,12 @@ class History:
             )
 
     def publish(
-        self, part: Partition, stream: BinaryIO, *, expected_marker: str | None = None
+        self,
+        part: Partition,
+        stream: BinaryIO,
+        *,
+        expected_marker: str | None = None,
+        budget: PublicationBudget | None = None,
     ) -> Receipt:
         self._authorize(part)
         key = part.key
@@ -313,6 +330,11 @@ class History:
             # Reject known conflicts before uploading any immutable body. Check
             # again before filling gaps in case another publisher ran meanwhile.
             check_receipts()
+            # An upload may succeed even when the producer's subsequent
+            # ledger update fails. Charge before the first remote mutation,
+            # after validation (empty and invalid sources consume no slot).
+            if budget is not None:
+                budget.reserve()
             # Publish immutable receipts only after BOTH payloads have passed
             # remote read-back. A retry may fill a missing copy, never overwrite.
             for name, path, expected in (

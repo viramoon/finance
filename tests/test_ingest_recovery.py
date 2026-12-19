@@ -833,3 +833,50 @@ class IngestRecoveryTests(unittest.TestCase):
         rep = self.archive("options", "prints")
         self.assertEqual((rep["released"], rep["errors"]), (1, 0))
         self.assertEqual((a.read_bytes(), b.read_bytes()), (old, old))
+
+    def test_a_racing_ledger_commit_does_not_refund_a_remote_publication(self):
+        f = self.f
+        f.tape()
+        self.assertEqual(publish(f.base, f.history, "options")["partitions"], 1)
+        with ledger(f.base, OPTIONS, write=True) as db, db:
+            db.execute("""INSERT INTO prints SELECT day,'ZZZ',ms,REPLACE(contract,'SYN','ZZZ'),seq,exchange,condition,received_ns,
+                REPLACE(payload,'SYN','ZZZ') FROM prints WHERE symbol='SYN'""")
+            db.execute("""INSERT INTO tape_series SELECT day,'ZZZ',trades,unpaired,corrections,first_ms,last_ms,NULL,NULL
+                FROM tape_series WHERE symbol='SYN'""")
+        new, _ = self.replacement()
+        original_publish = History.publish
+
+        def race(history, part, *args, **kwargs):
+            receipt = original_publish(history, part, *args, **kwargs)
+            if part.series.channel == "option.1m" and part.instrument == "ZZZ":
+                with ledger(f.base, OPTIONS, write=True) as db, db:
+                    db.execute(
+                        "UPDATE tape_series SET minute_archive=? WHERE symbol='ZZZ'",
+                        (f"{receipt.key}:{receipt.sha256}",),
+                    )
+            return receipt
+
+        with patch.object(History, "publish", race):
+            first = self.archive("options", "prints")
+        self.assertEqual((first["errors"], first["released"]), (1, 0))
+        for root, expected in (("ZZZ", True), ("SYN", False)):
+            (part,) = new.window("options", root, DAY, DAY)
+            self.assertEqual(new.published(part), expected)
+        self.assertEqual(
+            sum(self.archive("options", "prints")["released"] for _ in range(2)), 2
+        )
+
+    def test_an_empty_new_minute_page_cannot_starve_verified_repairs(self):
+        f = self.f
+        f.tape()
+        self.assertEqual(publish(f.base, f.history, "options")["partitions"], 1)
+        with ledger(f.base, OPTIONS, write=True) as db, db:
+            db.execute("""INSERT INTO prints SELECT day,'ZZZ',ms,REPLACE(contract,'SYN','ZZZ'),seq,exchange,40,received_ns,
+                json_set(REPLACE(payload,'SYN','ZZZ'),'$.condition',40) FROM prints WHERE symbol='SYN'""")
+            db.execute("""INSERT INTO tape_series SELECT day,'ZZZ',trades,unpaired,trades,first_ms,last_ms,NULL,NULL
+                FROM tape_series WHERE symbol='SYN'""")
+        self.replacement()
+        result = self.archive("options", "prints")
+        self.assertEqual(
+            (result["errors"], result["released"], result["rows"]), (1, 1, 5)
+        )

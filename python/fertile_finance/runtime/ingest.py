@@ -11,7 +11,7 @@ import sqlite3
 import sys
 from threading import Event
 
-from ..data_layer.history_archive import History
+from ..data_layer.history_archive import History, PublicationBudget
 from ..data_layer.ingest_archive import SeedValidationRequired, publish
 from ..data_layer.ingest_minutes import MINUTES, NY, initialize, ledger, radar_root
 from ..data_layer.ingest_snapshots import (
@@ -121,9 +121,8 @@ def _archive(root: Path, args, stop: Event):
     }
     if len(destinations) != len(names):
         raise ValueError("select one version per staging source and channel")
-    # Derived minutes run before prints. A failed or interrupted pass has
-    # no confirmed spare capacity for rebuilding prerequisites this batch.
-    minute_budget = 0
+    # First publication and any later recovery from prints use the same cap.
+    minute_budget = PublicationBudget(args.limit)
     for name in names:
         channel = history.series[name].channel
         try:
@@ -151,8 +150,6 @@ def _archive(root: Path, args, stop: Event):
                     require_minutes=minutes[0] if minutes else False,
                     minute_budget=minute_budget,
                 )
-                if channel == "option.1m":
-                    minute_budget = args.limit - detail["partitions"]
         except sqlite3.OperationalError as exc:
             if not args.follow or not _contended(exc):
                 raise

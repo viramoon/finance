@@ -18,7 +18,7 @@ from urllib.parse import urlencode
 import zlib
 
 from ..core.market_protocol import DecimalText, U64Text
-from .history_archive import History
+from .history_archive import History, PublicationBudget
 from .history_partitions import canonical, sessions
 from .history_storage import external
 from .ingest_archive import _frame, batch_keys, Lines
@@ -480,7 +480,7 @@ def _daily_parts(history: History, alias, day, symbol, rows, field):
     return [(parts[row["root"]], [row]) for row in rows if row[field] is not None]
 
 
-def _publish_daily(db, history, part, day, rows, field, release):
+def _publish_daily(db, history, part, day, rows, field, release, budget):
     marker = field + "_receipt"
     prior = rows[0][marker]
     if any(row[marker] != prior for row in rows) or (
@@ -488,7 +488,9 @@ def _publish_daily(db, history, part, day, rows, field, release):
     ):
         raise ValueError("different snapshot version")
     lines = _daily_frames(rows, field, part)
-    receipt = history.publish(part, cast(BinaryIO, Lines(lines)), expected_marker=prior)
+    receipt = history.publish(
+        part, cast(BinaryIO, Lines(lines)), expected_marker=prior, budget=budget
+    )
     key = f"{receipt.key}:{receipt.sha256}"
     if prior not in (None, key):
         raise ValueError("different snapshot revision")
@@ -536,6 +538,7 @@ def archive_daily(
     ):
         raise ValueError("unexpected snapshot series")
     result = {"partitions": 0, "released": 0, "rows": 0, "errors": 0}
+    budget = PublicationBudget(limit)
     with _store(base) as (db, license_id):
         if series.license != license_id:
             raise ValueError("snapshot license mismatch")
@@ -562,9 +565,7 @@ def archive_daily(
                 result["errors"] += 1
                 continue
             for part, batch in parts:
-                if result["partitions"] >= limit or (
-                    stop is not None and stop.is_set()
-                ):
+                if not budget.remaining or (stop is not None and stop.is_set()):
                     return result
                 if not release and batch[0][field + "_receipt"] is not None:
                     continue
@@ -572,7 +573,7 @@ def archive_daily(
                 # must not starve another root sharing the same underlying.
                 try:
                     result["rows"] += _publish_daily(
-                        db, history, part, day, batch, field, release
+                        db, history, part, day, batch, field, release, budget
                     )
                     result["partitions"] += 1
                     result["released"] += int(release)
