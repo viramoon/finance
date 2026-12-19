@@ -2,6 +2,7 @@
 
 import argparse
 from configparser import ConfigParser, Error as ConfigError
+import ctypes
 import fcntl
 from hashlib import sha256
 import json
@@ -67,6 +68,27 @@ def _read(path, limit=SIZE):
     return raw
 
 
+def _publish(tmp, path):
+    # Linux renameat2 publishes without overwrite in a single operation.
+    # A killed writer can leave a hidden staging file but never an object
+    # with a second link that all other readers must reject.
+    rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if rename is None:
+        raise LibraryError("strategy_atomic_move_unavailable")
+    rename.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    rename.restype = ctypes.c_int
+    cwd, noreplace = -100, 1
+    if rename(cwd, os.fsencode(tmp), cwd, os.fsencode(path), noreplace) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
 def _write(path, raw, *, replace=False):
     _private(path.parent, directory=True)
     with NamedTemporaryFile(
@@ -80,7 +102,7 @@ def _write(path, raw, *, replace=False):
             if replace:
                 os.replace(tmp, path)
             else:
-                os.link(tmp, path)
+                _publish(tmp, path)
         finally:
             tmp.unlink(missing_ok=True)
     fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -196,8 +218,20 @@ class Drive:
         self.identity = self._destination()
 
     def _destination(self):
-        parser = ConfigParser(interpolation=None)
-        parser.read_string(_read(self.config, 65536).decode())
+        text = _read(self.config, 65536).decode()
+        # rclone and ConfigParser disagree on case, ':' separators and
+        # continuation lines. Accept only their common, unambiguous subset.
+        _require(
+            all(
+                not line
+                or line == "[strategies]"
+                or re.fullmatch(r"[a-z_]+[ \t]*=[ \t]*[^\x00-\x1f]+", line)
+                for line in text.replace("\r\n", "\n").split("\n")
+            ),
+            "invalid_strategy_remote",
+        )
+        parser = ConfigParser(interpolation=None, delimiters=("=",))
+        parser.read_string(text)
         _require(
             not parser.defaults() and parser.sections() == ["strategies"],
             "invalid_strategy_remote",
@@ -246,6 +280,8 @@ class Drive:
                         "rclone",
                         "--config",
                         str(self.config),
+                        "--drive-root-folder-id",
+                        self.identity.removeprefix("drive/"),
                         "--drive-skip-shortcuts",
                         "--drive-auth-owner-only",
                         "--retries",
@@ -419,13 +455,13 @@ def main():
     while True:
         try:
             if args.command == "report":
-                from .minute_report import report
+                from .minute_report import ReportError, report
 
-                print(
-                    json.dumps(
-                        report(_root(), args.last, args.trace), separators=(",", ":")
-                    )
-                )
+                try:
+                    result = report(_root(), args.last, args.trace)
+                except ReportError as exc:
+                    raise LibraryError(str(exc)) from None
+                print(json.dumps(result, separators=(",", ":")))
                 return 0
             if args.command == "pin":
                 print(

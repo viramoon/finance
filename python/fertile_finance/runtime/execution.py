@@ -29,7 +29,7 @@ import time
 from ..domain.strategy_evaluation import _unique_object
 from . import diagnostics, trial
 from .targets import BUNDLE_LIMITS_VERSION, digest_row
-from .execution_checks import BUY_BLOCKS, Halt, require
+from .execution_checks import BUY_BLOCKS, Halt, order_key, require
 from .execution_layer import (
     Book,
     Intent,
@@ -54,8 +54,7 @@ class Target:
 
     def key(self):
         # Independent of local byte offsets so replaying the same signal is safe.
-        raw = f"{self.plan}/{self.symbol}/{self.stamp}"
-        return "ft-" + hashlib.sha256(raw.encode()).hexdigest()[:28]
+        return order_key(self.plan, self.symbol, self.stamp)
 
 
 @dataclass(frozen=True)
@@ -472,7 +471,7 @@ def _minute_limit(source, observed, targets, offset, limits, intraday, approved)
     require(minute and marked, "inconsistent_minute")
     row = source.execute(
         """SELECT m.plan_sha256,signal_ns,m.instrument_id,m.target_shares,reference,
-                  max_position_usd,d.decision_ts
+                  max_position_usd,d.decision_ts,d.instrument_id,d.exchange_ts,d.target_shares
            FROM minute_decisions m LEFT JOIN decisions d USING(replay_offset,plan_sha256)
            WHERE m.replay_offset=?""",
         (offset,),
@@ -488,17 +487,27 @@ def _minute_limit(source, observed, targets, offset, limits, intraday, approved)
         require(
             row[2] == approved.instrument_id
             and row[5] == risk["max_position_usd"]
-            and all(t.shares <= risk["max_shares"] for t in targets),
+            and all(
+                0
+                <= t.shares
+                <= min(
+                    risk["max_shares"],
+                    sum(leg["shares"] for leg in approved.spec["sleeves"]),
+                )
+                for t in targets
+            ),
             "inconsistent_minute",
         )
     if row[3] is None:
-        require(not targets, "inconsistent_minute")
+        require(
+            not targets and row[6:] == (None, None, None, None), "inconsistent_minute"
+        )
     else:
         require(len(targets) == 1, "inconsistent_minute")
         t = targets[0]
         require(
             (t.plan, t.stamp, t.symbol, str(t.shares), t.reference) == row[:5]
-            and t.available_ns == row[6],
+            and row[6:] == (t.available_ns, t.symbol, t.stamp, str(t.shares)),
             "inconsistent_minute",
         )
     return money(row[5])
@@ -519,17 +528,46 @@ def _buy_gate(db, limits, intent, price, position_limit):
     ).replace(hour=0, minute=0, second=0, microsecond=0)
     since = timegm(midnight.utctimetuple()) * 10**9
     spent, count = Decimal(0), 0
-    for delta, limit, status, stamp in db.execute(
-        """SELECT delta,price,status,created_ns FROM executions WHERE delta>0
-           AND CAST(created_ns AS INTEGER)>=?""",
-        (since,),
+    # Validate before filtering. SQLite CAST would silently turn corrupted
+    # text into zero, or omit a buy with a damaged delta from the budget.
+    for target, previous, delta, limit, status, filled, stamp in db.execute(
+        "SELECT target,previous,delta,price,status,filled,created_ns FROM executions"
     ):
-        require(int(stamp) <= now, "ledger_clock")
-        if status in BUY_BLOCKS or status == "not_sent":
+        require(
+            isinstance(stamp, str)
+            and re.fullmatch("[1-9][0-9]{0,18}", stamp)
+            and int(stamp) <= now,
+            "ledger_clock",
+        )
+        require(
+            type(target) is int
+            and type(previous) is int
+            and type(delta) is int
+            and target >= 0
+            and previous >= 0
+            and delta == target - previous,
+            "inconsistent_ledger",
+        )
+        if status in BUY_BLOCKS or status == "not_sent" or status == "unchanged":
+            require(
+                type(filled) is int
+                and filled == 0
+                and (status == "unchanged") == (delta == 0)
+                and (status not in BUY_BLOCKS or delta > 0),
+                "inconsistent_ledger",
+            )
             continue
         require(status in _FINAL_STATUSES, "order_unconfirmed")
-        count += 1
-        spent += delta * money(limit)
+        require(
+            type(filled) is int
+            and delta != 0
+            and 0 <= filled <= abs(delta)
+            and (status != "Filled" or filled == abs(delta)),
+            "inconsistent_ledger",
+        )
+        if delta > 0 and int(stamp) >= since:
+            count += 1
+            spent += delta * money(limit)
     if count >= limits.max_session_buys:
         return "session_buy_count"
     if spent + price * intent.delta > money(limits.max_session_buy_usd):
@@ -910,7 +948,9 @@ def _follow_paper(
         ).encode()
     ).hexdigest()
     trial.setup(db, decisions=False, policy=policy)
-    progress = trial.Progress(db, limits.plan_sha256, follow)
+    progress = trial.Progress(
+        db, limits.plan_sha256, follow, source=source if approved is not None else None
+    )
     seen, waiting = None, None
     retry_probe = False
     retry_at = 0

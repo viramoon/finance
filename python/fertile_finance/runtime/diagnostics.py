@@ -62,7 +62,7 @@ whole_share_rounding
 stop_loss trailing_stop take_profit holding_limit cooldown exit_priority held target_cap entry_limit
 opening_window volume_floor range_shock gap_shock session_drawdown session_flatten
 entry_votes exit_votes session_buy_count session_buy_budget position_value_limit
-inconsistent_minute invalid_paper_strategy minute_policy_required ledger_clock strategy_not_verified
+inconsistent_minute invalid_paper_strategy minute_policy_required ledger_clock inconsistent_ledger strategy_not_verified
 """.split()
 )
 SOURCES = frozenset(
@@ -356,12 +356,12 @@ def execution(
             (time.monotonic_ns() - started) // 1000 if started is not None else None
         )
         if result == "checked":
-            if ledger is not None and total:
+            if ledger is not None and total and trace is not None:
                 blocked = Counter(
                     status
                     for (status,) in ledger.execute(
-                        "SELECT status FROM executions WHERE replay_offset=? AND plan=?",
-                        (offset, plan),
+                        "SELECT status FROM executions WHERE signal_ns=? AND plan=?",
+                        (row[0], plan),
                     )
                     if status in BUY_BLOCKS
                 )

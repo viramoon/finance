@@ -9,7 +9,7 @@ import re
 import sqlite3
 import stat
 
-from ..execution_checks import BUY_BLOCKS
+from ..execution_checks import BUY_BLOCKS, order_key
 from ...domain.accounting import ZERO, dec, ensure, fmt, label, maybe, token
 
 
@@ -47,18 +47,23 @@ def load(root, account):
                 re.fullmatch("[a-f0-9]{64}", plan)
                 and re.fullmatch("ft-[a-f0-9]{28}", ref)
             )
-            expected = (
-                "ft-"
-                + sha256(
-                    f"{plan}/{row['instrument']}/{row['signal_ns']}".encode()
-                ).hexdigest()[:28]
-            )
+            expected = order_key(plan, row["instrument"], row["signal_ns"])
             ensure(ref == expected and row["target"] - row["previous"] == row["delta"])
             target = source.execute(
                 """SELECT shares,reference FROM execution_targets
                 WHERE replay_offset=? AND plan_sha256=? AND instrument_id=? AND signal_ns=?""",
                 (row["replay_offset"], plan, row["instrument"], row["signal_ns"]),
             ).fetchone()
+            if target is None:
+                # A rebuilt replay may encode the same signal at a different
+                # offset. Accept a unique match only, never a nearby minute.
+                matches = source.execute(
+                    """SELECT shares,reference FROM execution_targets
+                    WHERE plan_sha256=? AND instrument_id=? AND signal_ns=? LIMIT 2""",
+                    (plan, row["instrument"], row["signal_ns"]),
+                ).fetchall()
+                if len(matches) == 1:
+                    target = matches[0]
             ensure(
                 target is not None and dec(target["shares"]) == row["target"],
                 "decision_mismatch",

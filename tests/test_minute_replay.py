@@ -3,6 +3,7 @@
 from contextlib import closing
 from dataclasses import replace
 from decimal import Decimal
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -103,6 +104,17 @@ class MinuteReplayTests(unittest.TestCase):
         self.assertEqual(frames[2]["sleeves"][0]["entry"], "+")
         self.assertEqual(frames[2]["sleeves"][0]["exit"], "-")
         self.assertEqual(summary["reasons"]["warmup"], 2)
+        for query, code in [
+            (["--last", "0"], "invalid_report_query"),
+            (["--trace", "f" * 32], "trace_missing"),
+        ]:
+            with (
+                patch("sys.argv", ["finance-strategies", "report", *query]),
+                patch("sys.stderr", new_callable=StringIO) as stream,
+                patch("os.umask"),
+            ):
+                self.assertEqual(library.main(), 1)
+                self.assertEqual(json.loads(stream.getvalue()), {"error": code})
         token = frames[2]["trace"]
         self.assertEqual(report(self.root, 1, token)["frames"], [frames[2]])
         self.assertTrue(
@@ -244,6 +256,85 @@ class MinuteReplayTests(unittest.TestCase):
                 intraday=True,
                 approved=approved,
             )
+        self.broker.submit.assert_not_called()
+
+    def test_order_and_probe_follow_stable_signal_after_rebuild(self):
+        self.prepare()
+        self.assertEqual(self.execute(), 1)
+        offset = execution.checkpoint(self.source)
+        progress = trial.Progress(self.db, self.digest, True, source=self.source)
+        progress.beat("following", offset, result="checked", count=1, targets=1)
+        progress.beat("following", offset, result="verified", count=0)
+        with self.db:
+            self.db.execute("UPDATE executions SET replay_offset=replay_offset-1")
+        item = report(self.root, 1, None)["frames"][0]
+        self.assertEqual(
+            (item["order"], item["attempt"], item["probe"]),
+            ("full", "checked", "verified"),
+        )
+        self.assertEqual(self.execute(), 0)
+        self.broker.submit.assert_called_once()
+        self.assertEqual(report(self.root, 2, None)["frames"][0]["order"], "none")
+        earlier = self.source.execute(
+            "SELECT min(replay_offset) FROM minute_decisions"
+        ).fetchone()[0]
+        progress.beat("following", earlier, result="closed_skip", count=0)
+        progress.beat("reconnecting", earlier, result="probe_offline")
+        item = report(self.root, 3, None)["frames"][0]
+        self.assertEqual(
+            (item["order"], item["attempt"], item["probe"]),
+            ("none", "closed_skip", "probe_offline"),
+        )
+
+    def test_inconsistent_ledger_cannot_hide_prior_buy(self):
+        self.prepare()
+        old = execution.Target(
+            1, "b" * 64, "OTHER.ARCA", str(self.now - 1), 1, "100", "1"
+        )
+        with self.db:
+            execution.journal(self.db, old, 0, Decimal("100"), "Filled", 1, 38)
+        for change, code in [
+            ("created_ns='bad'", "ledger_clock"),
+            ("status='session_buy_budget'", "inconsistent_ledger"),
+            ("status='not_sent'", "inconsistent_ledger"),
+            ("delta=0", "inconsistent_ledger"),
+            ("filled=0", "inconsistent_ledger"),
+        ]:
+            self.db.execute("UPDATE executions SET " + change)
+            with self.assertRaisesRegex(Halt, code):
+                self.execute()
+            self.assertIsNone(
+                execution._buy_gate(
+                    self.db,
+                    self.limits,
+                    Intent("ibkr", self.plan.instrument_id, 1, 0),
+                    Decimal("101"),
+                    None,
+                )
+            )
+            self.db.rollback()
+        self.broker.submit.assert_not_called()
+
+    def test_approved_sleeve_total_cannot_be_replaced_by_portfolio_cap(self):
+        self.prepare()
+        for corrupt_decisions in (False, True):
+            self.source.execute(
+                "UPDATE minute_decisions SET target_shares='3' WHERE target_shares='2'"
+            )
+            self.source.execute("UPDATE execution_targets SET shares='3'")
+            if corrupt_decisions:
+                self.source.execute("UPDATE decisions SET target_shares='3'")
+            with self.assertRaisesRegex(Halt, "inconsistent_minute"):
+                execution.paper(
+                    self.source,
+                    self.db,
+                    self.limits,
+                    self.broker,
+                    self.market,
+                    intraday=True,
+                    approved=self.plan,
+                )
+            self.source.rollback()
         self.broker.submit.assert_not_called()
 
     def test_inconsistent_or_under_authorized_minute_fails_closed(self):

@@ -175,6 +175,7 @@ class RiskTests(unittest.TestCase):
         for price in (100, 101):
             self.assertEqual(self.tick(price), 0)
             self.assertEqual(self.reason(), "cooldown")
+            self.assertEqual(self.engine.evidence["sleeves"][0]["held"], 0)
         self.assertEqual(self.tick(102), 0)
         self.assertEqual(self.reason(), "entry_limit")
         self.assertEqual(

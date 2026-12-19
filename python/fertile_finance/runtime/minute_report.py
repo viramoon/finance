@@ -9,7 +9,11 @@ import sqlite3
 import stat
 
 from .diagnostics import CODES
-from .execution_checks import BUY_BLOCKS
+from .execution_checks import BUY_BLOCKS, order_key
+
+
+class ReportError(ValueError):
+    """A fixed error code suitable for operator output."""
 
 
 def _reader(stack, path):
@@ -19,7 +23,7 @@ def _reader(stack, path):
         or not stat.S_ISREG(path.lstat().st_mode)
         or path.lstat().st_nlink != 1
     ):
-        raise ValueError("unsafe_report_source")
+        raise ReportError("unsafe_report_source")
     db = stack.enter_context(
         closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2))
     )
@@ -31,7 +35,7 @@ def _reader(stack, path):
 
 def _count(n, bound):
     if type(n) is not int or not 0 <= n <= bound:
-        raise ValueError("invalid_count")
+        raise ReportError("invalid_count")
     return n
 
 
@@ -45,22 +49,27 @@ def _votes(rules):
         or len(rules) > 12
         or any(x is not None and type(x) is not bool for x in rules)
     ):
-        raise ValueError("invalid_vote")
+        raise ReportError("invalid_vote")
     return "".join("?" if x is None else "+" if x else "-" for x in rules)
 
 
-def _execution(db, offset, plan):
+def _execution(db, trace, plan, symbol, signal):
     if db is None:
-        return {"attempt": "no_ledger", "order": "unknown"}
+        return {"attempt": "no_ledger", "order": "unknown", "probe": "unobserved"}
     attempt = db.execute(
-        """SELECT result FROM trial_attempts WHERE replay_offset=? AND plan_sha256=?
-           ORDER BY rowid DESC LIMIT 1""",
-        (offset, plan),
+        """SELECT result FROM minute_attempts WHERE trace=?
+           AND result NOT IN ('verified','probe_offline') ORDER BY rowid DESC LIMIT 1""",
+        (trace,),
+    ).fetchone()
+    probe = db.execute(
+        """SELECT result FROM minute_attempts WHERE trace=?
+           AND result IN ('verified','probe_offline') ORDER BY rowid DESC LIMIT 1""",
+        (trace,),
     ).fetchone()
     order = db.execute(
         """SELECT status,filled,delta FROM executions
-           WHERE replay_offset=? AND plan=?""",
-        (offset, plan),
+           WHERE ref=? AND plan=? AND instrument=? AND signal_ns=?""",
+        (order_key(plan, symbol, signal), plan, symbol, signal),
     ).fetchone()
     state = "none"
     if order:
@@ -77,14 +86,18 @@ def _execution(db, offset, plan):
             )
         else:
             state = "unknown"
-    return {"attempt": _code(attempt[0]) if attempt else "unobserved", "order": state}
+    return {
+        "attempt": _code(attempt[0]) if attempt else "unobserved",
+        "order": state,
+        "probe": _code(probe[0]) if probe else "unobserved",
+    }
 
 
 def report(root: Path, last: int, trace: str | None):
     if not 1 <= last <= 1000 or (
         trace is not None and not re.fullmatch("[0-9a-f]{32}", trace)
     ):
-        raise ValueError("invalid_report_query")
+        raise ReportError("invalid_report_query")
     folder = root / "finance-state/decisions"
     reasons = Counter()
     outcomes = Counter()
@@ -93,18 +106,18 @@ def report(root: Path, last: int, trace: str | None):
         source = _reader(stack, folder / "decisions.sqlite3")
         ledgers = list(folder.glob("paper-*.sqlite3"))
         if len(ledgers) > 1:
-            raise ValueError("ambiguous_ledger")
+            raise ReportError("ambiguous_ledger")
         ledger = _reader(stack, ledgers[0]) if ledgers else None
-        for offset, token, plan, shares, raw, follow, stamp, end in source.execute(
-            """SELECT m.replay_offset,trace,m.plan_sha256,target_shares,evidence,following,at_ns,signal_ns
+        for symbol, token, plan, shares, raw, follow, stamp, end in source.execute(
+            """SELECT m.instrument_id,trace,m.plan_sha256,target_shares,evidence,following,at_ns,signal_ns
                FROM minute_decisions m JOIN trial_frames f USING(replay_offset,plan_sha256)
                WHERE (? IS NULL OR trace=?) ORDER BY m.replay_offset DESC LIMIT ?""",
             (trace, trace, last),
         ):
             if not re.fullmatch("[0-9a-f]{32}", token) or len(raw) > 65536:
-                raise ValueError("invalid_frame")
+                raise ReportError("invalid_frame")
             audit = json.loads(raw)
-            outcome = _execution(ledger, offset, plan)
+            outcome = _execution(ledger, token, plan, symbol, end)
             outcomes[outcome["order"]] += 1
             gates = [_code(reason) for reason in audit["reasons"]]
             sleeves = [
@@ -140,7 +153,7 @@ def report(root: Path, last: int, trace: str | None):
                 }
             )
     if trace is not None and not frames:
-        raise ValueError("trace_missing")
+        raise ReportError("trace_missing")
     return {
         "schema": "fertile.finance/minute-triage/v1",
         "count": len(frames),

@@ -314,7 +314,7 @@
       "source": "说明文档只列出 OHLCV 文件的字段名、固定演示日期和虚构标的，不含行情样本。用 scripts/finance-ingest --help 核对参数。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
     },
     "tests/test_minute_replay.py": {
-      "sha256": "9ba89187f562030239313b52232958ebb6e31faf9d98333ccca91e55269b557a",
+      "sha256": "98b85f7c9e0cbc938baa9fdb5a26df4a7d7009641f2b00b8b63f0ef4601a95a2",
       "generator": "scripts/export-execution-review-source.sh",
       "seed": "fixed",
       "source": "使用固定的虚构标的、测试日历时间、整数价格和成交量调用分钟编码器，输入临时目录重放，账户和委托全部由替身构造。用 sh scripts/export-execution-review-source.sh 导出测试与合成策略生成函数。"

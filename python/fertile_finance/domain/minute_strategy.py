@@ -313,5 +313,8 @@ class MinuteEvaluator:
                     held=position.held,
                     cooldown=position.cooldown,
                 )
+                # Keep the exit duration on the exit bar only.
+                if not position.shares:
+                    position.held = 0
             self.evidence.update(entries=self.entries, capacity=capacity)
             return Decision(self.plan.instrument_id, end, Decimal(target))

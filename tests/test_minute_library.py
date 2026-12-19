@@ -91,6 +91,18 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(list((self.first / "private-strategies").glob(".ver*")), [])
         self.assertFalse((self.first / "private-strategies/.destination").exists())
 
+    def test_no_second_link_after_interrupted_publish_cleanup(self):
+        with (
+            patch.object(Path, "unlink", side_effect=OSError("interrupt")),
+            self.assertRaises(OSError),
+        ):
+            library._write(self.out, raw())
+        self.assertEqual(library._read(self.out), raw())
+        self.assertEqual(self.out.stat().st_nlink, 1)
+        with self.assertRaises(FileExistsError):
+            library._write(self.out, b"different")
+        self.assertEqual(self.out.read_bytes(), raw())
+
     def test_concurrent_registration_wins_once(self):
         a, b = document(), document()
         b["spec"]["risk"]["max_shares"] = 2
@@ -166,6 +178,9 @@ class LibraryTests(unittest.TestCase):
 
         def run(args, *, stdout, env, **_):
             self.assertIn("--drive-auth-owner-only", args)
+            self.assertEqual(
+                args[args.index("--drive-root-folder-id") + 1], "test_directory"
+            )
             self.assertIn("--drive-skip-shortcuts", args)
             self.assertNotIn("RCLONE_CONFIG_STRATEGIES_ROOT_FOLDER_ID", env)
             stdout.write(json.dumps([row, row]).encode())
@@ -181,6 +196,17 @@ class LibraryTests(unittest.TestCase):
             self.assertRaisesRegex(library.LibraryError, "^strategy_transfer_failed$"),
         ):
             drive.put(digest, raw())
+        for changed in (
+            conf.replace(b"root_folder_id", b"ROOT_FOLDER_ID"),
+            conf + b"  root_folder_id = other_directory\n",
+            conf.replace(b"type =", b"type:"),
+            conf + b"  token = something\n",
+        ):
+            path.write_bytes(changed)
+            with self.assertRaisesRegex(
+                library.LibraryError, "invalid_strategy_remote"
+            ):
+                library.Drive(path)
         path.write_bytes(conf.replace(b"test_directory", b"other_directory"))
         with self.assertRaisesRegex(library.LibraryError, "strategy_remote_changed"):
             drive.names()

@@ -197,3 +197,29 @@ fn rejects_untrusted_fields_duplicates_and_out_of_bounds_inputs() {
     }
     assert!(compile_paper(b"kind: &bad PaperStrategy", InputFormat::Yaml).is_err());
 }
+
+#[test]
+fn reject_positional_documents_and_nested_structs_before_registration() {
+    for (path, array) in [
+        ("/metadata", json!(["test.minute", "1.0.0", "title"])),
+        ("/spec/factors/a", json!(["efficiency_bps", 2])),
+        (
+            "/spec/sleeves/0/entry/rules/0",
+            json!(["a", "cross_up", "0.00000001"]),
+        ),
+        (
+            "/spec/risk",
+            json!([1, "12.30", "0.1", 10, 10, 100, 2, 1, 2]),
+        ),
+    ] {
+        let mut doc = source();
+        *doc.pointer_mut(path).unwrap() = array;
+        assert!(
+            compile_paper(doc.to_string().as_bytes(), InputFormat::Json).is_err(),
+            "{path}"
+        );
+    }
+    let doc = source();
+    let array = json!([doc["apiVersion"], doc["kind"], doc["metadata"], doc["spec"]]);
+    assert!(compile_paper(array.to_string().as_bytes(), InputFormat::Json).is_err());
+}

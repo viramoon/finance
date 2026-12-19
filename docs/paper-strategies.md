@@ -8,7 +8,7 @@
 2. 编译器生成 UTF-8、键排序、无缩进、无尾换行的 JSON。`content_sha256` 对完整规范字节求值。注释和键顺序不影响内容，数组顺序、标题和十进制字符串的小数位影响摘要。`(id,version)` 与内容永久绑定。重复登记相同内容是幂等操作，变更须递增版本。
 3. 登记和同步使用 `$FERTILE_DATA_ROOT/private-strategies/<sha256>.json`。目录 0700，文件 0600，由当前用户所有。最多 512 份。目录锁保护版本检查和原子落盘。API 只应监听受保护的内网或本机地址，浏览器只访问 Web 管理员接口。
 4. 启动单独同步进程，确认对应摘要已在私有云盘读回。试跑机器可从空目录只拉取。最后按人工核对的 ID、版本和完整摘要固定到私有会话目录。不会自动切换“最新”版本。后续登记不改变已运行进程。
-5. 再按照[分钟输入桥](decision-process.md#专用-paper-分钟输入)提供实际许可和行情。`--follow` 启动、分钟输入桥和执行器分别校验版本。新计划使用独立试跑窗口和经核对的账本，禁止通过另起数据根绕过同账户当日预算。切换前先核对未决委托、余仓及当日已消耗额度。
+5. 再按照[分钟输入桥](decision-process.md#专用-paper-分钟输入)提供实际许可和行情。跳过旧 SMA 计划编译，保留固定版本原始字节。`--follow` 启动、分钟输入桥和执行器分别校验版本。新计划使用独立试跑窗口和经核对的账本，禁止通过另起数据根绕过同账户当日预算。切换前先核对未决委托、余仓及当日已消耗额度。
 
 本机使用同版 `finance-strategy` 和 `scripts/finance-strategies`。设置绝对路径 `FINANCE_STRATEGY_BIN` 或将前者放在 `PATH`。`SESSION` 是数据根、仓库、备份树之外的专用 0700 目录。只在私有终端查看含正文的编译或查询结果。
 
@@ -27,11 +27,11 @@ scripts/finance-strategies pin --id "$ID" --version "$VERSION" \
 
 ## 同步与恢复
 
-- 为策略单独建立未共享的个人 Google Drive 文件夹。在本机用 `rclone config --config "$DRIVE_CONFIG"` 授权所有者账号，以已建文件夹的 ID 设置 `root_folder_id`。配置文件用绝对路径、0600、只含 `[strategies]` 段，字段为 `type = drive`、`root_folder_id`、`token` 和可选 `scope`、`client_id`、`client_secret`。需有读写该目录已有及新增普通文件的权限。默认的 `drive.file` 限制可能使其他应用创建的文件不可见，首次务必通过只拉取核对清单。凭据留在备份树外，可由 rclone 在原处刷新；不给 API 或下单进程。
+- 为策略单独建立未共享的个人 Google Drive 文件夹。在本机用 `rclone config --config "$DRIVE_CONFIG"` 授权所有者账号，以已建文件夹的 ID 设置 `root_folder_id`。配置文件使用绝对路径和 0600 权限，每行采用小写键名、等号和单行值，禁止缩进或重复键。只含 `[strategies]` 段，字段为 `type = drive`、`root_folder_id`、`token` 和可选 `scope`、`client_id`、`client_secret`。需有读写该目录已有及新增普通文件的权限。默认的 `drive.file` 限制可能使其他应用创建的文件不可见，首次务必通过只拉取核对清单。凭据留在备份树外，可由 rclone 在原处刷新；不给 API 或下单进程。
 - 目标目录专用，只有文件名与内容 SHA-256 对应的规范 JSON。策略在 Drive 内可读，依赖所有者权限和目录私密性。不要放账户、凭据、行情、许可文件、日志或执行授权。使用前独立检查目录权限。同步跳过快捷方式，只读取账号所有的文件。严禁共享目录。
 - 同一目录只设一个写入端。发布机运行 `sync --config "$DRIVE_CONFIG" --follow`；消费机加 `--pull-only`。每轮先校验云端所有可见对象和版本冲突，再登记缺失内容，写端补齐本机独有对象并读回；最后核对清单。无覆盖、无删除、无最新版本指针。新登记赶不上本轮时留待下一轮。云端删文件会被写端补回。
 - 同步中断可能留下已登记或已上传的独立对象。修复原因后幂等重跑。失败不会发新回执。`verified_at_ms` 表示上次成功核对该摘要的时间，不能证明实时在线。首次校验通过后缓存绑定目标。换目录前停止同步，核对完整性并在新空缓存恢复，禁止把旧缓存直接指向其他云盘。回执和绑定本身不上传。`--follow` 每 300 秒同步，失败从 30 秒退避至最多 600 秒。
-- 可用 `--mounted "$PRIVATE_DIRECTORY"` 替换 `--config` 做双目录演练。要求绝对路径、0700、支持硬链接和目录刷盘、与数据根互不包含。`--pull-only` 不发布本地对象。断网时已固定版本可继续从本机验证和重建，永远不在行情或下单循环里访问云盘。云端丢失不会自动更换版本。
+- 可用 `--mounted "$PRIVATE_DIRECTORY"` 替换 `--config` 做双目录演练。要求绝对路径、0700、支持 Linux 不覆盖原子重命名和目录刷盘、与数据根互不包含。`--pull-only` 不发布本地对象。断网时已固定版本可继续从本机验证和重建，永远不在行情或下单循环里访问云盘。云端丢失不会自动更换版本。
 - `paper_version_conflict` 时停止发布，离线核对来源并分配新版本。`strategy_digest_mismatch`、`noncanonical_strategy`、`duplicate_remote_object` 和 `strategy_readback_failed` 时先隔离异常副本，按已批准的摘要重新恢复。`strategy_remote_changed` 时核查目的地、并发写入及目录内容，`strategy_transfer_failed` 时核查连接和授权。不要把目录、令牌、原始 rclone 输出带入日志。
 
 ## 文档规范
@@ -76,4 +76,4 @@ scripts/finance-strategies report --last 60
 scripts/finance-strategies report --trace "$TRACE"
 ```
 
-按时间正序查看最近 1 至 1000 条或指定追踪号。`warmed/required` 是预热进度，`missing` 是缺值数，`entry/exit` 按声明顺序用 `+`、`-`、`?` 表示成立、未成立、缺值。`target` 区分无目标、零目标和多头，`attempt` 为本机执行尝试结果，`order` 区分无账本、无记录、阻断、未确认、未变化、未送出、撤单、部分及全部成交。`lag_ms` 仅对跟随帧有意义。先定位预热、缺口和风险原因，再比对执行与账本；`no_ledger` 或 `unobserved` 都不能证明未曾送单。分享前复核摘要，不外发原始 SQLite、配置、路径、价格、账户、策略正文或凭据。
+按时间正序查看最近 1 至 1000 条或指定追踪号。`warmed/required` 是预热进度，`missing` 是缺值数，`entry/exit` 按声明顺序用 `+`、`-`、`?` 表示成立、未成立、缺值。`target` 区分无目标、零目标和多头，`attempt` 为本机执行尝试结果，`probe` 单列同一信号下最近一次空闲探测，`order` 区分无账本、无记录、阻断、未确认、未变化、未送出、撤单、部分及全部成交。`lag_ms` 仅对跟随帧有意义。先定位预热、缺口和风险原因，再比对执行与账本；`no_ledger` 或 `unobserved` 都不能证明未曾送单。分享前复核摘要，不外发原始 SQLite、配置、路径、价格、账户、策略正文或凭据。

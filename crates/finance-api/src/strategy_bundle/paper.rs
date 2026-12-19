@@ -10,7 +10,7 @@ use utoipa::ToSchema;
 
 pub const PAPER_MAX_BYTES: usize = 32 * 1024;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Document {
     #[serde(rename = "apiVersion")]
@@ -20,7 +20,7 @@ struct Document {
     spec: Spec,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Metadata {
     id: String,
@@ -28,7 +28,7 @@ struct Metadata {
     title: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Spec {
     instrument_id: String,
@@ -38,7 +38,7 @@ struct Spec {
     risk: Risk,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Factor {
     #[serde(rename = "use")]
@@ -46,7 +46,7 @@ struct Factor {
     bars: u16,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Sleeve {
     id: String,
@@ -60,14 +60,14 @@ struct Sleeve {
     cooldown_bars: u16,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Vote {
     at_least: u16,
     rules: Vec<Condition>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Condition {
     factor: String,
@@ -75,7 +75,7 @@ struct Condition {
     threshold: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Risk {
     max_shares: u16,
@@ -157,6 +157,14 @@ pub fn compile_paper(
             "Check fields and types. Use quoted decimal strings and only PaperStrategy v1 fields.",
         )
     })?;
+    // Serde can also decode named structs from positional sequences.
+    // Every downstream reader expects named fields, including nested ones.
+    if serde_json::to_value(&doc).ok().as_ref() != Some(&parsed.value) {
+        return Err(invalid(
+            "",
+            "Use named object fields for each PaperStrategy section",
+        ));
+    }
     let meta = doc.metadata;
     let spec = doc.spec;
     if doc.api_version != "fertile.finance/paper-strategy/v1" || doc.kind != "PaperStrategy" {
