@@ -368,3 +368,16 @@ GET /api/v1/backtests/by-key 使用提交时的同一 `Idempotency-Key` 请求�
 ## 市场雷达
 
 私有接口 `GET /api/v1/market/radar` 和 `GET /api/v1/market/radar/interest` 由显式配置的本地投影提供。筛选、分页、授权、两日公布值和盘后复盘口径见[市场雷达](integrations/market-radar.md)。
+
+## 私有分钟策略接口
+
+[PaperStrategy v1](paper-strategies.md) 的 API 仅供受保护的管理网关调用。所有响应禁止缓存。登记只改变本机库，云盘同步由单独的受限进程完成，接口不提供启用、审批或下单操作。
+
+| 路径 | 用途 |
+| --- | --- |
+| `POST /api/v1/paper-strategies/validate` | 输入 `StrategyDocument`，`format` 为 `yaml` 或 `json`，`content` 为最多 32 KiB 的正文。返回 `strategy` 摘要与 `canonical` 字符串，无写入 |
+| `POST /api/v1/paper-strategies` | 同样的请求，保存不可变版本并返回 `PaperStrategyVersion`。超时先按 ID 和版本查询并比对 `content_sha256` |
+| `GET /api/v1/paper-strategies` | `items` 返回本机全部版本摘要。`verified_at_ms` 为该内容上次成功读回时间，未核验为 `null` |
+| `GET /api/v1/paper-strategies/{id}/versions/{version}` | 取回摘要与规范正文。找不到返回 404 |
+
+同版本异内容或库已满返回 409，输入错误返回 422。目录、权限或对象完整性异常返回 500 并停止读写。金额与阈值以十进制字符串传输。请勿在请求日志中记录正文。

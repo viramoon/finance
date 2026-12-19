@@ -1,5 +1,7 @@
 # 实时决策进程与共享策略求值
 
+[PaperStrategy 分钟计划](paper-strategies.md)复用 F1 收盘柱输入。跟随模式只接受本机已同步核验的规范文件，按交易日重建因子与独立子策略状态。在 `minute_decisions` 保存本机证据，`trial_frames.input_kind` 为 `ib_strategy`。这类决策不经旧 SMA 查询接口发布。
+
 `scripts/finance-decision` 按编译计划读本地闭合行情，生成单标的或组合策略目标。该进程独立于采集、API 和回测 worker。启动器默认调用 `python3`，可用 `FINANCE_PYTHON` 指定解释器。SMA 模式使用 Python 标准库。`StrategyBundle` 模式使用现有源码构建 Python 环境的 Nautilus 行情类型和 XNYS 日历，以及同一构建的 `finance-strategy`。准备计划和回放文件的读权限，以及决策目录的写权限。进程入口、停止与恢复方式见 [运行手册](../RUNBOOK.md#实时决策与并行回测)。
 
 ## 共享求值接口

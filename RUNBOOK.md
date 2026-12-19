@@ -1,5 +1,7 @@
 # finance 运行手册
 
+[分钟 Paper 策略试跑与诊断](docs/paper-strategies.md)先登记、同步核验、固定版本，再检查执行授权。遇到分歧先查 `scripts/finance-strategies report --last 60` 和对应追踪号。先核对未决与余仓，再决定是否恢复。实盘仍只读。
+
 本仓库已提供源码构建、示例批任务、行情采集、回测 worker 与 HTTP API。交易服务尚未实现，其启动命令、恢复阈值和凭据配置仍为 TBD；下述交易运维段落是后续设计。服务部署以 [fertile deploy/](https://github.com/viramoon/fertile/tree/main/deploy) 为唯一准绳，Maas · Ruler 只按 fertile tag 部署和回滚，不部署任意子模块分支。
 
 ## 数据目录与 Git 检查

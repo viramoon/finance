@@ -1,6 +1,8 @@
+use finance_api::paper_strategies;
 use finance_api::strategy_bundle::{
     InputFormat, MAX_BYTES, MemoryBindings, SqliteBindings, VersionBindings, bundle_schema,
-    compile, compile_legacy_sma, compile_paper_sma, component_registry, example_catalog,
+    compile, compile_legacy_sma, compile_paper, compile_paper_sma, component_registry,
+    example_catalog,
 };
 use serde::Serialize;
 use std::ffi::OsString;
@@ -12,7 +14,7 @@ use std::process::ExitCode;
 #[path = "finance-strategy/indicator_stream.rs"]
 mod indicator_stream;
 
-const USAGE: &str = "usage: finance-strategy schema | registry | compile [--format yaml|json] [--bindings SQLITE] <FILE|->\n       finance-strategy compile-legacy-sma <INSTRUMENT> <FAST_PERIOD> <SLOW_PERIOD> <SHARES>\n       finance-strategy compile-paper-sma <INSTRUMENT> <FAST_PERIOD> <SLOW_PERIOD> <SHARES>\n       finance-strategy evaluate-indicators";
+const USAGE: &str = "usage: finance-strategy schema | registry | compile [--format yaml|json] [--bindings SQLITE] <FILE|->\n       finance-strategy compile-legacy-sma <INSTRUMENT> <FAST_PERIOD> <SLOW_PERIOD> <SHARES>\n       finance-strategy compile-paper-sma <INSTRUMENT> <FAST_PERIOD> <SLOW_PERIOD> <SHARES>\n       finance-strategy evaluate-indicators\n       finance-strategy {compile-paper|register-paper} [--format yaml|json] <FILE|->\n       finance-strategy paper-list | paper-get <ID> <VERSION>";
 
 fn main() -> ExitCode {
     match run(std::env::args_os().skip(1).collect()) {
@@ -36,7 +38,23 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, &'static str> {
             indicator_stream::run(io::stdin().lock(), io::stdout().lock())?
         }
         [command] if command == "--help" || command == "-h" => println!("{USAGE}"),
-        [command, args @ ..] if command == "compile" => return compile_file(args),
+        [command, args @ ..] if command == "compile" => return compile_file(args, false, false),
+        [command, args @ ..] if command == "compile-paper" || command == "register-paper" => {
+            return compile_file(args, true, command == "register-paper");
+        }
+        [command] if command == "paper-list" => {
+            let list = paper_strategies::index(&data_root()?).map_err(library_error)?;
+            json_line(io::stdout().lock(), &list)?;
+        }
+        [command, id, version] if command == "paper-get" => {
+            let plan = paper_strategies::get_version(
+                &data_root()?,
+                id.to_str().ok_or(USAGE)?,
+                version.to_str().ok_or(USAGE)?,
+            )
+            .map_err(library_error)?;
+            json_line(io::stdout().lock(), &plan)?;
+        }
         [command, instrument, fast, slow, shares]
             if command == "compile-legacy-sma" || command == "compile-paper-sma" =>
         {
@@ -64,7 +82,24 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, &'static str> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn compile_file(args: &[OsString]) -> Result<ExitCode, &'static str> {
+fn library_error(e: paper_strategies::LibraryError) -> &'static str {
+    use paper_strategies::LibraryError;
+    match e {
+        LibraryError::Conflict => "paper_version_conflict",
+        LibraryError::Missing => "paper_version_missing",
+        LibraryError::Full => "paper_library_full",
+        LibraryError::Storage => "paper_storage",
+    }
+}
+
+fn data_root() -> Result<PathBuf, &'static str> {
+    let root = std::env::var_os("FERTILE_DATA_ROOT")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_dir() && p.canonicalize().as_ref().ok() == Some(p));
+    root.ok_or("invalid_data_root")
+}
+
+fn compile_file(args: &[OsString], paper: bool, register: bool) -> Result<ExitCode, &'static str> {
     let mut args = args.iter();
     let mut input = None;
     let mut format = None;
@@ -78,7 +113,7 @@ fn compile_file(args: &[OsString]) -> Result<ExitCode, &'static str> {
                     _ => return Err(USAGE),
                 });
             }
-            Some("--bindings") if bindings.is_none() => {
+            Some("--bindings") if !paper && bindings.is_none() => {
                 bindings = Some(PathBuf::from(args.next().ok_or(USAGE)?));
             }
             Some(arg) if arg.starts_with('-') && arg != "-" => return Err(USAGE),
@@ -102,6 +137,22 @@ fn compile_file(args: &[OsString]) -> Result<ExitCode, &'static str> {
             .read_to_end(&mut bytes)
     };
     read.map_err(|_| "Could not read the strategy input.")?;
+    if paper {
+        let plan = match compile_paper(&bytes, format) {
+            Ok(plan) => plan,
+            Err(diagnostic) => {
+                json_line(io::stderr().lock(), &diagnostic)?;
+                return Ok(ExitCode::from(2));
+            }
+        };
+        if register {
+            let version = paper_strategies::store(&data_root()?, plan).map_err(library_error)?;
+            json_line(io::stdout().lock(), &version)?;
+        } else {
+            json_line(io::stdout().lock(), &plan)?;
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     let mut bindings: Box<dyn VersionBindings> = match bindings {
         Some(path) => Box::new(
             SqliteBindings::open(&path).map_err(|_| "Could not open the version binding store.")?,

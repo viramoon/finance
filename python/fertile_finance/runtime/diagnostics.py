@@ -16,6 +16,8 @@ import sys
 import time
 
 from ..domain.accounting import token
+from ..domain.minute_strategy import MinuteEvaluator
+from .execution_checks import BUY_BLOCKS
 
 PHASES = frozenset(
     "feed indicator filter decision risk execution account reconciliation".split()
@@ -57,6 +59,10 @@ no_checkpoint order_permission paper_follow_required unsafe_path unsafe_policy u
 broker_error client_id_in_use duplicate_order_id invalid_client_id invalid_open_order invalid_position
 order_rejected paper_endpoint_required paper_sdk_version quote_permission unknown_timezone
 whole_share_rounding
+stop_loss trailing_stop take_profit holding_limit cooldown exit_priority held target_cap entry_limit
+opening_window volume_floor range_shock gap_shock session_drawdown session_flatten
+entry_votes exit_votes session_buy_count session_buy_budget position_value_limit
+inconsistent_minute invalid_paper_strategy minute_policy_required ledger_clock strategy_not_verified
 """.split()
 )
 SOURCES = frozenset(
@@ -184,6 +190,56 @@ def published(plan, end):
         )
 
 
+def _minute(trace, evidence, signal, age, elapsed):
+    if "warmup" in evidence["reasons"]:
+        log(
+            "indicator",
+            "warmup",
+            trace=trace,
+            count=evidence["warmed"],
+            total=evidence["required"],
+        )
+    else:
+        values = evidence["factors"].values()
+        log(
+            "indicator",
+            "evaluated",
+            trace=trace,
+            count=sum(v is not None for v in values),
+            total=len(values),
+        )
+    sleeves = evidence["sleeves"]
+    for side in ("entry", "exit"):
+        votes = [v for sleeve in sleeves for v in sleeve[side]]
+        if votes:
+            log(
+                "filter",
+                side + "_votes",
+                trace=trace,
+                count=votes.count(True),
+                total=len(votes),
+            )
+    for reason in evidence["reasons"]:
+        if reason != "warmup":
+            log("risk", reason, trace=trace)
+    for reason, count in Counter(row["reason"] for row in sleeves).items():
+        if reason not in evidence["reasons"]:
+            phase = (
+                "filter"
+                if reason in {"threshold_miss", "held", "recipe_entry", "recipe_exit"}
+                else "risk"
+            )
+            log(phase, reason, trace=trace, count=count)
+    event = (
+        "no_target"
+        if signal is None
+        else "target"
+        if signal.target_shares
+        else "exposure_flat"
+    )
+    log("decision", event, trace=trace, age_ms=age, elapsed_us=elapsed)
+
+
 def decision(replay, frame, signal, sma, started, executable):
     if mode() == "normal":
         return
@@ -192,6 +248,9 @@ def decision(replay, frame, signal, sma, started, executable):
         trace = token("decision", replay.plan_sha256, at)
         elapsed = (time.monotonic_ns() - started) // 1000
         age = (time.time_ns() - int(at)) // 1_000_000
+        if sma and isinstance(replay.evaluator, MinuteEvaluator):
+            _minute(trace, replay.evaluator.evidence, signal, age, elapsed)
+            return
         if sma:
             if signal is None:
                 log(
@@ -269,7 +328,17 @@ def decision(replay, frame, signal, sma, started, executable):
         _lost()
 
 
-def execution(source, plan, offset, result, submitted=None, total=None, started=None):
+def execution(
+    source,
+    plan,
+    offset,
+    result,
+    submitted=None,
+    total=None,
+    started=None,
+    *,
+    ledger=None,
+):
     if mode() == "normal":
         return
     try:
@@ -287,6 +356,26 @@ def execution(source, plan, offset, result, submitted=None, total=None, started=
             (time.monotonic_ns() - started) // 1000 if started is not None else None
         )
         if result == "checked":
+            if ledger is not None and total:
+                blocked = Counter(
+                    status
+                    for (status,) in ledger.execute(
+                        "SELECT status FROM executions WHERE replay_offset=? AND plan=?",
+                        (offset, plan),
+                    )
+                    if status in BUY_BLOCKS
+                )
+                for reason, number in blocked.items():
+                    log("risk", reason, trace=trace, count=number)
+                if blocked and not submitted:
+                    log(
+                        "execution",
+                        "no_target" if not total else "filter_blocked",
+                        trace=trace,
+                        count=0,
+                        total=total,
+                    )
+                    return
             log("risk", "checked", trace=trace, total=total)
             log(
                 "execution",

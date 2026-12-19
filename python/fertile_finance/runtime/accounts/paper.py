@@ -9,6 +9,7 @@ import re
 import sqlite3
 import stat
 
+from ..execution_checks import BUY_BLOCKS
 from ...domain.accounting import ZERO, dec, ensure, fmt, label, maybe, token
 
 
@@ -89,7 +90,11 @@ def reconcile(fills, orders, positions, warnings):
         limit = maybe(order["price"])
         ensure(type(cid) is int and cid > 0 and limit is not None)
         status = order["status"]
-        ensure(status in ("pending", "not_sent", "Filled", "Cancelled", "ApiCancelled"))
+        ensure(
+            status in ("pending", "not_sent", "Filled", "Cancelled", "ApiCancelled")
+            or status in BUY_BLOCKS
+            and delta > 0
+        )
         complete = status != "pending" and order["filled"] is not None
         valid = (
             complete
@@ -97,7 +102,7 @@ def reconcile(fills, orders, positions, warnings):
             and abs(signed) == qty <= abs(delta)
             and (qty == 0 or signed * delta > 0)
             and (status != "Filled" or qty == abs(delta))
-            and (status != "not_sent" or not qty)
+            and (status != "not_sent" and status not in BUY_BLOCKS or not qty)
             and all(
                 f.instrument.symbol.endswith(f":{cid}")
                 and f.instrument.currency == "USD"

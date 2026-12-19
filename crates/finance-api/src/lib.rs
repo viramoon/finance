@@ -14,6 +14,7 @@ pub mod market_context_metrics;
 pub mod market_options;
 mod market_read;
 pub mod option_flow_stream;
+pub mod paper_strategies;
 pub mod radar;
 mod read_store;
 pub mod read_stream;
@@ -222,6 +223,7 @@ fn router_with_read_sources(
         .merge(factor_read::routes())
         .merge(market_context_metrics::routes())
         .merge(bundle_jobs::routes())
+        .merge(paper_strategies::routes())
         .merge(decision_read::routes())
         .merge(accounts::routes(
             std::env::var("FERTILE_ENABLE_ACCOUNTS").as_deref() == Ok("1"),
@@ -260,6 +262,10 @@ fn router_with_read_sources(
         backtest_review::backtest_review_fills,
         backtest_review::backtest_review_blocked,
         backtest_review::backtest_review_bars,
+        paper_strategies::validate,
+        paper_strategies::register,
+        paper_strategies::versions,
+        paper_strategies::version,
         bundle_jobs::register,
         bundle_jobs::validate,
         bundle_jobs::versions,
@@ -314,6 +320,9 @@ fn router_with_read_sources(
         jobs::JobRequestView,
         bundle_jobs::BundleSubmission,
         bundle_jobs::BundleRequestView,
+        strategy_bundle::PaperStrategyVersion,
+        strategy_bundle::PaperStrategyPreview,
+        paper_strategies::PaperStrategyIndex,
         bundle_jobs::StrategyDocument,
         bundle_jobs::RegisteredStrategy,
         strategy_bundle::Location,

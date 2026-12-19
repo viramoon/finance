@@ -1,6 +1,7 @@
 """Consume committed targets locally. Broker access always requires explicit paper mode."""
 
 import argparse
+from calendar import timegm
 from contextlib import (
     ExitStack,
     closing,
@@ -9,7 +10,9 @@ from contextlib import (
     redirect_stdout,
 )
 from dataclasses import dataclass
-from decimal import localcontext
+from datetime import datetime
+from decimal import Decimal, localcontext
+from zoneinfo import ZoneInfo
 import fcntl
 import hashlib
 from itertools import groupby
@@ -26,7 +29,7 @@ import time
 from ..domain.strategy_evaluation import _unique_object
 from . import diagnostics, trial
 from .targets import BUNDLE_LIMITS_VERSION, digest_row
-from .execution_checks import Halt, require
+from .execution_checks import BUY_BLOCKS, Halt, require
 from .execution_layer import (
     Book,
     Intent,
@@ -63,6 +66,8 @@ class Limits:
     max_order_usd: str
     max_deviation_bps: int
     max_signal_age_seconds: int
+    max_session_buys: int | None = None
+    max_session_buy_usd: str | None = None
 
     def __post_init__(self):
         require(re.fullmatch("[0-9a-f]{64}", self.plan_sha256), "invalid_plan")
@@ -90,6 +95,14 @@ class Limits:
         ):
             require(type(value) is int and 0 < value <= bound, "invalid_limit")
         money(self.max_order_usd)
+        if self.max_session_buys is not None or self.max_session_buy_usd is not None:
+            require(
+                type(self.max_session_buys) is int
+                and 1 <= self.max_session_buys <= 10000
+                and isinstance(self.max_session_buy_usd, str),
+                "invalid_limit",
+            )
+            money(self.max_session_buy_usd)
 
     def validate(self, target):
         require(
@@ -404,11 +417,144 @@ def _active_decision(source, plan):
     )
 
 
+def _approved_minute(root, limits, source):
+    """Bind execution to verified bytes before opening a gateway session."""
+    from .strategy_library import checked_file
+
+    minute = (
+        source is not None
+        and source.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='minute_decisions'"
+        ).fetchone()
+    )
+    path = root / "private-strategies" / (limits.plan_sha256 + ".json")
+    if not minute and not path.exists() and not path.is_symlink():
+        return None
+    if minute:
+        row = source.execute(
+            "SELECT plan_sha256 FROM decision_checkpoint WHERE id=1"
+        ).fetchone()
+        require(row == (limits.plan_sha256,), "unapproved_target")
+    require(
+        limits.max_signal_age_seconds <= 180
+        and limits.max_session_buys is not None
+        and limits.max_session_buy_usd is not None,
+        "minute_policy_required",
+    )
+    try:
+        plan = checked_file(path)
+    except (OSError, ValueError):
+        raise Halt("strategy_not_verified") from None
+    require(
+        plan.content_sha256 == limits.plan_sha256
+        and plan.instrument_id in limits.contracts,
+        "unapproved_target",
+    )
+    return plan
+
+
+def _minute_limit(source, observed, targets, offset, limits, intraday, approved):
+    minute = source.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='minute_decisions'"
+    ).fetchone()
+    marked = observed is not None and observed[2] == "ib_strategy"
+    if not minute and not marked:
+        require(approved is None, "inconsistent_minute")
+        return None
+    require(
+        intraday
+        and limits.max_session_buys is not None
+        and limits.max_session_buy_usd is not None,
+        "minute_policy_required",
+    )
+    if not offset:
+        return None
+    require(minute and marked, "inconsistent_minute")
+    row = source.execute(
+        """SELECT m.plan_sha256,signal_ns,m.instrument_id,m.target_shares,reference,
+                  max_position_usd,d.decision_ts
+           FROM minute_decisions m LEFT JOIN decisions d USING(replay_offset,plan_sha256)
+           WHERE m.replay_offset=?""",
+        (offset,),
+    ).fetchone()
+    require(
+        row is not None
+        and row[:2] == (limits.plan_sha256, observed[4])
+        and row[2] in limits.contracts,
+        "inconsistent_minute",
+    )
+    if approved is not None:
+        risk = approved.spec["risk"]
+        require(
+            row[2] == approved.instrument_id
+            and row[5] == risk["max_position_usd"]
+            and all(t.shares <= risk["max_shares"] for t in targets),
+            "inconsistent_minute",
+        )
+    if row[3] is None:
+        require(not targets, "inconsistent_minute")
+    else:
+        require(len(targets) == 1, "inconsistent_minute")
+        t = targets[0]
+        require(
+            (t.plan, t.stamp, t.symbol, str(t.shares), t.reference) == row[:5]
+            and t.available_ns == row[6],
+            "inconsistent_minute",
+        )
+    return money(row[5])
+
+
+def _buy_gate(db, limits, intent, price, position_limit):
+    # A cancelled/partial submission still consumed an attempt and its full
+    # reserved notional. Read the account ledger across plan changes/restarts.
+    if intent.delta <= 0:
+        return None
+    if position_limit is not None and price * intent.target > position_limit:
+        return "position_value_limit"
+    if limits.max_session_buys is None:
+        return None
+    now = time.time_ns()
+    midnight = datetime.fromtimestamp(
+        now // 10**9, ZoneInfo("America/New_York")
+    ).replace(hour=0, minute=0, second=0, microsecond=0)
+    since = timegm(midnight.utctimetuple()) * 10**9
+    spent, count = Decimal(0), 0
+    for delta, limit, status, stamp in db.execute(
+        """SELECT delta,price,status,created_ns FROM executions WHERE delta>0
+           AND CAST(created_ns AS INTEGER)>=?""",
+        (since,),
+    ):
+        require(int(stamp) <= now, "ledger_clock")
+        if status in BUY_BLOCKS or status == "not_sent":
+            continue
+        require(status in _FINAL_STATUSES, "order_unconfirmed")
+        count += 1
+        spent += delta * money(limit)
+    if count >= limits.max_session_buys:
+        return "session_buy_count"
+    if spent + price * intent.delta > money(limits.max_session_buy_usd):
+        return "session_buy_budget"
+    return None
+
+
 class PaperVenue:
     """Apply broker constraints to an already selected market book."""
 
-    def __init__(self, source, db, limits, broker, target, cid, *, intraday=False):
+    def __init__(
+        self,
+        source,
+        db,
+        limits,
+        broker,
+        target,
+        cid,
+        *,
+        intraday=False,
+        position_limit=None,
+    ):
         self.intraday = intraday
+        self.position_limit = position_limit
+        self.blocked = False
         self.source, self.db, self.limits, self.broker = source, db, limits, broker
         self.target, self.cid = target, cid
 
@@ -431,6 +577,16 @@ class PaperVenue:
             if self.intraday:
                 _active_decision(self.source, self.limits.plan_sha256)
             check_signal()
+
+        reason = _buy_gate(self.db, self.limits, intent, price, self.position_limit)
+        if reason:
+            # Record a terminal no-submit result with the same deduplication
+            # key. Keep following the feed so later reductions still execute.
+            validate()
+            with self.db:
+                journal(self.db, t, intent.previous, price, reason, 0, self.cid)
+            self.blocked = True
+            return
 
         def reserve():
             with self.db:
@@ -484,6 +640,7 @@ def paper(
     expected_offset=None,
     inspect_idle=False,
     intraday=False,
+    approved=None,
 ):
     reconcile_pending(db, broker)
     offset = checkpoint(source)
@@ -501,8 +658,15 @@ def paper(
         if observed is not None:
             require(observed[0] == limits.plan_sha256, "unapproved_target")
             require(observed[1] == len(targets), "inconsistent_target_count")
+    position_limit = _minute_limit(
+        source, observed, targets, offset, limits, intraday, approved
+    )
     if intraday and offset:
-        if observed is None or observed[2] != "ib_minutes" or observed[3] != 1:
+        if (
+            observed is None
+            or observed[2] not in ("ib_minutes", "ib_strategy")
+            or observed[3] != 1
+        ):
             raise Halt("live_minute_required")
         require(
             all(t.stamp == observed[4] for t in targets), "inconsistent_target_time"
@@ -558,12 +722,18 @@ def paper(
             _active_decision(source, limits.plan_sha256)
         intent = Intent("ibkr", t.symbol, previous, t.shares)
         broker.prepare(t.symbol, cid)
-        route(
-            intent,
-            market,
-            PaperVenue(source, db, limits, broker, t, cid, intraday=intraday),
+        venue = PaperVenue(
+            source,
+            db,
+            limits,
+            broker,
+            t,
+            cid,
+            intraday=intraday,
+            position_limit=position_limit,
         )
-        count += 1
+        route(intent, market, venue)
+        count += int(not venue.blocked)
     return count
 
 
@@ -634,6 +804,15 @@ def preflight(root, policy, symbol, market=None):
         directory.resolve().is_relative_to(root) and not path.is_symlink(),
         "unsafe_path",
     )
+    source_path = directory / "decisions.sqlite3"
+    require(not source_path.is_symlink(), "unsafe_path")
+    if source_path.exists():
+        with closing(
+            sqlite3.connect(source_path.as_uri() + "?mode=ro", uri=True)
+        ) as source:
+            _approved_minute(root, limits, source)
+    else:
+        _approved_minute(root, limits, None)
     if path.exists():
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
             require(
@@ -702,7 +881,16 @@ def _checked_positions(gateway, limits):
 
 
 def _follow_paper(
-    source, db, account, limits, follow, market, wait_for_open, verify_every, intraday
+    source,
+    db,
+    account,
+    limits,
+    follow,
+    market,
+    wait_for_open,
+    verify_every,
+    intraday,
+    approved,
 ):
     from .paper_gateway import Gateway, IBQuotes, endpoint, clients
 
@@ -710,7 +898,7 @@ def _follow_paper(
     policy = hashlib.sha256(
         json.dumps(
             [
-                vars(limits),
+                {k: v for k, v in vars(limits).items() if v is not None},
                 endpoint(),
                 clients(),
                 quote,
@@ -806,6 +994,7 @@ def _follow_paper(
                             expected_offset=offset,
                             inspect_idle=True,
                             intraday=intraday,
+                            approved=approved,
                         )
                 except Halt as exc:
                     # Only a closed session found BEFORE any write can wait.
@@ -873,6 +1062,7 @@ def _follow_paper(
                         count,
                         target_count,
                         check_started,
+                        ledger=db,
                     )
                     print(
                         json.dumps(
@@ -992,6 +1182,8 @@ def run(
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         initialize(db)
         if limits is not None:
+            approved = _approved_minute(root, limits, source)
+            require(approved is None or intraday, "minute_policy_required")
             _follow_paper(
                 source,
                 db,
@@ -1002,6 +1194,7 @@ def run(
                 wait_for_open,
                 verify_every,
                 intraday,
+                approved,
             )
             return
         seen = None

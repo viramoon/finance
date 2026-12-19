@@ -1,5 +1,7 @@
 # 目标仓位执行
 
+[PaperStrategy 分钟计划](paper-strategies.md)另需经过同步核验并提供同账户日内买入次数与金额预算，只能以 `--follow --intraday` 执行。到达预算、持仓估值上限时拒绝买入并继续跟随，减仓仍需接受单笔和报价检查。收盘前的主动零目标不能保证成交。
+
 [决策进程](decision-process.md)仍只生成目标。使用同一个绝对路径 `FERTILE_DATA_ROOT`，另行启动 `scripts/finance-execute` 选择执行方式。第一版提供本机命令行，未开放 HTTP 下单接口或实盘资金交易。
 
 | 需要的结果 | 操作 | 持仓依据 |
