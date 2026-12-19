@@ -60,7 +60,7 @@ struct Observation {
     quote: Option<Book>,
     // Only an explicitly received out-of-order update can qualify for a
     // delayed trade. Never backfill from an overwritten earlier book.
-    delayed: BTreeMap<u32, Option<Book>>,
+    delayed: BTreeMap<u32, Option<Box<Book>>>,
 }
 
 #[derive(Default)]
@@ -190,14 +190,21 @@ impl Recorder {
         // A busy minute can exceed the entire cache. Admit the new NBBO
         // immediately, evicting only the least recently updated contract.
         // Arrival order breaks ties when many quotes share a millisecond.
-        if let Some(prev) = self.books.get_mut(key)
-            && prev.at > ms
-        {
+        if let Some(prev) = self.books.get_mut(key) {
             self.recent.remove(&prev.arrival);
             prev.arrival = self.arrival;
-            // Exchange time determines eligibility, including a tombstone
-            // for a missing side. Discard the oldest entries as a unit.
-            prev.delayed.insert(ms, book);
+            if prev.at > ms {
+                prev.delayed.insert(ms, book.map(Box::new));
+            } else {
+                // Preserve explicit delayed updates and invalidations. An
+                // overwritten head is no longer usable, and must also stop
+                // a still older book leaking past it into a delayed trade.
+                if prev.at < ms {
+                    prev.delayed.insert(prev.at, None);
+                }
+                prev.at = ms;
+                prev.quote = book;
+            }
             if prev.delayed.len() > 4 {
                 prev.delayed.pop_first();
             }
@@ -210,9 +217,7 @@ impl Recorder {
             quote: book,
             delayed: BTreeMap::new(),
         };
-        if let Some(previous) = self.books.insert(key.clone(), next) {
-            self.recent.remove(&previous.arrival);
-        }
+        self.books.insert(key.clone(), next);
         self.recent.insert(self.arrival, key.clone());
         if self.recent.len() > MAX_WINDOWS
             && let Some((_, oldest)) = self.recent.pop_first()
@@ -248,7 +253,7 @@ impl Recorder {
                     o.delayed
                         .range(..=t.ms_of_day)
                         .next_back()
-                        .and_then(|(_, book)| book.as_ref())
+                        .and_then(|(_, book)| book.as_deref())
                 }
             })
             .cloned();

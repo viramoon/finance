@@ -432,3 +432,59 @@ fn reject_only_the_bad_contract_and_pair_an_explicit_delayed_quote() {
         assert_eq!(tail[1].quote.as_ref().unwrap().ms_of_day, 35_999_990);
     }
 }
+
+#[test]
+fn advancing_books_keep_delayed_invalidations_and_a_gap_at_overwritten_heads() {
+    let mut tape = Tape::default();
+    let mut batch = Batch::default();
+    let rules = FlowRules {
+        day: "2025-11-28".parse().unwrap(),
+        now_ms: 36_000_000,
+        threshold: rust_decimal::Decimal::from(100_000),
+        multipliers: &Default::default(),
+        zero: &Default::default(),
+        next_session: None,
+    };
+    let quote = |ms: u32| frame("20251128", 35_999_000 + ms, "QUOTE", 0, 18);
+    let trade = |ms: u32, seq| frame("20251128", 35_999_000 + ms, "TRADE", seq, 18);
+    let raw = String::from_utf8(quote(140)).unwrap();
+    for (update, paired) in [
+        (raw.replace(r#""ask":1.000009,"#, ""), false),
+        (raw.replace(r#""bid":1.000001"#, r#""bid":null"#), false),
+        (raw.replace(r#""bid_size":4"#, r#""bid_size":"bad""#), false),
+        (raw.replace(r#""bid_size":4,"#, ""), true),
+        (raw.clone(), true),
+    ] {
+        let mut recorder = Recorder::default();
+        for event in [
+            quote(180),
+            update.into_bytes(),
+            quote(180),
+            quote(185),
+            quote(120),
+            trade(130, 1),
+            trade(160, 2),
+            trade(181, 3),
+            trade(186, 4),
+        ] {
+            let state = tape.ingest_recording(
+                &event,
+                &rules,
+                &mut batch,
+                Some((&mut recorder, 1_800_000_000_000_000_000)),
+            );
+            if state == finance_collector::radar::flow::FrameState::Invalid {
+                recorder.invalidate(&event, &rules);
+            }
+        }
+        let rows = recorder.prints;
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].quote.as_ref().unwrap().quote_order, 5);
+        assert_eq!(
+            rows[1].quote.as_ref().map(|q| q.quote_order),
+            paired.then_some(2)
+        );
+        assert!(rows[2].quote.is_none());
+        assert_eq!(rows[3].quote.as_ref().unwrap().quote_order, 4);
+    }
+}

@@ -47,7 +47,7 @@ SECOND = 1_000_000_000
 
 
 class RevisionMismatch(ValueError):
-    """The staged bytes do not match the producer's committed receipt."""
+    """The staged bytes conflict with a receipt before any remote mutation."""
 
 
 @dataclass
@@ -316,20 +316,20 @@ class History:
                     "SELECT receipt FROM cache WHERE key=?", (key,)
                 ).fetchone()
             if prior and prior["receipt"] != signed:
-                raise ValueError("conflicting local history receipt")
+                raise RevisionMismatch("conflicting local history receipt")
             index_hash = digest(index)
 
-            def check_receipts():
+            def check_receipts(conflict=ValueError):
                 for volume in self.volumes:
                     if (
                         volume.exists(key + ".json")
                         and volume.checksum(key + ".json") != index_hash
                     ):
-                        raise ValueError("conflicting or damaged history archive")
+                        raise conflict("conflicting or damaged history archive")
 
             # Reject known conflicts before uploading any immutable body. Check
             # again before filling gaps in case another publisher ran meanwhile.
-            check_receipts()
+            check_receipts(RevisionMismatch)
             # An upload may succeed even when the producer's subsequent
             # ledger update fails. Charge before the first remote mutation,
             # after validation (empty and invalid sources consume no slot).

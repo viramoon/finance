@@ -21,7 +21,7 @@ from ..core.market_protocol import DecimalText, U64Text
 from .history_archive import History, PublicationBudget
 from .history_partitions import canonical, sessions
 from .history_storage import external
-from .ingest_archive import _frame, batch_keys, Lines
+from .ingest_archive import _frame, batch_keys, Lines, save_progress
 from .ingest_minutes import NY, OPTIONS, ledger, session_for
 from .ingest_universe import SYMBOL
 from typing import BinaryIO, cast
@@ -561,17 +561,27 @@ def archive_daily(
                     continue
                 d = date.fromisoformat(day)
                 parts = _daily_parts(history, alias, d, symbol, rows, field)
+                # Old layouts have several independent receipts for the same
+                # underlying. A failed upload can consume the entire batch.
+                # Each legacy group needs its own position across restarts.
+                if len(parts) > 1:
+                    queue = f"{series.identity}/{day}/{symbol}"
+                    prior = db.execute(
+                        "SELECT name FROM archive_progress WHERE series=?", (queue,)
+                    ).fetchone()
+                    if prior:
+                        parts.sort(key=lambda item: item[0].instrument <= prior[0])
             except _PARTITION_ERRORS:
                 result["errors"] += 1
                 continue
             for part, batch in parts:
                 if not budget.remaining or (stop is not None and stop.is_set()):
-                    return result
+                    break
                 if not release and batch[0][field + "_receipt"] is not None:
                     continue
-                # Old roots have independent immutable receipts. A bad copy
-                # must not starve another root sharing the same underlying.
                 try:
+                    if len(parts) > 1:
+                        save_progress(db, queue, day, part.instrument)
                     result["rows"] += _publish_daily(
                         db, history, part, day, batch, field, release, budget
                     )
@@ -579,4 +589,10 @@ def archive_daily(
                     result["released"] += int(release)
                 except _PARTITION_ERRORS:
                     result["errors"] += 1
+            if not budget.remaining:
+                # Several roots may have spent slots intended for later
+                # groups. Resume after the last group actually visited.
+                if (day, symbol) != tuple(items[-1]):
+                    save_progress(db, series.identity, day, symbol)
+                break
     return result

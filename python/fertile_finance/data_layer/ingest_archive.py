@@ -261,7 +261,7 @@ def _trades(db, series, symbol: str, day: date, expected: int):
         raise ValueError("incomplete option partition")
 
 
-def _aggregates(db, series, symbol: str, day: date, expected: int):
+def _aggregates(db, series, symbol: str, day: date, expected: int, *, legacy=False):
     """Per-contract, observed trades only. Never invent a zero-volume minute."""
     midnight = session_for(day).opens - 570 * MINUTE
     bucket = None
@@ -286,9 +286,19 @@ def _aggregates(db, series, symbol: str, day: date, expected: int):
                 ),
             )
 
+    # A signed sequence number is not a global clock across exchanges.
+    # Match the research projection for simultaneous prints. Retain the
+    # original sequence ordering for evidence predating stream positions.
+    position = (
+        ""
+        if legacy
+        else """
+        CAST(json_extract(payload,'$.stream_start_ns') AS INTEGER) NULLS LAST,
+        CAST(json_extract(payload,'$.trade_order') AS INTEGER) NULLS LAST,"""
+    )
     for row in db.execute(
-        """SELECT ms,contract,received_ns,payload FROM prints WHERE day=? AND symbol=?
-        ORDER BY ms,contract,seq,exchange,condition""",
+        f"""SELECT ms,contract,received_ns,payload FROM prints WHERE day=? AND symbol=?
+        ORDER BY ms,contract,{position}seq,exchange,condition""",
         (str(day), symbol),
     ):
         count += 1
@@ -319,6 +329,14 @@ def _aggregates(db, series, symbol: str, day: date, expected: int):
         yield from emit(bucket)
 
 
+def save_progress(db, queue: str, day: str, name: str):
+    with db:
+        db.execute(
+            "INSERT OR REPLACE INTO archive_progress VALUES(?,?,?)",
+            (queue, day, name),
+        )
+
+
 def batch_keys(db, series: Series, query: str, parameters, name: str, limit: int):
     """Rotate each staging queue even when its first partition stays invalid.
 
@@ -345,11 +363,7 @@ def batch_keys(db, series: Series, query: str, parameters, name: str, limit: int
             ).fetchall()
         )
     if keys:
-        with db:
-            db.execute(
-                "INSERT OR REPLACE INTO archive_progress VALUES(?,?,?)",
-                (series.identity, *keys[-1]),
-            )
+        save_progress(db, series.identity, *keys[-1])
     return keys
 
 
@@ -378,15 +392,37 @@ def _minute_dependency(history, alias, license_id, instrument, day, marker):
     return None
 
 
-def _restore_minutes(history, db, part, row, budget):
+def _publish_minutes(history, db, part, row, budget):
     marker = row["minute_archive"]
-    frames = _aggregates(
-        db, part.series, part.instrument, part.session.day, row["trades"]
-    )
-    restored = history.publish(
-        part, cast(BinaryIO, Lines(frames)), expected_marker=marker, budget=budget
-    )
-    history.verify_copies(part, marker)
+
+    def write(*, legacy):
+        frames = _aggregates(
+            db,
+            part.series,
+            part.instrument,
+            part.session.day,
+            row["trades"],
+            legacy=legacy,
+        )
+        return history.publish(
+            part, cast(BinaryIO, Lines(frames)), expected_marker=marker, budget=budget
+        )
+
+    try:
+        return write(legacy=False)
+    except RevisionMismatch:
+        # Earlier producers always used sequence order. Only reproduce those
+        # bytes when bound to the exact prior digest, including a crash after
+        # publication but before the staging marker was recorded.
+        if marker is None:
+            with history.lease(part) as (_, prior):
+                marker = f"{prior.key}:{prior.sha256}"
+        return write(legacy=True)
+
+
+def _restore_minutes(history, db, part, row, budget):
+    restored = _publish_minutes(history, db, part, row, budget)
+    history.verify_copies(part, row["minute_archive"])
     return restored.rows
 
 
@@ -502,9 +538,8 @@ def publish(
                     if trades and require_minutes and row["minute_archive"] is None:
                         can_release = False
                     instrument = symbol
-                    frames = (_trades if trades else _aggregates)(
-                        db, series, symbol, day, row["trades"]
-                    )
+                    if trades:
+                        frames = _trades(db, series, symbol, day, row["trades"])
                 (part,) = history.window(alias, instrument, day, day)
                 if (
                     bars
@@ -518,22 +553,28 @@ def publish(
                     part.key + ":"
                 ):
                     raise ValueError("different history version")
-                try:
-                    receipt = history.publish(
-                        part,
-                        cast(BinaryIO, Lines(frames)),
-                        expected_marker=row[marker],
-                        budget=minute_budget if series.channel == "option.1m" else None,
-                    )
-                except RevisionMismatch:
-                    # Re-create old producer bytes even on empty replacement
-                    # storage, but only under the exact existing marker.
-                    if not bars or row[marker] is None:
-                        raise
-                    legacy = _bars(row, series, instrument, imported_ns, legacy=True)
-                    receipt = history.publish(
-                        part, cast(BinaryIO, Lines(legacy)), expected_marker=row[marker]
-                    )
+                if not bars and not trades:
+                    receipt = _publish_minutes(history, db, part, row, minute_budget)
+                else:
+                    try:
+                        receipt = history.publish(
+                            part,
+                            cast(BinaryIO, Lines(frames)),
+                            expected_marker=row[marker],
+                        )
+                    except RevisionMismatch:
+                        # Re-create old producer bytes even on empty replacement
+                        # storage, but only under the exact existing marker.
+                        if not bars or row[marker] is None:
+                            raise
+                        legacy = _bars(
+                            row, series, instrument, imported_ns, legacy=True
+                        )
+                        receipt = history.publish(
+                            part,
+                            cast(BinaryIO, Lines(legacy)),
+                            expected_marker=row[marker],
+                        )
                 mark = f"{receipt.key}:{receipt.sha256}"
                 if row[marker] is not None and row[marker] != mark:
                     raise ValueError("refusing to release a different archive revision")

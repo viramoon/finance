@@ -678,6 +678,62 @@ class IngestRecoveryTests(unittest.TestCase):
             path.write_bytes(index)
             self.assertEqual(self.archive(name)["released"], 1)
 
+    def test_bad_legacy_payload_charged_once_then_the_other_root_gets_a_turn(self):
+        from fertile_finance.data_layer.history_storage import Mounted
+
+        days = self.seed_individual_roots(1)
+        f = self.f
+        for name in ("chain", "oi"):
+            (part,) = f.history.window(name, "SPX", DAY, DAY)
+            with f.history.lease(part) as (_, receipt):
+                path = Mounted(f.a).path(receipt.object)
+            good = path.read_bytes()
+            path.write_bytes(b"broken")
+            first = self.archive(name)
+            self.assertEqual((first["errors"], first["released"]), (1, 0))
+            second = self.archive(name)
+            self.assertEqual((second["errors"], second["released"]), (0, 1))
+            with days._store(f.base) as (db, _):
+                self.assertEqual(
+                    [
+                        r[0]
+                        for r in db.execute(
+                            f"SELECT root FROM snapshots WHERE {name} IS NOT NULL"
+                        )
+                    ],
+                    ["SPX"],
+                )
+            path.write_bytes(good)
+            self.assertEqual(self.archive(name)["released"], 1)
+            f.history.trim(all_cold=True)
+            self.assertEqual(len(list(f.history.read(name, "SPXW", DAY, DAY))), 1)
+
+    def test_two_failing_legacy_roots_cannot_skip_the_next_underlying(self):
+        from fertile_finance.data_layer.history_storage import Mounted
+        import zlib
+
+        days = self.seed_individual_roots(2)
+        f = self.f
+        with days._store(f.base) as (db, _), db:
+            # The original producer did not have a group cursor.
+            db.execute("DELETE FROM archive_progress")
+            row = db.execute("SELECT * FROM snapshots WHERE root='SPX'").fetchone()
+            body = zlib.decompress(row["chain"]).replace(b"SPX:", b"ZZZ:")
+            db.execute(
+                """INSERT INTO snapshots(day,root,chain,chain_count,chain_ns,state)
+                   VALUES(?, 'ZZZ', ?, 1, ?, 'pending')""",
+                (row["day"], zlib.compress(body), row["chain_ns"]),
+            )
+        for root in ("SPX", "SPXW"):
+            (part,) = f.history.window("chain", root, DAY, DAY)
+            with f.history.lease(part) as (_, receipt):
+                Mounted(f.a).path(receipt.object).write_bytes(b"broken")
+        first = days.archive_daily(f.base, f.history, "chain", limit=2, release=True)
+        self.assertEqual((first["errors"], first["released"]), (2, 0))
+        second = days.archive_daily(f.base, f.history, "chain", limit=2, release=True)
+        self.assertEqual((second["errors"], second["released"]), (1, 1))
+        self.assertEqual(len(list(f.history.read("chain", "ZZZ", DAY, DAY))), 1)
+
     def replacement(self):
         f = self.f
         mounts = (f.root / "new-primary", f.root / "new-backup")
@@ -751,6 +807,164 @@ class IngestRecoveryTests(unittest.TestCase):
             list(new.read("seed", "TEST.B.NYSE", DAY, DAY)),
             list(f.history.read("seed", "TEST.B.NYSE", DAY, DAY)),
         )
+
+    def simultaneous_prints(self):
+        f = self.f
+        f.tape()
+        with ledger(f.base, OPTIONS, write=True) as db, db:
+            db.execute(
+                """UPDATE prints SET payload=json_set(payload,
+                   '$.price','1.10','$.stream_start_ns',received_ns-10,
+                   '$.trade_order',2,'$.quote.quote_order',1) WHERE seq=1"""
+            )
+            db.execute(
+                """INSERT INTO prints SELECT day,symbol,ms,contract,-19,4,condition,received_ns,
+                json_set(payload,'$.sequence',-19,'$.exchange',4,'$.price','1.20','$.trade_order',3)
+                FROM prints WHERE seq=1"""
+            )
+            db.execute("UPDATE tape_series SET trades=4")
+
+    def test_same_ms_cross_exchange_minute_uses_stream_order_and_preserves_raw_keys(
+        self,
+    ):
+        self.simultaneous_prints()
+        f = self.f
+        self.assertEqual(self.archive("options", "prints")["released"], 1)
+        bars = [
+            json.loads(raw)["payload"]
+            for raw in f.history.read("options", "SYN", DAY, DAY)
+        ]
+        self.assertEqual(
+            (bars[0]["open"], bars[0]["close"], bars[0]["volume"]),
+            ("1.10", "1.20", "6"),
+        )
+        tape = [
+            json.loads(raw)["payload"]
+            for raw in f.history.read("prints", "SYN", DAY, DAY)
+        ]
+        self.assertEqual(
+            [(p["sequence"], p["trade_order"]) for p in tape[:2]], [(-19, 3), (1, 2)]
+        )
+
+    def test_sequence_order_minute_restores_exact_signed_bytes_after_a_lost_marker(
+        self,
+    ):
+        from fertile_finance.data_layer.ingest_archive import _aggregates
+
+        self.simultaneous_prints()
+        f = self.f
+        (part,) = f.history.window("options", "SYN", DAY, DAY)
+        with ledger(f.base, OPTIONS) as db:
+            body = b"".join(_aggregates(db, part.series, "SYN", DAY, 4, legacy=True))
+        expected = f.history.publish(part, BytesIO(body))
+        self.assertEqual(json.loads(body.splitlines()[0])["payload"]["open"], "1.20")
+        f.history.trim(all_cold=True)
+        self.assertEqual(publish(f.base, f.history, "options")["partitions"], 1)
+        with ledger(f.base, OPTIONS) as db:
+            self.assertEqual(
+                db.execute("SELECT minute_archive FROM tape_series").fetchone()[0],
+                f"{part.key}:{expected.sha256}",
+            )
+        new, _ = self.replacement()
+        self.assertEqual(self.archive("options", "prints")["released"], 1)
+        new.trim(all_cold=True)
+        with new.lease(part) as (_, restored):
+            self.assertEqual(expected, restored)
+
+    def test_projection_sees_atomic_release_and_can_restore_unread_revisions(self):
+        from fertile_finance.data_layer.option_history import collect
+        from fertile_finance.data_layer.option_history.restore import restore
+        from fertile_finance.data_layer.option_history.store import Settings, research
+
+        f = self.f
+        f.tape()
+        cfg = Settings("thetadata-approved", ("SYN",))
+        pages = collect._pages
+
+        def release(*args):
+            self.assertEqual(
+                publish(f.base, f.history, "prints", release=True)["released"], 1
+            )
+            return pages(*args)
+
+        with research(f.base, cfg, write=True) as db:
+            with patch.object(collect, "_pages", release):
+                self.assertEqual(collect.read_live(db, cfg, f.base, DAY, "SYN"), 0)
+            self.assertEqual(
+                db.execute("SELECT released FROM source_days").fetchone()[0], 1
+            )
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM revisions").fetchone()[0], 0
+            )
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM pairs").fetchone()[0], 0)
+            f.history.trim(all_cold=True)
+            restore(db, cfg, f.base, f.history, "prints", DAY, "SYN", Event())
+            self.assertGreater(
+                db.execute("SELECT COUNT(*) FROM pairs").fetchone()[0], 0
+            )
+            self.assertEqual(collect.read_live(db, cfg, f.base, DAY, "SYN"), 0)
+
+    def test_projection_keeps_one_wal_snapshot_when_release_splits_two_pages(self):
+        from fertile_finance.data_layer.option_history import collect
+        from fertile_finance.data_layer.option_history.store import Settings, research
+
+        f = self.f
+        f.tape()
+        with ledger(f.base, OPTIONS, write=True) as tape, tape:
+            tape.execute("PRAGMA journal_mode=WAL")
+            tape.executemany(
+                """INSERT INTO prints SELECT day,symbol,ms,contract,?,exchange,condition,received_ns,
+                json_set(payload,'$.sequence',?) FROM prints WHERE seq=1""",
+                [(n, n) for n in range(4, 2052)],
+            )
+            tape.execute("UPDATE tape_series SET trades=trades+2048")
+        cfg = Settings("thetadata-approved", ("SYN",))
+        pages = collect._pages
+
+        def release(*args):
+            for index, row in enumerate(pages(*args), 1):
+                yield row
+                if index == 2048:
+                    self.assertEqual(
+                        publish(f.base, f.history, "prints", release=True)["released"],
+                        1,
+                    )
+
+        with research(f.base, cfg, write=True) as db:
+            with patch.object(collect, "_pages", release):
+                # Two original trades are in the regular session.
+                self.assertEqual(collect.read_live(db, cfg, f.base, DAY, "SYN"), 2050)
+            self.assertEqual(
+                db.execute("SELECT released FROM source_days").fetchone()[0], 1
+            )
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM pairs").fetchone()[0], 2050
+            )
+
+    def test_unmarked_tape_loss_during_projection_still_refuses_the_span(self):
+        from fertile_finance.data_layer.option_history import collect
+        from fertile_finance.data_layer.option_history.store import Settings, research
+
+        f = self.f
+        f.tape()
+        cfg = Settings("thetadata-approved", ("SYN",))
+        pages = collect._pages
+
+        def lose(*args):
+            with ledger(f.base, OPTIONS, write=True) as db, db:
+                db.execute("DELETE FROM prints")
+            return pages(*args)
+
+        with research(f.base, cfg, write=True) as db:
+            with patch.object(collect, "_pages", lose):
+                with self.assertRaisesRegex(ValueError, "tape changed"):
+                    collect.read_live(db, cfg, f.base, DAY, "SYN")
+            self.assertEqual(
+                db.execute("SELECT released FROM source_days").fetchone()[0], 0
+            )
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM revisions").fetchone()[0], 0
+            )
 
     def test_empty_replacement_stores_rebuild_the_exact_selected_minute_version(self):
         f = self.f
