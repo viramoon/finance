@@ -513,4 +513,8 @@ PY
 
 ## 市场雷达验收
 
+启用[长期采集](docs/integrations/market-ingest.md)前，复核私有名录、一次性交接日期、许可和空间。用 `finance-api check-market-radar` 只读检查。启用后执行 `scripts/finance-ingest --data-root "$FERTILE_DATA_ROOT" status`，核对最近完成量、已闭合分钟缺口、拒权、期权中断与未配对统计。隔夜检查上一交易日，必要时传 `--start` 和 `--end`。采集进程、可选的日快照和归档进程分别检查。
+
+若遇持续限速、断线或磁盘不足，先保留原账本和覆盖证据，核实授权、Gateway 或 Terminal 状态和可用容量。不可删除不完整或未完成双副本校验的采集数据。正常停止后移除 `ib.full_market`、`theta.capture_trades` 及对应的独立进程即可停用。回退旧版本前也须移除新配置项。
+
 默认关闭。按[市场雷达](docs/integrations/market-radar.md)先只启用已授权的本地历史，再分别核对 Theta 到期目录和全市场流、IBKR 专用只读连接。先看各源状态和有效额度，再比对已选、实际订阅、新鲜行情与指标就绪。复盘时检查完整、部分和未知标的数。停用前停止该实例，移除 `api.market_radar` 后重启，确认两个雷达接口恢复 503。

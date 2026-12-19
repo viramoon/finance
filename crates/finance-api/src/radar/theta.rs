@@ -1,5 +1,6 @@
-//! One local Theta Terminal connection. Only selected metrics cross the
-//! bounded channel to the projection worker; raw trades are never journaled.
+//! A single local Theta Terminal connection. The optional full tape writer
+//! drains independently from the short-lived alert projection.
+use super::tape::{Channel, Edge, Store};
 use super::{
     Config,
     model::*,
@@ -127,7 +128,31 @@ pub(super) async fn stream(
     cfg: Arc<Config>,
     tx: Sender,
     zero: watch::Receiver<Arc<Expiring>>,
+    stop: watch::Receiver<bool>,
+) {
+    listen(cfg, tx, zero, stop, None).await
+}
+pub(super) async fn record(
+    cfg: Arc<Config>,
+    tx: Sender,
+    zero: watch::Receiver<Arc<Expiring>>,
+    stop: watch::Receiver<bool>,
+    store: Store,
+) {
+    let (channel, writer) = Channel::start(store);
+    listen(cfg, tx.clone(), zero, stop, Some(channel)).await;
+    if !matches!(writer.await, Ok(Ok(()))) {
+        let _ = tx.send(Event::Theta(FeedState::Offline)).await;
+        eprintln!("Option capture stopped: private tape unavailable");
+    }
+}
+
+async fn listen(
+    cfg: Arc<Config>,
+    tx: Sender,
+    zero: watch::Receiver<Arc<Expiring>>,
     mut stop: watch::Receiver<bool>,
+    mut recording: Option<Channel>,
 ) {
     let options = cfg.theta.as_ref().unwrap();
     let url = format!("ws://127.0.0.1:{}/v1/events", options.stream_port);
@@ -180,9 +205,14 @@ pub(super) async fn stream(
                 _=stop.changed()=>{stopping=true;break}
                 _=clock.tick()=>{
                     if last.elapsed()>Duration::from_secs(10){break}
+                    if subscribed && let Some(r)=&mut recording && !r.send(day,Edge::Batch).await{return}
                     if subscribed && !flush(&tx,day,&mut batch).await{return}
                     now=Clock::at(Utc::now(),&cfg);
-                    if day!=now.day{day=now.day;next_session=super::session::next(day,&cfg);}
+                    if day!=now.day{
+                        if subscribed && let Some(r)=&mut recording
+                            && (!r.send(day,Edge::Midnight).await||!r.send(now.day,Edge::Connected).await){return}
+                        day=now.day;next_session=super::session::next(day,&cfg);
+                    }
                     exp=zero.borrow().clone();
                 }
                 message=socket.next()=>{
@@ -191,7 +221,19 @@ pub(super) async fn stream(
                     if !(message.is_text()||message.is_binary()){continue}
                     let rules=FlowRules{day,now_ms:now.ms,threshold,multipliers:&options.multipliers,zero:&exp,next_session};
                     let bytes=message.into_data();
-                    let state=if subscribed {tape.ingest(&bytes,&rules,&mut batch)}else{Tape::handshake(&bytes)};
+                    let rejected=recording.as_ref().map_or(0,|r|r.recorder.rejected);
+                    let state=if subscribed {
+                        let sink=recording.as_mut().map(|r|(&mut r.recorder,Utc::now().timestamp_nanos_opt().expect("current time")));
+                        tape.ingest_recording(&bytes,&rules,&mut batch,sink)
+                    }else{Tape::handshake(&bytes)};
+                    if subscribed && let Some(r)=&mut recording{
+                        if state==FrameState::Invalid{
+                            // The recorder and alert projection can reject the same frame.
+                            r.recorder.rejected=rejected+1;
+                            r.recorder.reset_quotes();
+                        }
+                        if r.recorder.prints.len()>=1024 && !r.send(day,Edge::Batch).await{return}
+                    }
                     match state{
                         FrameState::Disconnected if !subscribed=>continue,
                         FrameState::Disconnected=>break,
@@ -199,6 +241,7 @@ pub(super) async fn stream(
                         FrameState::Subscribed(n) if n==id && !subscribed=>{
                             subscribed=true;
                             attempts=0;
+                            if let Some(r)=&mut recording && !r.send(day,Edge::Connected).await{return}
                             if tx.send(Event::Theta(FeedState::Connected)).await.is_err(){return}
                         }
                         FrameState::Invalid=>continue,
@@ -211,6 +254,20 @@ pub(super) async fn stream(
             }
         }
         if subscribed {
+            if let Some(r) = &mut recording
+                && !r
+                    .send(
+                        day,
+                        if stopping {
+                            Edge::Stopped
+                        } else {
+                            Edge::Interrupted
+                        },
+                    )
+                    .await
+            {
+                return;
+            }
             let _ = flush(&tx, day, &mut batch).await;
         }
         let _ = tx.send(Event::Theta(status)).await;

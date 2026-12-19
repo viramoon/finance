@@ -8,6 +8,8 @@ use serde_json::value::RawValue;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use utoipa::ToSchema;
 
+pub mod capture;
+
 const HISTORY: usize = 100_000;
 const MAX_WINDOWS: usize = 100_000;
 
@@ -102,6 +104,12 @@ struct Contract<'a> {
 struct Quote<'a> {
     date: u32,
     ms_of_day: u32,
+    bid_size: Option<u64>,
+    ask_size: Option<u64>,
+    bid_exchange: Option<i32>,
+    ask_exchange: Option<i32>,
+    bid_condition: Option<i32>,
+    ask_condition: Option<i32>,
     #[serde(borrow)]
     bid: &'a RawValue,
     #[serde(borrow)]
@@ -259,13 +267,24 @@ impl Tape {
         self.windows.clear();
     }
     pub fn ingest(&mut self, line: &[u8], rules: &FlowRules<'_>, out: &mut Batch) -> FrameState {
+        self.ingest_recording(line, rules, out, None)
+    }
+    pub fn ingest_recording(
+        &mut self,
+        line: &[u8],
+        rules: &FlowRules<'_>,
+        out: &mut Batch,
+        recording: Option<(&mut capture::Recorder, i64)>,
+    ) -> FrameState {
         if self.session != Some(rules.day) {
             *self = Self {
                 session: Some(rules.day),
                 ..Default::default()
             };
         }
-        let state = self.parse(line, rules, out).unwrap_or(FrameState::Invalid);
+        let state = self
+            .parse(line, rules, out, recording)
+            .unwrap_or(FrameState::Invalid);
         if state == FrameState::Invalid {
             out.invalid += 1
         }
@@ -274,7 +293,13 @@ impl Tape {
         }
         state
     }
-    fn parse(&mut self, line: &[u8], rules: &FlowRules<'_>, out: &mut Batch) -> Option<FrameState> {
+    fn parse(
+        &mut self,
+        line: &[u8],
+        rules: &FlowRules<'_>,
+        out: &mut Batch,
+        recording: Option<(&mut capture::Recorder, i64)>,
+    ) -> Option<FrameState> {
         let f: Frame = serde_json::from_slice(line).ok()?;
         if let Some(state) = control(&f.header) {
             if matches!(state, FrameState::Refused | FrameState::Disconnected) {
@@ -299,6 +324,15 @@ impl Tape {
             strike: c.strike,
             call: c.right == "C",
         };
+        // Record before the radar's latency, notional, multiplier and anomaly
+        // filters. A correction remains evidence, never an executable signal.
+        if let Some((recorder, received_ns)) = recording {
+            if f.header.r#type == "QUOTE" {
+                recorder.quote(&key, f.quote.as_ref()?, rules);
+            } else {
+                recorder.trade(&key, f.trade.as_ref()?, rules, received_ns);
+            }
+        }
         if f.header.r#type == "QUOTE" {
             let q = f.quote?;
             let ms = q.ms_of_day;

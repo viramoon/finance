@@ -62,6 +62,14 @@ pub(super) fn close(day: NaiveDate, cfg: &Config) -> u16 {
     }
     let (m, d, w) = (day.month(), day.day(), day.weekday());
     let mon = w == Weekday::Mon;
+    // Exceptional XNYS closures since the first supported handoff. Overrides
+    // above also let operators handle an unscheduled future closure.
+    if matches!(
+        (day.year(), m, d),
+        (2007, 1, 2) | (2012, 10, 29 | 30) | (2018, 12, 5) | (2025, 1, 9)
+    ) {
+        return 0;
+    }
     if matches!(w, Weekday::Sat | Weekday::Sun)
         || observed(day, 1, 1)
         || (mon && matches!(m, 1 | 2) && (15..=21).contains(&d))

@@ -2,7 +2,7 @@
 
 from bisect import bisect_right
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, time, timedelta
 from functools import lru_cache
 import hashlib
 from io import FileIO
@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import re
 from typing import BinaryIO, Iterator
+from zoneinfo import ZoneInfo
 
 import exchange_calendars
 import pyarrow as pa
@@ -256,10 +257,34 @@ def _option(raw: bytes, part: Partition) -> tuple[int, int]:
         "option.chain": ("strike",),
         "option.oi": ("open_interest",),
     }[series.channel]
+    if (
+        series.channel == "option.trade_quote"
+        and payload.get("quote_status") == "missing"
+    ):
+        if any(
+            k not in payload or payload[k] is not None
+            for k in ("bid", "ask", "bid_size", "ask_size", "quote_ts")
+        ):
+            raise ValueError("missing book must not contain inferred prices")
+        fields = ("price", "size")
+    elif (
+        series.channel == "option.trade_quote"
+        and payload.get("quote_status") == "incomplete"
+    ):
+        if "bid_size" not in payload or "ask_size" not in payload:
+            raise ValueError("incomplete book must mark absent sizes")
+        fields = tuple(
+            k for k in fields if not k.endswith("_size") or payload[k] is not None
+        )
     if not all(k in payload and DecimalText(payload[k]).decimal >= 0 for k in fields):
         raise ValueError("invalid option history values")
-    if series.channel == "option.trade_quote" and (
-        "quote_ts" not in payload or U64Text(payload["quote_ts"]).integer > timestamp
+    if (
+        series.channel == "option.trade_quote"
+        and payload.get("quote_status") != "missing"
+        and (
+            "quote_ts" not in payload
+            or U64Text(payload["quote_ts"]).integer > timestamp
+        )
     ):
         raise ValueError("trade requires a contemporaneous or earlier quote")
     return timestamp, available
@@ -274,7 +299,17 @@ def pack(
         raise ValueError("cannot archive an open session")
     step = MINUTE if series.channel == "bars.1m" else session.closes - session.opens
     previous = None
-    last = session.opens
+    last, end = session.opens, session.closes
+    if series.channel in ("option.trade_quote", "option.1m", "option.oi"):
+        # OPRA includes post-16:00 ETF/index prints and pre-open OI reports.
+        # Use the local trading date, including its actual UTC offset.
+        zone = ZoneInfo("America/New_York")
+        epoch = datetime(1970, 1, 1, tzinfo=ZoneInfo("UTC"))
+        begin = datetime.combine(session.day, time.min, zone)
+        last = (begin - epoch) // timedelta(seconds=1) * 1_000_000_000
+        end = (begin + timedelta(days=1) - epoch) // timedelta(
+            seconds=1
+        ) * 1_000_000_000 - 1
     latest = count = size = 0
     batch = []
     with pq.ParquetWriter(output, SCHEMA, compression="zstd") as writer:
@@ -303,10 +338,7 @@ def pack(
                 available = unix_nanos(event.first_available_ts.integer)
             else:
                 timestamp, available = _option(raw, part)
-            if (
-                not last <= timestamp <= session.closes
-                or not timestamp <= available <= now
-            ):
+            if not last <= timestamp <= end or not timestamp <= available <= now:
                 raise ValueError("unordered, out-of-session or unavailable history")
             last = timestamp
             latest = max(latest, available)

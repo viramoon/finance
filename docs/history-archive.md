@@ -67,6 +67,10 @@
 
 ## 发布与预取
 
+已开启[美股分钟补录和期权长期采集](integrations/market-ingest.md)时，用 `scripts/finance-ingest` 直接从私有账本发布。Databento 原始种子用 `raw_unadjusted`，IBKR 的 `TRADES` 用 `split_adjusted`。跨交接日使用 `read_sessions` 逐日读取带来源和口径的分区。
+
+期权逐笔的 `quote_status=missing` 要求报价、数量和 `quote_ts` 均显式留空，`incomplete` 表示缺少报价规模，保留已知的买卖价和真实报价时刻。期权按纽约当日允许开盘前公布的 OI 和股票收盘后成交。保留迟到、更正和无盘口证据，不能将缺失报价用于推断方向。
+
 ```sh
 export FINANCE_PYTHON=/path/to/source-built/venv/bin/python
 cfg=/private/history.json

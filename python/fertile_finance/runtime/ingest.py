@@ -1,0 +1,236 @@
+"""Private US equity roster, one-time OHLCV seed, coverage and archive bridge."""
+
+import argparse
+import csv
+from datetime import date, datetime
+import http.client
+import json
+from pathlib import Path
+import signal
+import sqlite3
+import sys
+from threading import Event
+
+from ..data_layer.history_archive import History
+from ..data_layer.ingest_archive import publish
+from ..data_layer.ingest_minutes import MINUTES, NY, initialize, ledger, radar_root
+from ..data_layer.ingest_snapshots import RequestError, archive_daily, latest, snapshot
+from ..data_layer.ingest_status import coverage, retry_blocked
+from ..data_layer.ingest_universe import refresh, roster
+
+
+def parser():
+    cli = argparse.ArgumentParser(prog="finance-ingest", description=__doc__)
+    cli.add_argument("--data-root", type=Path, required=True)
+    commands = cli.add_subparsers(dest="command", required=True)
+    for action in ("init", "roster"):
+        cmd = commands.add_parser(action)
+        cmd.add_argument("--universe", type=Path, help="approved listing CSV")
+        cmd.add_argument("--listed", type=Path, help="nasdaqlisted.txt")
+        cmd.add_argument("--other-listed", type=Path, help="otherlisted.txt")
+        cmd.add_argument(
+            "--approved",
+            action="store_true",
+            required=True,
+            help="confirmed local recording, derivation and reference rights",
+        )
+        if action == "init":
+            cmd.add_argument("--through", type=date.fromisoformat, required=True)
+            cmd.add_argument("--ib-license", required=True)
+            cmd.add_argument("--databento-license")
+            cmd.add_argument(
+                "--input",
+                nargs="+",
+                type=Path,
+                default=[],
+                help="local OHLCV-1m CSV, CSV.gz or CSV.zst exports",
+            )
+            cmd.add_argument("--price-format", choices=("decimal", "fixed-1e9"))
+            cmd.add_argument("--skip-unlisted", action="store_true")
+            cmd.add_argument("--no-seed", action="store_true")
+        else:
+            cmd.add_argument("--as-of", type=date.fromisoformat, required=True)
+            cmd.add_argument("--accept-shrink", action="store_true")
+    cmd = commands.add_parser(
+        "snapshots",
+        help="collect daily quoted contracts and published open interest from the local Theta Terminal",
+    )
+    cmd.add_argument("--http-port", type=int, default=25503)
+    cmd.add_argument("--interval-ms", type=int, default=500)
+    cmd.add_argument("--limit", type=int, default=1000)
+    when = cmd.add_mutually_exclusive_group()
+    when.add_argument("--day", type=date.fromisoformat)
+    when.add_argument("--follow", action="store_true")
+    cmd = commands.add_parser("retry-blocked")
+    cmd.add_argument("--day", type=date.fromisoformat, required=True)
+    cmd.add_argument(
+        "--reason", choices=("contract", "not_entitled", "invalid"), required=True
+    )
+    for action in ("status", "archive"):
+        cmd = commands.add_parser(action)
+        cmd.add_argument("--start", type=date.fromisoformat)
+        cmd.add_argument("--end", type=date.fromisoformat)
+        if action == "status":
+            cmd.add_argument(
+                "--symbol", help="include one equity listing's per-session progress"
+            )
+        if action == "archive":
+            cmd.add_argument("--config", type=Path, required=True)
+            cmd.add_argument("--series", nargs="+", required=True)
+            cmd.add_argument("--limit", type=int, default=100)
+            cmd.add_argument("--release", action="store_true")
+            cmd.add_argument(
+                "--follow",
+                action="store_true",
+                help="drain closed partitions until SIGTERM",
+            )
+    return cli
+
+
+def _archive(root: Path, args, stop: Event):
+    history = History(args.config)
+    names = sorted(
+        set(args.series),
+        key=lambda n: (history.series[n].channel == "option.trade_quote", n),
+    )
+    minutes = any(history.series[n].channel == "option.1m" for n in names)
+    report = {"partitions": 0, "released": 0, "rows": 0, "errors": 0}
+    for name in names:
+        channel = history.series[name].channel
+        try:
+            if channel in ("option.chain", "option.oi"):
+                detail = archive_daily(
+                    root,
+                    history,
+                    name,
+                    limit=args.limit,
+                    start=args.start,
+                    end=args.end,
+                    release=args.release,
+                )
+            else:
+                detail = publish(
+                    root,
+                    history,
+                    name,
+                    limit=args.limit,
+                    start=args.start,
+                    end=args.end,
+                    release=args.release and channel != "option.1m",
+                    require_minutes=minutes,
+                )
+        except FileNotFoundError:
+            if not args.follow:
+                raise
+            # The live recorder or daily worker may not have started yet.
+            report["errors"] += 1
+            continue
+        for k in report:
+            report[k] += detail[k]
+        if stop.is_set():
+            break
+    return report
+
+
+def run(args):
+    root = radar_root(args.data_root, create=args.command == "init")
+    if args.command in ("init", "roster"):
+        rows, digest, stats = roster(args.universe, args.listed, args.other_listed)
+        if args.command == "init":
+            return {
+                **stats,
+                **initialize(
+                    root,
+                    rows,
+                    digest,
+                    args.through,
+                    args.ib_license,
+                    files=args.input,
+                    seed_license=args.databento_license,
+                    price_format=args.price_format,
+                    no_seed=args.no_seed,
+                    skip_unlisted=args.skip_unlisted,
+                ),
+            }
+        with ledger(root, MINUTES, write=True) as db:
+            return {
+                **stats,
+                **refresh(
+                    db, rows, digest, args.as_of, accept_shrink=args.accept_shrink
+                ),
+            }
+    if args.command == "retry-blocked":
+        return retry_blocked(root, args.day, args.reason)
+    if args.command == "status":
+        end = args.end or datetime.now(NY).date()
+        return coverage(root, args.start or end, end, symbol=args.symbol)
+    if args.command in ("archive", "snapshots"):
+        stop = Event()
+        if args.follow:
+            for signum in (signal.SIGINT, signal.SIGTERM):
+                signal.signal(signum, lambda *_: stop.set())
+        while True:
+            if args.command == "snapshots":
+                try:
+                    day = args.day or latest(root)
+                    report = {
+                        "day": str(day),
+                        **snapshot(
+                            root,
+                            args.http_port,
+                            day,
+                            limit=args.limit,
+                            interval_ms=args.interval_ms,
+                            stop=stop,
+                            backlog=args.follow,
+                        ),
+                    }
+                    delay = (
+                        600
+                        if report["errors"]
+                        else 1
+                        if report["due"] or (args.follow and latest(root) > day)
+                        else 60
+                    )
+                except (OSError, http.client.HTTPException, RequestError) as exc:
+                    if not args.follow:
+                        raise
+                    report = {"errors": 1, "type": type(exc).__name__}
+                    delay = 600
+            else:
+                report = _archive(root, args, stop)
+                delay = 60 if report["errors"] or not report["partitions"] else 1
+            if not args.follow or stop.is_set():
+                return report
+            print(json.dumps(report), flush=True)
+            if stop.wait(delay):
+                return report
+    raise ValueError("unknown command")
+
+
+def main() -> int:
+    args = parser().parse_args()
+    try:
+        result = run(args)
+    except (
+        ValueError,
+        TypeError,
+        KeyError,
+        OverflowError,
+        sqlite3.Error,
+        RuntimeError,
+        OSError,
+        http.client.HTTPException,
+        csv.Error,
+    ) as exc:
+        print(
+            f"finance-ingest: {args.command} failed ({type(exc).__name__})",
+            file=sys.stderr,
+        )
+        return 1
+    print(json.dumps(result, sort_keys=True))
+    return 2 if result.get("errors") else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

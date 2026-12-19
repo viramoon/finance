@@ -1,0 +1,9 @@
+#!/bin/sh
+# Fixed local clocks, synthetic contracts, and generated prices only.
+set -eu
+root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
+exec git -C "$root" archive --format=tar HEAD -- \
+    crates/finance-api/src/radar/minute_sync/tests.rs \
+    crates/finance-api/src/radar/tape/tests.rs \
+    docs/integrations/market-ingest.md \
+    tests/test_market_ingest.py

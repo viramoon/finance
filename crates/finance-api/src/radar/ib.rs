@@ -1,6 +1,7 @@
 //! Dedicated verified, read-only IB session. The admission plan is a target,
 //! never evidence of connectivity, entitlements, or an active line.
 mod scans;
+use super::minute_sync::{self, Command, Identity, Job, Queue};
 use super::{Config, model::*, session::Clock};
 use chrono::{DateTime, NaiveDate, Timelike, Utc};
 use finance_collector::radar::{bars::Bar, positive_price};
@@ -177,7 +178,75 @@ async fn history(market: &PaperMarket, target: &RadarContract, now: Clock) -> Re
     }
     Ok(out)
 }
-type Page = (String, bool, Result<Minutes>);
+type Page = (String, bool, Option<Identity>, Result<Minutes>);
+type Fetch = (Job, Result<minute_sync::Page>);
+
+/// Contract lookups have variable latency. Pace the actual historical calls
+/// as well as dispatch, without sleeping under a lock in front of live work.
+#[derive(Clone)]
+struct Gate(Arc<tokio::sync::Mutex<(Instant, Instant)>>);
+impl Gate {
+    fn new() -> Self {
+        Self(Arc::new(tokio::sync::Mutex::new((
+            Instant::now(),
+            Instant::now(),
+        ))))
+    }
+    async fn wait(&self, background: Option<Duration>) {
+        loop {
+            let mut times = self.0.lock().await;
+            let at = if background.is_some() {
+                times.0.max(times.1)
+            } else {
+                times.0
+            };
+            let now = Instant::now();
+            if at <= now {
+                times.0 = now + Duration::from_millis(400);
+                if let Some(period) = background {
+                    times.1 = now + period
+                }
+                return;
+            }
+            drop(times);
+            tokio::time::sleep_until(at).await;
+        }
+    }
+    async fn pause(&self) {
+        self.0.lock().await.0 = Instant::now() + Duration::from_secs(60);
+    }
+}
+
+fn spare(monitor: bool, confirming: bool, live: usize, background: usize, limit: usize) -> bool {
+    !confirming && live + background < 3 && background < limit.min(if monitor { 2 } else { 3 })
+}
+
+async fn fetch(peer: Arc<PaperMarket>, job: Job, gate: Gate, period: Duration) -> Fetch {
+    let result = async {
+        let target = peer.radar_contract(&job.symbol, Some(&job.venue)).await?;
+        let identity = Identity::confirmed(&target).ok_or(MarketError::UnconfirmedContract)?;
+        if !identity.matches(&job.venue, job.con_id) {
+            return Err(MarketError::UnconfirmedContract);
+        }
+        gate.wait(Some(period)).await;
+        if peer
+            .pacing_notices()
+            .borrow()
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+        {
+            return Err(MarketError::Pacing);
+        }
+        let minutes = history(&peer, &target, job.clock).await?;
+        Ok(minute_sync::Page {
+            day: job.day,
+            symbol: job.symbol.clone(),
+            identity,
+            minutes,
+        })
+    }
+    .await;
+    (job, result)
+}
 
 /// The daily cap counts distinct symbols, including failed attempts. A lost
 /// session or throttling leaves the name retryable after the cooldown.
@@ -244,6 +313,10 @@ impl Backfill {
         }
     }
 }
+struct HistoryLane {
+    queue: Option<Queue>,
+    gate: Gate,
+}
 async fn session(
     market: Arc<PaperMarket>,
     cfg: &Config,
@@ -251,11 +324,16 @@ async fn session(
     plans: &mut watch::Receiver<Targets>,
     stop: &mut watch::Receiver<bool>,
     attempted: &mut Backfill,
+    lane: &HistoryLane,
 ) -> Result<()> {
+    let queue = lane.queue.as_ref();
+    let gate = &lane.gate;
     let options = cfg.ib.as_ref().unwrap();
     let day = plans.borrow().day;
     let mut lines = BTreeMap::<String, Active>::new();
     let mut pages = JoinSet::<Page>::new();
+    let mut background = JoinSet::<Fetch>::new();
+    let mut pending: Option<oneshot::Receiver<Option<Job>>> = None;
     let mut scanning = JoinSet::new();
     let mut scanner_started = false;
     let (stop_scan, scan_stop) = watch::channel(false);
@@ -265,7 +343,7 @@ async fn session(
     let mut pace = interval(Duration::from_millis(200));
     let mut page_at = Instant::now();
     let mut resume = Instant::now();
-    let notices = market.pacing_notices();
+    let mut notices = market.pacing_notices();
     pace.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let outcome: Result<()> = async {
         loop{
@@ -277,7 +355,13 @@ async fn session(
                     done.map_err(|_|MarketError::Transport)??;
                 }
                 Some(done)=pages.join_next(),if !pages.is_empty()=>{
-                    let (symbol,backfill,result)=done.map_err(|_|MarketError::Transport)?;
+                    let (symbol,backfill,identity,result)=done.map_err(|_|MarketError::Transport)?;
+                    if let (Some(q),Some(identity),Ok(minutes))=(queue,identity,&result)
+                        && !minutes.is_empty(){
+                        // If the recorder is busy the durable job remains due.
+                        // The foreground feed never waits for a disk flush.
+                        let _=q.tx.try_send(Command::Observed(minute_sync::Page{day,symbol:symbol.clone(),identity,minutes:minutes.clone()}));
+                    }
                     if backfill{
                         attempted.received(&symbol,&result,super::session::close(day,cfg));
                     } else if result.is_err() {
@@ -288,15 +372,33 @@ async fn session(
                     }
                     if let Err(e)=&result{
                         if fatal(e)||matches!(e,MarketError::Disconnected){return result.map(|_|())}
-                        if matches!(e,MarketError::Pacing){page_at=Instant::now()+Duration::from_secs(60);}
+                        if matches!(e,MarketError::Pacing){
+                            gate.pause().await;
+                            if let Some(q)=queue{let _=q.tx.try_send(Command::Paced);}
+                            page_at=Instant::now()+Duration::from_secs(60);
+                        }
                     }
                     let _=tx.send(Event::Bars{day,symbol,backfill,bars:result.ok()}).await;
                     continue
                 }
+                Some(done)=background.join_next(),if !background.is_empty()=>{
+                    let (job,result)=done.map_err(|_|MarketError::Transport)?;
+                    let error=result.as_ref().err().copied();
+                    if matches!(error,Some(MarketError::Pacing)){
+                        gate.pause().await;
+                        page_at=Instant::now()+Duration::from_secs(60);
+                    }
+                    if let Some(q)=queue{let _=q.tx.send(Command::Finish(job,result)).await;}
+                    if let Some(e)=error && (fatal(&e)||matches!(e,MarketError::Disconnected)){
+                        return Err(e)
+                    }
+                }
                 _=pace.tick()=>{}
             }
             let plan=plans.borrow_and_update().clone();
-            if *stop.borrow()||tx.is_closed()||!plan.run||plan.day!=day{return Ok(())}
+            let idle=!plan.run && background.is_empty() && pending.is_none()
+                && !queue.is_some_and(|q|q.ready(60_000));
+            if *stop.borrow()||tx.is_closed()||idle||plan.day!=day{return Ok(())}
             if scanner_started && !plan.scan {
                 stop_scan.send_replace(true);
             }
@@ -313,10 +415,18 @@ async fn session(
                         let _=tx.send(Event::Limit(day,lines.len())).await;
                         resume=Instant::now()+Duration::from_secs(2);
                     }
-                    Release::Paced=>resume=Instant::now()+Duration::from_secs(60),
+                    Release::Paced=>{
+                        gate.pause().await;
+                        if let Some(q)=queue{let _=q.tx.try_send(Command::Paced);}
+                        resume=Instant::now()+Duration::from_secs(60);
+                    }
                     Release::Closed=>{}
                 }
                 continue
+            }
+            if notices.has_changed().unwrap_or(false) && notices.borrow_and_update().is_some_and(|t|t.elapsed()<Duration::from_secs(60)){
+                gate.pause().await;
+                if let Some(q)=queue{let _=q.tx.try_send(Command::Paced);}
             }
             if Instant::now()<resume||notices.borrow().is_some_and(|t|t.elapsed()<Duration::from_secs(60)){continue}
             blocked.retain(|_,t|t.elapsed()<Duration::from_secs(30));
@@ -366,10 +476,10 @@ async fn session(
                 });
             }
             let now=Clock::at(Utc::now(),cfg);
-            if now.day!=day||now.settled()<=570||pages.len()>=3||Instant::now()<page_at{continue}
+            if now.day!=day||pages.len()+background.len()>=3||Instant::now()<page_at{continue}
             let at=Instant::now();
             let due=lines.iter()
-                .filter(|(s,_)|!plan.history_stopped.contains(*s) && attempted.due(s,at))
+                .filter(|(s,_)|now.settled()>570 && !plan.history_stopped.contains(*s) && attempted.due(s,at))
                 .min_by_key(|(s,_)|attempted.requested.get(*s).copied());
             let (name,target,backfill)=if let Some((s,active))=due{
                 attempted.requested.insert(s.clone(),at);
@@ -379,24 +489,48 @@ async fn session(
                 if tx.send(Event::ReserveBackfill(day,s.clone(),reply)).await.is_err(){return Ok(())}
                 if !rx.await.unwrap_or(false){continue}
                 (s,None,true)
-            }else{continue};
+            }else{
+                // No live bar refresh, subscription or legacy review is due.
+                let (Some(q),Some(opts))=(queue,options.full_market.as_ref()) else {continue};
+                if !spare(now.monitor(),!confirming.is_empty(),pages.len(),background.len(),opts.max_in_flight){continue}
+                if let Some(rx)=pending.as_mut(){
+                    match rx.try_recv(){
+                        Err(oneshot::error::TryRecvError::Empty)=>continue,
+                        Ok(Some(job))=>{
+                            page_at=Instant::now()+Duration::from_millis(400);
+                            background.spawn(fetch(market.clone(),job,gate.clone(),Duration::from_millis(opts.interval_ms as u64)));
+                        }
+                        _=>{}
+                    }
+                    pending=None;
+                }else if q.ready(0) {
+                    let (reply,rx)=oneshot::channel();
+                    if q.tx.try_send(Command::Reserve(reply)).is_ok(){pending=Some(rx);}
+                }
+                continue
+            };
             page_at=Instant::now()+Duration::from_millis(400);
             let peer=market.clone();
             let venue=options.venues.get(&name).cloned();
             let expected=plan.scanner_ids.get(&name).copied();
+            let gate=gate.clone();
             pages.spawn(async move{
+                let mut identity=None;
                 let result=async{
                     let contract=match target{Some(v)=>v,None=>peer.radar_contract(&name,venue.as_deref()).await?};
                     if backfill && expected.is_some_and(|id|id!=contract.con_id()){return Err(MarketError::UnconfirmedContract);}
+                    identity=Identity::confirmed(&contract);
+                    gate.wait(None).await;
                     history(&peer,&contract,now).await
                 }.await;
-                (name,backfill,result)
+                (name,backfill,identity,result)
             });
         }
     }.await;
     stop_scan.send_replace(true);
     confirming.shutdown().await;
     pages.shutdown().await;
+    background.shutdown().await;
     let mut failed = None;
     while let Some(done) = scanning.join_next().await {
         if let Err(error) = done.unwrap_or(Err(MarketError::Transport)) {
@@ -417,7 +551,13 @@ pub(super) async fn run(
     tx: Sender,
     mut plans: watch::Receiver<Targets>,
     mut stop: watch::Receiver<bool>,
+    queue: Option<Queue>,
 ) {
+    let lane = HistoryLane {
+        gate: Gate::new(),
+        queue,
+    };
+    let queue = &lane.queue;
     let (notices, _) = watch::channel(None);
     let mut attempted = Backfill::default();
     let mut day = NaiveDate::default();
@@ -425,11 +565,12 @@ pub(super) async fn run(
         if *stop.borrow() || tx.is_closed() {
             return;
         }
-        if !plans.borrow().run {
+        if !plans.borrow().run && !queue.as_ref().is_some_and(|q| q.ready(0)) {
             let _ = tx.send(Event::Broker(FeedState::Paused)).await;
             tokio::select! {
                 _=stop.changed()=>return,
                 result=plans.changed()=>if result.is_err(){return},
+                _=sleep(Duration::from_secs(2)),if queue.is_some()=>{},
             }
             continue;
         }
@@ -450,6 +591,7 @@ pub(super) async fn run(
                     &mut plans,
                     &mut stop,
                     &mut attempted,
+                    &lane,
                 )
                 .await;
                 let closed = peer.close_read_only().await;
@@ -486,6 +628,34 @@ pub(super) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn background_never_occupies_the_last_live_slot() {
+        assert!(spare(false, false, 0, 2, 3));
+        assert!(!spare(true, false, 0, 2, 3));
+        assert!(spare(true, false, 1, 1, 3));
+        assert!(!spare(false, true, 0, 0, 3));
+        assert!(!spare(false, false, 1, 2, 3));
+        assert!(!spare(true, false, 0, 1, 1));
+    }
+    #[tokio::test(start_paused = true)]
+    async fn actual_history_starts_share_pacing_and_background_cannot_reserve_the_gate() {
+        let gate = Gate::new();
+        let period = Some(Duration::from_millis(1500));
+        let start = Instant::now();
+        gate.wait(period).await;
+        let waiter = gate.clone();
+        let slow = tokio::spawn(async move {
+            waiter.wait(period).await;
+            Instant::now()
+        });
+        tokio::task::yield_now().await;
+        gate.wait(None).await;
+        assert_eq!(start.elapsed(), Duration::from_millis(400));
+        assert_eq!(slow.await.unwrap() - start, Duration::from_millis(1500));
+        gate.pause().await;
+        gate.wait(None).await;
+        assert_eq!(start.elapsed(), Duration::from_millis(61500));
+    }
     #[test]
     fn reconnect_keeps_each_contracts_minute_cooldown() {
         let mut jobs = Backfill::default();

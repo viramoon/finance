@@ -1,0 +1,375 @@
+"""Optional daily Theta Terminal v3 contract directory and published OI.
+
+All responses are from loopback. The live OPRA WebSocket stays with finance-api.
+"""
+
+from contextlib import closing, contextmanager
+import csv
+from datetime import date, datetime, timedelta
+import http.client
+import json
+import os
+from pathlib import Path
+import sqlite3
+import time
+from threading import Event
+from urllib.parse import urlencode
+import zlib
+
+from ..core.market_protocol import DecimalText, U64Text
+from .history_archive import History
+from .history_partitions import canonical, sessions
+from .history_storage import external
+from .ingest_archive import _frame, Lines
+from .ingest_minutes import NY, OPTIONS, ledger, session_for
+from .ingest_universe import SYMBOL
+from typing import BinaryIO, cast
+
+NAME = "option-days-v1.sqlite"
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS owner(id INTEGER PRIMARY KEY CHECK(id=1), license TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS snapshots(
+ day TEXT,root TEXT,chain BLOB,chain_count INTEGER,chain_ns INTEGER,
+ oi BLOB,oi_count INTEGER,oi_ns INTEGER,state TEXT NOT NULL,
+ chain_receipt TEXT,oi_receipt TEXT,next_ns INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(day,root)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS pending_oi ON snapshots(next_ns,day,root) WHERE state='pending';
+"""
+
+
+class RequestError(ValueError):
+    """Safe status only. Never echo a Terminal response body."""
+
+    def __init__(self, status: int):
+        self.status = status
+        super().__init__("Theta Terminal request failed")
+
+
+@contextmanager
+def _store(base: Path, *, create=False):
+    with ledger(base, OPTIONS) as tape:
+        license_id = tape.execute(
+            "SELECT license FROM tape_owner WHERE id=1"
+        ).fetchone()[0]
+    dbfile = external(base / NAME)
+    if create and not dbfile.exists():
+        dbfile.touch(mode=0o600, exist_ok=False)
+    with ledger_path(dbfile) as db:
+        if create:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.executescript(SCHEMA)
+            with db:
+                db.execute("INSERT OR IGNORE INTO owner VALUES(1,?)", (license_id,))
+        if (
+            db.execute("SELECT license FROM owner WHERE id=1").fetchone()[0]
+            != license_id
+        ):
+            raise ValueError("option owner mismatch")
+        yield db, license_id
+
+
+@contextmanager
+def ledger_path(path: Path):
+    if (
+        not path.is_file()
+        or path.stat().st_nlink != 1
+        or path.stat().st_uid != os.getuid()
+        or path.stat().st_mode & 0o077
+    ):
+        raise ValueError("invalid snapshot file")
+    with closing(
+        sqlite3.connect(f"{path.as_uri()}?mode=rw", uri=True, timeout=5)
+    ) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA trusted_schema=OFF")
+        yield db
+
+
+def _records(port: int, endpoint: str, params: dict):
+    query = urlencode({**params, "format": "csv"})
+    with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=90)) as client:
+        client.request(
+            "GET", f"/v3/option/{endpoint}?{query}", headers={"Connection": "close"}
+        )
+        with client.getresponse() as res:
+            if res.status == 472 and endpoint == "history/open_interest":
+                return
+            if res.status != 200:
+                raise RequestError(res.status)
+            expected = res.getheader("Content-Length")
+            if expected and int(expected) > 512 * 1024**2:
+                raise ValueError("oversized contract response")
+            count = 0
+
+            def lines():
+                nonlocal count
+                while raw := res.readline(16385):
+                    count += len(raw)
+                    if len(raw) > 16384 or count > 512 * 1024**2:
+                        raise ValueError("oversized contract response")
+                    yield raw.decode("utf-8-sig")
+
+            reader = csv.DictReader(lines(), strict=True)
+            fields = {"symbol", "expiration", "right", "strike"}
+            if endpoint == "history/open_interest":
+                fields.update(("timestamp", "open_interest"))
+            if not fields.issubset(reader.fieldnames or []) or len(
+                set(reader.fieldnames or [])
+            ) != len(reader.fieldnames or []):
+                raise ValueError("invalid contract response")
+            for row in reader:
+                if None in row or None in row.values():
+                    raise ValueError("partial contract row")
+                yield row
+            if expected and int(expected) != count:
+                raise ValueError("truncated contract response")
+
+
+def _identity(row):
+    root = row["symbol"]
+    expiry = date.fromisoformat(row["expiration"])
+    strike = DecimalText(row["strike"]).decimal
+    side = {"C": "C", "CALL": "C", "P": "P", "PUT": "P"}.get(row["right"].upper())
+    if (
+        not SYMBOL.fullmatch(root)
+        or not side
+        or strike <= 0
+        or strike > 100_000_000
+        or strike * 1000 != (strike * 1000).to_integral_value()
+    ):
+        raise ValueError("invalid listed option")
+    key = f"{root}:{expiry}:{int(strike * 1000)}:{side}"
+    return root, key, {"strike": str(strike), "expiration": str(expiry), "right": side}
+
+
+def _chain(db, port, day):
+    if db.execute(
+        "SELECT 1 FROM snapshots WHERE day=? LIMIT 1", (str(day),)
+    ).fetchone():
+        return
+    db.execute(
+        "CREATE TEMP TABLE contracts(root TEXT,k TEXT,body TEXT,PRIMARY KEY(root,k)) WITHOUT ROWID"
+    )
+    with db:
+        for item in _records(
+            port, "list/contracts/quote", {"date": day.strftime("%Y%m%d")}
+        ):
+            root, key, payload = _identity(item)
+            db.execute(
+                "INSERT INTO contracts VALUES(?,?,?)", (root, key, json.dumps(payload))
+            )
+        available = time.time_ns()
+        if not db.execute("SELECT 1 FROM contracts LIMIT 1").fetchone():
+            raise ValueError("empty quoted contract directory")
+        for (root,) in db.execute("SELECT DISTINCT root FROM contracts"):
+            rows = [
+                (k, json.loads(v))
+                for k, v in db.execute(
+                    "SELECT k,body FROM contracts WHERE root=? ORDER BY k", (root,)
+                )
+            ]
+            db.execute(
+                "INSERT INTO snapshots(day,root,chain,chain_count,chain_ns,state) VALUES(?,?,?,?,?,'pending')",
+                (str(day), root, zlib.compress(canonical(rows)), len(rows), available),
+            )
+
+
+def _interest(db, port, root, day):
+    values = {}
+    previous = sessions(day - timedelta(days=15), day - timedelta(days=1))[-1].day
+    opening = session_for(day).opens - 570 * 60_000_000_000
+    for record in _records(
+        port,
+        "history/open_interest",
+        {"symbol": root, "expiration": "*", "date": day.strftime("%Y%m%d")},
+    ):
+        symbol, key, payload = _identity(record)
+        at = datetime.fromisoformat(record["timestamp"])
+        if symbol != root or key in values or at.date() != day or at.tzinfo:
+            raise ValueError("unexpected OI record")
+        stamp = (
+            opening
+            + ((at.hour * 60 + at.minute) * 60 + at.second) * 1_000_000_000
+            + at.microsecond * 1000
+        )
+        payload.update(
+            open_interest=str(U64Text(record["open_interest"])),
+            business_date=str(previous),
+            publication_timestamp=str(stamp),
+        )
+        values[key] = payload
+    ordered = sorted(
+        values.items(),
+        key=lambda pair: (int(pair[1]["publication_timestamp"]), pair[0]),
+    )
+    with db:
+        db.execute(
+            """UPDATE snapshots SET state=?,oi=?,oi_count=?,oi_ns=? WHERE day=? AND root=? AND state='pending'""",
+            (
+                "ready" if values else "not_reported",
+                zlib.compress(canonical(ordered)) if values else None,
+                len(values),
+                time.time_ns(),
+                str(day),
+                root,
+            ),
+        )
+
+
+def snapshot(
+    base: Path,
+    port: int,
+    day: date,
+    *,
+    limit: int,
+    interval_ms: int,
+    stop: Event,
+    backlog: bool = False,
+) -> dict:
+    if (
+        not 1 <= port <= 65535
+        or not 1 <= limit <= 50000
+        or not 250 <= interval_ms <= 60000
+    ):
+        raise ValueError("invalid snapshot settings")
+    if session_for(day).closes + 3600 * 10**9 > time.time_ns():
+        raise ValueError("wait for the option session to close")
+    errors = 0
+    with _store(base, create=True) as (db, _):
+        _chain(db, port, day)
+        keys = db.execute(
+            """SELECT day,root FROM snapshots WHERE state='pending' AND next_ns<=? AND (? OR day=?)
+            ORDER BY day,root LIMIT ?""",
+            (time.time_ns(), backlog, str(day), limit),
+        ).fetchall()
+        for item in keys:
+            if stop.wait(interval_ms / 1000):
+                break
+            try:
+                _interest(db, port, item["root"], date.fromisoformat(item["day"]))
+            except (OSError, ValueError, csv.Error, http.client.HTTPException) as exc:
+                errors += 1
+                with db:
+                    db.execute(
+                        "UPDATE snapshots SET next_ns=? WHERE day=? AND root=?",
+                        (time.time_ns() + 600 * 10**9, item["day"], item["root"]),
+                    )
+                if isinstance(exc, (OSError, http.client.HTTPException, RequestError)):
+                    break
+        return {
+            "errors": errors,
+            "due": db.execute(
+                """SELECT count(*) FROM snapshots WHERE state='pending' AND next_ns<=? AND (? OR day=?)""",
+                (time.time_ns(), backlog, str(day)),
+            ).fetchone()[0],
+            **dict(
+                db.execute(
+                    """SELECT count(*) roots,sum(chain_count) contracts,
+            sum(state='not_reported') not_reported,sum(state='pending') pending,
+            coalesce(sum(oi_count),0) open_interest_rows FROM snapshots WHERE day=?""",
+                    (str(day),),
+                ).fetchone()
+            ),
+        }
+
+
+def latest(base: Path) -> date:
+    today = datetime.now(NY).date()
+    now = time.time_ns()
+    due = max(
+        s.day
+        for s in sessions(today - timedelta(days=15), today)
+        if s.closes + 3600 * 10**9 <= now
+    )
+    if (base / NAME).exists():
+        with _store(base) as (db, _):
+            last = db.execute("SELECT max(day) FROM snapshots").fetchone()[0]
+            if last and last < str(due):
+                return sessions(date.fromisoformat(last) + timedelta(days=1), due)[
+                    0
+                ].day
+    return due
+
+
+def daily_coverage(base: Path, start: date, end: date) -> list[dict]:
+    with _store(base) as (db, _):
+        return [
+            dict(r)
+            for r in db.execute(
+                """SELECT day,count(*) roots,sum(chain_count) contracts,
+            sum(state='pending') pending,sum(state='not_reported') not_reported,
+            coalesce(sum(oi_count),0) open_interest_rows,
+            sum(chain_receipt IS NOT NULL) archived_chain,sum(oi_receipt IS NOT NULL) archived_oi
+            FROM snapshots WHERE day BETWEEN ? AND ? GROUP BY day ORDER BY day""",
+                (str(start), str(end)),
+            )
+        ]
+
+
+def archive_daily(
+    base: Path,
+    history: History,
+    alias: str,
+    *,
+    limit: int,
+    release: bool,
+    start=None,
+    end=None,
+) -> dict:
+    series = history.series[alias]
+    field = {"option.chain": "chain", "option.oi": "oi"}[series.channel]
+    if (
+        not 1 <= limit <= 100000
+        or (start and end and start > end)
+        or (series.source, series.product, series.basis)
+        != ("thetadata", "options", "native")
+    ):
+        raise ValueError("unexpected snapshot series")
+    result = {"partitions": 0, "released": 0, "rows": 0, "errors": 0}
+    with _store(base) as (db, license_id):
+        if series.license != license_id:
+            raise ValueError("snapshot license mismatch")
+        where = "" if release else f"AND {field}_receipt IS NULL"
+        items = db.execute(
+            f"SELECT day,root FROM snapshots WHERE {field} IS NOT NULL AND day BETWEEN ? AND ? {where} ORDER BY day,root LIMIT ?",
+            (str(start or date.min), str(end or date.max), limit),
+        ).fetchall()
+        for day, symbol in items:
+            row = db.execute(
+                "SELECT * FROM snapshots WHERE day=? AND root=?", (day, symbol)
+            ).fetchone()
+            try:
+                records = json.loads(zlib.decompress(row[field]))
+                if not records or len(records) != row[field + "_count"]:
+                    raise ValueError("invalid snapshot")
+                d = date.fromisoformat(day)
+                (part,) = history.window(alias, symbol, d, d)
+                prior = row[field + "_receipt"]
+                if prior is not None and not prior.startswith(part.key + ":"):
+                    raise ValueError("different snapshot version")
+                lines = (
+                    _frame(
+                        series,
+                        symbol,
+                        k,
+                        int(p.get("publication_timestamp", part.session.closes)),
+                        row[field + "_ns"],
+                        p,
+                    )
+                    for k, p in records
+                )
+                receipt = history.publish(part, cast(BinaryIO, Lines(lines)))
+                key = f"{receipt.key}:{receipt.sha256}"
+                if row[field + "_receipt"] not in (None, key):
+                    raise ValueError("different snapshot revision")
+                with db:
+                    db.execute(
+                        f"UPDATE snapshots SET {field}_receipt=?,{field}=CASE WHEN ? THEN NULL ELSE {field} END WHERE day=? AND root=?",
+                        (key, release, day, symbol),
+                    )
+                result["partitions"] += 1
+                result["rows"] += receipt.rows
+                result["released"] += int(release)
+            except (ValueError, OSError, zlib.error, sqlite3.Error):
+                result["errors"] += 1
+    return result
