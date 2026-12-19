@@ -4,6 +4,7 @@ from collections import Counter
 from datetime import date, datetime, timedelta
 from hashlib import sha256
 import json
+import os
 from time import monotonic_ns, time_ns
 
 from ..history_partitions import canonical, sessions
@@ -12,7 +13,34 @@ from .analysis import merge_audit
 from .collect import SECOND, attempt, next_job, plan, read_live
 from .project import publish
 from .terminal import Terminal
-from .store import require_space, StorageLow
+from .store import require_space, selected_scope, StorageLow
+
+
+def heartbeat(db, cfg, now):
+    """Bound the sampling cost. Never publish symbols, prices, grants or file paths."""
+    with db:
+        allowed, flags = selected_scope(db, cfg)
+
+        def count(source, args=()):
+            return db.execute(
+                f"SELECT count(*) FROM (SELECT 1 FROM {source} LIMIT 10000)", args
+            ).fetchone()[0]
+
+        problem = f"""work INDEXED BY problems WHERE state IN ('blocked','retry')
+            AND ({allowed}) AND """
+        blocked = count(problem + "state='blocked'", flags)
+        retrying = count(
+            problem + "state='retry' AND reason IS NOT 'unreported'", flags
+        )
+        due = count(
+            "work INDEXED BY due WHERE state IN ('waiting','retry') AND next_ns<=?",
+            (now,),
+        )
+        pending = count("dirty")
+        db.execute(
+            "INSERT OR REPLACE INTO option_health VALUES(1,?,?,?,?,?,?,?)",
+            (os.getpid(), now, cfg.min_free_mb, blocked, retrying, due, pending),
+        )
 
 
 def status(db, start, end, root=None):
@@ -84,12 +112,15 @@ def drain(db, cfg, base, stop, *, limit, follow, emit):
     failures = Counter()
     last_plan = None
     active = []
-    last_publish = last_live = retry_after = 0
+    last_publish = last_live = retry_after = next_heartbeat = 0
     updates = 0
     while not stop.is_set():
         now = time_ns()
         try:
             require_space(base, cfg)
+            if follow and monotonic_ns() >= next_heartbeat:
+                heartbeat(db, cfg, now)
+                next_heartbeat = monotonic_ns() + 30 * SECOND
             today = datetime.fromtimestamp(now // SECOND, NY).date()
             if follow and today != last_plan:
                 active = schedule(db, cfg, today, now)

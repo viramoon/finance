@@ -170,6 +170,19 @@ def writable(db, cfg):
         require_space(Path(path).parent, cfg)
 
 
+def selected_scope(db, cfg):
+    db.execute("CREATE TEMP TABLE IF NOT EXISTS selected(root TEXT PRIMARY KEY)")
+    db.execute("DELETE FROM selected")
+    db.executemany("INSERT INTO selected VALUES(?)", ((r,) for r in cfg.focus))
+    allowed = """CASE
+        WHEN kind IN ('quotes','trades') THEN ?1
+        WHEN kind='oi' THEN ?1 OR root IN selected
+        WHEN kind='eod' THEN ?2 AND (?1 OR root IN selected)
+        WHEN kind='minute' THEN ?3 AND root IN selected
+        ELSE root IN selected END"""
+    return allowed, (cfg.all_roots, cfg.daily_greeks, cfg.minutes)
+
+
 def apply_scope(db, cfg, *, force=False):
     """Suspend stale requests on entitlement changes, retaining all past evidence."""
     key = canonical(
@@ -181,22 +194,15 @@ def apply_scope(db, cfg, *, force=False):
     ):
         return
     with db:
-        db.execute("CREATE TEMP TABLE IF NOT EXISTS selected(root TEXT PRIMARY KEY)")
-        db.execute("DELETE FROM selected")
-        db.executemany("INSERT INTO selected VALUES(?)", ((r,) for r in cfg.focus))
-        allowed = """CASE
-            WHEN kind IN ('quotes','trades') THEN ?1
-            WHEN kind='oi' THEN ?1 OR root IN selected
-            WHEN kind='eod' THEN ?2 AND (?1 OR root IN selected)
-            WHEN kind='minute' THEN ?3 AND root IN selected
-            ELSE root IN selected END"""
-        flags = (cfg.all_roots, cfg.daily_greeks, cfg.minutes)
+        allowed, flags = selected_scope(db, cfg)
         db.execute(
             f"UPDATE work SET state='paused' WHERE state IN ('retry','waiting') AND NOT ({allowed})",
             flags,
         )
         db.execute(
-            f"UPDATE work SET state='waiting' WHERE state='paused' AND ({allowed})",
+            f"""UPDATE work SET state=CASE
+                WHEN reason IN ('terminal','throttled','invalid','unreported') THEN 'retry'
+                ELSE 'waiting' END WHERE state='paused' AND ({allowed})""",
             flags,
         )
         db.execute("DELETE FROM active_scope")

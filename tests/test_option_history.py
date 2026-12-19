@@ -642,6 +642,85 @@ class Case(unittest.TestCase):
             (self.cells()[0]["flow_gex"], self.cells()[0]["gex"]), ("-90000", "1000")
         )
 
+    def test_worker_health_is_private_scoped_and_excludes_unpublished_and_future_work(
+        self,
+    ):
+        import os
+        from fertile_finance.data_layer.option_history.runner import heartbeat
+
+        with self.db:
+            for n, (root, kind, state, reason, due) in enumerate(
+                [
+                    (SYN, "ordered", "blocked", "denied", STAMP),
+                    (SYN, "ordered", "retry", "terminal", STAMP),
+                    (SYN, "oi", "retry", "unreported", STAMP + 1),
+                    (SYN, "inclusive", "waiting", None, STAMP + 1),
+                    ("OTHER", "minute", "blocked", "denied", STAMP),
+                ]
+            ):
+                self.db.execute(
+                    "INSERT INTO work(day,root,kind,lo,hi,state,reason,next_ns) VALUES(?,?,?,?,?,?,?,?)",
+                    (DAY, root, kind, n, n + 1, state, reason, due),
+                )
+            self.db.execute("INSERT OR IGNORE INTO dirty VALUES(?,?)", (DAY, SYN))
+        heartbeat(self.db, self.cfg, STAMP)
+        row = self.db.execute("SELECT * FROM option_health").fetchone()
+        self.assertEqual(
+            tuple(row[:7]), (1, os.getpid(), STAMP, self.cfg.min_free_mb, 1, 1, 1)
+        )
+        self.assertGreater(row["pending"], 0)
+        self.assertTrue(all(type(x) is int for x in row))
+        heartbeat(self.db, replace(self.cfg, focus=("OTHER",), minutes=True), STAMP + 2)
+        self.assertEqual(
+            self.db.execute("SELECT blocked,retrying FROM option_health").fetchall()[0][
+                :
+            ],
+            (1, 0),
+        )
+        self.assertEqual(
+            self.db.execute("SELECT count(*) FROM option_health").fetchone()[0], 1
+        )
+
+    def test_resume_preserves_backoff_and_abnormal_retries_but_not_partial_waits(self):
+        from fertile_finance.data_layer.option_history.runner import heartbeat
+        from fertile_finance.data_layer.option_history.store import apply_scope
+
+        full = replace(self.cfg, minutes=True)
+        apply_scope(self.db, full)
+        errors = ["terminal", "throttled", "invalid", "unreported"]
+        with self.db:
+            for n, reason in enumerate([*errors, None, "partial", "late"]):
+                self.db.execute(
+                    "INSERT INTO work(day,root,kind,lo,hi,state,reason,next_ns,attempts) VALUES(?,?,?,?,?,?,?,?,?)",
+                    (
+                        DAY,
+                        SYN,
+                        "minute",
+                        n,
+                        n + 1,
+                        "retry" if reason in errors else "waiting",
+                        reason,
+                        STAMP + 1,
+                        7,
+                    ),
+                )
+        for option, expected in [(full, 3), (self.cfg, 0), (full, 3)]:
+            apply_scope(self.db, option)
+            heartbeat(self.db, option, STAMP)
+            self.assertEqual(
+                self.db.execute("SELECT retrying,due FROM option_health").fetchone()[:],
+                (expected, 0),
+            )
+        self.assertEqual(
+            [
+                tuple(r)
+                for r in self.db.execute(
+                    "SELECT state,next_ns,attempts FROM work ORDER BY lo"
+                )
+            ],
+            [("retry", STAMP + 1, 7)] * 4 + [("waiting", STAMP + 1, 7)] * 3,
+        )
+
     def test_resume_scope_and_add_market_greeks(self):
         from fertile_finance.data_layer.option_history.store import apply_scope
 

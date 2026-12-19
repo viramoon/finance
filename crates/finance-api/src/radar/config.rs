@@ -124,6 +124,10 @@ impl Config {
             .cloned()
             .collect()
     }
+    pub(super) fn theta_stream(&self) -> Option<&Theta> {
+        self.theta.as_ref().filter(|theta| !theta.history_only)
+    }
+
     pub fn scanner(&self) -> Option<&Scanner> {
         self.ib.as_ref()?.scanner.as_ref()
     }

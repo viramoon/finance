@@ -7,6 +7,12 @@ CREATE TABLE IF NOT EXISTS work(
  rows INTEGER NOT NULL DEFAULT 0,completed_ns INTEGER,reason TEXT,PRIMARY KEY(day,root,kind,lo,hi)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS due ON work(next_ns,day,root) WHERE state IN ('waiting','retry');
+CREATE INDEX IF NOT EXISTS problems ON work(state,kind,root,reason) WHERE state IN ('blocked','retry');
+-- Only the active follow worker writes this single, market-data-free row.
+CREATE TABLE IF NOT EXISTS option_health(
+ id INTEGER PRIMARY KEY CHECK(id=1),pid INTEGER NOT NULL,updated_ns INTEGER NOT NULL,
+ min_free_mb INTEGER NOT NULL,blocked INTEGER NOT NULL,retrying INTEGER NOT NULL,
+ due INTEGER NOT NULL,pending INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS source_days(
  day TEXT NOT NULL,root TEXT NOT NULL,interruptions INTEGER NOT NULL DEFAULT 0,
  conflicts INTEGER NOT NULL DEFAULT 0,released INTEGER NOT NULL DEFAULT 0,

@@ -183,24 +183,18 @@ impl Owner {
                 queue.clone(),
             ))
         });
-        let stream = cfg
-            .theta
-            .as_ref()
-            .filter(|t| !t.history_only)
-            .map(|_| match tape_store {
-                Some(store) => tokio::spawn(theta::record(
-                    cfg.clone(),
-                    tx.clone(),
-                    expiring,
-                    shutdown,
-                    store,
-                )),
-                None => tokio::spawn(theta::stream(cfg.clone(), tx.clone(), expiring, shutdown)),
-            });
+        let stream = cfg.theta_stream().map(|_| match tape_store {
+            Some(store) => tokio::spawn(theta::record(
+                cfg.clone(),
+                tx.clone(),
+                expiring,
+                shutdown,
+                store,
+            )),
+            None => tokio::spawn(theta::stream(cfg.clone(), tx.clone(), expiring, shutdown)),
+        });
         let dates = cfg
-            .theta
-            .as_ref()
-            .filter(|t| !t.history_only)
+            .theta_stream()
             .map(|_| tokio::spawn(theta::expirations(cfg.clone(), tx.clone())));
         let held = cfg
             .ib
