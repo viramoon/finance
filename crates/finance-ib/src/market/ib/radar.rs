@@ -17,6 +17,7 @@ use time::OffsetDateTime;
 pub struct RadarContract {
     peer: Weak<PaperPeer>,
     contract: Contract,
+    stock_venue: Option<String>,
 }
 impl RadarContract {
     pub fn con_id(&self) -> i32 {
@@ -24,6 +25,10 @@ impl RadarContract {
     }
     pub fn is_index(&self) -> bool {
         self.contract.security_type == SecurityType::Index
+    }
+    /// Only a venue confirmed by the current peer can identify an equity page.
+    pub fn stock_venue(&self) -> Option<&str> {
+        self.stock_venue.as_deref()
     }
     fn verify(&self, session: &PaperMarket) -> Result<(), MarketError> {
         if !Weak::ptr_eq(&self.peer, &Arc::downgrade(&session.peer)) {
@@ -130,21 +135,25 @@ impl PaperMarket {
                 self.peer.client.contract_details(&request),
             ))
             .await?;
-        let id = {
+        let (id, stock_venue) = {
             let mut matching = details.iter().filter(|d| matches_target(&request, d));
-            let id = matching
+            let confirmed = &matching
                 .next()
                 .ok_or(MarketError::UnconfirmedContract)?
-                .contract
-                .contract_id;
+                .contract;
             if matching.next().is_some() {
                 return Err(MarketError::UnconfirmedContract);
             }
-            id
+            (
+                confirmed.contract_id,
+                (confirmed.security_type == SecurityType::Stock)
+                    .then(|| confirmed.primary_exchange.as_str().to_string()),
+            )
         };
         request.contract_id = id;
         Ok(RadarContract {
             contract: request,
+            stock_venue,
             peer: Arc::downgrade(&self.peer),
         })
     }

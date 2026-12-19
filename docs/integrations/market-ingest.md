@@ -1,0 +1,172 @@
+# 美股分钟补录和期权长期采集
+
+股票及 ETF 的历史覆盖范围由独立名录决定。获准使用的 Databento 一分钟文件只在初始化时读入。交接日之后的分钟线全部走现有 IB Gateway 只读会话。期权使用本机 Theta Terminal 的全市场成交订阅，日链和未平仓量另走本机 HTTP 接口。各路默认关闭，可分别启用。
+
+| 要查的范围 | 依据 | 查询入口 |
+| --- | --- | --- |
+| 实时关注、已订阅和行情新鲜度 | 雷达的候选、额度、实际 L1 回报 | [市场雷达接口](market-radar.md) |
+| 股票和 ETF 每天应采集的分钟线 | 有效名录、交易日历和已落盘的真实分钟 | `scripts/finance-ingest ... status` |
+| 期权实收逐笔与报价 | 已确认订阅后的消息、断线及重放记录 | 同一状态命令的 `options` |
+| 已发布的历史分区 | 每个来源的许可、版本及校验回执 | [历史仓库](../history-archive.md) |
+
+## 准备名录与一次性交接
+
+在私有数据根运行。示例路径、日期和许可标识均须换成实际值。不要把原始数据、账户、授权文件或密钥放入代码仓库。先核实行情、非展示计算、本地记录、参考数据和备份的使用权。只有明确核准本地用途后才使用 `--approved`。云端另行核准。
+
+```sh
+export FINANCE_PYTHON=/private/build/venv/bin/python
+export FERTILE_DATA_ROOT=/private/data
+export FERTILE_MARKET_SOURCE=ib
+export FINANCE_MARKET_RADAR_FILE=/private/radar.yaml
+scripts/finance-ingest --data-root "$FERTILE_DATA_ROOT" init \
+  --listed /private/ref/nasdaqlisted.txt --other-listed /private/ref/otherlisted.txt \
+  --through 2025-11-28 --ib-license private-underlying \
+  --databento-license private-seed --price-format decimal \
+  --input /private/seed/*.csv.zst --approved
+```
+
+- 名录可用同一批次的两份 [Nasdaq Trader 代码目录](https://www.nasdaqtrader.com/trader.aspx?id=SymbolDirDefs)。要求文件结束标记。依据 ETF、测试标记、证券名称和交易所识别股票和 ETF，过滤测试品种、权证、优先股、票据及无法分类的项目。查看 `stocks`、`etfs`、`test_issues`、`other_or_unclassified` 和 `unsupported`。名称过滤可能漏选，需复核。没有内置固定股票池，也不需要逐只加入 watch。
+- 有已审定的精确名单时，将两个目录参数替换为 `--universe /private/ref/approved.csv`。表头为 `symbol,venue,asset`，可加 `con_id` 列。使用大写代码、点号表示股类、IBKR 主交易所和 `stock` 或 `etf`。每个代码唯一，至多 5 万项。指数、期货和其它资产的实时监控仍由雷达处理。交接前导出的历史如含已退市代码，需预先核对当时的代码映射。当前名录不能还原历史成分股。
+- 提供一次性本地 [Databento OHLCV-1m](https://databento.com/docs/schemas-and-data-formats/ohlcv) 导出，支持普通 CSV、gzip 和 Zstd。文件须含 `ts_event,symbol,open,high,low,close,volume`。需要完成 symbol 映射，时间为 UTC 分钟起始的整数纳秒或带 UTC 偏移的 ISO 时间。若提供 `rtype`，只接受 `33` 或 `ohlcv-1m`。原始 10⁻⁹ 定点整数用 `--price-format fixed-1e9`，实际美元十进制用 `decimal`。按未复权、同一数据集导入，拒绝重复分钟。只保留 XNYS 常规时段。名录外记录默认拒绝，核实后用 `--skip-unlisted` 跳过并计数。
+- 将最后一个已完成的种子日填入 `--through`，该日包含在交接前。可一次传入多个分片。预留外部排序和数据库空间，导入完成并校验原文件后才原子发布。源文件摘要、格式、名录摘要、日期和许可共同确定交接。完全相同的输入重跑只核验，不重复导入。修改输入或日期会被拒绝。没有获准的历史文件时可省略输入、价格格式和种子许可，显式使用 `--no-seed`，仅从交接日之后开始。
+- 工具不访问 Databento 网络接口，不读取 API 密钥，也不会消耗免费额度。空缺的种子日或稀疏分区不会触发第二次下载。种子日的统计仅覆盖导出中实际出现的标的。只将逐分钟齐全的分区发布为完整股票历史。
+
+导入后检查 `minutes.seed` 的 `first_day`、`last_day` 和 `absent_sessions`。最后一项列出从首个观测日到交接日之间完全没有数据的交易日，不把周末、休市日或个别标的的无成交分钟算作缺整日。种子资料最早在全部文件验证完成时可用。
+
+名录新增、退出或合约变更时，提交完整的新一版名录。生效日要晚于已排程的最后日期和上一版生效日。已排程的旧任务使用原身份，后续交易日采用新版名录。相同日期和内容可重复提交。单次缩减超过 10% 要检查文件是否截断，确认后再加 `--accept-shrink`。
+
+```sh
+scripts/finance-ingest --data-root "$FERTILE_DATA_ROOT" roster \
+  --universe /private/ref/approved.csv --as-of 2025-12-01 --approved
+```
+
+## 启用实时与后台采集
+
+在安装目录之外创建属主为服务用户的 0600 私有文件 `/private/radar.yaml`。以下可与已有的雷达字段合并。每路的 `access` 仅代表已核实的许可，填入真实的非敏感标识。IBKR 的标识必须与交接记录一致。单独使用 Theta 时可省略整个 IB 段和股票初始化。
+
+```yaml
+budget:
+  lines: 100
+  reserve: 5
+ib:
+  client_id: 96
+  backfill: 0
+  full_market:
+    interval_ms: 1500
+    max_in_flight: 3
+  access:
+    source: ibkr
+    product: underlying
+    license: private-underlying
+    display_live: true
+    record_local: true
+    derive_non_display: true
+    backup_personal_drive: false
+theta:
+  stream_port: 25520
+  http_port: 25503
+  capture_trades: true
+  access:
+    source: thetadata
+    product: options
+    license: private-options
+    display_live: true
+    record_local: true
+    derive_non_display: true
+    backup_personal_drive: false
+```
+
+先用目标版本的 `finance-api check-market-radar` 做只读预检。核对 [IBKR 模式与防写保护](ib.md)、回环监听、唯一 client ID 和独占数据目录。仅在获准环境按原方式启动 `finance-api`。不要同时启用 `api.subscription_owner`。每个数据根只有一个雷达写入者，启用历史队列不会新开 IB 连接或订阅额外实时线。默认 paper，禁止通过历史采集下单。
+
+### IBKR 处理顺序
+
+1. 以纽约日历为准，完整常规交易日有 390 根，常见半日市有 210 根。处理夏令时和特殊休市。未来临时休市或提前收盘可在雷达 `sessions` 覆盖。修改日历前先核实历史仓库 XNYS 日历与队列的收盘时间一致。
+2. 在订阅切换、选中标的的分钟刷新和旧 `backfill` 复盘之外，利用剩余历史请求容量。持续有 L1 价格更新也可以使用空闲历史通道。先唯一确认 USD、SMART、主交易所及已知的合约 ID，再按目标日期发出有限的 `TRADES / 1 min / 1 D / RTH` 请求。不会把全市场加入常驻候选或由补录触发实时交易信号。
+3. 09:31:03 起可补当天已闭合的分钟。同一标的盘中通常间隔 15 分钟，前台已抓到的匹配分页可直接复用。收盘约 3 秒后核对完整交易日。只按实际收到的分钟合并，不填零，不用未收盘的柱。停牌、无成交和权限限制可能造成长期缺口。
+4. 对最近一次收盘和最早到期的工作约按 3 比 1 分配机会，空队列可让出容量。夜间、周末、跨日和恢复运行后继续。旧 `ib.backfill` 的收盘后三分钟至 20 点限制只影响原有候选复盘。
+5. 所有历史请求共用节奏，同时在途最多 3 个。实时监控时后台最多占 2 个。后台 `interval_ms` 可取 400 至 60000，`max_in_flight` 可取 1 至 3。限速通知暂停至少 60 秒。进程丢失的租约 180 秒后可重试。收盘后的空页、局部页或超时依次退避 1 分钟、5 分钟、30 分钟、2 小时、1 天，之后逐次加倍，最长 256 天。拒权、身份不明或非法请求须复核，不能靠缩短间隔解决。
+
+按默认间隔，1 万次请求仅启动间隔就需要约 250 分钟。连接维护、合约确认、其它请求、重试和按账户实施的限制都会增加时间。以实际完成量评估能否当天补齐。
+
+### ThetaData 成交和日快照
+
+[Options Pro 全市场成交流](https://thetadata.net/docs/Streaming/US-Options/Full-Trade-Stream.html) 需要本机已登录的 Theta Terminal。复用雷达的单条 WebSocket，在匹配订阅确认后记录。只要启用 `capture_trades`，小额、迟到、取消和更正也保留。行情权限失效、断线、队列写入异常均需检查。断线的成交无法由重新订阅自动恢复。
+
+- 按相同纽约日、合约及成交前已观测到的最近 NBBO 配对，保存原时刻、价量、场所、条件码和有符号序列号。配对缓存保留最近更新的 10 万份合约，满载时先移除最久未更新的盘口。重连或日期切换清空盘口。缺报价写 `missing` 和空字段，缺规模写 `incomplete`，不使用事后报价。保留成交及相应盘口，不单独保存每次盘口跳动。
+- 同一日期、底层、毫秒、合约、序列、场所和条件码只计一次。重发保留首见报价和接收时间。价格或数量冲突单独留证并暂停该底层该日的归档。观察区间、异常退出、无效消息和断线次数保留在本机，收到的逐笔数量不能证明全日无漏单。
+- 另行运行下列命令，通过本机 v3 HTTP 串行获取[当日有报价的合约目录](https://thetadata.net/docs/operations/option_list_contracts.html)和[发布的未平仓量](https://thetadata.net/docs/operations/option_history_open_interest.html)。前提是该数据根已有获准的逐笔采集库。目录不含所有静默挂牌合约。常规收盘一小时后可采当日。OI 通常在美东 06:30 左右公布，业务日为上一交易日，保留发布时间和实际采集时间。空回报或 OI 的 HTTP 472 标为未报告，不推断为零。
+
+```sh
+scripts/finance-ingest --data-root "$FERTILE_DATA_ROOT" snapshots \
+  --http-port 25503 --interval-ms 500 --limit 1000 --follow
+```
+
+`--follow` 从最近可用日开始，后续从上个已存目录接续并处理未完成的 OI。单次补指定日期时替换为 `--day 2025-11-28`，按批次重复运行直到没有待处理项。不会增加 WebSocket 连接。策略分析或 AI 结论仍由本地消费方生成。
+
+## 核对覆盖与处理异常
+
+```sh
+scripts/finance-ingest --data-root "$FERTILE_DATA_ROOT" status \
+  --start 2025-11-28 --end 2025-12-02 --symbol TEST
+# 仅在核实权限恢复后执行
+scripts/finance-ingest --data-root "$FERTILE_DATA_ROOT" retry-blocked \
+  --day 2025-12-01 --reason not_entitled
+```
+
+`status` 默认当天，最多 367 个自然日。报告不输出逐笔或价格。对照 `through_day`、`planned_through`、`roster_date`、名录和导入摘要。检查最近一小时完成量 `completed_last_hour`、最早待补日 `oldest_pending` 和每天的报表。
+
+| 字段 | 解释 |
+| --- | --- |
+| `symbols / complete / bars` | 当日任务数、完整标的数和真实分钟总数 |
+| `missing_minutes / missing_closed_minutes` | 全天尚缺和截至当前已闭合但尚缺的分钟数 |
+| `waiting / running / retry / blocked / causes` | 待处理、租用中、退避、需人工复核及按原因计数 |
+| `requests / seed_sparse / archived` | 已领取的后台尝试次数、种子稀疏分区和已校验归档数 |
+| `options` | 逐笔数、未配对数、更正、重发、冲突、连接区间计数及最后落盘时刻 |
+| `option_days` | 有报价的根和合约数、OI 行数、待处理、未报告及已归档数 |
+
+`--symbol` 增加该股票或 ETF 各日的状态，`due_ms` 是 UTC 毫秒重试时间或租约到期时间。复核 `contract`、`not_entitled` 或 `invalid` 后，可按交易日和原因重新排队。不要抹除账本来绕过拒权或重新初始化。
+
+## 长期归档与策略读取
+
+三个独立库位于 `$FERTILE_DATA_ROOT/market-radar/`。分钟、期权逐笔、目录及 OI 分别保存在 `minutes-v1.sqlite`、`tape-v1.sqlite`、`option-days-v1.sqlite`。账本不随期权到期或短期告警日志清理。停止采集不会删除历史。
+
+按[历史归档手册](../history-archive.md)配置两份独立副本、私有缓存和逐系列授权。为每个已获许可的系列复制手册中的完整配置块，使用下表身份，版本和保护窗口按需设置。许可标识必须与导入或采集记录一致。仅授权本地采集时不要启动归档。
+
+| 示例别名 | source | product | channel | basis |
+| --- | --- | --- | --- | --- |
+| seed | databento | underlying | bars.1m | raw_unadjusted |
+| broker | ibkr | underlying | bars.1m | split_adjusted |
+| prints | thetadata | options | option.trade_quote | native |
+| options | thetadata | options | option.1m | native |
+| chain | thetadata | options | option.chain | native |
+| oi | thetadata | options | option.oi | native |
+
+```sh
+scripts/finance-ingest --data-root "$FERTILE_DATA_ROOT" archive \
+  --config /private/history.json --series seed broker options prints chain oi \
+  --limit 100 --follow
+```
+
+- 只列出配置且已启用的系列。每批每个系列最多处理 `--limit` 个分区。省略 `--follow` 执行单批。可用 `--start`、`--end` 限制日期。退出码 1 代表运行错误，2 代表有失败项。归档限速或存储异常时保留原数据，检查可用空间和失败数。
+- 完整股票分区可在收盘后发布，期权逐笔到下一纽约日并且结束写入后才封存。期权分钟由实收非取消、更正成交按合约聚合，只含有成交的分钟，不追溯冲销原单。报告断线的日期仍可保存实收证据，不能据此宣称全量覆盖。
+- 默认保留采集副本。显式 `--release` 且双副本内容与索引均已读回验证才释放对应本地负载。只发布期权分钟无法释放原逐笔。同批指定分钟和逐笔时，若分钟生成失败，逐笔仍独立归档并保留本地原件。SQLite 释放的页可复用，文件大小可能暂不下降。来源文件、缺口、冲突与覆盖记录不清理。历史仓库缓存另按热窗口及磁盘水位回收。
+
+长周期策略可按交易日分别读取两种来源。每次只加载一个完整会话，已归档的分区先检查本地缓存，未命中按需取回并校验。未归档的完整日从采集库读取。缺日、授权不匹配、不同版本、资产类别或已知合约身份变更、判断时刻尚不可知的数据都会中止读取。
+
+```python
+from datetime import date
+from pathlib import Path
+from fertile_finance.data_layer.history_archive import History
+from fertile_finance.data_layer.ingest_archive import read_sessions
+from fertile_finance.data_layer.ingest_minutes import radar_root
+
+history = History(Path("/private/history.json"))
+for part, rows in read_sessions(
+    radar_root(Path("/private/data")), history, "TEST.NASDAQ",
+    date(2025, 11, 28), date(2025, 12, 1),
+    seed="seed", broker="broker",
+):
+    print(part.session.day, part.series.source, part.series.basis, len(rows))
+```
+
+IBKR `TRADES` 按查询时的拆股调整，不含股息调整。每个交易日保留当时的版本和许可，跨拆股或跨数据源须先核对价格口径和公司行动。单源 SMA 的连续性检查仍然生效。期权使用 `history.read` 按配置的底层和日期提取。将 `as_of` 设为策略判断的 UTC 纳秒可限制实际可用时刻。

@@ -260,13 +260,13 @@
       "source": "手写合成合约、时间和张数，覆盖美东夏令时切换、同合约差值、时钟偏差、容量和 GEX 数据有效期。运行 cargo test --locked -p finance-collector --lib line_budget::interest，或用 sh scripts/export-interest-review-sources.sh 导出测试源码。"
     },
     "crates/finance-api/src/radar/session.rs": {
-      "sha256": "12083cb26dccbb831bf03103608b4da815e280c348daad6a7fbebb62062f1be1",
+      "sha256": "1afa6b91180066fb939fcdd89ec7bd21246067e3852afe40a8703cab7731086a",
       "generator": "scripts/export-radar-review-source.sh",
       "seed": "fixed",
       "source": "美股日历和提前收盘的固定规则表与公历复活节算法。源码内的月份、日期常数触发数值检测，无采集样本。用 sh scripts/export-radar-review-source.sh 导出，运行 cargo test --locked -p finance-api --lib eastern_clock 验证。"
     },
     "crates/finance-api/src/radar/ib.rs": {
-      "sha256": "43d33d64e4850adf83c651c881e58d2bf5fabbe854bc5d1a94c35aa7d77e408c",
+      "sha256": "d549dcb5dbe994688870d80e2ccb85dbb1bfd379cb2005a2d6dbea038af535ef",
       "generator": "crates/finance-api/src/radar/tests.rs",
       "seed": "fixed",
       "source": "代码与只读采集测试在进程内构造空分钟页、虚构标的和固定递进时钟，验证回补重试、额度和开盘缓冲。运行 cargo test --workspace --locked radar，无真实账户或行情样本。"
@@ -288,6 +288,30 @@
       "generator": "scripts/export-account-review-sources.sh",
       "seed": "fixed",
       "source": "手写固定字段的虚构回报、合成 XML 和离线 SDK 回调。验证只读权限、持仓核对、资金费及同一成交的补录，不使用实际账户或密钥。用 sh scripts/export-account-review-sources.sh 导出当前提交的源码。"
+    },
+    "crates/finance-api/src/radar/tape/tests.rs": {
+      "sha256": "b35778b4d99988162741eb228899dd2941f63285aca2362265c9c12484a3d8ae",
+      "generator": "scripts/export-ingest-review-sources.sh",
+      "seed": "fixed",
+      "source": "仅进程内生成固定期权合约、模拟报价及成交。回环 WebSocket 检查订阅确认、重发和停机，不访问真实服务。运行 cargo test --locked -p finance-api --lib radar::tape。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
+    },
+    "tests/test_market_ingest.py": {
+      "sha256": "e98064dd350b30415e68b0293ef3f91d09443c379219db70ee0893d4d508c121",
+      "generator": "scripts/export-ingest-review-sources.sh",
+      "seed": "fixed",
+      "source": "仅离线生成代码目录、固定分钟、模拟合约、逐笔和 OI。双目录和本机 HTTP 替身均使用临时目录或回环地址。运行 python -B -m unittest discover -s tests -p test_market_ingest.py。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
+    },
+    "crates/finance-api/src/radar/minute_sync/tests.rs": {
+      "sha256": "b1b633a7e529e4f06d9691e330900b99fb22001dccec8ad9cc337ed265353110",
+      "generator": "scripts/export-ingest-review-sources.sh",
+      "seed": "fixed",
+      "source": "用 1 万个虚构标的、固定交易时钟和精确合成分钟验证队列。日历摘要由 history_partitions.sessions 在 2007 至 2035 年逐日输出日期和收盘分钟后计算。运行 cargo test --locked -p finance-api --lib radar::minute_sync。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
+    },
+    "docs/integrations/market-ingest.md": {
+      "sha256": "e7f5b2771d3feaf5e987028403606886908de1cf9b416a4a8e8340f2d94b984d",
+      "generator": "scripts/export-ingest-review-sources.sh",
+      "seed": "fixed",
+      "source": "说明文档只列出 OHLCV 文件的字段名、固定演示日期和虚构标的，不含行情样本。用 scripts/finance-ingest --help 核对参数。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
     }
   }
 }

@@ -30,7 +30,7 @@
       "license": "approved-example",
       "channel": "bars.1m",
       "version": "rth-v1",
-      "basis": "raw_unadjusted",
+      "basis": "split_adjusted",
       "hot_sessions": 30,
       "record_local": true,
       "derive_non_display": true,
@@ -66,6 +66,10 @@
 期权采用已获准且在上游规范化的单日数据。每行顶层字段固定为 `source`、`product`、`channel`、`license`、`instrument_id`、`contract`、`exchange_ts`、`first_available_ts`、`payload`。用底层标识分区，`contract` 保存合约标识。按事件时间非递减排列。`payload` 保留对应行的原始字段，成交报价至少含 `price/size/bid/ask/bid_size/ask_size/quote_ts`，分钟聚合含 `open/high/low/close/volume`，链快照含 `strike`，OI 含 `open_interest`。时间用 UTC 纳秒文本，快照用所属会话时刻和真实发布时间分别表达。数据生产者负责确认逐笔、合约和报价配对完整性。归档不直接连接 ThetaData，也不把期权记录传入股票 SMA。
 
 ## 发布与预取
+
+已开启[美股分钟补录和期权长期采集](integrations/market-ingest.md)时，用 `scripts/finance-ingest` 直接从私有账本发布。Databento 原始种子用 `raw_unadjusted`，IBKR 的 `TRADES` 用 `split_adjusted`。跨交接日使用 `read_sessions` 逐日读取带来源和口径的分区。
+
+期权逐笔的 `quote_status=missing` 要求报价、数量和 `quote_ts` 均显式留空，`incomplete` 表示缺少报价规模，保留已知的买卖价和真实报价时刻。期权按纽约当日允许开盘前公布的 OI 和股票收盘后成交。保留迟到、更正和无盘口证据，不能将缺失报价用于推断方向。
 
 ```sh
 export FINANCE_PYTHON=/path/to/source-built/venv/bin/python

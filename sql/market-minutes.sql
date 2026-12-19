@@ -1,0 +1,39 @@
+-- Private staging area for a single approved one-off import, then IBKR only.
+-- A completed, verified archive may release the bars. Coverage stays queryable.
+CREATE TABLE IF NOT EXISTS handoff (
+    id INTEGER PRIMARY KEY CHECK (id=1),
+    version INTEGER NOT NULL CHECK (version=1),
+    seed_license TEXT, ib_license TEXT NOT NULL, digest TEXT NOT NULL,
+    through_day TEXT NOT NULL, planned_through TEXT NOT NULL,
+    roster_date TEXT NOT NULL, roster_digest TEXT NOT NULL,
+    pause_until INTEGER NOT NULL DEFAULT 0, imported_ns INTEGER NOT NULL,
+    seed_stats TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS listings (
+    symbol TEXT NOT NULL, venue TEXT NOT NULL, asset TEXT NOT NULL CHECK (asset IN ('stock','etf')),
+    since TEXT NOT NULL, until_day TEXT, con_id INTEGER,
+    PRIMARY KEY(symbol,since), CHECK (until_day IS NULL OR until_day>=since)
+) WITHOUT ROWID;
+CREATE UNIQUE INDEX IF NOT EXISTS active_listing ON listings(symbol) WHERE until_day IS NULL;
+
+CREATE TABLE IF NOT EXISTS jobs (
+    day TEXT NOT NULL, symbol TEXT NOT NULL, venue TEXT NOT NULL,
+    asset TEXT NOT NULL, con_id INTEGER, source TEXT NOT NULL,
+    expected INTEGER NOT NULL, actual INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL CHECK(state IN ('waiting','running','retry','blocked','complete','sparse')),
+    cause TEXT, tries INTEGER NOT NULL DEFAULT 0, closed_tries INTEGER NOT NULL DEFAULT 0, due_ms INTEGER,
+    updated_ns INTEGER, bars BLOB, archive TEXT, daily TEXT,
+    PRIMARY KEY(day,symbol),
+    CHECK (source IN ('ibkr','databento')),
+    CHECK (expected BETWEEN 1 AND 390 AND actual BETWEEN 0 AND expected),
+    CHECK ((state='complete')=(expected=actual)),
+    CHECK (source='ibkr' OR (state IN ('complete','sparse') AND due_ms IS NULL))
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS due_jobs ON jobs(due_ms,day,symbol) WHERE due_ms IS NOT NULL;
+CREATE INDEX IF NOT EXISTS today_jobs ON jobs(day,due_ms,symbol) WHERE due_ms IS NOT NULL;
+CREATE INDEX IF NOT EXISTS ready_to_archive ON jobs(source,day,symbol)
+    WHERE state='complete' AND archive IS NULL;
+CREATE INDEX IF NOT EXISTS recent_completions ON jobs(updated_ns)
+    WHERE state='complete' AND source='ibkr';
+CREATE INDEX IF NOT EXISTS staged_minutes ON jobs(source,day,symbol)
+    WHERE state='complete' AND bars IS NOT NULL;

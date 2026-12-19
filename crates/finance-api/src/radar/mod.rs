@@ -3,12 +3,14 @@ pub(crate) mod alerts;
 mod config;
 mod ib;
 pub(crate) mod interest;
+mod minute_sync;
 mod model;
 mod review;
 mod scanner;
 mod session;
 mod state;
 mod store;
+mod tape;
 mod theta;
 pub use config::Config;
 pub(crate) use model::{RadarFocus, RadarScope};
@@ -49,6 +51,8 @@ pub struct Owner {
     tx: Sender,
     rx: mpsc::Receiver<Event>,
     journal: Journal,
+    minute_store: Option<minute_sync::Store>,
+    tape_store: Option<tape::Store>,
 }
 impl Owner {
     fn manager(
@@ -86,6 +90,8 @@ impl Owner {
             return Err("market radar data root unavailable".into());
         }
         crate::read_store::private_directory(root, std::path::Path::new("market-radar"), false)?;
+        minute_sync::Store::check(root, cfg)?;
+        tape::Store::check(root, cfg)?;
         Ok(())
     }
 
@@ -105,6 +111,8 @@ impl Owner {
         let lease = crate::read_store::lock_directory(&root, std::path::Path::new("market-radar"))
             .map_err(|_| "market radar requires an available, user-owned 0700 directory and a single writer")?;
         let journal = Journal::open(&root, &cfg)?;
+        let minute_store = minute_sync::Store::open(&root, Arc::new(cfg.clone()))?;
+        let tape_store = tape::Store::open(&root, &cfg)?;
         let (tx, rx) = mpsc::channel(1024);
         sources.radar = Some(Handle {
             tx: tx.clone(),
@@ -125,6 +133,8 @@ impl Owner {
             tx,
             rx,
             journal,
+            minute_store,
+            tape_store,
         }))
     }
     pub async fn run(self, mut stop: watch::Receiver<bool>) {
@@ -136,6 +146,8 @@ impl Owner {
             tx,
             mut rx,
             journal,
+            minute_store,
+            tape_store,
         } = self;
         let (targets, plans) = watch::channel(Targets::default());
         let (zero, expiring) = watch::channel(Arc::default());
@@ -157,12 +169,27 @@ impl Owner {
             state.flush()
         });
         let (done, shutdown) = watch::channel(false);
-        let broker = manager
-            .map(|m| tokio::spawn(ib::run(m, cfg.clone(), tx.clone(), plans, shutdown.clone())));
-        let stream = cfg
-            .theta
-            .as_ref()
-            .map(|_| tokio::spawn(theta::stream(cfg.clone(), tx.clone(), expiring, shutdown)));
+        let (mut queue, mut minute_task) = minute_store.map(minute_sync::Queue::start).unzip();
+        let broker = manager.map(|m| {
+            tokio::spawn(ib::run(
+                m,
+                cfg.clone(),
+                tx.clone(),
+                plans,
+                shutdown.clone(),
+                queue.clone(),
+            ))
+        });
+        let stream = cfg.theta.as_ref().map(|_| match tape_store {
+            Some(store) => tokio::spawn(theta::record(
+                cfg.clone(),
+                tx.clone(),
+                expiring,
+                shutdown,
+                store,
+            )),
+            None => tokio::spawn(theta::stream(cfg.clone(), tx.clone(), expiring, shutdown)),
+        });
         let dates = cfg
             .theta
             .as_ref()
@@ -182,7 +209,17 @@ impl Owner {
             tokio::select! {
                 _=&mut worker=>break true,
                 _=stop.changed()=>break false,
-                _=tick.tick()=>{let _=tx.try_send(Event::Tick);}
+                _=tick.tick()=>{
+                    let _=tx.try_send(Event::Tick);
+                    if let Some(sync)=&queue {
+                        if sync.tx.is_closed() {
+                            eprintln!("Market history paused: minute store unavailable");
+                            queue=None;
+                        } else {
+                            let _=sync.tx.try_send(minute_sync::Command::Poll);
+                        }
+                    }
+                }
             }
         };
         done.send_replace(true);
@@ -191,6 +228,12 @@ impl Owner {
         }
         for task in [stream, broker].into_iter().flatten() {
             let _ = task.await;
+        }
+        drop(queue);
+        if let Some(task) = minute_task.take()
+            && !matches!(task.await, Ok(Ok(())))
+        {
+            eprintln!("Market history writer stopped before a clean shutdown");
         }
         if !failed {
             let _ = tx.send(Event::Stop).await;

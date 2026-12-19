@@ -30,6 +30,9 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 pub struct Theta {
     pub access: ProductPolicy,
+    /// An independent, opt-in long-lived record, including sub-threshold trades.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub capture_trades: bool,
     #[serde(default = "stream")]
     pub stream_port: u16,
     #[serde(default = "http")]
@@ -52,6 +55,23 @@ pub struct Broker {
     /// Maximum distinct symbols to request once each after close. Zero disables.
     #[serde(default)]
     pub backfill: usize,
+    /// Full roster jobs share the foreground session and never reserve a line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_market: Option<FullMarket>,
+}
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FullMarket {
+    pub interval_ms: i64,
+    pub max_in_flight: usize,
+}
+impl Default for FullMarket {
+    fn default() -> Self {
+        Self {
+            interval_ms: 1500,
+            max_in_flight: 3,
+        }
+    }
 }
 #[derive(Clone, Debug, Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -171,6 +191,10 @@ impl Config {
             ensure!(
                 permitted(&b.access, "ibkr", "underlying")
                     && b.client_id > 0
+                    && b.full_market
+                        .as_ref()
+                        .is_none_or(|f| (400..=60_000).contains(&f.interval_ms)
+                            && (1..=3).contains(&f.max_in_flight))
                     && b.backfill <= 20_000
                     && b.venues.iter().all(|(s, v)| valid_root(s)
                         && v.len() <= 16

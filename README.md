@@ -12,6 +12,8 @@ fertile 的主项目与 submodule，基于 NautilusTrader 的交易与数据系�
 
 新接入可选用[市场雷达](docs/integrations/market-radar.md)。盘前本地筛选、Theta 全市场期权异动和 IBKR 动态底层行情线分别记录候选与实际覆盖。
 
+[美股分钟补录和期权长期采集](docs/integrations/market-ingest.md)支持独立股票及 ETF 名录、一次性 Databento 导入、IBKR 空闲时补录、ThetaData 逐笔和对应报价、每日合约目录与 OI。按日核实覆盖后可将获准的历史发布到双副本仓库。
+
 期权流接口从共享 OPRA L1 识别待核验的放量和报价线索，并通过 IBKR 只读历史逐笔核验指定合约和交易时窗。获准记录的历史报价与成交证据通过 F3 发布。[期权流观察与历史核验](docs/option-flow.md)
 
 第四批 HTTP 读契约提供期权流观察和历史核验分页，保留产品许可、观察覆盖、逐笔核验状态和 F3 证据水位。共享行情所有者提供已取得的结果，独立 API 未接入时返回 503。[第四批读契约](docs/api.md#第四批期权流读契约)
