@@ -39,7 +39,8 @@ def materialize(db, cfg, day, root):
     previous = str(prior(d))
     mult = cfg.multiplier(root)
     evidence = db.execute(
-        "SELECT * FROM source_days WHERE day=? AND root=?", (day, root)
+        "SELECT * FROM source_days LEFT JOIN stream_status USING(day,root) WHERE day=? AND root=?",
+        (day, root),
     ).fetchone()
     counts = merge_audit(
         json.loads(row[0])
@@ -112,17 +113,24 @@ def materialize(db, cfg, day, root):
                         and greek["ms"] < close_minute(d) * 60000
                     )
                 )
-                and (not curr["publication_ms"] or curr["publication_ms"] <= end_ms)
             )
             else None
         )
-        oi_gex = exposure(calibrated, mult, oi)
+        # An OI release changes the stock of open contracts. It has no
+        # bearing on already observed, signed intraday flow.
+        published = (
+            curr is not None
+            and curr["publication_ms"] is not None
+            and curr["publication_ms"] <= end_ms
+        )
+        oi_gex = exposure(calibrated, mult, oi) if published else None
         if oi_gex is not None:
             eligible += 1
         if oi and end >= day:
             positive += 1
         if (
             oi
+            and published
             and mult
             and calibrated
             and calibrated["iv"]
@@ -195,10 +203,15 @@ def materialize(db, cfg, day, root):
         sources=state,
         interruptions=evidence["interruptions"] if evidence else None,
         source_conflicts=evidence["conflicts"] if evidence else None,
+        stream_invalid=evidence["invalid"] if evidence else None,
+        stream_open=bool(evidence["open"])
+        if evidence and evidence["open"] is not None
+        else None,
         released=bool(evidence and evidence["released"]),
         rejected=db.execute(
             """SELECT MAX(COALESCE(SUM(rejected),0),
                 COALESCE((SELECT rejected FROM restored WHERE day=?1 AND root=?2),0))
+                + (SELECT COUNT(*) FROM rejected_history WHERE day=?1 AND root=?2)
                 FROM revisions WHERE day=?1 AND root=?2""",
             (day, root),
         ).fetchone()[0],

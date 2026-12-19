@@ -4,7 +4,7 @@ from decimal import Decimal as D
 import json
 from typing import TypedDict
 
-from .analysis import TESTS, merge_audit
+from .analysis import TESTS, merge_audit, ratio
 from .store import sessions
 
 PAIRS = tuple(f"{a}_{b}" for a, b in TESTS)
@@ -16,6 +16,14 @@ class Report(TypedDict):
     minimum: int
     thresholds: dict[str, str]
     comparison: dict
+
+
+def coverage_details(c):
+    return dict(
+        reverse_coverage=ratio(c["matched"], c["base"]),
+        unmatched_base=c["base"] - c["matched"],
+        unmatched_other=c["other"] - c["matched"],
+    )
 
 
 def check(
@@ -59,6 +67,7 @@ def check(
                 issues.append("pending")
             c = next(row for row in report["comparisons"] if row["pair"] == pair)
             detail = dict(
+                **coverage_details(c),
                 base=c["base"],
                 other=c["other"],
                 matched=c["matched"],
@@ -66,6 +75,8 @@ def check(
                 effective=c["effective"],
                 quote_rate=c["quote_rate"],
                 interruptions=report["interruptions"],
+                stream_open=report.get("stream_open"),
+                stream_invalid=report.get("stream_invalid"),
                 max_weight=c["max_weight"],
                 unknown=report["trades"] - report["signed"],
                 **{k: c[k] for k in limits},
@@ -77,12 +88,23 @@ def check(
                 if method == "live":
                     if report["interruptions"] is None:
                         issues.append("unknown_interruptions")
+                    if report.get("stream_open") is not False:
+                        issues.append(
+                            "unclosed_stream"
+                            if report.get("stream_open")
+                            else "unknown_stream"
+                        )
+                    if report.get("stream_invalid"):
+                        issues.append("stream_invalid")
                     if not report["live"]:
                         issues.append("no_live")
                     continue
                 task = next((r for r in report["sources"] if r["kind"] == method), None)
                 if not task or task["ready"] + task["empty"] != task["total"]:
                     issues.append(f"{method}_incomplete")
+            reverse = detail["reverse_coverage"]
+            if reverse is None or D(reverse) < limits["coverage"]:
+                issues.append("reverse_coverage")
             if c["signed"] < minimum:
                 issues.append("insufficient_sample")
             for metric, threshold in limits.items():
@@ -102,5 +124,5 @@ def check(
         sessions=inspected,
         minimum=minimum,
         thresholds={k: str(v) for k, v in limits.items()},
-        comparison=combined,
+        comparison={**combined, **coverage_details(combined)},
     )

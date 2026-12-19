@@ -20,6 +20,10 @@ impl Observed {
         cell: &OptionCell,
         pending: bool,
     ) -> Result<()> {
+        // A previous-only row marks a gap in the daily timeline.
+        if cell.oi.is_none() && cell.greek_source.is_none() && cell.tape_volume.is_none() {
+            return Ok(());
+        }
         ensure!(self.days < 10_000 && self.last.is_none_or(|d| d < date));
         self.first.get_or_insert(date);
         self.last = Some(date);

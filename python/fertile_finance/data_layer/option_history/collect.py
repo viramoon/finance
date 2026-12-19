@@ -13,7 +13,17 @@ from time import time_ns
 from ..ingest_minutes import NY, OPTIONS, ledger
 from ..ingest_snapshots import RequestError
 from .analysis import dirty, rebuild
-from .rows import at, count, dump, greek, historical, identity, live
+from .rows import (
+    EmptyTrade,
+    at,
+    count,
+    dump,
+    greek,
+    historical,
+    identity,
+    key as trade_key,
+    live,
+)
 from .store import (
     ALIASES,
     DAY,
@@ -72,6 +82,7 @@ def plan(db, cfg, start, end, now, *, daily_only=False):
         raise ValueError("future session")
     writable(db, cfg)
     before = db.total_changes
+    pending = db.execute("SELECT COUNT(*) FROM dirty").fetchone()[0]
     with db:
         for s in sessions(start, end):
             writable(db, cfg)
@@ -87,7 +98,11 @@ def plan(db, cfg, start, end, now, *, daily_only=False):
                     )
             for root in cfg.focus:
                 plan_root(db, cfg, s.day, root, now, daily_only=daily_only)
-    return db.total_changes - before
+    return (
+        db.total_changes
+        - before
+        - (db.execute("SELECT COUNT(*) FROM dirty").fetchone()[0] - pending)
+    )
 
 
 def since_listing(db, cfg, terminal, through, now):
@@ -140,6 +155,7 @@ def import_rows(db, cfg, job, items, ns):
         for r in items:
             if kind == "oi":
                 vals = identity(r, root, d)
+                published = at(r["timestamp"], d)
                 db.execute(
                     """INSERT INTO contracts(day,root,expiry,strike,right,oi,publication_ms,oi_ns)
                     VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(day,root,expiry,strike,right) DO UPDATE SET
@@ -150,8 +166,8 @@ def import_rows(db, cfg, job, items, ns):
                         root,
                         *vals,
                         count(r["open_interest"]),
-                        at(r["timestamp"], d),
-                        ns,
+                        published,
+                        max(ns, midnight(d) + published * MS),
                     ),
                 )
                 if db.execute("SELECT changes()").fetchone()[0] != 1:
@@ -192,7 +208,20 @@ def import_rows(db, cfg, job, items, ns):
     else:
         sql = insert_sql(kind)
         for row in items:
-            key, body = historical(row, d, root, kind, lo, hi, ns)
+            try:
+                key, body = historical(row, d, root, kind, lo, hi, ns)
+            except EmptyTrade:
+                # Keep a reject per source and trade across retries/splits.
+                # Malformed identities and unrelated errors still roll back.
+                key = trade_key(
+                    at(row["trade_timestamp"], d), identity(row, root, d), row
+                )
+                db.execute(
+                    "INSERT OR IGNORE INTO rejected_history VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (day, root, kind, *key),
+                )
+                dirty(db, day, root)
+                continue
             result = db.execute(sql, (day, root, *key, dump(body)))
             if result.rowcount != 1:
                 existing = db.execute(
@@ -234,16 +263,30 @@ def attempt(db, cfg, terminal, job, today):
                     yield item
 
             n = import_rows(db, cfg, job, counted(), ns)
-            if kind == "ordered" and responses:
+            partial = False
+            if kind in VARIANTS and responses:
                 n = db.execute(
-                    """SELECT count(*) FROM pairs WHERE day=? AND root=? AND ms>=?
-                    AND ms<? AND ordered IS NOT NULL""",
+                    f"""SELECT count(*) FROM pairs WHERE day=? AND root=? AND ms>=?
+                    AND ms<? AND {kind} IS NOT NULL""",
                     (job[0], job[1], job[3], job[4]),
                 ).fetchone()[0]
+                # Preserve any usable rows, then recheck a partial first
+                # response once. Explicitly reopening on a late print is
+                # itself a recheck and must not trigger an unbounded loop.
+                if kind == "ordered" and n:
+                    partial = bool(
+                        db.execute(
+                            f"""SELECT 1 FROM work WHERE {JOB} AND completed_ns IS NULL
+                            AND EXISTS(SELECT 1 FROM pairs WHERE day=work.day AND root=work.root
+                            AND ms>=work.lo AND ms<work.hi AND live IS NOT NULL AND ordered IS NULL)""",
+                            job,
+                        ).fetchone()
+                    )
             # Empty snapshots are not evidence for zero open interest. Allow
             # time for the provider's initial morning publication and late batches.
             if (
                 not n
+                and (not responses or kind not in VARIANTS)
                 and job[0] == str(today)
                 and (
                     kind in ("oi", "eod", "quotes", "trades")
@@ -255,10 +298,17 @@ def attempt(db, cfg, terminal, job, today):
                 )
             ):
                 raise RequestError(472)
-            db.execute(
-                f"UPDATE work SET state=?,rows=?,completed_ns=?,attempts=attempts+1,reason=NULL WHERE {JOB}",
-                ("done" if n else "empty", n, ns, *job),
-            )
+            if partial:
+                db.execute(
+                    f"""UPDATE work SET state='waiting',rows=?,completed_ns=?,attempts=attempts+1,
+                    next_ns=?,reason='partial' WHERE {JOB}""",
+                    (n, ns, ns + 60 * SECOND, *job),
+                )
+            else:
+                db.execute(
+                    f"UPDATE work SET state=?,rows=?,completed_ns=?,attempts=attempts+1,reason=NULL WHERE {JOB}",
+                    ("done" if n else "empty", n, ns, *job),
+                )
             if job[1] != "*":
                 dirty(db, job[0], job[1])
         return "ok"
@@ -373,7 +423,9 @@ def _pages(tape, day, root, lo, hi):
 
 def tape_coverage(tape, day, root, symbol):
     capture = tape.execute(
-        """SELECT t.interruptions,t.active,s.trades,s.archive FROM tape_days t
+        """SELECT t.interruptions,t.invalid,s.trades,s.archive,
+         (t.active OR EXISTS(SELECT 1 FROM tape_intervals i WHERE i.day=t.day AND i.reason IS NULL)) AS open
+         FROM tape_days t
          LEFT JOIN tape_series s ON s.day=t.day AND s.symbol=? WHERE t.day=?""",
         (symbol, day),
     ).fetchone()
@@ -391,6 +443,33 @@ def tape_coverage(tape, day, root, symbol):
         ).fetchone()
     )
     return capture, conflict, released
+
+
+def record_stream(db, day, root, capture, conflict, released):
+    # Stream-wide invalid messages cannot be attributed to an option root.
+    # Keep them separate from per-root rejected rows and source conflicts.
+    metadata = (
+        capture["interruptions"],
+        conflict,
+        released,
+        capture["invalid"],
+        capture["open"],
+    )
+    existing = db.execute(
+        """SELECT interruptions,conflicts,released,invalid,open FROM source_days
+        LEFT JOIN stream_status USING(day,root) WHERE day=? AND root=?""",
+        (day, root),
+    ).fetchone()
+    if not existing or tuple(existing) != metadata:
+        db.execute(
+            "INSERT OR REPLACE INTO source_days VALUES(?,?,?,?,?)",
+            (day, root, *metadata[:3]),
+        )
+        db.execute(
+            "INSERT OR REPLACE INTO stream_status VALUES(?,?,?,?)",
+            (day, root, *metadata[3:]),
+        )
+        dirty(db, day, root)
 
 
 def read_live(db, cfg, base, d, root, *, force=False, now=None):
@@ -419,18 +498,8 @@ def read_live(db, cfg, base, d, root, *, force=False, now=None):
                 return 0
             if capture["archive"] != f"{pinned[0]}:{pinned[1]}":
                 raise ValueError("changed local tape revision")
-        metadata = (capture["interruptions"], conflict, released)
-        existing = db.execute(
-            "SELECT interruptions,conflicts,released FROM source_days WHERE day=? AND root=?",
-            (day, root),
-        ).fetchone()
-        if not existing or tuple(existing) != metadata:
-            with db:
-                db.execute(
-                    "INSERT OR REPLACE INTO source_days VALUES(?,?,?,?,?)",
-                    (day, root, *metadata),
-                )
-                dirty(db, day, root)
+        with db:
+            record_stream(db, day, root, capture, conflict, released)
         if released or not capture["trades"]:
             return 0
         known = dict(

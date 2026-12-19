@@ -5,7 +5,7 @@ import json
 from ..history_partitions import frames
 from ..ingest_minutes import OPTIONS, ledger
 from .analysis import dirty, rebuild
-from .collect import insert_sql, tape_coverage
+from .collect import insert_sql, record_stream, tape_coverage
 from .rows import EmptyTrade, count, dump, live
 from .store import ALIASES, MS, midnight, require_space, verify_tape
 
@@ -64,7 +64,7 @@ def restore(db, cfg, base, archive, alias, d, root, stop):
             if row:
                 marker = row["archive"]
                 if marker:
-                    metadata = (row["interruptions"], conflicts, released)
+                    metadata = (row, conflicts, released)
                 elif row["trades"]:
                     raise ValueError("unverified local partition")
     # Obtain the pinned receipt before taking the research transaction. The
@@ -92,11 +92,9 @@ def restore(db, cfg, base, archive, alias, d, root, stop):
                     "cannot bind existing native records to foreign archive"
                 )
             db.execute("DELETE FROM source_days WHERE day=? AND root=?", (day, root))
+            db.execute("DELETE FROM stream_status WHERE day=? AND root=?", (day, root))
         else:
-            db.execute(
-                "INSERT OR REPLACE INTO source_days VALUES(?,?,?,?,?)",
-                (day, root, *metadata),
-            )
+            record_stream(db, day, root, *metadata)
         sql = insert_sql("live")
         inserted = 0
         rejected = 0

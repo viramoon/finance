@@ -931,3 +931,202 @@ class Case(unittest.TestCase):
             wait.assert_called_once_with(60)
             emit.assert_called_once_with({"state": "storage_low"})
             self.assertEqual(invoke.call_count, 2)
+
+    def test_unpublished_oi_does_not_erase_seen_flow(self):
+        self.load("ordered", trade())
+        self.load(
+            "minute",
+            greek(
+                timestamp=DAY + "T09:31:00.000",
+                underlying_timestamp=DAY + "T09:30:59.990",
+            ),
+        )
+        self.result()
+        self.assertEqual(self.cells()[0]["flow_gex"], "-90000")
+        self.load("oi", oi(100, timestamp=DAY + "T09:32:00.000"))
+        self.assertEqual(self.result()["modelled"], 0)
+        self.assertIsNone(self.cells()[0]["gex"])
+        self.assertEqual(self.cells()[0]["flow_gex"], "-90000")
+
+    def test_availability_cannot_precede_exchange_timestamp(self):
+        seed_tape(self.base)
+        before = midnight(D0) + OPEN * 1_000_000
+        with closing(sqlite3.connect(self.base / OPTIONS)) as tape, tape:
+            tape.execute("UPDATE prints SET received_ns=?", (before,))
+        read_live(self.db, self.cfg, self.base, D0, SYN)
+        with self.db:
+            import_rows(
+                self.db,
+                self.cfg,
+                (DAY, SYN, "ordered", OPEN, OPEN + 60_000),
+                [trade()],
+                before,
+            )
+        native, ordered = self.db.execute("SELECT live,ordered FROM pairs").fetchone()
+        for record in (native, ordered):
+            self.assertEqual(
+                json.loads(record)["available_ns"], str(before + 22_000_000)
+            )
+
+    def test_zero_noncorrection_does_not_poison_a_slice_or_disappear_on_retry(self):
+        items = [
+            trade(),
+            trade(-16, price="0"),
+            trade(-17, size="0"),
+            trade(-18, price="0", condition="40"),
+        ]
+        self.load("strict", *items)
+        self.load("strict", *items)
+        s = self.result()
+        self.assertEqual((s["rejected"], s["trades"], s["corrections"]), (2, 1, 1))
+        with self.assertRaises(ValueError):
+            self.load("inclusive", trade(), trade(-13, symbol="OTHER"))
+        self.assertEqual(
+            self.db.execute("SELECT COUNT(inclusive) FROM pairs").fetchone()[0], 0
+        )
+
+    def test_partial_ordered_rechecked_once_and_both_coverage_directions_required(self):
+        from fertile_finance.data_layer.option_history.acceptance import check
+
+        class Partial:
+            base = self.base
+
+            @contextmanager
+            def rows(self, *_):
+                yield [trade()], STAMP
+
+        for seq in (-15, -14):
+            seed_tape(self.base, seq=seq)
+        read_live(self.db, self.cfg, self.base, D0, SYN, now=STAMP)
+        job = (DAY, SYN, "ordered", OPEN, OPEN + 3600000)
+        with self.db:
+            self.db.execute("UPDATE source_days SET interruptions=0")
+            self.db.execute(
+                "INSERT INTO work(day,root,kind,lo,hi) VALUES(?,?,?,?,?)", job
+            )
+        self.assertEqual(attempt(self.db, self.cfg, Partial(), job, D0), "ok")
+        row = self.db.execute("SELECT state,reason,next_ns,rows FROM work").fetchone()
+        self.assertEqual(tuple(row), ("waiting", "partial", STAMP + 60 * 10**9, 1))
+        self.assertEqual(attempt(self.db, self.cfg, Partial(), job, D0), "ok")
+        self.assertEqual(
+            self.db.execute("SELECT state FROM work").fetchone()[0], "done"
+        )
+        self.result()
+        result = check(self.db, SYN, D0, D0, "live_ordered")
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["sessions"][0]["issues"], ["reverse_coverage"])
+        self.assertEqual(result["comparison"]["coverage"], "1")
+        self.assertEqual(result["comparison"]["reverse_coverage"], "0.5")
+        self.assertEqual(result["comparison"]["unmatched_base"], 1)
+        self.load("ordered", trade(-14))
+        self.result()
+        self.assertTrue(check(self.db, SYN, D0, D0, "live_ordered")["passed"])
+
+    def test_unclosed_interval_and_feed_wide_invalid_never_approve_live_audit(self):
+        from fertile_finance.data_layer.option_history.acceptance import check
+
+        seed_tape(self.base)
+        with closing(sqlite3.connect(self.base / OPTIONS)) as tape, tape:
+            tape.execute("UPDATE tape_days SET interruptions=0,active=0,invalid=17")
+            tape.execute(
+                "INSERT INTO tape_intervals(day,start_ns) VALUES(?,?)", (DAY, STAMP)
+            )
+        read_live(self.db, self.cfg, self.base, D0, SYN)
+        self.load("ordered", trade())
+        with self.db:
+            self.db.execute(
+                "INSERT INTO work(day,root,kind,lo,hi,state) VALUES(?,?,?,?,?,'done')",
+                (DAY, SYN, "ordered", OPEN, OPEN + 3600000),
+            )
+        report = self.result()
+        self.assertEqual(
+            (report["stream_open"], report["stream_invalid"], report["rejected"]),
+            (True, 17, 0),
+        )
+        result = check(self.db, SYN, D0, D0, "live_ordered")
+        self.assertFalse(result["passed"])
+        self.assertEqual(
+            set(result["sessions"][0]["issues"]), {"unclosed_stream", "stream_invalid"}
+        )
+
+    def test_new_partitions_invalidate_existing_daily_report(self):
+        plan(self.db, self.cfg, D0, D0, STAMP, daily_only=True)
+        self.load("oi", oi(9))
+        self.assertEqual(len(self.result()["sources"]), 2)
+        self.assertGreater(plan(self.db, self.cfg, D0, D0, STAMP), 0)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM dirty").fetchone()[0], 1)
+        self.assertIn("ordered", {s["kind"] for s in self.result()["sources"]})
+        self.assertEqual(plan(self.db, self.cfg, D0, D0, STAMP), 0)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM dirty").fetchone()[0], 0)
+
+    def test_targeted_projection_bypasses_unrelated_dirty_backlog(self):
+        from unittest.mock import patch
+        from fertile_finance.runtime import options
+
+        with TemporaryDirectory() as other:
+            data = Path(other).resolve()
+            base = radar_root(data, create=True)
+            seed_tape(base)
+            with research(base, self.cfg, write=True) as db, db:
+                db.executemany(
+                    "INSERT INTO dirty VALUES(?,?)",
+                    ((DAY, f"A{i}") for i in range(502)),
+                )
+            settings = data / "synthetic.json"
+            settings.touch(mode=0o600)
+            settings.write_text(
+                json.dumps(
+                    dict(
+                        license="synthetic",
+                        focus=[SYN],
+                        slice_minutes=60,
+                        record_local=True,
+                        derive_non_display=True,
+                        display_live=True,
+                    )
+                )
+            )
+            args = options.parser().parse_args(
+                [
+                    "--config",
+                    str(settings),
+                    "--data-root",
+                    str(data),
+                    "project",
+                    "--root",
+                    SYN,
+                    "--start",
+                    DAY,
+                    "--end",
+                    DAY,
+                ]
+            )
+            with patch.object(options, "emit"):
+                self.assertEqual(options.run(args, Event()), 0)
+            with research(base, self.cfg, write=False) as db:
+                self.assertEqual(
+                    db.execute("SELECT root FROM reports").fetchone()[0], SYN
+                )
+                self.assertEqual(
+                    db.execute("SELECT count(*) FROM dirty").fetchone()[0], 502
+                )
+
+    def test_restricted_condition_does_not_hide_invalid_or_stale_prices(self):
+        rows = [
+            trade(condition="134", bid_condition="999", ask_condition="999"),
+            trade(-16, condition="134", quote_timestamp=DAY + "T09:29:58.000"),
+        ]
+        for kind in ("strict", "inclusive"):
+            self.load(kind, *rows)
+        result = self.result()
+        sample = result["comparisons"][-1]
+        self.assertEqual(
+            (
+                sample["matched"],
+                sample["signed"],
+                sample["quoted"],
+                sample["quote_rate"],
+            ),
+            (2, 0, 0, None),
+        )
+        self.assertEqual(result["missing"], 2)

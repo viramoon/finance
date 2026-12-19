@@ -63,3 +63,18 @@ CREATE TABLE IF NOT EXISTS active_scope(identity TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS restored(
  day TEXT NOT NULL,root TEXT NOT NULL,partition_key TEXT NOT NULL,digest TEXT NOT NULL,rejected INTEGER NOT NULL,
  PRIMARY KEY(day,root)) WITHOUT ROWID;
+-- A zero-valued non-correction is not a fill. Keep its identity for the
+-- audit, counting repeat HTTP deliveries of the same method only once.
+CREATE TABLE IF NOT EXISTS rejected_history(
+ day TEXT NOT NULL,root TEXT NOT NULL,kind TEXT NOT NULL,ms INTEGER NOT NULL,
+ expiry TEXT NOT NULL,strike INTEGER NOT NULL,right TEXT NOT NULL,
+ seq INTEGER NOT NULL,exchange INTEGER NOT NULL,condition INTEGER NOT NULL,
+ PRIMARY KEY(day,root,kind,ms,expiry,strike,right,seq,exchange,condition)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS stream_status(
+ day TEXT NOT NULL,root TEXT NOT NULL,invalid INTEGER NOT NULL,open INTEGER NOT NULL,
+ PRIMARY KEY(day,root)) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS task_planned AFTER INSERT ON work
+WHEN NEW.root!='*' AND EXISTS(SELECT 1 FROM reports WHERE day=NEW.day AND root=NEW.root)
+BEGIN
+ INSERT OR IGNORE INTO dirty VALUES(NEW.day,NEW.root);
+END;

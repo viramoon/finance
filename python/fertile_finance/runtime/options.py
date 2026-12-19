@@ -18,7 +18,7 @@ from ..data_layer.history_archive import History
 from ..data_layer.option_history.acceptance import PAIRS, check
 from ..data_layer.option_history.restore import restore
 from ..data_layer.option_history.collect import plan, read_live, since_listing
-from ..data_layer.option_history.project import publish
+from ..data_layer.option_history.project import materialize
 from ..data_layer.option_history.runner import drain, status
 from ..data_layer.option_history.store import (
     Settings,
@@ -127,7 +127,7 @@ def run(args, stop):
                                 "INSERT OR IGNORE INTO dirty VALUES(?,?)",
                                 (str(s.day), root),
                             )
-                    publish(db, cfg, 500)
+                        materialize(db, cfg, str(s.day), root)
                 emit(dict(imported=seen))
             case "audit":
                 if args.end >= today or (args.end - args.start).days > 365:
@@ -154,7 +154,7 @@ def run(args, stop):
                     seen += restore(
                         db, cfg, base, archive, args.series, s.day, args.root, stop
                     )
-                    publish(db, cfg, 500)
+                    materialize(db, cfg, str(s.day), args.root)
                 emit(dict(imported=seen))
             case "status":
                 emit(status(db, args.start, args.end, args.root))

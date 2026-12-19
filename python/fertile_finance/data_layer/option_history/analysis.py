@@ -6,7 +6,7 @@ from decimal import Decimal as D
 from typing import TypedDict
 import json
 
-from .rows import CORRECTIONS, dump
+from .rows import CORRECTIONS, dump, firm
 from .store import VARIANTS, exact
 
 # The first source is the comparison baseline. Denominators are explicit
@@ -53,10 +53,11 @@ def match(a, b):
     return a["price"] == b["price"] and a["size"] == b["size"]
 
 
-def valid_book(a):
+def valid_book(a, ms):
     return (
         a.get("quote_ms") is not None
-        and a.get("side") != "nonfirm"
+        and 0 <= ms - a["quote_ms"] <= 1500
+        and firm(a)
         and a.get("bid_size", "0") != "0"
         and a.get("ask_size", "0") != "0"
         and 0 < D(a["bid"]) < D(a["ask"])
@@ -90,11 +91,7 @@ def compare(v, a, b, ms, multiplier):
         v["conflicts"] += 1
         return
     v["matched"] += 1
-    if (
-        valid_book(a)
-        and valid_book(b)
-        and ms - min(a["quote_ms"], b["quote_ms"]) <= 1500
-    ):
+    if valid_book(a, ms) and valid_book(b, ms):
         v["quoted"] += 1
         if a["bid"] == b["bid"] and a["ask"] == b["ask"]:
             v["same_quote"] += 1
@@ -283,7 +280,7 @@ def rebuild(db, cfg, day: str, root: str, lo: int, hi: int):
         stats["recovered"] += int(not r["live"])
         stats["same_ms"] += int(best.get("quote_ms") == m)
         stats["unstable"] += int(quality in ("unstable", "single"))
-        stats["missing"] += int(not valid_book(best))
+        stats["missing"] += int(not valid_book(best, m))
         stats["signed"] += int(signed)
         stats["unusual"] += int(large)
         totals = groups[(*key, minute)]

@@ -49,6 +49,10 @@ pub struct OptionSession {
     pub sources: Vec<OptionTaskCount>,
     pub interruptions: Option<u64>,
     pub source_conflicts: Option<u64>,
+    /// Feed-wide count. Invalid packets cannot reliably be attributed to a root.
+    pub stream_invalid: Option<u64>,
+    /// Still open at the time of the last live-tape observation.
+    pub stream_open: Option<bool>,
     pub released: bool,
     pub rejected: u64,
     pub contracts: u32,

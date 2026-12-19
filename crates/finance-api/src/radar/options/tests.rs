@@ -214,3 +214,18 @@ fn prior_observations_outside_the_visible_months_exclude_future_prints() {
     assert_eq!(o.dealer.as_deref(), Some("-5.777776"));
     assert_eq!(o.unknown.as_deref(), Some("4"));
 }
+
+#[test]
+fn previous_only_gaps_do_not_extend_the_observation_window() {
+    let mut observed = lifetime::Observed::default();
+    let mut value: OptionCell = serde_json::from_str(&cell(EXP, "12.125", "P")).unwrap();
+    let day = DAY.parse::<NaiveDate>().unwrap();
+    observed.include(day, &value, false).unwrap();
+    value.oi = None;
+    value.change = None;
+    observed
+        .include(day.succ_opt().unwrap(), &value, true)
+        .unwrap();
+    let result = observed.finish().unwrap();
+    assert_eq!((result.days, result.last, result.pending_days), (1, day, 0));
+}

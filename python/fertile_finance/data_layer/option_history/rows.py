@@ -6,7 +6,7 @@ import json
 import re
 
 from ...core.market_protocol import DecimalText
-from .store import DAY, close_minute, exact, root_name
+from .store import DAY, MS, close_minute, exact, midnight, root_name
 
 CORRECTIONS = {40, 41, 42, 43, 44, 117}
 ELIGIBLE = {0, 18, 95, 145, 146}
@@ -89,6 +89,10 @@ def key(ms, contract, t):
     )
 
 
+def firm(q):
+    return all(q.get(side + "_condition") in FIRM | {None} for side in ("bid", "ask"))
+
+
 def classify(p, q, cond, ms):
     if cond in CORRECTIONS:
         return "correction", None
@@ -98,7 +102,7 @@ def classify(p, q, cond, ms):
         return "missing", None
     if not 0 <= ms - q["quote_ms"] <= 1500:
         return "stale", None
-    if any(q.get(side + "_condition") not in FIRM | {None} for side in ("bid", "ask")):
+    if not firm(q):
         return "nonfirm", None
     if not all(q.get(x) not in (None, "0") for x in ("bid_size", "ask_size")):
         return "thin", None
@@ -188,7 +192,8 @@ def live(row, day, root):
                 raise ValueError("bad delivery order")
             orders["quote_order"] = str(count(q["quote_order"]))
     i = key(count(t["ms_of_day"], limit=DAY - 1), contract, t)
-    return i, sample(t, i[0], i[-1], q, row["received_ns"], orders)
+    available = max(row["received_ns"], midnight(day) + i[0] * MS)
+    return i, sample(t, i[0], i[-1], q, available, orders)
 
 
 def historical(t, day, root, kind, lo, hi, ns):
@@ -203,7 +208,7 @@ def historical(t, day, root, kind, lo, hi, ns):
         if kind == "strict" and qms == ms:
             raise ValueError("strict quote order not honored")
         book = {**t, "ms_of_day": qms}
-    return i, sample(t, ms, i[-1], book, ns)
+    return i, sample(t, ms, i[-1], book, max(ns, midnight(day) + ms * MS))
 
 
 def greek(r, day, root, kind, lo, hi, ns):
@@ -228,7 +233,7 @@ def greek(r, day, root, kind, lo, hi, ns):
     )
     data = dict(
         ms=ms,
-        available_ns=str(ns),
+        available_ns=str(max(ns, midnight(day) + ms * MS)),
         source=kind,
         spot_ms=spot_ms,
         spot=spot if valid else None,
