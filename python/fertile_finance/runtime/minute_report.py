@@ -9,7 +9,7 @@ import sqlite3
 import stat
 
 from .diagnostics import CODES
-from .execution_checks import BUY_BLOCKS, order_key
+from .execution_checks import ledger_state, order_key
 
 
 class ReportError(ValueError):
@@ -53,39 +53,27 @@ def _votes(rules):
     return "".join("?" if x is None else "+" if x else "-" for x in rules)
 
 
-def _execution(db, trace, plan, symbol, signal):
+def _execution(db, has_attempts, trace, plan, symbol, signal):
     if db is None:
         return {"attempt": "no_ledger", "order": "unknown", "probe": "unobserved"}
-    attempt = db.execute(
-        """SELECT result FROM minute_attempts WHERE trace=?
-           AND result NOT IN ('verified','probe_offline') ORDER BY rowid DESC LIMIT 1""",
-        (trace,),
-    ).fetchone()
-    probe = db.execute(
-        """SELECT result FROM minute_attempts WHERE trace=?
-           AND result IN ('verified','probe_offline') ORDER BY rowid DESC LIMIT 1""",
-        (trace,),
-    ).fetchone()
+
+    def latest(probe):
+        if not has_attempts:
+            return None
+        return db.execute(
+            """SELECT result FROM minute_attempts WHERE trace=? AND probe=?
+               ORDER BY rowid DESC LIMIT 1""",
+            (trace, int(probe)),
+        ).fetchone()
+
+    attempt = latest(False)
+    probe = latest(True)
     order = db.execute(
-        """SELECT status,filled,delta FROM executions
+        """SELECT target,previous,delta,status,filled FROM executions
            WHERE ref=? AND plan=? AND instrument=? AND signal_ns=?""",
         (order_key(plan, symbol, signal), plan, symbol, signal),
     ).fetchone()
-    state = "none"
-    if order:
-        status, filled, delta = order
-        if status in BUY_BLOCKS or status in ("not_sent", "pending", "unchanged"):
-            state = status
-        elif (
-            status in ("Filled", "Cancelled", "ApiCancelled")
-            and type(filled) is int
-            and type(delta) is int
-        ):
-            state = (
-                "full" if filled == abs(delta) else "partial" if filled else "cancelled"
-            )
-        else:
-            state = "unknown"
+    state = ledger_state(*order) if order else "none"
     return {
         "attempt": _code(attempt[0]) if attempt else "unobserved",
         "order": state,
@@ -108,6 +96,15 @@ def report(root: Path, last: int, trace: str | None):
         if len(ledgers) > 1:
             raise ReportError("ambiguous_ledger")
         ledger = _reader(stack, ledgers[0]) if ledgers else None
+        # A policy refusal or reconciliation can create an execution ledger
+        # without starting a follower. Never create or migrate it while reading.
+        has_attempts = (
+            ledger is not None
+            and ledger.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='minute_attempts'"
+            ).fetchone()
+            is not None
+        )
         for symbol, token, plan, shares, raw, follow, stamp, end in source.execute(
             """SELECT m.instrument_id,trace,m.plan_sha256,target_shares,evidence,following,at_ns,signal_ns
                FROM minute_decisions m JOIN trial_frames f USING(replay_offset,plan_sha256)
@@ -117,7 +114,7 @@ def report(root: Path, last: int, trace: str | None):
             if not re.fullmatch("[0-9a-f]{32}", token) or len(raw) > 65536:
                 raise ReportError("invalid_frame")
             audit = json.loads(raw)
-            outcome = _execution(ledger, token, plan, symbol, end)
+            outcome = _execution(ledger, has_attempts, token, plan, symbol, end)
             outcomes[outcome["order"]] += 1
             gates = [_code(reason) for reason in audit["reasons"]]
             sleeves = [

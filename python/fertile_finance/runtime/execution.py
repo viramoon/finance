@@ -29,7 +29,14 @@ import time
 from ..domain.strategy_evaluation import _unique_object
 from . import diagnostics, trial
 from .targets import BUNDLE_LIMITS_VERSION, digest_row
-from .execution_checks import BUY_BLOCKS, Halt, order_key, require
+from .execution_checks import (
+    BUY_BLOCKS,
+    FINAL_STATUSES as _FINAL_STATUSES,
+    Halt,
+    ledger_state,
+    order_key,
+    require,
+)
 from .execution_layer import (
     Book,
     Intent,
@@ -383,9 +390,6 @@ def simulate(source, db, market: Market | None = None, venue="local", *, end=Non
     return count
 
 
-_FINAL_STATUSES = ("Filled", "Cancelled", "ApiCancelled")
-
-
 def settle(db, ref, status, filled):
     require(status in _FINAL_STATUSES, "order_unconfirmed")
     (qty,) = db.execute(
@@ -530,41 +534,22 @@ def _buy_gate(db, limits, intent, price, position_limit):
     spent, count = Decimal(0), 0
     # Validate before filtering. SQLite CAST would silently turn corrupted
     # text into zero, or omit a buy with a damaged delta from the budget.
-    for target, previous, delta, limit, status, filled, stamp in db.execute(
-        "SELECT target,previous,delta,price,status,filled,created_ns FROM executions"
+    for target, previous, delta, limit, status, filled, stamp, signal in db.execute(
+        "SELECT target,previous,delta,price,status,filled,created_ns,signal_ns FROM executions"
     ):
         require(
             isinstance(stamp, str)
             and re.fullmatch("[1-9][0-9]{0,18}", stamp)
-            and int(stamp) <= now,
+            and isinstance(signal, str)
+            and re.fullmatch("[1-9][0-9]{0,18}", signal)
+            and int(signal) <= int(stamp) <= now,
             "ledger_clock",
         )
-        require(
-            type(target) is int
-            and type(previous) is int
-            and type(delta) is int
-            and target >= 0
-            and previous >= 0
-            and delta == target - previous,
-            "inconsistent_ledger",
-        )
-        if status in BUY_BLOCKS or status == "not_sent" or status == "unchanged":
-            require(
-                type(filled) is int
-                and filled == 0
-                and (status == "unchanged") == (delta == 0)
-                and (status not in BUY_BLOCKS or delta > 0),
-                "inconsistent_ledger",
-            )
+        state = ledger_state(target, previous, delta, status, filled)
+        require(state != "inconsistent_ledger", "inconsistent_ledger")
+        require(state != "pending", "order_unconfirmed")
+        if status in BUY_BLOCKS or status in ("not_sent", "unchanged"):
             continue
-        require(status in _FINAL_STATUSES, "order_unconfirmed")
-        require(
-            type(filled) is int
-            and delta != 0
-            and 0 <= filled <= abs(delta)
-            and (status != "Filled" or filled == abs(delta)),
-            "inconsistent_ledger",
-        )
         if delta > 0 and int(stamp) >= since:
             count += 1
             spent += delta * money(limit)
@@ -709,11 +694,7 @@ def paper(
         require(
             all(t.stamp == observed[4] for t in targets), "inconsistent_target_time"
         )
-        if db.execute(
-            """SELECT 1 FROM trial_attempts WHERE replay_offset=? AND plan_sha256=?
-            AND result='closed_skip' LIMIT 1""",
-            (offset, limits.plan_sha256),
-        ).fetchone():
+        if trial.skipped(db, offset, limits.plan_sha256, observed[2], observed[4]):
             _checked_positions(broker, limits)
             raise Halt("outside_regular_session")
     todo = []
@@ -958,8 +939,10 @@ def _follow_paper(
     offset = 0
     target_count = None
     check_started = None
+    probe_offset = None
     try:
         while True:
+            probe_offset = None
             check_started = time.monotonic_ns()
             current = checkpoint(source)
             require(current >= offset, "checkpoint_regressed")
@@ -970,6 +953,7 @@ def _follow_paper(
                 progress.beat("waiting_session", offset)
             elif seen is not None and (retry_probe or seen == offset):
                 if verify_every and now >= verify_at:
+                    probe_offset = seen
                     progress.beat("verifying", seen)
                     try:
                         with quiet_sdk(), Gateway(account) as gateway:
@@ -1130,14 +1114,22 @@ def _follow_paper(
         if db.in_transaction:
             db.rollback()
         reason = str(exc) if isinstance(exc, Halt) else "execution_unavailable"
-        progress.beat("halted", offset, result=reason, targets=target_count)
+        failed_at = offset if probe_offset is None else probe_offset
+        progress.beat(
+            "halted",
+            failed_at,
+            result=reason,
+            targets=target_count,
+            probe=probe_offset is not None,
+        )
         diagnostics.execution(
             source,
             limits.plan_sha256,
-            offset,
+            failed_at,
             reason,
             total=target_count,
             started=check_started,
+            probe=probe_offset is not None,
         )
         raise
 

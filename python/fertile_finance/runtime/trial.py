@@ -80,12 +80,28 @@ def setup(db: sqlite3.Connection, *, decisions: bool, policy: str = "") -> None:
             )""")
         db.execute("CREATE INDEX IF NOT EXISTS trial_times ON trial_attempts(at_ns)")
         db.execute("""CREATE TABLE IF NOT EXISTS minute_attempts(
-            trace TEXT NOT NULL, at_ns INTEGER NOT NULL, result TEXT NOT NULL
+            trace TEXT NOT NULL, at_ns INTEGER NOT NULL, result TEXT NOT NULL,
+            probe INTEGER NOT NULL CHECK(probe IN (0,1))
         ) STRICT""")
         db.execute("CREATE INDEX IF NOT EXISTS by_trace ON minute_attempts(trace)")
         db.execute(
             "CREATE INDEX IF NOT EXISTS trial_closes ON trial_attempts(replay_offset,plan_sha256) WHERE result='closed_skip'"
         )
+
+
+def skipped(db, offset, plan, kind, event_ns):
+    # Rebuilding the feed may shift byte offsets in either direction.
+    if kind == "ib_strategy":
+        return db.execute(
+            """SELECT 1 FROM minute_attempts WHERE trace=? AND result='closed_skip'
+               AND probe=0 LIMIT 1""",
+            (token("decision", plan, event_ns),),
+        ).fetchone()
+    return db.execute(
+        """SELECT 1 FROM trial_attempts WHERE replay_offset=? AND plan_sha256=?
+           AND result='closed_skip' LIMIT 1""",
+        (offset, plan),
+    ).fetchone()
 
 
 def record_frame(db, offset, plan, event_ns, kind, follow):
@@ -116,7 +132,16 @@ class Progress:
         self.state = None
         self.offset = 0
 
-    def beat(self, state: str, offset: int, *, result=None, count=None, targets=None):
+    def beat(
+        self,
+        state: str,
+        offset: int,
+        *,
+        result=None,
+        count=None,
+        targets=None,
+        probe=False,
+    ):
         # Call only between transactions. No file I/O in the last order check.
         self.offset = offset
         now = time.monotonic_ns()
@@ -137,8 +162,13 @@ class Progress:
         with self.db:
             if signal:
                 self.db.execute(
-                    "INSERT INTO minute_attempts VALUES(?,?,?)",
-                    (token("decision", self.plan, signal[0]), stamp, result),
+                    "INSERT INTO minute_attempts(trace,at_ns,result,probe) VALUES(?,?,?,?)",
+                    (
+                        token("decision", self.plan, signal[0]),
+                        stamp,
+                        result,
+                        int(probe or result in ("verified", "probe_offline")),
+                    ),
                 )
             if result is not None:
                 self.db.execute(

@@ -76,4 +76,4 @@ scripts/finance-strategies report --last 60
 scripts/finance-strategies report --trace "$TRACE"
 ```
 
-按时间正序查看最近 1 至 1000 条或指定追踪号。`warmed/required` 是预热进度，`missing` 是缺值数，`entry/exit` 按声明顺序用 `+`、`-`、`?` 表示成立、未成立、缺值。`target` 区分无目标、零目标和多头，`attempt` 为本机执行尝试结果，`probe` 单列同一信号下最近一次空闲探测，`order` 区分无账本、无记录、阻断、未确认、未变化、未送出、撤单、部分及全部成交。`lag_ms` 仅对跟随帧有意义。先定位预热、缺口和风险原因，再比对执行与账本；`no_ledger` 或 `unobserved` 都不能证明未曾送单。分享前复核摘要，不外发原始 SQLite、配置、路径、价格、账户、策略正文或凭据。
+按时间正序查看最近 1 至 1000 条或指定追踪号。`warmed/required` 是预热进度，`missing` 是缺值数，`entry/exit` 按声明顺序用 `+`、`-`、`?` 表示成立、未成立、缺值。`target` 区分无目标、零目标和多头，`attempt` 为本机执行尝试结果，`probe` 单列同一信号下最近一次空闲探测，`order` 区分无账本、无记录、阻断、未确认、未变化、未送出、撤单、部分及全部成交。`lag_ms` 仅对跟随帧有意义。首次启动被拒或仅运行过对账时，可能只存在订单表。探测和执行尝试都标为 `unobserved`，仍单独核对订单。空闲探测的终止错误记录在 `probe`，不会改写原有尝试。收盘跳过和委托使用计划与信号时间去重，不依赖回放文件位置。`inconsistent_ledger` 或 `ledger_clock` 表示账本内部矛盾或时间戳异常，应保留原库并停机核对。先定位预热、缺口和风险原因，再比对执行与账本；`no_ledger` 或 `unobserved` 都不能证明未曾送单。分享前复核摘要，不外发原始 SQLite、配置、路径、价格、账户、策略正文或凭据。

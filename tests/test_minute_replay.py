@@ -16,6 +16,7 @@ from unittest.mock import Mock, patch
 from fertile_finance.domain.minute_strategy import MinutePlan
 from fertile_finance.runtime import decision, diagnostics, execution, paper_feed, trial
 from fertile_finance.runtime.execution_checks import Halt
+from fertile_finance.runtime import paper_gateway
 from fertile_finance.runtime.execution_layer import Book, Intent
 from fertile_finance.runtime.minute_report import report
 from fertile_finance.runtime import strategy_library as library
@@ -286,6 +287,113 @@ class MinuteReplayTests(unittest.TestCase):
             ("none", "closed_skip", "probe_offline"),
         )
 
+    def test_skipped_signal_survives_rebuild_and_disregards_offset_collision(self):
+        self.prepare()
+        offset = execution.checkpoint(self.source)
+        progress = trial.Progress(self.db, self.digest, True, source=self.source)
+        progress.beat("following", offset, result="closed_skip", count=0, targets=1)
+        with self.db:
+            self.db.execute("UPDATE trial_attempts SET replay_offset=replay_offset-1")
+        with self.assertRaisesRegex(Halt, "outside_regular_session"):
+            self.execute()
+        self.broker.submit.assert_not_called()
+        self.now += paper_feed.MINUTE
+        self.consume(self.bars[:4], follow=True)
+        with self.source:
+            self.source.execute("UPDATE trial_heartbeat SET state='following'")
+        with self.db:
+            self.db.execute(
+                "UPDATE trial_attempts SET replay_offset=?",
+                (execution.checkpoint(self.source),),
+            )
+        self.assertEqual(self.execute(), 1)
+        self.broker.submit.assert_called_once()
+
+    def test_fatal_probe_is_attached_to_seen_minute_without_overwriting_attempt(self):
+        self.prepare()
+
+        def advance(_):
+            if check.call_count == 1:
+                self.now += paper_feed.MINUTE
+                self.consume(self.bars[:4], follow=True)
+
+        with (
+            patch.object(paper_gateway, "Gateway") as gateway,
+            patch.object(paper_gateway, "endpoint", return_value="local"),
+            patch.object(paper_gateway, "clients", return_value=(1, 2)),
+            patch.object(
+                execution,
+                "_inspect",
+                side_effect=[Halt("disconnected"), Halt("open_orders")],
+            ) as check,
+            patch.object(execution.time, "sleep", side_effect=advance),
+            patch.object(execution.time, "monotonic", side_effect=[0, 1, 2, 3, 64, 65]),
+            self.assertRaisesRegex(Halt, "open_orders"),
+        ):
+            gateway.return_value.__enter__.return_value = self.broker
+            execution._follow_paper(
+                self.source,
+                self.db,
+                "test",
+                self.limits,
+                True,
+                self.market,
+                False,
+                1,
+                True,
+                self.plan,
+            )
+        prior, current = report(self.root, 2, None)["frames"]
+        self.assertEqual(
+            (prior["order"], prior["attempt"], prior["probe"]),
+            ("full", "checked", "open_orders"),
+        )
+        self.assertEqual(
+            (current["attempt"], current["probe"]), ("unobserved", "unobserved")
+        )
+        self.assertTrue(
+            any(
+                r["code"] == "open_orders" and r["trace"] == prior["trace"]
+                for r in self.records
+            )
+        )
+        self.broker.submit.assert_called_once()
+
+    def test_partial_startup_ledger_and_inconsistent_orders_are_read_only(self):
+        self.prepare()
+        with self.db:
+            self.db.execute("DROP TABLE minute_attempts")
+
+        def summary():
+            item = report(self.root, 1, None)["frames"][0]
+            self.assertEqual(
+                (item["attempt"], item["probe"]), ("unobserved", "unobserved")
+            )
+            return item["order"]
+
+        self.assertEqual(summary(), "none")
+        t = execution.batch(self.source, execution.checkpoint(self.source))[0]
+        with self.db:
+            execution.journal(self.db, t, 0, Decimal("101"), "Filled", 2, 37)
+        self.assertEqual(summary(), "full")
+        for status, filled in [
+            ("Filled", 0),
+            ("Cancelled", 3),
+            ("session_buy_budget", 2),
+            ("pending", 1),
+            ("unchanged", 0),
+        ]:
+            with self.db:
+                self.db.execute(
+                    "UPDATE executions SET status=?,filled=?", (status, filled)
+                )
+            self.assertEqual(summary(), "inconsistent_ledger")
+        self.assertFalse(
+            self.db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE name='minute_attempts'"
+            ).fetchone()
+        )
+
     def test_inconsistent_ledger_cannot_hide_prior_buy(self):
         self.prepare()
         old = execution.Target(
@@ -295,6 +403,8 @@ class MinuteReplayTests(unittest.TestCase):
             execution.journal(self.db, old, 0, Decimal("100"), "Filled", 1, 38)
         for change, code in [
             ("created_ns='bad'", "ledger_clock"),
+            ("created_ns=substr(created_ns,1,13)", "ledger_clock"),
+            ("signal_ns='bad'", "ledger_clock"),
             ("status='session_buy_budget'", "inconsistent_ledger"),
             ("status='not_sent'", "inconsistent_ledger"),
             ("delta=0", "inconsistent_ledger"),

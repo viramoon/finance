@@ -338,6 +338,7 @@ def execution(
     started=None,
     *,
     ledger=None,
+    probe=False,
 ):
     if mode() == "normal":
         return
@@ -387,7 +388,9 @@ def execution(
             )
         else:
             log(
-                "risk" if result not in {"verified", "probe_offline"} else "execution",
+                "execution"
+                if probe or result in {"verified", "probe_offline"}
+                else "risk",
                 result,
                 trace=trace,
                 total=total,
