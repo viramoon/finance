@@ -153,7 +153,7 @@ impl State {
             }
         };
         let ib = init(cfg.ib.is_some());
-        let theta = init(cfg.theta.is_some());
+        let theta = init(cfg.theta.as_ref().is_some_and(|t| !t.history_only));
         let positions = init(cfg.ib.as_ref().is_some_and(|c| c.protect_positions));
         let history = init(cfg.local.is_some());
         let bars = init(cfg.ib.is_some() || cfg.local.is_some());
