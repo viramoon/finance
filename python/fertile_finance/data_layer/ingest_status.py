@@ -1,6 +1,7 @@
 """Read the staging ledger without contacting a provider or exposing a raw feed."""
 
 from datetime import date, datetime
+import json
 from pathlib import Path
 from time import time_ns
 
@@ -43,6 +44,11 @@ def coverage(base: Path, start: date, end: date, *, symbol: str | None = None) -
                 window[row[0]]["causes"][row[1]] = row[2]
             result["minutes"] = {
                 **dict(head),
+                "seed": json.loads(
+                    db.execute("SELECT seed_stats FROM handoff WHERE id=1").fetchone()[
+                        0
+                    ]
+                ),
                 "completed_last_hour": db.execute(
                     "SELECT count(*) FROM jobs WHERE source='ibkr' AND state='complete' AND updated_ns BETWEEN ? AND ?",
                     (now - 3600 * 10**9, now),

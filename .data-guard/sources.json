@@ -296,7 +296,7 @@
       "source": "仅进程内生成固定期权合约、模拟报价及成交。回环 WebSocket 检查订阅确认、重发和停机，不访问真实服务。运行 cargo test --locked -p finance-api --lib radar::tape。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
     },
     "tests/test_market_ingest.py": {
-      "sha256": "45de598c07f30586a91cdc41d217546d84c9597d1d1e604b7e9fcf5ceabda711",
+      "sha256": "e98064dd350b30415e68b0293ef3f91d09443c379219db70ee0893d4d508c121",
       "generator": "scripts/export-ingest-review-sources.sh",
       "seed": "fixed",
       "source": "仅离线生成代码目录、固定分钟、模拟合约、逐笔和 OI。双目录和本机 HTTP 替身均使用临时目录或回环地址。运行 python -B -m unittest discover -s tests -p test_market_ingest.py。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
@@ -308,7 +308,7 @@
       "source": "用 1 万个虚构标的、固定交易时钟和精确合成分钟验证队列。日历摘要由 history_partitions.sessions 在 2007 至 2035 年逐日输出日期和收盘分钟后计算。运行 cargo test --locked -p finance-api --lib radar::minute_sync。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
     },
     "docs/integrations/market-ingest.md": {
-      "sha256": "a8a38f3b1bca66bd6b37f4f2afd5a301633b77e4f04fe73023ff1576dce4daf9",
+      "sha256": "222a8976a1ab0b45d34e7f78b236bd4be3bbe4d6d05b3fdbfcbabea59510f08a",
       "generator": "scripts/export-ingest-review-sources.sh",
       "seed": "fixed",
       "source": "说明文档只列出 OHLCV 文件的字段名、固定演示日期和虚构标的，不含行情样本。用 scripts/finance-ingest --help 核对参数。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"

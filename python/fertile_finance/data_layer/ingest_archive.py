@@ -5,6 +5,7 @@ from decimal import Decimal
 import json
 import sqlite3
 from pathlib import Path
+from threading import Event as Stop
 from time import time_ns
 from typing import BinaryIO, Iterator, cast
 
@@ -66,9 +67,10 @@ def read_sessions(
     """
     cutoff = unix_nanos(time_ns() if as_of is None else as_of)
     symbol, _, venue = instrument.rpartition(".")
+    asset = con_id = None
     with ledger(base, MINUTES) as db:
         owner = db.execute(
-            "SELECT through_day,seed_license,ib_license FROM handoff WHERE id=1"
+            "SELECT through_day,seed_license,ib_license,imported_ns FROM handoff WHERE id=1"
         ).fetchone()
         for session in sessions(start, end):
             day = str(session.day)
@@ -91,11 +93,17 @@ def read_sessions(
             if (
                 row is None
                 or session.closes > cutoff
+                or owner["imported_ns"] > cutoff
                 or row["updated_ns"] < session.closes
             ):
                 raise ValueError("no complete history at strategy time")
+            if (asset is not None and row["asset"] != asset) or (
+                con_id is not None and row["con_id"] not in (None, con_id)
+            ):
+                raise ValueError("listing identity changed across history sessions")
+            asset, con_id = row["asset"], row["con_id"] or con_id
             if row["archive"] is None:
-                records = tuple(_bars(row, series, instrument))
+                records = tuple(_bars(row, series, instrument, owner["imported_ns"]))
                 for raw in records:
                     Event.from_json(raw)
             else:
@@ -109,7 +117,7 @@ def read_sessions(
             yield part, records
 
 
-def _bars(row, series, instrument: str):
+def _bars(row, series, instrument: str, imported_ns: int):
     day = date.fromisoformat(row["day"])
     session = session_for(day)
     count = (session.closes - session.opens) // MINUTE
@@ -134,7 +142,7 @@ def _bars(row, series, instrument: str):
                     venue=row["venue"],
                     exchange_ts=str(stamp),
                     receive_ts=str(row["updated_ns"]),
-                    first_available_ts=str(row["updated_ns"]),
+                    first_available_ts=str(max(row["updated_ns"], imported_ns)),
                     epoch="1",
                     seq=str(start + i),
                     cursor=f"historical/{series.source}/{stamp}",
@@ -275,6 +283,7 @@ def publish(
     limit: int = 100,
     release: bool = False,
     require_minutes: bool = False,
+    stop: Stop | None = None,
     start: date | None = None,
     end: date | None = None,
 ) -> dict:
@@ -307,13 +316,15 @@ def publish(
     with ledger(base, MINUTES if bars else OPTIONS, write=True) as db:
         if bars:
             grants = db.execute(
-                "SELECT ib_license,seed_license FROM handoff WHERE id=1"
+                "SELECT ib_license,seed_license,imported_ns FROM handoff WHERE id=1"
             ).fetchone()
             license_id = grants[0 if series.source == "ibkr" else 1]
+            imported_ns = grants["imported_ns"]
             query = """SELECT day,symbol FROM jobs WHERE state='complete' AND source=? AND day BETWEEN ? AND ?
                       AND bars IS NOT NULL"""
             parameters = (series.source, str(first), str(last))
         else:
+            imported_ns = 0
             license_id = db.execute(
                 "SELECT license FROM tape_owner WHERE id=1"
             ).fetchone()[0]
@@ -323,7 +334,9 @@ def publish(
                       AND EXISTS(SELECT 1 FROM prints p WHERE p.day=tape_series.day AND p.symbol=tape_series.symbol)"""
             parameters = (str(first), str(last))
             if trades and release and require_minutes:
-                query += " AND minute_archive IS NOT NULL"
+                # A failed or empty derivative must not prevent archival of
+                # the original evidence. Only its local release needs to wait.
+                query += " AND (archive IS NULL OR minute_archive IS NOT NULL)"
         if license_id != series.license:
             raise ValueError("archive license does not match the local owner")
         if not release:
@@ -332,15 +345,18 @@ def publish(
             query + " ORDER BY day,symbol LIMIT ?", (*parameters, limit)
         ).fetchall()
         for date_text, symbol in keys:
+            if stop is not None and stop.is_set():
+                break
             day = date.fromisoformat(date_text)
             try:
+                can_release = release
                 if bars:
                     row = db.execute(
                         "SELECT * FROM jobs WHERE day=? AND symbol=?",
                         (date_text, symbol),
                     ).fetchone()
                     instrument = f"{symbol}.{row['venue']}"
-                    frames = _bars(row, series, instrument)
+                    frames = _bars(row, series, instrument, imported_ns)
                 else:
                     with db:
                         db.execute(
@@ -355,6 +371,8 @@ def publish(
                     ).fetchone()
                     if row is None:
                         raise ValueError("still recording this day")
+                    if trades and require_minutes and row["minute_archive"] is None:
+                        can_release = False
                     instrument = symbol
                     frames = (_trades if trades else _aggregates)(
                         db, series, symbol, day, row["trades"]
@@ -373,14 +391,14 @@ def publish(
                         updated = db.execute(
                             """UPDATE jobs SET archive=?,bars=CASE WHEN ? THEN NULL ELSE bars END
                             WHERE day=? AND symbol=? AND updated_ns=? AND state='complete' AND bars IS NOT NULL""",
-                            (mark, release, date_text, symbol, row["updated_ns"]),
+                            (mark, can_release, date_text, symbol, row["updated_ns"]),
                         )
                     else:
                         updated = db.execute(
                             f"""UPDATE tape_series SET {marker}=? WHERE day=? AND symbol=? AND trades=?""",
                             (mark, date_text, symbol, row["trades"]),
                         )
-                        if release:
+                        if can_release:
                             deleted = db.execute(
                                 "DELETE FROM prints WHERE day=? AND symbol=?",
                                 (date_text, symbol),
@@ -390,7 +408,7 @@ def publish(
                     if updated.rowcount != 1:
                         raise ValueError("staging changed during archive")
                 status["partitions"] += 1
-                status["released"] += int(release)
+                status["released"] += int(can_release)
                 status["rows"] += receipt.rows
             except (ValueError, OSError, KeyError, TypeError, sqlite3.Error):
                 status["errors"] += 1

@@ -30,7 +30,7 @@
       "license": "approved-example",
       "channel": "bars.1m",
       "version": "rth-v1",
-      "basis": "raw_unadjusted",
+      "basis": "split_adjusted",
       "hot_sessions": 30,
       "record_local": true,
       "derive_non_display": true,

@@ -94,7 +94,9 @@ def _price(value: str, fixed: bool) -> str:
     if fixed:
         if not value.isascii() or not value.isdecimal():
             raise ValueError("invalid fixed price")
-        return format(DecimalText(value).decimal.scaleb(-9), "f")
+        # Never let a strategy's ambient Decimal precision round vendor ticks.
+        digits = DecimalText(value)
+        return (digits[:-9] or "0") + "." + digits[-9:].zfill(9)
     return str(DecimalText(value))
 
 
@@ -188,24 +190,27 @@ def _stage(
         raise ValueError("empty RTH import")
     from itertools import groupby
 
+    observed_days = set()
     for (day, symbol), group in groupby(
         db.execute("SELECT day,symbol,m,p FROM scratch.bars ORDER BY day,symbol,m"),
         lambda r: r[:2],
     ):
         listing = members[symbol]
+        observed_days.add(day)
         session = session_for(date.fromisoformat(day))
         expected = (session.closes - session.opens) // MINUTE
         rows = [(r[2], r[3]) for r in group]
         state = "complete" if len(rows) == expected else "sparse"
         stats[state] += 1
         db.execute(
-            """INSERT INTO jobs(day,symbol,venue,asset,source,expected,actual,state,cause,bars,updated_ns)
-            VALUES(?,?,?,?,'databento',?,?,?,?,?,?)""",
+            """INSERT INTO jobs(day,symbol,venue,asset,con_id,source,expected,actual,state,cause,bars,updated_ns)
+            VALUES(?,?,?,?,?,'databento',?,?,?,?,?,?)""",
             (
                 day,
                 symbol,
                 listing.venue,
                 listing.asset,
+                listing.con_id,
                 expected,
                 len(rows),
                 state,
@@ -214,7 +219,16 @@ def _stage(
                 now,
             ),
         )
-    return stats
+    first = min(observed_days)
+    expected_days = sessions(date.fromisoformat(first), through)
+    return {
+        **stats,
+        "first_day": first,
+        "last_day": max(observed_days),
+        "absent_sessions": [
+            str(s.day) for s in expected_days if str(s.day) not in observed_days
+        ],
+    }
 
 
 def initialize(
@@ -237,7 +251,10 @@ def initialize(
         or not date(2007, 1, 1) <= through <= datetime.now(NY).date()
     ):
         raise ValueError("invalid minute feed handoff")
-    if through == datetime.now(NY).date() and session_for(through).closes > now:
+    if (
+        through == datetime.now(NY).date()
+        and sessions(through - timedelta(days=14), through)[-1].closes > now
+    ):
         raise ValueError("handoff must cover only closed sessions")
     if no_seed:
         if files or seed_license or price_format or skip_unlisted:
@@ -307,7 +324,7 @@ def initialize(
                         str(through),
                         str(through),
                         roster_hash,
-                        now,
+                        time_ns(),
                         json.dumps(stats),
                     ),
                 )

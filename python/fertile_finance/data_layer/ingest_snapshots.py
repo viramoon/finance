@@ -129,16 +129,18 @@ def _identity(row):
     root = row["symbol"]
     expiry = date.fromisoformat(row["expiration"])
     strike = DecimalText(row["strike"]).decimal
+    numerator, denominator = strike.as_integer_ratio()
+    millis, remainder = divmod(numerator * 1000, denominator)
     side = {"C": "C", "CALL": "C", "P": "P", "PUT": "P"}.get(row["right"].upper())
     if (
         not SYMBOL.fullmatch(root)
         or not side
         or strike <= 0
         or strike > 100_000_000
-        or strike * 1000 != (strike * 1000).to_integral_value()
+        or remainder
     ):
         raise ValueError("invalid listed option")
-    key = f"{root}:{expiry}:{int(strike * 1000)}:{side}"
+    key = f"{root}:{expiry}:{millis}:{side}"
     return root, key, {"strike": str(strike), "expiration": str(expiry), "right": side}
 
 
@@ -313,6 +315,7 @@ def archive_daily(
     *,
     limit: int,
     release: bool,
+    stop: Event | None = None,
     start=None,
     end=None,
 ) -> dict:
@@ -335,6 +338,8 @@ def archive_daily(
             (str(start or date.min), str(end or date.max), limit),
         ).fetchall()
         for day, symbol in items:
+            if stop is not None and stop.is_set():
+                break
             row = db.execute(
                 "SELECT * FROM snapshots WHERE day=? AND root=?", (day, symbol)
             ).fetchone()

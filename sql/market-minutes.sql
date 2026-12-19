@@ -35,3 +35,5 @@ CREATE INDEX IF NOT EXISTS ready_to_archive ON jobs(source,day,symbol)
     WHERE state='complete' AND archive IS NULL;
 CREATE INDEX IF NOT EXISTS recent_completions ON jobs(updated_ns)
     WHERE state='complete' AND source='ibkr';
+CREATE INDEX IF NOT EXISTS staged_minutes ON jobs(source,day,symbol)
+    WHERE state='complete' AND bars IS NOT NULL;

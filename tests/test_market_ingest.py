@@ -629,3 +629,117 @@ class MarketIngestTests(unittest.TestCase):
             self.assertEqual(result["listing"][0]["state"], "sparse")
             self.assertEqual(len(result["digest"]), 64)
             self.assertNotIn("bars", result["listing"][0])
+
+    def test_no_observed_option_minutes_does_not_withhold_raw_backup(self):
+        self.tape()
+        with ledger(self.base, OPTIONS, write=True) as db, db:
+            db.execute(
+                "UPDATE prints SET condition=40,payload=json_set(payload,'$.condition',40)"
+            )
+            db.execute("UPDATE tape_series SET corrections=trades")
+        report = self.cli(
+            "archive",
+            "--config",
+            self.config,
+            "--series",
+            "options",
+            "prints",
+            "--release",
+        )
+        self.assertEqual(report.returncode, 2, report.stderr)
+        self.assertEqual(
+            json.loads(report.stdout), dict(partitions=1, errors=1, released=0, rows=3)
+        )
+        self.history.trim(all_cold=True)
+        self.assertEqual(len(list(self.history.read("prints", "SYN", DAY, DAY))), 3)
+        with ledger(self.base, OPTIONS) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM prints").fetchone()[0], 3)
+        self.assertEqual(
+            publish(
+                self.base, self.history, "prints", release=True, require_minutes=True
+            )["partitions"],
+            0,
+        )
+
+    def test_no_early_visibility_or_ticker_reuse_across_provider_handoff(self):
+        from fertile_finance.data_layer.ingest_archive import read_sessions
+
+        before = time_ns() - 60_000_000_000
+        available = time_ns() - 5_000_000_000
+        with patch(
+            "fertile_finance.data_layer.ingest_minutes.time_ns",
+            side_effect=[before, available],
+        ):
+            self.init()
+        self.settings["series"]["broker"]["basis"] = "split_adjusted"
+        self.config.write_text(json.dumps(self.settings))
+        history = History(self.config)
+
+        def approved(end=DAY, **kwargs):
+            return list(
+                read_sessions(
+                    self.base,
+                    history,
+                    "TEST.B.NYSE",
+                    DAY,
+                    end,
+                    seed="seed",
+                    broker="broker",
+                    **kwargs,
+                )
+            )
+
+        with self.assertRaisesRegex(ValueError, "strategy time"):
+            approved(as_of=available - 1)
+        self.assertEqual(
+            int(json.loads(approved(as_of=available)[0][1][0])["first_available_ts"]),
+            available,
+        )
+        self.assertEqual(
+            publish(self.base, history, "seed", release=True)["released"], 1
+        )
+        with self.assertRaisesRegex(ValueError, "not available"):
+            list(history.read("seed", "TEST.B.NYSE", DAY, DAY, as_of=available - 1))
+        with ledger(self.base, MINUTES, write=True) as db, db:
+            db.execute(
+                """INSERT INTO jobs(day,symbol,venue,asset,con_id,source,expected,actual,state,updated_ns)
+                      VALUES('2025-12-01','TEST.B','NYSE','stock',501,'ibkr',390,390,'complete',?)""",
+                (available,),
+            )
+        with self.assertRaisesRegex(ValueError, "identity changed"):
+            approved(end=date(2025, 12, 1))
+
+    def test_fixed_prices_and_strikes_do_not_round_with_the_callers_decimal_context(
+        self,
+    ):
+        from decimal import localcontext
+        from fertile_finance.data_layer.ingest_minutes import _price
+        from fertile_finance.data_layer.ingest_snapshots import _identity
+
+        with localcontext() as context:
+            context.prec = 3
+            self.assertEqual(_price("1234567891", True), "1.234567891")
+            record = {
+                "symbol": "SYN",
+                "expiration": "2025-12-19",
+                "strike": "122.375",
+                "right": "CALL",
+            }
+            self.assertEqual(_identity(record)[1], "SYN:2025-12-19:122375:C")
+            with self.assertRaisesRegex(ValueError, "listed option"):
+                _identity(dict(record, strike="122.375001"))
+
+    def test_seed_reports_missing_whole_sessions_until_the_handoff(self):
+        initialize(
+            self.base,
+            self.members,
+            self.digest,
+            date(2025, 12, 2),
+            "ibkr-approved",
+            files=[self.file],
+            seed_license="databento-approved",
+            price_format="decimal",
+        )
+        stats = coverage(self.base, DAY, date(2025, 12, 2))["minutes"]["seed"]
+        self.assertEqual((stats["first_day"], stats["last_day"]), (str(DAY), str(DAY)))
+        self.assertEqual(stats["absent_sessions"], ["2025-12-01", "2025-12-02"])
