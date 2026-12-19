@@ -482,16 +482,17 @@ class History:
             with self.lease(part, as_of=cutoff) as (path, item):
                 yield from frames(path, item.rows)
 
-    def published(self, part: Partition) -> bool:
+    def published(self, part: Partition, *, remote_only: bool = False) -> bool:
         """An absent marker in a rebuilt ledger does not prove a new version."""
         self._authorize(part)
         with _locked(self._lock(part.key)):
-            with self._index() as db:
-                cached = db.execute(
-                    "SELECT 1 FROM cache WHERE key=?", (part.key,)
-                ).fetchone()
-            if cached:
-                return True
+            if not remote_only:
+                with self._index() as db:
+                    cached = db.execute(
+                        "SELECT 1 FROM cache WHERE key=?", (part.key,)
+                    ).fetchone()
+                if cached:
+                    return True
             unknown = False
             for volume in self.volumes:
                 try:

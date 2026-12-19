@@ -353,7 +353,7 @@ def batch_keys(db, series: Series, query: str, parameters, name: str, limit: int
     return keys
 
 
-def _minute_dependency(history, alias, license_id, instrument, day, marker):
+def _minute_dependency(db, history, alias, license_id, instrument, day, row):
     names = [
         key
         for key, s in history.series.items()
@@ -364,7 +364,24 @@ def _minute_dependency(history, alias, license_id, instrument, day, marker):
     if len(names) != 1:
         raise ValueError("ambiguous option minute series")
     (part,) = history.window(names[0], instrument, day, day)
-    history.verify_copies(part, marker)
+    marker = row["minute_archive"]
+    if not isinstance(marker, str) or not marker.startswith(part.key + ":"):
+        raise ValueError("different option minute version")
+    try:
+        history.verify_copies(part, marker)
+    except FileNotFoundError:
+        # A marked minute series is normally skipped by the derived writer.
+        # Recover to empty stores only if neither index exists. A surviving
+        # replica or an unreadable store must still fail the release check.
+        if history.published(part, remote_only=True):
+            raise
+        frames = _aggregates(db, part.series, instrument, day, row["trades"])
+        restored = history.publish(
+            part, cast(BinaryIO, Lines(frames)), expected_marker=marker
+        )
+        history.verify_copies(part, marker)
+        return restored.rows
+    return 0
 
 
 def publish(
@@ -508,14 +525,18 @@ def publish(
                     raise ValueError("refusing to release a different archive revision")
                 if trades and can_release and require_minutes:
                     try:
-                        _minute_dependency(
+                        recovered = _minute_dependency(
+                            db,
                             history,
                             require_minutes,
                             license_id,
                             symbol,
                             day,
-                            row["minute_archive"],
+                            row,
                         )
+                        if recovered:
+                            status["partitions"] += 1
+                            status["rows"] += recovered
                     except (OSError, TypeError, ValueError, KeyError):
                         # The raw backup remains useful even if an associated
                         # derivative has changed version or lost a replica.

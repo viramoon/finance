@@ -751,3 +751,57 @@ class IngestRecoveryTests(unittest.TestCase):
             list(new.read("seed", "TEST.B.NYSE", DAY, DAY)),
             list(f.history.read("seed", "TEST.B.NYSE", DAY, DAY)),
         )
+
+    def test_empty_replacement_stores_rebuild_the_exact_selected_minute_version(self):
+        f = self.f
+        f.tape()
+        for name in ("options", "prints"):
+            self.assertEqual(publish(f.base, f.history, name)["partitions"], 1)
+        f.history.trim(all_cold=True)
+        new, _ = self.replacement()
+        rep = self.archive("options", "prints")
+        self.assertEqual(rep, dict(partitions=2, errors=0, rows=5, released=1))
+        for name in ("options", "prints"):
+            new.trim(all_cold=True)
+            self.assertEqual(
+                list(new.read(name, "SYN", DAY, DAY)),
+                list(f.history.read(name, "SYN", DAY, DAY)),
+            )
+
+    def test_a_changed_minute_cannot_be_rebuilt_on_empty_storage(self):
+        f = self.f
+        f.tape()
+        self.assertEqual(publish(f.base, f.history, "options")["rows"], 2)
+        new, _ = self.replacement()
+        with ledger(f.base, OPTIONS, write=True) as db, db:
+            db.execute(
+                "UPDATE prints SET payload=json_set(payload,'$.size',4) WHERE seq=1"
+            )
+        rep = self.archive("options", "prints")
+        self.assertEqual((rep["errors"], rep["released"]), (1, 0))
+        (part,) = new.window("options", "SYN", DAY, DAY)
+        self.assertFalse(new.published(part))
+        with ledger(f.base, OPTIONS) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM prints").fetchone()[0], 3)
+
+    def test_derivative_requires_two_confirmed_missing_indexes_to_rebuild(self):
+        from fertile_finance.data_layer.history_storage import Mounted
+
+        f = self.f
+        f.tape()
+        self.assertEqual(publish(f.base, f.history, "options")["rows"], 2)
+        (part,) = f.history.window("options", "SYN", DAY, DAY)
+        a, b = (Mounted(root).path(part.key + ".json") for root in (f.a, f.b))
+        old = a.read_bytes()
+        a.unlink()
+        first = self.archive("options", "prints")
+        self.assertEqual((first["released"], first["errors"]), (0, 1))
+        self.assertFalse(a.exists())
+        with ledger(f.base, OPTIONS) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM prints").fetchone()[0], 3)
+        b.unlink()
+        # The cache is deliberately still hot. Only the remote pair can
+        # establish whether the old derivative needs reconstruction.
+        rep = self.archive("options", "prints")
+        self.assertEqual((rep["released"], rep["errors"]), (1, 0))
+        self.assertEqual((a.read_bytes(), b.read_bytes()), (old, old))
