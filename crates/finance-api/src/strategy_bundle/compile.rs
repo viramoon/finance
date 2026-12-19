@@ -217,13 +217,8 @@ pub fn compile_paper_sma(
     if crate::research::instrument_valid(instrument_id) {
         return compile_legacy_sma(instrument_id, fast_period, slow_period, shares);
     }
-    let Some((symbol, "ARCX" | "ARCA" | "XNAS" | "NASDAQ" | "NYSE")) =
-        instrument_id.rsplit_once('.')
-    else {
+    if !paper_instrument_valid(instrument_id) {
         return Err("Choose a US stock or ETF with its primary exchange.");
-    };
-    if !crate::research::instrument_valid(&format!("{symbol}.XNYS")) {
-        return Err("Invalid US equity symbol.");
     }
     sma_plan(
         instrument_id,
@@ -232,6 +227,15 @@ pub fn compile_paper_sma(
         shares,
         "fertile.finance/paper-sma-crossover-plan/v1",
     )
+}
+
+pub(super) fn paper_instrument_valid(instrument_id: &str) -> bool {
+    let Some((symbol, "XNYS" | "ARCX" | "ARCA" | "XNAS" | "NASDAQ" | "NYSE")) =
+        instrument_id.rsplit_once('.')
+    else {
+        return false;
+    };
+    crate::research::instrument_valid(&format!("{symbol}.XNYS"))
 }
 
 fn sma_plan(

@@ -9,6 +9,7 @@ import re
 import sqlite3
 import stat
 
+from ..execution_checks import BUY_BLOCKS, order_key
 from ...domain.accounting import ZERO, dec, ensure, fmt, label, maybe, token
 
 
@@ -46,18 +47,23 @@ def load(root, account):
                 re.fullmatch("[a-f0-9]{64}", plan)
                 and re.fullmatch("ft-[a-f0-9]{28}", ref)
             )
-            expected = (
-                "ft-"
-                + sha256(
-                    f"{plan}/{row['instrument']}/{row['signal_ns']}".encode()
-                ).hexdigest()[:28]
-            )
+            expected = order_key(plan, row["instrument"], row["signal_ns"])
             ensure(ref == expected and row["target"] - row["previous"] == row["delta"])
             target = source.execute(
                 """SELECT shares,reference FROM execution_targets
                 WHERE replay_offset=? AND plan_sha256=? AND instrument_id=? AND signal_ns=?""",
                 (row["replay_offset"], plan, row["instrument"], row["signal_ns"]),
             ).fetchone()
+            if target is None:
+                # A rebuilt replay may encode the same signal at a different
+                # offset. Accept a unique match only, never a nearby minute.
+                matches = source.execute(
+                    """SELECT shares,reference FROM execution_targets
+                    WHERE plan_sha256=? AND instrument_id=? AND signal_ns=? LIMIT 2""",
+                    (plan, row["instrument"], row["signal_ns"]),
+                ).fetchall()
+                if len(matches) == 1:
+                    target = matches[0]
             ensure(
                 target is not None and dec(target["shares"]) == row["target"],
                 "decision_mismatch",
@@ -89,7 +95,11 @@ def reconcile(fills, orders, positions, warnings):
         limit = maybe(order["price"])
         ensure(type(cid) is int and cid > 0 and limit is not None)
         status = order["status"]
-        ensure(status in ("pending", "not_sent", "Filled", "Cancelled", "ApiCancelled"))
+        ensure(
+            status in ("pending", "not_sent", "Filled", "Cancelled", "ApiCancelled")
+            or status in BUY_BLOCKS
+            and delta > 0
+        )
         complete = status != "pending" and order["filled"] is not None
         valid = (
             complete
@@ -97,7 +107,7 @@ def reconcile(fills, orders, positions, warnings):
             and abs(signed) == qty <= abs(delta)
             and (qty == 0 or signed * delta > 0)
             and (status != "Filled" or qty == abs(delta))
-            and (status != "not_sent" or not qty)
+            and (status != "not_sent" and status not in BUY_BLOCKS or not qty)
             and all(
                 f.instrument.symbol.endswith(f":{cid}")
                 and f.instrument.currency == "USD"

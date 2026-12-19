@@ -188,7 +188,9 @@ where
 }
 
 fn verified_sma_offset(conn: &Connection, published: &Publication) -> Result<i64, ApiError> {
-    if !read_store::has_table(conn, "sma_replay_license").map_err(|_| storage_error())? {
+    if read_store::has_table(conn, "minute_decisions").map_err(|_| storage_error())?
+        || !read_store::has_table(conn, "sma_replay_license").map_err(|_| storage_error())?
+    {
         return Err(not_published());
     }
     conn.query_row(

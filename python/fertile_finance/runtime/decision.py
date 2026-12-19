@@ -15,6 +15,9 @@ import sys
 import time
 
 from . import diagnostics, targets, trial
+from .strategy_library import checked_file, load_plan as load_minute_plan
+from ..domain.minute_strategy import Candle, MinuteEvaluator, MinutePlan
+from ..domain.accounting import token
 from ..core.market_protocol import AssetKind, BarClosed, Event, Kind, ProtocolError
 from ..domain.strategy_evaluation import (
     ClosedBar,
@@ -150,7 +153,7 @@ def _commit(
 ):
     # Allocate only new frames. Rebuilding indicator history must neither
     # certify legacy targets nor hold a database write lock during allocation.
-    sma = isinstance(replay, _SmaReplay)
+    sma = isinstance(replay, _BarReplay)
     executable = decision if sma else replay.execution_targets(frame, decision)
     with connection:
         updated = connection.execute(
@@ -189,7 +192,11 @@ def _commit(
             else frame.ts_event,
             "session"
             if not sma
-            else ("ib_minutes" if replay.minute_catalog is not None else "other"),
+            else (
+                "ib_strategy"
+                if isinstance(replay, _MinuteReplay)
+                else ("ib_minutes" if replay.minute_catalog is not None else "other")
+            ),
             follow,
         )
         if sma:
@@ -218,7 +225,7 @@ def _replay_error_path(error: ProtocolError) -> str:
 
 
 def _decode(
-    raw: bytes, offset: int, previous: Event | None, plan: SmaCrossoverPlan
+    raw: bytes, offset: int, previous: Event | None, plan: SmaCrossoverPlan | MinutePlan
 ) -> Event:
     try:
         event = Event.from_json(raw)
@@ -240,12 +247,12 @@ def _decode(
     return event
 
 
-class _SmaReplay:
-    def __init__(self, plan):
+class _BarReplay:
+    def __init__(self, plan, evaluator):
         self.plan = plan
         self.plan_sha256 = plan.content_sha256
         self.checkpoint_identity = self.plan_sha256
-        self.evaluator = open_evaluator(plan)
+        self.evaluator = evaluator
         self.previous = None
         self.minute_catalog = None
         self.decision_ts = 0
@@ -334,17 +341,6 @@ class _SmaReplay:
             return event, self.decision_ts
         return event, None
 
-    def evaluate(self, event, _offset):
-        if isinstance(event.payload, BarClosed):
-            return self.evaluator.evaluate(
-                ClosedBar(
-                    event.instrument_id,
-                    event.exchange_ts.integer,
-                    event.payload.close.decimal,
-                )
-            )
-        return None
-
     def record(self, connection, offset, event, decision):
         if decision is not None:
             connection.execute(
@@ -368,19 +364,114 @@ class _SmaReplay:
             )
 
 
-def _load_plan(raw):
+class _SmaReplay(_BarReplay):
+    def __init__(self, plan):
+        super().__init__(plan, open_evaluator(plan))
+
+    def evaluate(self, event, _offset):
+        if isinstance(event.payload, BarClosed):
+            return self.evaluator.evaluate(
+                ClosedBar(
+                    event.instrument_id,
+                    event.exchange_ts.integer,
+                    event.payload.close.decimal,
+                )
+            )
+        return None
+
+
+class _MinuteReplay(_BarReplay):
+    def __init__(self, plan):
+        super().__init__(plan, MinuteEvaluator(plan))
+        from .minute_session import MinuteClock
+
+        self.clock = MinuteClock()
+
+    def initialize(self, connection):
+        super().initialize(connection)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS minute_decisions (
+                replay_offset INTEGER PRIMARY KEY, trace TEXT UNIQUE NOT NULL,
+                plan_sha256 TEXT NOT NULL, signal_ns TEXT NOT NULL,
+                target_shares TEXT, reference TEXT NOT NULL, instrument_id TEXT NOT NULL,
+                max_position_usd TEXT NOT NULL, evidence TEXT NOT NULL
+            ) STRICT
+        """)
+
+    def decode(self, raw, offset):
+        event, available = super().decode(raw, offset)
+        if (
+            self.minute_catalog is None
+            or event.asset_kind != self.plan.spec["asset"]
+            or event.venue != self.plan.instrument_id.rsplit(".", 1)[1]
+            or not isinstance(event.payload, BarClosed)
+            or event.payload.low.decimal <= 0
+        ):
+            raise DecisionError(f"invalid_minute at byte {offset}")
+        return event, available
+
+    def evaluate(self, event, offset):
+        end = event.exchange_ts.integer
+        bar = event.payload
+        try:
+            session, minute, remaining = self.clock.advance(end)
+        except (ValueError, KeyError, OverflowError, OSError):
+            raise DecisionError(f"minute_gap at byte {offset}") from None
+        return self.evaluator.evaluate(
+            Candle(
+                bar.open.decimal,
+                bar.high.decimal,
+                bar.low.decimal,
+                bar.close.decimal,
+                bar.volume.decimal,
+            ),
+            end,
+            session,
+            minute,
+            remaining,
+        )
+
+    def record(self, connection, offset, event, decision):
+        super().record(connection, offset, event, decision)
+        end = event.exchange_ts.integer
+        connection.execute(
+            "INSERT INTO minute_decisions VALUES(?,?,?,?,?,?,?,?,?)",
+            (
+                offset,
+                token("decision", self.plan_sha256, end),
+                self.plan_sha256,
+                str(end),
+                None if decision is None else format(decision.target_shares, "f"),
+                str(event.payload.close),
+                self.plan.instrument_id,
+                self.plan.spec["risk"]["max_position_usd"],
+                json.dumps(
+                    self.evaluator.evidence,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                ),
+            ),
+        )
+
+
+def _load_plan(raw, *, pinned=False):
     try:
         plan = json.loads(raw, object_pairs_hook=_unique_object)
     except (UnicodeError, ValueError, RecursionError):
         raise DecisionError("Invalid compiled strategy plan JSON") from None
     if isinstance(plan, dict) and plan.get("plan_version") == BUNDLE_PLAN_VERSION:
         return plan
+    if isinstance(plan, dict) and plan.get("kind") == "PaperStrategy":
+        return load_minute_plan(raw, pinned=pinned)
     return SmaCrossoverPlan.from_json(raw)
 
 
 def _replay_adapter(plan, *, stopped=None):
     if isinstance(plan, SmaCrossoverPlan):
         return _SmaReplay(plan)
+    if isinstance(plan, MinutePlan):
+        return _MinuteReplay(plan)
     plan = checked_bundle_plan(plan)
     try:
         from .decision_bundle import BundleDecisionReplay
@@ -392,7 +483,7 @@ def _replay_adapter(plan, *, stopped=None):
 
 
 def _consume(
-    plan: SmaCrossoverPlan | dict,
+    plan: SmaCrossoverPlan | MinutePlan | dict,
     replay_path: Path,
     database: Path,
     *,
@@ -410,6 +501,8 @@ def _consume(
             raise DecisionError("replay must be a regular file")
         source = _ReplayFile(replay_path, replay.fileno(), opened)
         if history is not None:
+            if isinstance(plan, MinutePlan):
+                raise DecisionError("PaperStrategy requires a contiguous session feed")
             try:
                 from .decision_history import prepare
 
@@ -513,7 +606,7 @@ def _consume(
                         follow=follow,
                     )
                     checkpoint = consumed
-                    sma = isinstance(adapter, _SmaReplay)
+                    sma = isinstance(adapter, _BarReplay)
                     if not sma or isinstance(frame.payload, BarClosed):
                         diagnostics.decision(
                             adapter, frame, decision, sma, started, executable
@@ -521,7 +614,7 @@ def _consume(
                     progress.offset = checkpoint.offset
                     if follow:
                         progress.beat("following", checkpoint.offset)
-                elif consumed == checkpoint and isinstance(adapter, _SmaReplay):
+                elif consumed == checkpoint and isinstance(adapter, _BarReplay):
                     # A legacy store can be certified only after rebuilding
                     # its complete committed prefix and checking its digest.
                     with connection:
@@ -589,6 +682,11 @@ def main() -> int:
                     "inputs must be outside the decision state directory"
                 )
         plan = _load_plan(args.plan.read_bytes())
+        if args.follow and isinstance(plan, MinutePlan):
+            verified = checked_file(args.plan)
+            if verified.content_sha256 != plan.content_sha256:
+                raise DecisionError("strategy_not_verified")
+            plan = verified
         history = (
             (args.history_config, args.history_window) if args.history_config else None
         )
@@ -601,6 +699,19 @@ def main() -> int:
             history=history,
         )
     except (ValueError, sqlite3.Error, OSError) as error:
+        reason = str(error).split(" ", 1)[0]
+        diagnostics.log(
+            "decision",
+            reason
+            if reason
+            in {
+                "minute_gap",
+                "invalid_minute",
+                "strategy_not_verified",
+                "invalid_paper_strategy",
+            }
+            else "decision_failed",
+        )
         print(f"finance-decision: {error}", file=sys.stderr)
         return 1
     return 0

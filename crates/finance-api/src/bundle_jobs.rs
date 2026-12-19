@@ -49,7 +49,7 @@ impl StrategyFormat {
         }
     }
 
-    fn compiler_format(self) -> InputFormat {
+    pub(crate) fn compiler_format(self) -> InputFormat {
         match self {
             Self::Yaml => InputFormat::Yaml,
             Self::Json => InputFormat::Json,
@@ -60,9 +60,9 @@ impl StrategyFormat {
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StrategyDocument {
-    format: StrategyFormat,
-    /// UTF-8 StrategyBundle source, at most 256 KiB before JSON escaping.
-    content: String,
+    pub(crate) format: StrategyFormat,
+    /// UTF-8 document. StrategyBundle accepts 256 KiB and PaperStrategy accepts 32 KiB.
+    pub(crate) content: String,
 }
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
@@ -305,7 +305,7 @@ fn unique_ids<'a>(mut ids: impl Iterator<Item = &'a str>) -> bool {
     ids.all(|id| seen.insert(id))
 }
 
-fn diagnostic_error(status: StatusCode, diagnostic: Diagnostic) -> ApiError {
+pub(crate) fn diagnostic_error(status: StatusCode, diagnostic: Diagnostic) -> ApiError {
     let mut response = error(status, diagnostic.code, &diagnostic.message);
     response.1.error.path = Some(diagnostic.path);
     response.1.error.location = Some(diagnostic.location);

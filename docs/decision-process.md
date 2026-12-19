@@ -1,5 +1,7 @@
 # 实时决策进程与共享策略求值
 
+[PaperStrategy 分钟计划](paper-strategies.md)复用 F1 收盘柱输入。跟随模式只接受本机已同步核验的规范文件，按交易日重建因子与独立子策略状态。在 `minute_decisions` 保存本机证据，`trial_frames.input_kind` 为 `ib_strategy`。这类决策不经旧 SMA 查询接口发布。
+
 `scripts/finance-decision` 按编译计划读本地闭合行情，生成单标的或组合策略目标。该进程独立于采集、API 和回测 worker。启动器默认调用 `python3`，可用 `FINANCE_PYTHON` 指定解释器。SMA 模式使用 Python 标准库。`StrategyBundle` 模式使用现有源码构建 Python 环境的 Nautilus 行情类型和 XNYS 日历，以及同一构建的 `finance-strategy`。准备计划和回放文件的读权限，以及决策目录的写权限。进程入口、停止与恢复方式见 [运行手册](../RUNBOOK.md#实时决策与并行回测)。
 
 ## 共享求值接口
@@ -87,7 +89,7 @@ SMA CPU 求值器用两个有限窗口比较收盘均线，窗口和以 27 位�
 
 1. 采集源为 `ib`，规格为 `1-MINUTE-LAST`，使用 `$FERTILE_DATA_ROOT/catalog` 和 `$FERTILE_DATA_ROOT/finance-state/collector`。只用已订阅且成交连续的标的。IB 采集配置使用 IB 的主交易所后缀，如 `SPY.ARCA`。请用准确的 ETF 或股票分类，保持计划、采集配置和执行白名单一致。
 2. 在数据根与备份树之外创建本机专用 0700 目录。私有 `grant.json` 必须 0600，内容为此标的确有授权的 IB 产品策略。下例仅示意结构，合成许可不能替代真实授权。许可必须允许本地留存与非展示计算，个人网盘备份关闭。产品记录不写入仓库。
-3. 先编译并核对计划。新增 `compile-paper-sma` 保留原有 XNYS 计划及摘要，其他可选后缀为 NYSE、XNAS、NASDAQ、ARCX 和 ARCA，使用 `fertile.finance/paper-sma-crossover-plan/v1`。后缀参与计划摘要。历史研究和组合会话的市场限制保持不变。
+3. 固定并核对计划。分钟多因子方案先按[策略库](paper-strategies.md)执行 `pin`，跳过 SMA 编译步骤。旧版均线交叉方案使用 `compile-paper-sma` 保留原有 XNYS 计划及摘要，其他可选后缀为 NYSE、XNAS、NASDAQ、ARCX 和 ARCA，使用 `fertile.finance/paper-sma-crossover-plan/v1`。后缀参与计划摘要。历史研究和组合会话的市场限制保持不变。
 
 ```json
 {"source":"ibkr","product":"underlying","license":"synthetic","display_live":true,"derive_non_display":true,"record_local":true,"backup_personal_drive":false}
@@ -98,7 +100,9 @@ umask 077
 export FERTILE_MARKET_SOURCE=ib
 export SESSION="$HOME/paper-observation"
 mkdir -p -m 700 "$SESSION"
-finance-strategy compile-paper-sma SPY.ARCA 10 30 1 > "$SESSION/plan.json"
+# 仅使用旧 SMA 时单独生成，不覆盖已固定的多因子计划。
+# (set -C; finance-strategy compile-paper-sma SPY.ARCA 10 30 1 > "$SESSION/plan.json")
+test -s "$SESSION/plan.json" || exit 1
 scripts/finance-paper-feed --plan "$SESSION/plan.json" --asset etf \
   --grant "$SESSION/grant.json" --replay "$SESSION/stream.ndjson" --follow
 ```
