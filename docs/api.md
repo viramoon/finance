@@ -368,3 +368,15 @@ GET /api/v1/backtests/by-key 使用提交时的同一 `Idempotency-Key` 请求�
 ## 市场雷达
 
 私有接口 `GET /api/v1/market/radar` 和 `GET /api/v1/market/radar/interest` 由显式配置的本地投影提供。筛选、分页、授权、两日公布值和盘后复盘口径见[市场雷达](integrations/market-radar.md)。
+
+### 期权热力图和逐笔追溯
+
+以下 GET 接口仅供有许可的私有研究使用。均需精确期权根 `root`。查询不访问 Terminal 或启动任务。返回中数量、价格、序列号和纳秒为十进制字符串，`ms` 为纽约当日毫秒。授权或本地库缺失返回 503，非法查询返回 400。详见[采集和配对口径](integrations/option-history.md)。
+
+| 路径 | 参数与边界 |
+| --- | --- |
+| `/api/v1/market/radar/heatmap` | `session_date` 必填。每页 21 个行权价 × 8 个到期日，含 Call、Put。可选 `zero_dte` 按最后交易日筛选，`expiry_offset` 切换到期页，`strike_offset` 或 `center` 二选一。汇总与曲线始终覆盖整个根 |
+| `/api/v1/market/radar/prints` | `session_date` 和 `expiry/strike/right` 完整合约，方向为 C 或 P。可加 `unusual=true`，也可只给根和日期查询该根的所有大单。逆序每页 50 条，`before` 原样回传上页 `next_cursor`，绑定原条件。合约首屏额外返回分钟、最近 62 个自然日的已发布记录及截至当日的累计观测。分钟与逐笔可先于日汇总到达，检查 `pending` |
+| `/api/v1/market/radar/reconciliation` | `start` 到 `end` 含首尾，最多 62 个自然日。按日倒序，只返回已有报告，保留六组对比的原始分母。检查整日缺失请使用 CLI audit |
+
+日报中的 `stream_open`、`stream_invalid` 来自上次实收同步，分别表示连接尚未闭合和全市场无效消息数。后者和本根的 `rejected` 分开计数。无可核验连接时保留空值。配对中 `matched / other` 与 `matched / base` 可验证两个方向的覆盖率，无分母时保留空值。

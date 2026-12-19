@@ -18,6 +18,25 @@ fn snapshot(root: &Path) -> Value {
 }
 
 #[test]
+fn trial_only_requires_realtime_coverage_when_the_stream_is_enabled() {
+    let dir = tempdir().unwrap();
+    let now = past("14:30:10");
+    drop(state(dir.path(), now));
+    let mut c = (*cfg()).clone();
+    for expected in [true, false] {
+        c.theta.as_mut().unwrap().history_only = !expected;
+        let report = evidence(&c, dir.path(), now.day, now.day).unwrap();
+        assert_eq!(report["theta"], expected);
+    }
+    c.theta = None;
+    drop(Journal::open(dir.path(), &c).unwrap());
+    assert_eq!(
+        evidence(&c, dir.path(), now.day, now.day).unwrap()["theta"],
+        false
+    );
+}
+
+#[test]
 fn evidence_is_once_per_minute_even_across_restart_and_marks_missing_trading_days() {
     let dir = tempdir().unwrap();
     let now = past("14:30:10");

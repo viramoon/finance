@@ -358,7 +358,7 @@ pub fn evidence(cfg: &Config, root: &Path, from: NaiveDate, through: NaiveDate) 
     Ok(json!({
         "version": 1, "from": from, "through": through, "ib": cfg.ib.is_some(),
         "history":cfg.local.is_some(), "positions":cfg.ib.as_ref().is_some_and(|b| b.protect_positions),
-        "theta": cfg.theta.is_some(), "boards": cfg.scanner().map(|s| &s.codes).cloned().unwrap_or_default(),
+        "theta": cfg.theta_stream().is_some(), "boards": cfg.scanner().map(|s| &s.codes).cloned().unwrap_or_default(),
         "sessions": sessions,
     }))
 }

@@ -73,7 +73,7 @@ pub enum FlipUnavailableReason {
     MissingContractGamma,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, utoipa::ToSchema)]
 pub struct FlipCrossing {
     /// Adjacent opposite-sign samples, or the extent of a sampled zero run between opposite signs.
     pub lower_spot: DecimalText,
@@ -206,6 +206,19 @@ impl<'a> PreparedGammaGrid<'a> {
             GammaFlip::Crossings { crossings }
         })
     }
+}
+
+/// Reuse the same sign-change and zero-plateau convention for an offline
+/// scenario which already contains revalued, aggregate exposures.
+pub fn sampled_crossings(
+    exposures: &[Decimal],
+    spots: &[DecimalText],
+) -> Option<Vec<FlipCrossing>> {
+    (exposures.len() == spots.len()
+        && spots.len() >= 2
+        && spots[0].value() > Decimal::ZERO
+        && spots.windows(2).all(|p| p[0].value() < p[1].value()))
+    .then(|| find_crossings(exposures, spots))
 }
 
 fn find_crossings(exposures: &[Decimal], spots: &[DecimalText]) -> Vec<FlipCrossing> {

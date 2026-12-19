@@ -91,6 +91,9 @@ fn exact_quotes_late_corrections_and_reconnect_do_not_depend_on_alerts() {
     assert_eq!(q.bid, "1.000001");
     assert_eq!(q.ask_size, Some(7));
     assert_eq!(q.ask_condition, Some(21));
+    assert_eq!(q.quote_order, 1);
+    assert_eq!(rows[0].trade_order, 2);
+    assert_eq!(rows[4].trade_order, 1);
     assert_eq!(rows[0].sequence, -44);
     assert_eq!(rows[0].price, "1.000007");
     assert!(rows[1].quote.is_none());
@@ -161,6 +164,14 @@ fn reopen_keeps_expired_records_and_counts_exact_replays_and_conflicts() {
         1
     );
     let mut changed = config.clone();
+    assert_eq!(
+        store
+            .0
+            .query_row("SELECT SUM(revision) FROM tape_minutes", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        5
+    );
     changed.theta.as_mut().unwrap().access.license =
         serde_json::from_str(r#""unrelated""#).unwrap();
     assert!(Store::check(dir.path(), &changed).is_err());

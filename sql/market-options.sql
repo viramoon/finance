@@ -32,3 +32,9 @@ CREATE TABLE IF NOT EXISTS print_conflicts (
     received_ns INTEGER NOT NULL, payload TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS conflicted_roots ON print_conflicts(day,symbol);
+-- Revision hints for downstream readers. A late insert invalidates its
+-- minute, without a secondary index on every full-market print.
+CREATE TABLE IF NOT EXISTS tape_minutes (
+    day TEXT NOT NULL, root TEXT NOT NULL, minute INTEGER NOT NULL,
+    revision INTEGER NOT NULL, PRIMARY KEY(day,root,minute)
+) WITHOUT ROWID;

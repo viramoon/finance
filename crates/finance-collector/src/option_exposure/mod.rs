@@ -17,7 +17,7 @@ use projection::{ContractExposure, project};
 
 pub use flip::{
     ContractGammaGrid, ContractVolatility, FlipCrossing, FlipUnavailableReason, GammaFlip,
-    GammaGrid, GammaGridProvenance,
+    GammaGrid, GammaGridProvenance, sampled_crossings,
 };
 pub use projection::{
     Coverage, Exclusions, ExpiryExposure, ExposureTotals, ExposureView, GammaWalls,
