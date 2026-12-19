@@ -1,8 +1,8 @@
 //! Bounded, connection-local NBBO matching for the full Theta options tape.
 //! Store exact protocol values. Never infer an NBBO from a later quote.
 use super::{
-    D, FlowRules, HashMap, Key, MAX_WINDOWS, NaiveDate, Quote, Serialize, Trade, date, exact,
-    underlying,
+    BTreeMap, D, FlowRules, HashMap, Key, MAX_WINDOWS, NaiveDate, Quote, Serialize, Trade, date,
+    exact, underlying,
 };
 
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
@@ -49,11 +49,18 @@ impl Print {
     }
 }
 
+struct Observation {
+    at: u32,
+    arrival: u64,
+    quote: Option<Book>,
+}
+
 #[derive(Default)]
 pub struct Recorder {
-    books: HashMap<Key, (u32, Option<Book>)>,
+    books: HashMap<Key, Observation>,
+    recent: BTreeMap<u64, Key>,
+    arrival: u64,
     day: Option<NaiveDate>,
-    last_prune: Option<u32>,
     pub prints: Vec<Print>,
     pub rejected: u64,
 }
@@ -66,7 +73,8 @@ fn price(value: &serde_json::value::RawValue) -> Option<String> {
 impl Recorder {
     pub fn reset_quotes(&mut self) {
         self.books.clear();
-        self.last_prune = None;
+        self.recent.clear();
+        self.arrival = 0;
     }
     fn align(&mut self, rules: &FlowRules<'_>) {
         if self.day != Some(rules.day) {
@@ -80,22 +88,9 @@ impl Recorder {
         if date(q.date) != self.day
             || ms >= 86_400_000
             || ms > rules.now_ms.saturating_add(3000)
-            || self.books.get(key).is_some_and(|(at, _)| *at > ms)
+            || self.books.get(key).is_some_and(|prev| prev.at > ms)
         {
             return;
-        }
-        if self.books.len() >= MAX_WINDOWS && !self.books.contains_key(key) {
-            if self
-                .last_prune
-                .is_none_or(|at| rules.now_ms.saturating_sub(at) >= 250)
-            {
-                self.books
-                    .retain(|_, (at, _)| rules.now_ms.saturating_sub(*at) <= 60_000);
-                self.last_prune = Some(rules.now_ms);
-            }
-            if self.books.len() >= MAX_WINDOWS {
-                return;
-            }
         }
         // A missing side invalidates the previous update. Zero, locked and
         // crossed quotes are retained verbatim, not used to infer direction.
@@ -110,7 +105,24 @@ impl Recorder {
             bid_condition: q.bid_condition,
             ask_condition: q.ask_condition,
         });
-        self.books.insert(key.clone(), (ms, book));
+        // A busy minute can exceed the entire cache. Admit the new NBBO
+        // immediately, evicting only the least recently updated contract.
+        // Arrival order breaks ties when many quotes share a millisecond.
+        self.arrival += 1;
+        let next = Observation {
+            at: ms,
+            arrival: self.arrival,
+            quote: book,
+        };
+        if let Some(previous) = self.books.insert(key.clone(), next) {
+            self.recent.remove(&previous.arrival);
+        }
+        self.recent.insert(self.arrival, key.clone());
+        if self.recent.len() > MAX_WINDOWS
+            && let Some((_, oldest)) = self.recent.pop_first()
+        {
+            self.books.remove(&oldest);
+        }
     }
     pub(super) fn trade(
         &mut self,
@@ -133,7 +145,8 @@ impl Recorder {
         let quote = self
             .books
             .get(key)
-            .and_then(|(at, q)| if *at <= t.ms_of_day { q.clone() } else { None });
+            .filter(|o| o.at <= t.ms_of_day)
+            .and_then(|o| o.quote.clone());
         self.prints.push(Print {
             root: key.root.clone(),
             expiry: key.expiry,

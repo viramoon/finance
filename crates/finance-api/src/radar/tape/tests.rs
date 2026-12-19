@@ -222,3 +222,47 @@ async fn loopback_full_tape_records_only_after_ack_and_drains_shutdown() {
         1
     );
 }
+
+#[test]
+fn a_burst_of_fresh_contracts_keeps_the_new_book_and_refreshed_older_contract() {
+    let mut tape = Tape::default();
+    let mut recorder = Recorder::default();
+    let mut batch = Batch::default();
+    let rules = FlowRules {
+        day: "2025-11-28".parse().unwrap(),
+        now_ms: 36_000_000,
+        threshold: rust_decimal::Decimal::from(100_000),
+        multipliers: &Default::default(),
+        zero: &Default::default(),
+        next_session: None,
+    };
+    let mut ingest = |strike: u64, kind: &str, ms: u32| {
+        let msg = String::from_utf8(frame("20251128", ms, kind, 3, 18))
+            .unwrap()
+            .replace("\"strike\":125000", &format!("\"strike\":{strike}"));
+        tape.ingest_recording(
+            msg.as_bytes(),
+            &rules,
+            &mut batch,
+            Some((&mut recorder, 1_800_000_000_000_000_000)),
+        );
+    };
+    for strike in 100_000..200_000 {
+        ingest(strike, "QUOTE", 35_999_950);
+    }
+    ingest(100_000, "QUOTE", 35_999_970);
+    ingest(200_000, "QUOTE", 35_999_970);
+    for strike in [200_000, 100_000, 100_001] {
+        ingest(strike, "TRADE", 35_999_990);
+    }
+    assert_eq!(recorder.prints.len(), 3);
+    assert_eq!(
+        recorder.prints[0].quote.as_ref().unwrap().ms_of_day,
+        35_999_970
+    );
+    assert_eq!(
+        recorder.prints[1].quote.as_ref().unwrap().ms_of_day,
+        35_999_970
+    );
+    assert!(recorder.prints[2].quote.is_none());
+}
