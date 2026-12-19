@@ -16,6 +16,12 @@ CREATE TABLE IF NOT EXISTS listings (
 ) WITHOUT ROWID;
 CREATE UNIQUE INDEX IF NOT EXISTS active_listing ON listings(symbol) WHERE until_day IS NULL;
 
+-- One mapped instrument per symbol and session across all one-off export shards.
+CREATE TABLE IF NOT EXISTS seed_identity (
+    day TEXT NOT NULL, symbol TEXT NOT NULL, publisher_id INTEGER, instrument_id INTEGER,
+    PRIMARY KEY(day,symbol)
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS jobs (
     day TEXT NOT NULL, symbol TEXT NOT NULL, venue TEXT NOT NULL,
     asset TEXT NOT NULL, con_id INTEGER, source TEXT NOT NULL,

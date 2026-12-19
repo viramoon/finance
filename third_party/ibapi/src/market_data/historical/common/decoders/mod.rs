@@ -107,6 +107,23 @@ pub(crate) fn decode_historical_data_proto(bytes: &[u8]) -> Result<Vec<Bar>, Err
     Ok(msg.historical_data_bars.iter().map(|b| decode_historical_data_bar(b, -1)).collect())
 }
 
+pub(crate) fn decode_exact_historical_bars(message: &ResponseMessage) -> Result<Vec<super::super::ExactHistoricalBar>, Error> {
+    let msg = proto::HistoricalData::decode(message.require_proto()?)?;
+    msg.historical_data_bars
+        .into_iter()
+        .map(|bar| {
+            let [Some(open), Some(high), Some(low), Some(close)] = [bar.open, bar.high, bar.low, bar.close] else {
+                return Err(Error::parse_field("OHLC", "missing historical price"));
+            };
+            Ok(super::super::ExactHistoricalBar {
+                date: bar.date.as_deref().unwrap_or_default().parse()?,
+                ohlc: [open, high, low, close].map(|v| v.to_string()),
+                volume: bar.volume,
+            })
+        })
+        .collect()
+}
+
 fn decode_historical_data_bar(b: &proto::HistoricalDataBar, default_count: i32) -> Bar {
     let date = b
         .date

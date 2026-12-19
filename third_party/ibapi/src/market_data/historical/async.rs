@@ -25,6 +25,51 @@ use crate::market_data::TradingHours;
 // === Public API Functions ===
 
 impl Client {
+    /// One finite RTH TRADES page. Enforce the end marker and cancel the
+    /// original request ID on timeout before the caller reuses its capacity.
+    pub async fn trade_minute_snapshot(
+        &self,
+        contract: &Contract,
+        end: OffsetDateTime,
+        deadline: std::time::Duration,
+    ) -> Result<Vec<super::ExactHistoricalBar>, Error> {
+        common::validate_historical_data(self.server_version(), contract, Some(end), Some(WhatToShow::Trades))?;
+        let builder = self.request();
+        let id = builder.request_id();
+        let request = encoders::encode_request_historical_data(
+            id, contract, Some(end), Duration::days(1), BarSize::Min, Some(WhatToShow::Trades),
+            TradingHours::Regular.use_rth(), false, &[],
+        )?;
+        let mut subscription = builder.send_raw(request).await?;
+        let receive = async {
+            let message = subscription.next_complete().await.ok_or(Error::ConnectionReset)??;
+            match message.message_type() {
+                IncomingMessages::HistoricalData => {}
+                IncomingMessages::Error => return Err(Error::from(message)),
+                _ => return Err(Error::unexpected_response(&message)),
+            }
+            let finish = subscription.next_complete().await.ok_or(Error::ConnectionReset)??;
+            match finish.message_type() {
+                IncomingMessages::HistoricalDataEnd => {}
+                IncomingMessages::Error => return Err(Error::from(finish)),
+                _ => return Err(Error::unexpected_response(&finish)),
+            }
+            let (from, to) = decoders::decode_historical_data_end(&finish)?;
+            if from == OffsetDateTime::UNIX_EPOCH || to == OffsetDateTime::UNIX_EPOCH || to < from {
+                return Err(Error::parse_field("HistoricalDataEnd", "invalid page boundary"));
+            }
+            decoders::decode_exact_historical_bars(&message)
+        };
+        match tokio::time::timeout(deadline, receive).await {
+            Ok(response) => response,
+            Err(_) => {
+                let cancel = encoders::encode_cancel_historical_data(id)?;
+                self.send_message(cancel).await.map_err(|_| Error::ConnectionReset)?;
+                Err(Error::Io(std::io::ErrorKind::TimedOut.into()))
+            }
+        }
+    }
+
     /// Returns the timestamp of earliest available historical data for a contract and data type.
     ///
     /// # Arguments

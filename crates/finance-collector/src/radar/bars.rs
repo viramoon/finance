@@ -28,11 +28,17 @@ impl Bar {
             close: positive_price(close)?,
             volume: D::from_str_exact(volume).ok()?,
         };
-        (bar.low <= bar.open.min(bar.close)
-            && bar.high >= bar.open.max(bar.close)
-            && bar.volume >= D::ZERO
-            && bar.volume <= D::from(10_000_000_000_000i64))
-        .then_some(bar)
+        bar.valid().then_some(bar)
+    }
+
+    /// Validate typed values too, e.g. when resuming a staged partial page.
+    pub fn valid(&self) -> bool {
+        self.low > D::ZERO
+            && self.low <= self.open.min(self.close)
+            && self.high >= self.open.max(self.close)
+            && self.high <= D::from(100_000_000u32)
+            && self.volume >= D::ZERO
+            && self.volume <= D::from(10_000_000_000_000i64)
     }
 
     fn join(&mut self, bar: Self) {

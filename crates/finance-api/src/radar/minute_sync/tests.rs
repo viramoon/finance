@@ -319,3 +319,408 @@ fn handoff_and_archive_use_the_same_xnys_closes() {
         "100abfad44e12bbcb3ef34fd3634abb974a13dc7a17e6a58091508f38e3204eb"
     );
 }
+
+#[test]
+fn revisions_and_different_retrieval_days_cannot_close_using_stale_bars() {
+    for new_day in [true, false] {
+        let (_dir, mut db) = make(1);
+        let start = clock("2025-11-28T19:02:10Z");
+        db.plan(start).unwrap();
+        let first = db.reserve(start).unwrap().unwrap();
+        db.save(page(&first, 571, 779), Some(&first), start.utc)
+            .unwrap();
+        let next = clock(if new_day {
+            "2025-11-29T19:02:10Z"
+        } else {
+            "2025-11-28T19:03:11Z"
+        });
+        let job = db.reserve(next).unwrap().unwrap();
+        let mut revision = page(&job, 572, 780);
+        if !new_day {
+            let changed = Bar::parse("6", "6.5", "6", "6.1", "14").unwrap();
+            revision.minutes.values_mut().for_each(|v| *v = changed);
+        }
+        db.save(revision, Some(&job), next.utc).unwrap();
+        let missing:i64=db.db.query_row(
+            "SELECT expected-actual FROM jobs WHERE state='retry' AND cause='revision' AND daily IS NULL",
+            [],|r|r.get(0)).unwrap();
+        assert_eq!(missing, 1);
+        db.save(page(&job, 571, 780), None, next.utc).unwrap();
+        assert!(db.due().unwrap().is_none());
+    }
+}
+
+#[test]
+fn calendar_edits_isolate_old_days_and_resize_unobserved_sessions() {
+    let (dir, mut db) = make(2);
+    let at = clock("2025-11-28T18:00:05Z");
+    db.plan(at).unwrap();
+    let first = db.reserve(at).unwrap().unwrap();
+    db.save(page(&first, 571, 660), Some(&first), at.utc)
+        .unwrap();
+    let cfg = db.cfg.clone();
+    drop(db);
+    let mut config = (*cfg).clone();
+    config.sessions.insert(first.day, 0);
+    let mut db = Store::open(dir.path(), Arc::new(config)).unwrap().unwrap();
+    let weekend = clock("2025-11-29T18:03:00Z");
+    assert!(db.reserve(weekend).unwrap().is_none());
+    assert!(db.due().unwrap().is_none());
+    let count: i64 = db
+        .db
+        .query_row(
+            "SELECT count(*) FROM jobs WHERE cause='calendar' AND state='blocked'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 2);
+    let monday = clock("2025-12-01T21:03:00Z");
+    db.plan(monday).unwrap();
+    assert_eq!(db.reserve(monday).unwrap().unwrap().day, monday.day);
+    let mut config = (*db.cfg).clone();
+    config.sessions.insert(monday.day, 780);
+    drop(db);
+    let mut db = Store::open(dir.path(), Arc::new(config)).unwrap().unwrap();
+    let later = clock("2025-12-01T21:06:10Z");
+    assert!(db.reserve(later).unwrap().is_none());
+    let next = db.reserve(later).unwrap().unwrap();
+    assert_eq!(next.clock.settled(), 780);
+    assert_eq!(
+        db.db
+            .query_row(
+                "SELECT sum(actual) FROM jobs WHERE cause='calendar'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        90
+    );
+}
+
+#[test]
+fn reviewed_short_session_restarts_cleanly_and_keeps_the_old_page() {
+    let (_dir, mut db) = make(1);
+    let mut now = clock("2025-11-28T21:02:00Z");
+    Arc::make_mut(&mut db.cfg).sessions.insert(now.day, 960);
+    now = Clock::at(now.utc, &db.cfg);
+    db.plan(now).unwrap();
+    let job = db.reserve(now).unwrap().unwrap();
+    assert_eq!(job.clock.settled(), 960);
+    db.save(page(&job, 571, 660), Some(&job), now.utc).unwrap();
+    let live = Request {
+        attempt: None,
+        ..job.request(page(&job, 571, 571).identity)
+    };
+    Arc::make_mut(&mut db.cfg).sessions.insert(now.day, 780);
+    let after = clock("2025-11-28T21:04:00Z");
+    assert!(db.reserve(after).unwrap().is_none());
+    assert_eq!(
+        Store::permission(&db.db, &live, after.utc.timestamp_millis())
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    assert_eq!(db.db.execute("UPDATE jobs SET state='retry',cause='calendar_reviewed',due_ms=0 WHERE state='blocked' AND cause='calendar'",[]).unwrap(),1);
+    assert!(db.reserve(after).unwrap().is_none());
+    let new_job = db.reserve(after).unwrap().unwrap();
+    assert_eq!(new_job.clock.settled(), 780);
+    let old: Vec<u8> = db
+        .db
+        .query_row(
+            "SELECT bars FROM retired_pages WHERE cause='calendar' AND actual=90 AND expected=390",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Minutes>(&old).unwrap(),
+        page(&job, 571, 660).minutes
+    );
+    db.save(page(&new_job, 661, 780), Some(&new_job), after.utc)
+        .unwrap();
+    assert_eq!(
+        db.db
+            .query_row("SELECT actual FROM jobs WHERE state='retry'", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        120
+    );
+    db.save(page(&new_job, 571, 780), None, after.utc).unwrap();
+    assert!(db.due().unwrap().is_none());
+}
+
+#[test]
+fn malformed_or_inconsistent_prior_page_does_not_poison_other_jobs() {
+    for damaged in [
+        b"x".as_slice(),
+        b"{}",
+        br#"{"571":{"open":"3","close":"2","low":"1","high":"1","volume":"1"}}"#,
+    ] {
+        let (_dir, mut db) = make(2);
+        let now = clock("2025-11-28T21:02:00Z");
+        db.plan(now).unwrap();
+        let job = db.reserve(now).unwrap().unwrap();
+        db.db
+            .execute(
+                "UPDATE jobs SET bars=?1,actual=1 WHERE state='running'",
+                [damaged],
+            )
+            .unwrap();
+        db.save(page(&job, 572, 780), Some(&job), now.utc).unwrap();
+        let old: Vec<u8> = db
+            .db
+            .query_row(
+                "SELECT bars FROM retired_pages WHERE cause='damaged'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(old, damaged);
+        let after = clock("2025-11-28T21:03:00Z");
+        let other = db.reserve(after).unwrap().unwrap();
+        assert_ne!(other.symbol, job.symbol);
+        db.save(page(&other, 571, 780), Some(&other), after.utc)
+            .unwrap();
+        assert!(db.due().unwrap().is_none());
+    }
+}
+
+#[test]
+fn foreground_and_background_share_actual_start_pause_and_contract_stops() {
+    let (dir, mut db) = make(2);
+    let now = clock("2025-11-28T18:01:00Z");
+    db.plan(now).unwrap();
+    let job = db.reserve(now).unwrap().unwrap();
+    let confirmed = page(&job, 571, 571).identity;
+    let background = job.request(confirmed.clone());
+    let live = Request {
+        attempt: None,
+        ..background.clone()
+    };
+    // Simulate a slow contract confirmation after dispatch.
+    let start = now.utc.timestamp_millis() + 7_000;
+    assert_eq!(db.admit(&background, || start).unwrap().unwrap(), 0);
+    assert_eq!(db.admit(&live, || start + 300).unwrap().unwrap(), 100);
+    assert_eq!(db.admit(&background, || start + 800).unwrap().unwrap(), 700);
+    db.pause(start + 1_300).unwrap();
+    let cfg = db.cfg.clone();
+    drop(db);
+    let mut db = Store::open(dir.path(), cfg).unwrap().unwrap();
+    assert_eq!(db.admit(&live, || start + 6_300).unwrap().unwrap(), 55_000);
+    assert_eq!(db.admit(&live, || start + 61_300).unwrap().unwrap(), 0);
+    let mut other = confirmed.clone();
+    other.con_id += 100;
+    db.deny(job.day, &job.symbol, &other, MarketError::NotEntitled)
+        .unwrap();
+    assert!(db.admit(&live, || start + 62_000).unwrap().is_ok());
+    db.deny(job.day, &job.symbol, &confirmed, MarketError::NotEntitled)
+        .unwrap();
+    for request in [&background, &live] {
+        assert!(matches!(
+            db.admit(request, || start + 65_000).unwrap(),
+            Err(MarketError::NotEntitled)
+        ));
+    }
+    db.save(page(&job, 571, 780), None, now.utc).unwrap();
+    let count: i64 = db
+        .db
+        .query_row(
+            "SELECT count(*) FROM jobs WHERE state='blocked' AND actual=0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn held_roster_write_does_not_terminate_the_minute_worker() {
+    let (dir, mut db) = make(1);
+    let now = clock("2025-11-28T18:01:00Z");
+    db.plan(now).unwrap();
+    let job = db.reserve(now).unwrap().unwrap();
+    db.db
+        .busy_timeout(std::time::Duration::from_millis(5))
+        .unwrap();
+    let locker = Connection::open(dir.path().join(DB)).unwrap();
+    locker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (_stop, done) = watch::channel(false);
+    let (queue, task) = Queue::start(db, done);
+    let result = page(&job, 571, 780);
+    let live = Request {
+        attempt: None,
+        ..job.request(result.identity.clone())
+    };
+    queue
+        .tx
+        .send(Command::Finish(job, Ok(result), now.utc))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+    assert!(!task.is_finished());
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), queue.foreground(live))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    locker.execute_batch("COMMIT").unwrap();
+    drop(queue);
+    task.await.unwrap().unwrap();
+    assert_eq!(
+        locker
+            .query_row("SELECT actual FROM jobs WHERE state='complete'", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap(),
+        210
+    );
+}
+
+#[test]
+fn foreground_denials_survive_restart_and_only_block_the_matching_listing_once_planned() {
+    let (dir, db) = make(2);
+    let now = clock("2025-12-01T21:10:00Z");
+    let identity = Identity {
+        venue: "ISLAND".into(),
+        con_id: 1,
+    };
+    for symbol in ["SYN00000", "SYN00001"] {
+        db.deny(now.day, symbol, &identity, MarketError::NotEntitled)
+            .unwrap();
+    }
+    let live = Request {
+        day: now.day,
+        symbol: "SYN00000".to_owned(),
+        identity: Some(identity),
+        attempt: None,
+    };
+    let cfg = db.cfg.clone();
+    drop(db);
+    let mut db = Store::open(dir.path(), cfg).unwrap().unwrap();
+    for _ in 0..3 {
+        assert!(matches!(
+            Store::permission(&db.db, &live, now.utc.timestamp_millis()).unwrap(),
+            Err(MarketError::NotEntitled)
+        ));
+        db.plan(now).unwrap();
+    }
+    let states: Vec<String> = db
+        .db
+        .prepare("SELECT state FROM jobs WHERE day='2025-12-01' ORDER BY symbol")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(states, ["blocked", "waiting"]);
+    assert_eq!(
+        db.db
+            .query_row("SELECT COUNT(*) FROM early_denials", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn wal_reader_observes_pending_denial_without_waiting_on_unrelated_writes() {
+    let (dir, mut db) = make(2);
+    let now = clock("2025-11-28T18:01:00Z");
+    db.plan(now).unwrap();
+    let job = db.reserve(now).unwrap().unwrap();
+    let matching = Request {
+        attempt: None,
+        ..job.request(page(&job, 571, 571).identity)
+    };
+    let other = Request {
+        symbol: "UNRELATED".to_owned(),
+        ..matching.clone()
+    };
+    let different = Request {
+        identity: Some(Identity {
+            venue: "ISLAND".to_owned(),
+            con_id: 333,
+        }),
+        ..matching.clone()
+    };
+    let writer = Connection::open(dir.path().join(DB)).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (_stop, done) = watch::channel(false);
+    let (q, task) = Queue::start(db, done);
+    q.finish(job, Err(MarketError::NotEntitled)).await;
+    for _ in 0..200 {
+        q.offer(Command::Poll);
+        q.paced().await;
+    }
+    assert!(q.can_dispatch());
+    assert!(q.tx.capacity() >= 30);
+    assert!(matches!(
+        q.foreground(matching.clone()).await,
+        Err(MarketError::NotEntitled)
+    ));
+    assert_eq!(q.foreground(other).await.unwrap(), 0);
+    assert_eq!(q.foreground(different).await.unwrap(), 0);
+    writer.execute_batch("COMMIT").unwrap();
+    // A FIFO barrier confirms that the Store committed the refusal.
+    let (reply, rx) = oneshot::channel();
+    q.tx.send(Command::Admit(matching.clone(), reply))
+        .await
+        .unwrap();
+    assert!(matches!(rx.await.unwrap(), Err(MarketError::NotEntitled)));
+    assert!(q.denials.lock().unwrap().is_empty());
+    assert!(matches!(
+        q.foreground(matching).await,
+        Err(MarketError::NotEntitled)
+    ));
+    drop(q);
+    task.await.unwrap().unwrap();
+}
+
+#[test]
+fn a_new_refusal_takes_precedence_over_a_calendar_or_damaged_stop() {
+    for reason in ["calendar", "damaged"] {
+        let (_dir, mut db) = make(1);
+        let now = clock("2025-11-28T18:04:00Z");
+        db.plan(now).unwrap();
+        let job = db.reserve(now).unwrap().unwrap();
+        let request = Request {
+            attempt: None,
+            ..job.request(page(&job, 571, 571).identity)
+        };
+        db.db
+            .execute(
+                "UPDATE jobs SET state='blocked',cause=?1,due_ms=NULL",
+                [reason],
+            )
+            .unwrap();
+        assert!(
+            Store::permission(&db.db, &request, now.utc.timestamp_millis())
+                .unwrap()
+                .is_ok()
+        );
+        db.deny(
+            now.day,
+            &job.symbol,
+            request.identity.as_ref().unwrap(),
+            MarketError::NotEntitled,
+        )
+        .unwrap();
+        assert!(matches!(
+            Store::permission(&db.db, &request, now.utc.timestamp_millis()).unwrap(),
+            Err(MarketError::NotEntitled)
+        ));
+        assert_eq!(
+            db.db
+                .execute(
+                    "UPDATE jobs SET state='retry',due_ms=0 WHERE state='blocked' AND cause=?1",
+                    [reason]
+                )
+                .unwrap(),
+            0
+        );
+        assert!(db.due().unwrap().is_none());
+    }
+}

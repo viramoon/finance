@@ -122,6 +122,22 @@ def prepare(config: Path, window: Path, plan, adapter, stopped):
             raise InterruptedError("history preparation interrupted")
         frame, _ = adapter.decode(raw, offset)
         if sma:
+            if (
+                mode == "warmup"
+                and frame.cursor.startswith("historical/databento/")
+                and frame.cursor != f"historical/databento/checked/{frame.exchange_ts}"
+            ):
+                raise ValueError(
+                    "historical Databento warmup requires a validated seed"
+                )
+            if (
+                mode == "warmup"
+                and frame.cursor.startswith("historical/ibkr/")
+                and len(frame.cursor.split("/")) != 4
+            ):
+                raise ValueError(
+                    "historical IBKR warmup requires a reviewed contract identity"
+                )
             if kind is not None and frame.asset_kind != kind:
                 raise ValueError("historical asset kind changed")
             kind = frame.asset_kind

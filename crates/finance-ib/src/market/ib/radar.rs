@@ -1,12 +1,13 @@
 //! Non-trading, session-bound handles for US equities, indices and dated VX.
 //! A radar line has a distinct identity from an OPRA contract.
+use super::{BarTimestamp, ExactHistoricalBar};
 use super::{Contract, ContractDetails, SecurityType};
 use super::{
     MarketError, PaperMarket, PaperPeer, PaperSubscription, Product, bounded_request, minute_error,
-    option_minutes,
 };
-use crate::historical::{OptionMinuteBar, read_bars, request_trade_minute_page};
+use crate::historical::OptionMinuteBar;
 use chrono::{DateTime, NaiveDate, Utc};
+use finance_market_protocol::ClosedBar;
 use std::{
     sync::{Arc, Weak},
     time::Duration,
@@ -183,23 +184,22 @@ impl PaperMarket {
         self.peer
             .while_connected(async {
                 let result = tokio::time::timeout(
-                    Duration::from_secs(35),
-                    request_trade_minute_page(&self.peer, &target.contract, anchor),
+                    Duration::from_secs(40),
+                    self.peer.client.trade_minute_snapshot(
+                        &target.contract,
+                        anchor,
+                        Duration::from_secs(35),
+                    ),
                 )
                 .await
-                .map_err(|_| MarketError::Timeout)?;
+                .map_err(|_| MarketError::Disconnected)?;
                 let bars = match result {
                     Err(e) => return minute_error(e).map_or_else(|| Ok(Vec::new()), Err),
-                    ok => read_bars(ok).map_err(|_| MarketError::IncompleteResponse)?,
+                    Ok(bars) => bars,
                 };
                 let mut out = Vec::new();
-                for mut raw in bars {
-                    // Cash indices carry no share volume; a missing index volume
-                    // is ineligible for VWAP and volume triggers.
-                    if target.is_index() {
-                        raw.volume = 0.0
-                    }
-                    if let Some(b) = option_minutes::option_bar(raw, &(0..end))? {
+                for raw in bars {
+                    if let Some(b) = exact_minute(raw, end, target.is_index())? {
                         out.push(b)
                     }
                 }
@@ -207,6 +207,48 @@ impl PaperMarket {
             })
             .await
     }
+}
+
+fn exact_minute(
+    raw: ExactHistoricalBar,
+    end: u64,
+    index: bool,
+) -> Result<Option<OptionMinuteBar>, MarketError> {
+    const MINUTE: u64 = 60_000_000_000;
+    let bad = MarketError::IncompleteResponse;
+    let BarTimestamp::DateTime(at) = raw.date else {
+        return Err(bad);
+    };
+    let start = u64::try_from(at.unix_timestamp_nanos()).map_err(|_| bad)?;
+    if start >= end {
+        return Ok(None);
+    }
+    if !start.is_multiple_of(MINUTE) {
+        return Err(bad);
+    }
+    let [open, high, low, close] = raw.ohlc;
+    // Cash indices carry no share volume. Equities require an explicit
+    // nonnegative quantity, including when the true value is zero.
+    let volume = if index {
+        "0".to_owned()
+    } else {
+        raw.volume.ok_or(bad)?
+    };
+    let volume = finance_market_protocol::DecimalText::try_from(volume).map_err(|_| bad)?;
+    if volume.as_str().starts_with('-') {
+        return Err(bad);
+    }
+    Ok(Some(OptionMinuteBar {
+        close_ts: (start + MINUTE).into(),
+        data: ClosedBar {
+            open_ts: start.into(),
+            open: open.try_into().map_err(|_| bad)?,
+            high: high.try_into().map_err(|_| bad)?,
+            low: low.try_into().map_err(|_| bad)?,
+            close: close.try_into().map_err(|_| bad)?,
+            volume,
+        },
+    }))
 }
 
 #[cfg(test)]

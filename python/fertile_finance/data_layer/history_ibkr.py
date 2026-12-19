@@ -83,14 +83,16 @@ def _day(
 def import_minutes(
     archive: History, root: Path, parts: list[Partition], asset: str, available: int
 ) -> int:
+    if not parts or any(p.series != parts[0].series for p in parts):
+        raise ValueError("expected one IBKR minute series")
     series = parts[0].series
     if (series.source, series.product, series.channel, series.basis) != (
         "ibkr",
         "underlying",
         "bars.1m",
-        "raw_unadjusted",
+        "split_adjusted",
     ) or asset not in ("stock", "etf"):
-        raise ValueError("expected raw IBKR stock or ETF minutes")
+        raise ValueError("expected split-adjusted IBKR TRADES stock or ETF minutes")
     root = external(root)
     suffix = ("historical", IbkrMinute.name, IbkrMinute.spec)
     catalog = history_path(root, "catalog", *suffix)

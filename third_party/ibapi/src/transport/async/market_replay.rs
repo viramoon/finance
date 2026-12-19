@@ -142,6 +142,8 @@ pub enum MarketWrite {
     },
     /// Cancellation of an incomplete historical page.
     CancelHistoricalTicks(Option<i32>),
+    /// Cancellation of a finite historical bar request.
+    CancelHistoricalData(Option<i32>),
     /// A historical bars request and its transmitted selection parameters.
     Historical {
         /// Assigned request ID.
@@ -723,6 +725,7 @@ fn decode_write(frame: &[u8]) -> MarketWrite {
     const HISTORICAL_TICKS: i32 = OutgoingMessages::RequestHistoricalTicks as i32;
     const CANCEL_HISTORICAL_TICKS: i32 = OutgoingMessages::CancelHistoricalTicks as i32;
     const HISTORICAL: i32 = OutgoingMessages::RequestHistoricalData as i32;
+    const CANCEL_HISTORICAL: i32 = OutgoingMessages::CancelHistoricalData as i32;
     match kind {
         ACCOUNTS => MarketWrite::Accounts,
         SERVER_TIME => MarketWrite::ServerTime,
@@ -811,6 +814,7 @@ fn decode_write(frame: &[u8]) -> MarketWrite {
             }
         }
         CANCEL_HISTORICAL_TICKS => MarketWrite::CancelHistoricalTicks(proto::CancelHistoricalTicks::decode(body).unwrap().req_id),
+        CANCEL_HISTORICAL => MarketWrite::CancelHistoricalData(proto::CancelHistoricalData::decode(body).unwrap().req_id),
         HISTORICAL => {
             let request = proto::HistoricalDataRequest::decode(body).unwrap();
             let contract = request.contract.unwrap_or_default();

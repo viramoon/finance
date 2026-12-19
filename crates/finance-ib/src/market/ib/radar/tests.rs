@@ -21,3 +21,33 @@ fn dated_vx_must_match_both_multiplier_and_expiry() {
     );
     assert_eq!(query("SYNTH.B", None).unwrap().symbol.as_str(), "SYNTH B");
 }
+
+#[test]
+fn share_volume_is_exact_or_rejected_while_indices_have_no_shares() {
+    let bar = |volume: Option<&str>| ExactHistoricalBar {
+        date: BarTimestamp::DateTime(OffsetDateTime::from_unix_timestamp(60).unwrap()),
+        ohlc: ["1", "2", "1", "2"].map(String::from),
+        volume: volume.map(str::to_owned),
+    };
+    for v in [None, Some(""), Some("bad"), Some("-1"), Some("NaN")] {
+        assert!(matches!(
+            exact_minute(bar(v), 120_000_000_000, false),
+            Err(MarketError::IncompleteResponse)
+        ));
+    }
+    for v in ["0", "1000000000.00000001"] {
+        let result = exact_minute(bar(Some(v)), 120_000_000_000, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.data.volume.as_str(), v);
+    }
+    assert_eq!(
+        exact_minute(bar(None), 120_000_000_000, true)
+            .unwrap()
+            .unwrap()
+            .data
+            .volume
+            .as_str(),
+        "0"
+    );
+}

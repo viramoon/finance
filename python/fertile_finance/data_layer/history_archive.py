@@ -1,6 +1,6 @@
 """Two verified archive copies and a disposable, leased local Parquet cache."""
 
-from contextlib import contextmanager, closing
+from contextlib import contextmanager, closing, nullcontext
 from dataclasses import dataclass
 from datetime import date
 import fcntl
@@ -31,6 +31,7 @@ from .history_partitions import (
     sessions,
 )
 from .history_storage import (
+    Mounted,
     Replica,
     digest,
     directory,
@@ -43,6 +44,22 @@ from .history_storage import (
 MAX_RECEIPT = 4096
 MAX_PARTITION = 8 * 1024**3
 SECOND = 1_000_000_000
+
+
+class RevisionMismatch(ValueError):
+    """The staged bytes conflict with a receipt before any remote mutation."""
+
+
+@dataclass
+class PublicationBudget:
+    """Shared by sequential publishers within one batch and series."""
+
+    remaining: int
+
+    def reserve(self) -> None:
+        if self.remaining <= 0:
+            raise ValueError("archive batch limit reached")
+        self.remaining -= 1
 
 
 class _StagingFile(FileIO):
@@ -162,16 +179,20 @@ class History:
             external(Path(settings["held_file"])) if "held_file" in settings else None
         )
         self.root = directory(Path(settings["cache"]) / "history-v1")
-        self.volumes = replicas(settings["storage"], self.root)
+        volumes = replicas(settings["storage"], self.root)
         self.objects = directory(self.root / "objects")
         self.locks = directory(self.root / "locks")
         self.db = self.root / "cache.sqlite3"
         with self._index() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS volumes(
+                path TEXT PRIMARY KEY, device TEXT NOT NULL, inode TEXT NOT NULL)""")
+            self.volumes = tuple(self._bind_volume(db, volume) for volume in volumes)
             db.execute("""CREATE TABLE IF NOT EXISTS cache(
                 key TEXT PRIMARY KEY, series TEXT NOT NULL, instrument TEXT NOT NULL,
                 day TEXT NOT NULL, receipt BLOB NOT NULL, size INTEGER NOT NULL,
                 touched INTEGER NOT NULL, hold_until INTEGER NOT NULL)""")
             db.execute("CREATE INDEX IF NOT EXISTS lru ON cache(touched,key)")
+            db.execute("CREATE TABLE IF NOT EXISTS prefetching(key TEXT PRIMARY KEY)")
             # Keep a single aggregate instead of scanning all cached sessions
             # on every admission (a multi-year universe has millions of rows).
             db.execute(
@@ -184,6 +205,21 @@ class History:
                        BEGIN UPDATE usage SET bytes=bytes+NEW.size-OLD.size; END""")
             db.execute("""CREATE TRIGGER IF NOT EXISTS removed AFTER DELETE ON cache
                        BEGIN UPDATE usage SET n=n-1, bytes=bytes-OLD.size; END""")
+
+    @staticmethod
+    def _bind_volume(db, volume: Replica) -> Replica:
+        if not isinstance(volume, Mounted) or volume.identity is None:
+            return volume
+        # Pin the first approved mount across follow batches and restarts.
+        key = hashlib.sha256(os.fsencode(volume.root)).hexdigest()
+        db.execute(
+            "INSERT OR IGNORE INTO volumes VALUES(?,?,?)",
+            (key, *map(str, volume.identity)),
+        )
+        dev, inode = db.execute(
+            "SELECT device,inode FROM volumes WHERE path=?", (key,)
+        ).fetchone()
+        return Mounted(volume.root, (int(dev), int(inode)))
 
     @contextmanager
     def _index(self):
@@ -246,7 +282,14 @@ class History:
                 ),
             )
 
-    def publish(self, part: Partition, stream: BinaryIO) -> Receipt:
+    def publish(
+        self,
+        part: Partition,
+        stream: BinaryIO,
+        *,
+        expected_marker: str | None = None,
+        budget: PublicationBudget | None = None,
+    ) -> Receipt:
         self._authorize(part)
         key = part.key
         with _locked(self._lock(key)), TemporaryDirectory(dir=self.root) as temp:
@@ -256,16 +299,50 @@ class History:
             ) as output:
                 count, latest = pack(stream, part, output, time_ns())
             item = Receipt(key, digest(body), body.stat().st_size, count, latest)
+            # An empty replacement store has no receipt to contradict a
+            # revision. The producer ledger still binds the original digest.
+            if (
+                expected_marker is not None
+                and expected_marker != f"{key}:{item.sha256}"
+            ):
+                raise RevisionMismatch("staged data differs from committed history")
             if item.size > min(MAX_PARTITION, self.budget):
                 raise ValueError("history partition too large")
             index = Path(temp) / "receipt"
-            index.write_bytes(item.encode(self.secret))
+            signed = item.encode(self.secret)
+            index.write_bytes(signed)
+            with self._index() as db:
+                prior = db.execute(
+                    "SELECT receipt FROM cache WHERE key=?", (key,)
+                ).fetchone()
+            if prior and prior["receipt"] != signed:
+                raise RevisionMismatch("conflicting local history receipt")
+            index_hash = digest(index)
+
+            def check_receipts(conflict=ValueError):
+                for volume in self.volumes:
+                    if (
+                        volume.exists(key + ".json")
+                        and volume.checksum(key + ".json") != index_hash
+                    ):
+                        raise conflict("conflicting or damaged history archive")
+
+            # Reject known conflicts before uploading any immutable body. Check
+            # again before filling gaps in case another publisher ran meanwhile.
+            check_receipts(RevisionMismatch)
+            # An upload may succeed even when the producer's subsequent
+            # ledger update fails. Charge before the first remote mutation,
+            # after validation (empty and invalid sources consume no slot).
+            if budget is not None:
+                budget.reserve()
             # Publish immutable receipts only after BOTH payloads have passed
             # remote read-back. A retry may fill a missing copy, never overwrite.
             for name, path, expected in (
                 (item.object, body, item.sha256),
-                (key + ".json", index, digest(index)),
+                (key + ".json", index, index_hash),
             ):
+                if path == index:
+                    check_receipts()
                 for volume in self.volumes:
                     volume.put(name, path)
                     if volume.checksum(name) != expected:
@@ -278,7 +355,7 @@ class History:
                         "SELECT size FROM cache WHERE key=?", (key,)
                     ).fetchone()
                 delta = item.size - (existing[0] if existing else 0)
-                self._make_room(max(0, delta), staged=True)
+                self._make_room(key, max(0, delta), staged=True)
                 self._install(part, item, body, 0)
         return item
 
@@ -287,25 +364,55 @@ class History:
         volume.fetch(key + ".json", index, MAX_RECEIPT)
         return Receipt.decode(index.read_bytes(), self.secret, key)
 
+    def verify_copies(self, part: Partition, marker: str) -> None:
+        """Before a dependent release, revalidate both durable copies by version."""
+        self._authorize(part)
+        with _locked(self._lock(part.key)), TemporaryDirectory(dir=self.root) as temp:
+            prior = None
+            for volume in self.volumes:
+                item = self._receipt(volume, part.key, Path(temp))
+                if (
+                    marker != f"{part.key}:{item.sha256}"
+                    or (prior is not None and prior != item)
+                    or volume.checksum(item.object) != item.sha256
+                ):
+                    raise ValueError("unverified dependent archive")
+                prior = item
+
     def _fetch(
-        self, part: Partition, as_of: int, hold: int, known: Receipt | None
+        self,
+        part: Partition,
+        as_of: int,
+        hold: int,
+        known: Receipt | None,
+        cached_bytes: int,
     ) -> Receipt:
         key = part.key
         with TemporaryDirectory(dir=self.root) as temp:
             folder = Path(temp)
             body = folder / "body"
+            candidates = []
+            no_receipt = []
             for volume in self.volumes:
                 try:
                     item = self._receipt(volume, key, folder)
-                    if known and item != known:
-                        raise ValueError("history changed since verification")
+                except FileNotFoundError:
+                    no_receipt.append(volume)
+                    continue
                 except (ValueError, OSError):
                     continue
+                if known and item != known:
+                    raise ValueError("conflicting authenticated history receipts")
+                known = item
+                candidates.append((volume, item))
+            if known is not None and candidates:
+                # A surviving signed receipt also authenticates the matching
+                # payload on a replica whose index file was lost.
+                candidates.extend((v, known) for v in no_receipt)
+            for volume, item in candidates:
                 if item.available > as_of:
                     raise ValueError("history is not available at strategy time")
-                self._make_room(
-                    item.size - (known.size if known else 0), download=item.size
-                )
+                self._make_room(key, item.size - cached_bytes, download=item.size)
                 try:
                     volume.fetch(item.object, body, item.size)
                     if body.stat().st_size != item.size or digest(body) != item.sha256:
@@ -330,12 +437,17 @@ class History:
         with _locked(self._lock(key)):
             with self._index() as db:
                 row = db.execute(
-                    "SELECT receipt FROM cache WHERE key=?", (key,)
+                    "SELECT receipt,size FROM cache WHERE key=?", (key,)
                 ).fetchone()
             item = None
             if row:
-                item = Receipt.decode(row["receipt"], self.secret, key)
-                if item.available > cutoff:
+                try:
+                    item = Receipt.decode(row["receipt"], self.secret, key)
+                except (TypeError, ValueError):
+                    # Do not trust the local object or metadata. Only an
+                    # authenticated download may repair this cache entry.
+                    pass
+                if item and item.available > cutoff:
                     raise ValueError("history is not available at strategy time")
             if (
                 item is None
@@ -344,7 +456,9 @@ class History:
                 or digest(path) != item.sha256
             ):
                 with _locked(self.root / "admission.lock"):
-                    item = self._fetch(part, cutoff, hold, item)
+                    item = self._fetch(
+                        part, cutoff, hold, item, row["size"] if row else 0
+                    )
             else:
                 with self._index() as db:
                     db.execute(
@@ -390,6 +504,28 @@ class History:
             with self.lease(part, as_of=cutoff) as (path, item):
                 yield from frames(path, item.rows)
 
+    def published(self, part: Partition, *, remote_only: bool = False) -> bool:
+        """An absent marker in a rebuilt ledger does not prove a new version."""
+        self._authorize(part)
+        with _locked(self._lock(part.key)):
+            if not remote_only:
+                with self._index() as db:
+                    cached = db.execute(
+                        "SELECT 1 FROM cache WHERE key=?", (part.key,)
+                    ).fetchone()
+                if cached:
+                    return True
+            unknown = False
+            for volume in self.volumes:
+                try:
+                    if volume.exists(part.key + ".json"):
+                        return True
+                except (OSError, ValueError):
+                    unknown = True
+            if unknown:
+                raise OSError("cannot confirm unpublished history")
+            return False
+
     def prefetch(
         self,
         name: str,
@@ -403,10 +539,29 @@ class History:
             raise ValueError("invalid prefetch lease")
         parts = self.window(name, instrument, start, end)
         cutoff = time_ns()
-        hold = cutoff + hold_seconds * SECOND
-        for part in parts:
-            with self.lease(part, as_of=cutoff, hold=hold):
-                pass
+        # Keep the whole window pinned as it arrives without keeping a file
+        # descriptor per day. The requested hold starts at completion.
+        with _locked(self.root / "prefetch.lock"):
+            with self._index() as db:
+                db.execute("DELETE FROM prefetching")
+                db.executemany(
+                    "INSERT INTO prefetching VALUES(?)", ((p.key,) for p in parts)
+                )
+            try:
+                for part in parts:
+                    with self.lease(part, as_of=cutoff):
+                        pass
+                with self._index() as db:
+                    held = db.execute(
+                        """UPDATE cache SET hold_until=max(hold_until,?)
+                        WHERE key IN (SELECT key FROM prefetching)""",
+                        (time_ns() + hold_seconds * SECOND,),
+                    )
+                    if held.rowcount != len(parts):
+                        raise ValueError("incomplete history prefetch")
+            finally:
+                with self._index() as db:
+                    db.execute("DELETE FROM prefetching")
         return len(parts)
 
     def status(self) -> dict:
@@ -444,10 +599,24 @@ class History:
         # contain a dot, so TEST.B must protect TEST.B.XNYS.
         return symbol not in held and symbol.rsplit(".", 1)[0] not in held
 
-    def _evict(self, key: str, cutoffs: dict[str, str], now: int) -> int:
+    def _evict(
+        self, key: str, cutoffs: dict[str, str], now: int, owner: str | None
+    ) -> int:
+        if key == owner:
+            return 0
         path = self._object(key)
-        with _locked(self._lock(key), blocking=False):
+        # Admission already owns one exclusive stripe. A different session
+        # hashing to that stripe is safe to consider under the same lock.
+        held = owner is not None and self._lock(owner) == self._lock(key)
+        with nullcontext() if held else _locked(self._lock(key), blocking=False):
             with self._index() as db:
+                if db.execute(
+                    "SELECT 1 FROM prefetching WHERE key=?", (key,)
+                ).fetchone():
+                    # A live prefetch owns this lock. If the writer crashed,
+                    # stale pins can be reclaimed by the next cleanup.
+                    with _locked(self.root / "prefetch.lock", blocking=False):
+                        db.execute("DELETE FROM prefetching")
                 row = db.execute("SELECT * FROM cache WHERE key=?", (key,)).fetchone()
             if not row or not self._eligible(row, cutoffs, now):
                 return 0
@@ -498,34 +667,38 @@ class History:
 
     def trim(self, *, all_cold: bool = False, incoming: int = 0) -> dict:
         """LRU within the unprotected set. Reading a cache hit never needs a remote."""
+        return self._trim(all_cold, incoming, 0, None)
+
+    def _trim(
+        self, all_cold: bool, incoming: int, download: int, owner: str | None
+    ) -> dict:
+        def projected_disk():
+            usage = shutil.disk_usage(self.root)
+            return 100 * (usage.used + download) // usage.total
+
         low, high, severe, critical = self.levels
         state = self.status()
+        disk = projected_disk()
         removed = skipped = 0
-        pressure = max(
-            state["disk_percent"], 100 * (state["bytes"] + incoming) // self.budget
-        )
+        pressure = max(disk, 100 * (state["bytes"] + incoming) // self.budget)
         if all_cold or pressure >= high:
             now = time_ns()
             cutoffs = {i: hot_since(v.hot_sessions, now) for i, v in self.by_id.items()}
             target = 0 if all_cold else self.budget * low // 100
-            disk_target = low if state["disk_percent"] >= high else high - 1
+            disk_target = low if disk >= high else high - 1
             for row in self._candidates(now):
                 if (
                     not all_cold
                     and state["bytes"] - removed + incoming <= target
-                    and state["disk_percent"] <= disk_target
+                    and disk <= disk_target
                 ):
                     break
                 try:
                     if self._eligible(row, cutoffs, now):
-                        amount = self._evict(row["key"], cutoffs, now)
+                        amount = self._evict(row["key"], cutoffs, now, owner)
                         removed += amount
-                        if (
-                            amount
-                            and not all_cold
-                            and state["disk_percent"] > disk_target
-                        ):
-                            state["disk_percent"] = self.status()["disk_percent"]
+                        if amount and not all_cold and disk > disk_target:
+                            disk = projected_disk()
                 except BlockingIOError:
                     continue  # A reader, another cleanup or a download owns it.
                 except (OSError, ValueError):
@@ -544,10 +717,12 @@ class History:
             else "normal",
         }
 
-    def _make_room(self, size: int, *, download: int = 0, staged: bool = False):
+    def _make_room(
+        self, key: str, size: int, *, download: int = 0, staged: bool = False
+    ):
         if size > self.budget:
             raise ValueError("history partition exceeds cache budget")
-        state = self.trim(incoming=size)
+        state = self._trim(False, size, download, key)
         usage = shutil.disk_usage(self.root)
         if (
             state["bytes"] + size > self.budget

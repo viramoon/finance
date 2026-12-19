@@ -552,7 +552,11 @@ def read_live(db, cfg, base, d, root, *, force=False, now=None):
                 start = max(lo, span[0] * 60000)
                 end = min(hi, (span[-1] + 1) * 60000)
                 sql = insert_sql("live")
-                with db:
+                with db, tape:
+                    # Keep all pages of this span on one WAL snapshot. A
+                    # concurrent archive release can then be observed before
+                    # the first page or after the last, never midway through.
+                    tape.execute("BEGIN")
                     seen = 0
                     rejected = Counter()
                     previous = count_new
@@ -568,6 +572,14 @@ def read_live(db, cfg, base, d, root, *, force=False, now=None):
                         count_new += db.execute(
                             sql, (day, root, *k, dump(sample))
                         ).rowcount
+                    if not seen:
+                        latest, conflicts, gone = tape_coverage(tape, day, root, symbol)
+                        if gone:
+                            # The whole underlying was released atomically.
+                            # Leave unread revisions for verified cold restore.
+                            record_stream(db, day, root, latest, conflicts, gone)
+                            return count_new
+                    tape.commit()
                     if seen < sum(abs(hints[m]) for m in span if (m + 1) * 60000 <= hi):
                         raise ValueError("tape changed during read")
                     db.executemany(
@@ -587,6 +599,12 @@ def read_live(db, cfg, base, d, root, *, force=False, now=None):
                         )
                     rebuild(db, cfg, day, root, start, end)
         with db:
+            # Also recheck a pre-upgrade tape with no revision hints: it
+            # may have been released before the initial count query.
+            latest, conflicts, gone = tape_coverage(tape, day, root, symbol)
+            if gone:
+                record_stream(db, day, root, latest, conflicts, gone)
+                return count_new
             db.execute("INSERT OR IGNORE INTO scanned VALUES(?,?)", (day, root))
             if conflict:
                 affected = set()

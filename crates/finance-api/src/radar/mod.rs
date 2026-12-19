@@ -45,6 +45,41 @@ pub struct Handle {
     alerts: Option<Arc<std::sync::Mutex<Journal>>>,
     tx: Sender,
 }
+
+/// Called only from the blocking SQLite owners. Retain the same command
+/// across lock contention with a roster refresh or an archive release.
+/// An exclusive lock must not prevent bounded process shutdown.
+fn retry_busy<T>(
+    stop: &watch::Receiver<bool>,
+    mut work: impl FnMut() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let mut stopping = None;
+    loop {
+        match work() {
+            Err(error)
+                if error.downcast_ref::<rusqlite::Error>().is_some_and(|e| {
+                    matches!(
+                        e.sqlite_error_code(),
+                        Some(
+                            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                        )
+                    )
+                }) =>
+            {
+                if (*stop.borrow() || stop.has_changed().is_err())
+                    && stopping
+                        .get_or_insert_with(std::time::Instant::now)
+                        .elapsed()
+                        >= Duration::from_secs(10)
+                {
+                    return Err(error);
+                }
+                std::thread::sleep(Duration::from_millis(75));
+            }
+            result => return result,
+        }
+    }
+}
 pub struct Owner {
     lease: std::fs::File,
     root: PathBuf,
@@ -172,7 +207,9 @@ impl Owner {
             state.flush()
         });
         let (done, shutdown) = watch::channel(false);
-        let (mut queue, mut minute_task) = minute_store.map(minute_sync::Queue::start).unzip();
+        let (mut queue, mut minute_task) = minute_store
+            .map(|s| minute_sync::Queue::start(s, shutdown.clone()))
+            .unzip();
         let broker = manager.map(|m| {
             tokio::spawn(ib::run(
                 m,
@@ -218,7 +255,7 @@ impl Owner {
                             eprintln!("Market history paused: minute store unavailable");
                             queue=None;
                         } else {
-                            let _=sync.tx.try_send(minute_sync::Command::Poll);
+                            sync.offer(minute_sync::Command::Poll);
                         }
                     }
                 }

@@ -25,6 +25,7 @@ use ibapi::{
     },
     market_data::{
         MarketDataType as IbDataType,
+        historical::{BarTimestamp, ExactHistoricalBar},
         realtime::{ExactTickTypes, TickTypes, generic_tick},
     },
     prelude::StreamExt,
@@ -191,6 +192,7 @@ fn minute_error(error: ibapi::Error) -> Option<MarketError> {
                 }
             }
             10089 | 10090 | 10167 => return Some(MarketError::NotEntitled),
+            321 | 10314 => return Some(MarketError::InvalidRequest),
             _ => {}
         }
     }
@@ -846,6 +848,12 @@ mod tests {
                 advanced_order_reject_json: String::new(),
             }))
         };
+        for code in [321, 10314] {
+            assert!(matches!(
+                issue(code, "validation failed"),
+                Some(super::MarketError::InvalidRequest)
+            ));
+        }
         for code in [162, 165] {
             for message in ["No market data permissions", "Not subscribed"] {
                 assert!(matches!(

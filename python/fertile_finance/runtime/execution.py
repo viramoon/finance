@@ -685,6 +685,15 @@ def paper(
         source, observed, targets, offset, limits, intraday, approved
     )
     if intraday and offset:
+        # Older writers could mark a mixed historical warmup as a continuous
+        # Paper stream. Never use a pre-upgrade classification to authorize it.
+        if (
+            source.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='decision_warmup'"
+            ).fetchone()
+            and source.execute("SELECT 1 FROM decision_warmup LIMIT 1").fetchone()
+        ):
+            raise Halt("live_minute_required")
         if (
             observed is None
             or observed[2] not in ("ib_minutes", "ib_strategy")

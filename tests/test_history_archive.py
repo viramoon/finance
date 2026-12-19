@@ -220,11 +220,32 @@ class HistoryTests(ArchiveFixture):
                 self.reset_config()
         cfg.write_text(primary + backup)
         self.reset_config()
+        # A timed-out index check cannot permit an upload.
         with patch(
             "subprocess.run", side_effect=subprocess.TimeoutExpired("sensitive", 10)
+        ) as lookup:
+            with self.assertRaisesRegex(OSError, "timed out") as failed_lookup:
+                self.publish()
+        self.assertNotIn("sensitive", str(failed_lookup.exception))
+        self.assertEqual(lookup.call_count, 1)
+        self.assertIn("lsjson", lookup.call_args.args[0])
+        self.assertIn("--stat", lookup.call_args.args[0])
+        self.assertEqual(lookup.call_args.kwargs["timeout"], 10)
+        self.assertEqual(self.history.status()["partitions"], 0)
+
+        # Reach the actual copy only after both stores report no prior index.
+        with patch(
+            "subprocess.run",
+            side_effect=[
+                subprocess.CalledProcessError(4, "lsjson"),
+                subprocess.CalledProcessError(4, "lsjson"),
+                subprocess.TimeoutExpired("sensitive", 10),
+            ],
         ) as run:
             with self.assertRaisesRegex(OSError, "timed out") as failure:
                 self.publish()
+        self.assertEqual(run.call_count, 3)
+        self.assertIn("copyto", run.call_args.args[0])
         self.assertNotIn("sensitive", str(failure.exception))
         self.assertEqual(run.call_args.kwargs["timeout"], 10)
         self.assertIn("--ignore-existing", run.call_args.args[0])

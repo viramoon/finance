@@ -255,6 +255,8 @@ class _BarReplay:
         self.evaluator = evaluator
         self.previous = None
         self.minute_catalog = None
+        self.contract_id: str | None = None
+        self.started = False
         self.decision_ts = 0
         self.license = None
         self.history_boundary: Callable | None = None
@@ -319,12 +321,39 @@ class _BarReplay:
         elif event.license != self.license:
             raise DecisionError(f"replay license changed at byte {offset}")
         catalog = trial.minute_catalog(event, self.plan_sha256)
-        if self.previous is None:
+        # Resetting sequence numbers after pre-roll must not reset the
+        # underlying contract or turn mixed evidence into a Paper feed.
+        identity = None
+        if event.stream_key[:3] == (
+            "ibkr",
+            "underlying",
+            "bars.1m",
+        ) and event.cursor.startswith("historical/ibkr/"):
+            tokens = event.cursor.split("/")
+            if len(tokens) == 4:
+                identity = tokens[2]
+                if (
+                    not identity.isascii()
+                    or not identity.isdecimal()
+                    or not 0 < int(identity) < 2**31
+                ):
+                    raise DecisionError("invalid historical IBKR contract")
+            elif len(tokens) != 3:
+                raise DecisionError("invalid historical IBKR cursor")
+        if self.started and identity != self.contract_id:
+            raise DecisionError("historical IBKR contract identity changed or missing")
+        self.contract_id = identity
+        if not self.started:
             self.minute_catalog = catalog if event.seq.integer == 1 else None
-        elif catalog != self.minute_catalog or (
-            self.previous.exchange_ts is None
-            or event.exchange_ts is None
-            or event.exchange_ts.integer <= self.previous.exchange_ts.integer
+            self.started = True
+        elif (
+            catalog != self.minute_catalog
+            or self.previous is None
+            or (
+                self.previous.exchange_ts is None
+                or event.exchange_ts is None
+                or event.exchange_ts.integer <= self.previous.exchange_ts.integer
+            )
         ):
             # Once a stream contains a different source, the later bars may
             # still be replayed but cannot authorize intraday execution.
@@ -529,6 +558,16 @@ def _consume(
                 raise DecisionError(
                     "history prefix differs from the committed checkpoint"
                 )
+            if (
+                source.base
+                and source.base == checkpoint.offset
+                and isinstance(adapter, _SmaReplay)
+            ):
+                # A fully archived prefix can have an empty local tail.
+                # Its hash and byte length have already been verified above.
+                with connection:
+                    adapter.certify(connection, checkpoint)
+                    source.verify(checkpoint, b"")
             progress = lifecycle.enter_context(
                 trial.Decisions(connection, adapter.plan_sha256, follow)
             )

@@ -277,3 +277,214 @@ fn a_burst_of_fresh_contracts_keeps_the_new_book_and_refreshed_older_contract() 
     );
     assert!(recorder.prints[2].quote.is_none());
 }
+
+#[tokio::test]
+async fn locked_release_retains_the_original_batch_and_drains_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = settings();
+    read_store::private_directory(dir.path(), Path::new("market-radar"), true).unwrap();
+    let store = Store::open(dir.path(), &config).unwrap().unwrap();
+    store.0.busy_timeout(Duration::from_millis(5)).unwrap();
+    let db = Connection::open(dir.path().join(DB)).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (_stop, shutdown) = watch::channel(false);
+    let (mut channel, writer) = Channel::start(store, shutdown);
+    let day = "2025-11-28".parse().unwrap();
+    channel.recorder.prints = records();
+    assert!(channel.send(day, Edge::Connected).await);
+    tokio::time::sleep(Duration::from_millis(165)).await;
+    assert!(!writer.is_finished());
+    db.execute_batch("COMMIT").unwrap();
+    assert!(channel.send(day, Edge::Stopped).await);
+    drop(channel);
+    writer.await.unwrap().unwrap();
+    let got = db
+        .query_row(
+            "SELECT active,interruptions,duplicates,(SELECT count(*) FROM prints) FROM tape_days",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(got, (0, 0, 0, 5));
+    assert_eq!(
+        db.query_row("SELECT SUM(revision) FROM tape_minutes", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        5
+    );
+}
+
+#[test]
+fn reject_only_the_bad_contract_and_pair_an_explicit_delayed_quote() {
+    let mut tape = Tape::default();
+    let mut recorder = Recorder::default();
+    let mut batch = Batch::default();
+    let rules = FlowRules {
+        day: "2025-11-28".parse().unwrap(),
+        now_ms: 36_000_000,
+        threshold: rust_decimal::Decimal::from(100_000),
+        multipliers: &Default::default(),
+        zero: &Default::default(),
+        next_session: None,
+    };
+    let mut ingest = |kind, ms, seq| {
+        let raw = frame("20251128", ms, kind, seq, 18);
+        tape.ingest_recording(
+            &raw,
+            &rules,
+            &mut batch,
+            Some((&mut recorder, 1_800_000_000_000_000_000)),
+        );
+    };
+    ingest("QUOTE", 35_999_990, 0);
+    ingest("QUOTE", 35_999_910, 0);
+    ingest("QUOTE", 35_999_900, 0);
+    ingest("TRADE", 35_999_920, 1);
+    ingest("TRADE", 35_999_999, 2);
+    assert_eq!(recorder.prints[0].quote.as_ref().unwrap().quote_order, 2);
+    assert_eq!(recorder.prints[0].trade_order, 4);
+    assert_eq!(recorder.prints[1].quote.as_ref().unwrap().quote_order, 1);
+    assert_eq!(recorder.prints[1].trade_order, 5);
+    assert_eq!(
+        recorder.prints[0].quote.as_ref().unwrap().ms_of_day,
+        35_999_910
+    );
+    assert_eq!(
+        recorder.prints[1].quote.as_ref().unwrap().ms_of_day,
+        35_999_990
+    );
+    let invalid = String::from_utf8(frame("20251128", 35_999_999, "QUOTE", 0, 18)).unwrap();
+    recorder.invalidate(invalid.replace("TEST", "OTHER").as_bytes(), &rules);
+    recorder.invalidate(&frame("20251128", 35_999_999, "TRADE", 3, 18), &rules);
+    let bad_contract = String::from_utf8(frame("20251128", 35_999_999, "TRADE", 3, 18))
+        .unwrap()
+        .replace("125000", r#""bad""#);
+    recorder.invalidate(bad_contract.as_bytes(), &rules);
+    let mut trade = |r: &mut Recorder, seq| {
+        tape.ingest_recording(
+            &frame("20251128", 35_999_999, "TRADE", seq, 18),
+            &rules,
+            &mut batch,
+            Some((r, 1_800_000_000_000_000_000)),
+        );
+    };
+    trade(&mut recorder, 4);
+    assert!(recorder.prints[2].quote.is_some());
+    assert_eq!(recorder.prints[2].trade_order, 7);
+    recorder.invalidate(invalid.as_bytes(), &rules);
+    trade(&mut recorder, 5);
+    assert!(recorder.prints[3].quote.is_none());
+    assert_eq!(recorder.prints[3].trade_order, 9);
+    recorder.reset_quotes();
+    let raw = String::from_utf8(frame("20251128", 35_999_910, "QUOTE", 0, 18)).unwrap();
+    let tombstone = raw.replace("1.000001", "null").into_bytes();
+    for raw in [
+        frame("20251128", 35_999_990, "QUOTE", 0, 18),
+        tombstone,
+        frame("20251128", 35_999_900, "QUOTE", 0, 18),
+        frame("20251128", 35_999_920, "TRADE", 6, 18),
+        frame("20251128", 35_999_999, "TRADE", 7, 18),
+    ] {
+        tape.ingest_recording(
+            &raw,
+            &rules,
+            &mut batch,
+            Some((&mut recorder, 1_800_000_000_000_000_000)),
+        );
+    }
+    assert!(recorder.prints[4].quote.is_none());
+    assert_eq!(
+        recorder.prints[5].quote.as_ref().unwrap().ms_of_day,
+        35_999_990
+    );
+    for bad in [
+        raw.replace(r#""bid":1.000001,"#, ""),
+        raw.replace(r#""ask":1.000009,"#, ""),
+        raw.replace(r#""bid_size":4"#, r#""bid_size":"bad""#),
+    ] {
+        recorder.reset_quotes();
+        for event in [
+            frame("20251128", 35_999_990, "QUOTE", 0, 18),
+            bad.into_bytes(),
+            frame("20251128", 35_999_900, "QUOTE", 0, 18),
+            frame("20251128", 35_999_920, "TRADE", 8, 18),
+            frame("20251128", 35_999_999, "TRADE", 9, 18),
+        ] {
+            let state = tape.ingest_recording(
+                &event,
+                &rules,
+                &mut batch,
+                Some((&mut recorder, 1_800_000_000_000_000_000)),
+            );
+            if state == finance_collector::radar::flow::FrameState::Invalid {
+                recorder.invalidate(&event, &rules);
+            }
+        }
+        let tail = &recorder.prints[recorder.prints.len() - 2..];
+        assert!(tail[0].quote.is_none());
+        assert_eq!(tail[1].quote.as_ref().unwrap().ms_of_day, 35_999_990);
+    }
+}
+
+#[test]
+fn advancing_books_keep_delayed_invalidations_and_a_gap_at_overwritten_heads() {
+    let mut tape = Tape::default();
+    let mut batch = Batch::default();
+    let rules = FlowRules {
+        day: "2025-11-28".parse().unwrap(),
+        now_ms: 36_000_000,
+        threshold: rust_decimal::Decimal::from(100_000),
+        multipliers: &Default::default(),
+        zero: &Default::default(),
+        next_session: None,
+    };
+    let quote = |ms: u32| frame("20251128", 35_999_000 + ms, "QUOTE", 0, 18);
+    let trade = |ms: u32, seq| frame("20251128", 35_999_000 + ms, "TRADE", seq, 18);
+    let raw = String::from_utf8(quote(140)).unwrap();
+    for (update, paired) in [
+        (raw.replace(r#""ask":1.000009,"#, ""), false),
+        (raw.replace(r#""bid":1.000001"#, r#""bid":null"#), false),
+        (raw.replace(r#""bid_size":4"#, r#""bid_size":"bad""#), false),
+        (raw.replace(r#""bid_size":4,"#, ""), true),
+        (raw.clone(), true),
+    ] {
+        let mut recorder = Recorder::default();
+        for event in [
+            quote(180),
+            update.into_bytes(),
+            quote(180),
+            quote(185),
+            quote(120),
+            trade(130, 1),
+            trade(160, 2),
+            trade(181, 3),
+            trade(186, 4),
+        ] {
+            let state = tape.ingest_recording(
+                &event,
+                &rules,
+                &mut batch,
+                Some((&mut recorder, 1_800_000_000_000_000_000)),
+            );
+            if state == finance_collector::radar::flow::FrameState::Invalid {
+                recorder.invalidate(&event, &rules);
+            }
+        }
+        let rows = recorder.prints;
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].quote.as_ref().unwrap().quote_order, 5);
+        assert_eq!(
+            rows[1].quote.as_ref().map(|q| q.quote_order),
+            paired.then_some(2)
+        );
+        assert!(rows[2].quote.is_none());
+        assert_eq!(rows[3].quote.as_ref().unwrap().quote_order, 4);
+    }
+}

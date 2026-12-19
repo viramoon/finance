@@ -10,6 +10,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import time
 from threading import Event
@@ -17,10 +18,10 @@ from urllib.parse import urlencode
 import zlib
 
 from ..core.market_protocol import DecimalText, U64Text
-from .history_archive import History
+from .history_archive import History, PublicationBudget
 from .history_partitions import canonical, sessions
 from .history_storage import external
-from .ingest_archive import _frame, Lines
+from .ingest_archive import _frame, batch_keys, Lines, save_progress
 from .ingest_minutes import NY, OPTIONS, ledger, session_for
 from .ingest_universe import SYMBOL
 from typing import BinaryIO, cast
@@ -34,6 +35,7 @@ CREATE TABLE IF NOT EXISTS snapshots(
  chain_receipt TEXT,oi_receipt TEXT,next_ns INTEGER NOT NULL DEFAULT 0,
  PRIMARY KEY(day,root)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS pending_oi ON snapshots(next_ns,day,root) WHERE state='pending';
+CREATE TABLE IF NOT EXISTS directory_retry(day TEXT PRIMARY KEY,next_ns INTEGER NOT NULL);
 """
 
 
@@ -43,6 +45,10 @@ class RequestError(ValueError):
     def __init__(self, status: int):
         self.status = status
         super().__init__("Theta Terminal request failed")
+
+
+class DirectoryError(ValueError):
+    """A malformed or incomplete daily response is retryable in follow mode."""
 
 
 @contextmanager
@@ -57,24 +63,34 @@ def _store(base: Path, *, create=False):
     with ledger_path(dbfile) as db:
         if create:
             db.execute("PRAGMA journal_mode=WAL")
-            db.executescript(SCHEMA)
+            db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
             with db:
+                if (
+                    db.execute("SELECT 1 FROM snapshots LIMIT 1").fetchone()
+                    and not db.execute("SELECT 1 FROM owner WHERE id=1").fetchone()
+                ):
+                    raise ValueError("snapshot owner missing")
                 db.execute("INSERT OR IGNORE INTO owner VALUES(1,?)", (license_id,))
-        if (
-            db.execute("SELECT license FROM owner WHERE id=1").fetchone()[0]
-            != license_id
-        ):
+        elif not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='owner'"
+        ).fetchone():
+            raise FileNotFoundError("snapshot initialization pending")
+        owner = db.execute("SELECT license FROM owner WHERE id=1").fetchone()
+        if owner is None:
+            raise FileNotFoundError("snapshot initialization pending")
+        if owner[0] != license_id:
             raise ValueError("option owner mismatch")
         yield db, license_id
 
 
 @contextmanager
 def ledger_path(path: Path):
+    info = path.lstat()  # Missing worker database is distinct from an unsafe one.
     if (
         not path.is_file()
-        or path.stat().st_nlink != 1
-        or path.stat().st_uid != os.getuid()
-        or path.stat().st_mode & 0o077
+        or info.st_nlink != 1
+        or info.st_uid != os.getuid()
+        or info.st_mode & 0o077
     ):
         raise ValueError("invalid snapshot file")
     with closing(
@@ -157,6 +173,8 @@ def _chain(db, port, day):
             port, "list/contracts/quote", {"date": day.strftime("%Y%m%d")}
         ):
             root, key, payload = _identity(item)
+            if date.fromisoformat(payload["expiration"]) < day:
+                raise ValueError("expired contract in quoted directory")
             db.execute(
                 "INSERT INTO contracts VALUES(?,?,?)", (root, key, json.dumps(payload))
             )
@@ -186,6 +204,11 @@ def _interest(db, port, root, day):
         {"symbol": root, "expiration": "*", "date": day.strftime("%Y%m%d")},
     ):
         symbol, key, payload = _identity(record)
+        if not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?",
+            record["timestamp"],
+        ):
+            raise ValueError("invalid OI publication timestamp")
         at = datetime.fromisoformat(record["timestamp"])
         if symbol != root or key in values or at.date() != day or at.tzinfo:
             raise ValueError("unexpected OI record")
@@ -237,11 +260,38 @@ def snapshot(
     if session_for(day).closes + 3600 * 10**9 > time.time_ns():
         raise ValueError("wait for the option session to close")
     errors = 0
+    cooldown = False
     with _store(base, create=True) as (db, _):
-        _chain(db, port, day)
+        if (
+            backlog
+            and db.execute(
+                "SELECT 1 FROM directory_retry WHERE day=? AND next_ns>?",
+                (str(day), time.time_ns()),
+            ).fetchone()
+        ):
+            errors += 1
+        else:
+            try:
+                _chain(db, port, day)
+            except (ValueError, csv.Error, sqlite3.IntegrityError) as exc:
+                if isinstance(exc, RequestError) and (
+                    not backlog or exc.status not in (400, 404, 422, 472)
+                ):
+                    raise
+                if not backlog:
+                    raise DirectoryError("invalid daily contract directory") from exc
+                errors += 1
+                with db:
+                    db.execute(
+                        "INSERT OR REPLACE INTO directory_retry VALUES(?,?)",
+                        (str(day), time.time_ns() + 600 * 10**9),
+                    )
+            else:
+                with db:
+                    db.execute("DELETE FROM directory_retry WHERE day=?", (str(day),))
         keys = db.execute(
             """SELECT day,root FROM snapshots WHERE state='pending' AND next_ns<=? AND (? OR day=?)
-            ORDER BY day,root LIMIT ?""",
+            ORDER BY next_ns,day,root LIMIT ?""",
             (time.time_ns(), backlog, str(day), limit),
         ).fetchall()
         for item in keys:
@@ -256,10 +306,17 @@ def snapshot(
                         "UPDATE snapshots SET next_ns=? WHERE day=? AND root=?",
                         (time.time_ns() + 600 * 10**9, item["day"], item["root"]),
                     )
+                if isinstance(exc, RequestError) and exc.status in (400, 404, 422):
+                    continue
                 if isinstance(exc, (OSError, http.client.HTTPException, RequestError)):
+                    cooldown = True
                     break
         return {
             "errors": errors,
+            "cooldown": cooldown,
+            "directory_pending": db.execute(
+                "SELECT count(*) FROM directory_retry"
+            ).fetchone()[0],
             "due": db.execute(
                 """SELECT count(*) FROM snapshots WHERE state='pending' AND next_ns<=? AND (? OR day=?)""",
                 (time.time_ns(), backlog, str(day)),
@@ -284,12 +341,27 @@ def latest(base: Path) -> date:
         if s.closes + 3600 * 10**9 <= now
     )
     if (base / NAME).exists():
-        with _store(base) as (db, _):
-            last = db.execute("SELECT max(day) FROM snapshots").fetchone()[0]
-            if last and last < str(due):
-                return sessions(date.fromisoformat(last) + timedelta(days=1), due)[
-                    0
-                ].day
+        # Resume an interrupted initialization only on the writing worker.
+        with _store(base, create=True) as (db, _):
+            captured = {
+                date.fromisoformat(row[0])
+                for row in db.execute(
+                    "SELECT DISTINCT day FROM snapshots WHERE day<=?", (str(due),)
+                )
+            }
+            failed = {
+                date.fromisoformat(d): next_ns
+                for d, next_ns in db.execute(
+                    "SELECT day,next_ns FROM directory_retry WHERE day<=?", (str(due),)
+                )
+            }
+            if captured or failed:
+                for session in sessions(min(captured.union(failed)), due):
+                    if (
+                        session.day not in captured
+                        and failed.get(session.day, 0) <= now
+                    ):
+                        return session.day
     return due
 
 
@@ -306,6 +378,143 @@ def daily_coverage(base: Path, start: date, end: date) -> list[dict]:
                 (str(start), str(end)),
             )
         ]
+
+
+# Match finance_collector::radar::underlying. The contract identifier retains
+# the exchange root even when the strategy reads one underlying partition.
+ROOT_GROUPS = {
+    "SPX": ("SPX", "SPXW", "SPXPM", "SPXQ"),
+    "VIX": ("VIX", "VIXW"),
+    "NDX": ("NDX", "NDXP"),
+    "RUT": ("RUT", "RUTW"),
+}
+_UNDERLYING = (
+    "CASE root "
+    + " ".join(
+        f"WHEN '{root}' THEN '{symbol}'"
+        for symbol, group in ROOT_GROUPS.items()
+        for root in group
+        if root != symbol
+    )
+    + " ELSE root END"
+)
+
+
+def _daily_rows(db, day, symbol, field):
+    roots = ROOT_GROUPS.get(symbol, (symbol,))
+    slots = ",".join("?" for _ in roots)
+    siblings = db.execute(
+        f"SELECT root,state,{field},{field}_ns,{field}_count,{field}_receipt FROM snapshots WHERE day=? AND root IN ({slots}) ORDER BY root",
+        (day, *roots),
+    ).fetchall()
+    if field == "oi":
+        if any(row["state"] == "pending" for row in siblings):
+            return []
+        siblings = [row for row in siblings if row["state"] == "ready"]
+    return siblings
+
+
+def _daily_frames(rows, field, part):
+    merged = []
+    for row in rows:
+        if row[field] is None:
+            raise ValueError("cannot combine a previously released sibling root")
+        records = json.loads(zlib.decompress(row[field]))
+        if not records or len(records) != row[field + "_count"]:
+            raise ValueError("invalid snapshot")
+        for key, payload in records:
+            if (
+                not isinstance(key, str)
+                or not isinstance(payload, dict)
+                or not key.startswith(row["root"] + ":")
+            ):
+                raise ValueError("unexpected snapshot root")
+            stamp = int(payload.get("publication_timestamp", part.session.closes))
+            merged.append((stamp, key, row[field + "_ns"], payload))
+    for stamp, key, observed, payload in sorted(merged, key=lambda record: record[:2]):
+        yield _frame(part.series, part.instrument, key, stamp, observed, payload)
+
+
+def _daily_parts(history: History, alias, day, symbol, rows, field):
+    """Resume the immutable per-root layout used by older daily writers."""
+    (group,) = history.window(alias, symbol, day, day)
+    marker = field + "_receipt"
+    if any(
+        row[marker] is not None and not isinstance(row[marker], str) for row in rows
+    ):
+        raise ValueError("invalid snapshot marker")
+    if symbol not in ROOT_GROUPS:
+        return [(group, rows)]
+    parts = {r["root"]: history.window(alias, r["root"], day, day)[0] for r in rows}
+    prior = {row[marker] for row in rows}
+    if (
+        len(prior) == 1
+        and None not in prior
+        and next(iter(prior)).startswith(group.key + ":")
+    ):
+        return [(group, rows)]
+    by_root = any(row[marker] is not None for row in rows)
+    if not by_root:
+        # A crash can leave an authenticated archive without a local marker.
+        # Detect sibling partitions and a partially published parent root.
+        by_root = any(
+            history.published(p) for name, p in parts.items() if name != symbol
+        )
+        if (
+            not by_root
+            and len(rows) > 1
+            and symbol in parts
+            and history.published(group)
+        ):
+            with history.lease(group) as (_, receipt):
+                by_root = receipt.rows == next(
+                    row[field + "_count"] for row in rows if row["root"] == symbol
+                )
+    if not by_root:
+        return [(group, rows)]
+    for row in rows:
+        if row[marker] is not None and not row[marker].startswith(
+            parts[row["root"]].key + ":"
+        ):
+            raise ValueError("different snapshot version")
+    return [(parts[row["root"]], [row]) for row in rows if row[field] is not None]
+
+
+def _publish_daily(db, history, part, day, rows, field, release, budget):
+    marker = field + "_receipt"
+    prior = rows[0][marker]
+    if any(row[marker] != prior for row in rows) or (
+        prior is not None and not prior.startswith(part.key + ":")
+    ):
+        raise ValueError("different snapshot version")
+    lines = _daily_frames(rows, field, part)
+    receipt = history.publish(
+        part, cast(BinaryIO, Lines(lines)), expected_marker=prior, budget=budget
+    )
+    key = f"{receipt.key}:{receipt.sha256}"
+    if prior not in (None, key):
+        raise ValueError("different snapshot revision")
+    with db:
+        for row in rows:
+            updated = db.execute(
+                f"""UPDATE snapshots SET {marker}=?,{field}=CASE WHEN ? THEN NULL ELSE {field} END
+                    WHERE day=? AND root=? AND {marker} IS ? AND {field}_ns=? AND {field} IS NOT NULL""",
+                (key, release, day, row["root"], prior, row[field + "_ns"]),
+            )
+            if updated.rowcount != 1:
+                raise ValueError("snapshot staging changed during archive")
+    return receipt.rows
+
+
+_PARTITION_ERRORS = (
+    ValueError,
+    KeyError,
+    TypeError,
+    OverflowError,
+    OSError,
+    zlib.error,
+    sqlite3.Error,
+)
 
 
 def archive_daily(
@@ -329,52 +538,61 @@ def archive_daily(
     ):
         raise ValueError("unexpected snapshot series")
     result = {"partitions": 0, "released": 0, "rows": 0, "errors": 0}
+    budget = PublicationBudget(limit)
     with _store(base) as (db, license_id):
         if series.license != license_id:
             raise ValueError("snapshot license mismatch")
         where = "" if release else f"AND {field}_receipt IS NULL"
-        items = db.execute(
-            f"SELECT day,root FROM snapshots WHERE {field} IS NOT NULL AND day BETWEEN ? AND ? {where} ORDER BY day,root LIMIT ?",
-            (str(start or date.min), str(end or date.max), limit),
-        ).fetchall()
+        items = batch_keys(
+            db,
+            series,
+            f"""SELECT DISTINCT day,{_UNDERLYING} AS underlying FROM snapshots
+                WHERE {field} IS NOT NULL AND day BETWEEN ? AND ? {where}""",
+            (str(start or date.min), str(end or date.max)),
+            "underlying",
+            limit,
+        )
         for day, symbol in items:
             if stop is not None and stop.is_set():
                 break
-            row = db.execute(
-                "SELECT * FROM snapshots WHERE day=? AND root=?", (day, symbol)
-            ).fetchone()
             try:
-                records = json.loads(zlib.decompress(row[field]))
-                if not records or len(records) != row[field + "_count"]:
-                    raise ValueError("invalid snapshot")
+                rows = _daily_rows(db, day, symbol, field)
+                if not rows:
+                    continue
                 d = date.fromisoformat(day)
-                (part,) = history.window(alias, symbol, d, d)
-                prior = row[field + "_receipt"]
-                if prior is not None and not prior.startswith(part.key + ":"):
-                    raise ValueError("different snapshot version")
-                lines = (
-                    _frame(
-                        series,
-                        symbol,
-                        k,
-                        int(p.get("publication_timestamp", part.session.closes)),
-                        row[field + "_ns"],
-                        p,
-                    )
-                    for k, p in records
-                )
-                receipt = history.publish(part, cast(BinaryIO, Lines(lines)))
-                key = f"{receipt.key}:{receipt.sha256}"
-                if row[field + "_receipt"] not in (None, key):
-                    raise ValueError("different snapshot revision")
-                with db:
-                    db.execute(
-                        f"UPDATE snapshots SET {field}_receipt=?,{field}=CASE WHEN ? THEN NULL ELSE {field} END WHERE day=? AND root=?",
-                        (key, release, day, symbol),
-                    )
-                result["partitions"] += 1
-                result["rows"] += receipt.rows
-                result["released"] += int(release)
-            except (ValueError, OSError, zlib.error, sqlite3.Error):
+                parts = _daily_parts(history, alias, d, symbol, rows, field)
+                # Old layouts have several independent receipts for the same
+                # underlying. A failed upload can consume the entire batch.
+                # Each legacy group needs its own position across restarts.
+                if len(parts) > 1:
+                    queue = f"{series.identity}/{day}/{symbol}"
+                    prior = db.execute(
+                        "SELECT name FROM archive_progress WHERE series=?", (queue,)
+                    ).fetchone()
+                    if prior:
+                        parts.sort(key=lambda item: item[0].instrument <= prior[0])
+            except _PARTITION_ERRORS:
                 result["errors"] += 1
+                continue
+            for part, batch in parts:
+                if not budget.remaining or (stop is not None and stop.is_set()):
+                    break
+                if not release and batch[0][field + "_receipt"] is not None:
+                    continue
+                try:
+                    if len(parts) > 1:
+                        save_progress(db, queue, day, part.instrument)
+                    result["rows"] += _publish_daily(
+                        db, history, part, day, batch, field, release, budget
+                    )
+                    result["partitions"] += 1
+                    result["released"] += int(release)
+                except _PARTITION_ERRORS:
+                    result["errors"] += 1
+            if not budget.remaining:
+                # Several roots may have spent slots intended for later
+                # groups. Resume after the last group actually visited.
+                if (day, symbol) != tuple(items[-1]):
+                    save_progress(db, series.identity, day, symbol)
+                break
     return result

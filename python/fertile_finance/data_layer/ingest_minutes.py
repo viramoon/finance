@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import stat
 from tempfile import TemporaryDirectory
@@ -68,24 +69,31 @@ def session_for(day: date):
     return sessions(day, day)[0]
 
 
+@lru_cache(maxsize=1024)
+def _trading_day(day: date):
+    daily = sessions(day, day, allow_empty=True)
+    return daily[0] if daily else None
+
+
 @lru_cache(maxsize=8192)
 def stamp(value: str):
     if value.isascii() and value.isdecimal():
         ns = unix_nanos(int(value))
     else:
         # Databento's ts_event is the start of the UTC interval.
-        dt = datetime.fromisoformat(value)
-        if dt.utcoffset() != timedelta() or dt.second or dt.microsecond:
+        if not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}(?::00(?:[.,]0+)?)?(?:Z|\+00:?00)",
+            value,
+        ):
             raise ValueError("expected UTC minute start")
-        if "." in value and value.split(".", 1)[1].split("+")[0].rstrip("Z").strip("0"):
-            raise ValueError("sub-minute timestamp")
+        dt = datetime.fromisoformat(value)
         diff = dt - datetime(1970, 1, 1, tzinfo=timezone.utc)
         ns = unix_nanos((diff.days * 86400 + diff.seconds) * 1_000_000_000)
     if ns % MINUTE:
         raise ValueError("unaligned minute")
     day = datetime.fromtimestamp(ns // 1_000_000_000, NY).date()
-    session = session_for(day)
-    if not session.opens <= ns < session.closes:
+    session = _trading_day(day)
+    if session is None or not session.opens <= ns < session.closes:
         return day, 0
     return day, 571 + (ns - session.opens) // MINUTE
 
@@ -138,8 +146,18 @@ def bars_for(row: sqlite3.Row) -> dict[int, dict]:
     return out
 
 
+def _vendor_id(row: dict, field: str, bits: int):
+    if field not in row:
+        return None
+    value = row[field]
+    if not value.isascii() or not value.isdecimal() or not 0 < int(value) < 2**bits:
+        raise ValueError("invalid source identity")
+    return int(value)
+
+
 def _stage(
     db: sqlite3.Connection,
+    scratch: Path,
     files: list[Path],
     members: dict[str, Listing],
     through: date,
@@ -149,10 +167,11 @@ def _stage(
 ):
     # An external sort handles the vendor's time-major cross-symbol export
     # without holding one large market day or the full history in RAM.
-    db.execute("ATTACH DATABASE '' AS scratch")
+    scratch.touch(mode=0o600, exist_ok=False)
+    db.execute("ATTACH DATABASE ? AS scratch", (str(scratch),))
     db.execute("PRAGMA scratch.cache_size=-65536")
     db.execute(
-        "CREATE TABLE scratch.bars(day TEXT,symbol TEXT,m INTEGER,p TEXT,PRIMARY KEY(day,symbol,m)) WITHOUT ROWID"
+        "CREATE TABLE scratch.bars(day TEXT,symbol TEXT,m INTEGER,p TEXT,publisher INTEGER,instrument INTEGER,PRIMARY KEY(day,symbol,m)) WITHOUT ROWID"
     )
     stats = dict(minutes=0, non_rth=0, unlisted=0, complete=0, sparse=0)
 
@@ -171,11 +190,11 @@ def _stage(
                     ):
                         raise ValueError("wrong Databento schema")
                     day, minute = stamp(row["ts_event"])
-                    if day > through or session_for(day).closes > now:
-                        raise ValueError("source beyond handoff")
                     if not minute:
                         stats["non_rth"] += 1
                         continue
+                    if day > through or session_for(day).closes > now:
+                        raise ValueError("source beyond handoff")
                     symbol = row["symbol"].replace(" ", ".")
                     if symbol not in members:
                         if not skip_unlisted:
@@ -183,23 +202,41 @@ def _stage(
                         stats["unlisted"] += 1
                         continue
                     stats["minutes"] += 1
-                    yield day.isoformat(), symbol, minute, _row(row, fixed)
+                    yield (
+                        day.isoformat(),
+                        symbol,
+                        minute,
+                        _row(row, fixed),
+                        _vendor_id(row, "publisher_id", 16),
+                        _vendor_id(row, "instrument_id", 32),
+                    )
 
-    db.executemany("INSERT INTO scratch.bars VALUES(?,?,?,?)", data())
+    db.executemany("INSERT INTO scratch.bars VALUES(?,?,?,?,?,?)", data())
     if not stats["minutes"]:
         raise ValueError("empty RTH import")
     from itertools import groupby
 
     observed_days = set()
     for (day, symbol), group in groupby(
-        db.execute("SELECT day,symbol,m,p FROM scratch.bars ORDER BY day,symbol,m"),
+        db.execute(
+            "SELECT day,symbol,m,p,publisher,instrument FROM scratch.bars ORDER BY day,symbol,m"
+        ),
         lambda r: r[:2],
     ):
         listing = members[symbol]
         observed_days.add(day)
         session = session_for(date.fromisoformat(day))
         expected = (session.closes - session.opens) // MINUTE
-        rows = [(r[2], r[3]) for r in group]
+        partition = list(group)
+        identities = {r[4:] for r in partition}
+        if len(identities) != 1:
+            raise ValueError("conflicting Databento identity within a session")
+        identity = identities.pop()
+        if identity != (None, None):
+            db.execute(
+                "INSERT INTO seed_identity VALUES (?,?,?,?)", (day, symbol, *identity)
+            )
+        rows = [(r[2], r[3]) for r in partition]
         state = "complete" if len(rows) == expected else "sparse"
         stats[state] += 1
         db.execute(
@@ -223,12 +260,63 @@ def _stage(
     expected_days = sessions(date.fromisoformat(first), through)
     return {
         **stats,
+        "identity_checked": True,
         "first_day": first,
         "last_day": max(observed_days),
         "absent_sessions": [
             str(s.day) for s in expected_days if str(s.day) not in observed_days
         ],
     }
+
+
+def seed_checked(db: sqlite3.Connection) -> bool:
+    owner = db.execute(
+        "SELECT seed_license,seed_stats FROM handoff WHERE id=1"
+    ).fetchone()
+    # The collector may create new tables on upgrade. The table alone does
+    # not prove that a previous export passed the stricter validation.
+    return owner[0] is None or (
+        json.loads(owner[1]).get("identity_checked") is True
+        and db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='seed_identity'"
+        ).fetchone()
+        is not None
+    )
+
+
+def _certify_existing(
+    base: Path, checked: sqlite3.Connection, digest: str, stats: dict
+):
+    """Validate the identical private export. Never replace bars or their handoff."""
+    checked.row_factory = sqlite3.Row
+    query = """SELECT day,symbol,venue,asset,con_id,expected,actual,state,source,bars
+               FROM jobs WHERE source='databento' ORDER BY day,symbol"""
+    with ledger(base, MINUTES, write=True) as old, old:
+        old.executescript((ROOT / "sql/market-minutes.sql").read_text())
+        old.execute("BEGIN")
+        for prior, fresh in zip(
+            old.execute(query), checked.execute(query), strict=True
+        ):
+            if prior[:-1] != fresh[:-1] or (
+                prior["bars"] is not None and bars_for(prior) != bars_for(fresh)
+            ):
+                raise ValueError("legacy Databento partition differs from export")
+        if old.execute("SELECT 1 FROM seed_identity LIMIT 1").fetchone():
+            raise ValueError("unexpected legacy Databento identity records")
+        old.executemany(
+            "INSERT INTO seed_identity VALUES(?,?,?,?)",
+            checked.execute(
+                "SELECT day,symbol,publisher_id,instrument_id FROM seed_identity"
+            ),
+        )
+        if (
+            old.execute(
+                "UPDATE handoff SET seed_stats=? WHERE id=1 AND digest=?",
+                (json.dumps(stats), digest),
+            ).rowcount
+            != 1
+        ):
+            raise ValueError("Databento handoff changed")
 
 
 def initialize(
@@ -282,12 +370,14 @@ def initialize(
     ).hexdigest()
     target = base / MINUTES
     with closing_fd(base):
-        if target.exists():
+        existing = target.exists()
+        if existing:
             with ledger(base, MINUTES) as db:
                 row = db.execute("SELECT digest,seed_stats FROM handoff").fetchone()
                 if row[0] != identity:
                     raise ValueError("Databento initialization already committed")
-                return {**json.loads(row[1]), "reused": True}
+                if seed_checked(db):
+                    return {**json.loads(row[1]), "reused": True}
         with TemporaryDirectory(dir=base) as tmp:
             path = Path(tmp) / MINUTES
             path.touch(mode=0o600)
@@ -300,6 +390,7 @@ def initialize(
                 stats = (
                     _stage(
                         db,
+                        Path(tmp) / "seed-sort.sqlite",
                         files,
                         members,
                         through,
@@ -312,6 +403,9 @@ def initialize(
                 )
                 if hashes != [file_digest(f) for f in files]:
                     raise ValueError("seed files changed")
+                if existing:
+                    _certify_existing(base, db, identity, stats)
+                    return {**stats, "reused": True}
                 db.execute(
                     """INSERT INTO handoff(id,version,seed_license,ib_license,digest,through_day,planned_through,
                              roster_date,roster_digest,imported_ns,seed_stats)

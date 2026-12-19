@@ -190,6 +190,24 @@ class MinuteReplayTests(unittest.TestCase):
             self.source, self.db, self.limits, self.broker, self.market, intraday=True
         )
 
+    def test_history_marker_blocks_even_a_following_minute_strategy(self):
+        self.prepare()
+        self.assertEqual(
+            self.source.execute(
+                "SELECT DISTINCT input_kind,following FROM trial_frames"
+            ).fetchall(),
+            [("ib_strategy", 1)],
+        )
+        with self.source:
+            self.source.execute("INSERT INTO decision_warmup VALUES(1,?)", ("d" * 64,))
+        with self.assertRaisesRegex(Halt, "live_minute_required"):
+            self.execute()
+        self.broker.submit.assert_not_called()
+        self.market.book.assert_not_called()
+        self.assertEqual(
+            self.db.execute("SELECT COUNT(*) FROM executions").fetchone()[0], 0
+        )
+
     def test_limit_blocks_and_journals_once_without_preventing_sell(self):
         self.prepare((223, 224, 225))
         self.assertEqual(self.execute(), 0)

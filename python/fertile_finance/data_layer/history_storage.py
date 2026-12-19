@@ -1,7 +1,7 @@
 """Independent immutable history replicas. No access to disaster recovery keys."""
 
 from configparser import ConfigParser, Error as ConfigError
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import file_digest
 import os
 from pathlib import Path
@@ -93,6 +93,7 @@ class Replica(Protocol):
     def put(self, name: str, source: Path) -> None: ...
     def fetch(self, name: str, target: Path, limit: int) -> None: ...
     def checksum(self, name: str) -> str: ...
+    def exists(self, name: str) -> bool: ...
 
 
 def _name(name: str) -> str:
@@ -106,8 +107,28 @@ class Mounted:
     """A protected mounted filesystem, also used for isolated offline tests."""
 
     root: Path
+    expected: tuple[int, int] | None = None
+    identity: tuple[int, int] | None = field(init=False)
+
+    def __post_init__(self):
+        try:
+            info = self.root.lstat()
+        except FileNotFoundError:
+            value = None
+        else:
+            value = (info.st_dev, info.st_ino)
+        object.__setattr__(self, "identity", self.expected or value)
 
     def path(self, name: str) -> Path:
+        # Unmounting can reveal an empty local directory at the same name.
+        info = self.root.lstat()
+        if (
+            self.identity != (info.st_dev, info.st_ino)
+            or not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o077
+        ):
+            raise OSError("history volume changed or is unavailable")
         return external(self.root / _name(name))
 
     def put(self, name: str, source: Path) -> None:
@@ -115,7 +136,9 @@ class Mounted:
         # Never create a missing mount point on the production disk.
         if not self.root.is_dir():
             raise FileNotFoundError("history volume is unavailable")
-        target.parent.mkdir(mode=0o700, exist_ok=True)
+        if not target.parent.exists():
+            target.parent.mkdir(mode=0o700, exist_ok=True)
+            flush(self.root)
         if target.exists():
             return
         with NamedTemporaryFile(dir=target.parent) as temp:
@@ -144,6 +167,15 @@ class Mounted:
     def checksum(self, name: str) -> str:
         return digest(self.path(name))
 
+    def exists(self, name: str) -> bool:
+        if not self.root.is_dir():
+            raise OSError("history volume is unavailable")
+        try:
+            self.path(name).lstat()
+        except FileNotFoundError:
+            return False
+        return True
+
 
 @dataclass(frozen=True)
 class Drive:
@@ -153,7 +185,7 @@ class Drive:
     remote: str
     timeout: int
 
-    def _call(self, *args: str, output=None) -> bytes:
+    def _call(self, *args: str, output=None, stat_only: bool = False) -> bytes:
         try:
             result = subprocess.run(
                 [
@@ -179,8 +211,23 @@ class Drive:
                 timeout=self.timeout,
             )
             return result.stdout or b""
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, subprocess.SubprocessError) as exc:
+            # rclone documents 3 and 4 for missing directories and files.
+            # Authentication errors and transport failures must fail closed.
+            if (
+                stat_only
+                and isinstance(exc, subprocess.CalledProcessError)
+                and exc.returncode in (3, 4)
+            ):
+                raise FileNotFoundError("history object not found") from None
             raise OSError("history transfer failed or timed out") from None
+
+    def exists(self, name: str) -> bool:
+        try:
+            self._call("lsjson", "--stat", self.remote + _name(name), stat_only=True)
+        except FileNotFoundError:
+            return False
+        return True
 
     def put(self, name: str, source: Path) -> None:
         self._call(
@@ -199,6 +246,7 @@ class Drive:
                 "--count",
                 str(limit + 1),
                 output=stream,
+                stat_only=True,
             )
         if target.stat().st_size > limit:
             raise ValueError("oversized history object")

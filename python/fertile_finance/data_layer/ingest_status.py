@@ -5,7 +5,8 @@ import json
 from pathlib import Path
 from time import time_ns
 
-from .ingest_minutes import MINUTES, OPTIONS, NY, ledger
+from .history_partitions import MINUTE, sessions
+from .ingest_minutes import MINUTES, OPTIONS, NY, ledger, seed_checked
 from .ingest_snapshots import NAME as DAILY, daily_coverage
 from .ingest_universe import SYMBOL
 
@@ -44,6 +45,7 @@ def coverage(base: Path, start: date, end: date, *, symbol: str | None = None) -
                 window[row[0]]["causes"][row[1]] = row[2]
             result["minutes"] = {
                 **dict(head),
+                "seed_validation_required": not seed_checked(db),
                 "seed": json.loads(
                     db.execute("SELECT seed_stats FROM handoff WHERE id=1").fetchone()[
                         0
@@ -91,9 +93,34 @@ def coverage(base: Path, start: date, end: date, *, symbol: str | None = None) -
 
 def retry_blocked(base: Path, day: date, reason: str) -> dict:
     with ledger(base, MINUTES, write=True) as db, db:
+        now = time_ns() // 1_000_000
         changed = db.execute(
-            """UPDATE jobs SET state='retry',cause='reviewed',due_ms=?
+            """UPDATE jobs SET state='retry',cause=CASE WHEN cause='calendar' THEN 'calendar_reviewed' ELSE 'reviewed' END,
+            actual=CASE WHEN cause='damaged' THEN 0 ELSE actual END,
+            bars=CASE WHEN cause='damaged' THEN NULL ELSE bars END,
+            updated_ns=CASE WHEN cause='damaged' THEN NULL ELSE updated_ns END,
+            due_ms=?
             WHERE day=? AND source='ibkr' AND state='blocked' AND cause=?""",
-            (time_ns() // 1_000_000, str(day), reason),
+            (now, str(day), reason),
         ).rowcount
+        if reason == "calendar" and not changed:
+            # A mistaken full-day closure advanced the watermark without
+            # creating any rows. Recover only this reviewed XNYS session.
+            allowed = db.execute(
+                """SELECT 1 FROM handoff WHERE through_day<? AND planned_through>=?
+                AND NOT EXISTS(SELECT 1 FROM jobs WHERE day=?)""",
+                (str(day),) * 3,
+            ).fetchone()
+            if allowed and (daily := sessions(day, day, allow_empty=True)):
+                session = daily[0]
+                changed = db.execute(
+                    """INSERT INTO jobs(day,symbol,venue,asset,con_id,source,expected,state,due_ms)
+                    SELECT ?1,symbol,venue,asset,con_id,'ibkr',?2,'waiting',?3 FROM listings
+                    WHERE since<=?1 AND (until_day IS NULL OR until_day>=?1)""",
+                    (
+                        str(day),
+                        (session.closes - session.opens) // MINUTE,
+                        max(now, (session.opens + MINUTE) // 1_000_000 + 3000),
+                    ),
+                ).rowcount
     return {"requeued": changed}
