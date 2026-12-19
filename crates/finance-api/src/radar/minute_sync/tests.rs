@@ -678,3 +678,49 @@ async fn wal_reader_observes_pending_denial_without_waiting_on_unrelated_writes(
     drop(q);
     task.await.unwrap().unwrap();
 }
+
+#[test]
+fn a_new_refusal_takes_precedence_over_a_calendar_or_damaged_stop() {
+    for reason in ["calendar", "damaged"] {
+        let (_dir, mut db) = make(1);
+        let now = clock("2025-11-28T18:04:00Z");
+        db.plan(now).unwrap();
+        let job = db.reserve(now).unwrap().unwrap();
+        let request = Request {
+            attempt: None,
+            ..job.request(page(&job, 571, 571).identity)
+        };
+        db.db
+            .execute(
+                "UPDATE jobs SET state='blocked',cause=?1,due_ms=NULL",
+                [reason],
+            )
+            .unwrap();
+        assert!(
+            Store::permission(&db.db, &request, now.utc.timestamp_millis())
+                .unwrap()
+                .is_ok()
+        );
+        db.deny(
+            now.day,
+            &job.symbol,
+            request.identity.as_ref().unwrap(),
+            MarketError::NotEntitled,
+        )
+        .unwrap();
+        assert!(matches!(
+            Store::permission(&db.db, &request, now.utc.timestamp_millis()).unwrap(),
+            Err(MarketError::NotEntitled)
+        ));
+        assert_eq!(
+            db.db
+                .execute(
+                    "UPDATE jobs SET state='retry',due_ms=0 WHERE state='blocked' AND cause=?1",
+                    [reason]
+                )
+                .unwrap(),
+            0
+        );
+        assert!(db.due().unwrap().is_none());
+    }
+}

@@ -109,7 +109,7 @@ scripts/finance-decision --plan /private/plan.json --replay /private/current.ndj
 ```
 
 - `warmup` 可以显式给出 `start`。省略时 SMA 从 `slow_period - 1` 根历史 bar 倒推完整交易日。连续输入要求时间、标的、资产、许可、通道和来源衔接，允许新的本地序列从头编号。预热数据只驱动求值器，首个可能产生目标的时刻来自本地文件。
-- 新建 SMA 预热时，雷达的 IBKR 历史游标需有已确认的合约 ID，跨日和接到本地首根分钟线时都必须匹配。缺 ID 的旧雷达分区及不带 `historical/databento/checked/` 标记的旧种子游标不能用于新预热。旧种子复核后可通过 `read_sessions` 读取，若需新预热则用已验证的来源按新版本发布。既有签名版本仍保留原字节。`committed` 按原检查点恢复，不补写或替换游标。
+- 新建 SMA 预热时，雷达的 IBKR 历史游标需有已确认的合约 ID，跨日和接到本地首根分钟线时都必须匹配。缺 ID 的旧雷达分区及不带 `historical/databento/checked/` 标记的旧种子游标不能用于新预热。旧种子复核后可通过 `read_sessions` 读取。已登记的归档标记不可换版。若需将旧种子用于新预热，在独立私有数据根用经审定的原始本地文件和原名录初始化，核验后发布到新的系列版本，无需重新下载。既有签名版本仍保留原字节。`committed` 按原检查点恢复，不补写或替换游标。
 - 组合策略按 `warmup_sessions` 倒推，要求 `bars.1d`、已审核原始无拆股口径 `raw_split_free_reviewed` 和各历史会话开盘时已知的 `members`。系列 `version` 对应编译计划中的 `inputs.bars.id`，窗口 `universe` 对应 `inputs.universe.id`。例如一天的预热窗口可用 `{"mode":"warmup","series":"daily","end":"2025-11-28","universe":"example.us-cash-equities@1.0.0","members":{"2025-11-28":{"members":["TEST.XNYS"],"first_available_ts":"1764340200000000000"}}}`。须另配对应的 `daily` 系列。仅在本机构造不发信号的预热会话，真实现金、持仓、委托与计划均不上传。
 - 预热输入与首个回放字节前的哈希一起绑定在决策库。重启必须提供相同逻辑窗口与版本，变更历史应另建数据根。消费检查点仍记录本地字节偏移。运行中的 `--follow` 循环不访问远端，不能把下载的补数追加到实时候选订单流。
 - 只在本地命中时可以离线预热。某天缺失、文件损坏且两份副本均不可用、序号断裂或会话错位都会中止依赖该输入的启动，保留已提交状态。该进程当次也无法计算退出信号。已有仓位保护和独立风控不能依赖临时下载。

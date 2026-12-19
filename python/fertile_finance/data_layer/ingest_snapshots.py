@@ -435,6 +435,71 @@ def _daily_frames(rows, field, part):
         yield _frame(part.series, part.instrument, key, stamp, observed, payload)
 
 
+def _daily_parts(history: History, alias, day, symbol, rows, field):
+    """Resume the immutable per-root layout used by older daily writers."""
+    (group,) = history.window(alias, symbol, day, day)
+    if symbol not in ROOT_GROUPS:
+        return [(group, rows)]
+    marker = field + "_receipt"
+    parts = {r["root"]: history.window(alias, r["root"], day, day)[0] for r in rows}
+    prior = {row[marker] for row in rows}
+    if (
+        len(prior) == 1
+        and None not in prior
+        and next(iter(prior)).startswith(group.key + ":")
+    ):
+        return [(group, rows)]
+    by_root = any(row[marker] is not None for row in rows)
+    if not by_root:
+        # A crash can leave an authenticated archive without a local marker.
+        # Detect sibling partitions and a partially published parent root.
+        by_root = any(
+            history.published(p) for name, p in parts.items() if name != symbol
+        )
+        if (
+            not by_root
+            and len(rows) > 1
+            and symbol in parts
+            and history.published(group)
+        ):
+            with history.lease(group) as (_, receipt):
+                by_root = receipt.rows == next(
+                    row[field + "_count"] for row in rows if row["root"] == symbol
+                )
+    if not by_root:
+        return [(group, rows)]
+    for row in rows:
+        if row[marker] is not None and not row[marker].startswith(
+            parts[row["root"]].key + ":"
+        ):
+            raise ValueError("different snapshot version")
+    return [(parts[row["root"]], [row]) for row in rows if row[field] is not None]
+
+
+def _publish_daily(db, history, part, day, rows, field, release):
+    marker = field + "_receipt"
+    prior = rows[0][marker]
+    if any(row[marker] != prior for row in rows) or (
+        prior is not None and not prior.startswith(part.key + ":")
+    ):
+        raise ValueError("different snapshot version")
+    lines = _daily_frames(rows, field, part)
+    receipt = history.publish(part, cast(BinaryIO, Lines(lines)))
+    key = f"{receipt.key}:{receipt.sha256}"
+    if prior not in (None, key):
+        raise ValueError("different snapshot revision")
+    with db:
+        for row in rows:
+            updated = db.execute(
+                f"""UPDATE snapshots SET {marker}=?,{field}=CASE WHEN ? THEN NULL ELSE {field} END
+                    WHERE day=? AND root=? AND {marker} IS ? AND {field}_ns=? AND {field} IS NOT NULL""",
+                (key, release, day, row["root"], prior, row[field + "_ns"]),
+            )
+            if updated.rowcount != 1:
+                raise ValueError("snapshot staging changed during archive")
+    return receipt.rows
+
+
 def archive_daily(
     base: Path,
     history: History,
@@ -477,30 +542,18 @@ def archive_daily(
                 if not rows:
                     continue
                 d = date.fromisoformat(day)
-                (part,) = history.window(alias, symbol, d, d)
-                marker = field + "_receipt"
-                prior = rows[0][marker]
-                if any(row[marker] != prior for row in rows) or (
-                    prior is not None and not prior.startswith(part.key + ":")
-                ):
-                    raise ValueError("different snapshot version")
-                lines = _daily_frames(rows, field, part)
-                receipt = history.publish(part, cast(BinaryIO, Lines(lines)))
-                key = f"{receipt.key}:{receipt.sha256}"
-                if prior not in (None, key):
-                    raise ValueError("different snapshot revision")
-                with db:
-                    for row in rows:
-                        updated = db.execute(
-                            f"""UPDATE snapshots SET {marker}=?,{field}=CASE WHEN ? THEN NULL ELSE {field} END
-                                WHERE day=? AND root=? AND {marker} IS ? AND {field}_ns=? AND {field} IS NOT NULL""",
-                            (key, release, day, row["root"], prior, row[field + "_ns"]),
-                        )
-                        if updated.rowcount != 1:
-                            raise ValueError("snapshot staging changed during archive")
-                result["partitions"] += 1
-                result["rows"] += receipt.rows
-                result["released"] += int(release)
+                for part, batch in _daily_parts(history, alias, d, symbol, rows, field):
+                    if result["partitions"] >= limit or (
+                        stop is not None and stop.is_set()
+                    ):
+                        return result
+                    if not release and batch[0][field + "_receipt"] is not None:
+                        continue
+                    result["rows"] += _publish_daily(
+                        db, history, part, day, batch, field, release
+                    )
+                    result["partitions"] += 1
+                    result["released"] += int(release)
             except (
                 ValueError,
                 KeyError,

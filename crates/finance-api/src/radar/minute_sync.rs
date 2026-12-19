@@ -516,10 +516,13 @@ impl Store {
         identity: &Identity,
         cause: &str,
     ) -> Result<()> {
+        // A prior calendar or damaged-page stop must not mask a new broker
+        // refusal. After permission review the page/calendar is checked again.
         let row = tx
             .query_row(
                 "SELECT venue,con_id FROM jobs WHERE day=?1 AND symbol=?2 AND source='ibkr'
-                AND state NOT IN ('complete','blocked')",
+                AND (state NOT IN ('complete','blocked')
+                     OR (state='blocked' AND cause IN ('calendar','damaged')))",
                 params![date, symbol],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i32>>(1)?)),
             )

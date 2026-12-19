@@ -224,7 +224,7 @@
       "source": "合成 FRED 初版、缺值及修订使用固定日期和手写数值。测试在临时目录生成 JSON 并校验截点、版本区间及缺值。用 sh scripts/export-fred-vintage-review-source.sh 导出当前提交的测试源码。"
     },
     "tests/test_history_archive.py": {
-      "sha256": "fce939ae17e97662923b69156e76858558510b448e59a1cfe98ebef7819f06f2",
+      "sha256": "2eb60e3c3a51a2aa2fbb433dfebc98db4133a4a7bad75a42fa16c4d8bdc84016",
       "generator": "scripts/export-history-review-sources.sh",
       "seed": "fixed",
       "source": "用固定交易日、手工价量和顺序编号生成合成股票、期权成交、报价和 OI。在临时目录验证分区归档、损坏恢复、预取、容量和决策重启。随机密钥仅在临时目录生成。 用 sh scripts/export-history-review-sources.sh 导出提交的测试源码。"
@@ -302,25 +302,25 @@
       "source": "仅离线生成代码目录、固定分钟、模拟合约、逐笔和 OI。双目录和本机 HTTP 替身均使用临时目录或回环地址。运行 python -B -m unittest discover -s tests -p test_market_ingest.py。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
     },
     "crates/finance-api/src/radar/minute_sync/tests.rs": {
-      "sha256": "b41bd80ec527de5b6f9e1b53c946f429380f6f007ccbeea5b6ab897a06cef287",
+      "sha256": "8044ce4614c007f5bc68439eab9cd652922d61226f36e172824d560155dff185",
       "generator": "scripts/export-ingest-review-sources.sh",
       "seed": "fixed",
       "source": "用 1 万个虚构标的、固定交易时钟和精确合成分钟验证队列。日历摘要由 history_partitions.sessions 在 2007 至 2035 年逐日输出日期和收盘分钟后计算。运行 cargo test --locked -p finance-api --lib radar::minute_sync。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
     },
     "docs/integrations/market-ingest.md": {
-      "sha256": "884f1171cdf2295c4d808322d7e113106fdeb76eed3d70f44b2cfca890380573",
+      "sha256": "b2a923657484b3df62d03291b24f8683a5927bda938d7c7a90914c34fdd5aac2",
       "generator": "scripts/export-ingest-review-sources.sh",
       "seed": "fixed",
       "source": "说明文档只列出 OHLCV 文件的字段名、固定演示日期和虚构标的，不含行情样本。用 scripts/finance-ingest --help 核对参数。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
     },
     "tests/test_ingest_recovery.py": {
-      "sha256": "369cc0703d958dcf0cddc565f317f40bf5bc22c48285bef8f57894c95d2b8b2a",
+      "sha256": "55445bf1f08d4e8fb0aaa30c2e93c2cf1ff68d6aa93a0ae63c914034eebc0b8c",
       "generator": "scripts/export-ingest-review-sources.sh",
       "seed": "fixed",
       "source": "只用固定日期、手写分钟与虚构标的在临时目录验证名录、合约冲突、交接复核、锁竞争、期权快照、归档和释放。使用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
     },
     "tests/test_history_recovery.py": {
-      "sha256": "a039d3b70c52eaab2366854f1dc17a06b821b4cfc4187ff2386721436897d183",
+      "sha256": "451bf006e90d94751f77f6d2b71048d03884cfc9925d21fcca16747b8173af7b",
       "generator": "scripts/export-history-review-sources.sh",
       "seed": "fixed",
       "source": "使用本地临时目录、模拟双副本、固定时刻和虚构合约，检查读回、不可变索引、空间保护、策略预热及恢复。使用 sh scripts/export-history-review-sources.sh 导出审查源码。"

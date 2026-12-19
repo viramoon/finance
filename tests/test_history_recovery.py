@@ -21,11 +21,13 @@ class HistoryRecovery(h.ArchiveFixture):
         self.history.trim(all_cold=True)
         path = Mounted(self.a).path(item.key + ".json")
         path.unlink()
+        before = [set(root.rglob("*")) for root in (self.a, self.b)]
         with self.assertRaisesRegex(ValueError, "conflicting"):
             self.history.publish(
                 self.part(), BytesIO(h.bar(self.days[0], 1, close="20.00"))
             )
         self.assertFalse(path.exists())
+        self.assertEqual(before, [set(root.rglob("*")) for root in (self.a, self.b)])
         self.reset_config()
         self.assertEqual(self.read(), self.raw[:1])
         self.assertEqual(self.publish(), item)

@@ -478,7 +478,7 @@ def publish(
                         db, series, symbol, day, row["trades"]
                     )
                 (part,) = history.window(alias, instrument, day, day)
-                if bars and series.source == "ibkr" and row["con_id"] is not None:
+                if bars and (series.source == "databento" or row["con_id"] is not None):
                     frames = iter(
                         _staged_bars(history, part, row, imported_ns, time_ns())
                     )

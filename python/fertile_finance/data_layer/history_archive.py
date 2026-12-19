@@ -287,19 +287,27 @@ class History:
                 ).fetchone()
             if prior and prior["receipt"] != signed:
                 raise ValueError("conflicting local history receipt")
+            index_hash = digest(index)
+
+            def check_receipts():
+                for volume in self.volumes:
+                    if (
+                        volume.exists(key + ".json")
+                        and volume.checksum(key + ".json") != index_hash
+                    ):
+                        raise ValueError("conflicting or damaged history archive")
+
+            # Reject known conflicts before uploading any immutable body. Check
+            # again before filling gaps in case another publisher ran meanwhile.
+            check_receipts()
             # Publish immutable receipts only after BOTH payloads have passed
             # remote read-back. A retry may fill a missing copy, never overwrite.
             for name, path, expected in (
                 (item.object, body, item.sha256),
-                (key + ".json", index, digest(index)),
+                (key + ".json", index, index_hash),
             ):
                 if path == index:
-                    # Check every surviving signed receipt before filling
-                    # either gap. A failed revision must not become readable
-                    # just because the first replica lost its index.
-                    for volume in self.volumes:
-                        if volume.exists(name) and volume.checksum(name) != expected:
-                            raise ValueError("conflicting or damaged history archive")
+                    check_receipts()
                 for volume in self.volumes:
                     volume.put(name, path)
                     if volume.checksum(name) != expected:

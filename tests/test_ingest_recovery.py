@@ -502,6 +502,45 @@ class IngestRecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(OSError, "confirm unpublished"):
             read()
 
+    def check_legacy_seed_release(self, marked):
+        from fertile_finance.data_layer.ingest_archive import _bars
+
+        f = self.f
+        f.init()
+        (part,) = f.history.window("seed", "TEST.B.NYSE", DAY, DAY)
+        with ledger(f.base, MINUTES, write=True) as db, db:
+            staged = db.execute("SELECT * FROM jobs").fetchone()
+            stamp = db.execute("SELECT imported_ns FROM handoff").fetchone()[0]
+            old = b"".join(
+                _bars(staged, part.series, part.instrument, stamp, legacy=True)
+            )
+            self.assertIn(b"historical/databento/", old)
+            self.assertNotIn(b"/checked/", old)
+            item = f.history.publish(part, BytesIO(old))
+            expected = f"{item.key}:{item.sha256}"
+            if marked:
+                db.execute("UPDATE jobs SET archive=?", (expected,))
+        self.legacy()
+        self.assertTrue(f.init()["reused"])
+        f.history.trim(all_cold=True)
+        report = publish(f.base, f.history, "seed", release=True)
+        self.assertEqual((report["errors"], report["released"]), (0, 1))
+        with ledger(f.base, MINUTES) as db:
+            self.assertEqual(
+                tuple(db.execute("SELECT archive,bars FROM jobs").fetchone()),
+                (expected, None),
+            )
+        f.history.trim(all_cold=True)
+        self.assertEqual(
+            b"".join(f.history.read("seed", part.instrument, DAY, DAY)), old
+        )
+
+    def test_recertified_marked_seed_release_preserves_legacy_receipt(self):
+        self.check_legacy_seed_release(True)
+
+    def test_recertified_unmarked_seed_release_preserves_legacy_receipt(self):
+        self.check_legacy_seed_release(False)
+
     def test_pre_upgrade_receipt_requires_byte_identical_staged_input(self):
         from fertile_finance.data_layer.ingest_archive import _bars
         from time import time_ns
@@ -542,3 +581,76 @@ class IngestRecoveryTests(unittest.TestCase):
         self.assertEqual(
             b"".join(history.read("broker", part.instrument, day, day)), old
         )
+
+    def seed_individual_roots(self, limit):
+        from fertile_finance.data_layer import ingest_snapshots as days
+
+        f = self.f
+        f.tape()
+        header = "symbol,expiration,strike,right"
+        roots = ("SPX", "SPXW")
+        self.collect(
+            [
+                (
+                    200,
+                    header
+                    + "\n"
+                    + "".join(f"{root},2025-12-19,125,C\n" for root in roots),
+                ),
+                *(
+                    (
+                        200,
+                        header
+                        + f",timestamp,open_interest\n{root},2025-12-19,125,C,2025-11-28T06:30:00.010,12\n",
+                    )
+                    for root in roots
+                ),
+            ]
+        )
+        # The original writer used one independently signed key per root.
+        with (
+            patch.object(days, "ROOT_GROUPS", {}),
+            patch.object(days, "_UNDERLYING", "root"),
+        ):
+            for name in ("chain", "oi"):
+                rep = days.archive_daily(
+                    f.base, f.history, name, limit=limit, release=False
+                )
+                self.assertEqual(rep["partitions"], limit)
+        f.history.trim(all_cold=True)
+        return days
+
+    def test_upgraded_per_root_receipts_release_independently_in_original_version(self):
+        days = self.seed_individual_roots(2)
+        f = self.f
+        for name in ("chain", "oi"):
+            f.settings["series"][name]["version"] = "v2"
+            other = History(f.private("alternate.json", json.dumps(f.settings)))
+            self.assertEqual(
+                days.archive_daily(f.base, other, name, limit=2, release=True)[
+                    "errors"
+                ],
+                1,
+            )
+            for _ in range(2):
+                rep = self.archive(name)
+                self.assertEqual(
+                    (rep["released"], rep["errors"], rep["rows"]), (1, 0, 1)
+                )
+            self.assertEqual(self.archive(name)["released"], 0)
+            f.history.trim(all_cold=True)
+            for root in ("SPX", "SPXW"):
+                (row,) = f.history.read(name, root, DAY, DAY)
+                self.assertTrue(json.loads(row)["contract"].startswith(root + ":"))
+
+    def test_partial_per_root_publication_recovers_when_local_marker_was_lost(self):
+        days = self.seed_individual_roots(1)
+        f = self.f
+        with days._store(f.base) as (db, _), db:
+            db.execute("UPDATE snapshots SET chain_receipt=NULL,oi_receipt=NULL")
+        for name in ("chain", "oi"):
+            self.assertEqual(self.archive(name)["released"], 1)
+            self.assertEqual(self.archive(name)["released"], 1)
+            f.history.trim(all_cold=True)
+            for root in ("SPX", "SPXW"):
+                self.assertEqual(len(list(f.history.read(name, root, DAY, DAY))), 1)
