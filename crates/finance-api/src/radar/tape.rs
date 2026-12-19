@@ -67,7 +67,8 @@ impl Store {
         tx.commit()?;
         Ok(Some(Self(db)))
     }
-    fn save(&mut self, block: Block) -> Result<()> {
+    fn save(&mut self, block: impl std::borrow::Borrow<Block>) -> Result<()> {
+        let block = block.borrow();
         let tx = self
             .0
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -100,11 +101,11 @@ impl Store {
                 VALUES(?1,?2,1,?3,?4,?5,?5) ON CONFLICT(day,symbol) DO UPDATE SET
                 trades=trades+1,unpaired=unpaired+excluded.unpaired,corrections=corrections+excluded.corrections,
                 first_ms=min(first_ms,excluded.first_ms),last_ms=max(last_ms,excluded.last_ms)")?;
-            for p in block.rows {
+            for p in &block.rows {
                 let symbol = p.symbol();
                 let contract = p.contract();
                 let ms = p.ms_of_day;
-                let payload = serde_json::to_string(&p)?;
+                let payload = serde_json::to_string(p)?;
                 if put.execute(params![
                     day,
                     symbol,
@@ -182,11 +183,14 @@ pub(super) struct Channel {
     tx: mpsc::Sender<Block>,
 }
 impl Channel {
-    pub fn start(mut store: Store) -> (Self, tokio::task::JoinHandle<Result<()>>) {
-        let (tx, mut rx) = mpsc::channel(16);
+    pub fn start(
+        mut store: Store,
+        stop: tokio::sync::watch::Receiver<bool>,
+    ) -> (Self, tokio::task::JoinHandle<Result<()>>) {
+        let (tx, mut rx) = mpsc::channel::<Block>(16);
         let task = tokio::task::spawn_blocking(move || {
             while let Some(batch) = rx.blocking_recv() {
-                store.save(batch)?;
+                super::retry_busy(&stop, || store.save(&batch))?;
             }
             Ok(())
         });

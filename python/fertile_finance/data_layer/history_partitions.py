@@ -155,7 +155,7 @@ def _calendar():
     ).schedule
 
 
-def sessions(start: date, end: date) -> list[Session]:
+def sessions(start: date, end: date, *, allow_empty: bool = False) -> list[Session]:
     if not date(1970, 1, 1) <= start <= end <= date(2100, 12, 31):
         raise ValueError("invalid XNYS history window")
     schedule = _calendar().loc[str(start) : str(end), ["open", "close"]]
@@ -163,7 +163,7 @@ def sessions(start: date, end: date) -> list[Session]:
         Session(day.date(), int(a.value), int(b.value))
         for day, a, b in schedule.itertuples()
     ]
-    if not result:
+    if not result and not allow_empty:
         raise ValueError("no trading sessions in history window")
     return result
 
@@ -257,6 +257,10 @@ def _option(raw: bytes, part: Partition) -> tuple[int, int]:
         "option.chain": ("strike",),
         "option.oi": ("open_interest",),
     }[series.channel]
+    if series.channel == "option.trade_quote" and payload.get(
+        "quote_status", "paired"
+    ) not in ("missing", "incomplete", "paired"):
+        raise ValueError("unknown option quote status")
     if (
         series.channel == "option.trade_quote"
         and payload.get("quote_status") == "missing"
@@ -271,7 +275,11 @@ def _option(raw: bytes, part: Partition) -> tuple[int, int]:
         series.channel == "option.trade_quote"
         and payload.get("quote_status") == "incomplete"
     ):
-        if "bid_size" not in payload or "ask_size" not in payload:
+        if (
+            "bid_size" not in payload
+            or "ask_size" not in payload
+            or (payload["bid_size"] is not None and payload["ask_size"] is not None)
+        ):
             raise ValueError("incomplete book must mark absent sizes")
         fields = tuple(
             k for k in fields if not k.endswith("_size") or payload[k] is not None
@@ -283,7 +291,9 @@ def _option(raw: bytes, part: Partition) -> tuple[int, int]:
         and payload.get("quote_status") != "missing"
         and (
             "quote_ts" not in payload
-            or U64Text(payload["quote_ts"]).integer > timestamp
+            or not part.session.opens - 570 * MINUTE
+            <= U64Text(payload["quote_ts"]).integer
+            <= timestamp
         )
     ):
         raise ValueError("trade requires a contemporaneous or earlier quote")

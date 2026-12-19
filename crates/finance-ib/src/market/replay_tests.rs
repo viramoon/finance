@@ -581,3 +581,82 @@ async fn radar_failed_scanner_cancel_invalidates_peer() {
     ));
     market.close().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn radar_timeout_cancels_wire_id_and_rejects_missing_decimal_volume() {
+    let (replay, peer) = radar_market().await;
+    let (target, ()) = tokio::join!(peer.radar_contract("SYNTH", None), async {
+        replay.wait_for_writes(2).await;
+        let MarketWrite::Confirm(Some(id)) = replay.writes()[1] else {
+            panic!("missing confirmation")
+        };
+        replay
+            .equity_contract(id, 91020, "SYNTH", "NASDAQ")
+            .await
+            .unwrap();
+    });
+    let target = target.unwrap();
+    let end = "2026-12-16T14:31:40Z".parse::<DateTime<Utc>>().unwrap();
+    let (result, id) = tokio::join!(peer.radar_minutes(&target, end), async {
+        replay.wait_for_writes(3).await;
+        let MarketWrite::Historical {
+            request_id: Some(id),
+            ..
+        } = replay.writes()[2]
+        else {
+            panic!("missing historical request")
+        };
+        tokio::time::advance(Duration::from_secs(36)).await;
+        id
+    });
+    assert!(matches!(result, Err(MarketError::Timeout)));
+    assert_eq!(
+        replay.writes()[3],
+        MarketWrite::CancelHistoricalData(Some(id))
+    );
+    for quantity in [
+        None,
+        Some("invalid"),
+        Some("0"),
+        Some("1000000000.00000001"),
+    ] {
+        let n = replay.writes().len();
+        let (result, ()) = tokio::join!(peer.radar_minutes(&target, end), async {
+            replay.wait_for_writes(n + 1).await;
+            let MarketWrite::Historical {
+                request_id: Some(next),
+                ..
+            } = replay.writes()[n]
+            else {
+                panic!("missing historical request")
+            };
+            assert_ne!(id, next);
+            // OHLC are the protocol's own double fields. Volume is text.
+            let item = ReplayHistoricalBar {
+                date: Some((end.timestamp() - 100).to_string()),
+                open: Some(2.125),
+                high: Some(2.5),
+                low: Some(2.0),
+                close: Some(2.25),
+                volume: quantity.map(str::to_owned),
+                ..Default::default()
+            };
+            replay
+                .historical_bars(
+                    next,
+                    vec![item],
+                    "20261216 14:30:00 UTC",
+                    "20261216 14:31:40 UTC",
+                )
+                .await
+                .unwrap();
+        });
+        match quantity {
+            None | Some("invalid") => {
+                assert!(matches!(result, Err(MarketError::IncompleteResponse)))
+            }
+            Some(text) => assert_eq!(result.unwrap()[0].data.volume.as_str(), text),
+        }
+    }
+    peer.close().await;
+}

@@ -1305,6 +1305,23 @@ class PaperAdapterTests(unittest.TestCase):
             advance(4, "10")
         self.assertEqual(len(path.read_bytes().splitlines()), 3)
 
+    def test_intraday_rejects_stale_live_flags_on_historical_warmup(self):
+        from fertile_finance.runtime import trial
+
+        root = Path(self.enterContext(TemporaryDirectory()))
+        policy, path = self._trial_files(root)
+        with closing(sqlite3.connect(path)) as db, db:
+            trial.setup(db, decisions=True)
+            stamp = db.execute("SELECT signal_ns FROM execution_targets").fetchone()[0]
+            trial.record_frame(db, 7, PLAN, stamp, "ib_minutes", True)
+            trial.Progress(db, PLAN, True).beat("following", 7)
+            db.execute("CREATE TABLE decision_warmup(id INTEGER)")
+            db.execute("INSERT INTO decision_warmup VALUES(1)")
+        self.clock.now.return_value = datetime(2025, 11, 28, 10, 0)
+        with self.assertRaisesRegex(Halt, "live_minute_required"):
+            execution.run(root, policy, True, intraday=True)
+        self.assertFalse(self.messages)
+
     def test_intraday_closed_skip_is_durable_and_requires_minute_follow(self):
         from fertile_finance.runtime import trial
 

@@ -1,0 +1,544 @@
+"""Fault injection at the one-off handoff, Terminal and archive boundaries."""
+
+from datetime import date
+from io import BytesIO
+import json
+import sqlite3
+from threading import Event
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import test_market_ingest as original
+
+from fertile_finance.data_layer.history_archive import History
+from fertile_finance.data_layer.ingest_archive import publish, read_sessions
+from fertile_finance.data_layer.ingest_minutes import (
+    MINUTES,
+    OPTIONS,
+    initialize,
+    ledger,
+    stamp,
+)
+from fertile_finance.data_layer.ingest_snapshots import DirectoryError, latest, snapshot
+from fertile_finance.data_layer.ingest_universe import roster
+from fertile_finance.runtime.ingest import _archive
+
+DAY = original.DAY
+
+
+class IngestRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.f = original.MarketIngestTests()
+        self.addCleanup(self.f.doCleanups)
+        self.f.setUp()
+
+    def archive(self, *names, follow=False):
+        args = SimpleNamespace(
+            config=self.f.config,
+            series=names,
+            limit=1,
+            start=None,
+            end=None,
+            follow=follow,
+            release=True,
+        )
+        return _archive(self.f.base, args, Event())
+
+    def test_identity_across_shards_and_private_sort(self):
+        f = self.f
+
+        def shard(name, lines, publisher, instrument):
+            header = original.HEADER.rstrip() + ",publisher_id,instrument_id\n"
+            return f.private(
+                name,
+                header
+                + "".join(f"{r.rstrip()},{publisher},{instrument}\n" for r in lines),
+            )
+
+        first = shard("a.csv", f.lines[:105], 1, 100)
+
+        def seed(last):
+            return initialize(
+                f.base,
+                f.members,
+                f.digest,
+                DAY,
+                "ibkr-approved",
+                files=[first, last],
+                seed_license="databento-approved",
+                price_format="decimal",
+            )
+
+        for publisher, instrument in ((2, 100), (1, 101)):
+            other = shard("b.csv", f.lines[105:], publisher, instrument)
+            with self.assertRaisesRegex(ValueError, "identity"):
+                seed(other)
+            self.assertFalse((f.base / MINUTES).exists())
+
+        original_row = original.stamp
+        seen = set()
+
+        def inspect(value):
+            files = list(f.base.glob("*/seed-sort.sqlite"))
+            self.assertEqual(len(files), 1)
+            seen.add(files[0].stat().st_mode & 0o777)
+            return original_row(value)
+
+        with patch("fertile_finance.data_layer.ingest_minutes.stamp", inspect):
+            self.assertEqual(seed(shard("c.csv", f.lines[105:], 1, 100))["complete"], 1)
+        self.assertEqual(seen, {0o600})
+        self.assertEqual(list(f.base.glob("*/seed-sort.sqlite")), [])
+        with ledger(f.base, MINUTES) as db:
+            self.assertEqual(
+                tuple(
+                    db.execute(
+                        "SELECT publisher_id,instrument_id FROM seed_identity"
+                    ).fetchone()
+                ),
+                (1, 100),
+            )
+
+    def legacy(self):
+        with ledger(self.f.base, MINUTES, write=True) as db, db:
+            row = db.execute("SELECT seed_stats FROM handoff").fetchone()
+            stats = json.loads(row[0])
+            stats.pop("identity_checked")
+            db.execute("UPDATE handoff SET seed_stats=?", (json.dumps(stats),))
+            db.execute("DROP TABLE seed_identity")
+            return tuple(
+                db.execute("SELECT updated_ns,bars,archive FROM jobs").fetchone()
+            )
+
+    def test_original_export_can_certify_a_legacy_handoff_without_replacing_bars(self):
+        f = self.f
+        f.init()
+        before = self.legacy()
+        self.assertTrue(
+            original.coverage(f.base, DAY, DAY)["minutes"]["seed_validation_required"]
+        )
+        with self.assertRaisesRegex(ValueError, "revalidate"):
+            self.archive("seed")
+        with self.assertRaisesRegex(ValueError, "revalidate"):
+            next(
+                read_sessions(
+                    f.base,
+                    f.history,
+                    "TEST.B.NYSE",
+                    DAY,
+                    DAY,
+                    seed="seed",
+                    broker="broker",
+                )
+            )
+        self.assertTrue(f.init()["reused"])
+        self.assertFalse(
+            original.coverage(f.base, DAY, DAY)["minutes"]["seed_validation_required"]
+        )
+        with ledger(f.base, MINUTES) as db:
+            self.assertEqual(
+                tuple(
+                    db.execute("SELECT updated_ns,bars,archive FROM jobs").fetchone()
+                ),
+                before,
+            )
+        self.assertEqual(self.archive("seed")["released"], 1)
+
+    def test_legacy_mixed_seed_cannot_bypass_identity_checks_by_reusing_the_digest(
+        self,
+    ):
+        f = self.f
+        header = original.HEADER.rstrip() + ",instrument_id\n"
+        f.file.write_text(
+            header
+            + "".join(f"{line.rstrip()},{i + 1}\n" for i, line in enumerate(f.lines))
+        )
+        with patch(
+            "fertile_finance.data_layer.ingest_minutes._vendor_id", return_value=None
+        ):
+            f.init()
+        self.legacy()
+        with self.assertRaisesRegex(ValueError, "identity"):
+            f.init()
+        self.assertTrue(
+            original.coverage(f.base, DAY, DAY)["minutes"]["seed_validation_required"]
+        )
+        with self.assertRaisesRegex(ValueError, "revalidate"):
+            self.archive("seed")
+
+        f.tape()
+        report = self.archive("seed", "prints", follow=True)
+        self.assertEqual(
+            (report["errors"], report["partitions"], report["rows"]), (1, 1, 3)
+        )
+
+    def test_review_rebuilds_an_omitted_session_from_its_effective_members(self):
+        f = self.f
+        f.init()
+        before = date(2025, 11, 30)
+        day = date(2025, 12, 1)
+        with ledger(f.base, MINUTES, write=True) as db, db:
+            db.execute("UPDATE handoff SET planned_through='2025-12-02'")
+            db.execute("UPDATE listings SET until_day='2025-12-01' WHERE symbol='SYN'")
+            db.execute(
+                "INSERT INTO listings(symbol,venue,asset,since) VALUES('NEW','ARCA','etf','2025-12-02')"
+            )
+        for when, expected in [
+            (DAY, 0),
+            (before, 0),
+            (day, 2),
+            (day, 0),
+            (date(2025, 12, 3), 0),
+        ]:
+            self.assertEqual(
+                original.retry_blocked(f.base, when, "calendar")["requeued"], expected
+            )
+        with ledger(f.base, MINUTES) as db:
+            self.assertEqual(
+                [
+                    tuple(r)
+                    for r in db.execute(
+                        "SELECT symbol,expected FROM jobs WHERE source='ibkr' ORDER BY symbol"
+                    )
+                ],
+                [("SYN", 390), ("TEST.B", 390)],
+            )
+
+    def test_range_starting_on_weekend_only_requires_its_ibkr_sessions(self):
+        f = self.f
+        f.init()
+        self.legacy()
+        f.settings["series"]["broker"]["basis"] = "split_adjusted"
+        f.config.write_text(json.dumps(f.settings))
+        history = History(f.config)
+        start, day = date(2025, 11, 30), date(2025, 12, 1)
+        rows = {
+            str(m): dict(open="1", high="2", low="1", close="2", volume="200")
+            for m in range(571, 961)
+        }
+        with ledger(f.base, MINUTES, write=True) as db, db:
+            db.execute(
+                "UPDATE handoff SET through_day=?,planned_through=?",
+                (str(start), str(day)),
+            )
+            db.execute(
+                """INSERT INTO jobs(day,symbol,venue,asset,con_id,source,expected,actual,state,bars,updated_ns)
+                VALUES(?,'TEST.B','NYSE','stock',500,'ibkr',390,390,'complete',?,?)""",
+                (str(day), json.dumps(rows).encode(), original.time_ns()),
+            )
+        ((_, minute_bars),) = read_sessions(
+            f.base, history, "TEST.B.NYSE", start, day, seed="seed", broker="broker"
+        )
+        self.assertEqual(len(minute_bars), 390)
+
+    def test_reference_dates_and_closed_days(self):
+        f = self.f
+        first = f.private(
+            "listed.txt",
+            "Symbol|Security Name|ETF|Test Issue\nONE|Synthetic Common Stock|N|N\n"
+            "NOTE|Synthetic Exchange Traded Notes|Y|N\nFile Creation Time: 1128202512:01|||\n",
+        )
+        other = f.private(
+            "other.txt",
+            "ACT Symbol|Security Name|ETF|Test Issue|Exchange\nTWO|Synthetic Fund|Y|N|P\n"
+            "File Creation Time: 112620251200||||\n",
+        )
+        with self.assertRaisesRegex(ValueError, "dates"):
+            roster(None, first, other)
+        other.write_text(other.read_text().replace("11262025", "11282025"))
+        members, _, _ = roster(None, first, other)
+        self.assertEqual(set(members), {"ONE", "TWO"})
+        with self.assertRaises(ValueError):
+            stamp("2025-11-28T14:30:00,000000001Z")
+        outside = [
+            f"2025-11-{d}T14:30:00Z" + f.lines[0][f.lines[0].index(",") :]
+            for d in (27, 22)
+        ]
+        f.file.write_text(original.HEADER + "".join(outside + f.lines))
+        self.assertEqual(f.init()["non_rth"], 2)
+
+    def test_unmarked_rebuild_must_agree_with_existing_version(self):
+        f = self.f
+        f.init()
+
+        def read():
+            return next(
+                read_sessions(
+                    f.base,
+                    f.history,
+                    "TEST.B.NYSE",
+                    DAY,
+                    DAY,
+                    seed="seed",
+                    broker="broker",
+                )
+            )
+
+        part, records = read()
+        f.history.publish(
+            part, BytesIO(b"".join(records).replace(b'"1.82"', b'"1.48"'))
+        )
+        for cold in (False, True):
+            if cold:
+                f.history.trim(all_cold=True)
+            with self.assertRaisesRegex(ValueError, "conflicts"):
+                read()
+
+    def test_concurrent_archive_cannot_overwrite_marker_and_release(self):
+        f = self.f
+        f.init()
+        f.settings["series"]["seed"]["version"] = "v2"
+        f.config.write_text(json.dumps(f.settings))
+        newer = History(f.config)
+        send = newer.publish
+
+        def interleave(*args, **kwargs):
+            result = send(*args, **kwargs)
+            self.assertEqual(publish(f.base, f.history, "seed")["partitions"], 1)
+            return result
+
+        with patch.object(newer, "publish", interleave):
+            report = publish(f.base, newer, "seed", release=True)
+        self.assertEqual((report["errors"], report["released"]), (1, 0))
+        with ledger(f.base, MINUTES) as db:
+            self.assertIsNotNone(db.execute("SELECT bars FROM jobs").fetchone()[0])
+
+    def test_mounted_directory_replacement_across_restart(self):
+        f = self.f
+        f.init()
+        f.a.rename(f.root / "old-primary")
+        f.a.mkdir(mode=0o700)
+        for archive in (f.history, History(f.config)):
+            result = publish(f.base, archive, "seed", release=True)
+            self.assertEqual((result["errors"], result["released"]), (1, 0))
+        self.assertEqual(list(f.a.iterdir()), [])
+
+    def test_waiting_for_snapshot_worker_allows_raw_publication(self):
+        self.f.tape()
+        self.assertEqual(self.archive("chain", "prints", follow=True)["partitions"], 1)
+
+    def test_follow_retries_only_contention_at_open_and_publication(self):
+        self.f.init()
+        for operation in ("History", "publish"):
+            err = sqlite3.OperationalError("busy")
+            with patch("fertile_finance.runtime.ingest." + operation, side_effect=err):
+                with self.assertRaises(sqlite3.OperationalError):
+                    self.archive("seed", follow=True)
+                for code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    setattr(err, "sqlite_errorcode", code)
+                    self.assertEqual(self.archive("seed", follow=True)["errors"], 1)
+                    with self.assertRaises(sqlite3.OperationalError):
+                        self.archive("seed")
+        self.assertEqual(self.archive("seed", follow=True)["released"], 1)
+
+    def test_two_requested_versions_cannot_share_a_single_marker(self):
+        f = self.f
+        f.tape()
+        series = f.settings["series"]
+        series["v2"] = {**series["prints"], "version": "v2"}
+        f.config.write_text(json.dumps(f.settings))
+        with self.assertRaisesRegex(ValueError, "one version"):
+            self.archive("prints", "v2")
+        self.assertEqual(list(f.a.iterdir()), [])
+
+    def test_wrong_minute_version_cannot_authorize_release(self):
+        self.check_dependency(True)
+
+    def test_lost_minute_backup_cannot_authorize_release(self):
+        self.check_dependency(False)
+
+    def check_dependency(self, change):
+        f = self.f
+        f.tape()
+        publish(f.base, f.history, "options")
+        f.history.trim(all_cold=True)
+        if change:
+            f.settings["series"]["options"]["version"] = "v2"
+            f.config.write_text(json.dumps(f.settings))
+        else:
+            (backup,) = f.b.glob("*/*.parquet")
+            backup.unlink()
+        result = self.archive("options", "prints")
+        self.assertEqual((result["released"], result["errors"]), (0, 1))
+        with ledger(f.base, OPTIONS) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM prints").fetchone()[0], 3)
+        self.assertEqual(len(list(f.history.read("prints", "SYN", DAY, DAY))), 3)
+
+    def test_corrections_only_do_not_starve_subsequent_underlyings(self):
+        f = self.f
+        f.tape()
+        with ledger(f.base, OPTIONS, write=True) as db, db:
+            db.execute("""INSERT INTO prints SELECT day,'ALT',ms,REPLACE(contract,'SYN','ALT'),seq,exchange,40,received_ns,
+                json_set(REPLACE(payload,'SYN','ALT'),'$.condition',40) FROM prints WHERE symbol='SYN'""")
+            db.execute("""INSERT INTO tape_series SELECT day,'ALT',trades,unpaired,trades,first_ms,last_ms,NULL,NULL
+                FROM tape_series WHERE symbol='SYN'""")
+        self.assertEqual(self.archive("options", "prints")["errors"], 1)
+        self.assertEqual(self.archive("options", "prints")["released"], 1)
+        with ledger(f.base, OPTIONS) as db:
+            self.assertEqual(
+                {r[0] for r in db.execute("SELECT symbol FROM prints")}, {"ALT"}
+            )
+        self.assertEqual(len(list(f.history.read("options", "SYN", DAY, DAY))), 2)
+
+    def collect(self, replies, day=DAY, limit=10, *, backlog=True):
+        port, _ = self.f.terminal(replies)
+        return snapshot(
+            self.f.base,
+            port,
+            day,
+            limit=limit,
+            interval_ms=250,
+            stop=Event(),
+            backlog=backlog,
+        )
+
+    def test_malformed_directory_and_date_only_interest_are_retryable(self):
+        self.f.tape()
+        header = "symbol,expiration,strike,right"
+        for text in (header + "\n", header + "\nSYN,2025-11-21,100,C\n"):
+            with self.assertRaises(DirectoryError):
+                self.collect([(200, text)], backlog=False)
+        result = self.collect(
+            [
+                (
+                    200,
+                    header
+                    + "\nALT,2025-12-19,125,C\nONE,2025-12-19,125,C\nSYN,2025-12-19,125,C\n",
+                ),
+                (400, "unavailable root"),
+                (
+                    200,
+                    header
+                    + ",timestamp,open_interest\nONE,2025-12-19,125,C,2025-11-28,10\n",
+                ),
+                (472, "no report"),
+            ]
+        )
+        self.assertEqual(
+            (result["errors"], result["pending"], result["not_reported"]), (2, 2, 1)
+        )
+
+    def test_weeklies_grouped_after_all_siblings_and_follow_finds_skipped_day(self):
+        f = self.f
+        f.tape()
+        header = "symbol,expiration,strike,right"
+
+        def interest(root, time):
+            return (
+                200,
+                header
+                + f",timestamp,open_interest\n{root},2025-12-19,125,C,2025-11-28T06:30:00.{time},10\n",
+            )
+
+        self.collect(
+            [
+                (200, header + "\nSPX,2025-12-19,125,C\nSPXW,2025-12-19,125,C\n"),
+                interest("SPX", "030"),
+            ],
+            limit=1,
+        )
+        self.assertEqual(self.archive("oi")["partitions"], 0)
+        self.collect([interest("SPXW", "001")])
+        self.assertEqual(self.archive("chain", "oi")["released"], 2)
+        f.history.trim(all_cold=True)
+        for name in ("chain", "oi"):
+            roots = [
+                json.loads(raw)["contract"].split(":")[0]
+                for raw in f.history.read(name, "SPX", DAY, DAY)
+            ]
+            self.assertEqual(
+                roots, ["SPX", "SPXW"] if name == "chain" else ["SPXW", "SPX"]
+            )
+        self.collect(
+            [(200, header + "\nSYN,2025-12-19,125,C\n"), (472, "no report")],
+            day=date(2025, 12, 2),
+        )
+        self.assertEqual(latest(f.base), date(2025, 12, 1))
+
+    def test_directory_failure_defers_only_one_day_and_allows_pending_interest(self):
+        f = self.f
+        f.tape()
+        from fertile_finance.data_layer.ingest_snapshots import NAME
+
+        (f.base / NAME).touch(mode=0o600)
+        self.assertGreaterEqual(latest(f.base), DAY)
+        header = "symbol,expiration,strike,right\n"
+        self.collect(
+            [(200, header + "ABC,2025-12-19,25,C\nSYN,2025-12-19,25,C\n"), (472, "")],
+            limit=1,
+        )
+        result = self.collect([(200, header), (472, "")], day=date(2025, 12, 1))
+        self.assertEqual(
+            (result["errors"], result["due"], result["directory_pending"]), (1, 0, 1)
+        )
+        self.assertEqual(latest(f.base), date(2025, 12, 2))
+
+    def test_interrupted_publication_with_one_offline_replica(self):
+        f = self.f
+        f.init()
+
+        def read():
+            return next(
+                read_sessions(
+                    f.base,
+                    f.history,
+                    "TEST.B.NYSE",
+                    DAY,
+                    DAY,
+                    seed="seed",
+                    broker="broker",
+                )
+            )
+
+        part, rows = read()
+        item = f.history.publish(part, BytesIO(b"".join(rows)))
+        f.history.trim(all_cold=True)
+        f.a.rename(f.root / "offline")
+        self.assertEqual(read()[1], rows)
+        with f.history._index() as db, db:
+            db.execute("DELETE FROM cache WHERE key=?", (part.key,))
+        self.assertEqual(f.history._object(item.key).read_bytes()[:4], b"PAR1")
+        original.Mounted(f.b).path(item.key + ".json").unlink()
+        with self.assertRaisesRegex(OSError, "confirm unpublished"):
+            read()
+
+    def test_pre_upgrade_receipt_requires_byte_identical_staged_input(self):
+        from fertile_finance.data_layer.ingest_archive import _bars
+        from time import time_ns
+
+        f = self.f
+        f.init()
+        f.settings["series"]["broker"]["basis"] = "split_adjusted"
+        f.config.write_text(json.dumps(f.settings))
+        history = History(f.config)
+        day = date(2025, 12, 1)
+        (part,) = history.window("broker", "TEST.B.NYSE", day, day)
+        rows = {
+            str(m): dict(open="12", high="15", low="10", close="11", volume="72")
+            for m in range(571, 961)
+        }
+        with ledger(f.base, MINUTES, write=True) as db, db:
+            db.execute(
+                """INSERT INTO jobs(day,symbol,venue,asset,con_id,source,expected,actual,state,bars,updated_ns)
+                VALUES(?,'TEST.B','NYSE','stock',500,'ibkr',390,390,'complete',?,?)""",
+                (str(day), json.dumps(rows).encode(), time_ns()),
+            )
+            staged = db.execute("SELECT * FROM jobs WHERE source='ibkr'").fetchone()
+            old = b"".join(_bars(staged, part.series, part.instrument, 1, legacy=True))
+            item = history.publish(part, BytesIO(old))
+            self.assertIn(b"historical/ibkr/", old)
+            self.assertNotIn(b"historical/ibkr/500/", old)
+        # A crash can leave a signed partition without its staging marker.
+        self.assertEqual(publish(f.base, history, "broker")["partitions"], 1)
+        history.trim(all_cold=True)
+        self.assertEqual(
+            publish(f.base, history, "broker", release=True)["released"], 1
+        )
+        with ledger(f.base, MINUTES) as db:
+            record = db.execute(
+                "SELECT archive,bars FROM jobs WHERE source='ibkr'"
+            ).fetchone()
+            self.assertEqual(tuple(record), (f"{item.key}:{item.sha256}", None))
+        self.assertEqual(
+            b"".join(history.read("broker", part.instrument, day, day)), old
+        )

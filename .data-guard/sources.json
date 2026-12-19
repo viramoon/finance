@@ -68,7 +68,7 @@
       "source": "MarketReplay 从固定合约、模拟账户标识、价量及通知码生成内存 Protobuf，验证 paper 保护、精确解码和请求生命周期。用 sh scripts/export-totalview-review-sources.sh 从当前提交导出测试源码。"
     },
     "crates/finance-ib/src/market/replay_tests.rs": {
-      "sha256": "0946f7e16b9fea6682a5a9bed58ff6f2e5e7b9df9910249f9230e8db9c846762",
+      "sha256": "fd6aad0f5b0a5db74fda4b217eceb0cb40364b07697bde40a9bdc9dbe3efdf28",
       "generator": "scripts/export-ib-review-sources.sh",
       "seed": "fixed",
       "source": "手写的内存回放测试用固定合成合约及回调验证 SDK 路由，包括无请求 ID 的 100、101、420 节流通知和 1100 断连通知。相邻的 request 调用含数字参数，触发表格检测。用 sh scripts/export-ib-review-sources.sh 从当前检出提交导出原始 Rust 源文件。"
@@ -230,7 +230,7 @@
       "source": "用固定交易日、手工价量和顺序编号生成合成股票、期权成交、报价和 OI。在临时目录验证分区归档、损坏恢复、预取、容量和决策重启。随机密钥仅在临时目录生成。 用 sh scripts/export-history-review-sources.sh 导出提交的测试源码。"
     },
     "tests/test_history_native.py": {
-      "sha256": "d8326292ea2178683ee31ca6e0318d55ceafed7895b7ddbd1f73851292168d80",
+      "sha256": "c4c22ffef8b0c7aac7c522b82ec82d04871c37312f8ce324727075fd906faced",
       "generator": "scripts/export-history-review-sources.sh",
       "seed": "fixed",
       "source": "用固定日历和十进制文本构造 IBKR 历史分钟、组合预热和本地对照输入，在临时目录对比 Nautilus 目录读回及策略目标。 用 sh scripts/export-history-review-sources.sh 导出提交的测试源码。"
@@ -242,7 +242,7 @@
       "source": "使用 protocol/v1/examples.json 的固定合成事件与手写序号、修订及价格，在临时根生成并替换合成 Parquet 行，校验最新查询、目录代际切换、挂起批次重试和旧索引回填。执行 sh scripts/export-projection-review-source.sh 可导出当前提交的测试源码和输入。"
     },
     "tests/test_target_execution.py": {
-      "sha256": "7546089e8bee8d9f4c67e731f551eb69d1227546f47ae089b425cc44a12d967e",
+      "sha256": "7bfa3af5893985bfdb7047c66c019be6b0f59f76c75bdcc9d5bbdd3808f3289d",
       "generator": "scripts/export-execution-review-source.sh",
       "seed": "fixed",
       "source": "手写合成的闭合行情、股数、报价及临界值，在临时 SQLite 中验证目标执行和 SDK 回报。用 sh scripts/export-execution-review-source.sh 导出提交的测试源码。 预约完成后的边界测试以固定纳秒、断点、临时报价文件及本地 SDK 回调构造，不连接网关。 多标的恢复测试以固定合成目标和离线回报验证减仓取消、部分成交及重启，未接入外部账户。"
@@ -266,7 +266,7 @@
       "source": "美股日历和提前收盘的固定规则表与公历复活节算法。源码内的月份、日期常数触发数值检测，无采集样本。用 sh scripts/export-radar-review-source.sh 导出，运行 cargo test --locked -p finance-api --lib eastern_clock 验证。"
     },
     "crates/finance-api/src/radar/ib.rs": {
-      "sha256": "d549dcb5dbe994688870d80e2ccb85dbb1bfd379cb2005a2d6dbea038af535ef",
+      "sha256": "8153500369fb4cae7a80f2a71ab907f4423e02fbe300fb13d04cc3e665f3004d",
       "generator": "crates/finance-api/src/radar/tests.rs",
       "seed": "fixed",
       "source": "代码与只读采集测试在进程内构造空分钟页、虚构标的和固定递进时钟，验证回补重试、额度和开盘缓冲。运行 cargo test --workspace --locked radar，无真实账户或行情样本。"
@@ -290,7 +290,7 @@
       "source": "手写固定字段的虚构回报、合成 XML 和离线 SDK 回调。验证只读权限、持仓核对、资金费及同一成交的补录，不使用实际账户或密钥。用 sh scripts/export-account-review-sources.sh 导出当前提交的源码。"
     },
     "crates/finance-api/src/radar/tape/tests.rs": {
-      "sha256": "b35778b4d99988162741eb228899dd2941f63285aca2362265c9c12484a3d8ae",
+      "sha256": "72c5df479e5e7f24dd64e83ae71f43c51e019dd9dcec7a9dac12d8216e02536f",
       "generator": "scripts/export-ingest-review-sources.sh",
       "seed": "fixed",
       "source": "仅进程内生成固定期权合约、模拟报价及成交。回环 WebSocket 检查订阅确认、重发和停机，不访问真实服务。运行 cargo test --locked -p finance-api --lib radar::tape。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
@@ -302,16 +302,28 @@
       "source": "仅离线生成代码目录、固定分钟、模拟合约、逐笔和 OI。双目录和本机 HTTP 替身均使用临时目录或回环地址。运行 python -B -m unittest discover -s tests -p test_market_ingest.py。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
     },
     "crates/finance-api/src/radar/minute_sync/tests.rs": {
-      "sha256": "b1b633a7e529e4f06d9691e330900b99fb22001dccec8ad9cc337ed265353110",
+      "sha256": "b41bd80ec527de5b6f9e1b53c946f429380f6f007ccbeea5b6ab897a06cef287",
       "generator": "scripts/export-ingest-review-sources.sh",
       "seed": "fixed",
       "source": "用 1 万个虚构标的、固定交易时钟和精确合成分钟验证队列。日历摘要由 history_partitions.sessions 在 2007 至 2035 年逐日输出日期和收盘分钟后计算。运行 cargo test --locked -p finance-api --lib radar::minute_sync。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
     },
     "docs/integrations/market-ingest.md": {
-      "sha256": "e7f5b2771d3feaf5e987028403606886908de1cf9b416a4a8e8340f2d94b984d",
+      "sha256": "884f1171cdf2295c4d808322d7e113106fdeb76eed3d70f44b2cfca890380573",
       "generator": "scripts/export-ingest-review-sources.sh",
       "seed": "fixed",
       "source": "说明文档只列出 OHLCV 文件的字段名、固定演示日期和虚构标的，不含行情样本。用 scripts/finance-ingest --help 核对参数。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
+    },
+    "tests/test_ingest_recovery.py": {
+      "sha256": "369cc0703d958dcf0cddc565f317f40bf5bc22c48285bef8f57894c95d2b8b2a",
+      "generator": "scripts/export-ingest-review-sources.sh",
+      "seed": "fixed",
+      "source": "只用固定日期、手写分钟与虚构标的在临时目录验证名录、合约冲突、交接复核、锁竞争、期权快照、归档和释放。使用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
+    },
+    "tests/test_history_recovery.py": {
+      "sha256": "a039d3b70c52eaab2366854f1dc17a06b821b4cfc4187ff2386721436897d183",
+      "generator": "scripts/export-history-review-sources.sh",
+      "seed": "fixed",
+      "source": "使用本地临时目录、模拟双副本、固定时刻和虚构合约，检查读回、不可变索引、空间保护、策略预热及恢复。使用 sh scripts/export-history-review-sources.sh 导出审查源码。"
     }
   }
 }

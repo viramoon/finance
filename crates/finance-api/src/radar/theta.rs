@@ -139,7 +139,7 @@ pub(super) async fn record(
     stop: watch::Receiver<bool>,
     store: Store,
 ) {
-    let (channel, writer) = Channel::start(store);
+    let (channel, writer) = Channel::start(store, stop.clone());
     listen(cfg, tx.clone(), zero, stop, Some(channel)).await;
     if !matches!(writer.await, Ok(Ok(()))) {
         let _ = tx.send(Event::Theta(FeedState::Offline)).await;
@@ -221,16 +221,19 @@ async fn listen(
                     if !(message.is_text()||message.is_binary()){continue}
                     let rules=FlowRules{day,now_ms:now.ms,threshold,multipliers:&options.multipliers,zero:&exp,next_session};
                     let bytes=message.into_data();
-                    let rejected=recording.as_ref().map_or(0,|r|r.recorder.rejected);
+                    let before=recording.as_ref().map(|r|(r.recorder.rejected,r.recorder.prints.len()));
                     let state=if subscribed {
                         let sink=recording.as_mut().map(|r|(&mut r.recorder,Utc::now().timestamp_nanos_opt().expect("current time")));
                         tape.ingest_recording(&bytes,&rules,&mut batch,sink)
                     }else{Tape::handshake(&bytes)};
                     if subscribed && let Some(r)=&mut recording{
-                        if state==FrameState::Invalid{
-                            // The recorder and alert projection can reject the same frame.
-                            r.recorder.rejected=rejected+1;
-                            r.recorder.reset_quotes();
+                        if state==FrameState::Invalid && let Some((rejected,prints))=before {
+                            // Alert-only rejections, e.g. a zero-size print,
+                            // do not invalidate an unrelated contract's NBBO.
+                            if r.recorder.prints.len()==prints {
+                                r.recorder.rejected=rejected+1;
+                                r.recorder.invalidate(&bytes,&rules);
+                            }
                         }
                         if r.recorder.prints.len()>=1024 && !r.send(day,Edge::Batch).await{return}
                     }

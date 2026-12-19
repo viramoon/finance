@@ -21,7 +21,19 @@ from .history_partitions import (
     minute_sequence,
     sessions,
 )
-from .ingest_minutes import MINUTES, OPTIONS, NY, bars_for, ledger, session_for
+from .ingest_minutes import (
+    MINUTES,
+    OPTIONS,
+    NY,
+    bars_for,
+    ledger,
+    seed_checked,
+    session_for,
+)
+
+
+class SeedValidationRequired(ValueError):
+    """An older handoff has no proof that vendor identities were checked."""
 
 
 class Lines:
@@ -72,7 +84,12 @@ def read_sessions(
         owner = db.execute(
             "SELECT through_day,seed_license,ib_license,imported_ns FROM handoff WHERE id=1"
         ).fetchone()
-        for session in sessions(start, end):
+        days = sessions(start, end)
+        if str(days[0].day) <= owner["through_day"] and not seed_checked(db):
+            raise SeedValidationRequired(
+                "revalidate original Databento export with init"
+            )
+        for session in days:
             day = str(session.day)
             is_seed = day <= owner["through_day"]
             source = "databento" if is_seed else "ibkr"
@@ -103,7 +120,7 @@ def read_sessions(
                 raise ValueError("listing identity changed across history sessions")
             asset, con_id = row["asset"], row["con_id"] or con_id
             if row["archive"] is None:
-                records = tuple(_bars(row, series, instrument, owner["imported_ns"]))
+                records = _staged_bars(history, part, row, owner["imported_ns"], cutoff)
                 for raw in records:
                     Event.from_json(raw)
             else:
@@ -117,7 +134,28 @@ def read_sessions(
             yield part, records
 
 
-def _bars(row, series, instrument: str, imported_ns: int):
+def _staged_bars(history: History, part: Partition, row, imported_ns: int, cutoff: int):
+    values = tuple(_bars(row, part.series, part.instrument, imported_ns))
+    if row["archive"] is None and not history.published(part):
+        return values
+    with history.lease(part, as_of=cutoff) as (path, receipt):
+        if row["archive"] not in (None, f"{receipt.key}:{receipt.sha256}"):
+            raise ValueError("staged history receipt mismatch")
+        verified = tuple(frames(path, receipt.rows))
+    if values == verified:
+        return values
+    # Older radar cursors lack the confirmed conId or the new seed check.
+    # Preserve exact bytes only for a verified pre-existing publication.
+    if (
+        part.series.source == "databento" or row["con_id"] is not None
+    ) and verified == tuple(
+        _bars(row, part.series, part.instrument, imported_ns, legacy=True)
+    ):
+        return verified
+    raise ValueError("staged version conflicts with published history")
+
+
+def _bars(row, series, instrument: str, imported_ns: int, *, legacy: bool = False):
     day = date.fromisoformat(row["day"])
     session = session_for(day)
     count = (session.closes - session.opens) // MINUTE
@@ -125,6 +163,12 @@ def _bars(row, series, instrument: str, imported_ns: int):
     if len(bars) != count or row["actual"] != count or row["expected"] != count:
         raise ValueError("inconsistent minute coverage")
     start = minute_sequence(day)
+    identity = ""
+    if not legacy:
+        if series.source == "databento":
+            identity = "checked/"
+        elif row["con_id"] is not None:
+            identity = f"{row['con_id']}/"
     for i in range(count):
         stamp = session.opens + (i + 1) * MINUTE
         values = bars[571 + i]
@@ -145,7 +189,7 @@ def _bars(row, series, instrument: str, imported_ns: int):
                     first_available_ts=str(max(row["updated_ns"], imported_ns)),
                     epoch="1",
                     seq=str(start + i),
-                    cursor=f"historical/{series.source}/{stamp}",
+                    cursor=f"historical/{series.source}/{identity}{stamp}",
                     revision="0",
                     license=series.license,
                     kind="bar_closed",
@@ -275,6 +319,54 @@ def _aggregates(db, series, symbol: str, day: date, expected: int):
         yield from emit(bucket)
 
 
+def batch_keys(db, series: Series, query: str, parameters, name: str, limit: int):
+    """Rotate each staging queue even when its first partition stays invalid.
+
+    A cursor is only a scheduling hint. Each visit rechecks both eligibility and
+    the receipt, including after a crash or a wrap to an older eligible day.
+    """
+    if name not in ("symbol", "underlying"):
+        raise ValueError("unexpected archive key")
+    db.execute("""CREATE TABLE IF NOT EXISTS archive_progress(
+        series TEXT PRIMARY KEY, day TEXT NOT NULL, name TEXT NOT NULL)""")
+    cursor = db.execute(
+        "SELECT day,name FROM archive_progress WHERE series=?", (series.identity,)
+    ).fetchone()
+    after = tuple(cursor) if cursor else ("", "")
+    keys = []
+    for op in (">", "<="):
+        room = limit - len(keys)
+        if not room or (op == "<=" and not cursor):
+            break
+        keys.extend(
+            db.execute(
+                query + f" AND (day,{name}) {op} (?,?) ORDER BY day,{name} LIMIT ?",
+                (*parameters, *after, room),
+            ).fetchall()
+        )
+    if keys:
+        with db:
+            db.execute(
+                "INSERT OR REPLACE INTO archive_progress VALUES(?,?,?)",
+                (series.identity, *keys[-1]),
+            )
+    return keys
+
+
+def _minute_dependency(history, alias, license_id, instrument, day, marker):
+    names = [
+        key
+        for key, s in history.series.items()
+        if (alias is True or key == alias)
+        and (s.source, s.product, s.channel, s.basis, s.license)
+        == ("thetadata", "options", "option.1m", "native", license_id)
+    ]
+    if len(names) != 1:
+        raise ValueError("ambiguous option minute series")
+    (part,) = history.window(names[0], instrument, day, day)
+    history.verify_copies(part, marker)
+
+
 def publish(
     base: Path,
     history: History,
@@ -282,7 +374,7 @@ def publish(
     *,
     limit: int = 100,
     release: bool = False,
-    require_minutes: bool = False,
+    require_minutes: bool | str = False,
     stop: Stop | None = None,
     start: date | None = None,
     end: date | None = None,
@@ -315,6 +407,10 @@ def publish(
     marker = "archive" if bars or trades else "minute_archive"
     with ledger(base, MINUTES if bars else OPTIONS, write=True) as db:
         if bars:
+            if series.source == "databento" and not seed_checked(db):
+                raise SeedValidationRequired(
+                    "revalidate original Databento export with init"
+                )
             grants = db.execute(
                 "SELECT ib_license,seed_license,imported_ns FROM handoff WHERE id=1"
             ).fetchone()
@@ -341,9 +437,7 @@ def publish(
             raise ValueError("archive license does not match the local owner")
         if not release:
             query += f" AND {marker} IS NULL"
-        keys = db.execute(
-            query + " ORDER BY day,symbol LIMIT ?", (*parameters, limit)
-        ).fetchall()
+        keys = batch_keys(db, series, query, parameters, "symbol", limit)
         for date_text, symbol in keys:
             if stop is not None and stop.is_set():
                 break
@@ -355,6 +449,12 @@ def publish(
                         "SELECT * FROM jobs WHERE day=? AND symbol=?",
                         (date_text, symbol),
                     ).fetchone()
+                    if (
+                        row is None
+                        or row["bars"] is None
+                        or row["source"] != series.source
+                    ):
+                        raise ValueError("minute staging changed")
                     instrument = f"{symbol}.{row['venue']}"
                     frames = _bars(row, series, instrument, imported_ns)
                 else:
@@ -378,6 +478,10 @@ def publish(
                         db, series, symbol, day, row["trades"]
                     )
                 (part,) = history.window(alias, instrument, day, day)
+                if bars and series.source == "ibkr" and row["con_id"] is not None:
+                    frames = iter(
+                        _staged_bars(history, part, row, imported_ns, time_ns())
+                    )
                 if row[marker] is not None and not row[marker].startswith(
                     part.key + ":"
                 ):
@@ -386,17 +490,49 @@ def publish(
                 mark = f"{receipt.key}:{receipt.sha256}"
                 if row[marker] is not None and row[marker] != mark:
                     raise ValueError("refusing to release a different archive revision")
+                if trades and can_release and require_minutes:
+                    try:
+                        _minute_dependency(
+                            history,
+                            require_minutes,
+                            license_id,
+                            symbol,
+                            day,
+                            row["minute_archive"],
+                        )
+                    except (OSError, TypeError, ValueError, KeyError):
+                        # The raw backup remains useful even if an associated
+                        # derivative has changed version or lost a replica.
+                        can_release = False
+                        status["errors"] += 1
                 with db:
                     if bars:
                         updated = db.execute(
                             """UPDATE jobs SET archive=?,bars=CASE WHEN ? THEN NULL ELSE bars END
-                            WHERE day=? AND symbol=? AND updated_ns=? AND state='complete' AND bars IS NOT NULL""",
-                            (mark, can_release, date_text, symbol, row["updated_ns"]),
+                            WHERE day=? AND symbol=? AND updated_ns=? AND state='complete'
+                            AND bars IS NOT NULL AND archive IS ?""",
+                            (
+                                mark,
+                                can_release,
+                                date_text,
+                                symbol,
+                                row["updated_ns"],
+                                row["archive"],
+                            ),
                         )
                     else:
                         updated = db.execute(
-                            f"""UPDATE tape_series SET {marker}=? WHERE day=? AND symbol=? AND trades=?""",
-                            (mark, date_text, symbol, row["trades"]),
+                            f"""UPDATE tape_series SET {marker}=? WHERE day=? AND symbol=? AND trades=?
+                                AND archive IS ? AND minute_archive IS ?
+                                AND EXISTS(SELECT 1 FROM prints p WHERE p.day=tape_series.day AND p.symbol=tape_series.symbol)""",
+                            (
+                                mark,
+                                date_text,
+                                symbol,
+                                row["trades"],
+                                row["archive"],
+                                row["minute_archive"],
+                            ),
                         )
                         if can_release:
                             deleted = db.execute(

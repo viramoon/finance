@@ -502,6 +502,15 @@ def paper(
             require(observed[0] == limits.plan_sha256, "unapproved_target")
             require(observed[1] == len(targets), "inconsistent_target_count")
     if intraday and offset:
+        # Older writers could mark a mixed historical warmup as a continuous
+        # Paper stream. Never use a pre-upgrade classification to authorize it.
+        if (
+            source.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='decision_warmup'"
+            ).fetchone()
+            and source.execute("SELECT 1 FROM decision_warmup LIMIT 1").fetchone()
+        ):
+            raise Halt("live_minute_required")
         if observed is None or observed[2] != "ib_minutes" or observed[3] != 1:
             raise Halt("live_minute_required")
         require(

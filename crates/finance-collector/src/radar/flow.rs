@@ -111,9 +111,9 @@ struct Quote<'a> {
     bid_condition: Option<i32>,
     ask_condition: Option<i32>,
     #[serde(borrow)]
-    bid: &'a RawValue,
+    bid: Option<&'a RawValue>,
     #[serde(borrow)]
-    ask: &'a RawValue,
+    ask: Option<&'a RawValue>,
 }
 #[derive(Deserialize)]
 struct Trade<'a> {
@@ -345,7 +345,7 @@ impl Tape {
             }
             // Keep the timestamp even on a locked, crossed or empty update:
             // delayed delivery of an older valid quote cannot revive the book.
-            let book = match (decimal(q.bid), decimal(q.ask)) {
+            let book = match (q.bid.and_then(decimal), q.ask.and_then(decimal)) {
                 (Some(bid), Some(ask)) if ask > bid => Some(Book { ms, bid, ask }),
                 _ => None,
             };

@@ -21,6 +21,18 @@ class NativeHistoryTests(ArchiveFixture):
     def test_f11_import_is_read_only_and_never_fabricates_live_availability(self):
         profile = self.settings["series"]["daily"]
         profile.update(source="ibkr", product="underlying", channel="bars.1m")
+        # F11 retrieves TRADES, which incorporates splits. The generic synthetic
+        # daily fixture's unadjusted basis must be rejected before opening a file.
+        self.reset_config()
+        with self.assertRaisesRegex(ValueError, "split-adjusted"):
+            import_minutes(
+                self.history,
+                self.root,
+                [self.part(3)],
+                "stock",
+                self.days[3].closes + 8,
+            )
+        profile["basis"] = "split_adjusted"
         self.reset_config()
         session = self.days[3]  # synthetic early-close session
         suffix = f"historical/{IbkrMinute.name}/{IbkrMinute.spec}"

@@ -6,4 +6,5 @@ exec git -C "$root" archive --format=tar HEAD -- \
     crates/finance-api/src/radar/minute_sync/tests.rs \
     crates/finance-api/src/radar/tape/tests.rs \
     docs/integrations/market-ingest.md \
+    tests/test_ingest_recovery.py \
     tests/test_market_ingest.py

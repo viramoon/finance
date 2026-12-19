@@ -158,6 +158,18 @@ impl From<OffsetDateTime> for BarTimestamp {
     }
 }
 
+/// A finite snapshot preserving the broker's decimal volume verbatim.
+/// OHLC are binary64 fields on the wire, emitted as round-trip text.
+#[derive(Debug)]
+pub struct ExactHistoricalBar {
+    /// Intraday or daily timestamp supplied by the service.
+    pub date: BarTimestamp,
+    /// Open, high, low and close, in that order.
+    pub ohlc: [String; 4],
+    /// Missing or invalid share volume must never be defaulted to zero.
+    pub volume: Option<String>,
+}
+
 /// Bar describes the historical data bar.
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[derive(Clone, Debug, PartialEq, Copy, Serialize, Deserialize)]

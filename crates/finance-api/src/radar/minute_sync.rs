@@ -14,14 +14,38 @@ use finance_collector::radar::{
 };
 use finance_ib::market::{MarketError, RadarContract, option_market_time};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::{path::Path, sync::Arc};
+use std::{
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use tokio::sync::{mpsc, oneshot, watch};
 
 const DB: &str = "market-radar/minutes-v1.sqlite";
 const LEASE_MS: i64 = 180_000;
 
+fn terminal(error: MarketError) -> Option<&'static str> {
+    match error {
+        MarketError::NotEntitled => Some("not_entitled"),
+        MarketError::InvalidRequest | MarketError::ExpiredContract => Some("invalid"),
+        MarketError::UnconfirmedContract => Some("contract"),
+        _ => None,
+    }
+}
+
+fn refusal(cause: &str) -> MarketError {
+    match cause {
+        "not_entitled" => MarketError::NotEntitled,
+        "contract" => MarketError::UnconfirmedContract,
+        _ => MarketError::InvalidRequest,
+    }
+}
+
 pub(super) struct Store {
     db: Connection,
+    reader: Arc<std::sync::Mutex<Connection>>,
     cfg: Arc<Config>,
     planned: NaiveDate,
     turn: u32,
@@ -132,8 +156,25 @@ impl Store {
             .map_err(|_| anyhow::anyhow!("invalid IB history store"))?;
         let planned = check_db(&db, &cfg)?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
+        // Existing handoffs may hold a pacing notice from an older writer.
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS history_gate(
+                id INTEGER PRIMARY KEY CHECK(id=1), shared_ms INTEGER NOT NULL, background_ms INTEGER NOT NULL);
+             INSERT OR IGNORE INTO history_gate SELECT 1,pause_until,0 FROM handoff WHERE id=1;
+             CREATE TABLE IF NOT EXISTS early_denials(
+                day TEXT NOT NULL,symbol TEXT NOT NULL,venue TEXT NOT NULL,con_id INTEGER NOT NULL,
+                cause TEXT NOT NULL,PRIMARY KEY(day,symbol,con_id)) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS retired_pages(
+                day TEXT NOT NULL,symbol TEXT NOT NULL,expected INTEGER,actual INTEGER,
+                updated_ns INTEGER,con_id INTEGER,bars BLOB,cause TEXT NOT NULL);"
+        )?;
+        let reader = read_store::open(root, Path::new(DB))
+            .map_err(|_| anyhow::anyhow!("cannot open history permissions"))?
+            .context("missing history permissions")?;
+        reader.busy_timeout(std::time::Duration::from_millis(100))?;
         Ok(Some(Self {
             db,
+            reader: Arc::new(std::sync::Mutex::new(reader)),
             cfg,
             planned,
             turn: 0,
@@ -165,6 +206,27 @@ impl Store {
                     ],
                 )?;
             }
+            // Live contracts can be qualified before a large planning backlog
+            // reaches today. Match the then-effective listing before dispatch.
+            {
+                let mut stmt =
+                    tx.prepare("SELECT symbol,venue,con_id,cause FROM early_denials WHERE day=?1")?;
+                let mut rows = stmt.query([day.to_string()])?;
+                while let Some(row) = rows.next()? {
+                    let identity = Identity {
+                        venue: row.get(1)?,
+                        con_id: row.get(2)?,
+                    };
+                    Self::block(
+                        &tx,
+                        &day.to_string(),
+                        &row.get::<_, String>(0)?,
+                        &identity,
+                        &row.get::<_, String>(3)?,
+                    )?;
+                }
+            }
+            tx.execute("DELETE FROM early_denials WHERE day=?1", [day.to_string()])?;
             tx.execute(
                 "UPDATE handoff SET planned_through=?1 WHERE id=1",
                 [day.to_string()],
@@ -243,6 +305,41 @@ impl Store {
             return Ok(None);
         };
         let day = date.parse()?;
+        let actual_close = session::close(day, &self.cfg);
+        if actual_close != OPEN + expected {
+            // A calendar change must not destroy prior observations or take
+            // other sessions out of service. Empty jobs can safely be resized.
+            if actual_close > OPEN {
+                // A reviewed calendar change needs a fresh coherent page.
+                // Keep the prior evidence out of the new daily coverage.
+                tx.execute(
+                    "INSERT INTO retired_pages
+                    SELECT day,symbol,expected,actual,updated_ns,con_id,bars,'calendar'
+                    FROM jobs WHERE day=?1 AND source='ibkr' AND cause='calendar_reviewed'
+                    AND state='retry' AND expected!=?2 AND actual>0",
+                    params![date, actual_close - OPEN],
+                )?;
+                tx.execute(
+                    "UPDATE jobs SET actual=0,bars=NULL,daily=NULL,updated_ns=NULL,closed_tries=0
+                    WHERE day=?1 AND source='ibkr' AND cause='calendar_reviewed'
+                    AND state='retry' AND expected!=?2",
+                    params![date, actual_close - OPEN],
+                )?;
+                tx.execute(
+                    "UPDATE jobs SET expected=?2 WHERE day=?1 AND source='ibkr'
+                    AND actual=0 AND state!='blocked'",
+                    params![date, actual_close - OPEN],
+                )?;
+            }
+            tx.execute(
+                "UPDATE jobs SET state='blocked',cause='calendar',due_ms=NULL
+                WHERE day=?1 AND source='ibkr' AND state NOT IN ('complete','blocked')
+                AND expected+?2!=?3",
+                params![date, OPEN, actual_close],
+            )?;
+            tx.commit()?;
+            return Ok(None);
+        }
         let end = cutoff(day, &self.cfg)?;
         let close_ms = end.utc.timestamp_millis();
         // Don't dispatch a partial request just as the final minute settles.
@@ -283,24 +380,183 @@ impl Store {
     }
 
     fn pause(&self, ms: i64) -> Result<()> {
-        self.db.execute(
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE history_gate SET shared_ms=max(shared_ms,?1) WHERE id=1",
+            [ms + 60_000],
+        )?;
+        tx.execute(
             "UPDATE handoff SET pause_until=max(pause_until,?1) WHERE id=1",
             [ms + 60_000],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // Admission happens after the contract lookup, just before the wire
+    // request. A lease time alone is not a reliable start time.
+    fn admit(
+        &mut self,
+        request: &Request,
+        now: impl FnOnce() -> i64,
+    ) -> Result<Result<i64, MarketError>> {
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let ms = now();
+        let ready = Self::permission(&tx, request, ms)?;
+        if !matches!(ready, Ok(0)) {
+            return Ok(ready);
+        }
+        let mut next_background = 0;
+        if request.attempt.is_some() {
+            next_background = ms
+                + self
+                    .cfg
+                    .ib
+                    .as_ref()
+                    .and_then(|b| b.full_market.as_ref())
+                    .context("history disabled")?
+                    .interval_ms;
+            tx.execute(
+                "UPDATE handoff SET pause_until=max(pause_until,?1) WHERE id=1",
+                [next_background],
+            )?;
+        }
+        tx.execute(
+            "UPDATE history_gate SET shared_ms=?1,background_ms=max(background_ms,?2) WHERE id=1",
+            params![ms + 400, next_background],
+        )?;
+        tx.commit()?;
+        Ok(Ok(0))
+    }
+
+    fn permission(tx: &Connection, request: &Request, ms: i64) -> Result<Result<i64, MarketError>> {
+        if let Some(identity) = &request.identity {
+            if let Some((venue,cause))=tx.query_row(
+                "SELECT venue,cause FROM early_denials WHERE day=?1 AND symbol=?2 AND con_id=?3",
+                params![request.day.to_string(),request.symbol,identity.con_id],
+                |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?
+                && identity.matches(&venue,None) {
+                return Ok(Err(refusal(&cause)));
+            }
+            let row = tx
+                .query_row(
+                    "SELECT venue,con_id,state,cause,tries FROM jobs
+                WHERE day=?1 AND symbol=?2 AND source='ibkr'",
+                    params![request.day.to_string(), request.symbol],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, Option<i32>>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                            r.get::<_, i64>(4)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            if let Some((venue, id, state, cause, tries)) = row
+                && identity.matches(&venue, id)
+            {
+                if state == "blocked" && !matches!(cause.as_deref(), Some("calendar" | "damaged")) {
+                    return Ok(Err(refusal(cause.as_deref().unwrap_or_default())));
+                }
+                if request
+                    .attempt
+                    .is_some_and(|attempt| state != "running" || attempt != tries)
+                {
+                    return Ok(Err(MarketError::Transport));
+                }
+            } else if request.attempt.is_some() {
+                return Ok(Err(MarketError::UnconfirmedContract));
+            }
+        }
+        let (shared, background): (i64, i64) = tx.query_row(
+            "SELECT shared_ms,background_ms FROM history_gate WHERE id=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let next = if request.attempt.is_some() {
+            shared.max(background)
+        } else {
+            shared
+        };
+        Ok(Ok(next.saturating_sub(ms).max(0)))
+    }
+
+    fn deny(
+        &self,
+        day: NaiveDate,
+        symbol: &str,
+        identity: &Identity,
+        error: MarketError,
+    ) -> Result<()> {
+        let Some(cause) = terminal(error) else {
+            return Ok(());
+        };
+        let date = day.to_string();
+        let tx = self.db.unchecked_transaction()?;
+        if day > self.planned {
+            tx.execute(
+                "INSERT OR REPLACE INTO early_denials VALUES(?1,?2,?3,?4,?5)",
+                params![date, symbol, identity.venue, identity.con_id, cause],
+            )?;
+        } else {
+            Self::block(&tx, &date, symbol, identity, cause)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn block(
+        tx: &Connection,
+        date: &str,
+        symbol: &str,
+        identity: &Identity,
+        cause: &str,
+    ) -> Result<()> {
+        let row = tx
+            .query_row(
+                "SELECT venue,con_id FROM jobs WHERE day=?1 AND symbol=?2 AND source='ibkr'
+                AND state NOT IN ('complete','blocked')",
+                params![date, symbol],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i32>>(1)?)),
+            )
+            .optional()?;
+        if let Some((venue, id)) = row
+            && identity.matches(&venue, id)
+        {
+            tx.execute("UPDATE jobs SET state='blocked',cause=?3,due_ms=NULL,con_id=?4 WHERE day=?1 AND symbol=?2",
+                params![date,symbol,cause,identity.con_id])?;
+        }
+        Ok(())
+    }
+
+    fn defer(&self, job: &Job, ms: i64) -> Result<()> {
+        self.db.execute(
+            "UPDATE jobs SET state='waiting',cause='foreground',due_ms=?4,
+            closed_tries=max(0,closed_tries-?5)
+            WHERE day=?1 AND symbol=?2 AND tries=?3 AND state='running'",
+            params![
+                job.day.to_string(),
+                job.symbol,
+                job.attempt,
+                ms + 15_000,
+                job.closed_attempt > 0
+            ],
         )?;
         Ok(())
     }
     fn failure(&self, job: &Job, error: &MarketError, ms: i64) -> Result<()> {
         let (reason, retry) = match error {
-            MarketError::NotEntitled => ("not_entitled", false),
-            MarketError::InvalidRequest | MarketError::ExpiredContract => ("invalid", false),
-            MarketError::UnconfirmedContract => ("contract", false),
             MarketError::Pacing => {
                 self.pause(ms)?;
                 ("pacing", true)
             }
             MarketError::Disconnected => ("disconnected", true),
             MarketError::Timeout => ("timeout", true),
-            _ => ("transport", true),
+            e => terminal(*e).map_or(("transport", true), |reason| (reason, false)),
         };
         let next = if job.closed_attempt == 0 {
             (ms + 300_000).min(job.close_ms)
@@ -311,21 +567,27 @@ impl Store {
             params![job.day.to_string(),job.symbol,job.attempt,if retry{"retry"}else{"blocked"},reason,retry.then_some(next)])?;
         Ok(())
     }
-    fn save(&mut self, page: Page, job: Option<&Job>, received: DateTime<Utc>) -> Result<()> {
+    fn save(
+        &mut self,
+        page: impl std::borrow::Borrow<Page>,
+        job: Option<&Job>,
+        received: DateTime<Utc>,
+    ) -> Result<()> {
         let Page {
             day,
             symbol,
             identity,
             minutes,
-        } = page;
+        } = page.borrow();
+        let day = *day;
         let date = day.to_string();
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let row = tx
             .query_row(
-                "SELECT venue,con_id,expected,tries,state,bars FROM jobs
-            WHERE day=?1 AND symbol=?2 AND source='ibkr' AND state!='complete'",
+                "SELECT venue,con_id,expected,tries,state,bars,updated_ns,actual FROM jobs
+            WHERE day=?1 AND symbol=?2 AND source='ibkr' AND state NOT IN ('complete','blocked')",
                 params![date, symbol],
                 |r| {
                     Ok((
@@ -335,25 +597,50 @@ impl Store {
                         r.get::<_, i64>(3)?,
                         r.get::<_, String>(4)?,
                         r.get::<_, Option<Vec<u8>>>(5)?,
+                        r.get::<_, Option<i64>>(6)?,
+                        r.get::<_, u16>(7)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((venue, id, expected, tries, state, old)) = row else {
+        let Some((venue, id, expected, tries, state, old, updated, actual)) = row else {
             return Ok(());
         };
         if !identity.matches(&venue, id)
+            || session::close(day, &self.cfg) != OPEN + expected
             || job.is_some_and(|j| {
-                j.attempt != tries || state != "running" || j.day != day || j.symbol != symbol
+                j.attempt != tries || state != "running" || j.day != day || j.symbol != *symbol
             })
         {
             return Ok(());
         }
-        let mut merged: Minutes = old
+        let mut merged: Minutes = match old
             .as_deref()
-            .map(serde_json::from_slice)
-            .transpose()?
-            .unwrap_or_default();
+            .map(serde_json::from_slice::<Minutes>)
+            .transpose()
+        {
+            Ok(Some(bars))
+                if bars.len() == usize::from(actual)
+                    && bars
+                        .iter()
+                        .all(|(m, b)| *m > OPEN && *m <= OPEN + expected && b.valid()) =>
+            {
+                bars
+            }
+            Ok(None) if actual == 0 => Minutes::new(),
+            _ => {
+                tx.execute(
+                    "INSERT INTO retired_pages
+                    SELECT day,symbol,expected,actual,updated_ns,con_id,bars,'damaged'
+                    FROM jobs WHERE day=?1 AND symbol=?2",
+                    params![date, symbol],
+                )?;
+                tx.execute("UPDATE jobs SET state='blocked',cause='damaged',due_ms=NULL WHERE day=?1 AND symbol=?2",
+                    params![date,symbol])?;
+                tx.commit()?;
+                return Ok(());
+            }
+        };
         let empty = minutes.is_empty();
         let end = OPEN + expected;
         let cutoff_minute = job.map_or(end, |j| j.clock.settled());
@@ -361,7 +648,20 @@ impl Store {
             minutes.keys().all(|m| *m > OPEN && *m <= cutoff_minute),
             "out-of-session historical bar"
         );
-        merged.extend(minutes);
+        // TRADES is split-adjusted as of the request. A revision or a new
+        // acquisition day cannot be stitched onto an older partial snapshot.
+        let revised = !empty
+            && !merged.is_empty()
+            && (updated.is_none_or(|ns| {
+                Clock::at(DateTime::from_timestamp_nanos(ns), &self.cfg).day
+                    != Clock::at(received, &self.cfg).day
+            }) || minutes
+                .iter()
+                .any(|(m, b)| merged.get(m).is_some_and(|old| old != b)));
+        if revised {
+            merged.clear();
+        }
+        merged.extend(minutes.iter().map(|(&m, &b)| (m, b)));
         let daily = session_bar(&merged, end);
         let received_ms = received.timestamp_millis();
         let mut schedule = job.is_some() || daily.is_some();
@@ -370,7 +670,13 @@ impl Store {
         } else if let Some(j) = job.filter(|j| j.closed_attempt > 0) {
             (
                 "retry",
-                Some(if empty { "empty" } else { "partial" }),
+                Some(if empty {
+                    "empty"
+                } else if revised {
+                    "revision"
+                } else {
+                    "partial"
+                }),
                 Some(retry_at(received_ms, j.closed_attempt)),
             )
         } else if job.is_some() || (state == "waiting" && !empty) {
@@ -398,9 +704,15 @@ impl Store {
                 u16::try_from(merged.len())?,
                 identity.con_id,
                 serde_json::to_vec(&merged)?,
-                received
-                    .timestamp_nanos_opt()
-                    .context("invalid receive time")?,
+                if empty && updated.is_some() {
+                    updated
+                } else {
+                    Some(
+                        received
+                            .timestamp_nanos_opt()
+                            .context("invalid receive time")?,
+                    )
+                },
                 daily.map(|d| serde_json::to_string(&d)).transpose()?,
                 status,
                 cause,
@@ -426,21 +738,119 @@ fn retry_at(ms: i64, tries: i64) -> i64 {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct Request {
+    pub day: NaiveDate,
+    pub symbol: String,
+    pub identity: Option<Identity>,
+    pub attempt: Option<i64>,
+}
+impl Job {
+    pub fn request(&self, identity: Identity) -> Request {
+        Request {
+            day: self.day,
+            symbol: self.symbol.clone(),
+            identity: Some(identity),
+            attempt: Some(self.attempt),
+        }
+    }
+}
+
 pub(super) enum Command {
     Poll,
+    Started(i64),
+    Admit(Request, oneshot::Sender<Result<i64, MarketError>>),
+    Denied(NaiveDate, String, Identity, MarketError),
+    Defer(Job),
     Reserve(oneshot::Sender<Option<Job>>),
-    Observed(Page),
-    Finish(Job, Result<Page, MarketError>),
+    Observed(Page, DateTime<Utc>),
+    Finish(Job, Result<Page, MarketError>, DateTime<Utc>),
     Paced,
+}
+
+struct PendingDenial {
+    day: NaiveDate,
+    symbol: String,
+    venue: String,
+    con_id: Option<i32>,
+    attempt: i64,
+    error: MarketError,
 }
 
 #[derive(Clone)]
 pub(super) struct Queue {
     pub tx: mpsc::Sender<Command>,
+    reader: Arc<std::sync::Mutex<Connection>>,
+    denials: Arc<Mutex<Vec<PendingDenial>>>,
+    pacing: Arc<AtomicBool>,
     due: watch::Receiver<Option<i64>>,
 }
 
 impl Queue {
+    // Reserve half the mailbox for replies, denials and a pacing notice.
+    // The optional disk writer must not block streaming subscriptions.
+    pub fn offer(&self, cmd: Command) -> bool {
+        self.tx.capacity() > 32 && self.tx.try_send(cmd).is_ok()
+    }
+    pub fn can_dispatch(&self) -> bool {
+        // A closed optional writer cannot accept work. Live history can
+        // still consult the read-only permission ledger independently.
+        self.tx.is_closed() || self.tx.capacity() > 8
+    }
+    pub async fn paced(&self) {
+        if !self.pacing.swap(true, Ordering::AcqRel) {
+            let _ = self.tx.send(Command::Paced).await;
+        }
+    }
+
+    /// Publish a denial before the writer can block. Keep this small set
+    /// through reconnects until the transaction is visible to WAL readers.
+    pub async fn finish(&self, job: Job, result: Result<Page, MarketError>) {
+        if let Err(error) = &result
+            && terminal(*error).is_some()
+        {
+            self.denials
+                .lock()
+                .expect("denial queue")
+                .push(PendingDenial {
+                    day: job.day,
+                    symbol: job.symbol.clone(),
+                    venue: job.venue.clone(),
+                    con_id: job.con_id,
+                    attempt: job.attempt,
+                    error: *error,
+                });
+        }
+        let _ = self.tx.send(Command::Finish(job, result, Utc::now())).await;
+    }
+    /// A separate read-only WAL connection prevents the optional writer or
+    /// a lengthy roster transaction from occupying live request slots.
+    pub async fn foreground(&self, request: Request) -> Result<i64, MarketError> {
+        if let Some(identity) = &request.identity
+            && let Some(denied) = self
+                .denials
+                .lock()
+                .map_err(|_| MarketError::Transport)?
+                .iter()
+                .find(|d| {
+                    d.day == request.day
+                        && d.symbol == request.symbol
+                        && identity.matches(&d.venue, d.con_id)
+                })
+        {
+            return Err(denied.error);
+        }
+        let reader = self.reader.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut db = reader.lock().map_err(|_| MarketError::Transport)?;
+            let tx = db.transaction().map_err(|_| MarketError::Transport)?;
+            Store::permission(&tx, &request, Utc::now().timestamp_millis())
+                .map_err(|_| MarketError::Transport)?
+        })
+        .await
+        .map_err(|_| MarketError::Transport)?
+    }
+
     pub fn ready(&self, within: i64) -> bool {
         !self.tx.is_closed()
             && self
@@ -448,29 +858,82 @@ impl Queue {
                 .borrow()
                 .is_some_and(|at| at <= Utc::now().timestamp_millis() + within)
     }
-    pub fn start(mut store: Store) -> (Self, tokio::task::JoinHandle<Result<()>>) {
+    pub fn start(
+        mut store: Store,
+        stop: watch::Receiver<bool>,
+    ) -> (Self, tokio::task::JoinHandle<Result<()>>) {
         let (tx, mut rx) = mpsc::channel(64);
         let (ready, rx_ready) = watch::channel(None);
+        let reader = store.reader.clone();
+        let denials = Arc::new(Mutex::new(Vec::<PendingDenial>::new()));
+        let pending = denials.clone();
+        let pacing = Arc::new(AtomicBool::new(false));
+        let paced = pacing.clone();
         let task = tokio::task::spawn_blocking(move || {
             while let Some(cmd) = rx.blocking_recv() {
                 let now = Clock::at(Utc::now(), &store.cfg);
                 match cmd {
-                    Command::Poll => store.plan(now)?,
-                    Command::Reserve(reply) => {
-                        let _ = reply.send(store.reserve(now)?);
+                    Command::Poll => super::retry_busy(&stop, || store.plan(now))?,
+                    Command::Started(at) => super::retry_busy(&stop, || {
+                        store.db.execute(
+                            "UPDATE history_gate SET shared_ms=max(shared_ms,?1) WHERE id=1",
+                            [at + 400],
+                        )?;
+                        Ok(())
+                    })?,
+                    Command::Admit(request, reply) => {
+                        let _ = reply.send(super::retry_busy(&stop, || {
+                            store.admit(&request, || Utc::now().timestamp_millis())
+                        })?);
                     }
-                    Command::Observed(page) => store.save(page, None, now.utc)?,
-                    Command::Finish(job, result) => match result {
-                        Ok(page) => store.save(page, Some(&job), now.utc)?,
-                        Err(e) => store.failure(&job, &e, now.utc.timestamp_millis())?,
+                    Command::Denied(day, symbol, identity, error) => {
+                        super::retry_busy(&stop, || store.deny(day, &symbol, &identity, error))?
+                    }
+                    Command::Defer(job) => {
+                        super::retry_busy(&stop, || store.defer(&job, now.utc.timestamp_millis()))?
+                    }
+                    Command::Reserve(reply) => {
+                        let _ = reply.send(super::retry_busy(&stop, || {
+                            store.reserve(Clock::at(Utc::now(), &store.cfg))
+                        })?);
+                    }
+                    Command::Observed(page, received) => {
+                        super::retry_busy(&stop, || store.save(&page, None, received))?
+                    }
+                    Command::Finish(job, result, received) => match result {
+                        Ok(page) => {
+                            super::retry_busy(&stop, || store.save(&page, Some(&job), received))?
+                        }
+                        Err(e) => {
+                            super::retry_busy(&stop, || {
+                                store.failure(&job, &e, now.utc.timestamp_millis())
+                            })?;
+                            pending.lock().expect("denial queue").retain(|d| {
+                                d.day != job.day
+                                    || d.symbol != job.symbol
+                                    || d.attempt != job.attempt
+                            });
+                        }
                     },
-                    Command::Paced => store.pause(now.utc.timestamp_millis())?,
+                    Command::Paced => {
+                        paced.store(false, Ordering::Release);
+                        super::retry_busy(&stop, || store.pause(Utc::now().timestamp_millis()))?
+                    }
                 }
-                ready.send_replace(store.due()?);
+                ready.send_replace(super::retry_busy(&stop, || store.due())?);
             }
             Ok(())
         });
-        (Self { tx, due: rx_ready }, task)
+        (
+            Self {
+                tx,
+                due: rx_ready,
+                reader,
+                denials,
+                pacing,
+            },
+            task,
+        )
     }
 }
 

@@ -2,7 +2,7 @@
 
 from contextlib import contextmanager
 import csv
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 import hashlib
 import io
 import os
@@ -112,6 +112,18 @@ def _official(path: Path, nasdaq: bool, stats: dict):
                 raise ValueError("malformed symbol directory")
             symbol = row[key].strip()
             if symbol.startswith("File Creation Time"):
+                match = re.fullmatch(
+                    r"File Creation Time:\s*([0-9]{8})\s*([0-9]{2}):?([0-9]{2})", symbol
+                )
+                if not match:
+                    raise ValueError("invalid symbol directory timestamp")
+                created = (
+                    datetime.strptime("".join(match.groups()), "%m%d%Y%H%M")
+                    .date()
+                    .isoformat()
+                )
+                if stats.setdefault("directory_day", created) != created:
+                    raise ValueError("mismatched symbol directory dates")
                 footer = True
                 continue
             if row["Test Issue"] not in ("Y", "N") or row["ETF"] not in ("Y", "N"):
@@ -121,7 +133,10 @@ def _official(path: Path, nasdaq: bool, stats: dict):
             name = row["Security Name"]
             if row["Test Issue"] == "Y":
                 stats["test_issues"] += 1
-            elif not etf and (EXCLUDED.search(name) or not EQUITY.search(name)):
+            elif (
+                etf
+                and re.search(r"\b(?:ETNs?|exchange[- ]traded notes?)\b", name, re.I)
+            ) or (not etf and (EXCLUDED.search(name) or not EQUITY.search(name))):
                 stats["other_or_unclassified"] += 1
             elif venue is None or not SYMBOL.fullmatch(symbol):
                 stats["unsupported"] += 1

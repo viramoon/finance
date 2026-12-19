@@ -12,9 +12,15 @@ import sys
 from threading import Event
 
 from ..data_layer.history_archive import History
-from ..data_layer.ingest_archive import publish
+from ..data_layer.ingest_archive import SeedValidationRequired, publish
 from ..data_layer.ingest_minutes import MINUTES, NY, initialize, ledger, radar_root
-from ..data_layer.ingest_snapshots import RequestError, archive_daily, latest, snapshot
+from ..data_layer.ingest_snapshots import (
+    DirectoryError,
+    RequestError,
+    archive_daily,
+    latest,
+    snapshot,
+)
 from ..data_layer.ingest_status import coverage, retry_blocked
 from ..data_layer.ingest_universe import refresh, roster
 
@@ -64,7 +70,9 @@ def parser():
     cmd = commands.add_parser("retry-blocked")
     cmd.add_argument("--day", type=date.fromisoformat, required=True)
     cmd.add_argument(
-        "--reason", choices=("contract", "not_entitled", "invalid"), required=True
+        "--reason",
+        choices=("contract", "not_entitled", "invalid", "calendar", "damaged"),
+        required=True,
     )
     for action in ("status", "archive"):
         cmd = commands.add_parser(action)
@@ -87,14 +95,32 @@ def parser():
     return cli
 
 
+def _contended(exc):
+    return ((getattr(exc, "sqlite_errorcode", None) or 0) & 255) in (
+        sqlite3.SQLITE_BUSY,
+        sqlite3.SQLITE_LOCKED,
+    )
+
+
 def _archive(root: Path, args, stop: Event):
-    history = History(args.config)
+    report = {"partitions": 0, "released": 0, "rows": 0, "errors": 0}
+    try:
+        history = History(args.config)
+    except sqlite3.OperationalError as exc:
+        if not args.follow or not _contended(exc):
+            raise
+        report["errors"] += 1
+        return report
     names = sorted(
         set(args.series),
         key=lambda n: (history.series[n].channel == "option.trade_quote", n),
     )
-    minutes = any(history.series[n].channel == "option.1m" for n in names)
-    report = {"partitions": 0, "released": 0, "rows": 0, "errors": 0}
+    minutes = [n for n in names if history.series[n].channel == "option.1m"]
+    destinations = {
+        (s.source, s.product, s.channel) for s in (history.series[n] for n in names)
+    }
+    if len(destinations) != len(names):
+        raise ValueError("select one version per staging source and channel")
     for name in names:
         channel = history.series[name].channel
         try:
@@ -119,12 +145,18 @@ def _archive(root: Path, args, stop: Event):
                     start=args.start,
                     end=args.end,
                     release=args.release and channel != "option.1m",
-                    require_minutes=minutes,
+                    require_minutes=minutes[0] if minutes else False,
                 )
-        except FileNotFoundError:
+        except sqlite3.OperationalError as exc:
+            if not args.follow or not _contended(exc):
+                raise
+            report["errors"] += 1
+            continue
+        except (FileNotFoundError, SeedValidationRequired):
             if not args.follow:
                 raise
-            # The live recorder or daily worker may not have started yet.
+            # A legacy seed awaiting review or a recorder that has not
+            # started yet must not interrupt independent sources.
             report["errors"] += 1
             continue
         for k in report:
@@ -189,13 +221,22 @@ def run(args):
                     }
                     delay = (
                         600
-                        if report["errors"]
+                        if report["cooldown"]
                         else 1
                         if report["due"] or (args.follow and latest(root) > day)
                         else 60
                     )
-                except (OSError, http.client.HTTPException, RequestError) as exc:
-                    if not args.follow:
+                except (
+                    OSError,
+                    http.client.HTTPException,
+                    DirectoryError,
+                    RequestError,
+                    sqlite3.OperationalError,
+                ) as exc:
+                    if not args.follow or (
+                        isinstance(exc, sqlite3.OperationalError)
+                        and not _contended(exc)
+                    ):
                         raise
                     report = {"errors": 1, "type": type(exc).__name__}
                     delay = 600

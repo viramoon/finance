@@ -63,3 +63,9 @@ finance 将账户核验规则按模式应用于每次物理连接。paper 默认
 [issue 158](https://github.com/viramoon/finance/issues/158) 在私有会话请求清单仅新增 `RequestScannerParameters`、`RequestScannerSubscription`、`CancelScannerSubscription`。继续使用原有账户核验、只读配置、脱敏与断线策略。扫描由同一已验证会话管理。每个请求的排名只用于发现股票，独立确认合约后才使用行情额度。[雷达配置与口径](../integrations/market-radar.md#ibkr-市场扫描)
 
 在项目已有的本地 SDK 补丁中扩展内存回放。运行 `cargo test --locked -p finance-ib --lib radar` 验证私有清单、参数请求、不同请求编号的整批响应、拒权、普通通知、空批和取消写入。扫描前后检查交易报文仍被阻止。不保存实际会话参数目录或市场报文。
+
+## 全市场分钟补录的有限历史请求
+
+股票和 ETF 的 `TRADES` 分钟页需要区分缺成交量、显式零及分数成交量。项目内的 SDK 补丁提供 `trade_minute_snapshot`，沿用历史请求编码器、只读发送边界和既有分发器，固定常规交易时段、一天、每分钟一次的粒度。直接保留协议的十进制成交量原文。OHLC 由上游协议以双精度数传入，在 SDK 边界转成可往返的十进制文本，应用层只用精确类型。无法从协议恢复上游转换之前的额外位数。
+
+完整页需要收到同一请求的结束标记，订阅丢失消息、缺量和无效数值都不构成完整的股票分钟线。超时按原请求编号显式取消，取消失败时关闭会话。升级 SDK 前用 `cargo test --locked -p finance-ib --lib radar_timeout_cancels_wire_id_and_rejects_missing_decimal_volume` 核对取消编号、缺量拒绝和分数精度，再运行只读边界检查。操作与恢复见[分钟补录说明](../integrations/market-ingest.md)。
