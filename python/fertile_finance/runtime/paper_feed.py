@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo
 from ..core.market_protocol import Event
 from ..domain.strategy_evaluation import SmaCrossoverPlan, _unique_object
 from . import diagnostics
+from .strategy_library import LibraryError, checked_file
 from .execution_checks import Halt, require
 from .trial import minute_catalog
 
@@ -327,7 +328,12 @@ def main():
             and os.environ.get("FERTILE_MARKET_SOURCE") == "ib",
             "invalid_data_root",
         )
-        plan = SmaCrossoverPlan.from_json(json.dumps(document(args.plan)))
+        raw = document(args.plan)
+        if raw.get("kind") == "PaperStrategy":
+            plan = checked_file(args.plan)
+            require(plan.spec["asset"] == args.asset, "invalid_plan")
+        else:
+            plan = SmaCrossoverPlan.from_json(json.dumps(raw))
         reader = import_module(
             "nautilus_trader.persistence.catalog.parquet"
         ).ParquetDataCatalog
@@ -343,7 +349,7 @@ def main():
             nyse(),
         )
         return 0
-    except Halt as exc:
+    except (Halt, LibraryError) as exc:
         diagnostics.log("feed", str(exc))
         print(str(exc), file=sys.stderr)
     except Exception:

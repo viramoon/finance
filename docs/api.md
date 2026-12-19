@@ -380,3 +380,16 @@ GET /api/v1/backtests/by-key 使用提交时的同一 `Idempotency-Key` 请求�
 | `/api/v1/market/radar/reconciliation` | `start` 到 `end` 含首尾，最多 62 个自然日。按日倒序，只返回已有报告，保留六组对比的原始分母。检查整日缺失请使用 CLI audit |
 
 日报中的 `stream_open`、`stream_invalid` 来自上次实收同步，分别表示连接尚未闭合和全市场无效消息数。后者和本根的 `rejected` 分开计数。无可核验连接时保留空值。配对中 `matched / other` 与 `matched / base` 可验证两个方向的覆盖率，无分母时保留空值。
+
+## 私有分钟策略接口
+
+[PaperStrategy v1](paper-strategies.md) 的 API 仅供受保护的管理网关调用。所有响应禁止缓存。登记只改变本机库，云盘同步由单独的受限进程完成，接口不提供启用、审批或下单操作。
+
+| 路径 | 用途 |
+| --- | --- |
+| `POST /api/v1/paper-strategies/validate` | 输入 `StrategyDocument`，`format` 为 `yaml` 或 `json`，`content` 为最多 32 KiB 的正文。返回 `strategy` 摘要与 `canonical` 字符串，无写入 |
+| `POST /api/v1/paper-strategies` | 同样的请求，保存不可变版本并返回 `PaperStrategyVersion`。超时先按 ID 和版本查询并比对 `content_sha256` |
+| `GET /api/v1/paper-strategies` | `items` 返回本机全部版本摘要。`verified_at_ms` 为该内容上次成功读回时间，未核验为 `null` |
+| `GET /api/v1/paper-strategies/{id}/versions/{version}` | 取回摘要与规范正文。找不到返回 404 |
+
+同版本异内容或库已满返回 409，输入错误返回 422。目录、权限或对象完整性异常返回 500 并停止读写。金额与阈值以十进制字符串传输。请勿在请求日志中记录正文。

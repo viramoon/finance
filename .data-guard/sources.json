@@ -325,6 +325,12 @@
       "seed": "fixed",
       "source": "手写的设置范围、交易时钟、期权根别名和本地账本逻辑。没有导入数据。用 sh scripts/export-option-history-review-sources.sh 导出审查源码。"
     },
+    "tests/test_minute_replay.py": {
+      "sha256": "8d4588740651ba118ae2b2629c6615ecf816e5c39ebd7aecd846a5466090a216",
+      "generator": "scripts/export-execution-review-source.sh",
+      "seed": "fixed",
+      "source": "使用固定的虚构标的、测试日历时间、整数价格和成交量调用分钟编码器，输入临时目录重放，账户和委托全部由替身构造。用 sh scripts/export-execution-review-source.sh 导出测试与合成策略生成函数。"
+    },
     "tests/test_ingest_recovery.py": {
       "sha256": "7eb671ddfed5b3ebb01563a799e85bdec6f5e63d70b98f37ea40e3c3f332d49c",
       "generator": "scripts/export-ingest-review-sources.sh",

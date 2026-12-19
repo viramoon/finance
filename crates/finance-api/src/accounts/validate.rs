@@ -172,7 +172,14 @@ pub(super) fn event(e: &AccountEvent) -> bool {
         && e.status.as_deref().is_none_or(|s| {
             matches!(
                 s,
-                "pending" | "not_sent" | "Filled" | "Cancelled" | "ApiCancelled"
+                "pending"
+                    | "not_sent"
+                    | "Filled"
+                    | "Cancelled"
+                    | "ApiCancelled"
+                    | "session_buy_count"
+                    | "session_buy_budget"
+                    | "position_value_limit"
             )
         })
         && e.check.as_deref().is_none_or(code)

@@ -1,5 +1,7 @@
 # finance
 
+[分钟 Paper 策略库](docs/paper-strategies.md)支持私有配置同步、规则投票、分层限额和按追踪号排障。
+
 fertile 的主项目与 submodule，基于 NautilusTrader 的交易与数据系统。负责策略、做市商数据 adapter、配置、trader / collector / projector / backtest / api 入口、运维和研究；以源码 submodule 引入上游，不自研交易核心。
 
 本仓库按 [issue #1 方案 v2](https://github.com/viramoon/finance/issues/1#issuecomment-6834604073) 初始化。当前提供 [Nautilus 源码构建](docs/build.md)、上游离线回测批任务、[配置策略回测](docs/backtest-jobs.md#配置策略作业)、[行情与回测 HTTP API](docs/api.md) 及 [只读实时决策](docs/decision-process.md)。可选用独立的[内部模拟与 IBKR Paper 执行入口](docs/target-execution.md)。开发从 [AGENTS.md](AGENTS.md) 开始。
