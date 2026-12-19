@@ -29,6 +29,7 @@ from .store import (
     DAY,
     MS,
     VARIANTS,
+    check_managed_grants,
     following,
     midnight,
     root_name,
@@ -311,6 +312,7 @@ def attempt(db, cfg, terminal, job, today):
                 )
             if job[1] != "*":
                 dirty(db, job[0], job[1])
+            check_managed_grants()
         return "ok"
     except InterruptedError:
         raise
@@ -323,6 +325,7 @@ def attempt(db, cfg, terminal, job, today):
         csv.Error,
         sqlite3.IntegrityError,
     ) as err:
+        check_managed_grants()
         code = err.status if isinstance(err, RequestError) else None
         reason = (
             "denied"

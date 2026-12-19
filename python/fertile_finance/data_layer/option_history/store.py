@@ -17,10 +17,11 @@ import stat
 
 from ...core.market_protocol import DecimalText
 from ..history_partitions import TOKEN, canonical, document, sessions
-from ..history_storage import external, private
+from ..history_storage import directory, external, file_version, private
 from ..ingest_minutes import OPTIONS, ledger, session_for
 
 NAME = "options-v1.sqlite"
+LEASE = "options-writer"
 SCHEMA = Path(__file__).resolve().parents[4] / "sql/option-research.sql"
 ROOT = re.compile(r"(?!DU[0-9]+$)(?!U[0-9]+$)(?!.*\.\.)[A-Z][A-Z0-9.\-]{0,23}")
 MORNING = {"SPX", "VIX", "VIXW", "NDX", "RUT"}
@@ -58,6 +59,25 @@ def integer(value, lower, upper):
     return value
 
 
+def check_managed_grants():
+    """Check only controller-supplied file identities. Never read broker credentials."""
+    version = os.environ.get("FINANCE_OPTION_CONFIG_VERSION")
+    radar = os.environ.get("FINANCE_OPTION_RADAR_VERSION")
+    if version is None and radar is None:
+        return
+    try:
+        base = Path(os.environ["FERTILE_ROOT"]) / "secrets"
+        if (
+            base.resolve() == base
+            and file_version((base / "option-history.json").lstat()) == version
+            and file_version((base / "market-radar.yaml").lstat()) == radar
+        ):
+            return
+    except (OSError, KeyError):
+        pass
+    raise RuntimeError("option configuration changed. Rebuild the service plan")
+
+
 @dataclass(frozen=True)
 class Settings:
     license: str
@@ -82,7 +102,13 @@ class Settings:
 
     @classmethod
     def load(cls, path: Path):
-        obj = document(private(path))
+        check_managed_grants()
+        obj = document(
+            private(
+                path, expected_version=os.environ.get("FINANCE_OPTION_CONFIG_VERSION")
+            )
+        )
+        check_managed_grants()
         for flag in ("record_local", "derive_non_display", "display_live"):
             if obj.pop(flag, None) is not True:
                 raise ValueError("local option license required")
@@ -217,6 +243,53 @@ def verify_tape(tape, cfg):
         raise ValueError("tape grant mismatch")
 
 
+def check_writer(base):
+    """Validate the lock without acquiring it during a rolling preflight."""
+    if not os.access(base, os.R_OK | os.W_OK | os.X_OK):
+        raise ValueError("unwritable option directory")
+    if os.path.lexists(base / LEASE):
+        info = (base / LEASE).lstat()
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) != 0o700
+        ):
+            raise ValueError("unsafe option writer directory")
+    for name in ("options-writer.lock", NAME):
+        try:
+            info = (base / name).lstat()
+        except FileNotFoundError:
+            continue
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) != 0o600
+        ):
+            raise ValueError("unsafe option writer file")
+
+
+def study_present(base):
+    """Match the API reader's checks, including sidecars left by an unclean stop."""
+    path = external(base / NAME)
+    exists = False
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        try:
+            info = path.with_name(NAME + suffix).lstat()
+        except FileNotFoundError:
+            continue
+        if (
+            (suffix and not exists)
+            or not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o077
+        ):
+            raise ValueError("unsafe options database")
+        exists = True
+    return exists
+
+
 @contextmanager
 def research(base: Path, cfg: Settings, *, write: bool):
     """Serialize writers with a crash-released lock, never lock the live tape."""
@@ -224,10 +297,17 @@ def research(base: Path, cfg: Settings, *, write: bool):
     if (base / OPTIONS).exists():
         with ledger(base, OPTIONS) as tape:
             verify_tape(tape, cfg)
-    lock = None
+    lock = lease = None
     try:
         if write:
             require_space(base, cfg)
+            check_writer(base)
+            # The radar owner exclusively locks the parent. A separate private
+            # directory keeps the lease valid even if the lock file is rotated.
+            lease = os.open(
+                directory(base / LEASE), os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            )
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
             lock = os.open(
                 external(base / "options-writer.lock"),
                 os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_RDWR | os.O_NONBLOCK,
@@ -242,16 +322,10 @@ def research(base: Path, cfg: Settings, *, write: bool):
             ):
                 raise ValueError("unsafe writer lock")
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if not path.exists():
+            if not study_present(base):
                 path.touch(mode=0o600, exist_ok=False)
-        info = path.lstat()
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_nlink != 1
-            or info.st_uid != os.getuid()
-            or info.st_mode & 0o077
-        ):
-            raise ValueError("unsafe options database")
+        if not study_present(base):
+            raise ValueError("missing options database")
         mode = "rw" if write else "ro"
         with closing(
             sqlite3.connect(f"{path.as_uri()}?mode={mode}", uri=True, timeout=5)
@@ -281,3 +355,5 @@ def research(base: Path, cfg: Settings, *, write: bool):
     finally:
         if lock is not None:
             os.close(lock)
+        if lease is not None:
+            os.close(lease)

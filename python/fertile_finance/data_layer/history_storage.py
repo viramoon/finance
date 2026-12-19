@@ -21,7 +21,22 @@ def external(path: Path) -> Path:
     return path
 
 
-def private(path: Path) -> bytes:
+def file_version(info: os.stat_result) -> str:
+    return ":".join(
+        map(
+            str,
+            (
+                info.st_dev,
+                info.st_ino,
+                info.st_size,
+                info.st_mtime_ns,
+                info.st_ctime_ns,
+            ),
+        )
+    )
+
+
+def private(path: Path, *, expected_version: str | None = None) -> bytes:
     external(path)
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
@@ -34,8 +49,16 @@ def private(path: Path) -> bytes:
             or info.st_size > 1_048_576
         ):
             raise ValueError("history configuration must be private and bounded")
+        if expected_version is not None and file_version(info) != expected_version:
+            raise ValueError("history configuration changed before read")
         raw = stream.read(1_048_577)
-        if len(raw) != info.st_size:
+        if len(raw) != info.st_size or (
+            expected_version is not None
+            and (
+                file_version(os.fstat(fd)) != expected_version
+                or file_version(path.lstat()) != expected_version
+            )
+        ):
             raise ValueError("history configuration changed during read")
         return raw
 

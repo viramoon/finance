@@ -13,7 +13,13 @@ from .analysis import merge_audit
 from .collect import SECOND, attempt, next_job, plan, read_live
 from .project import publish
 from .terminal import Terminal
-from .store import require_space, selected_scope, StorageLow
+from .store import (
+    check_managed_grants,
+    require_space,
+    selected_scope,
+    StorageLow,
+    study_present,
+)
 
 
 def heartbeat(db, cfg, now):
@@ -119,6 +125,9 @@ def drain(db, cfg, base, stop, *, limit, follow, emit):
         try:
             require_space(base, cfg)
             if follow and monotonic_ns() >= next_heartbeat:
+                check_managed_grants()
+                if not study_present(base):
+                    raise RuntimeError("missing options database")
                 heartbeat(db, cfg, now)
                 next_heartbeat = monotonic_ns() + 30 * SECOND
             today = datetime.fromtimestamp(now // SECOND, NY).date()
@@ -158,6 +167,8 @@ def drain(db, cfg, base, stop, *, limit, follow, emit):
             try:
                 outcome = attempt(db, cfg, terminal, job, today)
             except InterruptedError:
+                if not stop.is_set():
+                    raise
                 break
             turn += 1
             if outcome not in ("ok", "split"):
@@ -175,4 +186,6 @@ def drain(db, cfg, base, stop, *, limit, follow, emit):
             stop.wait(60)
     while not stop.is_set() and publish(db, cfg):
         pass
+    if not follow and stop.is_set():
+        failures["interrupted"] += 1
     return dict(attempted=turn, live_added=updates, failures=dict(failures))

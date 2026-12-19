@@ -9,7 +9,7 @@ from time import monotonic_ns, time_ns
 from urllib.parse import urlencode
 
 from ..ingest_snapshots import RequestError
-from .store import VARIANTS, require_space
+from .store import VARIANTS, check_managed_grants, require_space
 
 MAX_BYTES = 512 * 1024**2
 MAX_LINE = 16384
@@ -108,6 +108,7 @@ class Terminal:
         wait = self.next - monotonic_ns()
         if self.stop.is_set() or (wait > 0 and self.stop.wait(wait / 10**9)):
             raise InterruptedError
+        check_managed_grants()
         self.next = monotonic_ns() + self.cfg.interval_ms * 10**6
         # Finish download before opening any SQLite write transaction. A
         # private anonymous temporary file bounds Python memory even on SPX.
@@ -126,6 +127,7 @@ class Terminal:
                 )
                 with conn.getresponse() as response:
                     if response.status == 472:
+                        check_managed_grants()
                         yield (), time_ns()
                         return
                     if response.status != 200:
@@ -148,6 +150,7 @@ class Terminal:
                     if expected is not None and int(expected) != size:
                         raise ValueError("truncated CSV")
             acquired = time_ns()
+            check_managed_grants()
             temp.seek(0)
 
             def lines():
@@ -168,5 +171,6 @@ class Terminal:
                     if None in row or None in row.values():
                         raise ValueError("incomplete CSV record")
                     yield row
+                check_managed_grants()
 
             yield records(), acquired

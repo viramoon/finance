@@ -721,6 +721,174 @@ class Case(unittest.TestCase):
             [("retry", STAMP + 1, 7)] * 4 + [("waiting", STAMP + 1, 7)] * 3,
         )
 
+    def test_managed_files_are_pinned_on_each_open_and_before_terminal_requests(self):
+        import os
+        from unittest.mock import patch
+        from fertile_finance.data_layer.history_storage import file_version, private
+        from fertile_finance.data_layer.option_history.terminal import Terminal
+
+        folder = self.home / "secrets"
+        folder.mkdir()
+        config = folder / "option-history.json"
+        radar = folder / "market-radar.yaml"
+        for path in (config, radar):
+            path.touch(mode=0o600)
+        config.write_text(
+            json.dumps(
+                dict(
+                    license="synthetic",
+                    focus=[SYN],
+                    display_live=True,
+                    derive_non_display=True,
+                    record_local=True,
+                )
+            )
+        )
+        with patch.dict(
+            os.environ,
+            {
+                "FERTILE_ROOT": str(self.home),
+                "FINANCE_OPTION_CONFIG_VERSION": file_version(config.lstat()),
+                "FINANCE_OPTION_RADAR_VERSION": file_version(radar.lstat()),
+            },
+        ):
+            cfg = Settings.load(config)
+            self.assertEqual(cfg.license, "synthetic")
+            with self.assertRaises(ValueError):
+                private(config, expected_version="mismatch")
+            updated = folder / "replaced"
+            updated.touch(mode=0o600)
+            updated.write_bytes(config.read_bytes())
+            updated.replace(config)
+            with self.assertRaises(RuntimeError):
+                Settings.load(config)
+            os.environ["FINANCE_OPTION_CONFIG_VERSION"] = file_version(config.lstat())
+            self.assertEqual(Settings.load(config), cfg)
+            radar.write_text("changed")
+            with self.assertRaises(RuntimeError):
+                Settings.load(config)
+            with (
+                patch("http.client.HTTPConnection") as http,
+                self.assertRaises(RuntimeError),
+                Terminal(self.base, cfg, Event()).rows("unreachable", {}),
+            ):
+                self.fail("request must stop at the changed grant")
+            http.assert_not_called()
+
+    def test_study_rejects_insecure_or_orphaned_sqlite_sidecars_and_lock(self):
+        from fertile_finance.data_layer.option_history.store import (
+            NAME,
+            study_present,
+            check_writer,
+        )
+
+        for suffix in ["-wal", "-shm", "-journal"]:
+            with self.subTest(suffix=suffix):
+                path = self.base / (NAME + suffix)
+                if not path.exists():
+                    path.touch(mode=0o600)
+                path.chmod(0o644)
+                with (
+                    self.assertRaises(ValueError),
+                    research(self.base, self.cfg, write=False),
+                ):
+                    self.fail("unsafe read")
+                path.chmod(0o600)
+                self.assertTrue(study_present(self.base))
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            (base / (NAME + "-wal")).touch(mode=0o600)
+            with self.assertRaises(ValueError), research(base, self.cfg, write=True):
+                self.fail("orphaned WAL must not be reused")
+            self.assertFalse((base / NAME).exists())
+            (base / "options-writer.lock").chmod(0o644)
+            with self.assertRaises(ValueError):
+                check_writer(base)
+
+    def test_lock_rotation_never_allows_a_second_writer(self):
+        import fcntl
+        import os
+
+        lock = self.base / "options-writer.lock"
+        lock.rename(self.base / "rotated")
+        with (
+            self.assertRaises(BlockingIOError),
+            research(self.base, self.cfg, write=True),
+        ):
+            self.fail("unexpected second writer")
+        # The independent Rust recorder still owns the parent directory.
+        fd = os.open(self.base, os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with research(self.base, self.cfg, write=False) as reader:
+                self.assertEqual(
+                    reader.execute("SELECT version FROM option_owner").fetchone()[0], 1
+                )
+        finally:
+            os.close(fd)
+
+    def test_interrupted_slice_or_changed_grant_cannot_commit(self):
+        from contextlib import nullcontext
+        from unittest.mock import patch
+        from fertile_finance.runtime import options
+        from fertile_finance.data_layer.option_history import runner, collect
+
+        stop = Event()
+        cfg = replace(self.cfg, daily_greeks=False)
+        plan(self.db, cfg, D0, D0, STAMP, daily_only=True)
+        job = next_job(self.db, STAMP, 0)
+        base = self.base
+
+        class Source:
+            def __init__(self):
+                self.base = base
+
+            @contextmanager
+            def rows(self, *_):
+                def items():
+                    yield oi(25)
+                    if interrupt:
+                        stop.set()
+                        raise InterruptedError
+
+                yield items(), STAMP
+
+        interrupt = False
+        with (
+            patch.object(collect, "check_managed_grants", side_effect=RuntimeError),
+            self.assertRaises(RuntimeError),
+        ):
+            attempt(self.db, cfg, Source(), job, D0)
+        interrupt = True
+        cli = options.parser().parse_args(
+            [
+                "--data-root",
+                str(self.home),
+                "--config",
+                "unused",
+                "sync",
+                "--limit",
+                "1",
+            ]
+        )
+        with (
+            patch.object(options.Settings, "load", return_value=cfg),
+            patch.object(options, "research", return_value=nullcontext(self.db)),
+            patch.object(runner, "Terminal", return_value=Source()),
+            patch.object(options, "emit") as emit,
+        ):
+            self.assertEqual(options.run(cli, stop), 2)
+            self.assertEqual(emit.call_args.args[0]["failures"], {"interrupted": 1})
+        self.assertEqual(
+            self.db.execute("SELECT state,rows FROM work").fetchone()[:], ("waiting", 0)
+        )
+        self.assertEqual(
+            self.db.execute(
+                "SELECT count(*) FROM contracts WHERE oi IS NOT NULL"
+            ).fetchone()[0],
+            0,
+        )
+
     def test_resume_scope_and_add_market_greeks(self):
         from fertile_finance.data_layer.option_history.store import apply_scope
 

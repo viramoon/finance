@@ -115,7 +115,9 @@ def run(args, stop):
                 emit(stats)
                 # A requested service stop is successful even after a resolved
                 # retry. Historical failures remain in the emitted counters.
-                if stats["failures"] and not (args.follow and stop.is_set()):
+                if (not args.follow and stop.is_set()) or (
+                    stats["failures"] and not (args.follow and stop.is_set())
+                ):
                     return 2
             case "project":
                 seen = 0
@@ -189,7 +191,7 @@ def main():
                     if args.action != "sync" or not args.follow:
                         return 2
                     stop.wait(60)
-            return 0
+            return 0 if args.action == "sync" and args.follow else 2
     except (
         ValueError,
         KeyError,
