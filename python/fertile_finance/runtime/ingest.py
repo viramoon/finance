@@ -121,6 +121,9 @@ def _archive(root: Path, args, stop: Event):
     }
     if len(destinations) != len(names):
         raise ValueError("select one version per staging source and channel")
+    # Derived minutes run before prints. A failed or interrupted pass has
+    # no confirmed spare capacity for rebuilding prerequisites this batch.
+    minute_budget = 0
     for name in names:
         channel = history.series[name].channel
         try:
@@ -146,7 +149,10 @@ def _archive(root: Path, args, stop: Event):
                     end=args.end,
                     release=args.release and channel != "option.1m",
                     require_minutes=minutes[0] if minutes else False,
+                    minute_budget=minute_budget,
                 )
+                if channel == "option.1m":
+                    minute_budget = args.limit - detail["partitions"]
         except sqlite3.OperationalError as exc:
             if not args.follow or not _contended(exc):
                 raise

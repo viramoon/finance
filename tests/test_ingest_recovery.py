@@ -768,6 +768,34 @@ class IngestRecoveryTests(unittest.TestCase):
                 list(f.history.read(name, "SYN", DAY, DAY)),
             )
 
+    def test_rebuilding_and_first_publication_share_one_minute_series_limit(self):
+        f = self.f
+        f.tape()
+        with ledger(f.base, OPTIONS, write=True) as db, db:
+            db.execute("""INSERT INTO prints SELECT day,'ZZZ',ms,REPLACE(contract,'SYN','ZZZ'),seq,exchange,condition,received_ns,
+                REPLACE(payload,'SYN','ZZZ') FROM prints WHERE symbol='SYN'""")
+            db.execute("""INSERT INTO tape_series SELECT day,'ZZZ',trades,unpaired,corrections,first_ms,last_ms,NULL,NULL
+                FROM tape_series WHERE symbol='SYN'""")
+        self.assertEqual(
+            publish(f.base, f.history, "options", limit=1)["partitions"], 1
+        )
+        new, _ = self.replacement()
+        first = self.archive("options", "prints")
+        self.assertEqual(first, dict(errors=0, partitions=2, rows=5, released=0))
+        (part,) = new.window("options", "SYN", DAY, DAY)
+        self.assertFalse(new.published(part))
+        with ledger(f.base, OPTIONS) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM prints").fetchone()[0], 6)
+        for _ in range(2):
+            result = self.archive("options", "prints")
+            self.assertEqual((result["errors"], result["released"]), (0, 1))
+            self.assertLessEqual(result["partitions"], 2)
+        with ledger(f.base, OPTIONS) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM prints").fetchone()[0], 0)
+        for root in ("SYN", "ZZZ"):
+            self.assertEqual(len(list(new.read("options", root, DAY, DAY))), 2)
+            self.assertEqual(len(list(new.read("prints", root, DAY, DAY))), 3)
+
     def test_a_changed_minute_cannot_be_rebuilt_on_empty_storage(self):
         f = self.f
         f.tape()

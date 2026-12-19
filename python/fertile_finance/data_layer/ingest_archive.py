@@ -353,7 +353,7 @@ def batch_keys(db, series: Series, query: str, parameters, name: str, limit: int
     return keys
 
 
-def _minute_dependency(db, history, alias, license_id, instrument, day, row):
+def _minute_dependency(history, alias, license_id, instrument, day, marker):
     names = [
         key
         for key, s in history.series.items()
@@ -364,7 +364,6 @@ def _minute_dependency(db, history, alias, license_id, instrument, day, row):
     if len(names) != 1:
         raise ValueError("ambiguous option minute series")
     (part,) = history.window(names[0], instrument, day, day)
-    marker = row["minute_archive"]
     if not isinstance(marker, str) or not marker.startswith(part.key + ":"):
         raise ValueError("different option minute version")
     try:
@@ -375,13 +374,20 @@ def _minute_dependency(db, history, alias, license_id, instrument, day, row):
         # replica or an unreadable store must still fail the release check.
         if history.published(part, remote_only=True):
             raise
-        frames = _aggregates(db, part.series, instrument, day, row["trades"])
-        restored = history.publish(
-            part, cast(BinaryIO, Lines(frames)), expected_marker=marker
-        )
-        history.verify_copies(part, marker)
-        return restored.rows
-    return 0
+        return part
+    return None
+
+
+def _restore_minutes(history, db, part, row):
+    marker = row["minute_archive"]
+    frames = _aggregates(
+        db, part.series, part.instrument, part.session.day, row["trades"]
+    )
+    restored = history.publish(
+        part, cast(BinaryIO, Lines(frames)), expected_marker=marker
+    )
+    history.verify_copies(part, marker)
+    return restored.rows
 
 
 def publish(
@@ -392,6 +398,7 @@ def publish(
     limit: int = 100,
     release: bool = False,
     require_minutes: bool | str = False,
+    minute_budget: int | None = None,
     stop: Stop | None = None,
     start: date | None = None,
     end: date | None = None,
@@ -402,6 +409,9 @@ def publish(
     trades = series.channel == "option.trade_quote"
     if not 1 <= limit <= 100_000 or (start and end and start > end):
         raise ValueError("invalid archive batch size")
+    remaining = limit if minute_budget is None else minute_budget
+    if not 0 <= remaining <= limit:
+        raise ValueError("invalid option minute recovery budget")
     if bars:
         _check_bars(series)
     elif not (
@@ -525,18 +535,23 @@ def publish(
                     raise ValueError("refusing to release a different archive revision")
                 if trades and can_release and require_minutes:
                     try:
-                        recovered = _minute_dependency(
-                            db,
+                        missing = _minute_dependency(
                             history,
                             require_minutes,
                             license_id,
                             symbol,
                             day,
-                            row,
+                            row["minute_archive"],
                         )
-                        if recovered:
+                        if missing is not None and remaining:
+                            remaining -= 1
+                            recovered = _restore_minutes(history, db, missing, row)
                             status["partitions"] += 1
                             status["rows"] += recovered
+                        elif missing is not None:
+                            # The main minute writer used this batch's budget.
+                            # Keep the verified raw archive and retry release.
+                            can_release = False
                     except (OSError, TypeError, ValueError, KeyError):
                         # The raw backup remains useful even if an associated
                         # derivative has changed version or lost a replica.
