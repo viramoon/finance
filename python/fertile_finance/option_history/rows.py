@@ -215,13 +215,12 @@ def greek(r, day, root, kind, lo, hi, ns):
     gamma = estimate(r["gamma"])
     spot = estimate(r["underlying_price"], MONEY_LIMIT)
     iv = estimate(r["implied_vol"])
+    cutoff = min(ms, close_minute(day) * 60000) if kind == "eod" else ms
     valid = (
         spot is not None
         and Decimal(spot) > 0
         and spot_ms is not None
-        and spot_ms <= ms
-        and (min(ms, close_minute(day) * 60000) if kind == "eod" else ms) - spot_ms
-        <= 90000
+        and 0 <= cutoff - spot_ms <= 90000
     )
     data = dict(
         ms=ms,

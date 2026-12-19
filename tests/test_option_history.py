@@ -180,7 +180,13 @@ class Case(unittest.TestCase):
 
     def test_unreported_vs_zero_oi_prelaunch_and_repriced_gamma(self):
         self.load("oi", oi(120), oi(0, right="put"), oi(70, strike="103"))
-        self.load("eod", greek(), greek(strike="103"), greek(right="put"))
+
+        def closing_mark(**values):
+            return greek(underlying_timestamp=DAY + "T12:59:58.000", **values)
+
+        self.load(
+            "eod", closing_mark(), closing_mark(strike="103"), closing_mark(right="put")
+        )
         self.assertEqual(self.result()["eligible"], 3)
         self.assertIsNone(self.cells()[0]["change"])
         self.load(
@@ -852,3 +858,15 @@ class Case(unittest.TestCase):
         r = self.result()
         self.assertTrue(r["released"])
         self.assertEqual((r["live"], r["trades"], r["signed"]), (1, 1, 1))
+
+    def test_eod_on_half_day_never_looks_ahead_at_later_spot(self):
+        self.load("oi", oi(120))
+        self.load("eod", greek())
+        report = self.result()
+        self.assertEqual((report["modelled"], report["eligible"]), (0, 0))
+        self.assertIsNone(report["valuation_ms"])
+        cell = self.cells()[0]
+        self.assertEqual(cell["spot_ms"], 57598000)
+        self.assertIsNone(cell["spot"])
+        self.assertIsNone(cell["gex"])
+        self.assertEqual(cell["eod_volume"], "117")
