@@ -8,7 +8,7 @@ from tempfile import TemporaryFile
 from time import monotonic_ns, time_ns
 from urllib.parse import urlencode
 
-from ..data_layer.ingest_snapshots import RequestError
+from ..ingest_snapshots import RequestError
 from .store import VARIANTS, require_space
 
 MAX_BYTES = 512 * 1024**2

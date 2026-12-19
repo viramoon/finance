@@ -6,8 +6,8 @@ from hashlib import sha256
 import json
 from time import monotonic_ns, time_ns
 
-from ..data_layer.history_partitions import canonical, sessions
-from ..data_layer.ingest_minutes import NY
+from ..history_partitions import canonical, sessions
+from ..ingest_minutes import NY
 from .analysis import merge_audit
 from .collect import SECOND, attempt, next_job, plan, read_live
 from .project import publish

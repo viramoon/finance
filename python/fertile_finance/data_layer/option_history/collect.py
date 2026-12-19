@@ -10,8 +10,8 @@ from itertools import groupby
 import sqlite3
 from time import time_ns
 
-from ..data_layer.ingest_minutes import NY, OPTIONS, ledger
-from ..data_layer.ingest_snapshots import RequestError
+from ..ingest_minutes import NY, OPTIONS, ledger
+from ..ingest_snapshots import RequestError
 from .analysis import dirty, rebuild
 from .rows import at, count, dump, greek, historical, identity, live
 from .store import (

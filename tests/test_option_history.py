@@ -16,8 +16,8 @@ from time import time_ns
 import unittest
 
 from fertile_finance.data_layer.ingest_minutes import OPTIONS, radar_root
-from fertile_finance.option_history.analysis import assess
-from fertile_finance.option_history.collect import (
+from fertile_finance.data_layer.option_history.analysis import assess
+from fertile_finance.data_layer.option_history.collect import (
     attempt,
     import_rows,
     next_job,
@@ -25,18 +25,18 @@ from fertile_finance.option_history.collect import (
     read_live,
     since_listing,
 )
-from fertile_finance.option_history.exposure import flip
-from fertile_finance.option_history.project import publish
-from fertile_finance.option_history.runner import status
-from fertile_finance.option_history.rows import classify
-from fertile_finance.option_history.store import (
+from fertile_finance.data_layer.option_history.exposure import flip
+from fertile_finance.data_layer.option_history.project import publish
+from fertile_finance.data_layer.option_history.runner import status
+from fertile_finance.data_layer.option_history.rows import classify
+from fertile_finance.data_layer.option_history.store import (
     Settings,
     midnight,
     research,
     prior,
     last_trade,
 )
-from fertile_finance.option_history.terminal import Terminal, request
+from fertile_finance.data_layer.option_history.terminal import Terminal, request
 
 ROOT = Path(__file__).resolve().parents[1]
 D0 = date(2025, 11, 28)
@@ -572,7 +572,7 @@ class Case(unittest.TestCase):
         self.assertEqual(self.cells()[0]["premium"], "180000")
 
     def test_schedule_weekend_fairness_and_empty_live_supplement(self):
-        from fertile_finance.option_history.runner import schedule
+        from fertile_finance.data_layer.option_history.runner import schedule
 
         saturday = STAMP + 10 * 3600 * 10**9
         self.assertEqual(
@@ -643,7 +643,7 @@ class Case(unittest.TestCase):
         )
 
     def test_resume_scope_and_add_market_greeks(self):
-        from fertile_finance.option_history.store import apply_scope
+        from fertile_finance.data_layer.option_history.store import apply_scope
 
         full = replace(self.cfg, all_roots=True, minutes=True, daily_greeks=False)
         plan(self.db, full, D0, D0, STAMP)
@@ -713,7 +713,7 @@ class Case(unittest.TestCase):
         self.assertEqual(self.result()["comparisons"][0]["matched"], 1)
 
     def test_large_request_split_and_storage_low_never_lose_queue(self):
-        from fertile_finance.option_history.store import StorageLow
+        from fertile_finance.data_layer.option_history.store import StorageLow
         from fertile_finance.data_layer.ingest_snapshots import RequestError
         from unittest.mock import patch
         from types import SimpleNamespace
@@ -776,7 +776,7 @@ class Case(unittest.TestCase):
         self.assertIsNone(self.cells()[1]["gamma"])
 
     def test_monthly_check_catches_absent_sessions_and_concentration(self):
-        from fertile_finance.option_history.acceptance import check
+        from fertile_finance.data_layer.option_history.acceptance import check
 
         seed_tape(self.base)
         read_live(self.db, self.cfg, self.base, D0, SYN)
@@ -807,7 +807,7 @@ class Case(unittest.TestCase):
     def test_verified_cold_trade_restore_and_same_license(self):
         from fertile_finance.data_layer.history_archive import History
         from fertile_finance.data_layer.ingest_archive import publish as archive
-        from fertile_finance.option_history.restore import restore
+        from fertile_finance.data_layer.option_history.restore import restore
         import secrets
 
         seed_tape(self.base)
@@ -905,7 +905,7 @@ class Case(unittest.TestCase):
     def test_storage_low_on_start_is_interruptible_in_follow_mode(self):
         from unittest.mock import patch
         from fertile_finance.runtime import options
-        from fertile_finance.option_history.store import StorageLow
+        from fertile_finance.data_layer.option_history.store import StorageLow
 
         stop = Event()
         with (

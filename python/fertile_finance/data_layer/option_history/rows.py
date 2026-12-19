@@ -5,7 +5,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN
 import json
 import re
 
-from ..core.market_protocol import DecimalText
+from ...core.market_protocol import DecimalText
 from .store import DAY, close_minute, exact, root_name
 
 CORRECTIONS = {40, 41, 42, 43, 44, 117}
