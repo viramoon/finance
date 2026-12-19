@@ -179,10 +179,15 @@ def main():
     try:
         with localcontext() as ctx:
             ctx.prec = 60
-            return run(args, stop)
-    except StorageLow:
-        emit(dict(state="storage_low"))
-        return 2
+            while not stop.is_set():
+                try:
+                    return run(args, stop)
+                except StorageLow:
+                    emit(dict(state="storage_low"))
+                    if args.action != "sync" or not args.follow:
+                        return 2
+                    stop.wait(60)
+            return 0
     except (
         ValueError,
         KeyError,

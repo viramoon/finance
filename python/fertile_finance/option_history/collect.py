@@ -371,6 +371,28 @@ def _pages(tape, day, root, lo, hi):
         )
 
 
+def tape_coverage(tape, day, root, symbol):
+    capture = tape.execute(
+        """SELECT t.interruptions,t.active,s.trades,s.archive FROM tape_days t
+         LEFT JOIN tape_series s ON s.day=t.day AND s.symbol=? WHERE t.day=?""",
+        (symbol, day),
+    ).fetchone()
+    if not capture:
+        return None, 0, 0
+    conflict = tape.execute(
+        """SELECT count(*) FROM print_conflicts
+            WHERE day=? AND symbol=? AND contract GLOB ?""",
+        (day, symbol, root + ":*"),
+    ).fetchone()[0]
+    released = int(
+        bool(capture["archive"])
+        and not tape.execute(
+            "SELECT 1 FROM prints WHERE day=? AND symbol=? LIMIT 1", (day, symbol)
+        ).fetchone()
+    )
+    return capture, conflict, released
+
+
 def read_live(db, cfg, base, d, root, *, force=False, now=None):
     if not (base / OPTIONS).exists():
         return 0
@@ -383,24 +405,20 @@ def read_live(db, cfg, base, d, root, *, force=False, now=None):
     current = d == datetime.fromtimestamp(now // SECOND, NY).date()
     with ledger(base, OPTIONS) as tape:
         verify_tape(tape, cfg)
-        capture = tape.execute(
-            """SELECT t.interruptions,t.active,s.trades,s.archive FROM tape_days t
-             LEFT JOIN tape_series s ON s.day=t.day AND s.symbol=? WHERE t.day=?""",
-            (symbol, day),
-        ).fetchone()
+        capture, conflict, released = tape_coverage(tape, day, root, symbol)
         if not capture:
             return 0
-        conflict = tape.execute(
-            """SELECT count(*) FROM print_conflicts
-                WHERE day=? AND symbol=? AND contract GLOB ?""",
-            (day, symbol, root + ":*"),
-        ).fetchone()[0]
-        released = int(
-            bool(capture["archive"])
-            and not tape.execute(
-                "SELECT 1 FROM prints WHERE day=? AND symbol=? LIMIT 1", (day, symbol)
-            ).fetchone()
-        )
+        pinned = db.execute(
+            "SELECT partition_key,digest FROM restored WHERE day=? AND root=?",
+            (day, root),
+        ).fetchone()
+        if pinned:
+            if not capture["archive"]:
+                # Connection counts from a different machine/session cannot
+                # stand in for those of the original archived source.
+                return 0
+            if capture["archive"] != f"{pinned[0]}:{pinned[1]}":
+                raise ValueError("changed local tape revision")
         metadata = (capture["interruptions"], conflict, released)
         existing = db.execute(
             "SELECT interruptions,conflicts,released FROM source_days WHERE day=? AND root=?",

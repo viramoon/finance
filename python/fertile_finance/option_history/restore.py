@@ -5,8 +5,8 @@ import json
 from ..data_layer.history_partitions import frames
 from ..data_layer.ingest_minutes import OPTIONS, ledger
 from .analysis import dirty, rebuild
-from .collect import insert_sql
-from .rows import count, dump, live
+from .collect import insert_sql, tape_coverage
+from .rows import EmptyTrade, count, dump, live
 from .store import ALIASES, MS, midnight, require_space, verify_tape
 
 
@@ -56,22 +56,50 @@ def restore(db, cfg, base, archive, alias, d, root, stop):
     (part,) = archive.window(alias, symbol, d, d)
     lo, hi = cfg.bounds(d, root)
     marker = None
+    metadata = None
     if (base / OPTIONS).exists():
         with ledger(base, OPTIONS) as tape:
             verify_tape(tape, cfg)
-            row = tape.execute(
-                "SELECT archive FROM tape_series WHERE day=? AND symbol=?",
-                (day, symbol),
-            ).fetchone()
-            marker = row[0] if row else None
+            row, conflicts, released = tape_coverage(tape, day, root, symbol)
+            if row:
+                marker = row["archive"]
+                if marker:
+                    metadata = (row["interruptions"], conflicts, released)
+                elif row["trades"]:
+                    raise ValueError("unverified local partition")
     # Obtain the pinned receipt before taking the research transaction. The
     # archive can re-fetch a cold partition from an authorized replica.
     require_space(base, cfg)
     with archive.lease(part) as (path, receipt), db:
         if marker is not None and marker != f"{receipt.key}:{receipt.sha256}":
             raise ValueError("wrong archive revision")
+        db.execute("BEGIN IMMEDIATE")
+        old = db.execute(
+            "SELECT partition_key,digest FROM restored WHERE day=? AND root=?",
+            (day, root),
+        ).fetchone()
+        if old and tuple(old) != (receipt.key, receipt.sha256):
+            raise ValueError("archive revision changed")
+        if metadata is None:
+            if (
+                not old
+                and db.execute(
+                    "SELECT 1 FROM pairs WHERE day=? AND root=? AND live IS NOT NULL LIMIT 1",
+                    (day, root),
+                ).fetchone()
+            ):
+                raise ValueError(
+                    "cannot bind existing native records to foreign archive"
+                )
+            db.execute("DELETE FROM source_days WHERE day=? AND root=?", (day, root))
+        else:
+            db.execute(
+                "INSERT OR REPLACE INTO source_days VALUES(?,?,?,?,?)",
+                (day, root, *metadata),
+            )
         sql = insert_sql("live")
         inserted = 0
+        rejected = 0
         require_space(base, cfg)
         for i, raw in enumerate(frames(path, receipt.rows)):
             if stop.is_set():
@@ -84,7 +112,11 @@ def restore(db, cfg, base, archive, alias, d, root, stop):
             data = frame["payload"]
             if data["root"] != root or not lo <= data["ms_of_day"] < hi:
                 continue
-            key, body = _native(frame, d, root)
+            try:
+                key, body = _native(frame, d, root)
+            except EmptyTrade:
+                rejected += 1
+                continue
             n = db.execute(sql, (day, root, *key, dump(body))).rowcount
             if not n:
                 previous = db.execute(
@@ -98,8 +130,8 @@ def restore(db, cfg, base, archive, alias, d, root, stop):
         if inserted:
             rebuild(db, cfg, day, root, lo, hi)
         db.execute(
-            "INSERT OR REPLACE INTO restored VALUES(?,?,?,?)",
-            (day, root, receipt.key, receipt.sha256),
+            "INSERT OR REPLACE INTO restored VALUES(?,?,?,?,?)",
+            (day, root, receipt.key, receipt.sha256, rejected),
         )
         dirty(db, day, root)
     return inserted

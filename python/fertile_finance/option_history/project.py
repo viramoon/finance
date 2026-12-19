@@ -197,7 +197,9 @@ def materialize(db, cfg, day, root):
         source_conflicts=evidence["conflicts"] if evidence else None,
         released=bool(evidence and evidence["released"]),
         rejected=db.execute(
-            "SELECT COALESCE(SUM(rejected),0) FROM revisions WHERE day=? AND root=?",
+            """SELECT MAX(COALESCE(SUM(rejected),0),
+                COALESCE((SELECT rejected FROM restored WHERE day=?1 AND root=?2),0))
+                FROM revisions WHERE day=?1 AND root=?2""",
             (day, root),
         ).fetchone()[0],
         contracts=len(keys),

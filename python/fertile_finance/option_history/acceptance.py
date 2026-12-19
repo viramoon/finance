@@ -75,6 +75,8 @@ def check(
                     issues.append(key)
             for method in pair.split("_"):
                 if method == "live":
+                    if report["interruptions"] is None:
+                        issues.append("unknown_interruptions")
                     if not report["live"]:
                         issues.append("no_live")
                     continue

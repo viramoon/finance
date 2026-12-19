@@ -61,5 +61,5 @@ CREATE INDEX IF NOT EXISTS new_due ON work(day DESC,CASE WHEN kind='ordered' THE
 CREATE INDEX IF NOT EXISTS old_due ON work(day,next_ns,root,lo) WHERE state IN ('waiting','retry');
 CREATE TABLE IF NOT EXISTS active_scope(identity TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS restored(
- day TEXT NOT NULL,root TEXT NOT NULL,partition_key TEXT NOT NULL,digest TEXT NOT NULL,
+ day TEXT NOT NULL,root TEXT NOT NULL,partition_key TEXT NOT NULL,digest TEXT NOT NULL,rejected INTEGER NOT NULL,
  PRIMARY KEY(day,root)) WITHOUT ROWID;

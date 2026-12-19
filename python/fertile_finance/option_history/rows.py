@@ -115,11 +115,15 @@ def classify(p, q, cond, ms):
     return "buy" if w > 0 else "sell", w
 
 
+class EmptyTrade(ValueError):
+    """A zero-size or zero-price non-correction is retained as rejected evidence."""
+
+
 def sample(t, ms, cond, book, ns, orders=None):
     price = fixed(t["price"], allow_zero=True)
     size = count(t["size"], limit=10**9)
     if (price == "0" or not size) and cond not in CORRECTIONS:
-        raise ValueError("empty trade")
+        raise EmptyTrade("empty trade")
     q = None
     if (
         book

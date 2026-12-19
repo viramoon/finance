@@ -796,6 +796,13 @@ class Case(unittest.TestCase):
         self.assertEqual(len(bad["sessions"]), 2)
         self.assertEqual(bad["sessions"][0]["issues"], ["missing_session"])
         self.assertIn("insufficient_sample", bad["sessions"][1]["issues"])
+        with self.db:
+            self.db.execute("DELETE FROM source_days")
+            self.db.execute("INSERT INTO dirty VALUES(?,?)", (DAY, SYN))
+        self.result()
+        unknown = check(self.db, SYN, D0, D0, "live_ordered")
+        self.assertFalse(unknown["passed"])
+        self.assertIn("unknown_interruptions", unknown["sessions"][0]["issues"])
 
     def test_verified_cold_trade_restore_and_same_license(self):
         from fertile_finance.data_layer.history_archive import History
@@ -827,6 +834,13 @@ class Case(unittest.TestCase):
             storage={k: str(self.home / k) for k in ("primary", "backup")},
             series=dict(prints=opt),
         )
+        # An unpriced non-correction stays in the native archive but is
+        # counted separately instead of invalidating all other rows.
+        with closing(sqlite3.connect(self.base / OPTIONS)) as ledger_db, ledger_db:
+            ledger_db.execute("""INSERT INTO prints
+                  SELECT day,symbol,ms,contract,seq+1,exchange,condition,received_ns,
+                  json_set(payload,'$.sequence',seq+1,'$.size',0) FROM prints""")
+            ledger_db.execute("UPDATE tape_series SET trades=2")
         config = self.home / "history.json"
         config.touch(mode=0o600)
         config.write_text(json.dumps(settings))
@@ -857,6 +871,23 @@ class Case(unittest.TestCase):
         )
         r = self.result()
         self.assertTrue(r["released"])
+        self.assertEqual(r["rejected"], 1)
+        self.assertEqual(r["interruptions"], 1)
+        with self.db:
+            self.db.execute("DELETE FROM source_days")
+        restore(self.db, self.cfg, self.base, history, "prints", D0, SYN, Event())
+        self.assertEqual(self.result()["interruptions"], 1)
+        with closing(sqlite3.connect(self.base / OPTIONS)) as local, local:
+            local.execute("DELETE FROM tape_series")
+            local.execute("UPDATE tape_days SET interruptions=0")
+        restore(self.db, self.cfg, self.base, history, "prints", D0, SYN, Event())
+        self.assertIsNone(self.result()["interruptions"])
+        read_live(self.db, self.cfg, self.base, D0, SYN, force=True)
+        self.assertIsNone(self.result()["interruptions"])
+        with self.db:
+            self.db.execute("UPDATE restored SET digest='different'")
+        with self.assertRaisesRegex(ValueError, "revision"):
+            restore(self.db, self.cfg, self.base, history, "prints", D0, SYN, Event())
         self.assertEqual((r["live"], r["trades"], r["signed"]), (1, 1, 1))
 
     def test_eod_on_half_day_never_looks_ahead_at_later_spot(self):
@@ -870,3 +901,33 @@ class Case(unittest.TestCase):
         self.assertIsNone(cell["spot"])
         self.assertIsNone(cell["gex"])
         self.assertEqual(cell["eod_volume"], "117")
+
+    def test_storage_low_on_start_is_interruptible_in_follow_mode(self):
+        from unittest.mock import patch
+        from fertile_finance.runtime import options
+        from fertile_finance.option_history.store import StorageLow
+
+        stop = Event()
+        with (
+            patch(
+                "sys.argv",
+                [
+                    "finance-options",
+                    "--data-root",
+                    str(self.home),
+                    "--config",
+                    str(self.home / "any"),
+                    "sync",
+                    "--follow",
+                ],
+            ),
+            patch.object(options, "Event", return_value=stop),
+            patch.object(options.signal, "signal"),
+            patch.object(options, "run", side_effect=[StorageLow(), 0]) as invoke,
+            patch.object(options, "emit") as emit,
+            patch.object(stop, "wait") as wait,
+        ):
+            self.assertEqual(options.main(), 0)
+            wait.assert_called_once_with(60)
+            emit.assert_called_once_with({"state": "storage_low"})
+            self.assertEqual(invoke.call_count, 2)
