@@ -85,6 +85,18 @@ pub(crate) fn routes(sources: MarketReadSources) -> Router<AppState> {
         )
         .route("/api/v1/market/radar", get(crate::radar::market_radar))
         .route(
+            "/api/v1/market/radar/heatmap",
+            get(crate::radar::options::option_heatmap),
+        )
+        .route(
+            "/api/v1/market/radar/prints",
+            get(crate::radar::options::option_prints),
+        )
+        .route(
+            "/api/v1/market/radar/reconciliation",
+            get(crate::radar::options::option_reconciliation),
+        )
+        .route(
             "/api/v1/market/radar/alerts",
             get(crate::radar::alerts::radar_alerts),
         )

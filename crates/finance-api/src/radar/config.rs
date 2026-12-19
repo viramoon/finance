@@ -33,6 +33,9 @@ pub struct Theta {
     /// An independent, opt-in long-lived record, including sub-threshold trades.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub capture_trades: bool,
+    /// Permit local research and explicit HTTP reads without starting a full stream.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub history_only: bool,
     #[serde(default = "stream")]
     pub stream_port: u16,
     #[serde(default = "http")]
@@ -121,6 +124,10 @@ impl Config {
             .cloned()
             .collect()
     }
+    pub(super) fn theta_stream(&self) -> Option<&Theta> {
+        self.theta.as_ref().filter(|theta| !theta.history_only)
+    }
+
     pub fn scanner(&self) -> Option<&Scanner> {
         self.ib.as_ref()?.scanner.as_ref()
     }
@@ -177,6 +184,7 @@ impl Config {
         if let Some(t) = &self.theta {
             ensure!(
                 permitted(&t.access, "thetadata", "options")
+                    && !(t.history_only && t.capture_trades)
                     && t.http_port != 0
                     && t.stream_port != 0
                     && t.http_port != t.stream_port
