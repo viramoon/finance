@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 
 from ..core.market_protocol import Event
 from ..domain.strategy_evaluation import SmaCrossoverPlan, _unique_object
+from . import diagnostics
 from .execution_checks import Halt, require
 from .trial import minute_catalog
 
@@ -296,6 +297,7 @@ def publish(root, plan, asset, grant, path, follow, reader, calendar):
                 os.fsync(stream.fileno())
                 marker = observe(stream, path)
                 seq, last = seq + 1, end
+                diagnostics.published(plan.content_sha256, end)
                 print(json.dumps({"result": "published", "frames": seq}), flush=True)
             elif not follow:
                 print(
@@ -342,6 +344,7 @@ def main():
         )
         return 0
     except Halt as exc:
+        diagnostics.log("feed", str(exc))
         print(str(exc), file=sys.stderr)
     except Exception:
         print("paper_feed_unavailable", file=sys.stderr)

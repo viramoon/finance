@@ -258,6 +258,24 @@
       "generator": "crates/finance-api/src/radar/tests.rs",
       "seed": "fixed",
       "source": "代码与只读采集测试在进程内构造空分钟页、虚构标的和固定递进时钟，验证回补重试、额度和开盘缓冲。运行 cargo test --workspace --locked radar，无真实账户或行情样本。"
+    },
+    "python/fertile_finance/runtime/accounts/ibkr.py": {
+      "sha256": "9813ed051835d5ecc5f3933d9173960089c12f6e5012fab399da3dbd6c496244",
+      "generator": "scripts/export-account-review-sources.sh",
+      "seed": "fixed",
+      "source": "IB API 未提供金额时使用的正负 double 上界哨兵触发数值表检查。此处只有接口实现与常量，不含行情或账户记录。用 sh scripts/export-account-review-sources.sh 导出当前提交的源码。"
+    },
+    "tests/test_accounts_ledger.py": {
+      "sha256": "7e52208b3b40ee0bab09fc5a826ba7a7dcc7233da5b6289dd7cb0b83f8e1dcd8",
+      "generator": "scripts/export-account-review-sources.sh",
+      "seed": "fixed",
+      "source": "手写的合成分批成交、手续费、时间和资金流水，验证逐笔收益、未知成本、去重、估值采样和回滚。在临时根运行 unittest，不连接外部服务。用 sh scripts/export-account-review-sources.sh 导出当前提交的源码。"
+    },
+    "tests/test_accounts_providers.py": {
+      "sha256": "f6d1d463c6d26c83a70f01c77315b584af1d6a5c3565de78fd9199597400e9c5",
+      "generator": "scripts/export-account-review-sources.sh",
+      "seed": "fixed",
+      "source": "手写固定字段的虚构回报、合成 XML 和离线 SDK 回调。验证只读权限、持仓核对、资金费及同一成交的补录，不使用实际账户或密钥。用 sh scripts/export-account-review-sources.sh 导出当前提交的源码。"
     }
   }
 }

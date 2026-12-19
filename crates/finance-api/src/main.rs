@@ -124,6 +124,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("config"));
     let settings = Settings::load(&dir, &env)?;
+    if std::env::var("FERTILE_ENABLE_ACCOUNTS").as_deref() == Ok("1")
+        && !settings.api.bind_host.is_loopback()
+    {
+        return Err("private accounts require loopback".into());
+    }
     let profile = env
         .get("FERTILE_PROFILE")
         .map_or("cloudbox", String::as_str);

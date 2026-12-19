@@ -1,6 +1,6 @@
 """Generate close-time StrategyBundle targets from explicit state snapshots."""
 
-from collections import OrderedDict, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date
@@ -114,6 +114,8 @@ class BundleSignalEvaluator:
         self.factors = spec["factors"]
         self.modules = spec["modules"]
         self.capture_observations = capture_observations
+        self.filter_counts: Counter[str] = Counter()
+        self.allocation_counts: Counter[str] = Counter()
         self.indicator_evaluator = indicator_evaluator
         self.indicator_backend = (
             RustIndicatorEvaluator(stopped=stopped)
@@ -317,8 +319,10 @@ class BundleSignalEvaluator:
         candidates = []
         for key in sorted(session.members):
             if state.shares.get(key) or (key in state.exited and not self.reentry):
+                self.filter_counts["held_or_no_reentry"] += 1
                 continue
             if not self._filter_allows(recipe, bars.get(key)):
+                self.filter_counts["filter_blocked"] += 1
                 continue
             observed = self._value(parameters["factor"], key)
             if observed is None:
@@ -328,6 +332,8 @@ class BundleSignalEvaluator:
                 not is_above and observed < threshold
             ):
                 candidates.append(key)
+            else:
+                self.filter_counts["threshold_miss"] += 1
         if candidates:
             held_value = sum(
                 abs(shares) * Fraction(bars[key].close.as_decimal())
@@ -342,6 +348,8 @@ class BundleSignalEvaluator:
             )
             for key in candidates:
                 targets[key] = value // Fraction(bars[key].close.as_decimal())
+                if not targets[key]:
+                    self.filter_counts["budget_too_small"] += 1
                 reasons[key] = "recipe_entry"
         return targets, reasons
 
@@ -373,7 +381,11 @@ class BundleSignalEvaluator:
                 ((instrument, recipe_id), rank)
                 for rank, instrument in enumerate(eligible, start=1)
             )
+        if len(ranked) > len(eligible):
+            self.filter_counts["filter_blocked"] += len(ranked) - len(eligible)
         selected = set(eligible[: parameters["top_n"]])
+        if len(eligible) > len(selected):
+            self.filter_counts["outside_rank"] += len(eligible) - len(selected)
         value = (
             Fraction(equity) * sleeve.maximum_gross / len(selected)
             if selected
@@ -463,6 +475,7 @@ class BundleSignalEvaluator:
         """Size new long exposure at the close, without changing the raw signal."""
         if self.margin:
             raise ValueError("Cash execution requires a cash portfolio")
+        self.allocation_counts.clear()
         # evaluate() already applied exits, pending reductions and any reductions
         # required by the caps. Only the retained shares use capacity at this point.
         retained = {
@@ -485,18 +498,20 @@ class BundleSignalEvaluator:
             instrument: Fraction(session.bars[instrument].close.as_decimal())
             for instrument in {key[0] for key in retained.keys() | additions.keys()}
         }
-        admitted, _ = allocate(
+        admitted, blocks = allocate(
             additions,
             prices,
             self.priorities,
             self.budgets,
             self.limits(additions, prices, retained, signal.equity),
         )
+        self.allocation_counts.update(blocks.values())
         for key, shares in admitted.items():
             result[key] += shares
         return result
 
     def evaluate(self, session: BundleSession) -> BundleSignal:
+        self.filter_counts.clear()
         day, bars, members = session.day, session.bars, session.members
         holdings = {
             (key, recipe): shares
