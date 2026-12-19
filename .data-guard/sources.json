@@ -223,6 +223,18 @@
       "seed": "fixed",
       "source": "合成 FRED 初版、缺值及修订使用固定日期和手写数值。测试在临时目录生成 JSON 并校验截点、版本区间及缺值。用 sh scripts/export-fred-vintage-review-source.sh 导出当前提交的测试源码。"
     },
+    "tests/test_history_archive.py": {
+      "sha256": "4bcf10ead8cad38917da6712fd785aea5602ed569ec2d57be9668581c85433df",
+      "generator": "scripts/export-history-review-sources.sh",
+      "seed": "fixed",
+      "source": "用固定交易日、手工价量和顺序编号生成合成股票、期权成交、报价和 OI。在临时目录验证分区归档、损坏恢复、预取、容量和决策重启。随机密钥仅在临时目录生成。 用 sh scripts/export-history-review-sources.sh 导出提交的测试源码。"
+    },
+    "tests/test_history_native.py": {
+      "sha256": "d8326292ea2178683ee31ca6e0318d55ceafed7895b7ddbd1f73851292168d80",
+      "generator": "scripts/export-history-review-sources.sh",
+      "seed": "fixed",
+      "source": "用固定日历和十进制文本构造 IBKR 历史分钟、组合预热和本地对照输入，在临时目录对比 Nautilus 目录读回及策略目标。 用 sh scripts/export-history-review-sources.sh 导出提交的测试源码。"
+    },
     "tests/test_market_projector.py": {
       "sha256": "3ffd36c16e36783fe232d99b1b964f9494d5b1d4444e52ca0324f4f7152bef28",
       "generator": "scripts/export-projection-review-source.sh",

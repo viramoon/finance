@@ -48,10 +48,15 @@ class _ReplayFile:
     fd: int
     previous: os.stat_result
     recheck_prefix: bool = False
+    base: int = 0
+    prefix_hash: Callable = sha256
 
     def check(self, offset: int) -> None:
         info = self.path.stat()
-        if not os.path.samestat(self.previous, info) or info.st_size < offset:
+        if (
+            not os.path.samestat(self.previous, info)
+            or info.st_size < offset - self.base
+        ):
             raise DecisionError("replay was replaced or truncated")
         if info.st_size <= self.previous.st_size and (
             info.st_mtime_ns != self.previous.st_mtime_ns
@@ -65,17 +70,19 @@ class _ReplayFile:
     def verify(self, checkpoint: _Checkpoint, raw: bytes) -> None:
         # Buffered readline can already hold later frames. Read exactly this
         # frame again without moving the reader, even after a normal append.
-        actual = os.pread(self.fd, len(raw), checkpoint.offset - len(raw))
+        actual = os.pread(self.fd, len(raw), checkpoint.offset - self.base - len(raw))
         self.check(checkpoint.offset)
         if actual != raw:
             raise DecisionError("replay frame changed before commit")
         if not self.recheck_prefix:
             return
-        digest = sha256()
-        offset = 0
+        digest = self.prefix_hash()
+        offset = self.base
         while offset < checkpoint.offset:
             chunk = os.pread(
-                self.fd, min(_MAX_FRAME_BYTES, checkpoint.offset - offset), offset
+                self.fd,
+                min(_MAX_FRAME_BYTES, checkpoint.offset - offset),
+                offset - self.base,
             )
             if not chunk:
                 raise DecisionError("replay was replaced or truncated")
@@ -87,7 +94,9 @@ class _ReplayFile:
             raise DecisionError("replay prefix changed before commit")
 
 
-def _open_store(connection: sqlite3.Connection, replay) -> _Checkpoint:
+def _open_store(
+    connection: sqlite3.Connection, replay, warmup: str | None = None
+) -> _Checkpoint:
     connection.execute("""
         CREATE TABLE IF NOT EXISTS decision_checkpoint (
             id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -96,11 +105,24 @@ def _open_store(connection: sqlite3.Connection, replay) -> _Checkpoint:
             replay_sha256 TEXT NOT NULL
         );
         """)
+    # The read API matches plan_sha256 against the published SMA plan. Bind
+    # warmup independently, and seed the prefix so older binaries fail closed.
+    connection.execute("""CREATE TABLE IF NOT EXISTS decision_warmup (
+        id INTEGER PRIMARY KEY CHECK (id = 1), input_sha256 TEXT NOT NULL)""")
     with connection:
-        connection.execute(
+        created = connection.execute(
             "INSERT OR IGNORE INTO decision_checkpoint VALUES (1, ?, 0, ?)",
-            (replay.checkpoint_identity, sha256().hexdigest()),
+            (replay.checkpoint_identity, warmup or sha256().hexdigest()),
         )
+        if created.rowcount and warmup:
+            connection.execute("INSERT INTO decision_warmup VALUES(1,?)", (warmup,))
+        stored = connection.execute(
+            "SELECT input_sha256 FROM decision_warmup WHERE id=1"
+        ).fetchone()
+        if (stored[0] if stored else None) != warmup:
+            raise DecisionError(
+                "decision store belongs to a different strategy history"
+            )
         plan_hash, offset, digest = connection.execute(
             "SELECT plan_sha256, replay_offset, replay_sha256 FROM decision_checkpoint WHERE id = 1"
         ).fetchone()
@@ -227,6 +249,7 @@ class _SmaReplay:
         self.minute_catalog = None
         self.decision_ts = 0
         self.license = None
+        self.history_boundary: Callable | None = None
 
     def close(self):
         """The in-process evaluator holds no external resources."""
@@ -280,6 +303,9 @@ class _SmaReplay:
 
     def decode(self, raw, offset):
         event = _decode(raw, offset, self.previous, self.plan)
+        if self.history_boundary is not None:
+            self.history_boundary(event)
+            self.history_boundary = None
         if self.license is None:
             self.license = event.license
         elif event.license != self.license:
@@ -371,6 +397,7 @@ def _consume(
     *,
     follow: bool,
     stopped: Callable[[], bool],
+    history: tuple[Path, Path] | None = None,
 ) -> None:
     # Read-only, nonblocking open also lets us reject non-regular inputs such as FIFOs.
     with (
@@ -381,19 +408,42 @@ def _consume(
         if not stat.S_ISREG(opened.st_mode):
             raise DecisionError("replay must be a regular file")
         source = _ReplayFile(replay_path, replay.fileno(), opened)
+        if history is not None:
+            try:
+                from .decision_history import prepare
+
+                source.base, prefix = prepare(*history, plan, adapter, stopped)
+            except (KeyError, TypeError, RecursionError, ImportError):
+                raise DecisionError(
+                    "invalid history input or unavailable history dependencies"
+                ) from None
+            source.prefix_hash = prefix.copy
+            source.check(source.base)
         database.parent.parent.mkdir(exist_ok=True)
         database.parent.mkdir(exist_ok=True)
         with closing(sqlite3.connect(database)) as connection, ExitStack() as lifecycle:
-            checkpoint = _open_store(connection, adapter)
+            warmup = (
+                source.prefix_hash().hexdigest()
+                if history and not source.base
+                else None
+            )
+            checkpoint = _open_store(connection, adapter, warmup)
+            if source.base > checkpoint.offset or (
+                source.base == checkpoint.offset
+                and source.prefix_hash().hexdigest() != checkpoint.prefix_sha256
+            ):
+                raise DecisionError(
+                    "history prefix differs from the committed checkpoint"
+                )
             progress = lifecycle.enter_context(
                 trial.Decisions(connection, adapter.plan_sha256, follow)
             )
             progress.offset = checkpoint.offset
-            digest = sha256()
+            digest = source.prefix_hash()
             while not stopped():
-                if follow and replay.tell() < checkpoint.offset:
+                if follow and source.base + replay.tell() < checkpoint.offset:
                     progress.beat("rebuilding", checkpoint.offset)
-                start = replay.tell()
+                start = source.base + replay.tell()
                 source.check(start)
                 raw = replay.readline(_MAX_FRAME_BYTES + 1)
                 if len(raw) > _MAX_FRAME_BYTES:
@@ -412,7 +462,7 @@ def _consume(
                             )
                         progress.beat("finished", checkpoint.offset)
                         return
-                    replay.seek(start)
+                    replay.seek(start - source.base)
                     progress.beat(
                         "partial_input" if raw else "following", checkpoint.offset
                     )
@@ -420,7 +470,7 @@ def _consume(
                     continue
 
                 digest.update(raw)
-                consumed = _Checkpoint(replay.tell(), digest.hexdigest())
+                consumed = _Checkpoint(source.base + replay.tell(), digest.hexdigest())
                 if start < checkpoint.offset < consumed.offset or (
                     consumed.offset == checkpoint.offset and consumed != checkpoint
                 ):
@@ -487,7 +537,15 @@ def main() -> int:
     parser.add_argument(
         "--follow", action="store_true", help="wait for complete appended frames"
     )
+    parser.add_argument(
+        "--history-config", type=Path, help="private archive configuration"
+    )
+    parser.add_argument(
+        "--history-window", type=Path, help="approved strategy history window"
+    )
     args = parser.parse_args()
+    if bool(args.history_config) != bool(args.history_window):
+        parser.error("supply --history-config and --history-window together")
 
     stopping = False
 
@@ -524,8 +582,16 @@ def main() -> int:
                     "inputs must be outside the decision state directory"
                 )
         plan = _load_plan(args.plan.read_bytes())
+        history = (
+            (args.history_config, args.history_window) if args.history_config else None
+        )
         _consume(
-            plan, args.replay, database, follow=args.follow, stopped=lambda: stopping
+            plan,
+            args.replay,
+            database,
+            follow=args.follow,
+            stopped=lambda: stopping,
+            history=history,
         )
     except (ValueError, sqlite3.Error, OSError) as error:
         print(f"finance-decision: {error}", file=sys.stderr)
