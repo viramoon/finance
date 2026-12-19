@@ -24,7 +24,7 @@ import sys
 import time
 
 from ..domain.strategy_evaluation import _unique_object
-from . import trial
+from . import diagnostics, trial
 from .targets import BUNDLE_LIMITS_VERSION, digest_row
 from .execution_checks import Halt, require
 from .execution_layer import (
@@ -729,8 +729,10 @@ def _follow_paper(
     verify_at = 0
     offset = 0
     target_count = None
+    check_started = None
     try:
         while True:
+            check_started = time.monotonic_ns()
             current = checkpoint(source)
             require(current >= offset, "checkpoint_regressed")
             offset = current
@@ -756,10 +758,24 @@ def _follow_paper(
                         progress.beat(
                             "reconnecting", seen, result="probe_offline", count=0
                         )
+                        diagnostics.execution(
+                            source,
+                            limits.plan_sha256,
+                            seen,
+                            "probe_offline",
+                            started=check_started,
+                        )
                         retry_probe = True
                         verify_at = time.monotonic() + 60
                     else:
                         progress.beat("following", seen, result="verified", count=0)
+                        diagnostics.execution(
+                            source,
+                            limits.plan_sha256,
+                            seen,
+                            "verified",
+                            started=check_started,
+                        )
                         retry_probe = False
                         verify_at = time.monotonic() + verify_every
                 else:
@@ -811,6 +827,15 @@ def _follow_paper(
                             count=0,
                             targets=target_count,
                         )
+                        diagnostics.execution(
+                            source,
+                            limits.plan_sha256,
+                            offset,
+                            "closed_skip",
+                            0,
+                            target_count,
+                            check_started,
+                        )
                         seen, waiting = offset, None
                         verify_at = time.monotonic() + verify_every
                     else:
@@ -821,6 +846,15 @@ def _follow_paper(
                             count=0,
                             targets=target_count,
                         )
+                        diagnostics.execution(
+                            source,
+                            limits.plan_sha256,
+                            offset,
+                            "closed",
+                            0,
+                            target_count,
+                            check_started,
+                        )
                         waiting = offset
                         retry_at = time.monotonic() + 60
                 else:
@@ -830,6 +864,15 @@ def _follow_paper(
                         result="checked",
                         count=count,
                         targets=target_count,
+                    )
+                    diagnostics.execution(
+                        source,
+                        limits.plan_sha256,
+                        offset,
+                        "checked",
+                        count,
+                        target_count,
+                        check_started,
                     )
                     print(
                         json.dumps(
@@ -858,6 +901,14 @@ def _follow_paper(
             db.rollback()
         reason = str(exc) if isinstance(exc, Halt) else "execution_unavailable"
         progress.beat("halted", offset, result=reason, targets=target_count)
+        diagnostics.execution(
+            source,
+            limits.plan_sha256,
+            offset,
+            reason,
+            total=target_count,
+            started=check_started,
+        )
         raise
 
 

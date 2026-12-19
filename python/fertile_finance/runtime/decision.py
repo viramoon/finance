@@ -14,7 +14,7 @@ import stat
 import sys
 import time
 
-from . import targets, trial
+from . import diagnostics, targets, trial
 from ..core.market_protocol import AssetKind, BarClosed, Event, Kind, ProtocolError
 from ..domain.strategy_evaluation import (
     ClosedBar,
@@ -125,7 +125,7 @@ def _commit(
     source: _ReplayFile,
     raw: bytes,
     follow: bool,
-) -> None:
+):
     # Allocate only new frames. Rebuilding indicator history must neither
     # certify legacy targets nor hold a database write lock during allocation.
     sma = isinstance(replay, _SmaReplay)
@@ -175,6 +175,7 @@ def _commit(
         # Evaluation and SQLite writes can both block. Fail inside the
         # transaction so no target from a displaced frame becomes visible.
         source.verify(checkpoint, raw)
+    return executable
 
 
 def _replay_error_path(error: ProtocolError) -> str:
@@ -440,6 +441,7 @@ def _consume(
                     if stopped():
                         return
                     source.check(consumed.offset)
+                started = time.monotonic_ns()
                 try:
                     decision = adapter.evaluate(frame, start)
                 except InterruptedError:
@@ -449,7 +451,7 @@ def _consume(
                 if stopped():
                     return
                 if consumed.offset > checkpoint.offset:
-                    _commit(
+                    executable = _commit(
                         connection,
                         adapter,
                         checkpoint,
@@ -461,6 +463,11 @@ def _consume(
                         follow=follow,
                     )
                     checkpoint = consumed
+                    sma = isinstance(adapter, _SmaReplay)
+                    if not sma or isinstance(frame.payload, BarClosed):
+                        diagnostics.decision(
+                            adapter, frame, decision, sma, started, executable
+                        )
                     progress.offset = checkpoint.offset
                     if follow:
                         progress.beat("following", checkpoint.offset)

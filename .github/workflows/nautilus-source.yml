@@ -135,6 +135,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/paper"
           "$RUNNER_TEMP/paper/bin/python" -m pip install -r scripts/requirements-paper.txt
           PYTHONPATH=python "$RUNNER_TEMP/paper/bin/python" -B -m unittest discover -s tests -p test_target_execution.py -v
+          PYTHONPATH=python "$RUNNER_TEMP/paper/bin/python" -B -m unittest discover -s tests -p 'test_accounts*.py' -v
       - name: Python 静态检查
         run: |
           python3 -m venv "$RUNNER_TEMP/finance-python-static"

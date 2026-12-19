@@ -6,7 +6,7 @@ finance-ib 使用 Rust ibapi 3.2.0 的本地源码补丁，保留 Nautilus 锁�
 
 启动时按 base → `FERTILE_PROFILE`（cloudbox / stable）→ 环境变量合并 `ib` 段。`IB_ACCOUNT_MODE` 默认 `paper`，缺省地址为 `127.0.0.1:4002`。paper 保留旧端口规则，拒绝 `4001` 和 TWS live `7496`。`live` 只能连接 `4001`，缺省地址为 `127.0.0.1:4001`。两种模式均可用 `IB_GATEWAY_ADDRESS` 配置地址。probe 和 collector 的 client ID 分别默认 91 和 92，另预留 93；可用 `IB_PROBE_CLIENT_ID`、`IB_COLLECTOR_CLIENT_ID` 和 `IB_TRADER_CLIENT_ID` 覆盖。同一 Gateway 上的客户端须使用不同 ID。
 
-`IB_ALLOWED_ACCOUNT` 对应 `ib.allowed_account`，为一个账户号。live 必填，格式为 `^U[0-9]+$`。paper 可选，配置时须以 `DU` 开头并接 ASCII 字母或数字。连接后须收到非空的受管账户清单，且清单包含该账户。额外账户从身份核验结果中丢弃。未配置白名单的 paper 会话继续要求清单内的每个账户均符合纸账户前缀。已有 `ib.account_prefix` 或 `IB_PAPER_ACCOUNT_PREFIX` 仍可缩窄 paper 的匹配前缀。当前应用只读取受管账户清单用于验证，行情、行情深度与历史按合约请求。账户摘要、持仓和盈亏均没有应用请求入口。
+`IB_ALLOWED_ACCOUNT` 对应 `ib.allowed_account`，为一个账户号。live 必填，格式为 `^U[0-9]+$`。paper 可选，配置时须以 `DU` 开头并接 ASCII 字母或数字。连接后须收到非空的受管账户清单，且清单包含该账户。额外账户从身份核验结果中丢弃。未配置白名单的 paper 会话继续要求清单内的每个账户均符合纸账户前缀。已有 `ib.account_prefix` 或 `IB_PAPER_ACCOUNT_PREFIX` 仍可缩窄 paper 的匹配前缀。行情应用只读取受管账户清单用于验证，行情、行情深度与历史按合约请求。另行启用的[独立只读账户进程](../accounts.md)在独立客户端核验单一账户并读取摘要、持仓、成交与费用。
 
 账户配置由 fertile 从 `$FERTILE_ROOT/secrets/ibkr.env`（`0600`）加载，`IBKR_USERNAME` 和 `IBKR_PASSWORD` 用于 IBC 登录。live 使用独立的第二用户名（Robot 账户）。paper 可以继续使用只含用户名和密码的 `secrets/ibkr-paper.env`。finance 消费环境变量中的模式和白名单，文件加载、权限检查、凭据和 Gateway 启动归 fertile。[配置与模板](../../config/README.md#ibkr-只读配置)
 

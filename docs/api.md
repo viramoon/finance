@@ -34,6 +34,14 @@ FERTILE_PROFILE=cloudbox cargo run --locked -p finance-api
 
 没有结果为 404，统一错误体包含 error.code=sample_not_found 和 error.message。不可读为 500 / sample_unreadable，损坏 JSON、字段缺失或金额非法为 500 / sample_invalid；响应不暴露文件路径和底层错误。liveness / readiness 使用健康体及逐项 checks。
 
+## 私有账户读取
+
+开启 `FERTILE_ENABLE_ACCOUNTS=1` 后只能监听回环地址，面向经过管理员校验的 web 进程，拒绝浏览器 Origin 和 Sec-Fetch-Mode。只读接口均返回 `private, no-store`，不接受交易操作。配置和计算口径见[账户手册](accounts.md)。
+
+- `GET /api/v1/accounts` 可按 account 别名选择，默认列出全部启用账户。未配置返回 disconnected。每项提供账户类型、渠道、币种、权益、资金、持仓、匹配差异、统计归因和历史。超过三倍轮询周期标记 stale，采集失败标记 error。模拟与回测以刷新时间判断新鲜度。
+- `GET /api/v1/accounts/activity` 必填 account 和 kind。trade 为匹配批次，fill 为原始成交对应的规范化记录，order 为 Paper 对账，flow 为资金流水，group 为手工指定组合。可选 symbol、strategy、group_id、from_ms（含）、until_ms（不含）、limit（1～100，默认 50）、cursor。UTC 毫秒和事件号降序，沿相同过滤条件传回 next_cursor。非法查询、禁用或缺失的账户、异常存储分别返回 400、404、503。
+- 金额、数量和收益率使用十进制字符串，可为 null 表示尚无法确认。不得对不同币种或不同交易模式直接求和。导出不含原始账户、交易密钥、供应商会话或字节报文。
+
 ## 行情与作业
 
 GET /api/v1/market/status 从 bar collector 持久状态读取各标的水位和新鲜度。没有状态文件时返回明确的缺失状态，collector 停止后会反映过期。可用性和精度验证见 [行情目录](../catalog/README.md)。Binance 的 profile 状态和 IBKR 的私有查询见 [第三批读契约](#第三批读契约)。

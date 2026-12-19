@@ -1,3 +1,4 @@
+mod accounts;
 mod backtest_review;
 pub mod bars;
 mod binance_read;
@@ -222,6 +223,9 @@ fn router_with_read_sources(
         .merge(market_context_metrics::routes())
         .merge(bundle_jobs::routes())
         .merge(decision_read::routes())
+        .merge(accounts::routes(
+            std::env::var("FERTILE_ENABLE_ACCOUNTS").as_deref() == Ok("1"),
+        ))
         .merge(jobs::contract_routes())
         .merge(market_options::routes(sources))
         .layer(middleware::from_fn(private_read));
@@ -291,7 +295,9 @@ fn router_with_read_sources(
         market_options::flow::verification,
         option_flow_stream::ws,
         option_flow_stream::sse,
-        option_flow_stream::snapshot
+        option_flow_stream::snapshot,
+        accounts::overview,
+        accounts::activity
     ),
     components(schemas(
         radar::RadarScope,
