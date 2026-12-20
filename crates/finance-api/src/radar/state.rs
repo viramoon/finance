@@ -472,6 +472,15 @@ impl State {
                     && now.ms <= end + 90_000
                     && a.since_ms.max(l.open_ms) <= end - 60000
             };
+            // Only a genuinely observed forward edge can be a Paper reference.
+            // Rehydration, archive imports and revisions do not mint receipts.
+            if super::is_reference_index(s)
+                && (self.cfg.core.contains(s) || self.cfg.locked.contains(s))
+                && let Some((&m, bar)) = series.last_key_value()
+                && eligible(m)
+            {
+                super::paper::record(&self.journal, &self.cfg, now, s, m, bar)?;
+            }
             scan = bars::scan_observing(series, now.settled(), |m, signal| {
                 if eligible(m) {
                     self.trial.evaluated(signal);

@@ -431,8 +431,10 @@ def _approved_minute(root, limits, source):
         ).fetchone()
     )
     path = root / "private-strategies" / (limits.plan_sha256 + ".json")
-    if not minute and not path.exists() and not path.is_symlink():
-        return None
+    if not path.exists() and not path.is_symlink():
+        path = path.parent / ".bindings" / path.name
+        if not minute and not path.exists() and not path.is_symlink():
+            return None
     if minute:
         row = source.execute(
             "SELECT plan_sha256 FROM decision_checkpoint WHERE id=1"
@@ -450,7 +452,8 @@ def _approved_minute(root, limits, source):
         raise Halt("strategy_not_verified") from None
     require(
         plan.content_sha256 == limits.plan_sha256
-        and plan.instrument_id in limits.contracts,
+        and plan.instrument_id in limits.contracts
+        and (plan.instruments is None or set(limits.contracts) == {plan.instrument_id}),
         "unapproved_target",
     )
     return plan

@@ -22,6 +22,13 @@ class MinutePlan:
     content_sha256: str
     warmup_bars: int
     spec: dict
+    instruments: dict[str, str] | None = None
+    strategy_sha256: str | None = None
+    match: str | None = None
+
+    @property
+    def references(self):
+        return {k: v for k, v in (self.instruments or {}).items() if k != "target"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,6 +173,9 @@ class MinuteEvaluator:
     def __init__(self, plan: MinutePlan):
         self.plan = plan
         self.history = deque(maxlen=plan.warmup_bars)
+        self.references = {
+            name: deque(maxlen=plan.warmup_bars) for name in plan.references
+        }
         self.previous = {}
         self.portfolio = {}
         self.evidence = {}
@@ -177,6 +187,8 @@ class MinuteEvaluator:
     def _reset(self, session):
         self.session = session
         self.history.clear()
+        for history in self.references.values():
+            history.clear()
         self.previous = {}
         self.portfolio = {s["id"]: _Sleeve() for s in self.plan.spec["sleeves"]}
         self.entries = 0
@@ -205,15 +217,31 @@ class MinuteEvaluator:
         return reasons
 
     def evaluate(
-        self, bar: Candle, end: int, session: str, minute: int, remaining: int
+        self,
+        bar: Candle,
+        end: int,
+        session: str,
+        minute: int,
+        remaining: int,
+        *,
+        references: dict[str, Candle] | None = None,
     ) -> Decision | None:
+        observations = references if references is not None else {}
+        if observations.keys() != self.references.keys():
+            raise ValueError("invalid_paper_reference")
         if self.session != session:
             self._reset(session)
         with localcontext(_CONTEXT):
             self.history.append(bar)
             spec = self.plan.spec
             risk = spec["risk"]
-            current = factors(spec["factors"], list(self.history))
+            groups = {role: {} for role in ("target", *self.references)}
+            for key, definition in spec["factors"].items():
+                groups[definition.get("input", "target")][key] = definition
+            current = factors(groups["target"], list(self.history))
+            for name, history in self.references.items():
+                history.append(observations[name])
+                current.update(factors(groups[name], list(history)))
             reasons = self._gates(bar, risk, minute, remaining)
             ready = len(self.history) == self.plan.warmup_bars
             self.evidence = {

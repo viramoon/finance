@@ -1135,3 +1135,109 @@ fn forced_eviction_of_held_expired_catalyst_does_not_duplicate_a_candidate() {
         s.handle(later, Tick).unwrap();
     }
 }
+
+#[test]
+fn paper_index_requires_an_unchanged_observed_forward_minute_and_policy() {
+    let dir = tempdir().unwrap();
+    let start = at("14:31:00");
+    let day = start.day;
+    let mut config = cfg().as_ref().clone();
+    config.core = ["VIX".to_string()].into_iter().collect();
+    let bytes = serde_yaml::to_string(&config).unwrap();
+    let mut radar = State::new(
+        start,
+        Arc::new(config.clone()),
+        Journal::open(dir.path(), &config).unwrap(),
+        watch::channel(Targets::default()).0,
+        watch::channel(Arc::default()).0,
+    )
+    .unwrap();
+    radar.handle(start, Broker(FeedState::Connected)).unwrap();
+    radar
+        .handle(start, Line(day, "VIX".into(), LineEvent::Open))
+        .unwrap();
+    let last = |now: Clock| {
+        Line(
+            day,
+            "VIX".into(),
+            LineEvent::Last {
+                ms: now.ms,
+                price: "90".into(),
+            },
+        )
+    };
+    let submit = |m, backfill| Bars {
+        day,
+        symbol: "VIX".into(),
+        bars: Some(bars(m)),
+        backfill,
+    };
+    let read = |hms| {
+        paper_index(
+            dir.path(),
+            bytes.as_bytes(),
+            "VIX",
+            at(hms).utc.timestamp_nanos_opt().unwrap(),
+        )
+    };
+    let warm = at("14:45:05");
+    radar.handle(warm, last(warm)).unwrap();
+    radar.handle(warm, submit(585, true)).unwrap();
+    assert!(read("14:45:00").unwrap().is_none());
+    let now = at("14:46:05");
+    radar.handle(now, last(now)).unwrap();
+    radar.handle(now, submit(586, false)).unwrap();
+    let obs = read("14:46:00").unwrap().unwrap();
+    assert_eq!(obs["instrument_id"], "VIX.INDEX");
+    assert_eq!(obs["close"], "90");
+    assert_eq!(obs["volume"], "0");
+    assert_eq!(obs["license"], "synthetic");
+    assert_eq!(
+        obs["seen_ns"],
+        now.utc.timestamp_nanos_opt().unwrap().to_string()
+    );
+    let end = at("14:46:00").utc.timestamp_nanos_opt().unwrap();
+    assert!(paper_index(dir.path(), bytes.as_bytes(), "ALPHA", end).is_err());
+    assert!(paper_index(dir.path(), bytes.as_bytes(), "VIX", end + 1).is_err());
+    config.watch.clear();
+    assert!(
+        paper_index(
+            dir.path(),
+            serde_yaml::to_string(&config).unwrap().as_bytes(),
+            "VIX",
+            end
+        )
+        .is_err()
+    );
+    radar
+        .handle(
+            now,
+            Bars {
+                day,
+                symbol: "VIX".into(),
+                backfill: false,
+                bars: Some(
+                    [(586, Bar::parse("89", "89", "89", "89", "0").unwrap())]
+                        .into_iter()
+                        .collect(),
+                ),
+            },
+        )
+        .unwrap();
+    assert!(read("14:46:00").is_err());
+    let late = at("14:47:05");
+    radar
+        .handle(late, Line(day, "VIX".into(), LineEvent::Delayed))
+        .unwrap();
+    radar.handle(late, submit(587, false)).unwrap();
+    assert!(read("14:47:00").unwrap().is_none());
+}
+
+#[test]
+fn omitting_core_never_creates_a_default_roster() {
+    let mut config = serde_json::to_value(cfg().as_ref()).unwrap();
+    config.as_object_mut().unwrap().remove("core");
+    let parsed: Config = serde_json::from_value(config).unwrap();
+    parsed.validate().unwrap();
+    assert!(parsed.core.is_empty());
+}

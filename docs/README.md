@@ -1,6 +1,6 @@
 # 文档与知识放置规则
 
-[分钟 Paper 策略库与排障](paper-strategies.md) · [ADR-0171](adr/ADR-0171-paper-strategies.md)
+[分钟 Paper 策略库与排障](paper-strategies.md) · [ADR-0171](adr/ADR-0171-paper-strategies.md) · [ADR-0178 研究模板与运行绑定](adr/ADR-0178-paper-roles.md)
 
 | 载体 | 保存什么 | 更新方式 |
 | --- | --- | --- |

@@ -34,7 +34,34 @@ scripts/finance-strategies pin --id "$ID" --version "$VERSION" \
 - 可用 `--mounted "$PRIVATE_DIRECTORY"` 替换 `--config` 做双目录演练。要求绝对路径、0700、支持 Linux 不覆盖原子重命名和目录刷盘、与数据根互不包含。`--pull-only` 不发布本地对象。断网时已固定版本可继续从本机验证和重建，永远不在行情或下单循环里访问云盘。云端丢失不会自动更换版本。
 - `paper_version_conflict` 时停止发布，离线核对来源并分配新版本。`strategy_digest_mismatch`、`noncanonical_strategy`、`duplicate_remote_object` 和 `strategy_readback_failed` 时先隔离异常副本，按已批准的摘要重新恢复。`strategy_remote_changed` 时核查目的地、并发写入及目录内容，`strategy_transfer_failed` 时核查连接和授权。不要把目录、令牌、原始 rclone 输出带入日志。
 
-## 文档规范
+## v2 研究模板与运行绑定
+
+参考 [ADR-0178](adr/ADR-0178-paper-roles.md) 和[合成数据示例](../tests/test_minute_roles.py)。模板使用 `fertile.finance/paper-strategy/v2`，保留 v1 的 `kind`、`metadata`、组合和风险规则，增加顶层 `evidence`。模板发布时无需决定未来交易对象。
+
+| 位置 | 规则 |
+| --- | --- |
+| `spec.inputs` | 用角色到资产类别的映射代替固定的 `instrument_id`、`asset`。唯一交易角色 `target` 为 `stock` 或 `etf`。另有 0 至 3 个只读角色，可使用 `stock`、`etf`、`index`。含目标共计至多 3 个股票或 ETF，受 IB 采集器能力约束 |
+| `spec.factors.*.input` | 每项明确指向一个角色。每个参考至少被使用一次。指数没有可用成交量，禁止成交量比、成交量加权均价和资金流方法 |
+| `evidence.development` | 开发时全部标的 ID，最多 128 个，禁止重复。股票与 ETF 用 v1 的带主市场标识，指数用受雷达支持的根加 `.INDEX`。未知时为空数组 |
+| `evidence.backtests` | 最多 32 组，未知时用空数组。每次有唯一 `id`、`kind`（`historical` 历史或 `synthetic` 合成）、`partition`（`train`、`validation`、`out_of_sample`、`stress`）、`start`、`end`（首尾交易日 YYYY-MM-DD）、`instruments`（含目标和全部参考的实际映射）、`spec_sha256`、`data_sha256` 和 `metrics` |
+| `metrics` | 正整数 `bars`、非负整数 `fills`，美元口径 `initial_cash_usd`、`turnover_usd`、`fees_usd`，基点口径 `net_return_bps`、非负回撤幅度 `max_drawdown_bps`。可加 `sharpe`、`slippage_bps`。除两个计数外使用十进制字符串，最多十位整数和八位小数。单次运行详细报告、复权、成交假设和输入清单单独归档 |
+
+先用空回测数组运行 `compile-paper` 得到规范 `spec` 的 `spec_sha256`。每次回测附上该摘要和不可变输入清单或数据文件的 SHA-256，均为 64 个小写十六进制字符。所有参与计算的证券都需有角色。同一代码的不同市场写法不能占两个角色。改变参数要重做受影响的回测，追加记录要新发版本。编译器能校验规则摘要、字段和角色一致性。它无法凭字符串判断股票和 ETF 分类、交易所、合约身份、真实业绩或行情授权，须在私有证券主表和经纪商处另行核实。
+
+管理员在 Web 选择已读回的版本后准备 JSON 草稿，或本地构造同样的对象。根字段为 `apiVersion`（`fertile.finance/paper-binding/v1`）、`kind`（`PaperBinding`）、模板 `id`、`version`、`strategy_sha256`（完整文档 `content_sha256`）、完整 `instruments` 和 `backtest_id`。明确选择记录时必须全角色逐字匹配。更换任一角色须选择另一条匹配记录，或明确将 `backtest_id` 设为 JSON null。不会猜测最优组合。将请求放进私有目录，文件设为 0600。
+
+```sh
+scripts/finance-strategies bind --input "$SESSION/request.json" --output "$SESSION/plan.json"
+sha256sum "$SESSION/plan.json"
+```
+
+- 默认仅接受指定且全匹配的历史记录。合成测试或未匹配组合需要显式加 `--allow-untested`。该开关不允许伪造已匹配关系。回测类型为作者声明，交易授权仍独立审批。
+- 执行器批准的是返回的 `plan_sha256`，覆盖完整绑定及其引用的模板摘要。输出目标必须尚不存在。私有缓存的 `.bindings/<plan_sha256>.json` 只在本机产生，既不随模板上传，也不能仅凭网页请求直接运行。新机器须重新核验模板并固定绑定。新计划需要单独核对已有仓位与账本。
+- v2 执行白名单仅允许交易目标，指数和比较证券只作为输入。风控始终使用目标自身的价格与成交量。一个实例只执行一个目标。衍生品关联表不提供衍生品执行权限。
+- 先升级全部校验、同步、展示和消费端，再向原目录添加新版对象。也可使用独立私有目录和空缓存试迁移，原目录继续供旧版本读写。旧同步器会拒绝含有新格式的整批对象。回退前保留原版专用目录和缓存，不重指已绑定的缓存。
+- `paper_binding_required` 表示模板尚未固定，`binding_not_pinned` 表示缺少本地绑定，`paper_backtest_mismatch` 表示某个角色与声明不一致。先复核预览、回执和映射，勿通过删除状态绕过检查。
+
+## v1 固定计划与两版共用字段
 
 顶层只有 `apiVersion`（`fertile.finance/paper-strategy/v1`）、`kind`（`PaperStrategy`）、`metadata` 和 `spec`。参考[合成边界测试](../tests/test_minute_strategy.py)中的 `document()` 了解完整结构。实际试跑配方不随代码分发。
 

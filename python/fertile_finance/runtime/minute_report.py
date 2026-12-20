@@ -39,6 +39,25 @@ def _count(n, bound):
     return n
 
 
+def _binding(audit):
+    if "binding" not in audit:
+        return {}
+    binding = audit["binding"]
+    match = binding["match"]
+    lag = binding["lag_ms"]
+    if (
+        match not in ("historical", "synthetic", "unmatched")
+        or not isinstance(lag, dict)
+        or len(lag) > 3
+    ):
+        raise ReportError("invalid_frame")
+    return {
+        "match": match,
+        "reference_count": len(lag),
+        "reference_lag_ms": max((_count(v, 90000) for v in lag.values()), default=0),
+    }
+
+
 def _code(s):
     return s if s in CODES else "unknown"
 
@@ -146,6 +165,7 @@ def report(root: Path, last: int, trace: str | None):
                     else "flat"
                     if shares == "0"
                     else "long",
+                    **_binding(audit),
                     **outcome,
                 }
             )

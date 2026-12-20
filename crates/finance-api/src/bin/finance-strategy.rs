@@ -14,7 +14,7 @@ use std::process::ExitCode;
 #[path = "finance-strategy/indicator_stream.rs"]
 mod indicator_stream;
 
-const USAGE: &str = "usage: finance-strategy schema | registry | compile [--format yaml|json] [--bindings SQLITE] <FILE|->\n       finance-strategy compile-legacy-sma <INSTRUMENT> <FAST_PERIOD> <SLOW_PERIOD> <SHARES>\n       finance-strategy compile-paper-sma <INSTRUMENT> <FAST_PERIOD> <SLOW_PERIOD> <SHARES>\n       finance-strategy evaluate-indicators\n       finance-strategy {compile-paper|register-paper} [--format yaml|json] <FILE|->\n       finance-strategy paper-list | paper-get <ID> <VERSION>";
+const USAGE: &str = "usage: finance-strategy schema | registry | compile [--format yaml|json] [--bindings SQLITE] <FILE|->\n       finance-strategy compile-legacy-sma <INSTRUMENT> <FAST_PERIOD> <SLOW_PERIOD> <SHARES>\n       finance-strategy compile-paper-sma <INSTRUMENT> <FAST_PERIOD> <SLOW_PERIOD> <SHARES>\n       finance-strategy evaluate-indicators\n       finance-strategy {compile-paper|register-paper} [--format yaml|json] <FILE|->\n       finance-strategy paper-list | paper-get <ID> <VERSION>\n       finance-strategy paper-bind < BINDING.json\n       finance-strategy paper-index <SYMBOL> <END_NS> < RADAR.yaml";
 
 fn main() -> ExitCode {
     match run(std::env::args_os().skip(1).collect()) {
@@ -45,6 +45,33 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, &'static str> {
         [command] if command == "paper-list" => {
             let list = paper_strategies::index(&data_root()?).map_err(library_error)?;
             json_line(io::stdout().lock(), &list)?;
+        }
+        [command] if command == "paper-bind" => {
+            let mut bytes = Vec::new();
+            io::stdin()
+                .lock()
+                .take(4097)
+                .read_to_end(&mut bytes)
+                .map_err(|_| "invalid_paper_binding")?;
+            let plan = finance_api::strategy_bundle::bind_paper(&data_root()?, &bytes)?;
+            json_line(io::stdout().lock(), &plan)?;
+        }
+        [command, symbol, end] if command == "paper-index" => {
+            let mut bytes = Vec::new();
+            let unavailable = "paper_reference_unavailable";
+            io::stdin()
+                .lock()
+                .take(65537)
+                .read_to_end(&mut bytes)
+                .map_err(|_| unavailable)?;
+            let bar = finance_api::radar::paper_index(
+                &data_root()?,
+                &bytes,
+                symbol.to_str().ok_or(USAGE)?,
+                end.to_str().and_then(|v| v.parse().ok()).ok_or(USAGE)?,
+            )
+            .map_err(|_| unavailable)?;
+            json_line(io::stdout().lock(), &bar)?;
         }
         [command, id, version] if command == "paper-get" => {
             let plan = paper_strategies::get_version(

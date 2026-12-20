@@ -136,6 +136,11 @@ def compiler(*args, raw=b""):
             "paper_version_missing",
             "paper_library_full",
             "paper_storage",
+            "invalid_paper_binding",
+            "strategy_digest_mismatch",
+            "strategy_not_verified",
+            "paper_backtest_mismatch",
+            "paper_reference_unavailable",
         ):
             if result.stderr.strip() == code.encode():
                 raise LibraryError(code)
@@ -143,10 +148,52 @@ def compiler(*args, raw=b""):
     return json.loads(result.stdout, object_pairs_hook=_unique_object)
 
 
+def _binding_path(digest, *, create=False):
+    cache = _root() / "private-strategies"
+    _private(cache, directory=True)
+    folder = cache / ".bindings"
+    if create:
+        folder.mkdir(mode=0o700, exist_ok=True)
+    _private(folder, directory=True)
+    return folder / (digest + ".json")
+
+
+def _binding(raw):
+    bound = compiler("paper-bind", raw=raw)
+    digest = bound["plan_sha256"]
+    _require(
+        bound["canonical"].encode() == raw and sha256(raw).hexdigest() == digest,
+        "invalid_paper_binding",
+    )
+    try:
+        _require(_read(_binding_path(digest), 4096) == raw, "strategy_changed")
+    except FileNotFoundError:
+        raise LibraryError("binding_not_pinned") from None
+    request = json.loads(raw)
+    preview = bound["strategy"]
+    spec = json.loads(preview["canonical"])["spec"]
+    return MinutePlan(
+        request["instruments"]["target"],
+        digest,
+        preview["strategy"]["warmup_bars"],
+        dict(spec, asset=spec["inputs"]["target"]),
+        instruments=request["instruments"],
+        strategy_sha256=request["strategy_sha256"],
+        match=bound["evidence"],
+    )
+
+
 def load_plan(raw, *, pinned=False):
+    try:
+        request = json.loads(raw, object_pairs_hook=_unique_object)
+    except (ValueError, RecursionError):
+        raise LibraryError("invalid_paper_strategy") from None
+    if isinstance(request, dict) and request.get("kind") == "PaperBinding":
+        return _binding(raw)
     preview = compiler("compile-paper", "--format", "json", "-", raw=raw)
     item = preview["strategy"]
     content = preview["canonical"].encode()
+    _require("instrument_id" in item, "paper_binding_required")
     _require(item["content_sha256"] == sha256(content).hexdigest(), "invalid_plan")
     if pinned:
         local = compiler("paper-get", item["id"], item["version"])
@@ -426,9 +473,37 @@ def pin(id_, version, digest, output):
         digest == item["content_sha256"] == sha256(raw).hexdigest(),
         "strategy_digest_mismatch",
     )
+    _require("instrument_id" in item, "paper_binding_required")
     _require(not output.is_relative_to(_root()), "unsafe_path")
     _write(output, raw)
     return item
+
+
+def bind(request: Path, output: Path, *, allow_untested=False):
+    """Store a separate local approval candidate. Never sync bindings."""
+    _require(not output.is_relative_to(_root()), "unsafe_path")
+    bound = compiler("paper-bind", raw=_read(request, 4096))
+    _require(
+        bound["evidence"] == "historical" or allow_untested,
+        "experimental_binding_requires_opt_in",
+    )
+    item = bound["strategy"]["strategy"]
+    raw = bound["canonical"].encode()
+    digest = sha256(raw).hexdigest()
+    _require(digest == bound["plan_sha256"], "invalid_paper_binding")
+    _private(output.parent, directory=True)
+    target = _binding_path(digest, create=True)
+    try:
+        _write(target, raw)
+    except FileExistsError:
+        _require(_read(target, 4096) == raw, "strategy_changed")
+    _write(output, raw)
+    return {
+        "plan_sha256": digest,
+        "strategy_sha256": item["content_sha256"],
+        "reference_count": item["reference_count"],
+        "evidence": bound["evidence"],
+    }
 
 
 def main():
@@ -445,6 +520,10 @@ def main():
     select.add_argument("--version", required=True)
     select.add_argument("--sha256", required=True)
     select.add_argument("--output", type=Path, required=True)
+    assign = commands.add_parser("bind", allow_abbrev=False)
+    assign.add_argument("--input", type=Path, required=True)
+    assign.add_argument("--output", type=Path, required=True)
+    assign.add_argument("--allow-untested", action="store_true")
     triage = commands.add_parser("report", allow_abbrev=False)
     query = triage.add_mutually_exclusive_group()
     query.add_argument("--last", type=int, default=30)
@@ -462,6 +541,15 @@ def main():
                 except ReportError as exc:
                     raise LibraryError(str(exc)) from None
                 print(json.dumps(result, separators=(",", ":")))
+                return 0
+            if args.command == "bind":
+                print(
+                    json.dumps(
+                        bind(
+                            args.input, args.output, allow_untested=args.allow_untested
+                        )
+                    )
+                )
                 return 0
             if args.command == "pin":
                 print(

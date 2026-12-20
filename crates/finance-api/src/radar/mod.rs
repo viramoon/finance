@@ -7,6 +7,8 @@ pub(crate) mod interest;
 mod minute_sync;
 mod model;
 pub(crate) mod options;
+mod paper;
+pub use paper::paper_index;
 mod review;
 mod scanner;
 mod session;
@@ -17,6 +19,10 @@ mod theta;
 pub use config::Config;
 pub(crate) use model::{RadarFocus, RadarScope};
 pub use state::trial::evidence;
+
+pub(crate) fn is_reference_index(symbol: &str) -> bool {
+    minute_sync::reference_kind(symbol) == Some("index")
+}
 
 use crate::{
     ApiError, ErrorBody,
