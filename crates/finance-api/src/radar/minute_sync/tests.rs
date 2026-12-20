@@ -52,6 +52,175 @@ fn page(job: &Job, start: u16, end: u16) -> Page {
 }
 
 #[test]
+fn today_is_ready_before_deep_history_without_advancing_the_contiguous_cursor() {
+    let (dir, mut store) = make(1);
+    let now = clock("2025-12-08T15:31:03Z");
+    store.plan(now).unwrap();
+    assert_eq!(store.planned.to_string(), "2025-11-28");
+    let observed = Page {
+        day: now.day,
+        symbol: "SYN00000".into(),
+        identity: Identity {
+            venue: "NASDAQ".into(),
+            con_id: 1,
+        },
+        minutes: Minutes::from([(571, Bar::parse("1", "2", "1", "2", "9").unwrap())]),
+    };
+    store.save(&observed, None, now.utc).unwrap();
+    let cfg = store.cfg.clone();
+    drop(store);
+    let mut store = Store::open(dir.path(), cfg).unwrap().unwrap();
+    for _ in 0..5 {
+        store.plan(now).unwrap();
+    }
+    assert_eq!(store.planned, now.day);
+    assert_eq!(
+        store
+            .db
+            .query_row("SELECT actual FROM jobs WHERE day='2025-12-08'", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        store
+            .db
+            .query_row("SELECT count(*) FROM jobs", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        7
+    );
+}
+
+#[test]
+fn explicit_references_resume_without_changing_equity_membership() {
+    let (dir, db) = make(1);
+    let base = db.cfg.clone();
+    let mut settings = (*base).clone();
+    let first: NaiveDate = "2025-11-25".parse().unwrap();
+    let refs = &mut settings
+        .ib
+        .as_mut()
+        .unwrap()
+        .full_market
+        .as_mut()
+        .unwrap()
+        .references;
+    refs.insert("VIX".into(), first);
+    refs.insert("VX-20251126".into(), first);
+    settings.validate().unwrap();
+    let configured = Arc::new(settings.clone());
+    drop(db);
+    let mut db = Store::open(dir.path(), configured.clone())
+        .unwrap()
+        .unwrap();
+    let count = |s: &Store, sql: &str| s.db.query_row(sql, [], |r| r.get::<_, u32>(0)).unwrap();
+    let mut changed = settings.clone();
+    changed
+        .ib
+        .as_mut()
+        .unwrap()
+        .venues
+        .insert("VIX".into(), "NYSE".into());
+    changed.validate().unwrap();
+    assert!(Store::check(dir.path(), &changed).is_err());
+    // Independent of the equity handoff on the 26th. No expired morning page.
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM jobs WHERE asset='future' AND venue='CFE'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM jobs WHERE asset='index' AND venue='CBOE'"
+        ),
+        2
+    );
+    assert_eq!(count(&db, "SELECT count(*) FROM listings"), 1);
+    let now = clock("2025-11-28T15:31:03Z");
+    db.plan(now).unwrap();
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM jobs WHERE expected=210"),
+        2
+    );
+    let job = db.reserve(now).unwrap().unwrap();
+    assert_eq!(job.symbol, "VIX");
+    db.failure(&job, &MarketError::NotEntitled, now.utc.timestamp_millis())
+        .unwrap();
+    drop(db);
+    let mut db = Store::open(dir.path(), base).unwrap().unwrap();
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM jobs WHERE cause='unselected' AND due_ms IS NULL"
+        ),
+        3
+    );
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM jobs WHERE due_ms IS NOT NULL"),
+        1
+    );
+    let request = Request {
+        day: now.day,
+        symbol: "VIX".into(),
+        identity: Some(Identity {
+            venue: "CBOE".into(),
+            con_id: 123,
+        }),
+        attempt: None,
+    };
+    assert!(
+        Store::permission(&db.db, &request, now.utc.timestamp_millis())
+            .unwrap()
+            .is_ok()
+    );
+    db.db
+        .execute(
+            "UPDATE jobs SET state='retry',cause='reviewed',due_ms=0
+        WHERE asset='index' AND day='2025-11-25'",
+            [],
+        )
+        .unwrap();
+    let ready = clock("2025-11-28T15:31:13Z");
+    assert!(db.reserve(ready).unwrap().is_none());
+    assert_eq!(db.reserve(ready).unwrap().unwrap().symbol, "SYN00000");
+    drop(db);
+    let db = Store::open(dir.path(), configured).unwrap().unwrap();
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM jobs WHERE cause='not_entitled'"),
+        1
+    );
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM jobs WHERE due_ms IS NOT NULL"),
+        4
+    );
+    for name in ["VX-20251125", "VX-20250229", "VX-2025121", "IBM", "U888"] {
+        settings
+            .ib
+            .as_mut()
+            .unwrap()
+            .full_market
+            .as_mut()
+            .unwrap()
+            .references
+            .insert(name.into(), first);
+        assert!(settings.validate().is_err());
+        settings
+            .ib
+            .as_mut()
+            .unwrap()
+            .full_market
+            .as_mut()
+            .unwrap()
+            .references
+            .remove(name);
+    }
+}
+
+#[test]
 fn independent_ten_thousand_names_exclude_the_holiday_and_use_actual_close() {
     let (_dir, mut db) = make(10_000);
     let before = clock("2025-11-28T17:59:59Z");

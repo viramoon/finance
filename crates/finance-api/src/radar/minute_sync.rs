@@ -22,6 +22,8 @@ use std::{
     },
 };
 use tokio::sync::{mpsc, oneshot, watch};
+mod references;
+pub(super) use references::{reference_kind, valid_references};
 
 const DB: &str = "market-radar/minutes-v1.sqlite";
 const LEASE_MS: i64 = 180_000;
@@ -48,6 +50,7 @@ pub(super) struct Store {
     reader: Arc<std::sync::Mutex<Connection>>,
     cfg: Arc<Config>,
     planned: NaiveDate,
+    latest: NaiveDate,
     turn: u32,
 }
 
@@ -72,7 +75,7 @@ pub(super) struct Identity {
 impl Identity {
     pub fn confirmed(contract: &RadarContract) -> Option<Self> {
         Some(Self {
-            venue: contract.stock_venue()?.to_owned(),
+            venue: contract.history_venue()?.to_owned(),
             con_id: contract.con_id(),
         })
     }
@@ -144,6 +147,9 @@ impl Store {
                 .map_err(|_| anyhow::anyhow!("cannot open IB history"))?
                 .context("initialize the IB universe with finance-ingest first")?;
             check_db(&db, cfg)?;
+            if read_store::has_table(&db, "reference_scope")? {
+                references::checked_scope(&db, cfg)?;
+            }
         }
         Ok(())
     }
@@ -152,7 +158,7 @@ impl Store {
         if cfg.ib.as_ref().is_none_or(|b| b.full_market.is_none()) {
             return Ok(None);
         }
-        let db = read_store::open_queue(root, Path::new(DB))
+        let mut db = read_store::open_queue(root, Path::new(DB))
             .map_err(|_| anyhow::anyhow!("invalid IB history store"))?;
         let planned = check_db(&db, &cfg)?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
@@ -168,6 +174,14 @@ impl Store {
                 day TEXT NOT NULL,symbol TEXT NOT NULL,expected INTEGER,actual INTEGER,
                 updated_ns INTEGER,con_id INTEGER,bars BLOB,cause TEXT NOT NULL);"
         )?;
+        let latest = db
+            .query_row(
+                "SELECT max(?1,coalesce((SELECT max(day) FROM jobs),?1))",
+                [planned.to_string()],
+                |r| r.get::<_, String>(0),
+            )?
+            .parse()?;
+        references::reconcile(&mut db, &cfg, latest)?;
         let reader = read_store::open(root, Path::new(DB))
             .map_err(|_| anyhow::anyhow!("cannot open history permissions"))?
             .context("missing history permissions")?;
@@ -177,24 +191,33 @@ impl Store {
             reader: Arc::new(std::sync::Mutex::new(reader)),
             cfg,
             planned,
+            latest,
             turn: 0,
         }))
     }
 
     fn plan(&mut self, now: Clock) -> Result<()> {
         // Limit each pass so a long outage cannot monopolize the writer.
-        for _ in 0..3 {
+        // Seed today's jobs before walking years of dated membership. The
+        // contiguous watermark must still visit every intervening day.
+        for i in 0..3 {
             if self.planned >= now.day {
                 break;
             }
-            let day = self.planned.succ_opt().context("invalid handoff day")?;
+            let ahead = i == 0 && self.latest < now.day && (now.day - self.planned).num_days() > 3;
+            let day = if ahead {
+                now.day
+            } else {
+                self.planned.succ_opt().context("invalid handoff day")?
+            };
             let tx = self
                 .db
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             if session::close(day, &self.cfg) > 0 {
                 let end = cutoff(day, &self.cfg)?;
+                references::plan(&tx, &self.cfg, end)?;
                 tx.execute(
-                    "INSERT INTO jobs(day,symbol,venue,asset,con_id,source,expected,state,due_ms)
+                    "INSERT OR IGNORE INTO jobs(day,symbol,venue,asset,con_id,source,expected,state,due_ms)
                     SELECT ?1,symbol,venue,asset,con_id,'ibkr',?2,'waiting',?3 FROM listings
                     WHERE since<=?1 AND (until_day IS NULL OR until_day>=?1)",
                     params![
@@ -227,12 +250,18 @@ impl Store {
                 }
             }
             tx.execute("DELETE FROM early_denials WHERE day=?1", [day.to_string()])?;
+            if ahead {
+                tx.commit()?;
+                self.latest = day;
+                continue;
+            }
             tx.execute(
                 "UPDATE handoff SET planned_through=?1 WHERE id=1",
                 [day.to_string()],
             )?;
             tx.commit()?;
             self.planned = day;
+            self.latest = self.latest.max(day);
         }
         Ok(())
     }
@@ -273,10 +302,10 @@ impl Store {
                 continue;
             }
             let sql = if newest {
-                "SELECT day,symbol,venue,con_id,tries,expected,closed_tries FROM jobs
+                "SELECT day,symbol,venue,con_id,tries,expected,closed_tries,asset FROM jobs
                  WHERE due_ms<=?1 AND day=?2 ORDER BY due_ms,symbol LIMIT 1"
             } else {
-                "SELECT day,symbol,venue,con_id,tries,expected,closed_tries FROM jobs
+                "SELECT day,symbol,venue,con_id,tries,expected,closed_tries,asset FROM jobs
                  WHERE due_ms<=?1 AND day<=?2 ORDER BY due_ms,day,symbol LIMIT 1"
             };
             let end = if newest {
@@ -294,6 +323,7 @@ impl Store {
                         r.get::<_, i64>(4)?,
                         r.get::<_, u16>(5)?,
                         r.get::<_, i64>(6)?,
+                        r.get::<_, String>(7)?,
                     ))
                 })
                 .optional()?;
@@ -301,10 +331,23 @@ impl Store {
                 break;
             }
         }
-        let Some((date, symbol, venue, con_id, tries, expected, closed)) = row else {
+        let Some((date, symbol, venue, con_id, tries, expected, closed, asset)) = row else {
             return Ok(None);
         };
         let day = date.parse()?;
+        if matches!(asset.as_str(), "index" | "future")
+            && !references::matches(&self.cfg, &symbol, &venue, &asset, day)
+        {
+            // A legacy retry command may have revived an out-of-scope row.
+            // Quarantine only that row, keeping the equity lane operational.
+            tx.execute(
+                "UPDATE jobs SET state='blocked',cause='unselected',due_ms=NULL
+                WHERE day=? AND symbol=? AND source='ibkr'",
+                params![date, symbol],
+            )?;
+            tx.commit()?;
+            return Ok(None);
+        }
         let actual_close = session::close(day, &self.cfg);
         if actual_close != OPEN + expected {
             // A calendar change must not destroy prior observations or take
@@ -349,11 +392,7 @@ impl Store {
         let clock = if ms < close_ms { now } else { end };
         ensure!(
             valid_root(&symbol)
-                && !matches!(
-                    symbol.as_str(),
-                    "SPX" | "VIX" | "VVIX" | "XSP" | "NDX" | "RUT"
-                )
-                && !symbol.starts_with("VX-")
+                && references::matches(&self.cfg, &symbol, &venue, &asset, day)
                 && clock.day == day
                 && clock.settled() > OPEN
                 && end.close - OPEN == expected,
@@ -459,7 +498,12 @@ impl Store {
             if let Some((venue, id, state, cause, tries)) = row
                 && identity.matches(&venue, id)
             {
-                if state == "blocked" && !matches!(cause.as_deref(), Some("calendar" | "damaged")) {
+                if state == "blocked"
+                    && !matches!(
+                        cause.as_deref(),
+                        Some("calendar" | "damaged" | "unselected")
+                    )
+                {
                     return Ok(Err(refusal(cause.as_deref().unwrap_or_default())));
                 }
                 if request
@@ -497,7 +541,7 @@ impl Store {
         };
         let date = day.to_string();
         let tx = self.db.unchecked_transaction()?;
-        if day > self.planned {
+        if day > self.planned && day != self.latest {
             tx.execute(
                 "INSERT OR REPLACE INTO early_denials VALUES(?1,?2,?3,?4,?5)",
                 params![date, symbol, identity.venue, identity.con_id, cause],
@@ -522,7 +566,7 @@ impl Store {
             .query_row(
                 "SELECT venue,con_id FROM jobs WHERE day=?1 AND symbol=?2 AND source='ibkr'
                 AND (state NOT IN ('complete','blocked')
-                     OR (state='blocked' AND cause IN ('calendar','damaged')))",
+                     OR (state='blocked' AND cause IN ('calendar','damaged','unselected')))",
                 params![date, symbol],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i32>>(1)?)),
             )

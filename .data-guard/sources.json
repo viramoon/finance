@@ -266,7 +266,7 @@
       "source": "美股日历和提前收盘的固定规则表与公历复活节算法。源码内的月份、日期常数触发数值检测，无采集样本。用 sh scripts/export-radar-review-source.sh 导出，运行 cargo test --locked -p finance-api --lib eastern_clock 验证。"
     },
     "crates/finance-api/src/radar/ib.rs": {
-      "sha256": "8153500369fb4cae7a80f2a71ab907f4423e02fbe300fb13d04cc3e665f3004d",
+      "sha256": "e06537822bb102483e575353667a26de14945c6b5a0a24aed3cebc267f269d49",
       "generator": "crates/finance-api/src/radar/tests.rs",
       "seed": "fixed",
       "source": "代码与只读采集测试在进程内构造空分钟页、虚构标的和固定递进时钟，验证回补重试、额度和开盘缓冲。运行 cargo test --workspace --locked radar，无真实账户或行情样本。"
@@ -296,31 +296,31 @@
       "source": "仅进程内生成固定期权合约、模拟报价及成交。回环 WebSocket 检查订阅确认、重发和停机，不访问真实服务。运行 cargo test --locked -p finance-api --lib radar::tape。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
     },
     "tests/test_market_ingest.py": {
-      "sha256": "e98064dd350b30415e68b0293ef3f91d09443c379219db70ee0893d4d508c121",
+      "sha256": "a702c54a18d99dd578c047193ddb85951bad5e5bad832d1e10e995e8a3ae7198",
       "generator": "scripts/export-ingest-review-sources.sh",
       "seed": "fixed",
       "source": "仅离线生成代码目录、固定分钟、模拟合约、逐笔和 OI。双目录和本机 HTTP 替身均使用临时目录或回环地址。运行 python -B -m unittest discover -s tests -p test_market_ingest.py。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
     },
     "crates/finance-api/src/radar/minute_sync/tests.rs": {
-      "sha256": "8044ce4614c007f5bc68439eab9cd652922d61226f36e172824d560155dff185",
+      "sha256": "224be66e46c2f257b3a75e2fb50bd1e6d310ff3523b880b1c1d0b9c6fbedc332",
       "generator": "scripts/export-ingest-review-sources.sh",
       "seed": "fixed",
       "source": "用 1 万个虚构标的、固定交易时钟和精确合成分钟验证队列。日历摘要由 history_partitions.sessions 在 2007 至 2035 年逐日输出日期和收盘分钟后计算。运行 cargo test --locked -p finance-api --lib radar::minute_sync。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
     },
     "docs/integrations/market-ingest.md": {
-      "sha256": "23b098405d71b50dca929f46c87fa6c086cc13a4c059e6865759f243aa119088",
+      "sha256": "113b3033bcaaaf5c3c5094be3b35c51d0bf8493db8e230f577d21d10f48ea8ce",
       "generator": "scripts/export-ingest-review-sources.sh",
       "seed": "fixed",
       "source": "说明文档只列出 OHLCV 文件的字段名、固定演示日期和虚构标的，不含行情样本。用 scripts/finance-ingest --help 核对参数。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
     },
     "tests/test_option_history.py": {
-      "sha256": "6076750b2744fbd2789795ee06fbfd8154132683107478e6ecded487af28c474",
+      "sha256": "6285bee8a6d0509c3668d2fcf549e34c9ab2cd5274dbdcc309766845a270638d",
       "generator": "scripts/export-option-history-review-sources.sh",
       "seed": "fixed",
       "source": "手工设定的虚构合约、固定时钟和十进制成交，用临时 SQLite、双目录和回环 CSV 替身核验各配对及恢复。用 sh scripts/export-option-history-review-sources.sh 导出审查源码。"
     },
     "python/fertile_finance/data_layer/option_history/store.py": {
-      "sha256": "60e4115961ba065ee444b35337309f12adac97515de6972ca5bfd284c5ceac29",
+      "sha256": "50e3304515e352fe5c46aeb67fdf2ddb56c93b051d649180707d57b769a14f46",
       "generator": "scripts/export-option-history-review-sources.sh",
       "seed": "fixed",
       "source": "手写的设置范围、交易时钟、期权根别名和本地账本逻辑。没有导入数据。用 sh scripts/export-option-history-review-sources.sh 导出审查源码。"
@@ -342,6 +342,18 @@
       "generator": "scripts/export-history-review-sources.sh",
       "seed": "fixed",
       "source": "使用本地临时目录、模拟双副本、固定时刻和虚构合约，检查读回、不可变索引、空间保护、策略预热及恢复。使用 sh scripts/export-history-review-sources.sh 导出审查源码。"
+    },
+    "crates/finance-api/src/radar/coverage.rs": {
+      "sha256": "aa2380546fc207f71f79cb086340c91be34aaa27121766b14d9fac3b2b9a0844",
+      "generator": "scripts/export-ingest-review-sources.sh",
+      "seed": "fixed",
+      "source": "分钟覆盖 DTO 和本地查询源码，只含时段边界与固定状态，无行情样本。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
+    },
+    "crates/finance-api/src/radar/coverage/tests.rs": {
+      "sha256": "cbf71029ebe72148c64776d5c2ed7a8f8f0e403ea83f5939548d27ceed813416",
+      "generator": "scripts/export-ingest-review-sources.sh",
+      "seed": "fixed",
+      "source": "用内存 SQLite、虚构标的和固定价格验证授权、覆盖和分钟边界。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
     }
   }
 }

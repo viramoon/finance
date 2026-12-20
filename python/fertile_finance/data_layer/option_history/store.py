@@ -94,6 +94,10 @@ class Settings:
     start_minute: int = 570
     slice_minutes: int = 10
     min_free_mb: int = 2048
+    # OHLC and Trade Quote have independent entitlements.
+    trade_quotes: bool = True
+    ohlc: str = "off"
+    intraday_ohlc: tuple[str, ...] = ()
 
     def multiplier(self, root: str):
         return self.multipliers.get(
@@ -116,6 +120,10 @@ class Settings:
         if not isinstance(roots, list) or not 1 <= len(roots) <= 500:
             raise ValueError("expected option focus list")
         obj["focus"] = tuple(root_name(x) for x in roots)
+        hot = obj.get("intraday_ohlc", [])
+        if not isinstance(hot, list):
+            raise ValueError("expected intraday option roots")
+        obj["intraday_ohlc"] = tuple(root_name(x) for x in hot)
         cfg = cls(**obj)
         if not TOKEN.fullmatch(cfg.license) or len(set(roots)) != len(roots):
             raise ValueError("invalid settings")
@@ -125,9 +133,18 @@ class Settings:
         integer(cfg.slice_minutes, 1, 1440)
         integer(cfg.min_free_mb, 128, 10_000_000)
         if any(
-            type(b) is not bool for b in (cfg.all_roots, cfg.minutes, cfg.daily_greeks)
+            type(b) is not bool
+            for b in (cfg.all_roots, cfg.minutes, cfg.daily_greeks, cfg.trade_quotes)
         ):
             raise ValueError("invalid switches")
+        if (
+            cfg.ohlc not in ("off", "focus", "all")
+            or (cfg.ohlc == "all" and not cfg.all_roots)
+            or (hot and cfg.ohlc == "off")
+            or len(set(hot)) != len(hot)
+            or not set(hot).issubset(roots)
+        ):
+            raise ValueError("invalid OHLC selection")
         if not Decimal(0) < DecimalText(cfg.premium).decimal <= 10**15:
             raise ValueError("invalid threshold")
         for mapping, lower, upper in (
@@ -140,6 +157,12 @@ class Settings:
                 root_name(root)
                 integer(value, lower, upper)
         return cfg
+
+    def scope(self):
+        identity = [sorted(self.focus), self.daily_greeks, self.minutes, self.all_roots]
+        if self.ohlc != "off" or not self.trade_quotes:
+            identity.extend([self.trade_quotes, self.ohlc, sorted(self.intraday_ohlc)])
+        return canonical(identity)
 
     def projection_version(self):
         return canonical(
@@ -200,20 +223,30 @@ def selected_scope(db, cfg):
     db.execute("CREATE TEMP TABLE IF NOT EXISTS selected(root TEXT PRIMARY KEY)")
     db.execute("DELETE FROM selected")
     db.executemany("INSERT INTO selected VALUES(?)", ((r,) for r in cfg.focus))
+    db.execute("CREATE TEMP TABLE IF NOT EXISTS hot(root TEXT PRIMARY KEY)")
+    db.execute("DELETE FROM hot")
+    db.executemany("INSERT INTO hot VALUES(?)", ((r,) for r in cfg.intraday_ohlc))
     allowed = """CASE
         WHEN kind IN ('quotes','trades') THEN ?1
         WHEN kind='oi' THEN ?1 OR root IN selected
         WHEN kind='eod' THEN ?2 AND (?1 OR root IN selected)
         WHEN kind='minute' THEN ?3 AND root IN selected
-        ELSE root IN selected END"""
-    return allowed, (cfg.all_roots, cfg.daily_greeks, cfg.minutes)
+        WHEN kind='ohlc' THEN ?4 OR (?5 AND root IN selected)
+        WHEN kind='ohlc_live' THEN ?5 AND root IN hot
+        ELSE ?6 AND root IN selected END"""
+    return allowed, (
+        cfg.all_roots,
+        cfg.daily_greeks,
+        cfg.minutes,
+        cfg.ohlc == "all",
+        cfg.ohlc != "off",
+        cfg.trade_quotes,
+    )
 
 
 def apply_scope(db, cfg, *, force=False):
     """Suspend stale requests on entitlement changes, retaining all past evidence."""
-    key = canonical(
-        [sorted(cfg.focus), cfg.daily_greeks, cfg.minutes, cfg.all_roots]
-    ).decode()
+    key = cfg.scope().decode()
     if (
         not force
         and db.execute("SELECT 1 FROM active_scope WHERE identity=?", (key,)).fetchone()

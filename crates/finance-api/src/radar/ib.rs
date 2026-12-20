@@ -268,7 +268,7 @@ async fn fetch(
     period: Duration,
 ) -> Fetch {
     let result = async {
-        let target = peer.radar_contract(&job.symbol, Some(&job.venue)).await?;
+        let target = peer.radar_history_contract(&job.symbol, &job.venue).await?;
         let identity = Identity::confirmed(&target).ok_or(MarketError::UnconfirmedContract)?;
         if !identity.matches(&job.venue, job.con_id) {
             return Err(MarketError::UnconfirmedContract);
@@ -374,6 +374,7 @@ impl Backfill {
             Ok(_)
                 | Err(MarketError::UnconfirmedContract
                     | MarketError::NotEntitled
+                    | MarketError::ExpiredContract
                     | MarketError::InvalidRequest)
         ) {
             self.finished.insert(s.to_string());

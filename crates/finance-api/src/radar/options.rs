@@ -34,8 +34,8 @@ const COLUMNS: usize = 8;
 const PRINTS: usize = 50;
 const MILLIS: u32 = 86_400_000;
 pub(super) struct Reader {
-    root: PathBuf,
-    limit: Arc<tokio::sync::Semaphore>,
+    pub(super) root: PathBuf,
+    pub(super) limit: Arc<tokio::sync::Semaphore>,
 }
 impl Reader {
     pub(super) fn new(root: PathBuf) -> Self {
@@ -46,13 +46,13 @@ impl Reader {
     }
 }
 
-fn open(dir: &Path, license: &str) -> Result<Connection> {
+pub(super) fn open_ledger(dir: &Path, name: &str) -> Result<Connection> {
     let private = read_store::private_directory(dir, Path::new("market-radar"), false)?
         .context("missing study")?;
     for suffix in ["", "-wal", "-shm", "-journal"] {
         match statat(
             &private,
-            format!("options-v1.sqlite{suffix}"),
+            format!("{name}{suffix}"),
             AtFlags::SYMLINK_NOFOLLOW,
         ) {
             Ok(st)
@@ -64,10 +64,14 @@ fn open(dir: &Path, license: &str) -> Result<Connection> {
             _ => anyhow::bail!("private study unavailable"),
         }
     }
-    let db = read_store::open(dir, Path::new("market-radar/options-v1.sqlite"))
+    let db = read_store::open(dir, &Path::new("market-radar").join(name))
         .map_err(|_| anyhow::anyhow!("unavailable"))?
         .context("missing study")?;
     db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN DEFERRED;")?;
+    Ok(db)
+}
+pub(super) fn open(dir: &Path, license: &str) -> Result<Connection> {
+    let db = open_ledger(dir, "options-v1.sqlite")?;
     let ok: bool = db.query_row(
         "SELECT version=1 AND license=? FROM option_owner WHERE id=1",
         [license],
@@ -150,7 +154,7 @@ pub struct HeatmapQuery {
     pub strike_offset: Option<u32>,
     pub center: Option<String>,
 }
-fn mills(s: &str) -> Option<i64> {
+pub(super) fn mills(s: &str) -> Option<i64> {
     let p = positive_price(s)?;
     let m = p.checked_mul(Decimal::from(1000))?;
     m.fract()

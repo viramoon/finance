@@ -104,6 +104,7 @@ def read_sessions(
                 raise ValueError("different history provider or license")
             row = db.execute(
                 """SELECT * FROM jobs WHERE day=? AND symbol=? AND venue=? AND source=?
+                          AND asset IN ('stock','etf')
                           AND state='complete' AND updated_ns<=?""",
                 (day, symbol, venue, source, cutoff),
             ).fetchone()
@@ -481,6 +482,7 @@ def publish(
             license_id = grants[0 if series.source == "ibkr" else 1]
             imported_ns = grants["imported_ns"]
             query = """SELECT day,symbol FROM jobs WHERE state='complete' AND source=? AND day BETWEEN ? AND ?
+                      AND asset IN ('stock','etf')
                       AND bars IS NOT NULL"""
             parameters = (series.source, str(first), str(last))
         else:

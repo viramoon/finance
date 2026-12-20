@@ -67,12 +67,16 @@ pub struct Broker {
 pub struct FullMarket {
     pub interval_ms: i64,
     pub max_in_flight: usize,
+    /// Independently authorized start dates. Never inferred from options roots.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub references: BTreeMap<String, NaiveDate>,
 }
 impl Default for FullMarket {
     fn default() -> Self {
         Self {
             interval_ms: 1500,
             max_in_flight: 3,
+            references: BTreeMap::new(),
         }
     }
 }
@@ -202,7 +206,8 @@ impl Config {
                     && b.full_market
                         .as_ref()
                         .is_none_or(|f| (400..=60_000).contains(&f.interval_ms)
-                            && (1..=3).contains(&f.max_in_flight))
+                            && (1..=3).contains(&f.max_in_flight)
+                            && super::minute_sync::valid_references(b, f))
                     && b.backfill <= 20_000
                     && b.venues.iter().all(|(s, v)| valid_root(s)
                         && v.len() <= 16

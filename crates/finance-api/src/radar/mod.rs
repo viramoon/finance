@@ -1,6 +1,7 @@
 //! Opt-in, private, read-only market radar.
 pub(crate) mod alerts;
 mod config;
+pub(crate) mod coverage;
 mod ib;
 pub(crate) mod interest;
 mod minute_sync;

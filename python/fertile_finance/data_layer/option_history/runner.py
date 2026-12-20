@@ -7,7 +7,7 @@ import json
 import os
 from time import monotonic_ns, time_ns
 
-from ..history_partitions import canonical, sessions
+from ..history_partitions import sessions
 from ..ingest_minutes import NY
 from .analysis import merge_audit
 from .collect import SECOND, attempt, next_job, plan, read_live
@@ -34,7 +34,9 @@ def heartbeat(db, cfg, now):
 
         problem = f"""work INDEXED BY problems WHERE state IN ('blocked','retry')
             AND ({allowed}) AND """
-        blocked = count(problem + "state='blocked'", flags)
+        blocked = count(
+            problem + "state='blocked' AND (kind!='ohlc_live' OR attempts>0)", flags
+        )
         retrying = count(
             problem + "state='retry' AND reason IS NOT 'unreported'", flags
         )
@@ -95,9 +97,7 @@ def status(db, start, end, root=None):
 def schedule(db, cfg, today, now):
     # Independent planning cursor per coverage choice. Changing focus must not
     # advance the cursor for the former list, or imply it was always followed.
-    key = sha256(
-        canonical([sorted(cfg.focus), cfg.daily_greeks, cfg.minutes, cfg.all_roots])
-    ).hexdigest()
+    key = sha256(cfg.scope()).hexdigest()
     old = db.execute(
         "SELECT through_day FROM schedules WHERE identity=?", (key,)
     ).fetchone()
