@@ -195,7 +195,8 @@ def refresh(
     with db:
         db.execute("BEGIN IMMEDIATE")
         meta = db.execute(
-            "SELECT roster_date,roster_digest,planned_through FROM handoff WHERE id=1"
+            """SELECT roster_date,roster_digest,max(planned_through,
+            coalesce((SELECT max(day) FROM jobs),planned_through)) FROM handoff WHERE id=1"""
         ).fetchone()
         old = {
             row[0]: Listing(*row)

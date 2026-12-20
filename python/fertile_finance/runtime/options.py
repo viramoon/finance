@@ -48,6 +48,12 @@ def parser():
                 "--root", type=lambda s: s if s == "*" else root_name(s)
             )
             target.add_argument("--all-denied", action="store_true")
+            target.add_argument(
+                "--recheck-ohlc",
+                type=root_name,
+                metavar="ROOT",
+                help="recheck settled 1m slices for one root, including previously successful batches",
+            )
         elif name == "restore":
             sub.add_argument("--root", type=root_name, required=True)
             sub.add_argument("--archive-config", type=Path, required=True)
@@ -165,9 +171,18 @@ def run(args, stop):
             case "retry":
                 with db:
                     rows = db.execute(
-                        """UPDATE work SET state='waiting',reason=NULL,next_ns=0 WHERE ((? AND reason='denied') OR root=?)
-                        AND day BETWEEN ? AND ? AND state IN ('retry','blocked','empty')""",
-                        (args.all_denied, args.root, str(args.start), str(args.end)),
+                        """UPDATE work SET state='waiting',reason=NULL,
+                        next_ns=CASE WHEN kind='ohlc_live' AND attempts=0 THEN next_ns ELSE 0 END
+                        WHERE day BETWEEN ? AND ? AND
+                        ((((? AND reason='denied') OR root=?) AND state IN ('retry','blocked','empty'))
+                        OR (kind='ohlc' AND root=? AND state IN ('done','empty','retry','blocked')))""",
+                        (
+                            str(args.start),
+                            str(args.end),
+                            args.all_denied,
+                            args.root,
+                            args.recheck_ohlc,
+                        ),
                     ).rowcount
                     db.execute("DELETE FROM active_scope")
                 apply_scope(db, cfg, force=True)

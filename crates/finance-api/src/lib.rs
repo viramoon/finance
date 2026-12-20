@@ -298,6 +298,7 @@ fn router_with_read_sources(
         radar::options::option_heatmap,
         radar::options::option_prints,
         radar::options::option_reconciliation,
+        radar::coverage::minute_coverage,
         market_options::analytics::exposure,
         market_options::analytics::history,
         market_options::flow::observations,

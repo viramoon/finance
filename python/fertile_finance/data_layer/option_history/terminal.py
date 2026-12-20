@@ -35,6 +35,8 @@ def request(job, today):
             "end_date": params["date"],
         }
     params.update(start_time=clock(lo), end_time=clock(hi - 1))
+    if kind in ("ohlc", "ohlc_live"):
+        return "history/ohlc", {**params, "interval": "1m"}
     if kind == "minute":
         return "history/greeks/second_order", {
             **params,
@@ -81,6 +83,8 @@ def fields(path):
         )
     elif path.endswith("open_interest"):
         keys.update(("timestamp", "open_interest"))
+    elif path.endswith("/ohlc"):
+        keys.update(("timestamp", "open", "high", "low", "close", "volume", "count"))
     elif "/greeks/" in path:
         keys.update(
             (

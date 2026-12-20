@@ -27,7 +27,8 @@ def work_counts(db, day, root):
             """SELECT kind,COUNT(*) AS total,
         SUM(state='done') AS ready,SUM(state='empty') AS empty, SUM(state='paused') AS paused,
         SUM(state IN ('blocked','expired','retry')) AS failed,MAX(completed_ns) AS latest
-        FROM work WHERE day=? AND root=? AND state!='split' GROUP BY kind ORDER BY kind""",
+        FROM work WHERE day=? AND root=? AND state!='split'
+        AND kind NOT IN ('ohlc','ohlc_live') GROUP BY kind ORDER BY kind""",
             (day, root),
         )
     ]

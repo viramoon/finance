@@ -392,6 +392,12 @@ class Case(unittest.TestCase):
             dict(http_port=True),
             dict(focus=["U09"]),
             dict(http_host="not-local"),
+            dict(ohlc=True),
+            dict(ohlc="all"),
+            dict(trade_quotes=0),
+            dict(intraday_ohlc=[SYN]),
+            dict(ohlc="focus", intraday_ohlc=["OTHER"]),
+            dict(ohlc="focus", intraday_ohlc=[SYN, SYN]),
         ):
             path.write_text(json.dumps({**settings, **patch}))
             with self.assertRaises((TypeError, ValueError)):
@@ -409,6 +415,286 @@ class Case(unittest.TestCase):
             research(self.base, replace(self.cfg, license="other"), write=False),
         ):
             pass
+
+    def test_minute_ohlc_scope_and_daily_directory(self):
+        from fertile_finance.data_layer.option_history.store import apply_scope
+
+        cfg = replace(
+            self.cfg,
+            daily_greeks=False,
+            trade_quotes=False,
+            ohlc="all",
+            all_roots=True,
+            intraday_ohlc=(SYN,),
+        )
+        apply_scope(self.db, cfg)
+        plan(self.db, cfg, D0, D0, STAMP, daily_only=True)
+        import_rows(
+            self.db,
+            cfg,
+            (DAY, "*", "quotes", 0, 86400000),
+            [{"symbol": "ANOTHER"}],
+            STAMP,
+        )
+        self.assertEqual(
+            self.db.execute(
+                "SELECT count(*) FROM work WHERE kind LIKE 'ohlc%'"
+            ).fetchone()[0],
+            0,
+        )
+        plan(self.db, cfg, D0, D0, STAMP)
+        import_rows(
+            self.db, cfg, (DAY, "*", "trades", 0, 86400000), [{"symbol": "MORE"}], STAMP
+        )
+        self.assertEqual(
+            {row[0] for row in self.db.execute("SELECT DISTINCT kind FROM work")},
+            {"trades", "quotes", "oi", "ohlc"},
+        )
+        self.assertEqual(
+            self.db.execute("SELECT count(*) FROM work WHERE kind='ohlc'").fetchone()[
+                0
+            ],
+            3,
+        )
+        apply_scope(self.db, self.cfg)
+        self.assertEqual(
+            self.db.execute(
+                "SELECT count(*) FROM work WHERE kind='ohlc' AND state='paused'"
+            ).fetchone()[0],
+            3,
+        )
+        apply_scope(self.db, replace(cfg, ohlc="focus"))
+        self.assertEqual(
+            [
+                row[0]
+                for row in self.db.execute(
+                    "SELECT root FROM work WHERE kind='ohlc' AND state='waiting'"
+                )
+            ],
+            [SYN],
+        )
+
+    def test_omitted_live_print_has_one_idempotent_settlement_recheck(self):
+        from fertile_finance.data_layer.ingest_snapshots import RequestError
+        from fertile_finance.data_layer.option_history.runner import heartbeat
+
+        cfg = replace(
+            self.cfg,
+            intraday_ohlc=(SYN,),
+            trade_quotes=False,
+            ohlc="focus",
+            daily_greeks=False,
+        )
+        db = self.db
+        first = midnight(D0) + (OPEN + 63000) * 10**6
+        plan(db, cfg, D0, D0, first)
+        base = self.base
+
+        class Source:
+            def __init__(self):
+                self.base = base
+
+            @contextmanager
+            def rows(self, *_):
+                if fail:
+                    raise RequestError(fail)
+                yield data, acquired
+
+        fail = 570
+        acquired = first
+        self.assertEqual(
+            attempt(db, cfg, Source(), next_job(db, first, 0), D0), "oversized"
+        )
+        second = first + 60 * 10**9
+        job = next_job(db, second, 0)
+        assert job is not None
+        self.assertEqual(job[2], "ohlc_live")
+        row = dict(
+            **CONTRACT,
+            timestamp=DAY + "T09:31:00.000",
+            open="1",
+            high="2",
+            low="1",
+            close="2",
+            volume="2",
+            count="1",
+        )
+        fail = 0
+        acquired = second
+        data = [row]
+        self.assertEqual(attempt(db, cfg, Source(), job, D0), "ok")
+        db.execute("UPDATE work SET state='done' WHERE kind='oi'")
+        db.commit()
+        job = next_job(db, STAMP, 0)
+        heartbeat(db, cfg, STAMP)
+        self.assertEqual(
+            db.execute("SELECT blocked FROM option_health").fetchone()[0], 0
+        )
+        acquired = STAMP
+        data = [dict(row, timestamp=DAY + "T09:32:00.000")]
+        self.assertEqual(attempt(db, cfg, Source(), job, D0), "ok")
+        self.assertIsNone(next_job(db, STAMP, 0))
+        self.assertEqual(next_job(db, STAMP + 60 * 10**9, 0), job)
+        acquired += 60 * 10**9
+        data.append(row)
+        self.assertEqual(attempt(db, cfg, Source(), job, D0), "ok")
+        self.assertEqual(
+            db.execute(
+                "SELECT count(*) FROM option_bars WHERE provisional=0"
+            ).fetchone()[0],
+            2,
+        )
+        self.assertIsNone(next_job(db, acquired, 0))
+        self.assertEqual(attempt(db, cfg, Source(), job, D0), "ok")
+        data.append(row)
+        self.assertEqual(attempt(db, cfg, Source(), job, D0), "invalid")
+
+    def test_busy_live_lane_rotates_roots_and_reserves_history(self):
+        roots = tuple(f"R{x:03d}" for x in range(10))
+        cfg = replace(
+            self.cfg,
+            focus=roots,
+            intraday_ohlc=roots,
+            trade_quotes=False,
+            ohlc="focus",
+            daily_greeks=False,
+            interval_ms=12000,
+        )
+        first = midnight(D0) + (OPEN + 63000) * 10**6
+        plan(self.db, cfg, D0, D0, first)
+        seen = set()
+        for turn in range(20):
+            job = next_job(self.db, first + turn * 12 * 10**9, turn)
+            assert job is not None
+            self.assertEqual(job[2], "oi" if turn % 5 >= 3 else "ohlc_live")
+            if job[2] == "ohlc_live":
+                seen.add(job[1])
+            self.db.execute(
+                """UPDATE work SET state=CASE WHEN root='R000' AND kind='ohlc_live' THEN 'blocked' ELSE 'done' END,
+                      attempts=attempts+1 WHERE day=? AND root=? AND kind=? AND lo=? AND hi=?""",
+                job,
+            )
+        self.assertEqual(seen, set(roots))
+
+    def test_closed_minute_priority_lag_and_settlement(self):
+        cfg = replace(
+            self.cfg,
+            daily_greeks=False,
+            trade_quotes=False,
+            ohlc="focus",
+            intraday_ohlc=(SYN,),
+        )
+        db = self.db
+        first = midnight(D0) + (OPEN + 63000) * 10**6
+        plan(db, cfg, D0, D0, first)
+        self.assertEqual(plan(db, cfg, D0, D0, first), 0)
+        self.assertEqual(
+            db.execute("SELECT count(*) FROM work WHERE kind='ohlc_live'").fetchone()[
+                0
+            ],
+            210,
+        )
+        before = next_job(db, first - 1, 0)
+        assert before is not None
+        self.assertEqual(before[2], "oi")
+        job = next_job(db, first, 0)
+        deep = next_job(db, first, 4)
+        assert deep is not None
+        self.assertEqual(deep[2], "oi")
+        self.assertEqual(job, (DAY, SYN, "ohlc_live", OPEN, OPEN + 60000))
+        path, params = request(job, D0)
+        self.assertEqual(path, "history/ohlc")
+        self.assertEqual(
+            params,
+            dict(
+                symbol=SYN,
+                date="20251128",
+                expiration="*",
+                start_time="09:30:00.000",
+                end_time="09:30:59.999",
+                interval="1m",
+            ),
+        )
+        row = dict(
+            **CONTRACT,
+            timestamp=DAY + "T09:30:00.000",
+            open="1.123456789",
+            high="2.0",
+            low="1",
+            close="1.5",
+            volume="9",
+            count="2",
+        )
+        self.assertRaises(
+            ValueError, import_rows, db, cfg, job, [row], first - 4 * 10**9
+        )
+        base = self.base
+
+        class Source:
+            def __init__(self):
+                self.base = base
+
+            @contextmanager
+            def rows(self, *_):
+                yield records, acquired
+
+        acquired = first
+        for bad in (
+            row,
+            dict(row, low="1.2"),
+            dict(row, count="10"),
+            dict(row, volume="10000000000001"),
+            dict(row, timestamp=DAY + "T09:30:01.000"),
+            dict(row, symbol="OTHER"),
+        ):
+            records = [row, bad]
+            self.assertEqual(attempt(db, cfg, Source(), job, D0), "invalid")
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM option_bars").fetchone()[0], 0
+            )
+        records = [
+            row,
+            dict(row, right="put"),
+            dict(row, strike="102", volume="0", count="0"),
+        ]
+        self.assertEqual(attempt(db, cfg, Source(), job, D0), "ok")
+        self.assertEqual(
+            db.execute(
+                "SELECT count(*) FROM option_bars WHERE provisional=1"
+            ).fetchone()[0],
+            3,
+        )
+        self.assertIsNone(
+            db.execute("SELECT open FROM option_bars WHERE volume=0").fetchone()[0]
+        )
+        self.assertEqual(db.execute("SELECT count(*) FROM dirty").fetchone()[0], 0)
+        acquired = STAMP
+        job = next_job(db, STAMP, 0)
+        assert job is not None
+        self.assertEqual(job[2], "oi")
+        self.assertEqual(
+            db.execute("SELECT count(*) FROM work WHERE state='expired'").fetchone()[0],
+            209,
+        )
+        db.execute("UPDATE work SET state='done' WHERE kind='oi'")
+        db.commit()
+        job = next_job(db, STAMP, 0)
+        self.assertEqual(job, (DAY, SYN, "ohlc", OPEN, 780 * 60000))
+        records[0] = dict(row, close="1.1")
+        self.assertEqual(attempt(db, cfg, Source(), job, D0), "ok")
+        self.assertEqual(
+            [
+                tuple(x)
+                for x in db.execute(
+                    "SELECT right,minute,open,close,available_ns,provisional FROM option_bars WHERE volume>0 ORDER BY right"
+                )
+            ],
+            [
+                ("C", 570, "1.123456789", "1.1", STAMP, 0),
+                ("P", 570, "1.123456789", "1.5", first, 0),
+            ],
+        )
+        self.assertIsNone(next_job(db, STAMP, 0))
 
     def test_listing_days_and_previous_week_reconstruction(self):
         class Stub:

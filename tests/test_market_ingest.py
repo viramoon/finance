@@ -294,6 +294,63 @@ class MarketIngestTests(unittest.TestCase):
             publish(self.base, self.history, "seed", release=True)["released"], 0
         )
 
+    def test_reference_scope_and_overlapping_source_days(self):
+        self.init()
+        with ledger(self.base, MINUTES, write=True) as db, db:
+            db.executescript("""
+            CREATE TABLE reference_scope(symbol TEXT PRIMARY KEY,since TEXT,venue TEXT);
+            INSERT INTO reference_scope VALUES('VIX','9999-12-31','CBOE');
+            INSERT INTO reference_scope VALUES('NDX','2025-11-01','NASDAQ');
+            INSERT INTO jobs(day,symbol,venue,asset,expected,source,state,cause) VALUES
+             ('2025-11-28','VIX','CBOE','index',210,'ibkr','blocked','not_entitled'),
+             ('2025-11-28','NDX','NASDAQ','index',210,'ibkr','blocked','not_entitled');
+            """)
+        first, second = coverage(self.base, DAY, DAY)["minutes"]["days"]
+        self.assertEqual(
+            (first["source"], first["bars"], first["causes"]), ("databento", 210, {})
+        )
+        self.assertEqual(
+            (second["source"], second["causes"]), ("ibkr", {"not_entitled": 2})
+        )
+        self.assertEqual(retry_blocked(self.base, DAY, "not_entitled")["requeued"], 1)
+        with ledger(self.base, MINUTES) as db:
+            self.assertEqual(
+                db.execute(
+                    "SELECT symbol FROM jobs WHERE due_ms IS NOT NULL"
+                ).fetchone()[0],
+                "NDX",
+            )
+
+    def test_calendar_repair_covers_missing_scopes_independently(self):
+        self.init()
+        day = date(2025, 12, 1)
+        with ledger(self.base, MINUTES, write=True) as db, db:
+            db.executescript("""
+              UPDATE handoff SET planned_through='2025-12-01';
+              CREATE TABLE reference_scope(symbol TEXT PRIMARY KEY,since TEXT,venue TEXT);
+              INSERT INTO reference_scope VALUES('VIX','2025-11-20','CBOE'),
+                ('VX-20251201','2025-11-20','CFE'),('VX-20251203','2025-11-20','CFE');
+              INSERT INTO jobs(day,symbol,venue,asset,expected,source,state,cause)
+              VALUES('2025-12-01','VIX','CBOE','index',390,'ibkr','blocked','not_entitled');
+            """)
+            size = db.execute("SELECT count(*) FROM listings").fetchone()[0]
+        self.assertEqual(
+            retry_blocked(self.base, day, "calendar")["requeued"], size + 1
+        )
+        self.assertEqual(retry_blocked(self.base, day, "calendar")["requeued"], 0)
+        with ledger(self.base, MINUTES) as db:
+            self.assertEqual(
+                [
+                    r[0]
+                    for r in db.execute("SELECT symbol FROM jobs WHERE asset='future'")
+                ],
+                ["VX-20251203"],
+            )
+            self.assertEqual(
+                db.execute("SELECT cause FROM jobs WHERE symbol='VIX'").fetchone()[0],
+                "not_entitled",
+            )
+
     def test_permission_refusal_requires_explicit_review(self):
         self.init()
         with ledger(self.base, MINUTES, write=True) as db, db:

@@ -187,6 +187,9 @@ fn minute_error(error: ibapi::Error) -> Option<MarketError> {
                 if text.contains("permission") || text.contains("not subscribed") {
                     return Some(MarketError::NotEntitled);
                 }
+                if text.contains("expired") {
+                    return Some(MarketError::ExpiredContract);
+                }
                 if text.contains("query returned no data") {
                     return None;
                 }
@@ -213,6 +216,7 @@ fn transport_error(error: ibapi::Error) -> MarketError {
             MarketError::Timeout
         }
         ibapi::Error::Notice(notice) if notice.code == 200 => MarketError::UnconfirmedContract,
+        ibapi::Error::Notice(notice) if notice.code == 166 => MarketError::ExpiredContract,
         ibapi::Error::Notice(notice) => match request_notice_kind(&notice) {
             MarketNotice::NotEntitled => MarketError::NotEntitled,
             MarketNotice::Pacing => MarketError::Pacing,
@@ -854,7 +858,15 @@ mod tests {
                 Some(super::MarketError::InvalidRequest)
             ));
         }
+        assert!(matches!(
+            issue(166, "HMDS"),
+            Some(super::MarketError::ExpiredContract)
+        ));
         for code in [162, 165] {
+            assert!(matches!(
+                issue(code, "Expired contract: query returned no data"),
+                Some(super::MarketError::ExpiredContract)
+            ));
             for message in ["No market data permissions", "Not subscribed"] {
                 assert!(matches!(
                     issue(code, message),

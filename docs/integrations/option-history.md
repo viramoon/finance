@@ -14,6 +14,37 @@
 
 开通前复核最新产品目录、历史年限、当地许可与交易所权限。期权根精确匹配。SPX、SPXW 与 VIX、VIXW 独立处理。VIX 期权和 VX 期货分开采集。这里不获取 CFE 期货、订单簿深度、券商成交回报或做市商真实账户。公开成交也无法识别开平仓。任何外部带参与者身份或开平标记的审计数据都需另行授权并核对场所覆盖。
 
+## 分钟行情和缺口
+
+按 [ThetaData 订阅表](https://thetadata.net/docs/Articles/Getting-Started/Subscriptions.html)，期权 Value、Standard、Pro 标示的历史最早可访问日分别为 2020-01-01、2016-01-01、2012-06-01。以当前账号授权、产品实际记录和合约挂牌时间为准。Stocks、Indices 按独立产品授权。这里仅使用 Options，不从 Greeks 附带的底层中间价合成股票 OHLCV。
+
+在下方配置中选择以下开关。原有配置默认 `ohlc="off"`、`intraday_ohlc=[]`、`trade_quotes=true`。只订 Options Value 时，可将以下字段合并进配置。雷达授权同时用 `theta.history_only: true`，关闭 `capture_trades`。
+
+```json
+{
+  "ohlc": "focus",
+  "intraday_ohlc": ["SPY", "SPXW"],
+  "trade_quotes": false,
+  "daily_greeks": false,
+  "minutes": false
+}
+```
+
+- [OHLC](https://thetadata.net/docs/operations/option_history_ohlc.html) 直取一分钟成交柱。每个根按全部到期日、行权价、两侧查询，保留精确价格、成交量、笔数和本地可见时间。`minutes` 仍只表示二阶 Greeks，`trade_quotes` 控制历史逐笔配对。OI 仍是日级发布。
+- `focus` 对重点根安排全日复核。`ohlc="all"` 要求 `all_roots=true`，按两份每日目录并集扩展，先评估磁盘和时间。`plan --daily-only` 不创建新分钟计划。切换权限会暂停越界任务，历史区间需重新 `plan`。跟随模式首次默认只排最近两个交易日。
+- `intraday_ohlc` 须是 `focus` 的子集。盘中从闭合后约 3 秒开始请求，按最近一次覆盖轮转，繁忙时每五次优先分三次给热点，另两次给当日与深历史。超过五分钟的过时请求由盘后复核接管。全日请求在收市后约五分钟到期，响应过大按整分钟递归分片。频率是目标，根越多、响应越慢越容易落后。
+- 商品时间戳是分钟起点，收盘整点不另建柱。已收到的盘中柱在复核前标为临时。盘后漏掉盘中有成交的分钟会再查一次，仍缺时保留临时标识。也可运行 `option_study retry --start 2025-11-28 --end 2025-11-28 --recheck-ohlc SPY`，再执行同步。相同记录保留首次可见时间，单次响应内重复、已确认值冲突或未闭合柱整批拒绝。明确返回零量零笔只记状态，不造价格。
+
+只读接口 `GET /api/v1/market/radar/coverage` 需要 `symbol,start,end`，最多 93 个自然日。期权须同时提交 `expiry,strike,right`（C 或 P）。`detail` 可指定区间内一天返回真实分钟柱。使用纽约交易日和分钟起点。底层读取 [IBKR 分钟队列](market-ingest.md)，期权读取独立 OHLC 表。每个交易日从 `start_minute` 起，每字符一分钟。休市及到期后返回空序列。授权不匹配或缺少私有账本会拒绝读取，不发起采集。
+
+| 编码 | 含义 |
+| --- | --- |
+| b / p | 已有柱 / 盘中临时柱 |
+| z / q | 明确零成交 / 临时零成交 |
+| n / l | 已查询未给柱 / 盘中已查未给柱，均不能据此认定零成交 |
+| u / w / r / x | 未排程 / 等待 / 重试 / 已阻断或暂停，另查当日状态和原因 |
+| a / s / f | 已归档释放 / 独立种子未展示 / 分钟尚未结束 |
+
 ## 初次设置
 
 1. 使用与 finance 一致的 Python 3.12 环境及已登录的本机 v3 Terminal。启用雷达时配置 `theta.access`，产品为 `thetadata/options`，`backup_personal_drive` 关闭。只有 Standard 时可设 `theta.history_only: true`，防止启动 Full Trade Stream 与自动到期日轮询。此模式与 `capture_trades: true` 互斥。Pro 实收设置见[长期采集](market-ingest.md)。
@@ -30,6 +61,9 @@
   "interval_ms": 500,
   "premium": "100000",
   "all_roots": false,
+  "ohlc": "focus",
+  "intraday_ohlc": ["SPY"],
+  "trade_quotes": true,
   "minutes": false,
   "daily_greeks": true,
   "slice_minutes": 10,
@@ -37,7 +71,7 @@
 }
 ```
 
-3. 先小范围评估响应大小、占盘和处理速度。按需将 `all_roots` 打开，以每日有报价或成交的期权目录并集为全市场范围，只补 OI 和日终 Greeks。目录本身未出现的合约没有覆盖保证。所有重点根按全部到期日和行权价分片，不设近月或虚实值截断。分钟 Greeks 需显式开启 `minutes`。缩小重点列表或降档后重启，旧任务会暂停，恢复配置后可继续。若调整行权乘数、阈值或时间窗口，另建数据根重新计算，以免拼接不同口径。
+3. 先小范围评估响应大小、占盘和处理速度。按需将 `all_roots` 打开，以每日有报价或成交的期权目录并集为全市场范围，默认补 OI 和按需启用的日终 Greeks。目录本身未出现的合约没有覆盖保证。所有重点根按全部到期日和行权价分片，不设近月或虚实值截断。分钟 Greeks 需显式开启 `minutes`。缩小重点列表或降档后重启，旧任务会暂停，恢复配置后可继续。若调整行权乘数、阈值或时间窗口，另建数据根重新计算，以免拼接不同口径。
 4. 默认从 09:30 ET 起，按交易日历取常规收盘，含收盘毫秒，处理提前收市。支持 `start_minute` 与按根的 `extra_minutes`，例如有许可且合约适用时给特定根增加 15 分钟。此窗口不跨午夜，不保证含全部延长时段。默认每张 100，带数字的调整合约无默认乘数。特殊交割和非标准合约须用 `multipliers` 显式核准，例如 `{"TEST1": 50}`。未核准时仍保留价量和方向，不报金额和 GEX。
 
 ## 初始化与持续运行

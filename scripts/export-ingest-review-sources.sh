@@ -4,6 +4,8 @@ set -eu
 root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 exec git -C "$root" archive --format=tar HEAD -- \
     crates/finance-api/src/radar/minute_sync/tests.rs \
+    crates/finance-api/src/radar/coverage/tests.rs \
+    crates/finance-api/src/radar/coverage.rs \
     crates/finance-api/src/radar/tape/tests.rs \
     docs/integrations/market-ingest.md \
     tests/test_ingest_recovery.py \

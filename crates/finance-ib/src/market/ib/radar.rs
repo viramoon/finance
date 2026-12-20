@@ -31,6 +31,13 @@ impl RadarContract {
     pub fn stock_venue(&self) -> Option<&str> {
         self.stock_venue.as_deref()
     }
+    /// Index and single-expiry future pages use their verified direct venue.
+    pub fn history_venue(&self) -> Option<&str> {
+        match self.contract.security_type {
+            SecurityType::Index | SecurityType::Future => Some(self.contract.exchange.as_str()),
+            _ => self.stock_venue(),
+        }
+    }
     fn verify(&self, session: &PaperMarket) -> Result<(), MarketError> {
         if !Weak::ptr_eq(&self.peer, &Arc::downgrade(&session.peer)) {
             return Err(MarketError::UnconfirmedContract);
@@ -128,7 +135,22 @@ impl PaperMarket {
         name: &str,
         primary: Option<&str>,
     ) -> Result<RadarContract, MarketError> {
-        let mut request = query(name, primary)?;
+        self.confirm_radar(query(name, primary)?).await
+    }
+
+    /// Include expired futures only for finite historical requests. This never
+    /// substitutes the active future for a historical maturity.
+    pub async fn radar_history_contract(
+        &self,
+        name: &str,
+        venue: &str,
+    ) -> Result<RadarContract, MarketError> {
+        let mut request = query(name, Some(venue))?;
+        request.include_expired = request.security_type == SecurityType::Future;
+        self.confirm_radar(request).await
+    }
+
+    async fn confirm_radar(&self, mut request: Contract) -> Result<RadarContract, MarketError> {
         let details = self
             .peer
             .while_connected(bounded_request(

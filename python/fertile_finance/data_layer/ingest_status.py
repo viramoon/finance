@@ -33,16 +33,16 @@ def coverage(base: Path, start: date, end: date, *, symbol: str | None = None) -
                  sum(state='blocked') AS blocked, sum(state='running') AS running,
                  sum(state='retry') AS retry,sum(state='waiting') AS waiting,
                  sum(state='sparse') AS seed_sparse,sum(tries) AS requests,sum(archive IS NOT NULL) AS archived
-                 FROM jobs WHERE day BETWEEN ? AND ? GROUP BY day,source ORDER BY day""",
+                 FROM jobs WHERE day BETWEEN ? AND ? GROUP BY day,source ORDER BY day,source""",
                 (str(local.date()), str(local.date()), closed, *params),
             ):
-                window[row["day"]] = {**dict(row), "causes": {}}
+                window[row["day"], row["source"]] = {**dict(row), "causes": {}}
             for row in db.execute(
-                """SELECT day,cause,count(*) FROM jobs WHERE day BETWEEN ? AND ?
-                   AND cause IS NOT NULL GROUP BY day,cause""",
+                """SELECT day,source,cause,count(*) FROM jobs WHERE day BETWEEN ? AND ?
+                   AND cause IS NOT NULL GROUP BY day,source,cause""",
                 params,
             ):
-                window[row[0]]["causes"][row[1]] = row[2]
+                window[row[0], row[1]]["causes"][row[2]] = row[3]
             result["minutes"] = {
                 **dict(head),
                 "seed_validation_required": not seed_checked(db),
@@ -94,33 +94,49 @@ def coverage(base: Path, start: date, end: date, *, symbol: str | None = None) -
 def retry_blocked(base: Path, day: date, reason: str) -> dict:
     with ledger(base, MINUTES, write=True) as db, db:
         now = time_ns() // 1_000_000
+        scope = "asset IN ('stock','etf')"
+        references = db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='reference_scope'"
+        ).fetchone()
+        if references:
+            scope += """ OR EXISTS(SELECT 1 FROM reference_scope s
+                WHERE s.symbol=jobs.symbol AND s.venue=jobs.venue AND s.since<=jobs.day)"""
         changed = db.execute(
-            """UPDATE jobs SET state='retry',cause=CASE WHEN cause='calendar' THEN 'calendar_reviewed' ELSE 'reviewed' END,
+            f"""UPDATE jobs SET state='retry',cause=CASE WHEN cause='calendar' THEN 'calendar_reviewed' ELSE 'reviewed' END,
             actual=CASE WHEN cause='damaged' THEN 0 ELSE actual END,
             bars=CASE WHEN cause='damaged' THEN NULL ELSE bars END,
             updated_ns=CASE WHEN cause='damaged' THEN NULL ELSE updated_ns END,
             due_ms=?
-            WHERE day=? AND source='ibkr' AND state='blocked' AND cause=?""",
+            WHERE day=? AND source='ibkr' AND state='blocked' AND cause=? AND ({scope})""",
             (now, str(day), reason),
         ).rowcount
-        if reason == "calendar" and not changed:
+        if reason == "calendar":
             # A mistaken full-day closure advanced the watermark without
             # creating any rows. Recover only this reviewed XNYS session.
             allowed = db.execute(
-                """SELECT 1 FROM handoff WHERE through_day<? AND planned_through>=?
-                AND NOT EXISTS(SELECT 1 FROM jobs WHERE day=?)""",
-                (str(day),) * 3,
+                "SELECT through_day<? FROM handoff WHERE planned_through>=?",
+                (str(day),) * 2,
             ).fetchone()
             if allowed and (daily := sessions(day, day, allow_empty=True)):
                 session = daily[0]
-                changed = db.execute(
-                    """INSERT INTO jobs(day,symbol,venue,asset,con_id,source,expected,state,due_ms)
-                    SELECT ?1,symbol,venue,asset,con_id,'ibkr',?2,'waiting',?3 FROM listings
-                    WHERE since<=?1 AND (until_day IS NULL OR until_day>=?1)""",
-                    (
-                        str(day),
-                        (session.closes - session.opens) // MINUTE,
-                        max(now, (session.opens + MINUTE) // 1_000_000 + 3000),
-                    ),
-                ).rowcount
+                params = (
+                    str(day),
+                    (session.closes - session.opens) // MINUTE,
+                    max(now, (session.opens + MINUTE) // 1_000_000 + 3000),
+                )
+                if allowed[0]:
+                    changed += db.execute(
+                        """INSERT OR IGNORE INTO jobs(day,symbol,venue,asset,con_id,source,expected,state,due_ms)
+                        SELECT ?1,symbol,venue,asset,con_id,'ibkr',?2,'waiting',?3 FROM listings
+                        WHERE since<=?1 AND (until_day IS NULL OR until_day>=?1)""",
+                        params,
+                    ).rowcount
+                if references:
+                    changed += db.execute(
+                        """INSERT OR IGNORE INTO jobs(day,symbol,venue,asset,source,expected,state,due_ms)
+                        SELECT ?1,symbol,venue,CASE WHEN symbol LIKE 'VX-%' THEN 'future' ELSE 'index' END,
+                        'ibkr',?2,'waiting',?3 FROM reference_scope WHERE since<=?1
+                        AND (symbol NOT LIKE 'VX-%' OR substr(symbol,4)>replace(?1,'-',''))""",
+                        params,
+                    ).rowcount
     return {"requeued": changed}

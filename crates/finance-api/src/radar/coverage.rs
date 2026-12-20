@@ -1,0 +1,278 @@
+//! Minute-level evidence from the private staging ledgers. A read never queues
+//! a broker request, opens an archive, or infers trades from OI, quotes or Greeks.
+mod option;
+#[cfg(test)]
+mod tests;
+mod underlying;
+
+use super::{
+    ApiError, Config, ErrorBody, ReadSources, invalid,
+    minute_sync::reference_kind,
+    options, parse,
+    session::{self, Clock},
+    unavailable,
+};
+use anyhow::{Context, Result, ensure};
+use axum::{
+    Json,
+    extract::{Query, rejection::QueryRejection},
+};
+use chrono::{NaiveDate, Utc};
+use finance_collector::{
+    market_ingress::ProductPolicy,
+    radar::{
+        bars::{Bar, OPEN},
+        exact, morning_settlement, valid_root,
+    },
+};
+use finance_market_protocol::DecimalText;
+use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
+use utoipa::{IntoParams, ToSchema};
+
+#[derive(Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in=Query)]
+pub struct CoverageQuery {
+    symbol: String,
+    start: NaiveDate,
+    end: NaiveDate,
+    expiry: Option<NaiveDate>,
+    strike: Option<String>,
+    right: Option<String>,
+    detail: Option<NaiveDate>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MinuteCoverage {
+    access: ProductPolicy,
+    symbol: String,
+    asset: String,
+    expiry: Option<NaiveDate>,
+    strike: Option<String>,
+    right: Option<String>,
+    as_of: String,
+    days: Vec<CoverageDay>,
+    detail: Option<NaiveDate>,
+    bars: Vec<CoverageBar>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CoverageDay {
+    session_date: NaiveDate,
+    start_minute: u16,
+    minutes: String,
+    state: String,
+    reason: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CoverageBar {
+    minute: u16,
+    open: String,
+    high: String,
+    low: String,
+    close: String,
+    volume: Option<String>,
+    trades: Option<String>,
+}
+
+struct Day {
+    date: NaiveDate,
+    start: u16,
+    mask: Vec<u8>,
+    state: &'static str,
+    reason: Option<String>,
+    detail: bool,
+    bars: Vec<CoverageBar>,
+}
+impl Day {
+    fn span(&mut self, start: u16, end: u16, code: u8) -> Result<()> {
+        ensure!(
+            start >= self.start && start < end && usize::from(end - self.start) <= self.mask.len()
+        );
+        self.mask[usize::from(start - self.start)..usize::from(end - self.start)].fill(code);
+        Ok(())
+    }
+    fn set(&mut self, state: &'static str, code: u8) {
+        self.state = state;
+        self.mask.fill(code);
+    }
+    fn bar(
+        &mut self,
+        minute: u16,
+        code: u8,
+        price: Bar,
+        volume: bool,
+        count: Option<i64>,
+    ) -> Result<()> {
+        ensure!(price.valid() && minute < 1440);
+        self.span(minute, minute + 1, code)?;
+        if self.detail {
+            self.bars.push(CoverageBar {
+                minute,
+                open: exact(price.open),
+                high: exact(price.high),
+                low: exact(price.low),
+                close: exact(price.close),
+                volume: volume.then(|| exact(price.volume)),
+                trades: count.map(|c| c.to_string()),
+            });
+        }
+        Ok(())
+    }
+    fn finish(mut self, now: Clock, bars: &mut Vec<CoverageBar>) -> Result<CoverageDay> {
+        if self.date == now.day {
+            let closed = ((now.ms.saturating_sub(2_000) / 60_000) as u16).max(self.start);
+            for slot in self.mask.iter_mut().skip(usize::from(closed - self.start)) {
+                *slot = b'f';
+            }
+            self.bars.retain(|v| v.minute < closed);
+        }
+        bars.extend(self.bars);
+        Ok(CoverageDay {
+            session_date: self.date,
+            start_minute: self.start,
+            state: self.state.to_owned(),
+            reason: self.reason,
+            minutes: String::from_utf8(self.mask)?,
+        })
+    }
+}
+
+impl CoverageQuery {
+    fn valid(&self, today: NaiveDate) -> bool {
+        let valid_contract = match (&self.expiry, &self.strike, self.right.as_deref()) {
+            (None, None, None) => {
+                !self.symbol.starts_with("VX-") || reference_kind(&self.symbol).is_some()
+            }
+            (Some(exp), Some(s), Some("C" | "P")) => {
+                !self.symbol.starts_with("VX-")
+                    && *exp >= NaiveDate::from_ymd_opt(2007, 1, 1).unwrap()
+                    && *exp <= NaiveDate::from_ymd_opt(9999, 12, 31).unwrap()
+                    && s.len() <= 32
+                    && s.parse::<DecimalText>().is_ok()
+                    && options::mills(s).is_some()
+            }
+            _ => false,
+        };
+        valid_root(&self.symbol)
+            && valid_contract
+            && self.start >= NaiveDate::from_ymd_opt(2007, 1, 1).unwrap()
+            && self.end <= today
+            && (0..93).contains(&(self.end - self.start).num_days())
+            && self
+                .detail
+                .is_none_or(|d| (self.start..=self.end).contains(&d))
+    }
+    fn outside(&self, day: NaiveDate) -> bool {
+        if let Some(expiry) = self.expiry {
+            return day > expiry || (day == expiry && morning_settlement(&self.symbol));
+        }
+        self.symbol
+            .strip_prefix("VX-")
+            .and_then(|s| NaiveDate::parse_from_str(s, "%Y%m%d").ok())
+            .is_some_and(|expiry| day >= expiry)
+    }
+    fn load(
+        self,
+        db: &Connection,
+        cfg: &Config,
+        now: Clock,
+        access: ProductPolicy,
+    ) -> Result<MinuteCoverage> {
+        let mut asset = reference_kind(&self.symbol).unwrap_or("equity");
+        let mut start = OPEN;
+        let mut extra = 0;
+        let mut has_bars = false;
+        if self.expiry.is_some() {
+            asset = "option";
+            (start, extra, has_bars) = option::settings(db, &self.symbol)?;
+        } else {
+            let granted: bool = db.query_row(
+                "SELECT version=1 AND ib_license=? FROM handoff WHERE id=1",
+                [access.license.as_str()],
+                |r| r.get(0),
+            )?;
+            ensure!(granted, "history grant mismatch");
+        }
+        let mut bars = Vec::new();
+        let mut days = Vec::new();
+        for date in self.start.iter_days().take_while(|day| *day <= self.end) {
+            let close = session::close(date, cfg);
+            let mut day = Day {
+                date,
+                start,
+                mask: Vec::new(),
+                state: "closed",
+                reason: None,
+                detail: self.detail == Some(date),
+                bars: Vec::new(),
+            };
+            if close != 0 {
+                if self.outside(date) {
+                    day.state = "outside";
+                } else {
+                    ensure!(start < close + extra && close + extra < 1440);
+                    day.mask = vec![b'u'; usize::from(close + extra - start)];
+                    day.state = "unplanned";
+                    if self.expiry.is_some() {
+                        option::load(&self, db, &mut day, has_bars)?;
+                    } else {
+                        underlying::load(&self, db, &mut day, asset)?;
+                    }
+                }
+            }
+            days.push(day.finish(now, &mut bars)?);
+        }
+        Ok(MinuteCoverage {
+            access,
+            symbol: self.symbol,
+            asset: asset.into(),
+            expiry: self.expiry,
+            strike: self.strike,
+            right: self.right,
+            as_of: now.utc.to_rfc3339(),
+            days,
+            detail: self.detail,
+            bars,
+        })
+    }
+}
+
+#[utoipa::path(get,path="/api/v1/market/radar/coverage",params(CoverageQuery),
+    responses((status=200,body=MinuteCoverage),(status=400,body=ErrorBody),(status=503,body=ErrorBody)))]
+pub(crate) async fn minute_coverage(
+    sources: ReadSources,
+    query: Result<Query<CoverageQuery>, QueryRejection>,
+) -> Result<Json<MinuteCoverage>, ApiError> {
+    let q = parse(query)?;
+    let handle = sources.0.radar.as_ref().ok_or_else(unavailable)?;
+    let cfg = handle.config.clone();
+    let now = Clock::at(Utc::now(), &cfg);
+    if !q.valid(now.day) {
+        return Err(invalid());
+    }
+    let permit = handle
+        .options
+        .limit
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| unavailable())?;
+    let dir = handle.options.root.clone();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let (db, access) = if q.expiry.is_some() {
+            let policy = &cfg.theta.as_ref().context("options disabled")?.access;
+            (options::open(&dir, policy.license.as_str())?, policy)
+        } else {
+            let policy = &cfg.ib.as_ref().context("underlying disabled")?.access;
+            (options::open_ledger(&dir, "minutes-v1.sqlite")?, policy)
+        };
+        q.load(&db, &cfg, now, access.clone())
+    })
+    .await
+    .map_err(|_| unavailable())?
+    .map(Json)
+    .map_err(|_| unavailable())
+}

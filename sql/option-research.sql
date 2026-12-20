@@ -8,6 +8,22 @@ CREATE TABLE IF NOT EXISTS work(
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS due ON work(next_ns,day,root) WHERE state IN ('waiting','retry');
 CREATE INDEX IF NOT EXISTS problems ON work(state,kind,root,reason) WHERE state IN ('blocked','retry');
+CREATE INDEX IF NOT EXISTS bars_due ON work(day,hi,root) WHERE kind='ohlc_live' AND state IN ('waiting','retry');
+CREATE INDEX IF NOT EXISTS bars_served ON work(day,root,hi DESC)
+ WHERE kind='ohlc_live' AND attempts>0;
+CREATE TABLE IF NOT EXISTS ohlc_discovery(day TEXT PRIMARY KEY) WITHOUT ROWID;
+-- Minute of the opening timestamp, ET. No inferred trades, prices or volume.
+CREATE TABLE IF NOT EXISTS option_bars(
+ day TEXT NOT NULL,root TEXT NOT NULL,expiry TEXT NOT NULL,strike INTEGER NOT NULL,right TEXT NOT NULL,
+ minute INTEGER NOT NULL,open TEXT,high TEXT,low TEXT,close TEXT,volume INTEGER NOT NULL,trades INTEGER NOT NULL,
+ available_ns INTEGER NOT NULL,provisional INTEGER NOT NULL,
+ batch INTEGER NOT NULL,
+ PRIMARY KEY(day,root,expiry,strike,right,minute)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS preliminary ON option_bars(day,root,minute) WHERE provisional=1 AND volume>0;
+-- One monotonically increasing identity per committed response. Distinguishes
+-- a duplicate within one CSV from an operator's idempotent historical recheck.
+CREATE TABLE IF NOT EXISTS bar_sequence(id INTEGER PRIMARY KEY CHECK(id=1),seq INTEGER NOT NULL);
+INSERT OR IGNORE INTO bar_sequence VALUES(1,0);
 -- Only the active follow worker writes this single, market-data-free row.
 CREATE TABLE IF NOT EXISTS option_health(
  id INTEGER PRIMARY KEY CHECK(id=1),pid INTEGER NOT NULL,updated_ns INTEGER NOT NULL,
@@ -59,7 +75,10 @@ CREATE TABLE IF NOT EXISTS schedules(
 );
 CREATE INDEX IF NOT EXISTS overdue ON work(day,kind) WHERE kind='ordered' AND state IN ('waiting','retry');
 CREATE TABLE IF NOT EXISTS scanned(day TEXT NOT NULL,root TEXT NOT NULL,PRIMARY KEY(day,root)) WITHOUT ROWID;
-CREATE TRIGGER IF NOT EXISTS task_state AFTER UPDATE OF state ON work WHEN NEW.root!='*' BEGIN
+-- Reinstall on upgrade. Bar-only state is read directly and never rebuilds the chain.
+DROP TRIGGER IF EXISTS task_state;
+CREATE TRIGGER task_state AFTER UPDATE OF state ON work
+WHEN NEW.root!='*' AND NEW.kind NOT IN ('ohlc','ohlc_live') BEGIN
  INSERT OR IGNORE INTO dirty VALUES(NEW.day,NEW.root);
 END;
 CREATE INDEX IF NOT EXISTS new_due ON work(day DESC,CASE WHEN kind='ordered' THEN 0 WHEN kind='oi' THEN 1 ELSE 2 END,next_ns DESC,root,lo)
@@ -79,8 +98,10 @@ CREATE TABLE IF NOT EXISTS rejected_history(
 CREATE TABLE IF NOT EXISTS stream_status(
  day TEXT NOT NULL,root TEXT NOT NULL,invalid INTEGER NOT NULL,open INTEGER NOT NULL,
  PRIMARY KEY(day,root)) WITHOUT ROWID;
-CREATE TRIGGER IF NOT EXISTS task_planned AFTER INSERT ON work
-WHEN NEW.root!='*' AND EXISTS(SELECT 1 FROM reports WHERE day=NEW.day AND root=NEW.root)
+DROP TRIGGER IF EXISTS task_planned;
+CREATE TRIGGER task_planned AFTER INSERT ON work
+WHEN NEW.root!='*' AND NEW.kind NOT IN ('ohlc','ohlc_live')
+ AND EXISTS(SELECT 1 FROM reports WHERE day=NEW.day AND root=NEW.root)
 BEGIN
  INSERT OR IGNORE INTO dirty VALUES(NEW.day,NEW.root);
 END;

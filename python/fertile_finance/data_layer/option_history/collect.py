@@ -13,6 +13,7 @@ from time import time_ns
 from ..ingest_minutes import NY, OPTIONS, ledger
 from ..ingest_snapshots import RequestError
 from .analysis import dirty, rebuild
+from . import bars
 from .rows import (
     EmptyTrade,
     at,
@@ -51,6 +52,13 @@ def enqueue(db, day, root, kind, lo=0, hi=DAY, due=0):
     )
 
 
+def settle_bars(db, cfg, day, root):
+    start, end = cfg.bounds(day, root)
+    enqueue(
+        db, day, root, "ohlc", start, end - 1, midnight(day) + (end - 1 + bars.LAG) * MS
+    )
+
+
 def plan_root(db, cfg, day, root, now, *, focus=True, daily_only=False):
     day_start = midnight(day)
 
@@ -60,9 +68,18 @@ def plan_root(db, cfg, day, root, now, *, focus=True, daily_only=False):
     enqueue(db, day, root, "oi", due=after(405 * 60000))
     if cfg.daily_greeks:
         enqueue(db, day, root, "eod", due=after(1040 * 60000))
-    if not focus or daily_only:
+    if daily_only:
         return
     start, end = cfg.bounds(day, root)
+    if cfg.ohlc == "all" or (focus and cfg.ohlc == "focus"):
+        settle_bars(db, cfg, day, root)
+        if focus and root in cfg.intraday_ohlc and now < after(end - 1 + bars.LAG):
+            for lo in range(start, end - 1, bars.MINUTE):
+                hi = lo + bars.MINUTE
+                if now < after(hi + bars.LAG):
+                    enqueue(db, day, root, "ohlc_live", lo, hi, after(hi) + 3 * SECOND)
+    if not focus or not (cfg.trade_quotes or cfg.minutes):
+        return
     next_day = day_start + DAY * MS
     step = cfg.slice_minutes * 60000
     # Clip early closes. Include the exact close tick in the final partition.
@@ -70,10 +87,11 @@ def plan_root(db, cfg, day, root, now, *, focus=True, daily_only=False):
         hi = min(lo + step, end)
         if hi == end - 1:
             hi = end
-        if now < next_day:
-            enqueue(db, day, root, "ordered", lo, hi, after(hi) + 60 * SECOND)
-        for variant in ("strict", "inclusive"):
-            enqueue(db, day, root, variant, lo, hi, next_day + 90 * 60 * SECOND)
+        if cfg.trade_quotes:
+            if now < next_day:
+                enqueue(db, day, root, "ordered", lo, hi, after(hi) + 60 * SECOND)
+            for variant in ("strict", "inclusive"):
+                enqueue(db, day, root, variant, lo, hi, next_day + 90 * 60 * SECOND)
         if cfg.minutes:
             enqueue(db, day, root, "minute", lo, hi, after(hi) + 60 * SECOND)
 
@@ -90,6 +108,15 @@ def plan(db, cfg, start, end, now, *, daily_only=False):
             if cfg.all_roots:
                 for kind in ("quotes", "trades"):
                     enqueue(db, s.day, "*", kind, due=s.closes + 3600 * SECOND)
+                if cfg.ohlc == "all" and not daily_only:
+                    before += db.execute(
+                        "INSERT OR IGNORE INTO ohlc_discovery VALUES(?)", (str(s.day),)
+                    ).rowcount
+                    # Reuse an already fetched daily directory on upgrade.
+                    for (symbol,) in db.execute(
+                        "SELECT root FROM work WHERE day=? AND kind='oi'", (str(s.day),)
+                    ).fetchall():
+                        settle_bars(db, cfg, s.day, symbol)
                 if cfg.daily_greeks:
                     # Reuse a completed directory when the EOD tier is added.
                     db.execute(
@@ -145,13 +172,18 @@ def import_rows(db, cfg, job, items, ns):
     day, root, kind, lo, hi = job
     d = date.fromisoformat(day)
     n = 0
+    if kind in bars.KINDS:
+        return bars.import_bars(db, job, items, ns)
     if kind in ("trades", "quotes"):
         roots = set()
         for x in items:
             roots.add(root_name(x["symbol"]))
             n += 1
+        daily = not db.execute(
+            "SELECT 1 FROM ohlc_discovery WHERE day=?", (day,)
+        ).fetchone()
         for symbol in sorted(roots):
-            plan_root(db, cfg, d, symbol, ns, focus=False)
+            plan_root(db, cfg, d, symbol, ns, focus=False, daily_only=daily)
     elif kind in ("oi", "minute", "eod"):
         for r in items:
             if kind == "oi":
@@ -283,19 +315,36 @@ def attempt(db, cfg, terminal, job, today):
                             job,
                         ).fetchone()
                     )
+            if kind == "ohlc":
+                # One automatic second pass when the post-close response omitted
+                # an actual print observed intraday. Never erase the preliminary row.
+                partial = (
+                    db.execute(
+                        f"""SELECT 1 FROM work WHERE {JOB} AND completed_ns IS NULL
+                    AND EXISTS(SELECT 1 FROM option_bars WHERE day=work.day AND root=work.root
+                        AND provisional=1 AND volume>0 AND minute>=work.lo/60000 AND minute<work.hi/60000)""",
+                        job,
+                    ).fetchone()
+                    is not None
+                )
             # Empty snapshots are not evidence for zero open interest. Allow
             # time for the provider's initial morning publication and late batches.
             if (
                 not n
+                and kind != "ohlc_live"
+                and not partial
                 and (not responses or kind not in VARIANTS)
                 and job[0] == str(today)
                 and (
                     kind in ("oi", "eod", "quotes", "trades")
                     or ns < midnight(today) + job[4] * MS + 15 * 60 * SECOND
-                    or db.execute(
-                        "SELECT 1 FROM pairs WHERE day=? AND root=? AND ms>=? AND ms<? AND live IS NOT NULL LIMIT 1",
-                        (job[0], job[1], job[3], job[4]),
-                    ).fetchone()
+                    or (
+                        kind != "ohlc"
+                        and db.execute(
+                            "SELECT 1 FROM pairs WHERE day=? AND root=? AND ms>=? AND ms<? AND live IS NOT NULL LIMIT 1",
+                            (job[0], job[1], job[3], job[4]),
+                        ).fetchone()
+                    )
                 )
             ):
                 raise RequestError(472)
@@ -310,7 +359,7 @@ def attempt(db, cfg, terminal, job, today):
                     f"UPDATE work SET state=?,rows=?,completed_ns=?,attempts=attempts+1,reason=NULL WHERE {JOB}",
                     ("done" if n else "empty", n, ns, *job),
                 )
-            if job[1] != "*":
+            if job[1] != "*" and kind not in bars.KINDS:
                 dirty(db, job[0], job[1])
             check_managed_grants()
         return "ok"
@@ -347,6 +396,7 @@ def attempt(db, cfg, terminal, job, today):
             "inclusive",
             "ordered",
             "minute",
+            "ohlc",
         ):
             day, root, _, lo, hi = job
             half = (hi - lo) // 120000
@@ -372,14 +422,35 @@ def attempt(db, cfg, terminal, job, today):
                 f"UPDATE work SET state=?,reason=?,next_ns=?,attempts=attempts+1 WHERE {JOB}",
                 (state, reason, due, *job),
             )
-            if job[1] != "*":
+            if kind == "ohlc_live" and reason == "denied":
+                db.execute(
+                    """UPDATE work SET state='blocked',reason=? WHERE day=? AND root=?
+                    AND kind='ohlc_live' AND state IN ('waiting','retry')""",
+                    (reason, job[0], job[1]),
+                )
+            if job[1] != "*" and kind not in bars.KINDS:
                 dirty(db, job[0], job[1])
         return reason
 
 
 def next_job(db, now, turn):
-    today = datetime.fromtimestamp(now // SECOND, NY).date()
+    local = datetime.fromtimestamp(now // SECOND, NY)
+    today = local.date()
+    elapsed = ((local.hour * 60 + local.minute) * 60 + local.second) * 1000
     with db:
+        # Do not chase a live backlog forever. The independent close batch
+        # also covers restarts, skipped minutes and busy intraday periods.
+        db.execute(
+            """UPDATE work INDEXED BY bars_due SET state='expired',reason='rolled'
+            WHERE kind='ohlc_live' AND state IN ('waiting','retry') AND (day,hi)<=(?,?)""",
+            (str(today), elapsed - bars.LAG),
+        )
+        db.execute(
+            """UPDATE work INDEXED BY problems SET state='expired',reason='rolled'
+            WHERE state IN ('blocked','retry') AND state='blocked' AND kind='ohlc_live'
+            AND (day,hi)<=(?,?)""",
+            (str(today), elapsed - bars.LAG),
+        )
         db.execute(
             """UPDATE work INDEXED BY overdue SET state='expired',reason='rolled' WHERE kind='ordered' AND day<?
                     AND state IN ('waiting','retry')""",
@@ -391,6 +462,27 @@ def next_job(db, now, turn):
         (now,),
     ).fetchone():
         return None
+    # At capacity, serve the least recently covered root first, choosing its
+    # latest closed minute. No fixed alphabetical prefix gets all the slots.
+    hot = db.execute(
+        """SELECT ?1,hot.root,'ohlc_live',hot.last-60000,hot.last
+        FROM (SELECT root,max(hi) AS last FROM work INDEXED BY bars_due
+        WHERE kind='ohlc_live' AND state IN ('waiting','retry')
+        AND day=?1 AND hi<=?2 AND next_ns<=?3 GROUP BY root) hot
+        ORDER BY (SELECT hi FROM work INDEXED BY bars_served WHERE day=?1
+        AND root=hot.root AND kind='ohlc_live' AND attempts>0
+        ORDER BY hi DESC LIMIT 1),hot.last DESC,hot.root LIMIT 1""",
+        (str(today), elapsed - 3000, now),
+    ).fetchone()
+    if hot and (
+        turn % 5 < 3
+        or not db.execute(
+            """SELECT 1 FROM work INDEXED BY due WHERE state IN ('waiting','retry')
+        AND next_ns<=? AND kind!='ohlc_live' LIMIT 1""",
+            (now,),
+        ).fetchone()
+    ):
+        return tuple(hot)
     index = "old_due" if turn % 5 == 4 else "new_due"
     order = (
         "day ASC, next_ns"
@@ -399,7 +491,8 @@ def next_job(db, now, turn):
     )
     row = db.execute(
         f"""SELECT day,root,kind,lo,hi FROM work INDEXED BY {index} WHERE state IN ('waiting','retry')
-        AND next_ns<=? ORDER BY {order},root,lo LIMIT 1""",
+        AND next_ns<=? AND kind!='ohlc_live'
+        ORDER BY {order},root,lo LIMIT 1""",
         (now,),
     ).fetchone()
     return tuple(row) if row else None
@@ -586,7 +679,12 @@ def read_live(db, cfg, base, d, root, *, force=False, now=None):
                         "INSERT OR REPLACE INTO revisions VALUES(?,?,?,?,?)",
                         ((day, root, m, hints[m], rejected[m]) for m in span),
                     )
-                    if current and root in cfg.focus and count_new > previous:
+                    if (
+                        cfg.trade_quotes
+                        and current
+                        and root in cfg.focus
+                        and count_new > previous
+                    ):
                         # Only a newly seen live identity can reopen a completed
                         # partition. Avoid retry loops on a permanently absent print.
                         db.execute(
