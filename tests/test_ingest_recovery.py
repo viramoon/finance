@@ -231,6 +231,47 @@ class IngestRecoveryTests(unittest.TestCase):
         )
         self.assertEqual(len(minute_bars), 390)
 
+    def test_official_other_directory_accepts_only_a_missing_last_footer_column(self):
+        primary = self.f.private(
+            "listed.txt",
+            "Symbol|Security Name|ETF|Test Issue\nONE|Synthetic Common Stock|N|N\n"
+            "File Creation Time: 1128202512:01|||\n",
+        )
+        header = (
+            "ACT Symbol|Security Name|Exchange|CQS Symbol|ETF|Round Lot Size|"
+            "Test Issue|NASDAQ Symbol\n"
+        )
+        body = "TWO|Synthetic Fund|P|TWO|Y|100|N|TWO\n"
+        stamp_line = "File Creation Time: 1128202518:01"
+        short = stamp_line + "||||||\n"
+        full = stamp_line + "|||||||\n"
+        other = self.f.private("other.txt", header + body + short)
+        members, digest, stats = roster(None, primary, other)
+        self.assertEqual(set(members), {"ONE", "TWO"})
+        self.assertEqual(stats["directory_day"], "2025-11-28")
+        other.write_text(header + body + full)
+        self.assertEqual(roster(None, primary, other), (members, digest, stats))
+        for bad in (
+            body,
+            body + stamp_line + "|||||\n",
+            body + stamp_line + "||||||||\n",
+            body + stamp_line + "|hidden|||||\n",
+            body + stamp_line + "|||||||hidden\n",
+            body + short + short,
+            body + short + body,
+            body + short.replace("1128", "1126"),
+            body + short.replace("18:01", "25:01"),
+            body.replace("|N|TWO", "|N") + short,
+            body.replace("|N|TWO", "|N|TWO|") + short,
+        ):
+            with self.subTest(row=bad), self.assertRaises(ValueError):
+                other.write_text(header + bad)
+                roster(None, primary, other)
+        other.write_text(header + body + short)
+        primary.write_text(primary.read_text().replace("12:01|||", "12:01||"))
+        with self.assertRaises(ValueError):
+            roster(None, primary, other)
+
     def test_reference_dates_and_closed_days(self):
         f = self.f
         first = f.private(

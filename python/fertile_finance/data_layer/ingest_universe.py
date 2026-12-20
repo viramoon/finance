@@ -108,10 +108,30 @@ def _official(path: Path, nasdaq: bool, stats: dict):
             raise ValueError("unexpected symbol directory")
         footer = False
         for row in reader:
-            if footer or None in row or None in row.values():
+            if footer or None in row or row[key] is None:
                 raise ValueError("malformed symbol directory")
             symbol = row[key].strip()
             if symbol.startswith("File Creation Time"):
+                # The eight-column otherlisted file can omit the last empty
+                # NASDAQ Symbol field on its timestamp line, never a listing.
+                if (
+                    not nasdaq
+                    and reader.fieldnames
+                    == [
+                        "ACT Symbol",
+                        "Security Name",
+                        "Exchange",
+                        "CQS Symbol",
+                        "ETF",
+                        "Round Lot Size",
+                        "Test Issue",
+                        "NASDAQ Symbol",
+                    ]
+                    and row["NASDAQ Symbol"] is None
+                ):
+                    row["NASDAQ Symbol"] = ""
+                if any(v != "" for k, v in row.items() if k != key):
+                    raise ValueError("malformed symbol directory footer")
                 match = re.fullmatch(
                     r"File Creation Time:\s*([0-9]{8})\s*([0-9]{2}):?([0-9]{2})", symbol
                 )
@@ -126,6 +146,8 @@ def _official(path: Path, nasdaq: bool, stats: dict):
                     raise ValueError("mismatched symbol directory dates")
                 footer = True
                 continue
+            if None in row.values():
+                raise ValueError("malformed symbol directory")
             if row["Test Issue"] not in ("Y", "N") or row["ETF"] not in ("Y", "N"):
                 raise ValueError("incomplete symbol reference")
             etf = row["ETF"] == "Y"

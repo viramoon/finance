@@ -41,7 +41,7 @@ scripts/finance-ingest --data-root "$FERTILE_DATA_ROOT" init \
   --input /private/seed/*.csv.zst --approved
 ```
 
-- 名录可用同一批次的两份 [Nasdaq Trader 代码目录](https://www.nasdaqtrader.com/trader.aspx?id=SymbolDirDefs)。要求两份文件的结束标记中有相同且有效的生成日期，生成时刻可以不同。依据 ETF、测试标记、证券名称和交易所识别股票和 ETF，过滤测试品种、权证、优先股、票据及无法分类的项目。查看 `stocks`、`etfs`、`test_issues`、`other_or_unclassified` 和 `unsupported`。名称过滤可能漏选，需复核。没有内置固定股票池，也不需要逐只加入 watch。
+- 名录可用同一批次的两份 [Nasdaq Trader 代码目录](https://www.nasdaqtrader.com/trader.aspx?id=SymbolDirDefs)。要求两份文件的结束标记中有相同且有效的生成日期，生成时刻可以不同。官方八列 `otherlisted.txt` 的生成时间尾行可省略最后一个空字段。证券行仍须与表头等宽。缺失或重复结束标记、时间戳旁夹带内容或结束标记后出现其他记录均会拒绝导入，保留原文件并重新取得同一批次。依据 ETF、测试标记、证券名称和交易所识别股票和 ETF，过滤测试品种、权证、优先股、票据及无法分类的项目。查看 `stocks`、`etfs`、`test_issues`、`other_or_unclassified` 和 `unsupported`。名称过滤可能漏选，需复核。没有内置固定股票池，也不需要逐只加入 watch。
 - 有已审定的精确名单时，将两个目录参数替换为 `--universe /private/ref/approved.csv`。表头为 `symbol,venue,asset`，可加 `con_id` 列。使用大写代码、点号表示股类、IBKR 主交易所和 `stock` 或 `etf`。每个代码唯一，至多 5 万项。指数、期货和其它资产的实时监控仍由雷达处理。交接前导出的历史如含已退市代码，需预先核对当时的代码映射。当前名录不能还原历史成分股。
 - 提供一次性本地 [Databento OHLCV-1m](https://databento.com/docs/schemas-and-data-formats/ohlcv) 导出，支持普通 CSV、gzip 和 Zstd。文件须含 `ts_event,symbol,open,high,low,close,volume`。需要完成 symbol 映射，时间为 UTC 分钟起始的整数纳秒或带 UTC 偏移的 ISO 时间。若提供 `rtype`，只接受 `33` 或 `ohlcv-1m`。原始 10⁻⁹ 定点整数用 `--price-format fixed-1e9`，实际美元十进制用 `decimal`。按未复权、同一数据集导入，拒绝重复分钟。导出含 `publisher_id` 或 `instrument_id` 时，同一标的在同一交易日的各分片必须使用一致的来源和合约标识。缺少这些列时只能核对代码映射，须在导出时审定。只保留 XNYS 常规时段。名录外记录默认拒绝，核实后用 `--skip-unlisted` 跳过并计数。
 - 将最后一个已完成的种子日填入 `--through`，该日包含在交接前。可一次传入多个分片。在私有数据根下预留外部排序和数据库空间，导入完成并校验原文件后才原子发布。源文件摘要、格式、名录摘要、日期和许可共同确定交接。完全相同的输入重跑只核验，不重复导入。修改输入或日期会被拒绝。没有获准的历史文件时可省略输入、价格格式和种子许可，显式使用 `--no-seed`，仅从交接日之后开始。
