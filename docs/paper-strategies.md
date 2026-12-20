@@ -38,6 +38,8 @@ scripts/finance-strategies pin --id "$ID" --version "$VERSION" \
 
 参考 [ADR-0178](adr/ADR-0178-paper-roles.md) 和[合成数据示例](../tests/test_minute_roles.py)。模板使用 `fertile.finance/paper-strategy/v2`，保留 v1 的 `kind`、`metadata`、组合和风险规则，增加顶层 `evidence`。模板发布时无需决定未来交易对象。
 
+核对运行输入时，读取最新模板预览的 `supported_index_roots`。只有列表内的根可用作 `.INDEX` 参考，也不可把它们填给股票或 ETF 角色。该范围由当前合约适配器提供，不含用户的订阅和行情授权。它随软件能力变化，不改变策略规范字节。旧服务缺少此字段时，先升级再在浏览器生成草稿。以部署端重新校验和审批为准。
+
 | 位置 | 规则 |
 | --- | --- |
 | `spec.inputs` | 用角色到资产类别的映射代替固定的 `instrument_id`、`asset`。唯一交易角色 `target` 为 `stock` 或 `etf`。另有 0 至 3 个只读角色，可使用 `stock`、`etf`、`index`。含目标共计至多 3 个股票或 ETF，受 IB 采集器能力约束 |

@@ -132,6 +132,10 @@ pub struct PaperStrategyPreview {
     pub(crate) strategy: PaperStrategyVersion,
     /// Sorted compact JSON, including metadata. SHA-256 covers its UTF-8 bytes.
     pub(crate) canonical: String,
+    /// Cash-index roots recognized by this compiler. Only for v2 preflight,
+    /// never a watchlist, permission, or part of the canonical document.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) supported_index_roots: Option<Vec<String>>,
 }
 
 fn decimal(text: &str, signed: bool) -> Option<Decimal> {
@@ -317,6 +321,12 @@ pub fn compile_paper(
     }
     let content_sha256 = format!("{:x}", Sha256::digest(canonical.as_bytes()));
     Ok(PaperStrategyPreview {
+        supported_index_roots: spec.inputs.as_ref().map(|_| {
+            crate::radar::REFERENCE_INDEX_ROOTS
+                .iter()
+                .map(|root| (*root).to_owned())
+                .collect()
+        }),
         strategy: PaperStrategyVersion {
             id: meta.id,
             version: meta.version,

@@ -77,7 +77,7 @@ pub(super) fn query(name: &str, venue: Option<&str>) -> Result<Contract, MarketE
         contract.security_type = SecurityType::Future;
         contract.exchange = "CFE".into();
         contract.last_trade_date_or_contract_month = day.to_owned();
-    } else if matches!(name, "SPX" | "VIX" | "RUT" | "XSP" | "NDX" | "VVIX") {
+    } else if crate::market::REFERENCE_INDEX_ROOTS.contains(&name) {
         contract.symbol = name.into();
         contract.security_type = SecurityType::Index;
         contract.exchange = venue

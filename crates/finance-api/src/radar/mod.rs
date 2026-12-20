@@ -20,8 +20,10 @@ pub use config::Config;
 pub(crate) use model::{RadarFocus, RadarScope};
 pub use state::trial::evidence;
 
+pub(crate) use finance_ib::market::REFERENCE_INDEX_ROOTS;
+
 pub(crate) fn is_reference_index(symbol: &str) -> bool {
-    minute_sync::reference_kind(symbol) == Some("index")
+    REFERENCE_INDEX_ROOTS.contains(&symbol)
 }
 
 use crate::{

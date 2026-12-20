@@ -136,6 +136,49 @@ class RoleTests(unittest.TestCase):
         self.assertEqual(decision._load_plan(self.out.read_bytes()), plan)
         return plan
 
+    def test_template_index_capabilities_are_not_a_plan_or_subscription(self):
+        self.assertNotIn("supported_index_roots", compile_paper(encoded(document())))
+        doc = template()
+        preview = compile_paper(encoded(doc))
+        self.assertEqual(preview["canonical"].encode(), encoded(doc))
+        self.assertEqual(preview["strategy"]["content_sha256"], digest(doc))
+        roots = preview["supported_index_roots"]
+        self.assertIn(ASSIGN["regime"].split(".")[0], roots)
+        self.assertEqual(len(roots), len(set(roots)))
+        self.assertNotIn("supported_index_roots", preview["strategy"])
+        req = self.register(doc)
+        library.sync(self.drive)
+        saved = library.compiler("paper-get", req["id"], req["version"])
+        self.assertEqual(saved["supported_index_roots"], roots)
+        self.assertEqual(self.drive.read(digest(doc)), encoded(doc))
+        self.assertNotIn(
+            "supported_index_roots", library.compiler("paper-list")["items"][0]
+        )
+        for root in roots:
+            self.assertRegex(root, r"^[A-Z][A-Z0-9-]{0,15}$")
+            assignment = dict(ASSIGN, regime=root + ".INDEX")
+            candidate = dict(req, backtest_id=None, instruments=assignment)
+            bound = library.compiler("paper-bind", raw=encoded(candidate))
+            self.assertEqual(bound["plan_sha256"], digest(candidate))
+            self.assertEqual(bound["evidence"], "unmatched")
+            # A different independent reference prevents duplicate tickers
+            # from masking a tradable-role validation error.
+            peer = next(other for other in roots if other != root)
+            for role in ("target", "benchmark"):
+                invalid = dict(ASSIGN, regime=peer + ".INDEX")
+                invalid[role] = root + ".XNYS"
+                with self.assertRaises(library.LibraryError):
+                    library.compiler(
+                        "paper-bind", raw=encoded(dict(candidate, instruments=invalid))
+                    )
+        for unknown in ("DEMO.INDEX", "VX-20251217.INDEX"):
+            invalid = dict(ASSIGN, regime=unknown)
+            with self.assertRaises(library.LibraryError):
+                library.compiler(
+                    "paper-bind",
+                    raw=encoded(dict(req, backtest_id=None, instruments=invalid)),
+                )
+
     def test_canonical_template_preserves_evidence_but_cannot_trade(self):
         doc = template()
         request = self.register(doc)

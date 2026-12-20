@@ -1,4 +1,20 @@
 use super::*;
+
+#[test]
+fn supported_reference_indices_resolve_without_equity_fallback() {
+    for &root in crate::market::REFERENCE_INDEX_ROOTS {
+        let request = query(root, None).unwrap();
+        assert_eq!(request.security_type, SecurityType::Index);
+        assert_eq!(request.symbol.as_str(), root);
+        let exchange = if root == "NDX" { "NASDAQ" } else { "CBOE" };
+        assert_eq!(request.exchange.as_str(), exchange);
+    }
+    assert_eq!(
+        query("DEMO", None).unwrap().security_type,
+        SecurityType::Stock
+    );
+}
+
 #[test]
 fn dated_vx_must_match_both_multiplier_and_expiry() {
     let request = query("VX-20270120", None).unwrap();

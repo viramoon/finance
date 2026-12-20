@@ -7,9 +7,10 @@ use rusqlite::{Connection, params};
 use std::collections::BTreeMap;
 
 pub(in crate::radar) fn reference_kind(symbol: &str) -> Option<&'static str> {
-    match symbol {
-        "SPX" | "VIX" | "VVIX" | "XSP" | "NDX" | "RUT" => Some("index"),
-        _ => expiry(symbol).map(|_| "future"),
+    if crate::radar::is_reference_index(symbol) {
+        Some("index")
+    } else {
+        expiry(symbol).map(|_| "future")
     }
 }
 
