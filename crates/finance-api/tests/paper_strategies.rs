@@ -3,7 +3,7 @@ use axum::{
     http::{Request, StatusCode},
 };
 use finance_api::{
-    AppState,
+    ApiDoc, AppState,
     paper_strategies::{self, LibraryError},
     router,
     strategy_bundle::{InputFormat, compile_paper},
@@ -17,6 +17,7 @@ use std::{
     sync::Barrier,
 };
 use tower::ServiceExt;
+use utoipa::OpenApi;
 
 const API: &str = "/api/v1/paper-strategies";
 const VERSION: &str = "/api/v1/paper-strategies/test.minute/versions/1.0.0";
@@ -41,6 +42,10 @@ fn source() -> Value {
 }
 
 async fn call(root: &Path, url: &str, data: Option<Value>, code: StatusCode) -> Value {
+    call_raw(root, url, data.map(|value| value.to_string()), code).await
+}
+
+async fn call_raw(root: &Path, url: &str, data: Option<String>, code: StatusCode) -> Value {
     let app = router(AppState {
         data_root: root.into(),
         research_root: root.join("research"),
@@ -48,7 +53,7 @@ async fn call(root: &Path, url: &str, data: Option<Value>, code: StatusCode) -> 
     let request = if let Some(data) = data {
         Request::post(url)
             .header("Content-Type", "application/json")
-            .body(Body::from(data.to_string()))
+            .body(Body::from(data))
             .unwrap()
     } else {
         Request::get(url).body(Body::empty()).unwrap()
@@ -60,6 +65,67 @@ async fn call(root: &Path, url: &str, data: Option<Value>, code: StatusCode) -> 
         serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await.unwrap()).unwrap();
     assert_eq!(status, code, "{result}");
     result
+}
+
+#[tokio::test]
+async fn paper_requests_require_object_and_string_format_before_storage() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let content = source().to_string();
+    let quoted = json!(content);
+    for url in [API, &format!("{API}/validate")] {
+        for bad in [
+            json!(["json", content]).to_string(),
+            json!({"format":{"json":null},"content":content}).to_string(),
+            json!({"format":"JSON","content":content}).to_string(),
+            json!({"format":"json","content":content,"activate":true}).to_string(),
+            json!({"format":"json","content":source()}).to_string(),
+            format!(r#"{{"format":"json","format":"json","content":{quoted}}}"#),
+            format!(r#"{{"format":"json","content":{quoted},"cont\u0065nt":{quoted}}}"#),
+        ] {
+            let err = call_raw(root, url, Some(bad), StatusCode::UNPROCESSABLE_ENTITY).await;
+            assert_eq!(err["error"]["code"], "invalid_request");
+            assert!(!err.to_string().contains("test.minute"));
+            assert!(!root.join("private-strategies").exists());
+        }
+    }
+    let valid = format!(" \n {{\"content\":{quoted},\"format\":\"json\"}} \n");
+    let saved = call_raw(root, API, Some(valid), StatusCode::OK).await;
+    assert_eq!(saved["id"], "test.minute");
+}
+
+#[tokio::test]
+async fn conflicting_cache_is_reported_by_both_reads_and_their_contracts() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut input = source();
+    let doc = json!({"format":"json","content":input.to_string()});
+    call(root, API, Some(doc), StatusCode::OK).await;
+    input["metadata"]["title"] = json!("合成冲突");
+    let other = call(
+        root,
+        &format!("{API}/validate"),
+        Some(json!({"format":"json","content":input.to_string()})),
+        StatusCode::OK,
+    )
+    .await;
+    let hash = other["strategy"]["content_sha256"].as_str().unwrap();
+    let path = root.join("private-strategies").join(format!("{hash}.json"));
+    fs::write(&path, other["canonical"].as_str().unwrap()).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+    for (url, path) in [
+        (API, API),
+        (VERSION, "/api/v1/paper-strategies/{id}/versions/{version}"),
+    ] {
+        let err = call(root, url, None, StatusCode::CONFLICT).await;
+        assert_eq!(err["error"]["code"], "paper_version_conflict");
+        let response = &spec["paths"][path]["get"]["responses"]["409"];
+        assert_eq!(
+            response["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/ErrorBody"
+        );
+    }
 }
 
 #[tokio::test]

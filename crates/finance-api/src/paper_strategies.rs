@@ -17,6 +17,7 @@ use axum::{
 };
 use rustix::fs::{AtFlags, Dir, Mode, OFlags, RenameFlags, openat, renameat_with, unlinkat};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
@@ -225,12 +226,32 @@ pub fn store(
     Ok(item)
 }
 
-type Body = Result<Json<StrategyDocument>, JsonRejection>;
+// A derived struct also accepts positional arrays, and a unit enum accepts
+// externally tagged objects. Require the exact HTTP envelope before compiling.
+// Read the raw JSON directly so duplicate fields cannot collapse into a map.
+type Body = Result<Json<Box<RawValue>>, JsonRejection>;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PaperRequest {
+    format: String,
+    content: String,
+}
 
 async fn prepare(body: Body) -> Result<PaperStrategyPreview, ApiError> {
-    let Json(doc) = body.map_err(|_| crate::jobs::invalid("Invalid paper strategy document"))?;
+    let invalid = || crate::jobs::invalid("Invalid paper strategy document");
+    let Json(raw) = body.map_err(|_| invalid())?;
+    if !raw.get().trim_start().starts_with('{') {
+        return Err(invalid());
+    }
+    let doc: PaperRequest = serde_json::from_str(raw.get()).map_err(|_| invalid())?;
+    let format = match doc.format.as_str() {
+        "yaml" => InputFormat::Yaml,
+        "json" => InputFormat::Json,
+        _ => return Err(invalid()),
+    };
     tokio::task::spawn_blocking(move || {
-        compile_paper(doc.content.as_bytes(), doc.format.compiler_format())
+        compile_paper(doc.content.as_bytes(), format)
             .map_err(|d| diagnostic_error(StatusCode::UNPROCESSABLE_ENTITY, d))
     })
     .await
@@ -268,7 +289,7 @@ pub(crate) async fn register(
 }
 
 #[utoipa::path(get, path="/api/v1/paper-strategies", operation_id="paper_strategy_versions",
-    responses((status=200,body=PaperStrategyIndex),(status=500,body=ErrorBody)))]
+    responses((status=200,body=PaperStrategyIndex),(status=409,body=ErrorBody),(status=500,body=ErrorBody)))]
 pub(crate) async fn versions(
     State(s): State<AppState>,
 ) -> Result<Json<PaperStrategyIndex>, ApiError> {
@@ -277,7 +298,7 @@ pub(crate) async fn versions(
 
 #[utoipa::path(get, path="/api/v1/paper-strategies/{id}/versions/{version}", operation_id="paper_strategy_version",
     params(("id"=String,Path),("version"=String,Path)), responses((status=200,body=PaperStrategyPreview),
-    (status=404,body=ErrorBody),(status=422,body=ErrorBody),(status=500,body=ErrorBody)))]
+    (status=404,body=ErrorBody),(status=409,body=ErrorBody),(status=422,body=ErrorBody),(status=500,body=ErrorBody)))]
 pub(crate) async fn version(
     State(s): State<AppState>,
     RoutePath((id, version)): RoutePath<(String, String)>,
