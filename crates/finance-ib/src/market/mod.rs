@@ -15,6 +15,10 @@ pub use ib::{
     option_market_date, option_market_time,
 };
 
+/// Cash index identities recognized by the radar contract adapter.
+/// This describes supported contract types, never subscriptions or entitlements.
+pub const REFERENCE_INDEX_ROOTS: &[&str] = &["SPX", "VIX", "VVIX", "XSP", "NDX", "RUT"];
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Product {

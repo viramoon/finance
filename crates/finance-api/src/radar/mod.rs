@@ -20,8 +20,7 @@ pub use config::Config;
 pub(crate) use model::{RadarFocus, RadarScope};
 pub use state::trial::evidence;
 
-// Supported contract identities only. Never use these to select a subscription.
-pub(crate) const REFERENCE_INDEX_ROOTS: &[&str] = &["SPX", "VIX", "VVIX", "XSP", "NDX", "RUT"];
+pub(crate) use finance_ib::market::REFERENCE_INDEX_ROOTS;
 
 pub(crate) fn is_reference_index(symbol: &str) -> bool {
     REFERENCE_INDEX_ROOTS.contains(&symbol)
