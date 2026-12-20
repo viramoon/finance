@@ -1253,6 +1253,7 @@ fn no_index_receipts_after_disconnect_delayed_loss_of_owner_or_restart() {
         Line(day, "VIX".into(), LineEvent::Delayed),
         Line(day, "VIX".into(), LineEvent::Denied),
         Line(day, "VIX".into(), LineEvent::Closed),
+        StopBackfill(day, "VIX".into()),
         Broker(FeedState::Offline),
         Stop,
     ] {
@@ -1309,6 +1310,7 @@ fn no_index_receipts_after_disconnect_delayed_loss_of_owner_or_restart() {
         assert!(read("14:46:00").unwrap().is_some());
         let delayed = matches!(fault, Line(_, _, LineEvent::Delayed));
         let stop = matches!(fault, Stop);
+        let rejected = matches!(fault, StopBackfill(_, _));
         radar.handle(closed, fault).unwrap();
         if stop {
             assert!(read("14:46:00").is_err());
@@ -1321,9 +1323,24 @@ fn no_index_receipts_after_disconnect_delayed_loss_of_owner_or_restart() {
             publish(&mut radar, 589, at("14:49:05"));
             assert!(read("14:49:00").unwrap().is_some());
         }
+        if rejected {
+            publish(&mut radar, 589, at("14:49:05"));
+            assert!(read("14:49:00").unwrap().is_none());
+        }
         drop(radar);
         assert!(read("14:49:00").is_err());
-        let _restarted = launch();
+        let mut restarted = launch();
         assert!(read("14:49:00").unwrap().is_none());
+        if rejected {
+            let at_open = at("14:49:10");
+            restarted
+                .handle(at_open, Broker(FeedState::Connected))
+                .unwrap();
+            restarted
+                .handle(at_open, Line(day, "VIX".into(), LineEvent::Open))
+                .unwrap();
+            publish(&mut restarted, 592, at("14:52:05"));
+            assert!(read("14:52:00").unwrap().is_none());
+        }
     }
 }

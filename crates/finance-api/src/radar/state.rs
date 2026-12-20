@@ -484,7 +484,9 @@ impl State {
             };
             // Only a genuinely observed forward edge can be a Paper reference.
             // Rehydration, archive imports and revisions do not mint receipts.
-            if super::is_reference_index(s)
+            if self.paper_lease.is_some()
+                && super::is_reference_index(s)
+                && !self.attempts.get(s).is_some_and(|a| a.stopped)
                 && (self.cfg.core.contains(s) || self.cfg.locked.contains(s))
                 && let Some((&m, bar)) = series.last_key_value()
                 && eligible(m)
@@ -690,7 +692,11 @@ impl State {
                 let _ = reply.send(allowed);
             }
             Event::StopBackfill(day, symbol) if day == self.day => {
-                // Intraday denials stop only this symbol's finite history.
+                // A terminal history rejection can precede (or replace) an L1
+                // denial. Revoke this symbol even if the quote remains live.
+                if self.paper_lease.is_some() {
+                    super::paper::invalidate(&self.journal, Some(&symbol))?;
+                }
                 // A zero-count entry is not an after-hours attempt.
                 let a = self.attempts.entry(symbol.clone()).or_default();
                 a.stopped = true;
