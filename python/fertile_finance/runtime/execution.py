@@ -854,7 +854,7 @@ def _paper_setup(policy, *, strict=False):
     return account, name, limits
 
 
-def preflight(root, policy, symbol, market=None):
+def preflight(root, policy, symbol, market=None, *, minute_plan=None):
     """Neither path creates an execution ledger, settles orders, or calls submit."""
     from .paper_gateway import Gateway, IBQuotes, _native, endpoint
 
@@ -874,6 +874,26 @@ def preflight(root, policy, symbol, market=None):
             approved = _approved_minute(root, limits, source)
     else:
         approved = _approved_minute(root, limits, None)
+    # Before the first decision, an absent minute cache is indistinguishable
+    # from a legacy policy. An explicitly selected plan must never fall back.
+    if minute_plan is not None:
+        from .strategy_library import checked_file
+
+        # pin and bind export outside the data root. Reading the cache as
+        # both inputs would not verify the operator's separate copy.
+        require(
+            approved is not None and not minute_plan.is_relative_to(root),
+            "strategy_not_verified",
+        )
+        try:
+            selected = checked_file(minute_plan)
+        except (OSError, ValueError):
+            raise Halt("strategy_not_verified") from None
+        require(
+            selected.content_sha256 == limits.plan_sha256
+            and set(limits.contracts) == {selected.instrument_id},
+            "unapproved_target",
+        )
     if path.exists():
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
             require(
@@ -884,10 +904,11 @@ def preflight(root, policy, symbol, market=None):
                 "order_unconfirmed",
             )
             _check_window(db, limits, approved)
+    if symbol is not None:
+        require(symbol in limits.contracts, "unapproved_target")
     with quiet_sdk():
         _native()
         if symbol is not None:
-            require(symbol in limits.contracts, "unapproved_target")
             cid = limits.contracts[symbol]
             with ExitStack() as stack:
                 gw = stack.enter_context(Gateway(account))
@@ -922,6 +943,13 @@ def preflight(root, policy, symbol, market=None):
         "port": endpoint(),
         "approved": len(limits.contracts),
         "check": "account_and_book" if symbol is not None else "offline",
+        "minute_plan": (
+            "verified"
+            if minute_plan is not None
+            else "cache_only"
+            if approved is not None
+            else "not_checked"
+        ),
         "order_permission": "unverified",
         "orders": 0,
     }
@@ -1299,6 +1327,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--mode", choices=("simulate", "paper"), default="simulate")
     parser.add_argument("--policy", type=Path)
+    parser.add_argument(
+        "--minute-plan",
+        type=Path,
+        help="require this exact verified private minute plan during --check or --probe",
+    )
     parser.add_argument("--venue", help="simulation venue name, or ibkr for paper")
     parser.add_argument(
         "--quote-file", type=Path, help="absolute path to an external BBO snapshot"
@@ -1343,6 +1376,8 @@ def main():
     )
     args = parser.parse_args()
     checking = args.check or args.probe is not None or args.reconcile_only
+    if args.minute_plan is not None and not (args.check or args.probe is not None):
+        parser.error("--minute-plan requires --check or --probe")
     if checking and (
         args.mode != "paper"
         or args.follow
@@ -1373,7 +1408,13 @@ def main():
             if args.reconcile_only:
                 result = reconcile_only(root.resolve(), args.policy)
             else:
-                result = preflight(root.resolve(), args.policy, args.probe, market)
+                result = preflight(
+                    root.resolve(),
+                    args.policy,
+                    args.probe,
+                    market,
+                    minute_plan=args.minute_plan,
+                )
             print(json.dumps(result), flush=True)
             return 0
         run(

@@ -15,13 +15,19 @@ import unittest
 from unittest.mock import patch
 
 from fertile_finance.domain.minute_strategy import MinuteEvaluator
-from fertile_finance.runtime import decision, execution, paper_feed as feed
+from fertile_finance.runtime import (
+    decision,
+    execution,
+    paper_feed as feed,
+    paper_gateway,
+)
 from fertile_finance.runtime import strategy_library as library
 from fertile_finance.runtime.execution_checks import Halt
 from fertile_finance.runtime.minute_inputs import MinuteInputs, collector_digest
 from fertile_finance.runtime.minute_report import report
 from fertile_finance.runtime.minute_session import MinuteClock
 from test_minute_library import compile_paper
+from test_target_execution import ACCOUNT
 from test_minute_replay import CATALOG, OPEN, frame
 from test_minute_strategy import candle, document
 
@@ -379,6 +385,214 @@ class RoleTests(unittest.TestCase):
             library._binding_path(plan.content_sha256).unlink()
             with self.assertRaisesRegex(Halt, "strategy_not_verified"):
                 execution._approved_minute(self.root, limits, source)
+
+    def setup_preflight(self, plan):
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                IB_ACCOUNT_MODE="paper",
+                IB_ALLOWED_ACCOUNT=ACCOUNT,
+                IB_PAPER_GATEWAY_ADDRESS="127.0.0.1:4003",
+                IB_GATEWAY_ADDRESS="127.0.0.1:4002",
+                IB_TRADER_CLIENT_ID="93",
+                IB_QUOTE_CLIENT_ID="94",
+            )
+        )
+        policy = self.private / "policy"
+        limits = execution.Limits(
+            plan.content_sha256, {plan.instrument_id: 37}, 50, "1000", 100, 90, 2, "100"
+        )
+        library._write(policy, encoded(vars(limits)))
+        return policy
+
+    def test_require_exact_minute_plan_before_new_window_or_gateway(self):
+        plan = self.approved()
+        policy = self.setup_preflight(plan)
+        original = policy.read_bytes()
+        native = self.enterContext(patch.object(paper_gateway, "_native"))
+        gateway = self.enterContext(patch.object(paper_gateway, "Gateway"))
+        quotes = self.enterContext(patch.object(paper_gateway, "IBQuotes"))
+
+        def rejected(path, reason):
+            for symbol in (None, plan.instrument_id, ASSIGN["benchmark"]):
+                with self.subTest(symbol=symbol, reason=reason):
+                    with self.assertRaisesRegex(Halt, reason):
+                        execution.preflight(self.root, policy, symbol, minute_plan=path)
+            self.assertFalse(self.db.parent.exists())
+
+        rejected(self.private / "absent", "strategy_not_verified")
+        with self.assertRaisesRegex(Halt, "unapproved_target"):
+            execution.preflight(
+                self.root, policy, ASSIGN["benchmark"], minute_plan=self.out
+            )
+        assert plan.strategy_sha256 is not None
+        template_path = (
+            self.root / "private-strategies" / (plan.strategy_sha256 + ".json")
+        )
+        self.assertTrue(template_path.is_file())
+        rejected(template_path, "strategy_not_verified")
+        template_copy = self.private / "template"
+        library._write(template_copy, template_path.read_bytes())
+        rejected(template_copy, "strategy_not_verified")
+        rejected(library._binding_path(plan.content_sha256), "strategy_not_verified")
+        alternate = self.private / "different"
+        request = json.loads(self.request.read_bytes())
+        request["backtest_id"] = None
+        request["instruments"]["benchmark"] = "OTHER.ARCA"
+        self.request.write_bytes(encoded(request))
+        library.bind(self.request, alternate, allow_untested=True)
+        rejected(alternate, "unapproved_target")
+        policy.write_bytes(encoded(dict(json.loads(original), plan_sha256="f" * 64)))
+        rejected(self.out, "strategy_not_verified")
+        policy.write_bytes(
+            encoded(
+                dict(
+                    json.loads(original),
+                    contracts={plan.instrument_id: 37, ASSIGN["benchmark"]: 38},
+                )
+            )
+        )
+        rejected(self.out, "unapproved_target")
+        policy.write_bytes(original)
+        library._binding_path(plan.content_sha256).unlink()
+        rejected(self.out, "strategy_not_verified")
+        native.assert_not_called()
+        gateway.assert_not_called()
+        quotes.assert_not_called()
+
+    def test_explicit_minute_preflight_is_distinct_from_legacy_checks(self):
+        plan = self.approved()
+        policy = self.setup_preflight(plan)
+        native = self.enterContext(patch.object(paper_gateway, "_native"))
+        gateway = self.enterContext(patch.object(paper_gateway, "Gateway"))
+        args = [
+            "execute",
+            "--mode",
+            "paper",
+            "--policy",
+            str(policy),
+            "--minute-plan",
+            str(self.out),
+        ]
+        with (
+            patch("sys.argv", args + ["--check"]),
+            patch("sys.stdout", new_callable=StringIO) as stdout,
+            patch("os.umask"),
+        ):
+            self.assertEqual(execution.main(), 0)
+            result = json.loads(stdout.getvalue())
+        self.assertEqual(result["minute_plan"], "verified")
+        self.assertEqual((result["approved"], result["orders"]), (1, 0))
+        for private in (ACCOUNT, str(self.out), plan.content_sha256, *ASSIGN.values()):
+            self.assertNotIn(private, stdout.getvalue())
+        native.assert_called_once()
+        native.reset_mock()
+        library._binding_path(plan.content_sha256).unlink()
+        with (
+            patch("sys.argv", args + ["--probe", plan.instrument_id]),
+            patch("sys.stderr", new_callable=StringIO) as stderr,
+            patch("os.umask"),
+        ):
+            self.assertEqual(execution.main(), 1)
+            self.assertEqual(stderr.getvalue().strip(), "strategy_not_verified")
+        for action in ([], ["--follow"], ["--reconcile-only"]):
+            with (
+                patch("sys.argv", args + action),
+                patch("sys.stderr", new_callable=StringIO),
+                self.assertRaises(SystemExit) as error,
+            ):
+                execution.main()
+            self.assertEqual(error.exception.code, 2)
+        native.assert_not_called()
+        gateway.assert_not_called()
+        self.assertFalse(self.db.parent.exists())
+
+    def test_fixed_minute_plan_checks_the_selected_private_copy(self):
+        item = compile_paper(encoded(document()), "register-paper")
+        library.sync(self.drive)
+        library.pin(item["id"], item["version"], item["content_sha256"], self.out)
+        policy = self.setup_preflight(library.checked_file(self.out))
+        with patch.object(paper_gateway, "_native") as native:
+            verified = execution.preflight(
+                self.root, policy, None, minute_plan=self.out
+            )
+            self.assertEqual(verified["minute_plan"], "verified")
+            cached = execution.preflight(self.root, policy, None)
+            self.assertEqual(cached["minute_plan"], "cache_only")
+            inside = (
+                self.root / "private-strategies" / (item["content_sha256"] + ".json")
+            )
+            with self.assertRaisesRegex(Halt, "strategy_not_verified"):
+                execution.preflight(self.root, policy, None, minute_plan=inside)
+            self.out.write_bytes(self.out.read_bytes() + b"\n")
+            with self.assertRaisesRegex(Halt, "strategy_not_verified"):
+                execution.preflight(self.root, policy, None, minute_plan=self.out)
+            self.assertEqual(native.call_count, 2)
+        self.assertFalse(self.db.parent.exists())
+
+    def test_fixed_preflight_rejects_expanded_contracts_before_sdk(self):
+        item = compile_paper(encoded(document()), "register-paper")
+        library.sync(self.drive)
+        library.pin(item["id"], item["version"], item["content_sha256"], self.out)
+        plan = library.checked_file(self.out)
+        policy = self.setup_preflight(plan)
+        expanded = json.loads(policy.read_bytes())
+        extra = "EXTRA.NASDAQ"
+        expanded["contracts"][extra] = 38
+        policy.write_bytes(encoded(expanded))
+        with (
+            patch.object(paper_gateway, "_native") as native,
+            patch.object(
+                paper_gateway, "Gateway", side_effect=AssertionError
+            ) as gateway,
+            patch.object(paper_gateway, "IBQuotes") as quotes,
+        ):
+            for symbol in (None, plan.instrument_id, extra):
+                with (
+                    self.subTest(symbol=symbol),
+                    self.assertRaisesRegex(Halt, "unapproved_target"),
+                ):
+                    execution.preflight(self.root, policy, symbol, minute_plan=self.out)
+            native.assert_not_called()
+            gateway.assert_not_called()
+            quotes.assert_not_called()
+        self.assertFalse(self.db.parent.exists())
+
+    def test_selected_probe_stays_read_only_and_legacy_check_is_explicit(self):
+        plan = self.approved()
+        policy = self.setup_preflight(plan)
+        with (
+            patch.object(paper_gateway, "_native"),
+            patch.object(paper_gateway, "Gateway") as gateway,
+            patch.object(paper_gateway, "IBQuotes") as quotes,
+        ):
+            session = gateway.return_value.__enter__.return_value
+            session.positions.return_value = {}
+            session.confirmed, session.failure, session.open = True, None, False
+            session.tick_size.return_value = Decimal("0.01")
+            session.client.isConnected.return_value = True
+            feed_mock = quotes.return_value.__enter__.return_value
+            book = feed_mock.book.return_value
+            book.bid, book.ask = Decimal("10.00"), Decimal("10.01")
+            probe = execution.preflight(
+                self.root, policy, plan.instrument_id, minute_plan=self.out
+            )
+            self.assertEqual(probe["minute_plan"], "verified")
+            self.assertEqual(probe["order_permission"], "unverified")
+            self.assertEqual(probe["orders"], 0)
+            session.prepare.assert_called_once_with(plan.instrument_id, 37)
+            feed_mock.book.assert_called_once_with(plan.instrument_id)
+            book.verify.assert_called_once()
+            session.submit.assert_not_called()
+            gateway.reset_mock()
+            legacy = execution.Limits(
+                "a" * 64, {plan.instrument_id: 37}, 5, "50", 100, 60
+            )
+            policy.write_bytes(encoded(vars(legacy)))
+            offline = execution.preflight(self.root, policy, None)
+            self.assertEqual(offline["minute_plan"], "not_checked")
+            gateway.assert_not_called()
+        self.assertFalse(self.db.parent.exists())
 
     def test_join_rejects_lookahead_duplicates_stale_levels_and_source_switch(self):
         plan = self.approved()
