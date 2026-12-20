@@ -23,6 +23,7 @@ fn cause(value: &str) -> &'static str {
         "terminal" => "terminal",
         "invalid" => "invalid",
         "unreported" => "unreported",
+        "partial" => "partial",
         _ => "other",
     }
 }

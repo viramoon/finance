@@ -12,6 +12,8 @@ fn cause(raw: &str) -> &'static str {
         "timeout" => "timeout",
         "pacing" => "pacing",
         "disconnected" => "disconnected",
+        "transport" => "transport",
+        "foreground" => "foreground",
         "empty" => "empty",
         "partial" => "partial",
         "revision" => "revision",

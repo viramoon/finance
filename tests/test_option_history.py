@@ -643,6 +643,7 @@ class Case(unittest.TestCase):
             row,
             dict(row, low="1.2"),
             dict(row, count="10"),
+            dict(row, volume="10000000000001"),
             dict(row, timestamp=DAY + "T09:30:01.000"),
             dict(row, symbol="OTHER"),
         ):

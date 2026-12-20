@@ -54,7 +54,7 @@ def import_bars(db, job, rows, acquired):
             raise ValueError("out of range minute")
         if contract[0] == day and last_trade(root, d) < d:
             continue
-        volume, trades = count(row["volume"]), count(row["count"])
+        volume, trades = count(row["volume"], limit=10**13), count(row["count"])
         if bool(volume) != bool(trades) or trades > volume:
             raise ValueError("inconsistent volume")
         result = db.execute(
