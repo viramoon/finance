@@ -126,7 +126,7 @@ impl Archive {
         })
     }
 }
-pub(super) struct Journal(pub(super) Connection);
+pub(super) struct Journal(pub(super) Connection, pub(super) std::path::PathBuf);
 impl Journal {
     fn name(config: &Config) -> Result<String> {
         let id = Sha256::digest(serde_json::to_vec(&config.policies())?);
@@ -137,7 +137,7 @@ impl Journal {
         let conn = read_store::open(root, Path::new(&file))
             .map_err(|_| anyhow::anyhow!("private ledger unavailable"))?
             .context("private ledger missing")?;
-        Ok(Self(conn))
+        Ok(Self(conn, root.to_owned()))
     }
     pub fn open(root: &Path, config: &Config) -> Result<Self> {
         let file = Self::name(config)?;
@@ -224,7 +224,7 @@ impl Journal {
             tx.pragma_update(None, "user_version", 2)?;
             tx.commit()?;
         }
-        Ok(Self(conn))
+        Ok(Self(conn, root.to_owned()))
     }
     pub fn prune(&self, day: NaiveDate) -> Result<()> {
         let cutoff = (day - chrono::Days::new(14)).to_string();

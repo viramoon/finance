@@ -493,11 +493,13 @@ def bind(request: Path, output: Path, *, allow_untested=False):
     _require(digest == bound["plan_sha256"], "invalid_paper_binding")
     _private(output.parent, directory=True)
     target = _binding_path(digest, create=True)
+    # The public result is only a candidate. An output conflict or failed
+    # write must never pin a previously unapproved request in the local cache.
+    _write(output, raw)
     try:
         _write(target, raw)
     except FileExistsError:
         _require(_read(target, 4096) == raw, "strategy_changed")
-    _write(output, raw)
     return {
         "plan_sha256": digest,
         "strategy_sha256": item["content_sha256"],

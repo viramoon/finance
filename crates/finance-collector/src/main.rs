@@ -88,9 +88,13 @@ impl Collector<'_> {
             _ = stop.changed() => return Ok(()),
             result = self.source.subscribe(&self.cfg.instruments) => result?,
         }
-        self.health.live.write().expect("progress lock").source = self.source.status();
         // Subscribe BEFORE choosing cutoff so the streaming source queues simultaneous arrivals.
         let cutoff = now_ns();
+        self.health
+            .live
+            .write()
+            .expect("progress lock")
+            .subscribed(self.source.status(), cutoff);
         for instrument in &self.cfg.instruments {
             let mut from = self
                 .store

@@ -1166,7 +1166,7 @@ fn paper_index_requires_an_unchanged_observed_forward_minute_and_policy() {
             },
         )
     };
-    let submit = |m, backfill| Bars {
+    let minute_event = |m, backfill| Bars {
         day,
         symbol: "VIX".into(),
         bars: Some(bars(m)),
@@ -1182,11 +1182,11 @@ fn paper_index_requires_an_unchanged_observed_forward_minute_and_policy() {
     };
     let warm = at("14:45:05");
     radar.handle(warm, last(warm)).unwrap();
-    radar.handle(warm, submit(585, true)).unwrap();
+    radar.handle(warm, minute_event(585, true)).unwrap();
     assert!(read("14:45:00").unwrap().is_none());
     let now = at("14:46:05");
     radar.handle(now, last(now)).unwrap();
-    radar.handle(now, submit(586, false)).unwrap();
+    radar.handle(now, minute_event(586, false)).unwrap();
     let obs = read("14:46:00").unwrap().unwrap();
     assert_eq!(obs["instrument_id"], "VIX.INDEX");
     assert_eq!(obs["close"], "90");
@@ -1229,7 +1229,7 @@ fn paper_index_requires_an_unchanged_observed_forward_minute_and_policy() {
     radar
         .handle(late, Line(day, "VIX".into(), LineEvent::Delayed))
         .unwrap();
-    radar.handle(late, submit(587, false)).unwrap();
+    radar.handle(late, minute_event(587, false)).unwrap();
     assert!(read("14:47:00").unwrap().is_none());
 }
 
@@ -1240,4 +1240,90 @@ fn omitting_core_never_creates_a_default_roster() {
     let parsed: Config = serde_json::from_value(config).unwrap();
     parsed.validate().unwrap();
     assert!(parsed.core.is_empty());
+}
+
+#[test]
+fn no_index_receipts_after_disconnect_delayed_loss_of_owner_or_restart() {
+    let start = at("14:31:00");
+    let day = start.day;
+    let mut settings = cfg().as_ref().clone();
+    settings.core = ["VIX".to_string()].into_iter().collect();
+    let bytes = serde_yaml::to_string(&settings).unwrap();
+    for fault in [
+        Line(day, "VIX".into(), LineEvent::Delayed),
+        Line(day, "VIX".into(), LineEvent::Denied),
+        Line(day, "VIX".into(), LineEvent::Closed),
+        Broker(FeedState::Offline),
+        Stop,
+    ] {
+        let dir = tempdir().unwrap();
+        let launch = || {
+            State::new(
+                start,
+                Arc::new(settings.clone()),
+                Journal::open(dir.path(), &settings).unwrap(),
+                watch::channel(Targets::default()).0,
+                watch::channel(Arc::default()).0,
+            )
+            .unwrap()
+        };
+        let mut radar = launch();
+        radar.handle(start, Broker(FeedState::Connected)).unwrap();
+        radar
+            .handle(start, Line(day, "VIX".into(), LineEvent::Open))
+            .unwrap();
+        let publish = |s: &mut State, m, now: Clock| {
+            s.handle(
+                now,
+                Line(
+                    day,
+                    "VIX".into(),
+                    LineEvent::Last {
+                        ms: now.ms,
+                        price: "90".into(),
+                    },
+                ),
+            )
+            .unwrap();
+            s.handle(
+                now,
+                Bars {
+                    day,
+                    symbol: "VIX".into(),
+                    bars: Some(bars(m)),
+                    backfill: false,
+                },
+            )
+            .unwrap();
+        };
+        let read = |hms| {
+            paper_index(
+                dir.path(),
+                bytes.as_bytes(),
+                "VIX",
+                at(hms).utc.timestamp_nanos_opt().unwrap(),
+            )
+        };
+        let closed = at("14:46:05");
+        publish(&mut radar, 586, closed);
+        assert!(read("14:46:00").unwrap().is_some());
+        let delayed = matches!(fault, Line(_, _, LineEvent::Delayed));
+        let stop = matches!(fault, Stop);
+        radar.handle(closed, fault).unwrap();
+        if stop {
+            assert!(read("14:46:00").is_err());
+        } else {
+            assert!(read("14:46:00").unwrap().is_none());
+        }
+        if delayed {
+            publish(&mut radar, 587, at("14:47:05"));
+            assert!(read("14:47:00").unwrap().is_none());
+            publish(&mut radar, 589, at("14:49:05"));
+            assert!(read("14:49:00").unwrap().is_some());
+        }
+        drop(radar);
+        assert!(read("14:49:00").is_err());
+        let _restarted = launch();
+        assert!(read("14:49:00").unwrap().is_none());
+    }
 }

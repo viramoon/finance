@@ -43,7 +43,8 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, &'static str> {
             return compile_file(args, true, command == "register-paper");
         }
         [command] if command == "paper-list" => {
-            let list = paper_strategies::index(&data_root()?).map_err(library_error)?;
+            let list = paper_strategies::index(&data_root()?)
+                .map_err(paper_strategies::LibraryError::code)?;
             json_line(io::stdout().lock(), &list)?;
         }
         [command] if command == "paper-bind" => {
@@ -79,7 +80,7 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, &'static str> {
                 id.to_str().ok_or(USAGE)?,
                 version.to_str().ok_or(USAGE)?,
             )
-            .map_err(library_error)?;
+            .map_err(paper_strategies::LibraryError::code)?;
             json_line(io::stdout().lock(), &plan)?;
         }
         [command, instrument, fast, slow, shares]
@@ -107,16 +108,6 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, &'static str> {
         _ => return Err(USAGE),
     }
     Ok(ExitCode::SUCCESS)
-}
-
-fn library_error(e: paper_strategies::LibraryError) -> &'static str {
-    use paper_strategies::LibraryError;
-    match e {
-        LibraryError::Conflict => "paper_version_conflict",
-        LibraryError::Missing => "paper_version_missing",
-        LibraryError::Full => "paper_library_full",
-        LibraryError::Storage => "paper_storage",
-    }
 }
 
 fn data_root() -> Result<PathBuf, &'static str> {
@@ -173,7 +164,8 @@ fn compile_file(args: &[OsString], paper: bool, register: bool) -> Result<ExitCo
             }
         };
         if register {
-            let version = paper_strategies::store(&data_root()?, plan).map_err(library_error)?;
+            let version = paper_strategies::store(&data_root()?, plan)
+                .map_err(paper_strategies::LibraryError::code)?;
             json_line(io::stdout().lock(), &version)?;
         } else {
             json_line(io::stdout().lock(), &plan)?;

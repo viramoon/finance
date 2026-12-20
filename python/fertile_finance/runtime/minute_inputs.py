@@ -64,6 +64,7 @@ class MinuteInputs:
             stamp = event.first_available_ts.integer
             catalog = event.cursor.partition("/")[0]
             candles, sources, ages = {}, {}, {}
+            indexes = set()
             for role, instrument in self.required.items():
                 row = rows[role]
                 if not isinstance(row, dict) or row.keys() != _KEYS:
@@ -85,6 +86,10 @@ class MinuteInputs:
                     or not data.low <= data.close <= data.high
                 ):
                     raise ValueError
+                if index:
+                    indexes.add(source)
+                    if len(indexes) > 1:
+                        raise ValueError
                 sources[role] = source
                 candles[role] = data
                 ages[role] = (seen - end) // 1_000_000

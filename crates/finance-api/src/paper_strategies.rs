@@ -39,6 +39,15 @@ pub enum LibraryError {
 }
 
 impl LibraryError {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Conflict => "paper_version_conflict",
+            Self::Missing => "paper_version_missing",
+            Self::Full => "paper_library_full",
+            Self::Storage => "paper_storage",
+        }
+    }
+
     fn api(self) -> ApiError {
         match self {
             Self::Storage => error(

@@ -100,7 +100,7 @@ def timestamp(text):
     return (elapsed.days * 86_400 + elapsed.seconds) * NS + elapsed.microseconds * 1000
 
 
-def latest(root, instrument, now):
+def latest(root, instrument, now, *, streamed=False):
     state = root / "finance-state/collector"
     status = document(state / "status.json")
     require(status.get("source") in ("ib", "ib-realtime"), "wrong_collector")
@@ -117,6 +117,14 @@ def latest(root, instrument, now):
     require(end % MINUTE == 0, "invalid_minute")
     if not 0 <= now - end <= 90 * NS:
         return None
+    if streamed:
+        start = status.get("subscription_ns")
+        require(
+            isinstance(start, str) and re.fullmatch("[1-9][0-9]{0,18}", start),
+            "missing_subscription_boundary",
+        )
+        if int(start) > end - MINUTE:
+            return None
     published = document(state / "watermarks.json").get(instrument)
     if type(published) is not int or published != end:
         return None
@@ -279,21 +287,19 @@ def _settled(reader, instrument, end):
     return rows[0]
 
 
-def _observations(root, inputs, reader, label, catalog, end, radar):
+def _index(instrument, end, config):
+    return compiler("paper-index", instrument.rsplit(".", 1)[0], str(end), raw=config)
+
+
+def _observations(root, inputs, reader, label, catalog, end, config):
     result = {}
     for name, instrument in inputs.required.items():
         if inputs.plan.spec["inputs"][name] == "index":
-            require(radar is not None, "paper_reference_unavailable")
-            row = compiler(
-                "paper-index",
-                instrument.rsplit(".", 1)[0],
-                str(end),
-                raw=_read(radar, 65536),
-            )
+            row = _index(instrument, end, config)
             if row is None:
                 return None
         else:
-            last = latest(root, instrument, time.time_ns())
+            last = latest(root, instrument, time.time_ns(), streamed=True)
             if last is None or last < end:
                 return None
             require(last == end, "minute_gap")
@@ -318,7 +324,9 @@ def publish(root, plan, asset, grant, path, follow, reader, calendar, *, radar=N
     catalog = collector_id(root)
     instrument = plan.instrument_id
     inputs = MinuteInputs(plan)
-    if any(plan.spec["inputs"][role] == "index" for role in inputs.required):
+    bound = getattr(plan, "instruments", None) is not None
+    indexes = {role for role in inputs.required if plan.spec["inputs"][role] == "index"}
+    if indexes:
         require(radar is not None, "paper_reference_unavailable")
     waiting = None
     with private_output(root, path) as stream:
@@ -332,15 +340,16 @@ def publish(root, plan, asset, grant, path, follow, reader, calendar, *, radar=N
                 "feed_changed",
             )
             require(observe(stream, path) == marker, "feed_changed")
-            end = latest(root, instrument, time.time_ns())
+            end = latest(root, instrument, time.time_ns(), streamed=bound)
             if waiting is not None:
                 require(
                     end in (None, waiting) and 0 <= time.time_ns() - waiting <= 90 * NS,
                     "paper_reference_unavailable",
                 )
             if end is not None and end != last and expected(calendar, last, end):
+                config = _read(radar, 65536) if indexes else None
                 references = _observations(
-                    root, inputs, reader, label, catalog, end, radar
+                    root, inputs, reader, label, catalog, end, config
                 )
                 if references is None:
                     if not follow:
@@ -366,11 +375,18 @@ def publish(root, plan, asset, grant, path, follow, reader, calendar, *, radar=N
                 except ValueError:
                     raise Halt("invalid_paper_reference") from None
                 for role, symbol in inputs.required.items():
-                    if plan.spec["inputs"][role] != "index":
+                    if role in indexes:
                         require(
-                            latest(root, symbol, time.time_ns()) == end,
+                            _index(symbol, end, config) == references[role],
+                            "paper_reference_unavailable",
+                        )
+                    else:
+                        require(
+                            latest(root, symbol, time.time_ns(), streamed=True) == end,
                             "collector_changed",
                         )
+                if indexes:
+                    require(_read(radar, 65536) == config, "feed_changed")
                 require(
                     collector_id(root) == catalog
                     and grant_label(grant) == label
@@ -378,7 +394,8 @@ def publish(root, plan, asset, grant, path, follow, reader, calendar, *, radar=N
                     "feed_changed",
                 )
                 require(
-                    latest(root, instrument, time.time_ns()) == end, "collector_changed"
+                    latest(root, instrument, time.time_ns(), streamed=bound) == end,
+                    "collector_changed",
                 )
                 require(stream.write(raw) == len(raw), "incomplete_feed")
                 os.fsync(stream.fileno())

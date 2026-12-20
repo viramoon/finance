@@ -56,6 +56,7 @@ pub(super) struct State {
     pub day: NaiveDate,
     pub cfg: Arc<Config>,
     pub journal: Journal,
+    paper_lease: Option<std::fs::File>,
     trial: trial::Record,
     universe: HashMap<String, Candidate>,
     pool: Pool,
@@ -171,6 +172,7 @@ impl State {
             });
         let trial = trial::Record::load(&journal, day, &cfg)?;
         let mut state = Self {
+            paper_lease: super::paper::activate(&journal, &cfg)?,
             trial,
             day,
             cfg,
@@ -226,6 +228,7 @@ impl State {
             self.start_review(super::session::close(self.day, &self.cfg))?;
         }
         self.flush()?;
+        drop(self.paper_lease.take());
         let mut next = Self::new(now, self.cfg, self.journal, self.targets, self.zero)?;
         next.theta_status(self.theta);
         next.ib = self.ib;
@@ -388,7 +391,10 @@ impl State {
         }
         self.save_trial()
     }
-    fn line(&mut self, now: Clock, s: String, e: LineEvent) {
+    fn line(&mut self, now: Clock, s: String, e: LineEvent) -> Result<()> {
+        if self.paper_lease.is_some() && !matches!(e, LineEvent::Last { .. }) {
+            super::paper::invalidate(&self.journal, Some(&s))?;
+        }
         match e {
             LineEvent::Open => {
                 self.lines.insert(
@@ -401,6 +407,9 @@ impl State {
             }
             LineEvent::Last { ms, price } => {
                 if let Some(l) = self.lines.get_mut(&s) {
+                    if l.delayed {
+                        l.open_ms = now.ms;
+                    }
                     l.delayed = false;
                     l.last = Some((ms, price));
                 }
@@ -419,6 +428,7 @@ impl State {
                 self.lines.remove(&s);
             }
         }
+        Ok(())
     }
     fn start_review(&mut self, close: u16) -> Result<()> {
         if close == 0 || self.review_started {
@@ -568,7 +578,12 @@ impl State {
         }
         match event {
             Event::Tick => self.tick(now)?,
-            Event::Stop => self.trial.dirty = true,
+            Event::Stop => {
+                if self.paper_lease.take().is_some() {
+                    super::paper::invalidate(&self.journal, None)?;
+                }
+                self.trial.dirty = true;
+            }
             Event::Read(q, reply) => {
                 self.save_alerts()?;
                 let _ = reply.send(self.view(now, q)?);
@@ -625,6 +640,9 @@ impl State {
             Event::Broker(status) => {
                 self.ib = status;
                 if status != FeedState::Connected {
+                    if self.paper_lease.is_some() {
+                        super::paper::invalidate(&self.journal, None)?;
+                    }
                     self.lines.clear();
                     if self
                         .book
@@ -666,7 +684,7 @@ impl State {
                     self.positions = FeedState::Offline;
                 }
             }
-            Event::Line(d, s, e) if d == self.day => self.line(now, s, e),
+            Event::Line(d, s, e) if d == self.day => self.line(now, s, e)?,
             Event::ReserveBackfill(day, symbol, reply) => {
                 let allowed = day == self.day && self.reserve(now, &symbol)?;
                 let _ = reply.send(allowed);
@@ -742,6 +760,11 @@ impl State {
         }
         self.plan_refresh = starting;
         let result = self.pool.allocate(&self.universe, now.ms, &budget);
+        if self.paper_lease.is_some() {
+            for symbol in &result.removed {
+                super::paper::invalidate(&self.journal, Some(symbol))?;
+            }
+        }
         self.ranked = result.ranked;
         self.overflow = result.protected_overflow;
         // Admission may retain an expired catalyst for its holding period.

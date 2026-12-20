@@ -184,6 +184,16 @@ class RoleTests(unittest.TestCase):
             with self.assertRaisesRegex(library.LibraryError, "binding_not_pinned"):
                 library.checked_file(self.out)
 
+    def test_failed_first_output_does_not_pin_an_experimental_request(self):
+        self.register()
+        library.sync(self.drive)
+        library._write(self.out, b"do not overwrite")
+        with self.assertRaises(FileExistsError):
+            library.bind(self.request, self.out, allow_untested=True)
+        self.assertEqual(self.out.read_bytes(), b"do not overwrite")
+        with self.assertRaisesRegex(library.LibraryError, "binding_not_pinned"):
+            library.checked_file(self.request)
+
     def test_exact_historical_match_and_experimental_rebinding(self):
         doc = template()
         doc["evidence"]["backtests"][0]["kind"] = "historical"
@@ -467,6 +477,17 @@ class RoleTests(unittest.TestCase):
             with self.assertRaisesRegex(Halt, "paper_reference_unavailable"):
                 publish(config)
             latest.side_effect = None
+            compiler.side_effect = [observed, None]
+            with self.assertRaisesRegex(Halt, "paper_reference_unavailable"):
+                publish(config)
+            compiler.side_effect = [observed, dict(observed, close="11")]
+            with self.assertRaisesRegex(Halt, "paper_reference_unavailable"):
+                publish(config)
+            compiler.side_effect = None
+            with patch.object(feed, "_read", side_effect=[b"private-test", b"changed"]):
+                with self.assertRaisesRegex(Halt, "feed_changed"):
+                    publish(config)
+            self.assertEqual(self.replay.read_bytes(), b"")
             publish(config)
             compiler.assert_called_with(
                 "paper-index", "VIX", str(end), raw=b"private-test"
@@ -511,3 +532,80 @@ class RoleTests(unittest.TestCase):
         raw = frame(plan, 1, 100, asset="stock")
         self.assertEqual(MinuteInputs(plan).pack(raw, {}), raw)
         self.assertIsNone(replay.evaluate(replay.decode(raw, 0)[0], 0))
+
+    def test_index_sources_cannot_be_mixed_even_on_first_frame(self):
+        plan = self.approved()
+        rows = json.loads(joined(plan, 1, 100, 10))
+        # Isolate transport validation for two index roles.
+        spec = deepcopy(plan.spec)
+        spec["inputs"]["benchmark"] = "index"
+
+        references = {"benchmark": "SPX.INDEX", "regime": "VIX.INDEX"}
+        inputs = MinuteInputs(SimpleNamespace(references=references, spec=spec))
+        data = rows["references"]
+        data["benchmark"].update(
+            instrument_id="SPX.INDEX", volume="0", config_sha256="b" * 64
+        )
+        target = feed.Event.from_json(encoded(rows["target"]))
+        with self.assertRaisesRegex(ValueError, "invalid_paper_reference"):
+            inputs.check(target, data)
+        data["benchmark"]["config_sha256"] = "a" * 64
+        inputs.check(target, data)
+        self.assertEqual(len(inputs.candles), 2)
+
+    def test_full_minute_subscription_boundary_applies_only_to_bound_plans(self):
+        end = OPEN + feed.MINUTE
+        symbol = ASSIGN["target"]
+        state = self.root / "finance-state/collector"
+        state.mkdir(parents=True)
+        report = {
+            "source": "ib-realtime",
+            "state": "ready",
+            "updated_at": "2024-11-29T14:31:01Z",
+            "instruments": [
+                dict(instrument=symbol, last_bar_at="2024-11-29T14:31:00Z", stale=False)
+            ],
+        }
+        status = state / "status.json"
+        status.write_bytes(encoded(report))
+        (state / "watermarks.json").write_bytes(encoded({symbol: end}))
+        now = end + feed.NS
+        self.assertEqual(feed.latest(self.root, symbol, now), end)
+        with self.assertRaisesRegex(Halt, "missing_subscription_boundary"):
+            feed.latest(self.root, symbol, now, streamed=True)
+        for cutoff in [OPEN + 1, end - 1, end, now]:
+            status.write_bytes(encoded(dict(report, subscription_ns=str(cutoff))))
+            self.assertIsNone(feed.latest(self.root, symbol, now, streamed=True))
+        status.write_bytes(encoded(dict(report, subscription_ns=str(OPEN))))
+        self.assertEqual(feed.latest(self.root, symbol, now, streamed=True), end)
+
+    def test_corrupt_library_is_not_reported_as_missing_version(self):
+        self.register()
+        library.sync(self.drive)
+        library._write(
+            self.root / "private-strategies" / ("a" * 64 + ".json"), b"corrupt"
+        )
+        with self.assertRaisesRegex(library.LibraryError, "paper_storage"):
+            library.bind(self.request, self.out, allow_untested=True)
+
+    def test_cannot_reuse_offsets_across_bindings_or_bypass_with_legacy_plan(self):
+        plan = self.approved()
+        limits = SimpleNamespace(plan_sha256=plan.content_sha256)
+        other = SimpleNamespace(plan_sha256="d" * 64)
+        with closing(sqlite3.connect(":memory:")) as db:
+            execution.initialize(db)
+            execution._check_window(db, limits, plan, pin=True)
+            execution._check_window(db, limits, plan)
+            with self.assertRaisesRegex(Halt, "plan_changed"):
+                execution._check_window(db, other, plan, pin=True)
+            with self.assertRaisesRegex(Halt, "plan_changed"):
+                execution._check_window(db, limits, None)
+        with closing(sqlite3.connect(":memory:")) as db:
+            execution.initialize(db)
+            db.execute(
+                "INSERT INTO executions VALUES ('ref',3562,?,'old','0',0,0,0,NULL,'not_sent',0,NULL,'0')",
+                (other.plan_sha256,),
+            )
+            with self.assertRaisesRegex(Halt, "plan_changed"):
+                execution._check_window(db, limits, plan, pin=True)
+            self.assertEqual(execution._ledger_offset(db), 3562)

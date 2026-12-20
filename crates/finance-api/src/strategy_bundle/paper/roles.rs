@@ -250,7 +250,7 @@ pub fn bind_paper(root: &Path, bytes: &[u8]) -> Result<BoundPaperPlan, &'static 
         return Err(INVALID);
     }
     let strategy = crate::paper_strategies::get_version(root, &requested.id, &requested.version)
-        .map_err(|_| "paper_version_missing")?;
+        .map_err(crate::paper_strategies::LibraryError::code)?;
     if strategy.strategy.content_sha256 != requested.strategy_sha256 {
         return Err("strategy_digest_mismatch");
     }

@@ -35,13 +35,20 @@ pub struct Progress {
 #[derive(Clone, Default)]
 pub struct Heartbeat {
     session: u64,
+    cutoff_ns: Option<i64>,
     ready: Option<Range<DateTime<Utc>>>,
 }
 
 impl Progress {
+    pub fn subscribed(&mut self, source: SourceStatus, cutoff_ns: i64) {
+        self.heartbeat.cutoff_ns = (source.mode == "ib-realtime").then_some(cutoff_ns);
+        self.source = source;
+    }
+
     pub fn recovering(&mut self) {
         self.phase = "recovering";
         self.heartbeat.session += 1;
+        self.heartbeat.cutoff_ns = None;
         self.heartbeat.ready = None;
     }
 }
@@ -63,6 +70,10 @@ pub struct Report {
     pub source: String,
     pub source_detail: String,
     pub updated_at: DateTime<Utc>,
+    /// First instant after subscribing. Recovery can populate any earlier
+    /// watermark. A live-only bar must begin at or after this boundary.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subscription_ns: Option<String>,
     pub max_age_seconds: u32,
     pub instruments: Vec<Instrument>,
     pub checks: Vec<Check>,
@@ -154,6 +165,7 @@ impl HealthState {
                 source: p.source.mode.clone(),
                 source_detail: p.source.detail.clone(),
                 updated_at: now,
+                subscription_ns: p.heartbeat.cutoff_ns.map(|v| v.to_string()),
                 max_age_seconds: self.max_age_seconds,
                 instruments,
                 checks,
@@ -254,6 +266,27 @@ mod tests {
             ready(State(health)).await.0,
             StatusCode::SERVICE_UNAVAILABLE
         );
+    }
+
+    #[test]
+    fn only_current_realtime_subscription_carries_a_recovery_boundary() {
+        let now = Utc::now();
+        let health = healthy(now, 120);
+        assert!(health.report().subscription_ns.is_none());
+        let start = now.timestamp_nanos_opt().unwrap();
+        let mut status = health.live.read().unwrap().source.clone();
+        status.mode = "ib-realtime".into();
+        health
+            .live
+            .write()
+            .unwrap()
+            .subscribed(status.clone(), start);
+        assert_eq!(health.report().subscription_ns, Some(start.to_string()));
+        health.live.write().unwrap().recovering();
+        assert!(health.report().subscription_ns.is_none());
+        status.mode = "ib-delayed".into();
+        health.live.write().unwrap().subscribed(status, start + 1);
+        assert!(health.report().subscription_ns.is_none());
     }
 
     #[test]
