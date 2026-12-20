@@ -431,6 +431,10 @@ class RoleTests(unittest.TestCase):
         )
         self.assertTrue(template_path.is_file())
         rejected(template_path, "strategy_not_verified")
+        template_copy = self.private / "template"
+        library._write(template_copy, template_path.read_bytes())
+        rejected(template_copy, "strategy_not_verified")
+        rejected(library._binding_path(plan.content_sha256), "strategy_not_verified")
         alternate = self.private / "different"
         request = json.loads(self.request.read_bytes())
         request["backtest_id"] = None
@@ -515,10 +519,43 @@ class RoleTests(unittest.TestCase):
             self.assertEqual(verified["minute_plan"], "verified")
             cached = execution.preflight(self.root, policy, None)
             self.assertEqual(cached["minute_plan"], "cache_only")
+            inside = (
+                self.root / "private-strategies" / (item["content_sha256"] + ".json")
+            )
+            with self.assertRaisesRegex(Halt, "strategy_not_verified"):
+                execution.preflight(self.root, policy, None, minute_plan=inside)
             self.out.write_bytes(self.out.read_bytes() + b"\n")
             with self.assertRaisesRegex(Halt, "strategy_not_verified"):
                 execution.preflight(self.root, policy, None, minute_plan=self.out)
             self.assertEqual(native.call_count, 2)
+        self.assertFalse(self.db.parent.exists())
+
+    def test_fixed_preflight_rejects_expanded_contracts_before_sdk(self):
+        item = compile_paper(encoded(document()), "register-paper")
+        library.sync(self.drive)
+        library.pin(item["id"], item["version"], item["content_sha256"], self.out)
+        plan = library.checked_file(self.out)
+        policy = self.setup_preflight(plan)
+        expanded = json.loads(policy.read_bytes())
+        extra = "EXTRA.NASDAQ"
+        expanded["contracts"][extra] = 38
+        policy.write_bytes(encoded(expanded))
+        with (
+            patch.object(paper_gateway, "_native") as native,
+            patch.object(
+                paper_gateway, "Gateway", side_effect=AssertionError
+            ) as gateway,
+            patch.object(paper_gateway, "IBQuotes") as quotes,
+        ):
+            for symbol in (None, plan.instrument_id, extra):
+                with (
+                    self.subTest(symbol=symbol),
+                    self.assertRaisesRegex(Halt, "unapproved_target"),
+                ):
+                    execution.preflight(self.root, policy, symbol, minute_plan=self.out)
+            native.assert_not_called()
+            gateway.assert_not_called()
+            quotes.assert_not_called()
         self.assertFalse(self.db.parent.exists())
 
     def test_selected_probe_stays_read_only_and_legacy_check_is_explicit(self):

@@ -879,12 +879,21 @@ def preflight(root, policy, symbol, market=None, *, minute_plan=None):
     if minute_plan is not None:
         from .strategy_library import checked_file
 
-        require(approved is not None, "strategy_not_verified")
+        # pin and bind export outside the data root. Reading the cache as
+        # both inputs would not verify the operator's separate copy.
+        require(
+            approved is not None and not minute_plan.is_relative_to(root),
+            "strategy_not_verified",
+        )
         try:
             selected = checked_file(minute_plan)
         except (OSError, ValueError):
             raise Halt("strategy_not_verified") from None
-        require(selected.content_sha256 == limits.plan_sha256, "unapproved_target")
+        require(
+            selected.content_sha256 == limits.plan_sha256
+            and set(limits.contracts) == {selected.instrument_id},
+            "unapproved_target",
+        )
     if path.exists():
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
             require(
