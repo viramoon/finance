@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct Config {
     #[serde(default)]
     pub budget: RadarBudget,
-    #[serde(default = "core")]
+    #[serde(default)]
     pub core: BTreeSet<String>,
     #[serde(default)]
     pub locked: BTreeSet<String>,
@@ -104,13 +104,6 @@ fn http() -> u16 {
 fn premium() -> String {
     "100000".into()
 }
-fn core() -> BTreeSet<String> {
-    "SPY QQQ IWM DIA SPX NDX RUT VIX VVIX TLT HYG GLD USO XLF XLK NVDA AAPL MSFT AMZN TSLA"
-        .split_whitespace()
-        .map(str::to_string)
-        .collect()
-}
-
 fn permitted(access: &ProductPolicy, source: &str, product: &str) -> bool {
     access.source.as_str() == source
         && access.product.as_str() == product

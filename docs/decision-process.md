@@ -89,7 +89,7 @@ SMA CPU 求值器用两个有限窗口比较收盘均线，窗口和以 27 位�
 
 1. 采集源为 `ib`，规格为 `1-MINUTE-LAST`，使用 `$FERTILE_DATA_ROOT/catalog` 和 `$FERTILE_DATA_ROOT/finance-state/collector`。只用已订阅且成交连续的标的。IB 采集配置使用 IB 的主交易所后缀，如 `SPY.ARCA`。请用准确的 ETF 或股票分类，保持计划、采集配置和执行白名单一致。
 2. 在数据根与备份树之外创建本机专用 0700 目录。私有 `grant.json` 必须 0600，内容为此标的确有授权的 IB 产品策略。下例仅示意结构，合成许可不能替代真实授权。许可必须允许本地留存与非展示计算，个人网盘备份关闭。产品记录不写入仓库。
-3. 固定并核对计划。分钟多因子方案先按[策略库](paper-strategies.md)执行 `pin`，跳过 SMA 编译步骤。旧版均线交叉方案使用 `compile-paper-sma` 保留原有 XNYS 计划及摘要，其他可选后缀为 NYSE、XNAS、NASDAQ、ARCX 和 ARCA，使用 `fertile.finance/paper-sma-crossover-plan/v1`。后缀参与计划摘要。历史研究和组合会话的市场限制保持不变。
+3. 固定并核对计划。分钟多因子方案先按[策略库](paper-strategies.md)执行 v1 的 `pin` 或 v2 的 `bind`，跳过 SMA 编译步骤。旧版均线交叉方案使用 `compile-paper-sma` 保留原有 XNYS 计划及摘要，其他可选后缀为 NYSE、XNAS、NASDAQ、ARCX 和 ARCA，使用 `fertile.finance/paper-sma-crossover-plan/v1`。后缀参与计划摘要。历史研究和组合会话的市场限制保持不变。
 
 ```json
 {"source":"ibkr","product":"underlying","license":"synthetic","display_live":true,"derive_non_display":true,"record_local":true,"backup_personal_drive":false}
@@ -106,6 +106,10 @@ test -s "$SESSION/plan.json" || exit 1
 scripts/finance-paper-feed --plan "$SESSION/plan.json" --asset etf \
   --grant "$SESSION/grant.json" --replay "$SESSION/stream.ndjson" --follow
 ```
+
+含参考角色的 v2 计划仍由同一桥进程输出。交易目标和股票、ETF 参考必须在同一 IB 实时采集器内。指数须另传 `--radar-file "$FINANCE_MARKET_RADAR_FILE"`，对应雷达文件需与生效配置一致，属主私有 0600，最多 64 KiB，指数明确列入 `core` 或 `locked`。所有输入须经授权且 IB 许可标签一致。v2 股票与 ETF 要求采集器状态里有本次订阅开始的纳秒字符串 `subscription_ns`，且柱的起点不早于订阅。重连后的补回和跨界分钟不作为实时输入。缺少此字段时先升级采集器。雷达只为已占线、L1 新鲜、盘中向前推进且已结算的指数分钟记录凭据，事后补录和后续修订不发凭据。读取时校验分钟、配置和原值，写入前按同一份配置再次确认。雷达退出后独占凭据失效，断线、撤权、延迟或转出席位也会作废相关凭据。即使实时报价正常，历史分钟接口拒权或合约确认失败也会撤销对应指数凭据并停止当天签发，重启不解除。行情许可失效时立即停止并核查。
+
+每行保留原有目标 F1 字段。有参考时最外层为 `target` 和 `references`，后者按角色保存闭合柱、来源配置摘要、许可与观测时刻。整行参与原检查点摘要。各角色收盘纳秒必须相同，观测发生在收盘后且不得晚于整帧发布，最长 90 秒。跟随中暂缺会记 `paper_reference_wait`，越过窗口或无法证明有效性时以 `paper_reference_unavailable` 停止。序号错乱、日历缺口、参考错配分别检查 `invalid_minute_sequence`、`minute_gap` 与 `invalid_paper_reference`。查 `finance-strategies report` 的 `match`、`reference_count` 和 `reference_lag_ms`（最晚观察相对收盘的毫秒数）。停发信号不会自行平仓。
 
 另开同环境进程运行决策。执行器需要额外的[独立配置与授权](target-execution.md)。
 

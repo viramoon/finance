@@ -15,6 +15,7 @@ import sys
 import time
 
 from . import diagnostics, targets, trial
+from .minute_inputs import MinuteInputs
 from .strategy_library import checked_file, load_plan as load_minute_plan
 from ..domain.minute_strategy import Candle, MinuteEvaluator, MinutePlan
 from ..domain.accounting import token
@@ -231,6 +232,8 @@ def _decode(
         event = Event.from_json(raw)
         event.validate_successor(previous)
     except ProtocolError as error:
+        if isinstance(plan, MinutePlan) and error.path == "/seq":
+            diagnostics.log("feed", "invalid_minute_sequence")
         raise DecisionError(
             f"invalid replay frame at byte {offset} ({error.kind}, {_replay_error_path(error)})"
         ) from None
@@ -415,6 +418,7 @@ class _MinuteReplay(_BarReplay):
         from .minute_session import MinuteClock
 
         self.clock = MinuteClock()
+        self.inputs = MinuteInputs(plan)
 
     def initialize(self, connection):
         super().initialize(connection)
@@ -428,7 +432,11 @@ class _MinuteReplay(_BarReplay):
         """)
 
     def decode(self, raw, offset):
-        event, available = super().decode(raw, offset)
+        try:
+            target, references = self.inputs.unpack(raw)
+        except ValueError:
+            raise DecisionError(f"invalid_paper_reference at byte {offset}") from None
+        event, available = super().decode(target, offset)
         if (
             self.minute_catalog is None
             or event.asset_kind != self.plan.spec["asset"]
@@ -437,6 +445,10 @@ class _MinuteReplay(_BarReplay):
             or event.payload.low.decimal <= 0
         ):
             raise DecisionError(f"invalid_minute at byte {offset}")
+        try:
+            self.inputs.check(event, references)
+        except ValueError:
+            raise DecisionError(f"invalid_paper_reference at byte {offset}") from None
         return event, available
 
     def evaluate(self, event, offset):
@@ -458,10 +470,13 @@ class _MinuteReplay(_BarReplay):
             session,
             minute,
             remaining,
+            references=self.inputs.candles,
         )
 
     def record(self, connection, offset, event, decision):
         super().record(connection, offset, event, decision)
+        if self.plan.instruments is not None:
+            self.evaluator.evidence["binding"] = self.inputs.audit()
         end = event.exchange_ts.integer
         connection.execute(
             "INSERT INTO minute_decisions VALUES(?,?,?,?,?,?,?,?,?)",
@@ -491,7 +506,7 @@ def _load_plan(raw, *, pinned=False):
         raise DecisionError("Invalid compiled strategy plan JSON") from None
     if isinstance(plan, dict) and plan.get("plan_version") == BUNDLE_PLAN_VERSION:
         return plan
-    if isinstance(plan, dict) and plan.get("kind") == "PaperStrategy":
+    if isinstance(plan, dict) and plan.get("kind") in ("PaperStrategy", "PaperBinding"):
         return load_minute_plan(raw, pinned=pinned)
     return SmaCrossoverPlan.from_json(raw)
 
@@ -748,6 +763,10 @@ def main() -> int:
                 "invalid_minute",
                 "strategy_not_verified",
                 "invalid_paper_strategy",
+                "paper_binding_required",
+                "invalid_paper_binding",
+                "invalid_paper_reference",
+                "binding_not_pinned",
             }
             else "decision_failed",
         )

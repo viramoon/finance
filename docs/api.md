@@ -383,7 +383,7 @@ GET /api/v1/backtests/by-key 使用提交时的同一 `Idempotency-Key` 请求�
 
 ## 私有分钟策略接口
 
-[PaperStrategy v1](paper-strategies.md) 的 API 仅供受保护的管理网关调用。所有响应禁止缓存。登记只改变本机库，云盘同步由单独的受限进程完成，接口不提供启用、审批或下单操作。
+[PaperStrategy v1 与 v2](paper-strategies.md) 的 API 仅供受保护的管理网关调用。所有响应禁止缓存。登记只改变本机库，云盘同步由单独的受限进程完成，接口不提供启用、审批或下单操作。
 
 | 路径 | 用途 |
 | --- | --- |
@@ -391,5 +391,7 @@ GET /api/v1/backtests/by-key 使用提交时的同一 `Idempotency-Key` 请求�
 | `POST /api/v1/paper-strategies` | 同样的请求，保存不可变版本并返回 `PaperStrategyVersion`。超时先按 ID 和版本查询并比对 `content_sha256` |
 | `GET /api/v1/paper-strategies` | `items` 返回本机全部版本摘要。`verified_at_ms` 为该内容上次成功读回时间，未核验为 `null` |
 | `GET /api/v1/paper-strategies/{id}/versions/{version}` | 取回摘要与规范正文。找不到返回 404 |
+
+v1 摘要保留 `instrument_id`。v2 摘要省略该字段，返回规则摘要 `spec_sha256`、`reference_count` 和 `backtest_count`。`asset` 仍为交易角色类别。完整角色、开发标的和各回测指标仅见私有详情的 `canonical` 或校验预览。运行绑定只在本机固定，不能通过此接口提交。
 
 两个 POST 只接受 JSON 对象，`format` 和 `content` 均须为字符串且各出现一次。位置数组、对象形式的枚举、额外字段和重复键返回 422，校验失败不会登记。登记同版本异内容或库已满返回 409。若本机已有相同 ID 和版本、不同内容的两个规范对象，目录与指定版本读取也返回 409（`paper_version_conflict`）。先停止发布并核对来源，不要自动重交。目录、权限或对象完整性异常返回 500 并停止读写。金额与阈值以十进制字符串传输。请勿在请求日志中记录正文。

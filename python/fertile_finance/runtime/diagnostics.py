@@ -24,6 +24,10 @@ PHASES = frozenset(
 )
 CODES = frozenset(
     """
+paper_reference_unavailable invalid_paper_reference paper_reference_wait invalid_minute_sequence
+paper_binding_required invalid_paper_binding binding_not_pinned paper_backtest_mismatch
+strategy_digest_mismatch strategy_changed paper_version_missing paper_storage
+paper_version_conflict paper_library_full missing_subscription_boundary
 unknown published no_regular_minute feed_changed minute_gap unconfirmed_minute
 collector_changed incomplete_feed invalid_minute invalid_bar invalid_price
 feed_baseline_required invalid_collector_time missing_feed_permissions wrong_bar

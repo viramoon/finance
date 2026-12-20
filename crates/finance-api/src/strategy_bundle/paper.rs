@@ -8,6 +8,9 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use utoipa::ToSchema;
 
+mod roles;
+pub use roles::{BoundPaperPlan, bind_paper};
+
 pub const PAPER_MAX_BYTES: usize = 32 * 1024;
 
 #[derive(Deserialize, Serialize)]
@@ -17,6 +20,8 @@ struct Document {
     api_version: String,
     kind: String,
     metadata: Metadata,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    evidence: Option<roles::Evidence>,
     spec: Spec,
 }
 
@@ -31,8 +36,12 @@ struct Metadata {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Spec {
-    instrument_id: String,
-    asset: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instrument_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    asset: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inputs: Option<BTreeMap<String, String>>,
     factors: BTreeMap<String, Factor>,
     sleeves: Vec<Sleeve>,
     risk: Risk,
@@ -41,6 +50,8 @@ struct Spec {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Factor {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input: Option<String>,
     #[serde(rename = "use")]
     method: String,
     bars: u16,
@@ -94,7 +105,16 @@ pub struct PaperStrategyVersion {
     pub id: String,
     pub version: String,
     pub title: String,
-    pub instrument_id: String,
+    /// Only legacy plans carry a fixed instrument.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instrument_id: Option<String>,
+    /// Digest of the reusable logic, independent of research metadata.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spec_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference_count: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backtest_count: Option<u16>,
     pub asset: String,
     pub factor_count: u16,
     pub sleeve_count: u16,
@@ -154,7 +174,7 @@ pub fn compile_paper(
     let doc: Document = serde_json::from_value(parsed.value.clone()).map_err(|_| {
         invalid(
             "",
-            "Check fields and types. Use quoted decimal strings and only PaperStrategy v1 fields.",
+            "Check PaperStrategy fields and types. Use quoted decimal strings.",
         )
     })?;
     // Serde can also decode named structs from positional sequences.
@@ -167,9 +187,11 @@ pub fn compile_paper(
     }
     let meta = doc.metadata;
     let spec = doc.spec;
-    if doc.api_version != "fertile.finance/paper-strategy/v1" || doc.kind != "PaperStrategy" {
-        return Err(invalid("/kind", "Expected PaperStrategy v1"));
-    }
+    let template = match doc.api_version.as_str() {
+        "fertile.finance/paper-strategy/v1" if doc.kind == "PaperStrategy" => false,
+        "fertile.finance/paper-strategy/v2" if doc.kind == "PaperStrategy" => true,
+        _ => return Err(invalid("/kind", "Expected PaperStrategy v1 or v2")),
+    };
     if !valid_strategy_version(&meta.id, &meta.version)
         || meta.id.len() > 96
         || meta.title.trim().is_empty()
@@ -181,17 +203,13 @@ pub fn compile_paper(
             "Use a lowercase strategy ID, numeric x.y.z version and a short title",
         ));
     }
-    if !super::compile::paper_instrument_valid(&spec.instrument_id)
-        || !matches!(spec.asset.as_str(), "stock" | "etf")
-    {
-        return Err(invalid(
-            "/spec/instrument_id",
-            "Choose a US stock or ETF and primary exchange",
-        ));
-    }
     if !(1..=24).contains(&spec.factors.len()) || !(1..=8).contains(&spec.sleeves.len()) {
         return Err(invalid("/spec", "Require 1..24 factors and 1..8 sleeves"));
     }
+    let spec_sha256 =
+        template.then(|| format!("{:x}", Sha256::digest(parsed.value["spec"].to_string())));
+    let asset = roles::validate(&spec, doc.evidence.as_ref(), spec_sha256.as_deref())
+        .map_err(|(path, message)| invalid(path, message))?;
     let mut warmup = 0;
     for (name, f) in &spec.factors {
         if !valid_recipe_id(name)
@@ -303,8 +321,11 @@ pub fn compile_paper(
             id: meta.id,
             version: meta.version,
             title: meta.title,
+            spec_sha256,
+            reference_count: spec.inputs.as_ref().map(|inputs| (inputs.len() - 1) as u16),
+            backtest_count: doc.evidence.as_ref().map(|e| e.backtests.len() as u16),
             instrument_id: spec.instrument_id,
-            asset: spec.asset,
+            asset,
             factor_count: spec.factors.len() as u16,
             sleeve_count: spec.sleeves.len() as u16,
             warmup_bars: warmup,

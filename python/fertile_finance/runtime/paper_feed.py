@@ -21,7 +21,8 @@ from zoneinfo import ZoneInfo
 from ..core.market_protocol import Event
 from ..domain.strategy_evaluation import SmaCrossoverPlan, _unique_object
 from . import diagnostics
-from .strategy_library import LibraryError, checked_file
+from .minute_inputs import MinuteInputs, collector_digest
+from .strategy_library import LibraryError, _read, checked_file, compiler
 from .execution_checks import Halt, require
 from .trial import minute_catalog
 
@@ -99,7 +100,7 @@ def timestamp(text):
     return (elapsed.days * 86_400 + elapsed.seconds) * NS + elapsed.microseconds * 1000
 
 
-def latest(root, instrument, now):
+def latest(root, instrument, now, *, streamed=False):
     state = root / "finance-state/collector"
     status = document(state / "status.json")
     require(status.get("source") in ("ib", "ib-realtime"), "wrong_collector")
@@ -116,6 +117,14 @@ def latest(root, instrument, now):
     require(end % MINUTE == 0, "invalid_minute")
     if not 0 <= now - end <= 90 * NS:
         return None
+    if streamed:
+        start = status.get("subscription_ns")
+        require(
+            isinstance(start, str) and re.fullmatch("[1-9][0-9]{0,18}", start),
+            "missing_subscription_boundary",
+        )
+        if int(start) > end - MINUTE:
+            return None
     published = document(state / "watermarks.json").get(instrument)
     if type(published) is not int or published != end:
         return None
@@ -188,14 +197,21 @@ def encode(bar, plan, asset, label, catalog, seq, stamp):
     return raw + b"\n"
 
 
-def baseline(stream, plan, asset, label, catalog, calendar):
+def baseline(stream, plan, asset, label, catalog, calendar, *, inputs=None):
+    if inputs is None:
+        inputs = MinuteInputs(plan)
     previous = None
     last = None
     seq = 0
     stream.seek(0)
     while raw := stream.readline(1_048_577):
         require(len(raw) <= 1_048_576 and raw.endswith(b"\n"), "incomplete_feed")
-        event = Event.from_json(raw)
+        try:
+            target, references = inputs.unpack(raw)
+            event = Event.from_json(target)
+            inputs.check(event, references)
+        except ValueError:
+            raise Halt("feed_changed") from None
         event.validate_successor(previous)
         seq += 1
         if event.exchange_ts is None:
@@ -259,32 +275,118 @@ def observe(stream, path):
     return meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns
 
 
-def publish(root, plan, asset, grant, path, follow, reader, calendar):
+def _settled(reader, instrument, end):
+    kind = instrument + "-" + SPEC + "-EXTERNAL"
+    rows = reader.bars(bar_types=[kind], start=end - 1, end=end)
+    require(
+        len(rows) == 1
+        and rows[0].ts_event == end == rows[0].ts_init
+        and str(rows[0].bar_type) == kind,
+        "unconfirmed_minute",
+    )
+    return rows[0]
+
+
+def _index(instrument, end, config):
+    return compiler("paper-index", instrument.rsplit(".", 1)[0], str(end), raw=config)
+
+
+def _observations(root, inputs, reader, label, catalog, end, config):
+    result = {}
+    for name, instrument in inputs.required.items():
+        if inputs.plan.spec["inputs"][name] == "index":
+            row = _index(instrument, end, config)
+            if row is None:
+                return None
+        else:
+            last = latest(root, instrument, time.time_ns(), streamed=True)
+            if last is None or last < end:
+                return None
+            require(last == end, "minute_gap")
+            bar = _settled(reader, instrument, end)
+            row = {
+                key: as_text(getattr(bar, key))
+                for key in ("open", "high", "low", "close", "volume")
+            }
+            row.update(
+                instrument_id=instrument,
+                end_ns=str(end),
+                seen_ns=str(time.time_ns()),
+                license=label,
+                config_sha256=collector_digest(catalog),
+            )
+        result[name] = row
+    return result
+
+
+def publish(root, plan, asset, grant, path, follow, reader, calendar, *, radar=None):
     label = grant_label(grant)
     catalog = collector_id(root)
     instrument = plan.instrument_id
+    inputs = MinuteInputs(plan)
+    bound = getattr(plan, "instruments", None) is not None
+    indexes = {role for role in inputs.required if plan.spec["inputs"][role] == "index"}
+    if indexes:
+        require(radar is not None, "paper_reference_unavailable")
+    waiting = None
     with private_output(root, path) as stream:
         marker = observe(stream, path)
-        seq, last = baseline(stream, plan, asset, label, catalog, calendar)
+        seq, last = baseline(
+            stream, plan, asset, label, catalog, calendar, inputs=inputs
+        )
         while True:
             require(
                 grant_label(grant) == label and catalog == collector_id(root),
                 "feed_changed",
             )
             require(observe(stream, path) == marker, "feed_changed")
-            end = latest(root, instrument, time.time_ns())
-            if end is not None and end != last and expected(calendar, last, end):
-                rows = reader.bars(
-                    bar_types=[instrument + "-" + SPEC + "-EXTERNAL"],
-                    start=end - 1,
-                    end=end,
-                )
+            end = latest(root, instrument, time.time_ns(), streamed=bound)
+            if waiting is not None:
                 require(
-                    len(rows) == 1 and rows[0].ts_event == end, "unconfirmed_minute"
+                    end in (None, waiting) and 0 <= time.time_ns() - waiting <= 90 * NS,
+                    "paper_reference_unavailable",
                 )
+            if end is not None and end != last and expected(calendar, last, end):
+                config = _read(radar, 65536) if indexes else None
+                references = _observations(
+                    root, inputs, reader, label, catalog, end, config
+                )
+                if references is None:
+                    if not follow:
+                        raise Halt("paper_reference_unavailable")
+                    if waiting is None:
+                        diagnostics.log("feed", "paper_reference_wait")
+                    waiting = end
+                    time.sleep(2)
+                    continue
+                waiting = None
                 raw = encode(
-                    rows[0], plan, asset, label, catalog, seq + 1, time.time_ns()
+                    _settled(reader, instrument, end),
+                    plan,
+                    asset,
+                    label,
+                    catalog,
+                    seq + 1,
+                    time.time_ns(),
                 )
+                try:
+                    inputs.check(Event.from_json(raw), references)
+                    raw = inputs.pack(raw, references)
+                except ValueError:
+                    raise Halt("invalid_paper_reference") from None
+                for role, symbol in inputs.required.items():
+                    if role in indexes:
+                        require(
+                            _index(symbol, end, config) == references[role],
+                            "paper_reference_unavailable",
+                        )
+                    else:
+                        require(
+                            latest(root, symbol, time.time_ns(), streamed=True) == end,
+                            "collector_changed",
+                        )
+                if indexes:
+                    require(_read(radar, 65536) == config, "feed_changed")
                 require(
                     collector_id(root) == catalog
                     and grant_label(grant) == label
@@ -292,7 +394,8 @@ def publish(root, plan, asset, grant, path, follow, reader, calendar):
                     "feed_changed",
                 )
                 require(
-                    latest(root, instrument, time.time_ns()) == end, "collector_changed"
+                    latest(root, instrument, time.time_ns(), streamed=bound) == end,
+                    "collector_changed",
                 )
                 require(stream.write(raw) == len(raw), "incomplete_feed")
                 os.fsync(stream.fileno())
@@ -315,6 +418,7 @@ def main():
     parser.add_argument("--plan", type=Path, required=True)
     parser.add_argument("--asset", choices=("stock", "etf"), required=True)
     parser.add_argument("--grant", type=Path, required=True)
+    parser.add_argument("--radar-file", type=Path)
     parser.add_argument("--replay", type=Path, required=True)
     parser.add_argument("--follow", action="store_true")
     args = parser.parse_args()
@@ -329,7 +433,7 @@ def main():
             "invalid_data_root",
         )
         raw = document(args.plan)
-        if raw.get("kind") == "PaperStrategy":
+        if raw.get("kind") in ("PaperStrategy", "PaperBinding"):
             plan = checked_file(args.plan)
             require(plan.spec["asset"] == args.asset, "invalid_plan")
         else:
@@ -347,6 +451,7 @@ def main():
             args.follow,
             reader(root / "catalog"),
             nyse(),
+            radar=args.radar_file,
         )
         return 0
     except (Halt, LibraryError) as exc:

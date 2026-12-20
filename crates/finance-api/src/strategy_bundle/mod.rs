@@ -15,7 +15,10 @@ pub use compile::{
     compile_legacy_sma, compile_paper_sma,
 };
 pub(crate) use compile::{diagnose_version_conflict, legacy_sma_parameters_valid};
-pub use paper::{PAPER_MAX_BYTES, PaperStrategyPreview, PaperStrategyVersion, compile_paper};
+pub use paper::{
+    BoundPaperPlan, PAPER_MAX_BYTES, PaperStrategyPreview, PaperStrategyVersion, bind_paper,
+    compile_paper,
+};
 pub use parse::{InputFormat, MAX_BYTES};
 pub use registry::{Component, Input, Output, Warmup, component, components};
 pub use schema::bundle_schema;

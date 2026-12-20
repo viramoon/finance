@@ -431,8 +431,10 @@ def _approved_minute(root, limits, source):
         ).fetchone()
     )
     path = root / "private-strategies" / (limits.plan_sha256 + ".json")
-    if not minute and not path.exists() and not path.is_symlink():
-        return None
+    if not path.exists() and not path.is_symlink():
+        path = path.parent / ".bindings" / path.name
+        if not minute and not path.exists() and not path.is_symlink():
+            return None
     if minute:
         row = source.execute(
             "SELECT plan_sha256 FROM decision_checkpoint WHERE id=1"
@@ -450,10 +452,40 @@ def _approved_minute(root, limits, source):
         raise Halt("strategy_not_verified") from None
     require(
         plan.content_sha256 == limits.plan_sha256
-        and plan.instrument_id in limits.contracts,
+        and plan.instrument_id in limits.contracts
+        and (plan.instruments is None or set(limits.contracts) == {plan.instrument_id}),
         "unapproved_target",
     )
     return plan
+
+
+def _check_window(db, limits, approved, *, pin=False):
+    """One binding per ledger and replay window. No offsets across plans."""
+    bound = approved is not None and approved.instruments is not None
+    existing = db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='minute_binding'"
+    ).fetchone()
+    if existing:
+        plan = db.execute("SELECT plan FROM minute_binding WHERE id=1").fetchone()
+        require(bound and plan == (limits.plan_sha256,), "plan_changed")
+    elif bound:
+        require(
+            db.execute(
+                "SELECT 1 FROM executions WHERE plan IS NOT ? LIMIT 1",
+                (limits.plan_sha256,),
+            ).fetchone()
+            is None,
+            "plan_changed",
+        )
+        if pin:
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute(
+                    "CREATE TABLE minute_binding(id INTEGER PRIMARY KEY CHECK(id=1),plan TEXT NOT NULL) STRICT"
+                )
+                db.execute(
+                    "INSERT INTO minute_binding VALUES(1,?)", (limits.plan_sha256,)
+                )
 
 
 def _minute_limit(source, observed, targets, offset, limits, intraday, approved):
@@ -665,6 +697,7 @@ def paper(
     intraday=False,
     approved=None,
 ):
+    _check_window(db, limits, approved)
     reconcile_pending(db, broker)
     offset = checkpoint(source)
     require(_ledger_offset(db) <= offset, "checkpoint_regressed")
@@ -838,9 +871,9 @@ def preflight(root, policy, symbol, market=None):
         with closing(
             sqlite3.connect(source_path.as_uri() + "?mode=ro", uri=True)
         ) as source:
-            _approved_minute(root, limits, source)
+            approved = _approved_minute(root, limits, source)
     else:
-        _approved_minute(root, limits, None)
+        approved = _approved_minute(root, limits, None)
     if path.exists():
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
             require(
@@ -850,6 +883,7 @@ def preflight(root, policy, symbol, market=None):
                 is None,
                 "order_unconfirmed",
             )
+            _check_window(db, limits, approved)
     with quiet_sdk():
         _native()
         if symbol is not None:
@@ -937,6 +971,7 @@ def _follow_paper(
             sort_keys=True,
         ).encode()
     ).hexdigest()
+    _check_window(db, limits, approved, pin=True)
     trial.setup(db, decisions=False, policy=policy)
     progress = trial.Progress(
         db, limits.plan_sha256, follow, source=source if approved is not None else None
