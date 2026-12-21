@@ -31,6 +31,10 @@ bash scripts/nautilus-audit.sh "$out"
 cat "$out/upstream.md" "$out/security.md"
 ```
 
+每次都使用新的空报告目录和独立临时 `CARGO_HOME`。脚本只对当前两份 `Cargo.lock` 执行 `cargo fetch --locked`，填充 crates.io 索引再调用固定的扫描器，退出时清理临时缓存。所用 Linux 目标为 `x86_64-unknown-linux-gnu`。这一步需要联网，另留约 1 GiB 临时空间，本次实测注册表缓存约 771 MiB。索引缺失时，即使扫描器退出码与漏洞数相符，仍然可能漏报撤回版本。JSON 模式存在错误输出、命中数不符、公告库为空、忽略公告、来源未覆盖或锁文件条数不符均中止。修复网络或工具后换空目录重跑，不能拿旧报告补缺项。
+
+`security.json` 的 `registry` 逐仓列出锁中 crates.io 包版本总数和已撤回的精确版本。撤回、停止维护和 unsound 警告与漏洞分列，均需要人工复核。2026-12-21 用 RustSec `068bac9e95e91bee1954a626d600301380d8cbe2` 从空索引复核，Nautilus 的 862 个包版本中有 5 个撤回，分别为 `chacha20 0.10.1`、`pin-project-lite 0.2.17` 和 `serde`、`serde_core`、`serde_derive` 的 `1.0.229`。Finance 的 195 个包版本中无撤回，另有两条未维护警告。发现撤回需核对上游原因、构建链路、历史归档及替换版本，不得自动改锁。
+
 核对 `/releases/latest` 的正式标记、标签剥离后的 commit、上游 URL、本地 gitlink、补丁版本和构建元数据。若原标签移动，检查直接失败。预发布只作观察。临时裸库只读本地对象、抓取差异，绝不检出或执行候选。保留 JSON 的依赖、profile、构建文件摘要、变更路径数与 Markdown 对比链接。构建树审计在 finance 工作目录独立执行，不继承上游忽略项。扫描异常和命中公告分别处理。维护人必须分析每条命中、可达性、缓解措施、修复版本及复查时间。检查任务无写权限，不改依赖、不自动开升级 PR、不部署。
 
 2026-12-21 核查时 GitHub Latest 仍是上述锁定提交，差异为 0。观察到的 v2.0.0rc11 有 6,897 个变更路径（不折叠重命名），项目元数据迁到 python/，构建后端改为 maturin，Python 要求变为 >=3.13,<3.16，Rust 为 1.100.1，许可声明变为 LGPL-3.0-only。须重新评估 API、构建、许可、持久格式和适配器，不能直接切换。当前 finance 的 Rust 工作区没有直接引入其 crate，Python 层通过原生模块使用模型、引擎、目录与适配器。现有边界校验继续留在 finance。

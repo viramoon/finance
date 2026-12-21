@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from scripts import nautilus_acceptance as acceptance
 from scripts.nautilus_inputs import check_env, fingerprint, sha256
-from scripts.nautilus_security import review
+from scripts.nautilus_security import audit, registry_check, review
 from scripts.nautilus_upstream import select, resolve
 from scripts.nautilus_wheel import check_tag, validate_trace, verify, native_hashes
 
@@ -103,6 +103,102 @@ class Governance(unittest.TestCase):
         )
         self.assertEqual(result["in_build_tree"], 1)
         self.assertEqual(result["status"], "review_required")
+
+    def test_missing_index_is_an_error_even_when_the_scan_exit_code_matches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp, "audit.json")
+            for found in (True, False):
+                findings = [{"id": "example"}] if found else []
+                data = {
+                    "vulnerabilities": {
+                        "count": len(findings),
+                        "list": findings,
+                        "found": found,
+                    }
+                }
+                valid = [
+                    sys.executable,
+                    "-c",
+                    "import sys; print(sys.argv[1]); sys.stderr.write(sys.argv[2]);"
+                    "sys.exit(int(sys.argv[3]))",
+                    json.dumps(data),
+                ]
+                for error, code in (
+                    ("error: couldn't check if the package is yanked", int(found)),
+                    ("", 1 - int(found)),
+                ):
+                    with (
+                        self.subTest(found=found, error=error),
+                        self.assertRaises(ValueError),
+                    ):
+                        audit([*valid, error, str(code)], output)
+                    self.assertFalse(output.exists())
+                self.assertEqual(audit([*valid, "", str(int(found))], output), data)
+                self.assertEqual(json.loads(output.read_bytes()), data)
+                output.unlink()
+
+    def test_scan_rejects_inconsistent_json_counts(self):
+        for obj in [
+            {"vulnerabilities": {"found": False, "list": [{}], "count": 0}},
+            {
+                "vulnerabilities": [],
+                "adverse_statuses": [{}],
+                "summary": {
+                    "audited_packages": 2,
+                    "vulnerabilities": 0,
+                    "adverse_statuses": 0,
+                },
+            },
+        ]:
+            with tempfile.TemporaryDirectory() as folder:
+                with self.assertRaises(ValueError):
+                    audit(
+                        [
+                            sys.executable,
+                            "-c",
+                            "import sys; print(sys.argv[1])",
+                            json.dumps(obj),
+                        ],
+                        Path(folder, "out"),
+                    )
+
+    def test_withdrawals_require_review_and_match_actual_locked_versions(self):
+        report = {
+            "database": {"advisory-count": 1},
+            "settings": {"ignore": []},
+            "vulnerabilities": {"list": []},
+            "warnings": {"yanked": [{"package": {"name": "demo", "version": "1.1.0"}}]},
+            "lockfile": {"dependency-count": 2},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp, "Cargo.lock")
+            lock.write_text(
+                '[[package]]\nname="internal"\nversion="0.1.0"\n'
+                '[[package]]\nname="demo"\nversion="1.1.0"\n'
+                'source="registry+https://github.com/rust-lang/crates.io-index"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                registry_check(lock, report),
+                {
+                    "registry_packages": 1,
+                    "yanked": [{"name": "demo", "version": "1.1.0"}],
+                },
+            )
+            result = review(
+                report, "demo v1.1.0", {"vulnerabilities": [], "adverse_statuses": []}
+            )
+            self.assertEqual(result["status"], "review_required")
+            for change in (
+                {"settings": {"ignore": ["test"]}},
+                {"database": {"advisory-count": 0}},
+                {"lockfile": {"dependency-count": 1}},
+            ):
+                with self.assertRaises(ValueError):
+                    registry_check(lock, {**report, **change})
+            report["warnings"]["yanked"][0]["package"]["version"] = "1.0.0"
+            with self.assertRaises(ValueError):
+                registry_check(lock, report)
 
     def test_invalid_modes_stop_before_dependency_install(self):
         for bad in (
