@@ -15,6 +15,7 @@ if [[ ! -s "$archive" ]]; then
     "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/LLVM-$LLVM_VERSION-Linux-X64.tar.xz" -o "$archive.part"
   mv "$archive.part" "$archive"
 fi
+echo "df0e1ecf16caf3489a272a5eea4eec9b0d82878f6477fa309504f918a0006384  $archive" | sha256sum --check -
 tar -xJf "$archive" --strip-components=1 -C "$llvm" --wildcards \
   '*/bin/clang' '*/bin/clang++' "*/bin/clang-${LLVM_VERSION%%.*}" '*/bin/lld' '*/bin/ld.lld' '*/lib/lib*.so*' '*/lib/clang/*' '*/include/clang-c/*'
 echo "LLVM_CACHE_HIT=false"

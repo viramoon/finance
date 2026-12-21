@@ -9,7 +9,7 @@ bash scripts/build.sh
 bash scripts/smoke.sh
 ```
 
-源码构建、缓存与持久路径见 [build.md](build.md)。Nautilus 提供 Strategy / Actor、TradingNode、Backtest、风险 / 执行、IB adapter、Parquet catalog 和 Python API；当前 [API](api.md) 已提供只读示例回测查询，包装此处同一上游示例生成 JSON；实际交易连接验证仍由后续 issue 实现，Nautilus 源码没有修改。
+源码构建、缓存与持久路径见 [build.md](build.md)。Nautilus 提供 Strategy / Actor、TradingNode、Backtest、风险 / 执行、IB adapter、Parquet catalog 和 Python API；当前 [API](api.md) 已提供只读示例回测查询，包装此处同一上游示例生成 JSON；本次验收只用离线合成数据。Nautilus 源码没有修改。
 
 ## 日线时间戳下界
 
@@ -21,14 +21,38 @@ finance 在有符号时间戳进入 Nautilus 前校验 Unix epoch 下界。1970-
 
 fertile/deploy/toolchain.env 为维护源，finance 的 toolchain.env、rust-toolchain.toml、.python-version、.uv-version 是派生文件。运行 `python scripts/sync-toolchain.py /path/to/fertile/deploy/toolchain.env` 同步，--check 校验；uv.lock 通过 uv lock 生成，禁止手改。选择的 Rust 1.97.1 与上游精确一致，uv 0.11.33 符合上游 required-version，Python 3.12.13 落在 >=3.12,<3.15 内；LLVM 22.1.8 提供 clang / lld，满足上游未指定最低版本的编译器要求。finance CI 可独立读取派生文件，不需跨私有仓库 token；系统集成时必须与 fertile 维护源核对。
 
-## 首次补丁时切私有镜像
+## 更新检查和升级
 
-1. CTO 在 GitHub 创建私有空仓库 viramoon/nautilus_trader；公开仓库的普通 fork 会公开，因此使用私有镜像。
-2. 将选定上游 release 及必要历史推送镜像，以 release 为基线建立 fertile/main；记录 upstream remote 和补丁清单。
-3. 在镜像 fertile/main 提交、验证并推送补丁，禁止依赖本地未推送的对象。
-4. 在 finance PR 更新 .gitmodules URL 为镜像地址，执行 git submodule sync，然后把 gitlink 切到已推送的 fertile/main commit；更新工具链源中的 NAUTILUS_COMMIT 并重新生成派生文件。
-5. 重新运行源码构建、上游示例与相关回归；配置 GitHub Actions 的只读镜像访问凭据，不把凭据写进 URL、仓库或日志。当前上游公开 submodule 不需要额外 token。
+[只读工作流](../.github/workflows/nautilus-upstream.yml) 每周一 04:17 UTC、手动及相关 PR 运行。也可以在已加载固定工具链的 finance 根执行以下命令。在仓库外新建空目录存放报告。
 
-升级时在新 release tag 上 rebase 我们的补丁，重新生成锁文件、构建并比较行为；冲突在镜像解决后再更新 finance。涉及数据或协议时先验证兼容、迁移和回退，不直接部署 develop。
+```bash
+out=$(mktemp -d)
+bash scripts/nautilus-audit.sh "$out"
+cat "$out/upstream.md" "$out/security.md"
+```
 
-[ADR-0003](adr/ADR-0003-nautilus-source-submodule.md) 已取代 ADR-0002 的依赖方式；保留历史决定供追溯，不把旧的“不修改源码”解释为禁止本 issue 已授权的镜像维护流程。
+核对 `/releases/latest` 的正式标记、标签剥离后的 commit、上游 URL、本地 gitlink、补丁版本和构建元数据。若原标签移动，检查直接失败。预发布只作观察。临时裸库只读本地对象、抓取差异，绝不检出或执行候选。保留 JSON 的依赖、profile、构建文件摘要、变更路径数与 Markdown 对比链接。构建树审计在 finance 工作目录独立执行，不继承上游忽略项。扫描异常和命中公告分别处理。维护人必须分析每条命中、可达性、缓解措施、修复版本及复查时间。检查任务无写权限，不改依赖、不自动开升级 PR、不部署。
+
+2026-12-21 核查时 GitHub Latest 仍是上述锁定提交，差异为 0。观察到的 v2.0.0rc11 有 6,897 个变更路径（不折叠重命名），项目元数据迁到 python/，构建后端改为 maturin，Python 要求变为 >=3.13,<3.16，Rust 为 1.100.1，许可声明变为 LGPL-3.0-only。须重新评估 API、构建、许可、持久格式和适配器，不能直接切换。当前 finance 的 Rust 工作区没有直接引入其 crate，Python 层通过原生模块使用模型、引擎、目录与适配器。现有边界校验继续留在 finance。
+
+同日 cargo-audit 0.23.0 与 RustSec 数据库 `6fe4086e32f60eab01f048dee05c271c9b681994` 检查到上游锁 908 项中有 33 条漏洞公告，其中 21 条对应这次 Linux 的普通或构建依赖树。另有 15 条未维护、18 条 unsound、5 条撤回警告。finance Rust 锁未命中漏洞。uv 检查 32 项，fsspec 2026.2.0 的两条记录关联同一 CVE-2026-104851。限制为受信本地路径，拒绝外部引用模板和不可信协议。命中依赖树无法证明业务可达性，也不能据此豁免。评审状态仍为 `review_required`，发布前须复核当期报告及处置记录。
+
+升级由维护人开独立 issue 和 PR，先看上游变更及公告，再同步版本源、公开 gitlink、补丁基线、编译器摘要与锁。对照旧版测试历史目录读写、交易日历、金额边界、API 与合成委托回放。运行 [双模式验收](build.md#独立-wheel-与验收) 和主仓 T3、T7、Paper、恢复、安装与回滚。各仓 CI 通过后按依赖顺序合入，主仓才锁对应提交。回退使用旧公开提交及旧版已验收 Wheel 和对应环境，复核清单及业务状态。存在格式变更时先从备份恢复到隔离目标并对账，不能只换库。
+
+## 镜像与补丁
+
+[ADR-0003](adr/ADR-0003-nautilus-source-submodule.md) 保留上游公开 submodule。当前没有必须修改核心的需求。建立长期分叉会增加同步、安全修复、发布及许可审查负担，私有 URL 还会阻断匿名 clone。用对应源码归档、已验收 Wheel 和只读镜像应对可用性风险。只读备份可以独立维护，不能把访问凭据写入 URL。
+
+1. 先用配置、插件、现有扩展接口或向上游提交修复。只有阻断性缺陷、监管要求或上游不可用时才评估建立公开的 viramoon/nautilus_trader。公开前确认再分发权，不把私有补丁或凭据带入镜像。
+2. 保留 upstream remote，按原对象同步标签及只读上游引用。独立分支 `fertile/patch/<issue>` 从精确基线创建，PR 评审后进入 `fertile/main`。禁止改写已发布的基线或补丁历史。对新基线用新集成分支重放仍有必要的补丁。
+3. [补丁登记](../patches/nautilus.json) 当前为修订 0、空列表。首次补丁必须同时提交登记格式校验与测试。每项包含独立编号、基线、分支和已推送的 commit、责任人、原因与备选方案、上游 issue 或 PR、回归用例、性能数据、许可影响、移除条件和复查日期。每次改变补丁集增加修订号，重新构建并验收。当前入口拒绝任何未支持的补丁集。
+4. 匿名从新目录递归 clone 并验证镜像对象可达后，才允许在 finance PR 同步 URL、gitlink、审计逻辑及派生版本。上游合入修复后按移除条件复测，删除多余补丁。最后一个补丁移除时切回公开上游。禁止依赖 vendor 工作目录、未推送对象、私有凭据或移动分支。
+
+## 分发检查
+
+本基线按 [LGPL v3](https://www.gnu.org/licenses/lgpl-3.0.html) 或其后续版本声明。参照 LGPL 第 2、4、5 条和 [GPL v3 第 6 条](https://www.gnu.org/licenses/gpl-3.0.html#section6)。本清单供工程评审，实际分发方式由发布负责人和法律人员复核。
+
+- 分发源码时保留版权、许可证、免责声明及原文件通知，修改版标明改动和日期，按适用条款提供完整源码。单纯内部运行与对外提供副本的义务不同。
+- 分发 Wheel 或组合制品时显著说明使用 NautilusTrader，随附 GPLv3、LGPLv3 和通知。提供与二进制精确对应的完整库源码、必要依赖、所有修改、构建及安装脚本和锁文件。网络分发应在下载处提供等价、无额外费用的对应源码获取方式并保持可用。不能只给最新分支、补丁或仓库首页。
+- 组合使用应允许用户修改库及为调试修改进行逆向工程。优先使用兼容的可替换共享库。若具体链接方式不满足条件，随附最小对应源码和可重链接的应用代码、材料及必要安装信息。对 Rust 静态链接进扩展的部分也要审查。官方安装核验仅用于鉴别官方产物，保留从源码构建、在独立环境替换兼容库和重打包的能力。
+- 同时复查 PyPI、Cargo、Node、Python 运行时及捆绑工具的许可证与再分发条件，保留软件清单。源代码、通知或重链接条件缺失时停止对外发布。

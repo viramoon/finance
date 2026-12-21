@@ -14,7 +14,7 @@ jobs:
     env:
       CARGO_BUILD_JOBS: "2"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
           submodules: recursive
@@ -56,35 +56,34 @@ jobs:
           )
           sudo apt-get "${apt_options[@]}" -o APT::Update::Error-Mode=any update
           sudo apt-get "${apt_options[@]}" install -y libssl-dev pkg-config libtinfo6 libxml2 libz3-4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable
         with:
           toolchain: ${{ steps.versions.outputs.rust }}
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           version: ${{ steps.versions.outputs.uv }}
           python-version: ${{ steps.versions.outputs.python }}
           cache-local-path: ${{ runner.temp }}/finance-build/uv-cache
           cache-dependency-glob: uv.lock
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version-file: .python-version
       - name: 验证独立研究环境的受管 Python 安装与离线复用
         run: bash tests/bootstrap-research.sh
-      - uses: actions/cache@v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: |
             ${{ runner.temp }}/finance-build/tools
             ${{ runner.temp }}/finance-build/downloads
           key: llvm-${{ runner.os }}-${{ runner.arch }}-${{ steps.versions.outputs.llvm }}
-      - uses: actions/cache@v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         id: compiled
         with:
           path: |
             ${{ runner.temp }}/finance-build/wheels
-            ${{ runner.temp }}/finance-build/cargo-target
             ~/.cargo/registry
             ~/.cargo/git
-          key: nautilus-${{ runner.os }}-${{ runner.arch }}-${{ steps.versions.outputs.source }}-${{ hashFiles('toolchain.env', 'uv.lock', 'scripts/build.sh') }}
+          key: nautilus-ci-pr-hp-ubuntu24-${{ runner.os }}-${{ runner.arch }}-${{ steps.versions.outputs.source }}-${{ hashFiles('toolchain.env', 'uv.lock', 'pyproject.toml', 'rust-toolchain.toml', 'scripts/build.sh', 'scripts/native-build.sh', 'scripts/nautilus_inputs.py', 'patches/nautilus.json') }}
       - name: 准备合成回测样本
         run: |
           sample_repo=$(mktemp -d "$RUNNER_TEMP/finance-sample.XXXXXX")
@@ -148,7 +147,7 @@ jobs:
           python -B scripts/check_python_static.py types --pythonpath "$FINANCE_BUILD_ROOT/venv/bin/python"
       - name: 保存构建来源、耗时与回测日志
         if: ${{ !cancelled() && (github.event_name != 'pull_request' || steps.data-guard.outcome == 'success') }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: nautilus-source-evidence
           path: |

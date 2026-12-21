@@ -1,0 +1,103 @@
+name: Nautilus 双模式 Wheel
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: &inputs
+      - .github/workflows/nautilus-wheel.yml
+      - .gitmodules
+      - vendor/nautilus_trader
+      - patches/**
+      - toolchain.env
+      - rust-toolchain.toml
+      - uv.lock
+      - pyproject.toml
+      - .python-version
+      - scripts/*nautilus*
+      - scripts/native-build.sh
+      - scripts/build.sh
+      - scripts/verify-source.py
+      - scripts/setup-llvm.sh
+      - scripts/bootstrap-research.sh
+      - tests/test_nautilus_governance.py
+  push:
+    branches: [main]
+    paths: *inputs
+
+permissions:
+  contents: read
+
+jobs:
+  wheel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [ci-pr, release]
+    env:
+      BUILD_MODE: ${{ matrix.mode }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+      - name: 检查 PR 对象与构建资源
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [[ -n $BASE_SHA ]]; then python3 -B scripts/data_guard.py range "$BASE_SHA" HEAD; fi
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          df -h "$RUNNER_TEMP"
+          free -m
+          test "$(df -Pm "$RUNNER_TEMP" | awk 'END {print $4}')" -ge 24576
+          test "$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)" -ge 14000000
+      - name: 在 Debian 12 只读检出上构建、重复安装并回放
+        run: |
+          mkdir "$RUNNER_TEMP/output"
+          docker run --rm --init \
+            -v "$GITHUB_WORKSPACE:/src:ro" -v "$RUNNER_TEMP/output:/output" \
+            -w /src -e GITHUB_SHA -e GITHUB_RUN_ID -e GITHUB_REPOSITORY -e BUILD_MODE \
+            debian:12@sha256:b67460dbc208490b4a9bc304fbf64bdbba683ac535343686e2fe5639eeffd9e6 \
+            bash scripts/nautilus-wheel-ci.sh
+          cd "$RUNNER_TEMP/output"
+          sha256sum wheel/build.json evidence/*.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: nautilus-${{ matrix.mode }}
+          path: ${{ runner.temp }}/output/wheel/
+          retention-days: 90
+          compression-level: 0
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: evidence-${{ matrix.mode }}
+          path: ${{ runner.temp }}/output/evidence/
+          retention-days: 90
+          if-no-files-found: error
+
+  compare:
+    needs: wheel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: evidence-*
+          path: ${{ runner.temp }}/compare
+      - name: 精确比较业务结果及独立预期
+        run: |
+          out="$RUNNER_TEMP/compare"
+          python3 -I -B scripts/nautilus_acceptance.py compare \
+            "$out/evidence-ci-pr/result.json" "$out/evidence-release/result.json" \
+            --output "$out/accepted.json"
+          sha256sum "$out/accepted.json" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: nautilus-comparison
+          path: ${{ runner.temp }}/compare/accepted.json
+          retention-days: 90
+          if-no-files-found: error

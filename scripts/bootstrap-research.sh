@@ -38,7 +38,7 @@ if "$dry_run"; then
 fi
 
 if [[ "$(uname -s)" != Linux || "$(uname -m)" != x86_64 ]]; then
-  echo "The research bootstrap requires Ubuntu 24.04 on Linux x86_64" >&2
+  echo "The research bootstrap requires Linux x86_64" >&2
   exit 2
 fi
 
@@ -46,8 +46,11 @@ apt=(apt-get -o Acquire::Retries=5)
 if (( EUID != 0 )); then
   apt=(sudo "${apt[@]}")
 fi
-"${apt[@]}" update
-"${apt[@]}" install -y --no-install-recommends "${packages[@]}"
+if ! dpkg-query -W -f='${Status}\n' "${packages[@]}" 2>/dev/null |
+  awk '$0 != "install ok installed" {exit 1}'; then
+  "${apt[@]}" -o APT::Update::Error-Mode=any update
+  "${apt[@]}" install -y --no-install-recommends "${packages[@]}"
+fi
 
 export RUSTUP_HOME="$root/rustup" CARGO_HOME="$root/cargo"
 export UV_PYTHON_INSTALL_DIR="$root/python" UV_PYTHON_PREFERENCE=only-managed
@@ -58,19 +61,21 @@ bin="$root/bin"
 mkdir -p "$downloads" "$uv_dir" "$bin"
 
 download() {
-  local url=$1 destination=$2
+  local url=$1 destination=$2 digest=$3
   if [[ ! -s "$destination" ]]; then
     curl --fail --location --retry 5 --retry-all-errors --connect-timeout 20 --max-time 1800 \
       "$url" -o "$destination.part"
     mv -- "$destination.part" "$destination"
   fi
+  echo "$digest  $destination" | sha256sum --check -
 }
 
 rustup="$CARGO_HOME/bin/rustup"
 if [[ ! -x "$rustup" ]]; then
   mkdir -p "$downloads/rustup-$RUSTUP_VERSION"
   installer="$downloads/rustup-$RUSTUP_VERSION/rustup-init"
-  download "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-gnu/rustup-init" "$installer"
+  download "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-gnu/rustup-init" "$installer" \
+    b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
   chmod +x "$installer"
   "$installer" -y --no-modify-path --profile minimal --default-toolchain "$RUST_VERSION"
 elif ! "$rustup" run "$RUST_VERSION" rustc --version >/dev/null 2>&1; then
@@ -80,7 +85,8 @@ fi
 uv="$uv_dir/uv"
 if [[ ! -x "$uv" ]]; then
   archive="$downloads/uv-$UV_VERSION.tar.gz"
-  download "https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-x86_64-unknown-linux-gnu.tar.gz" "$archive"
+  download "https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-x86_64-unknown-linux-gnu.tar.gz" "$archive" \
+    aa9fca823c03289fb6e3460b3dc864f3ea895cafaf9b99247701a67b17d1b018
   tar -xzf "$archive" --strip-components=1 -C "$uv_dir"
 fi
 # UV_PYTHON_PREFERENCE already selects managed Python. uv rejects a duplicate CLI selector.
