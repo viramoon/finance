@@ -68,6 +68,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version-file: .python-version
+      - name: 验证独立研究环境的受管 Python 安装与离线复用
+        run: bash tests/bootstrap-research.sh
       - uses: actions/cache@v4
         with:
           path: |
