@@ -12,7 +12,7 @@ if [[ $EUID -eq 0 ]]; then
   apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
     build-essential bison flex pkg-config libssl-dev zlib1g-dev libtinfo6 libxml2 libz3-4 \
     ca-certificates curl git tar gzip xz-utils time
-  useradd --uid "$uid" --create-home builder
+  useradd --uid "$uid" --create-home --home-dir /build builder
   exec runuser -u builder -- bash scripts/nautilus-wheel-ci.sh
 fi
 export FINANCE_RESEARCH_TOOLCHAIN_ROOT="$HOME/tools" FINANCE_BUILD_ROOT="$HOME/build"

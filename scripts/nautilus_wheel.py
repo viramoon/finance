@@ -94,7 +94,8 @@ def validate_trace(actual: dict, mode: str) -> None:
             and options.get("opt-level") == "3"
             and options.get("panic") == "abort"
             and options.get("strip") == "symbols"
-            and "link-arg=-s" in rust,
+            and "link-arg=-s" in rust
+            and not any("norelro" in arg for arg in rust + actual["link"]),
             "unexpected release Rust profile",
         )
         require(
@@ -110,7 +111,10 @@ def validate_trace(actual: dict, mode: str) -> None:
             and cargo[cargo.index("--profile") + 1] == "ci-pr-wheel"
             and options.get("opt-level", "0") == "0"
             and options.get("panic", "unwind") == "unwind"
-            and options.get("strip") == "debuginfo",
+            and options.get("strip") == "debuginfo"
+            and options.get("debug-assertions") == "off"
+            and "link-arg=-fuse-ld=lld" in rust
+            and "link-arg=-Wl,-z,norelro" in rust,
             "unexpected CI profile",
         )
 

@@ -178,28 +178,20 @@ def report() -> dict:
     commits = resolve({tag, *(r["tag_name"] for r in targets.values())})
     require(commits[tag] == commit, "locked tag was moved upstream")
     with TemporaryDirectory() as temp:
-        # Use locally available objects read-only. Missing releases go to an
-        # ephemeral bare repo. Never touch vendor refs, the index or worktree.
+        # Fetch both public snapshots into an independent shallow repository.
+        # An objects/info/alternates file would omit the vendor checkout's
+        # shallow boundaries, causing fetch to walk missing parents on CI.
         repo = Path(temp)
         git(repo, "init", "--bare", "--quiet")
-        objects = git(
-            SOURCE, "rev-parse", "--path-format=absolute", "--git-path", "objects"
+        git(
+            repo,
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--depth=1",
+            URL + ".git",
+            *sorted(set(commits.values())),
         )
-        (repo / "objects/info/alternates").write_text(objects + "\n")
-        for sha in sorted(set(commits.values())):
-            if subprocess.run(
-                ["git", "-C", repo, "cat-file", "-e", f"{sha}^{{commit}}"],
-                stderr=subprocess.DEVNULL,
-            ).returncode:
-                git(
-                    repo,
-                    "fetch",
-                    "--quiet",
-                    "--no-tags",
-                    "--depth=1",
-                    URL + ".git",
-                    sha,
-                )
         pinned = snapshot(repo, commit)
         require("v" + str(pinned["version"]) == tag, "package/tag mismatch")
         result = {

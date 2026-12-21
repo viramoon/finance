@@ -33,7 +33,12 @@ def trace(mode):
         + (
             ["opt-level=3", "panic=abort", "strip=symbols", "link-arg=-s"]
             if release
-            else ["strip=debuginfo"]
+            else [
+                "strip=debuginfo",
+                "debug-assertions=off",
+                "link-arg=-fuse-ld=lld",
+                "link-arg=-Wl,-z,norelro",
+            ]
         ),
         "features": ['feature="high-precision"'],
         "clang": ["-O3"]
@@ -159,6 +164,14 @@ class Governance(unittest.TestCase):
                 trace("release") | {"clang": trace("release")["clang"] + ["-O0"]},
                 "release",
             )
+        for mode in ("release", "ci-pr"):
+            modified = trace(mode)
+            if mode == "release":
+                modified["rustc"].append("link-arg=-Wl,-z,norelro")
+            else:
+                modified["rustc"].remove("link-arg=-Wl,-z,norelro")
+            with self.subTest(mode=mode), self.assertRaises(ValueError):
+                validate_trace(modified, mode)
 
     def test_bound_recipe_rejects_tampering_and_stale_cache(self):
         with tempfile.TemporaryDirectory() as temp:

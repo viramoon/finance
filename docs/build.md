@@ -79,7 +79,9 @@ CI 使用 GitHub 托管 ubuntu-24.04 runner，checkout submodules，缓存 LLVM�
 | Rust opt-level / 声明的 LTO / codegen-units | 0 / false / 1 | 3 / fat / 1 |
 | panic / strip | unwind / debuginfo | abort / symbols，附加链接 -s |
 | debug assertions / overflow checks / incremental | 均关闭 | 均关闭 |
-| Cython 扩展 | 沿用 Python 与编译器默认优化 | 末尾 -O2，-pipe，函数与数据分段，链接回收、as-needed 和不可执行栈，上游 strip |
+| Cython 扩展 | 沿用 Python 与编译器默认优化，实测末尾 -O3 | 末尾 -O2，-pipe，函数与数据分段，链接回收、as-needed 和不可执行栈，上游 strip |
+
+Debian 12 上的 ci-pr 实参含 `debug-assertions=off`、`-fuse-ld=lld` 和 `-Wl,-z,norelro`，对应上游 Linux 链接配置。实际 PyO3 ELF 缺少 GNU_RELRO。release 的 RUSTFLAGS 覆盖了该组链接选项，111 个原生扩展都有 GNU_RELRO 和不可执行栈，其中一个启用 BIND_NOW。禁止把 ci-pr 的链接配置用于生产。使用高精度的前提下仍需分别检查 Rust 核心和 Cython 扩展的优化选项。
 
 实参需要单独审计。2026-12-21 在 Debian 12 对锁定源码、Cargo 与 rustc 1.97.1 的记录显示，上游为 nautilus_pyo3 同时请求 rlib 和 cdylib。此时 release 的 rustc 收到 `-C opt-level=3 -C panic=abort -C codegen-units=1 -C strip=symbols -C link-arg=-s`，未收到 `-C lto=fat`。在相同工具链上的最小对照中，仅构建 cdylib 才出现显式 fat LTO。验收核对混合输出的实参，不能依据 Cargo.toml 宣称已启用跨 crate 的 fat LTO。clang 收到 Python 的两次 -O3，release 扩展最后的 -O2 生效。使用 readelf 对安装后的每个扩展记录动态依赖、不可执行栈、RELRO 与立即绑定数量，拒绝内嵌运行时搜索路径。生产要求每个扩展有 RELRO，不允许用开发配置的链接选项替换。
 
@@ -109,3 +111,27 @@ python3 -I -B scripts/nautilus_acceptance.py compare "$out/ci-pr.json" "$out/rel
 回放使用固定时钟、种子 137、合成双股票和期权、净额账户，每次成交收 1 美元。比较订单事件和次序、修改和撤单、部分及全部成交、价格、数量、时间、持仓、费用、现金、权益、盈亏、回撤和完整报告。排除每个订单事件的 event_id UUID，以及报告的 machine_id、instance_id、run_id、run_started、run_finished。保留模拟时长、订单和成交编号。浮点统计序列化为文本并精确比较，金额和数量使用定点与 Decimal，无浮点容差。进程退出后新进程反序列化成交并重建持仓和现金，不重发委托。固定预期由独立账本计算，禁止只比较两个引擎是否相同。
 
 默认预热后 7 轮各 20,000 条行情。吞吐分母为引擎 run 耗时。信号回调耗时与相邻回调间隔按最近秩记录 p50、p95、p99，后者不代表交易所网络延迟。CPU 为进程 CPU 时间与墙钟比，启动包含新解释器导入引擎。可在 run 命令加 `--soak-seconds 86400 --interval 30` 并使用全新输出路径，每轮写入 .samples，记录 RSS、CPU、延迟、结果摘要和跨进程恢复。出现漂移或异常退出则失败。只有实际满 86,400 秒才标记 completed_24h，另需主仓系统服务故障恢复与数据库观察。
+
+## 同机回放基线
+
+2026-12-21 在 Debian 12 x86_64、4 个 CPU 配额、16 GiB 内存、Python 3.12.13、Rust 1.97.1、Clang 22.1.8 上测试。对应本仓回放程序提交 `9640161a37cc079d7c33a669d9e08e743e9c8089` 和上游 `27a8e54e7ac3c57d6cbf8891f0283dfbaee97317`，两套独立 venv 均开启高精度。先 ci-pr 再 release，7 轮各 2 万条行情，中位吞吐分别为每秒 45,928 和 152,680 条。反向顺序复测，使用 `--rounds 11 --quotes 100000`，结果如下。
+
+| 实测项 | ci-pr | release |
+|---|---:|---:|
+| 10 万条引擎中位耗时，毫秒 | 2,232.38 | 619.57 |
+| 中位吞吐，条/秒 | 44,795 | 161,401 |
+| 新解释器导入中位数，毫秒 | 4,213.22 | 1,013.88 |
+| 业务回放中位耗时，毫秒 | 20.15 | 12.20 |
+| 信号 p50 / p95 / p99，纳秒 | 1,071 / 2,033 / 5,288 | 861 / 1,152 / 2,604 |
+| 回调间隔 p50 / p95 / p99，纳秒 | 15,312 / 39,379 / 116,883 | 5,048 / 7,080 / 29,974 |
+| 引擎 CPU，占单核 | 99.39% | 99.57% |
+| 进程峰值 RSS，KiB | 1,546,000 | 522,896 |
+| Wheel 字节数 | 689,685,662 | 188,974,466 |
+| 热缓存安装与校验，秒 | 12.73 | 4.86 |
+| 冷构建单进程峰值 RSS，KiB | 5,599,816 | 3,181,100 |
+
+两批均通过独立预期和逐字段比较，规范化业务摘要为 `3f6cb3dbfb7c92e89cb99157e9f973cfbe4555265107115d3aa8bbeb0bdd93bd`。本地 Wheel 的 SHA-256 分别为 `fefdfc98ea9f4a35f6f7780e41ec779717cd929405a98c98b2bd9eb2463ff52a` 和 `dd5aff75d3ffe1fa0c16e811e991baf11e384614f28241a929bc459b90dd940d`。正式核准以主仓锁定的独立工作流产物为准，禁止把本地摘要跨构建套用。
+
+本次上游脚本内部冷构建耗时分别为 37 分 11.43 秒和 59 分 1.54 秒。外层 ci-pr 含封装、安装与验证耗时 40 分 23.58 秒。release 首次外层耗时 59 分 41.23 秒，因早期验证器只接受 linux 标签而中止，修正为校验实际 manylinux 标签后复用原字节完成安装及校验。两次构建存在短时并发，ci-pr 编译期间还清理了已完成阶段的中间文件，冷构建开销仅用于容量规划。后续 CI 以全新容器冷构建和同容器重复安装计时。
+
+综合两次回放、峰值内存、包体和 RELRO，生产选择通过完整业务验收的 release。这里测的是单引擎合成负载和回调，实际吞吐受模型、CPU、数据和并发影响。另需观察长期资源趋势、数据库与整栈恢复，短时回放不能替代 24 小时验收。
