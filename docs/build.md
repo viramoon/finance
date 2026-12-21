@@ -31,7 +31,7 @@ bash scripts/build.sh
 
 ## 核对依赖范围
 
-在仓库根目录运行 `cargo audit --file Cargo.lock`，使用相同公告库分别检查 `vendor/nautilus_trader/Cargo.lock` 和本仓锁文件。再运行 `uv audit --frozen` 检查 Python 锁文件。记录检查日期、工具和库版本，区分安全公告、撤回版本与维护状态。用编译日志核对上游工作区的实际构建依赖，单凭锁文件无法判断某条路径是否会被服务调用。
+按[上游更新检查](nautilus.md#更新检查和升级)运行 `bash scripts/nautilus-audit.sh "$out"`，使用空目录、固定扫描器和同一公告库，准备临时索引后分别检查 `vendor/nautilus_trader/Cargo.lock` 和本仓锁文件，并用 `uv audit --frozen` 检查 Python 锁文件。空缓存直接执行 `cargo audit` 可能遗漏撤回版本，不能替代完整检查。记录检查日期、工具和库版本，区分安全公告、撤回版本与维护状态。用编译日志核对上游工作区的实际构建依赖，单凭锁文件无法判断某条路径是否会被服务调用。
 
 本仓 Rust 工作区锁定 serde_json 1.0.157，保留原始数值和任意精度特性。变更后用 `cargo test --workspace --locked` 复查精确数值、行情协议与 API，再导出 OpenAPI 和读流样本做字节比对。此处的更新不改变 Nautilus 源码构建使用的独立依赖。
 
