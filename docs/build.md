@@ -6,7 +6,7 @@
 
 默认 BUILD_MODE=ci-pr，使用上游 ci-pr-wheel profile，减少骨架验证的构建成本；优化生产构建可显式 BUILD_MODE=release，缓存键会变化。本 issue 不把 CI profile 当作正式发布产物。Rust 数字版本由 rust-toolchain.toml 锁定；上游 build.py 的 RUSTUP_TOOLCHAIN 仅接受 stable/nightly，因此入口清掉继承的同名覆盖，让 cargo 读取锁文件。
 
-源码在独立 git worktree 构建，不编辑 vendor checkout。轮到客制化时必须先把补丁推入私有镜像，见 [nautilus.md](nautilus.md)。
+源码从 gitlink 指向的 commit 用 git archive 解出。每次未命中时使用独立的源码树与 Cargo 目标目录，完成后清理两者。不得编辑 vendor，补丁流程见 [nautilus.md](nautilus.md)。
 
 ## 精简研究工具链
 
@@ -39,7 +39,7 @@ bash scripts/build.sh
 
 ## 缓存、来源与空间
 
-默认 FINANCE_BUILD_ROOT=/home/box/fertile/cache/finance；内含 wheels、cargo-target、uv-cache、venv、sources 和 logs。所有运行缓存、生成文件与编译产物位于持久根。CI 显式覆盖为 runner 临时目录，Linux x86_64 / Ubuntu 24.04 是当前验证平台。CARGO_BUILD_JOBS 默认 2、C 扩展编译串行，避免小内存 runner 同时编译大量模块。
+默认 FINANCE_BUILD_ROOT=/home/box/fertile/cache/finance；内含 wheels、uv-cache、venv、sources 和 logs。旧 cargo-target 目录不参与上游构建。所有运行缓存、生成文件与编译产物位于持久根。CI 显式覆盖为 runner 临时目录，Linux x86_64 / Ubuntu 24.04 是当前验证平台。CARGO_BUILD_JOBS 默认 2、C 扩展编译串行，避免小内存 runner 同时编译大量模块。
 
 缓存键包含 Nautilus commit、实际 Rust / clang 版本、Python ABI、构建模式、high precision、toolchain.env、uv.lock 和构建脚本。缓存 wheel 的摘要与 source-commit 每次核对；安装时明确传 file:// 本地 wheel，verify-source.py 验证 direct_url 和已安装的 .so 扩展位置。日志输出 SOURCE_COMMIT / SOURCE_WHEEL / BUILD_CACHE_HIT / BUILD_SECONDS，可证明来源和冷 / 热耗时。
 
@@ -51,7 +51,7 @@ bash scripts/build.sh
 
 执行 `bash scripts/smoke.sh`，通过与示例回测作业共用的 `run_sample` 包装运行 vendor 内的 `examples/backtest/example_01_load_bars_from_custom_csv/run_example.py`。使用上游自带 CSV 和计数策略，核对 BacktestEngine 实际处理了 9 根 bar。包装在 wrangler 转换前拒收预 1970 时间戳，正常运行只生成 smoke 日志。该步骤全程离线，使用模拟账户和上游策略。
 
-CI 使用 GitHub 托管 ubuntu-24.04 runner，checkout submodules，缓存 LLVM、cargo 编译产物和源码构建 wheel；setup-uv 的缓存目录与构建入口的 uv-cache 一致。首次构建后立即第二次验证 wheel 缓存，之后的 CI 运行可恢复 GitHub cache；日志、回测与两次耗时上传 artifact。缓存命中仍运行来源校验和上游回测。
+CI 使用 GitHub 托管 ubuntu-24.04 runner，checkout submodules，缓存 LLVM、Cargo 下载与源码构建 wheel；setup-uv 的缓存目录与构建入口的 uv-cache 一致。首次构建后立即第二次验证 wheel 缓存，之后的 CI 运行可恢复 GitHub cache；日志、回测与两次耗时上传 artifact。缓存命中仍运行来源校验和上游回测。
 
 源码 CI 在 runner 临时目录准备隔离的样例仓库。它复制锁定的上游示例和策略入口，使用 [合成样本生成器](../tests/backtest_sample_fixture.py) 生成 9 根 bar。冒烟、示例摘要与作业恢复都从该目录运行，保留原引擎、来源校验、HTTP 检查、进程回收和超时断言。源码构建与缓存校验仍从干净的主 checkout 执行。
 
@@ -68,3 +68,44 @@ CI 使用 GitHub 托管 ubuntu-24.04 runner，checkout submodules，缓存 LLVM�
 下载失败重跑同一命令，保留 uv / Cargo 缓存；版本不符先同步派生文件，不能放宽版本检查。源码构建失败修复根因，不回退 PyPI wheel。发现 vendor 脏修改时停止，在镜像按流程提交后更新指针；缓存损坏清理该 key 后重新构建。uv.lock 通过 uv lock 生成，生成文件只经生成器更新。
 
 安装后的调用使用入口输出的 FINANCE_PYTHON 或持久 venv/bin/python；若使用 uv run，带 --no-sync，避免它绕过 wheel 缓存入口重新同步 path 依赖。构建缓存的入口始终是 scripts/build.sh。
+
+## 独立 Wheel 与验收
+
+本地与普通 PR 使用 `BUILD_MODE=ci-pr`。显式 `BUILD_MODE=release` 选择上游优化配置，两者都要求 `HIGH_PRECISION=true`。拒绝空值、未知模式、关闭精度或覆盖 RUSTFLAGS、CFLAGS 和 Cargo profile。上游脚本直接运行的默认模式是 release，其他未知值会落入非优化分支，必须经本仓入口。入口仅为上游 Cargo 命令补上 `--locked`，在独立树记录 PyO3 的 rustc 及 model/objects.c 的 clang 与链接实参。校验工具使用 [nautilus_wheel.py](../scripts/nautilus_wheel.py)。两类扩展均验证 16 位小数及 16 字节定点存储。
+
+| 选项 | ci-pr | release |
+|---|---|---|
+| Cargo | ci-pr-wheel 继承 dev | release |
+| Rust opt-level / 声明的 LTO / codegen-units | 0 / false / 1 | 3 / fat / 1 |
+| panic / strip | unwind / debuginfo | abort / symbols，附加链接 -s |
+| debug assertions / overflow checks / incremental | 均关闭 | 均关闭 |
+| Cython 扩展 | 沿用 Python 与编译器默认优化 | 末尾 -O2，-pipe，函数与数据分段，链接回收、as-needed 和不可执行栈，上游 strip |
+
+实参需要单独审计。2026-12-21 在 Debian 12 对锁定源码、Cargo 与 rustc 1.97.1 的记录显示，上游为 nautilus_pyo3 同时请求 rlib 和 cdylib。此时 release 的 rustc 收到 `-C opt-level=3 -C panic=abort -C codegen-units=1 -C strip=symbols -C link-arg=-s`，未收到 `-C lto=fat`。在相同工具链上的最小对照中，仅构建 cdylib 才出现显式 fat LTO。验收核对混合输出的实参，不能依据 Cargo.toml 宣称已启用跨 crate 的 fat LTO。clang 收到 Python 的两次 -O3，release 扩展最后的 -O2 生效。使用 readelf 对安装后的每个扩展记录动态依赖、不可执行栈、RELRO 与立即绑定数量，拒绝内嵌运行时搜索路径。生产要求每个扩展有 RELRO，不允许用开发配置的链接选项替换。
+
+`build.json` 中的 build_id 是构建输入的规范化 SHA-256。包含 gitlink、补丁修订和登记摘要、模式、平台、发行版、libc、Python ABI 和默认选项、Rust、Cargo、uv、LLVM、链接器、关键系统开发包、构建脚本与依赖锁摘要。不同构建机路径、构建时刻等仍可能造成二进制差异。发布与回退必须同时锁定 build.json 和 Wheel 的实际 SHA-256。构建目录上锁，完整成功后才原子发布。损坏的缓存拒绝使用，人工隔离对应 key 后重新构建，不覆盖现有运行环境。
+
+[独立工作流](../.github/workflows/nautilus-wheel.yml) 在两个隔离的 Debian 12 容器分别冷构建和再次复用。运行器清理闲置 SDK 后检查可用内存与磁盘，未达要求直接失败。保留 90 天的 nautilus-ci-pr 和 nautilus-release 各含一个 Wheel、build.json、SHA256SUMS、source-commit。evidence-ci-pr 与 evidence-release 提供冷、热时间、单进程峰值 RSS 和回放记录。只有比较作业通过才有 nautilus-comparison。运行有过期时间，正式发行由主仓保留相同字节和来源，禁止用同版本重编结果替代。重新构建必须重新验收。
+
+可在已经加载锁定环境的 Linux 上用以下方式复现。双模式必须使用独立绝对目录。用同一检出、同一台空闲主机依次采样，记录环境与争用。指定不同的 `FINANCE_RESEARCH_TOOLCHAIN_ROOT` 时，加载其 env.sh 后显式设置 `FINANCE_TOOLCHAIN_ENV=/dev/null`，避免再次加载覆盖路径。
+
+```bash
+set -euo pipefail
+out=$(mktemp -d)
+export FINANCE_TOOLCHAIN_ENV=/dev/null HIGH_PRECISION=true
+for mode in ci-pr release; do
+  export BUILD_MODE="$mode" FINANCE_BUILD_ROOT="$out/$mode"
+  bash scripts/build.sh | tee "$out/$mode.log"
+  wheel=$(sed -n 's/^WHEEL_DIR=//p' "$out/$mode.log")
+  "$FINANCE_BUILD_ROOT/venv/bin/python" -I -B scripts/nautilus_acceptance.py run \
+    --manifest "$wheel/build.json" --output "$out/$mode.json"
+done
+python3 -I -B scripts/nautilus_acceptance.py compare "$out/ci-pr.json" "$out/release.json" \
+  --output "$out/accepted.json"
+```
+
+外部复用在相同构建平台设置绝对路径 `FINANCE_WHEEL_DIR` 和独立核准的 `FINANCE_WHEEL_MANIFEST_SHA256`，再调用构建入口。不能从未受信下载目录自行取摘要当信任锚。此路径仍核验配方、实际编译参数、文件名、安装来源及全部原生扩展，不重新编译。换平台、参数、锁或缺失任一信任输入均失败。生产机器从主仓已验证包离线创建独立环境。
+
+回放使用固定时钟、种子 137、合成双股票和期权、净额账户，每次成交收 1 美元。比较订单事件和次序、修改和撤单、部分及全部成交、价格、数量、时间、持仓、费用、现金、权益、盈亏、回撤和完整报告。排除每个订单事件的 event_id UUID，以及报告的 machine_id、instance_id、run_id、run_started、run_finished。保留模拟时长、订单和成交编号。浮点统计序列化为文本并精确比较，金额和数量使用定点与 Decimal，无浮点容差。进程退出后新进程反序列化成交并重建持仓和现金，不重发委托。固定预期由独立账本计算，禁止只比较两个引擎是否相同。
+
+默认预热后 7 轮各 20,000 条行情。吞吐分母为引擎 run 耗时。信号回调耗时与相邻回调间隔按最近秩记录 p50、p95、p99，后者不代表交易所网络延迟。CPU 为进程 CPU 时间与墙钟比，启动包含新解释器导入引擎。可在 run 命令加 `--soak-seconds 86400 --interval 30` 并使用全新输出路径，每轮写入 .samples，记录 RSS、CPU、延迟、结果摘要和跨进程恢复。出现漂移或异常退出则失败。只有实际满 86,400 秒才标记 completed_24h，另需主仓系统服务故障恢复与数据库观察。

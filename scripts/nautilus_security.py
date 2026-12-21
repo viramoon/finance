@@ -1,0 +1,158 @@
+"""Inventory advisories with pinned audit clients, independently of vendor ignore lists."""
+
+import argparse
+from datetime import UTC, datetime
+import json
+from pathlib import Path
+import subprocess
+
+from nautilus_inputs import ROOT, SOURCE, command, require, sha256
+
+
+def audit(program, path):
+    result = subprocess.run(
+        program, cwd=ROOT, stdout=subprocess.PIPE, check=False, timeout=360
+    )
+    # A positive audit and a scanner failure are different outcomes. Do not
+    # ignore an exit status unless the structured output confirms a finding.
+    report = json.loads(result.stdout)
+    if isinstance(report["vulnerabilities"], dict):
+        found = report["vulnerabilities"]["count"]
+    else:
+        found = (
+            report["summary"]["vulnerabilities"] + report["summary"]["adverse_statuses"]
+        )
+    require(result.returncode == int(bool(found)), "incomplete or inconsistent audit")
+    path.write_bytes(result.stdout)
+    return report
+
+
+def review(rust, tree, python):
+    selected = {tuple(line.split()[:2]) for line in tree.splitlines()}
+    require(bool(selected), "empty dependency tree")
+    items = []
+    for row in rust["vulnerabilities"]["list"]:
+        name, version = row["package"]["name"], row["package"]["version"]
+        items.append(
+            {
+                "id": row["advisory"]["id"],
+                "package": name,
+                "version": version,
+                "in_build_tree": (name, "v" + version) in selected,
+                "fixes": row["versions"]["patched"],
+            }
+        )
+    return {
+        "locked": rust["lockfile"]["dependency-count"],
+        "in_build_tree": sum(r["in_build_tree"] for r in items),
+        "advisories": items,
+        "warnings": {k: len(rows) for k, rows in rust["warnings"].items()},
+        "python": [
+            {"id": row["id"], "aliases": row["aliases"], **row["dependency"]}
+            for row in python["vulnerabilities"]
+        ],
+        "status": "review_required"
+        if items or python["vulnerabilities"] or python["adverse_statuses"]
+        else "no_known_vulnerabilities",
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--database", type=Path, required=True)
+    parser.add_argument("--cargo-audit", type=Path, required=True)
+    args = parser.parse_args()
+    out = args.output.resolve()
+    out.mkdir(exist_ok=True, parents=True)
+    db = args.database.resolve()
+    cargo = [
+        str(args.cargo_audit.resolve()),
+        "audit",
+        "--no-fetch",
+        "--db",
+        str(db),
+        "--json",
+        "--file",
+    ]
+    nt = audit([*cargo, str(SOURCE / "Cargo.lock")], out / "nautilus-rustsec.json")
+    finance = audit([*cargo, "Cargo.lock"], out / "finance-rustsec.json")
+    py = audit(
+        ["uv", "audit", "--frozen", "--output-format", "json"], out / "uv-audit.json"
+    )
+    tree = command(
+        "cargo",
+        "tree",
+        "--locked",
+        "--manifest-path",
+        str(SOURCE / "Cargo.toml"),
+        "-e",
+        "normal,build",
+        "--prefix",
+        "none",
+        "-p",
+        "nautilus-backtest",
+        "-p",
+        "nautilus-common",
+        "-p",
+        "nautilus-core",
+        "-p",
+        "nautilus-model",
+        "-p",
+        "nautilus-persistence",
+        "-p",
+        "nautilus-pyo3",
+        "--no-default-features",
+        "--features",
+        "arrow,cython-compat,extension-module,ffi,high-precision,postgres,python,tracing-bridge",
+    )
+    (out / "compiled-tree.txt").write_text(tree + "\n")
+    summary = review(nt, tree, py)
+    summary.update(
+        checked_at=datetime.now(UTC).isoformat(),
+        database=command("git", "-C", str(db), "rev-parse", "HEAD"),
+        cargo_audit=command(str(args.cargo_audit.resolve()), "audit", "--version"),
+        uv=command("uv", "--version"),
+        finance_vulnerabilities=finance["vulnerabilities"]["count"],
+        locks={
+            str(p.relative_to(ROOT)): sha256(p)
+            for p in (SOURCE / "Cargo.lock", ROOT / "uv.lock", ROOT / "Cargo.lock")
+        },
+    )
+    if summary["finance_vulnerabilities"]:
+        summary["status"] = "review_required"
+    (out / "security.json").write_text(
+        json.dumps(summary, indent=2, sort_keys=True) + "\n"
+    )
+    lines = [
+        "# 依赖安全评估",
+        "",
+        f"核查时间 {summary['checked_at']}。RustSec 数据库提交 `{summary['database']}`。",
+        f"本次状态为 `{summary['status']}`。有公告时须逐条判断适用条件、阻断路径与处置责任，禁止据此自动批准发布。",
+        "",
+        f"上游 Cargo.lock 共 {summary['locked']} 项，命中 {len(summary['advisories'])} 条漏洞公告，"
+        f"其中 {summary['in_build_tree']} 条对应当前 Linux Wheel 普通或构建依赖树。依赖树不证明运行时可达。",
+        f"其他警告为 {summary['warnings']}。Finance Rust 工作区命中 {summary['finance_vulnerabilities']} 条漏洞公告。",
+        "",
+        "| RustSec | 包及锁定版本 | 构建树 | 已修复范围 |",
+        "|---|---|---|---|",
+    ]
+    for item in summary["advisories"]:
+        lines.append(
+            f"| {item['id']} | {item['package']} {item['version']} | "
+            f"{'是' if item['in_build_tree'] else '否'} | {', '.join(item['fixes']) or '待确认'} |"
+        )
+    lines.extend(["", "## Python 运行依赖", ""])
+    for row in summary["python"]:
+        lines.append(
+            f"- {row['name']} {row['version']} 的 {row['id']}，关联 {', '.join(row['aliases'])}"
+        )
+    lines.append(
+        "相同 CVE 的别名按一项风险处置。未执行券商操作，未读取账户或真实数据。"
+    )
+    (out / "security.md").write_text("\n".join(lines) + "\n")
+    print("\n".join(lines[:7]))
+
+
+if __name__ == "__main__":
+    main()

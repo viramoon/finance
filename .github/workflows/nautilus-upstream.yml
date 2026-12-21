@@ -1,0 +1,57 @@
+name: Nautilus 上游与安全评估
+on:
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/nautilus-upstream.yml
+      - scripts/nautilus_upstream.py
+      - scripts/nautilus_security.py
+      - scripts/nautilus-audit.sh
+      - vendor/nautilus_trader
+      - toolchain.env
+      - uv.lock
+      - Cargo.lock
+      - patches/**
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - id: versions
+        run: |
+          source toolchain.env
+          echo "rust=$RUST_VERSION" >> "$GITHUB_OUTPUT"
+          echo "uv=$UV_VERSION" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable
+        with:
+          toolchain: ${{ steps.versions.outputs.rust }}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: ${{ steps.versions.outputs.uv }}
+          enable-cache: false
+      - name: 对照稳定版与预发布版并审计当前锁
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash scripts/nautilus-audit.sh "$RUNNER_TEMP/review"
+          cat "$RUNNER_TEMP/review/"{upstream,security}.md >> "$GITHUB_STEP_SUMMARY"
+          git diff --exit-code --ignore-submodules=none
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: upstream-review
+          path: |
+            ${{ runner.temp }}/review/*.md
+            ${{ runner.temp }}/review/*.json
+            ${{ runner.temp }}/review/compiled-tree.txt
+          if-no-files-found: error
+          retention-days: 90

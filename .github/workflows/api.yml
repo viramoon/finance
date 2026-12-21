@@ -10,7 +10,7 @@ jobs:
   api:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -24,11 +24,11 @@ jobs:
         run: |
           source toolchain.env
           echo "rust=$RUST_VERSION" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable
         with:
           toolchain: ${{ steps.versions.outputs.rust }}
           components: rustfmt, clippy
-      - uses: actions/cache@v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -52,11 +52,11 @@ jobs:
             cmp "$RUNNER_TEMP/finance-read-stream/$name" "protocol/v1/$name"
           done
           git diff --check
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: finance-openapi
           path: ${{ runner.temp }}/finance.openapi.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: finance-read-stream-v1
           path: ${{ runner.temp }}/finance-read-stream/
