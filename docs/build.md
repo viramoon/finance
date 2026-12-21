@@ -27,6 +27,14 @@ bash scripts/build.sh
 
 `scripts/build.sh` 按 `uv.lock` 安装 APSW。行情投影使用其 SQLite VFS 接口固定索引目录，依赖 Linux 的 `/proc/self/fd`。升级时使用本次构建的 Python 环境，投影读写在同一进程内都使用 APSW，以共享 SQLite 文件锁管理。现有 SQLite v1 索引格式不变。目录要求和恢复顺序见[本地行情 WAL](market-wal.md)。
 
+## 核对依赖范围
+
+在仓库根目录运行 `cargo audit --file Cargo.lock`，使用相同公告库分别检查 `vendor/nautilus_trader/Cargo.lock` 和本仓锁文件。再运行 `uv audit --frozen` 检查 Python 锁文件。记录检查日期、工具和库版本，区分安全公告、撤回版本与维护状态。用编译日志核对上游工作区的实际构建依赖，单凭锁文件无法判断某条路径是否会被服务调用。
+
+本仓 Rust 工作区锁定 serde_json 1.0.157，保留原始数值和任意精度特性。变更后用 `cargo test --workspace --locked` 复查精确数值、行情协议与 API，再导出 OpenAPI 和读流样本做字节比对。此处的更新不改变 Nautilus 源码构建使用的独立依赖。
+
+上游 v1.231.0 有单独的 Rust 公告，Python 依赖也约束了 fsspec 2026.2.0。本仓行情和研究目录使用本地文件路径，不接收外部文件系统协议或引用模板。维护时继续使用可信本地目录和合成测试数据。涉及上游版本或补丁时按 [源码升级流程](nautilus.md) 重新构建并做回测与连接回归，不要直接改写 vendor 工作树或跳过上游版本约束。
+
 ## 缓存、来源与空间
 
 默认 FINANCE_BUILD_ROOT=/home/box/fertile/cache/finance；内含 wheels、cargo-target、uv-cache、venv、sources 和 logs。所有运行缓存、生成文件与编译产物位于持久根。CI 显式覆盖为 runner 临时目录，Linux x86_64 / Ubuntu 24.04 是当前验证平台。CARGO_BUILD_JOBS 默认 2、C 扩展编译串行，避免小内存 runner 同时编译大量模块。
