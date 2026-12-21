@@ -16,6 +16,8 @@ F11 提供按日期补拉闭合 bar 和导入 Binance 公开 Spot 逐笔日归�
 
 在 finance 仓库根执行。先准备 [源码构建的 Python](build.md)，IBKR 分支另运行 `cargo build --release --locked -p finance-ib` 并指定产物。`FERTILE_DATA_ROOT` 或 `--data-root` 必须是明确的绝对路径，且位于 Git 工作树之外。示例中的路径和日期由运维按授权替换。
 
+IBKR 的 F11 和 F12 共同使用历史请求限速目录。运行时检查规范化数据根及其父级，也会检查 `finance-state` 和 `historical`。有 `.git` 标记的目录、含 `Cargo.toml` 和 `crates/finance-ib/Cargo.toml` 的 Finance 源码目录、含 `manifest.json` 和 `bin/finance-ib` 的发布目录都不能存放限速状态。即使源码已经搬迁或不带 Git 元数据，检查仍然有效。状态子目录不能是符号链接。若检查失败，请指定独立的外部数据目录并保留原有限速预约和锁，勿删除状态重试。
+
 ```sh
 export PYTHONPATH=python
 export FINANCE_PYTHON=/path/to/source-built/venv/bin/python

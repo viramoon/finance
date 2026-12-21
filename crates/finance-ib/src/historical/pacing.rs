@@ -141,16 +141,13 @@ fn state_dir(root: &Path) -> Result<PathBuf> {
         return Err(Error::Config("FERTILE_DATA_ROOT must be absolute".into()));
     }
     let root = root.canonicalize().map_err(failure)?;
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    if !root.is_dir()
-        || root.ancestors().any(is_checkout)
-        || source
-            .canonicalize()
-            .is_ok_and(|path| root.starts_with(path))
-    {
+    if !root.is_dir() {
         return Err(Error::Config(
-            "FERTILE_DATA_ROOT must be a directory outside the worktree".into(),
+            "FERTILE_DATA_ROOT must be a directory".into(),
         ));
+    }
+    for ancestor in root.ancestors() {
+        reject_source_or_release(ancestor)?;
     }
     let mut ancestor = root;
     for name in ["finance-state", "historical"] {
@@ -162,17 +159,31 @@ fn state_dir(root: &Path) -> Result<PathBuf> {
             Err(error) if error.kind() == ErrorKind::AlreadyExists => (),
             Err(error) => return Err(failure(error)),
         }
-        if !path.symlink_metadata().map_err(failure)?.is_dir() || is_checkout(&path) {
+        if !path.symlink_metadata().map_err(failure)?.is_dir() {
             return Err(failure("state path must be a directory with no symlinks"));
         }
+        reject_source_or_release(&path)?;
         ancestor = path;
     }
     Ok(ancestor)
 }
 
-fn is_checkout(path: &Path) -> bool {
-    let marker = path.join(".git");
-    marker.is_file() || marker.join("HEAD").is_file()
+// Look at the deployed filesystem. The builder's checkout may no longer exist.
+fn reject_source_or_release(path: &Path) -> Result<()> {
+    let present = |name: &str| match path.join(name).symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(failure(err)),
+    };
+    if present(".git")?
+        || (present("Cargo.toml")? && present("crates/finance-ib/Cargo.toml")?)
+        || (present("manifest.json")? && present("bin/finance-ib")?)
+    {
+        return Err(Error::Config(
+            "FERTILE_DATA_ROOT must be a directory outside the worktree and release".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn failure(error: impl std::fmt::Display) -> Error {
@@ -236,6 +247,42 @@ mod tests {
                 .unwrap()
                 == GAP
         );
+    }
+
+    #[test]
+    fn relocated_trees_reject_state_before_writing() {
+        for markers in [
+            &[".git"][..],
+            &[".git/HEAD"],
+            &["Cargo.toml", "crates/finance-ib/Cargo.toml"],
+            &["manifest.json", "bin/finance-ib"],
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let data = root.path().join("nested/data");
+            fs::create_dir_all(&data).unwrap();
+            for marker in markers {
+                let file = root.path().join(marker);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, b"").unwrap();
+            }
+            let other = tempfile::tempdir().unwrap();
+            let alias = other.path().join("alias");
+            std::os::unix::fs::symlink(&data, &alias).unwrap();
+            assert!(state_dir(&data).is_err());
+            assert!(state_dir(&alias).is_err());
+            assert!(!data.join("finance-state").exists());
+            assert!(state_dir(other.path()).is_ok());
+        }
+    }
+
+    #[test]
+    fn state_subdirectory_cannot_contain_a_worktree() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("finance-state");
+        fs::create_dir(&state).unwrap();
+        std::os::unix::fs::symlink("missing-git-directory", state.join(".git")).unwrap();
+        assert!(state_dir(root.path()).is_err());
+        assert!(!state.join("historical").exists());
     }
 
     #[tokio::test]
