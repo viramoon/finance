@@ -429,7 +429,7 @@ pub(crate) struct WalWriter {
     staged_position: u64,
     staged_bytes: u64,
     poisoned: bool,
-    _lock: File,
+    _lock: directory::WriterLock,
 }
 
 impl WalWriter {

@@ -60,6 +60,22 @@ pub(crate) struct WalDirectory {
     path: std::path::PathBuf,
 }
 
+pub(super) struct WriterLock {
+    file: File,
+    owner: u32,
+}
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        // CLOEXEC does not cover the interval between fork and exec. Closing
+        // our file alone can leave the lock held by an unrelated child.
+        // Only the process that acquired it may release the shared lock.
+        if self.owner == std::process::id() {
+            let _ = self.file.unlock();
+        }
+    }
+}
+
 impl AsFd for WalDirectory {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.file.as_fd()
@@ -182,13 +198,16 @@ impl WalDirectory {
         })
     }
 
-    pub(super) fn lock(&self) -> Result<File> {
+    pub(super) fn lock(&self) -> Result<WriterLock> {
         let file = self
             .open_regular("writer.lock", OFlags::RDWR | OFlags::CREATE, 0o666)
             .context("opening WAL restore writer lock")?;
         file.try_lock()
             .context("WAL product already has a writer")?;
-        Ok(file)
+        Ok(WriterLock {
+            file,
+            owner: std::process::id(),
+        })
     }
 
     fn open_file(&self, name: &str, flags: OFlags, permissions: u32) -> io::Result<File> {
@@ -307,5 +326,41 @@ impl WalDirectory {
             let _ = unlinkat(&self.file, temp.as_str(), AtFlags::empty());
         }
         result.with_context(|| format!("publishing WAL restore {name}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writer_handoff_does_not_wait_for_inherited_descriptors() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = WalDirectory::open(root.path(), &["fixture", "product"]).unwrap();
+        let writer = dir.lock().unwrap();
+        // Like fork before exec, dup retains the same open file description.
+        let inherited = writer.file.try_clone().unwrap();
+        assert!(dir.lock().is_err());
+        drop(writer);
+
+        let next = dir.lock().unwrap();
+        drop(inherited);
+        assert!(dir.lock().is_err());
+        drop(next);
+        let _reopened = dir.lock().unwrap();
+    }
+
+    #[test]
+    fn dropping_a_non_owner_copy_cannot_unlock_the_writer() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = WalDirectory::open(root.path(), &["fixture", "product"]).unwrap();
+        let writer = dir.lock().unwrap();
+        drop(WriterLock {
+            file: writer.file.try_clone().unwrap(),
+            owner: writer.owner.wrapping_add(1),
+        });
+        assert!(dir.lock().is_err());
+        drop(writer);
+        let _reopened = dir.lock().unwrap();
     }
 }
