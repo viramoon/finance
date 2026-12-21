@@ -83,10 +83,11 @@ if [[ ! -x "$uv" ]]; then
   download "https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-x86_64-unknown-linux-gnu.tar.gz" "$archive"
   tar -xzf "$archive" --strip-components=1 -C "$uv_dir"
 fi
-if ! "$uv" python find --no-project --system --managed-python "$PYTHON_VERSION" >/dev/null 2>&1; then
+# UV_PYTHON_PREFERENCE already selects managed Python. uv rejects a duplicate CLI selector.
+if ! "$uv" python find --no-project --system "$PYTHON_VERSION" >/dev/null 2>&1; then
   "$uv" python install --no-bin "$PYTHON_VERSION"
 fi
-python=$("$uv" python find --no-project --system --managed-python "$PYTHON_VERSION")
+python=$("$uv" python find --no-project --system "$PYTHON_VERSION")
 ln -sfn -- "$python" "$bin/python3"
 ln -sfn -- "$python" "$bin/python"
 bash "$repo/scripts/setup-llvm.sh"
@@ -101,8 +102,8 @@ trap 'rm -f -- "$tmp_env"' EXIT
   done
   printf 'export FINANCE_TOOLCHAIN_ENV=%q\n' "$env_file"
   printf 'export LIBCLANG_PATH=%q\n' "$llvm/lib"
-  printf 'export PATH=%q:"$PATH"\n' "$uv_dir:$CARGO_HOME/bin:$bin:$llvm/bin"
-  printf 'export LD_LIBRARY_PATH=%q"${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\n' "$llvm/lib"
+  printf "export PATH=%q:\"\$PATH\"\n" "$uv_dir:$CARGO_HOME/bin:$bin:$llvm/bin"
+  printf "export LD_LIBRARY_PATH=%q\"\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}\"\n" "$llvm/lib"
 } > "$tmp_env"
 mv -- "$tmp_env" "$env_file"
 printf 'source %q\n' "$env_file"

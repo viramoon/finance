@@ -21,6 +21,8 @@ bash scripts/build.sh
 
 `--dry-run` 只显示版本、软件包和目标路径。正式安装会联网，apt 需要系统安装权限。工具默认位于 `$HOME/.local/share/finance-research`，可通过 `FINANCE_RESEARCH_TOOLCHAIN_ROOT` 指定绝对路径。默认构建根为该目录的 `build/`，也可在 bootstrap 时设置绝对路径 `FINANCE_BUILD_ROOT`。生成的环境文件指定 `FINANCE_TOOLCHAIN_ENV`，源码构建优先加载这个环境文件。
 
+安装器使用 `UV_PYTHON_PREFERENCE=only-managed` 选取研究目录中的受管 Python，查找时忽略当前项目和已激活的虚拟环境。同一版本再次执行会复用已安装的解释器。任一步骤失败时保留原有的 `env.sh`。使用锁定的 uv 运行 `bash tests/bootstrap-research.sh` 可在临时目录验证首次下载、离线复用和失败处理。该测试以替身隔离 apt、Rust 和 LLVM。
+
 研究分析依赖按 [Python 研究环境](../python/README.md#研究环境) 安装到已构建的回测 venv。
 
 ## 行情投影的 SQLite 依赖
