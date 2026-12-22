@@ -86,6 +86,7 @@ class QueueContentionTests(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT * FROM job_leases").fetchall(), [])
         self.assertEqual(list(self.directory.glob("lease-*.lock")), [])
         self.assertEqual(list(self.directory.glob("lease-*.publishing")), [])
+        self.assertEqual(list(self.directory.glob("publishing-*.lock")), [])
         self.assertEqual(list(self.directory.glob("run-*")), [])
 
     def check_publication(self, status, error=None):
@@ -232,7 +233,7 @@ def interrupt(sql):
     if sql == 'COMMIT':
         os._exit(23)
 def unlink(path):
-    if path.name == 'lease-1.publishing':
+    if path.name == 'publishing-1.lock':
         os._exit(24)
     raise AssertionError(path)
 if sys.argv[2] == 'before':
@@ -247,7 +248,7 @@ with patch.object(Path, 'unlink', unlink):
         self.assertEqual(proc.returncode, 23 if boundary == "before" else 24)
         self.assertEqual(list(self.directory.glob("run-*")), [])
         self.assertEqual(list(self.directory.glob("lease-*.lock")), [])
-        self.assertTrue((self.directory / "lease-1.publishing").is_file())
+        self.assertTrue((self.directory / "publishing-1.lock").is_file())
 
     def test_process_exit_after_commit_retains_result_and_recovers_guard(self):
         self.interrupt_publication("after")
@@ -275,7 +276,7 @@ with patch.object(Path, 'unlink', unlink):
         self.assertIsNone(self.db.execute("SELECT summary FROM jobs").fetchone()[0])
 
     def test_claim_reuses_publishing_guard_only_after_unlock(self):
-        path = self.directory / "lease-1.publishing"
+        path = self.directory / "publishing-1.lock"
         with worker.open_guard(path, create=True) as held:
             fcntl.flock(held, fcntl.LOCK_EX)
             original = os.fstat(held.fileno())
@@ -295,7 +296,7 @@ with patch.object(Path, 'unlink', unlink):
     def test_conflicting_or_replaced_guard_cannot_publish_or_remove_another_lock(self):
         row, job = self.fixture()
         original = Path(row.guard.name)
-        moved = original.rename(original.with_suffix(".publishing"))
+        moved = original.rename(self.directory / "publishing-1.lock")
         with worker.open_guard(original, create=True) as other:
             fcntl.flock(other, fcntl.LOCK_EX)
             jobs = {1: (row, job)}
@@ -320,6 +321,147 @@ with patch.object(Path, 'unlink', unlink):
             self.assertFalse(worker.finish(self.db, row, "succeeded"))
             self.assertTrue(os.path.samestat(os.fstat(other.fileno()), path.stat()))
             self.assertEqual(self.rows(), [("failed", 1, worker.CANCELLED_ERROR)])
+
+    def check_guard_change_during_cleanup(self, replace):
+        row, job = self.fixture()
+        cleanup = job.scratch.cleanup
+        active = Path(row.guard.name)
+        target = active if replace else self.directory / "publishing-1.lock"
+        replacements = []
+
+        def change_guard():
+            cleanup()
+            if replace:
+                active.rename(active.with_suffix(".old"))
+            replacement = self.enterContext(target.open("xb"))
+            fcntl.flock(replacement, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            replacements.append(replacement)
+
+        with (
+            patch.object(job.scratch, "cleanup", side_effect=change_guard),
+            self.assertRaises(OSError),
+        ):
+            worker.reap(self.db, {1: (row, job)})
+        self.assert_unpublished()
+        replacement = replacements.pop()
+        self.assertTrue(os.path.samestat(os.fstat(replacement.fileno()), target.stat()))
+
+    def assert_unpublished(self):
+        self.assertFalse(self.db.in_transaction)
+        self.assertEqual(
+            self.other.execute(
+                "SELECT status,attempt,summary,error,job_id FROM jobs LEFT JOIN job_leases ON id=job_id"
+            ).fetchone(),
+            ("running", 1, None, None, 1),
+        )
+        self.assertIsNone(
+            self.other.execute("SELECT * FROM backtest_reviews").fetchone()
+        )
+
+    def test_replaced_active_guard_during_cleanup_rolls_back_before_commit(self):
+        self.check_guard_change_during_cleanup(True)
+
+    def test_conflicting_target_during_cleanup_is_not_overwritten(self):
+        self.check_guard_change_during_cleanup(False)
+
+    def test_target_created_at_rename_is_not_overwritten(self):
+        row, job = self.fixture()
+        rename = worker.rename_new
+        competing = []
+
+        def race(source, target):
+            owner = self.enterContext(target.open("xb"))
+            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            competing.append(os.fstat(owner.fileno()))
+            rename(source, target)
+
+        with (
+            patch.object(worker, "rename_new", side_effect=race),
+            self.assertRaises(FileExistsError),
+        ):
+            worker.reap(self.db, {1: (row, job)})
+        self.assert_unpublished()
+        target = self.directory / "publishing-1.lock"
+        self.assertTrue(os.path.samestat(competing.pop(), target.stat()))
+        self.assertTrue(
+            os.path.samestat(os.fstat(row.guard.fileno()), Path(row.guard.name).stat())
+        )
+
+    def test_guard_replaced_during_rename_blocks_commit(self):
+        row, job = self.fixture()
+        rename = worker.rename_new
+
+        def replace(source, target):
+            rename(source, target)
+            target.rename(target.with_suffix(".old"))
+            target.touch()
+
+        with (
+            patch.object(worker, "rename_new", side_effect=replace),
+            self.assertRaisesRegex(OSError, "guard replaced"),
+        ):
+            worker.reap(self.db, {1: (row, job)})
+        self.assert_unpublished()
+        self.assertTrue((self.directory / "publishing-1.lock").is_file())
+
+    def test_recovery_opens_guard_just_before_publisher_removes_it(self):
+        row, job = self.fixture()
+        target = self.directory / "publishing-1.lock"
+        unlink = Path.unlink
+        open_guard = worker.open_guard
+
+        def publisher_finishes(path):
+            observer = open_guard(path)
+            unlink(path)
+            row.guard.close()
+            return observer
+
+        def recover_concurrently(path):
+            self.assertEqual(path, target)
+            with patch.object(
+                worker, "open_guard", side_effect=publisher_finishes
+            ) as opened:
+                worker.recover(self.other, self.directory)
+                opened.assert_called_once_with(target)
+
+        with patch.object(Path, "unlink", recover_concurrently):
+            worker.reap(self.db, {1: (row, job)})
+        self.assertEqual(self.rows(), [("succeeded", 1, None)])
+        self.assert_clean()
+
+    def test_busy_at_commit_retries_with_the_same_publishing_guard(self):
+        row, job = self.fixture()
+        jobs = {1: (row, job)}
+        cleanup = job.scratch.cleanup
+        pending = []
+
+        def keep_statement_open():
+            cleanup()
+            # An unconsumed RETURNING on this connection blocks COMMIT
+            # even after an EXCLUSIVE transaction has excluded other writers.
+            pending.append(self.db.execute("UPDATE jobs SET idem=idem RETURNING id"))
+
+        with patch.object(worker, "job_result", wraps=worker.job_result) as result:
+            with (
+                patch.object(job.scratch, "cleanup", side_effect=keep_statement_open),
+                self.assertRaises(sqlite3.OperationalError) as ctx,
+            ):
+                worker.reap(self.db, jobs)
+            self.assertEqual(ctx.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
+            pending.pop().close()
+            self.assert_unpublished()
+            target = self.directory / "publishing-1.lock"
+            self.assertTrue(
+                os.path.samestat(os.fstat(row.guard.fileno()), target.stat())
+            )
+            self.assertEqual(worker.renew(self.db, [row], 1), [])
+            worker.reap(self.db, jobs)
+            result.assert_called_once()
+        self.assertEqual(self.rows(), [("succeeded", 1, None)])
+        self.assertEqual(
+            self.other.execute("SELECT count(*) FROM backtest_reviews").fetchone(), (1,)
+        )
+        self.assert_clean()
 
     def test_due_heartbeat_survives_busy_publication_and_late_cancellation(self):
         row, job = self.fixture()
@@ -498,6 +640,30 @@ with patch.object(Path, 'unlink', unlink):
             worker.run_worker(self.root, 1, 30, 128)
         launch.assert_called_once()
         self.assertEqual(self.rows(), [("failed", 1, "launch_failed")])
+        self.assert_clean()
+
+    def test_launch_and_cleanup_failure_leave_the_lease_for_recovery(self):
+        with (
+            patch.object(worker.signal, "signal"),
+            patch.object(
+                worker.subprocess, "Popen", side_effect=OSError("launch failed")
+            ),
+            patch.object(
+                worker.shutil, "rmtree", side_effect=OSError("cleanup failed")
+            ),
+            patch.object(
+                worker.time, "sleep", side_effect=AssertionError("unexpected retry")
+            ),
+            self.assertRaisesRegex(RuntimeError, "launch cleanup failed") as ctx,
+        ):
+            worker.run_worker(self.root, 1, 30, 128)
+        self.assertIsInstance(ctx.exception.__cause__, OSError)
+        self.assert_unpublished()
+        self.assertEqual(len(list(self.directory.glob("run-1-1-*"))), 1)
+        with self.other:
+            self.other.execute("UPDATE job_leases SET expires_at_ms=0")
+        worker.recover(self.other, self.directory)
+        self.assertEqual(self.rows(), [("queued", 1, None)])
         self.assert_clean()
 
     def other_connection(self):

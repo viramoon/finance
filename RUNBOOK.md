@@ -79,7 +79,7 @@ cargo run --locked --offline -q -p finance-api -- export-read-stream /tmp/financ
 
 使用独立临时数据根运行以下测试。回测详情和取消都使用提交时返回的作业 ID。提交响应丢失时，以原 `Idempotency-Key` 调用 `GET /api/v1/backtests/by-key`。`job_cancelled` 是取消终态。重复取消返回同一终态，已完成作业返回 `409 / job_already_finished`。运行中取消时，API 先确认取消，worker 随后结束执行进程，清理临时目录后才提交租约删除。仅凭取消响应无法判断引擎是否已退出。
 
-worker 发布成功、失败或超时前会清理当次运行目录。持续出现 `backtest queue busy, retrying` 时，检查 SQLite 长读写事务。保留队列、执行锁和临时结果，解除争用后由原 worker 继续提交。若清理报错，先检查目录权限和磁盘，再重启 worker。进程在清理后、提交前中断时，队列可能仍显示 `running`。即使运行目录已消失，也要等租约缺失或到期且执行锁释放，由恢复流程按尝试号重排或报告二次中断。旧版无租约作业通过遗留执行锁或当次运行目录识别。没有待恢复作业时，检查不获取队列写锁。
+worker 发布成功、失败或超时前会清理当次运行目录。持续出现 `backtest queue busy, retrying` 时，检查 SQLite 长读写事务。保留队列、执行锁和临时结果，解除争用后由原 worker 继续提交。若报 `backtest launch cleanup failed`，说明引擎启动失败且运行目录清理也失败。worker 非零退出，作业保留原尝试和租约。检查进程文件描述符上限、目录权限和磁盘，修复后再重启 worker。进程在清理后、提交前中断时，队列可能仍显示 `running`。即使运行目录已消失，也要等租约缺失或到期且执行锁释放，由恢复流程按尝试号重排或报告二次中断。旧版无租约作业通过遗留执行锁或当次运行目录识别。没有待恢复作业时，检查不获取队列写锁。
 
 ```sh
 cargo test --locked --offline -p finance-api --test bundle_jobs --test jobs --test decision_read --test factor_read --test read_contract --test read_stream
@@ -316,7 +316,7 @@ curl -sS http://127.0.0.1:8081/api/v1/market/status
 
 如需执行已生成的目标，先按下文启动决策进程，再使用同一数据根运行 `scripts/finance-execute` 做内部模拟。专用 Paper Gateway、限额配置和对账步骤见[目标仓位执行](docs/target-execution.md)。
 
-多个 `scripts/finance-backtest-worker` 实例可共用同一宿主本地盘上的 `FERTILE_DATA_ROOT`。升级前让旧 worker 完成在途作业并停止，再启动新 worker。回退前暂停新提交，让新版恢复并排空，确认没有在途租约、执行子进程和 `lease-*.publishing` 后再切换。过渡文件与 `lease-*.lock` 可能持有同一作业的执行锁，禁止手动删除或混跑不识别过渡锁的旧 worker。
+多个 `scripts/finance-backtest-worker` 实例可共用同一宿主本地盘上的 `FERTILE_DATA_ROOT`。首次启用前让旧 worker 完成在途作业并停止，确认[同一总仓版本的备份工具](https://github.com/viramoon/fertile/issues/142#issuecomment-7963064601)会排除所有 `*.lock`，并在恢复前核对 `lease-*.lock` 和 `publishing-*.lock` 上的排他锁，再启动新 worker。若缺少任一保护，暂停切换。回退前暂停新提交，用新版恢复、对账并排空，确认没有在途租约、执行子进程和 `publishing-*.lock`，停止新版 worker 后再回退整包。禁止手工删锁、混跑两版 worker 或用旧工具抢先恢复。
 
 每个实例单独配置并发和资源限制。作业租约默认 15 秒，实例用 `FINANCE_WORKER_LEASE_SECONDS` 或 `--lease-seconds` 设置续租周期的基准。配置作业的指标子进程也持有执行锁。租约过期后，恢复仍须等旧作业的执行进程释放该锁。迁移、超时和重复执行防护见 [作业手册](docs/backtest-jobs.md#worker-运行与恢复)。
 
