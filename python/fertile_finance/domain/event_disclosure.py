@@ -2,7 +2,7 @@
 
 import re
 
-from ..core.macro_event import check_event, row_digest
+from ..core.macro_event import PER_SHARE, check_event, row_digest
 from ..core.research_plan import check_digest, digest
 
 _DIMENSION = re.compile(r"[A-Za-z0-9%][A-Za-z0-9_.%+:-]{0,159}")
@@ -34,7 +34,7 @@ def check_projected(event: dict):
     check_digest(event["checkpoint"])
     for field in ("series", "measure", "period", "release_id"):
         _identifier(event[field])
-    if event["unit"] != "USD/share" and event["unit"].lower() not in (
+    if not PER_SHARE.fullmatch(event["unit"]) and event["unit"].lower() not in (
         "basis points",
         "percentage points",
     ):

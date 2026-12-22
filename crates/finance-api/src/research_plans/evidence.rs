@@ -116,7 +116,8 @@ impl EventFinding {
             && self.at_boundary
                 == (r.lookbacks.first() == Some(&self.chosen_lag)
                     || r.lookbacks.last() == Some(&self.chosen_lag))
-            && (self.evaluated > 0 || self.excluded > 0)
+            // A fully excluded holdout is blocked/no_score with EventGaps.
+            && self.evaluated > 0
             && u64::from(self.evaluated) + u64::from(self.excluded) <= 1_000_000
             && self.joint_misses <= self.evaluated
             && self.overlapping <= self.excluded
@@ -127,16 +128,13 @@ impl EventFinding {
             && self.exclusions.get("overlap").copied().unwrap_or(0) == self.overlapping
             && [&self.hit_rate, &self.baseline_rate]
                 .iter()
-                .all(|s| s.is_some() == (self.evaluated > 0) && s.as_deref().is_none_or(unit))
+                .all(|s| s.as_deref().is_some_and(unit))
             && [&self.brier, &self.baseline_brier].iter().all(|s| {
-                s.is_some()
-                    == (self.evaluated > 0
-                        && r.baseline.as_deref() == Some("matched-probability-v1"))
+                s.is_some() == (r.baseline.as_deref() == Some("matched-probability-v1"))
                     && s.as_deref().is_none_or(unit)
             })
-            && self.mean_net_return.is_some()
-                == (self.evaluated > 0
-                    && !matches!(r.category.as_deref(), Some("prediction" | "drawdown")))
+            && self.mean_net_return.is_none()
+                == matches!(r.category.as_deref(), Some("prediction" | "drawdown"))
             && self.score.is_some() == (self.evaluated >= self.chosen_lag)
             && self
                 .score

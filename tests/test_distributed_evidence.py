@@ -591,6 +591,51 @@ class EvidenceTest(unittest.TestCase):
             earnings_identity({"measure": "other", "details": {"issuer": "sample"}})
         )
 
+    def test_missing_earnings_identity_cannot_enter_macro_projections(self):
+        from fertile_finance.core.macro_event import row_digest
+
+        for metric, unit in (
+            ("Q1EPS", "USD/share"),
+            ("EPS12M", "USD"),
+            ("EPSFY1", "USD"),
+            ("EPS2023", "USD"),
+            ("E.P.S.", "USD"),
+            ("net", "USD/share"),
+            ("net", "EUR/share"),
+            ("net", "USD per share"),
+        ):
+
+            def form(rows):
+                for row in rows:
+                    for event in row["observation"]["events"]:
+                        event.update(measure=metric, unit=unit)
+                        if unit == "EUR/share" and "currency" in event["details"]:
+                            event["details"]["currency"] = "EUR"
+                        if event["kind"] == "first":
+                            event["details"].pop("category", None)
+                        event["row_sha256"] = row_digest(event)
+
+            with self.subTest(metric=metric):
+                with self.assertRaisesRegex(ValueError, "Mixed event"):
+                    self.projection(self.r, mutate=form)
+                bound = self.projection(
+                    replace(self.r, category="earnings"), mutate=form
+                )
+                p = EvidencePlan.load(
+                    self.dev.require(f"plan-{bound.snapshot}.json"), bound.snapshot
+                )
+                manifest = self.dev.require(f"part-{p.study}.bin")
+                _, row = next(read_rows(p, manifest, self.dev.require, final=False))
+                self.assertIsInstance(observation(p, row, int(bound.as_of_ns)), Pair)
+
+        def invalid(rows):
+            event = rows[0]["observation"]["events"][0]
+            event["unit"] = "EUR/share/other"
+            event["row_sha256"] = row_digest(event)
+
+        with self.assertRaisesRegex(ValueError, "bounded code"):
+            self.projection(self.r, mutate=invalid)
+
     def test_decision_pairs_at_publication_and_delivery_boundaries(self):
         from fertile_finance.core.macro_event import row_digest
         from fertile_finance.domain.decision_window import (

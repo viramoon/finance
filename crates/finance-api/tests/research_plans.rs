@@ -300,6 +300,57 @@ fn blocked_events_report_only_bounded_and_reconciled_gaps() {
     assert_eq!(read(&summary), entry);
 }
 
+#[test]
+fn event_completion_requires_a_surviving_observation_even_when_no_window_fits() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let entry = cli(root, "register", &body(&evidence()));
+    let digest = entry["plan"]["digest"].as_str().unwrap();
+    let db = rusqlite::Connection::open(root.join("research-v2/requests.sqlite")).unwrap();
+    let read = |value: &Value| {
+        db.execute(
+            "INSERT OR REPLACE INTO summaries VALUES(?1,0,?2)",
+            [digest, &value.to_string()],
+        )
+        .unwrap();
+        cli(root, "list", "")["items"][0].clone()
+    };
+    let mut summary = json!({"revision":0,"status":"complete","reason":"none","synced_at":1,
+        "accepted":[2,3,5],"pending":[],"attempts":4,"failures":0,"duplicates":0,
+        "conflicts":0,"sessions":[],"permission":"generated","report":"a".repeat(64),
+        "verdict":"simulation","resource_trend":"unknown","paper":"unknown","coverage":"unknown",
+        "event_finding":{"chosen_lag":2,"at_boundary":true,"tied":1,
+            "evaluated":1,"excluded":7,"exclusions":{"missing_partition":7},
+            "overlapping":0,"joint_misses":0,"hit_rate":"1","baseline_rate":"0",
+            "brier":null,"baseline_brier":null,"score":null,"mean_net_return":"0.002",
+            "source_sha256":"b".repeat(64),"development_sha256":"c".repeat(64),
+            "holdout_sha256":"d".repeat(64),"code_sha256":"e".repeat(64),"checkpoint":"f".repeat(64)}
+    });
+    assert_eq!(read(&summary)["progress"], summary);
+    for (key, value) in [
+        ("hit_rate", Value::Null),
+        ("baseline_rate", Value::Null),
+        ("mean_net_return", Value::Null),
+        ("score", json!("1")),
+        ("baseline_brier", json!("0")),
+    ] {
+        let mut invalid = summary.clone();
+        invalid["event_finding"][key] = value;
+        assert_eq!(read(&invalid), entry);
+    }
+    let finding = &mut summary["event_finding"];
+    finding["evaluated"] = json!(0);
+    finding["excluded"] = json!(8);
+    finding["exclusions"] = json!({"missing_partition":8});
+    for key in ["hit_rate", "baseline_rate", "mean_net_return"] {
+        finding[key] = Value::Null;
+    }
+    assert_eq!(read(&summary), entry);
+    summary["event_gaps"] = json!({"phase":"holdout","evaluated":0,"excluded":8,
+        "exclusions":{"missing_partition":8}});
+    assert_eq!(read(&summary), entry);
+}
+
 #[tokio::test]
 async fn evidence_binds_every_dimension_without_migrating_old_daily_plans() {
     let d = tempfile::tempdir().unwrap();

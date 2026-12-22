@@ -121,6 +121,8 @@ finance-api research preview "$REGISTRY" < "$DOCUMENT"
 
 同一内容重编译所得摘要应一致。切分、成本、时点政策、窗口、代码或授权变化均应重新审查。索引未提交时不要挑散片计算。断电后从同一份受审输入重跑，片哈希冲突先隔离。缓存被逐出后按索引从批准的输入区重取。撤权立即停发、撤回、封存或按许可清理缓存。不可回退披露历史。机器时间、健康、数据盘或额度异常时先修复根因并重新采样。
 
+`complete` 的事件摘要必须至少有一个有效留出观察。若只剩一条，命中率和适用的收益仍能读回，滚动评分 `score` 留空。若一条也没有，只有 `blocked/no_score` 的缺口诊断可以展示。读端忽略把这类摘要写成完成、或同时附带两种结果的损坏记录，保留原计划供重新核对。
+
 `event-evidence.v1` 包含全部候选、诊断、冻结和最终回执。`report-<摘要>.json` 只留在评价根，HTTP 只返回摘要和受限统计。先核对 `spec,request,release,selection,receipt`，再看 `final.out_of_sample` 的 `groups,reasons`、收益与配对差。非正优势或非正平均净收益构成反证。正值或样本不足最多记 `inconclusive`，不可解释为显著。无法形成验证窗口时不可选择最优。验证段没有可评分窗口或留出全部排除时，受权读端在复核当前回执后提供 `blocked/no_score` 与 `event_gaps`。其中 `phase` 区分 `validation` 和 `holdout`，`evaluated,excluded,exclusions` 仅为缺口诊断。候选共享的日期只计一次。缺留出回执时不展示留出统计。诊断不生成通过结论或报告。回执不同、最终缺失或审批过期都必须查明，不得改账本强制完成。
 
 ```bash

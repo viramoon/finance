@@ -29,6 +29,11 @@ NUMBER = re.compile(
     rf"(<=|>=|≤|≥|<|>)?([+-]?[0-9]{{1,{VALUE_DIGITS}}}(?:\.[0-9]{{1,{VALUE_DIGITS}}})?)(%?)"
 )
 CIK = re.compile("[0-9]{1,10}")
+# A closed unit shared by projection, report classification and comparison.
+PER_SHARE = re.compile(
+    r"([A-Z]{3})(?: ?/ ?|[ _.-]per[ _.-])(?:shares?|sh)",
+    re.IGNORECASE | re.ASCII,
+)
 REPORT_CATEGORIES = {None, "macro", "earnings"}
 EVIDENCE = {"published", "captured", "date_only", "archive_date", "accepted"}
 GAPS = {"omitted", "withdrawn", "base_missing", "estimate_missing"}

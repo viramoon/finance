@@ -7,6 +7,7 @@ import re
 from ..core.macro_event import (
     CIK,
     GAPS,
+    PER_SHARE,
     REPORT_CATEGORIES,
     VALUE_DIGITS,
     check_event,
@@ -26,25 +27,21 @@ def _pending(reason: str) -> dict:
 
 def earnings_identity(event: dict) -> bool:
     details = event["details"]
-    # Split snake_case, punctuated codes and common filing tag spellings.
-    # A macro series such as rate_steps is not an EPS measurement.
-    separated = re.sub(
-        r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", "_", event["measure"]
-    )
-    terms = re.findall(r"[a-z0-9]+", separated.lower())
+    # Separate period numbers, delimiters and camel-case filing tags. Q1EPS
+    # and EPS12M need the same evidence as EPS; policy steps do not.
+    separated = re.sub(r"(?<=[a-z])(?=[A-Z])", "_", event["measure"])
+    terms = re.findall(r"[a-z]+", separated.lower())
     return (
         details.get("category") == "earnings"
+        or PER_SHARE.fullmatch(event.get("unit", "")) is not None
+        or "earningspershare" in "".join(terms)
+        or any(terms[i : i + 3] == ["e", "p", "s"] for i in range(len(terms) - 2))
         or any(
-            re.fullmatch(
-                r"(?:eps|earningspershare)(?:basic|diluted|adjusted|ttm|gaap|q[1-4])?"
-                r"|(?:adjusted|gaap|nongaap|basic|diluted|reported)eps",
+            re.match(
+                r"(?:adj|adjusted|gaap|nongaap|basic|diluted|reported|normalized|ttm|fy|fq|q)?eps(?!ilon)",
                 term,
             )
             for term in terms
-        )
-        or any(
-            terms[i : i + 3] == ["earnings", "per", "share"]
-            for i in range(len(terms) - 2)
         )
         or bool(
             {"issuer", "issuer_id", "cik", "eps_basis", "split_basis", "fiscal_period"}
@@ -69,6 +66,12 @@ def _same_basis(forecast: dict, report: dict) -> bool:
             or not re.fullmatch("[A-Z]{3}", a["currency"])
             or a["fiscal_period"] != report["period"]
         ):
+            return False
+        unit = report["unit"]
+        per_share = PER_SHARE.fullmatch(unit)
+        if per_share and per_share[1].upper() != a["currency"]:
+            return False
+        if re.fullmatch("[A-Za-z]{3}", unit) and unit.upper() != a["currency"]:
             return False
         if "cik" in a or "cik" in b:
             if not all(
