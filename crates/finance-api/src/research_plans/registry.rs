@@ -57,6 +57,42 @@ impl StudyEntry {
         self.progress = None;
         Ok(())
     }
+
+    fn accepts_progress(&self, p: &StudyProgress) -> bool {
+        if p.revision != self.revision {
+            return false;
+        }
+        let outcome = (p.status.as_str(), p.reason.as_str());
+        match self.state.as_str() {
+            // View.project rebuilds attempts before cancellation, but never
+            // expands candidates or reads their results after that stop.
+            "cancelled" => {
+                p.accepted.is_empty()
+                    && p.pending.is_empty()
+                    && p.duplicates == 0
+                    && match outcome {
+                        ("cancelled", "cancelled") | ("blocked", "permission") => p.conflicts == 0,
+                        ("review", "conflict") => true,
+                        _ => false,
+                    }
+            }
+            // A pause permits review of existing results. Sync also handles
+            // expiry before projecting a paused request.
+            "paused" => matches!(
+                outcome,
+                ("paused", "paused")
+                    | ("complete", "none")
+                    | ("blocked", "no_score" | "permission")
+                    | ("review", "conflict" | "unverified" | "divergence")
+                    | ("expired", "expired")
+            ),
+            "active" => !matches!(
+                outcome,
+                ("paused" | "cancelled", _) | (_, "paused" | "cancelled")
+            ),
+            _ => false,
+        }
+    }
 }
 
 // Keep the full coefficient. The research context has 34 significant
@@ -277,10 +313,18 @@ fn load(db: &Connection, key: &str) -> Result<StudyEntry> {
         view.apply(action?).map_err(|_| Problem::Unavailable)?;
     }
     // A broken projection cannot block a cancellation. Never forward its bytes.
-    if let Some(data)=db.query_row("SELECT snapshot FROM summaries WHERE digest=?1 AND revision=?2 AND length(CAST(snapshot AS BLOB))<=16384",params![key,view.revision],|row|row.get::<_,String>(0)).optional()? &&
-        let Ok(p)=object::<StudyProgress>(&data) &&
-        p.revision==view.revision && valid_summary(&p,&r){
-        view.progress=Some(p);
+    if let Some(data) = db
+        .query_row(
+            "SELECT snapshot FROM summaries WHERE digest=?1 AND revision=?2 AND length(CAST(snapshot AS BLOB))<=16384",
+            params![key, view.revision],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        && let Ok(p) = object::<StudyProgress>(&data)
+        && view.accepts_progress(&p)
+        && valid_summary(&p, &r)
+    {
+        view.progress = Some(p);
     }
     Ok(view)
 }

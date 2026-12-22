@@ -199,6 +199,7 @@ fn only_coherent_simulation_evidence_can_accompany_synthetic_history() {
         cli(root, "list", "")["items"][0].clone()
     };
     assert_eq!(read(&evidence)["progress"], evidence);
+    check_final_after_stop(&mock(), evidence.clone());
     for (key, value) in [
         ("at_boundary", json!(false)),
         ("rank_ic", json!("1.0000000000000000000000000000000001")),
@@ -231,6 +232,115 @@ fn only_coherent_simulation_evidence_can_accompany_synthetic_history() {
         invalid[key] = value;
         assert_eq!(read(&invalid), entry);
     }
+}
+
+// Reusing the same verified evidence is possible after a pause. Updating both
+// revision numbers must never carry it across a terminal cancellation.
+fn check_final_after_stop(request: &Value, mut progress: Value) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let entry = cli(root, "register", &body(request));
+    let digest = entry["plan"]["digest"].as_str().unwrap();
+    let db = rusqlite::Connection::open(root.join("research-v2/requests.sqlite")).unwrap();
+    let control = |revision: u32, action: &str| {
+        let command =
+            json!({"digest":digest,"expected_revision":revision,"action":action,"value":0});
+        cli(root, "control", &command.to_string())
+    };
+    let inject = |revision: u32, summary: &mut Value| {
+        summary["revision"] = json!(revision);
+        db.execute(
+            "INSERT OR REPLACE INTO summaries VALUES(?1,?2,?3)",
+            (digest, revision, summary.to_string()),
+        )
+        .unwrap();
+    };
+    let mut paused = control(0, "pause");
+    inject(1, &mut progress);
+    paused["progress"] = progress.clone();
+    assert_eq!(cli(root, "list", "")["items"][0], paused);
+    let stopped = control(1, "cancel");
+    inject(2, &mut progress);
+    assert_eq!(cli(root, "list", "")["items"][0], stopped);
+    assert_eq!(cli(root, "register", &body(request)), stopped);
+    assert_eq!(control(1, "cancel"), stopped);
+    let stored: String = db
+        .query_row("SELECT snapshot FROM summaries", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(stored, progress.to_string());
+}
+
+#[tokio::test]
+async fn inconsistent_progress_is_local_and_cannot_block_stop_or_hide_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let entry = cli(root, "register", &body(&mock()));
+    let other = cli(root, "register", &body(&evidence()));
+    let digest = entry["plan"]["digest"].as_str().unwrap();
+    let db = rusqlite::Connection::open(root.join("research-v2/requests.sqlite")).unwrap();
+    let assert_projection = |current: &Value, mut summary: Value, visible: bool| {
+        let revision = current["revision"].as_i64().unwrap();
+        summary["revision"] = json!(revision);
+        db.execute(
+            "INSERT OR REPLACE INTO summaries VALUES(?1,?2,?3)",
+            (digest, revision, summary.to_string()),
+        )
+        .unwrap();
+        let mut expected = current.clone();
+        if visible {
+            expected["progress"] = summary;
+        }
+        let items = cli(root, "list", "");
+        let items = items["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items.contains(&other));
+        assert!(items.contains(&expected), "{items:?}");
+    };
+    let diagnostic = |status: &str, reason: &str| {
+        json!({"status":status,"reason":reason,"synced_at":1,
+            "accepted":[],"pending":[],"attempts":2,"failures":1,"duplicates":0,
+            "conflicts":u32::from(reason == "conflict"),"sessions":[],"permission":"unknown",
+            "report":"","verdict":"unknown","resource_trend":"unknown","paper":"unknown","coverage":"unknown"})
+    };
+    let check = |current: &Value, status: &str, reason: &str, visible: bool| {
+        assert_projection(current, diagnostic(status, reason), visible)
+    };
+    let action = |revision: u32, action: &str| {
+        Some(
+            json!({"digest":digest,"expected_revision":revision,"action":action,"value":0})
+                .to_string(),
+        )
+    };
+    check(&entry, "blocked", "budget", true);
+    check(&entry, "paused", "paused", false);
+    check(&entry, "cancelled", "cancelled", false);
+    let paused = call(root, "/control", action(0, "pause"), StatusCode::OK).await;
+    check(&paused, "paused", "paused", true);
+    check(&paused, "expired", "expired", true);
+    check(&paused, "review", "unverified", true);
+    check(&paused, "review", "divergence", true);
+    check(&paused, "running", "lease", false);
+    let stopped = call(root, "/control", action(1, "cancel"), StatusCode::OK).await;
+    check(&stopped, "cancelled", "cancelled", true);
+    check(&stopped, "review", "conflict", true);
+    check(&stopped, "blocked", "permission", true);
+    check(&stopped, "cancelled", "none", false);
+    check(&stopped, "expired", "expired", false);
+    for (key, value) in [
+        ("accepted", json!([2])),
+        ("pending", json!([2])),
+        ("duplicates", json!(1)),
+        ("conflicts", json!(1)),
+    ] {
+        let mut mixed = diagnostic("cancelled", "cancelled");
+        mixed[key] = value;
+        assert_projection(&stopped, mixed, false);
+    }
+    check(&stopped, "running", "lease", false);
+    assert_eq!(
+        call(root, "", None, StatusCode::OK).await,
+        cli(root, "list", "")
+    );
 }
 
 fn evidence() -> Value {
@@ -269,6 +379,7 @@ fn blocked_events_report_only_bounded_and_reconciled_gaps() {
         cli(root, "list", "")["items"][0].clone()
     };
     assert_eq!(read(&summary)["progress"], summary);
+    check_final_after_stop(&evidence(), summary.clone());
     for (key, value) in [
         ("phase", json!("unexpected")),
         ("excluded", json!(7)),
@@ -327,6 +438,7 @@ fn event_completion_requires_a_surviving_observation_even_when_no_window_fits() 
             "holdout_sha256":"d".repeat(64),"code_sha256":"e".repeat(64),"checkpoint":"f".repeat(64)}
     });
     assert_eq!(read(&summary)["progress"], summary);
+    check_final_after_stop(&evidence(), summary.clone());
     for (key, value) in [
         ("hit_rate", Value::Null),
         ("hit_rate", json!("0.5")),
