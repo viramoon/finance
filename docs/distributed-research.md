@@ -95,3 +95,9 @@ cargo test --locked -p finance-api --test research_plans
 ### 合成来源复核
 
 `sh scripts/export-study-review-sources.sh` 从当前提交导出被表格检测命中的固定合成参数和测试源码。将标准输出保存在仓库外的临时目录，按 [来源清单](../.data-guard/sources.json) 核对五份源码原始字节的 SHA-256，再运行上述隔离测试。没有使用实收行情、账户或运行配置。
+
+## 角色限定与独立回写
+
+启用分工时，在 worker 的原参数上加 `--request "$DIGEST" --phase candidate`。该角色不接收 `--source`，合成试验也不打开留出。唯一评价者使用自己的持久根，指定 `--request "$DIGEST" --phase holdout --source "$VAULT"`。在所有候选冻结前不会领取。摘要先于待发记录重传过滤，角色在选取和领取时各核对一次。旧手动命令保留原行为。不同角色不得复用本地账本和配置。
+
+优先撤回使用 `sync --stops-only`，不得合并观察或验证。此操作只检查停止指令并回读，不生成周报、不发布新版本。评价结束后在同一批准边界运行 `sync --verify --verify-existing --request "$DIGEST"`，沿用原 `--registry` 父目录和独立 `--root`、`--source`、`--drive-config`、`--grant`、`--policy`、`--health`。它只复核已存在的结果及相同控制修订，不发布请求或控制。只有与已完成结果匹配的摘要可写入输入区，另需发布许可。加 `--observe-only` 禁止全部远端写入，但仍写本地汇总。缺最终回执时不会生成通过报告。参阅 [ADR-0203](adr/ADR-0203-study-evidence.md)。

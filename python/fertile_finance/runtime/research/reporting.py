@@ -515,8 +515,11 @@ def sync(
     week: dict | None = None,
     publish: bool = True,
     only: str | None = None,
+    verify_existing: bool = False,
 ) -> dict:
     """Bridge one local administrator inbox. Workers never depend on this host."""
+    if verify_existing and (monitor is None or only is None):
+        raise ValueError("Scope an independent verification to one request")
     root = Local(external(registry) / "research-v2")
     db = protected_db(root.root / "requests.sqlite", existing=True)
     receipts = {}
@@ -543,7 +546,11 @@ def sync(
                 directive = Directive.replay(request, changes)
                 m = v = predecessor = None
                 if request.expires_at <= time.time():
-                    if publish and (directive.state != "active" or not directive.limit):
+                    if (
+                        publish
+                        and not verify_existing
+                        and (directive.state != "active" or not directive.limit)
+                    ):
                         ex.control(request, changes)
                     progress = inactive(
                         directive,
@@ -551,7 +558,7 @@ def sync(
                     )
                 else:
                     try:
-                        if publish:
+                        if publish and not verify_existing:
                             m = ex.publish(
                                 request, source=source, grant=grant, changes=changes
                             )
@@ -613,7 +620,13 @@ def sync(
                 receipts[key] = (
                     "verification_deferred" if key in deferred else progress["status"]
                 )
-                if publish and m is not None and v is not None and key not in deferred:
+                if (
+                    publish
+                    and m is not None
+                    and v is not None
+                    and key not in deferred
+                    and (not verify_existing or progress["status"] == "complete")
+                ):
                     # Only the input writer can attest a verified report.
                     with ex.authorized(request, grant, "report", "publish"):
                         brief.append(ex, v, progress, predecessor=predecessor)

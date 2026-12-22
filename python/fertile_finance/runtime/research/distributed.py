@@ -104,16 +104,28 @@ def parser():
         if name == "worker":
             sub.add_argument("--steps", default=1, type=int)
             sub.add_argument("--proof", type=Path)
-        else:
-            sub.add_argument("--request", type=check_digest)
+            sub.add_argument("--phase", choices=("candidate", "holdout"))
+        sub.add_argument("--request", type=check_digest)
         if name == "sync":
             sub.add_argument("--registry", type=Path, required=True)
             sub.add_argument("--observe-only", action="store_true")
             sub.add_argument("--verify", action="store_true")
+            sub.add_argument("--verify-existing", action="store_true")
+            sub.add_argument("--stops-only", action="store_true")
     return p
 
 
 def launch(a: argparse.Namespace) -> dict:
+    if a.operation == "sync":
+        if a.stops_only and (a.observe_only or a.verify or a.verify_existing):
+            raise ValueError("A stop pass cannot observe or verify")
+        if a.verify_existing and not (a.verify and a.request):
+            raise ValueError("Verification requires one existing request")
+    if a.operation == "worker" and a.phase is not None:
+        if (a.phase == "holdout") != (a.source is not None):
+            raise PermissionError("Only the evaluator uses a separate input vault")
+        if a.request is None:
+            raise PermissionError("Scope the role to one approved request")
     if a.operation == "measure":
         return measure(a.root, a.signals, a.policy)
     if a.operation == "demo":
@@ -156,8 +168,10 @@ def launch(a: argparse.Namespace) -> dict:
                     raise PermissionError("No dedicated Drive transport configured")
                 config = Path(configured)
             ex = Exchange.connect(state, config, a.fixture)
-            if a.operation == "sync" and not a.observe_only:
+            if a.operation == "sync" and not a.observe_only and not a.verify_existing:
                 propagate_stops(ex, a.registry, a.request)
+                if a.stops_only:
+                    return {"stops": "synchronized"}
         week = None
         if a.operation in ("weekly", "sync"):
             end = a.end if a.end is not None else int(time.time())
@@ -214,11 +228,20 @@ def launch(a: argparse.Namespace) -> dict:
                 week=week,
                 publish=not a.observe_only,
                 only=a.request,
+                verify_existing=a.verify_existing,
             )
             return {"studies": receipts, "weekly": week}
         check_int(a.steps, low=1, high=1000)
         monitor = Monitor(state, a.policy, a.health, isolated=is_fixture)
-        node = Node(ex, monitor, grant=a.grant, final_source=source, proof=a.proof)
+        node = Node(
+            ex,
+            monitor,
+            grant=a.grant,
+            final_source=source,
+            proof=a.proof,
+            only=a.request,
+            phase=a.phase,
+        )
         try:
             counts = Counter()
             for _ in range(a.steps):

@@ -177,9 +177,17 @@ class Node:
         grant: Path | None = None,
         final_source: Local | None = None,
         proof: Path | None = None,
+        only: str | None = None,
+        phase: str | None = None,
     ):
         if monitor.isolated and not isinstance(ex.inputs, Local):
             raise PermissionError("Fixture admission forbidden on Drive")
+        if phase not in (None, "candidate", "holdout") or (
+            phase and (not only or (phase == "holdout") != (final_source is not None))
+        ):
+            raise PermissionError("Invalid scoped worker role")
+        self.only = only
+        self.phase = phase
         self.session = secrets.token_hex(16)
         self.ex = ex
         self.monitor = monitor
@@ -263,6 +271,8 @@ class Node:
         now = int(time.time())
         offers = []
         for rkey, m in self.ex.manifests(isolate=True).items():
+            if self.only is not None and self.only != rkey:
+                continue
             if skip and rkey in skip:
                 continue
             r = m.request
@@ -276,6 +286,9 @@ class Node:
                     continue
                 with self.ex.authorized(r, self.grant, "research"):
                     view = View.read(self.ex, m, int(time.time()))
+                if self.phase and view.free and view.free[0].phase != self.phase:
+                    self.skips[rkey] = view.free[0].phase
+                    continue
                 if not view.free or len(view.attempts) >= view.directive.limit:
                     self.skips[rkey] = view.status
                     continue
@@ -323,6 +336,10 @@ class Node:
     def claim(self, view: View, job: Job, device: str) -> Event:
         m = view.manifest
         r = m.request
+        if (self.only and r.key != self.only) or (
+            self.phase and self.phase != job.phase
+        ):
+            raise PermissionError("Outside worker scope")
         self.authorize(m)
         now = int(time.time())
         with self.ex.authorized(r, self.grant, "research"):
