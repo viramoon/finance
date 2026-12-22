@@ -2,7 +2,7 @@
 
 from configparser import ConfigParser, Error as ConfigError
 from dataclasses import dataclass, field
-from hashlib import file_digest
+from hashlib import file_digest, sha256
 import os
 from pathlib import Path
 import re
@@ -13,6 +13,14 @@ from tempfile import NamedTemporaryFile
 from typing import Protocol
 
 from ..core.history_paths import validate_history_root
+
+
+HISTORY_RIGHTS = {
+    "record_local",
+    "derive_non_display",
+    "backup_personal_drive",
+    "archive_remote",
+}
 
 
 def external(path: Path) -> Path:
@@ -259,6 +267,21 @@ class Drive:
         if len(rows) != 1 or not re.fullmatch(rb"[0-9a-f]{64}  .+", rows[0]):
             raise ValueError("missing or ambiguous remote history object")
         return rows[0][:64].decode()
+
+
+def bind_volume(db, volume: Replica) -> Replica:
+    if not isinstance(volume, Mounted) or volume.identity is None:
+        return volume
+    # Pin the first approved mount across follow batches and restarts.
+    key = sha256(os.fsencode(volume.root)).hexdigest()
+    db.execute(
+        "INSERT OR IGNORE INTO volumes VALUES(?,?,?)",
+        (key, *map(str, volume.identity)),
+    )
+    dev, inode = db.execute(
+        "SELECT device,inode FROM volumes WHERE path=?", (key,)
+    ).fetchone()
+    return Mounted(volume.root, (int(dev), int(inode)))
 
 
 def replicas(settings: dict, root: Path) -> tuple[Replica, Replica]:

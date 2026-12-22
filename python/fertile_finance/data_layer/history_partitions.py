@@ -16,6 +16,7 @@ import exchange_calendars
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from .history_storage import HISTORY_RIGHTS
 from ..core.epoch import unix_nanos
 from ..core.market_protocol import AssetKind, BarClosed, DecimalText, Event, U64Text
 
@@ -85,12 +86,7 @@ class Series:
     @classmethod
     def approved(cls, entry: dict) -> "Series":
         # A disaster recovery grant alone is insufficient for remote history.
-        rights = {
-            "record_local",
-            "derive_non_display",
-            "backup_personal_drive",
-            "archive_remote",
-        }
+        rights = HISTORY_RIGHTS
         fields = ("source", "product", "channel", "license", "version")
         if (
             not isinstance(entry, dict)
