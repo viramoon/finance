@@ -81,6 +81,8 @@ cargo run --locked --offline -q -p finance-api -- export-read-stream /tmp/financ
 
 worker 发布成功、失败或超时前会清理当次运行目录。持续出现 `backtest queue busy, retrying` 时，检查 SQLite 长读写事务。保留队列、执行锁和临时结果，解除争用后由原 worker 继续提交。若报 `backtest launch cleanup failed`，说明引擎启动失败且运行目录清理也失败。worker 非零退出，作业保留原尝试和租约。检查进程文件描述符上限、目录权限和磁盘，修复后再重启 worker。进程在清理后、提交前中断时，队列可能仍显示 `running`。即使运行目录已消失，也要等租约缺失或到期且执行锁释放，由恢复流程按尝试号重排或报告二次中断。旧版无租约作业通过遗留执行锁或当次运行目录识别。没有待恢复作业时，检查不获取队列写锁。
 
+作业到达终态、租约已删除且 worker 已停机时，指标子进程仍可能持有 `publishing-<id>.lock`。尤其在引擎异常退出后，先核对该作业的执行进程。配套总仓工具检测到持锁者会拒绝恢复。等待原进程退出，由新版 worker 的恢复流程核对并清理过渡文件后再停机检查。若提交后文件打开或删除失败，保留现场并修复目录权限或文件描述符限制，再重启新版 worker。已提交的结果仍有效，无须重派作业或手动删锁。
+
 ```sh
 cargo test --locked --offline -p finance-api --test bundle_jobs --test jobs --test decision_read --test factor_read --test read_contract --test read_stream
 PYTHONPATH=python "$FINANCE_PYTHON" -m unittest discover -s tests -p 'test_worker_*.py' -v

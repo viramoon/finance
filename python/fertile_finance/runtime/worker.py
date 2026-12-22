@@ -14,6 +14,7 @@ import resource
 import signal
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -82,7 +83,8 @@ def guard_path(directory: Path, job_id: int) -> Path:
 
 def open_guard(path, *, create=False):
     def open_local(name, flags):
-        flags |= os.O_NOFOLLOW
+        # A replaced path (including a FIFO) must not block the worker.
+        flags |= os.O_NOFOLLOW | os.O_NONBLOCK
         if create:
             flags |= os.O_CREAT
         return os.open(name, flags, 0o600)
@@ -91,7 +93,10 @@ def open_guard(path, *, create=False):
 
 
 def check_guard(guard, path):
-    if not os.path.samestat(path.lstat(), os.fstat(guard.fileno())):
+    current = path.lstat()
+    if not stat.S_ISREG(current.st_mode) or not os.path.samestat(
+        current, os.fstat(guard.fileno())
+    ):
         raise OSError("backtest execution guard replaced")
 
 
@@ -108,6 +113,23 @@ def move_guard(guard, job_id, *, publishing):
         rename_new(source, target)
         check_guard(guard, target)
     return target
+
+
+def remove_idle_guard(guard, path):
+    # This must be an independent open, never a duplicate of an inherited FD.
+    try:
+        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        # A live worker or a surviving execution process still owns the lock.
+        return False
+    try:
+        check_guard(guard, path)
+    except FileNotFoundError:
+        # Publication and recovery may both have opened the same guard. The
+        # other cleaner already removed it before we acquired the lock.
+        return False
+    path.unlink()
+    return True
 
 
 def recovery_candidates(db, directory):
@@ -200,19 +222,8 @@ def recover(db, directory):
             except FileNotFoundError:
                 guard = None
             with guard if guard is not None else nullcontext():
-                if guard is not None:
-                    try:
-                        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except BlockingIOError:
-                        # A paused worker or surviving execution process can still run.
-                        continue
-                    try:
-                        check_guard(guard, path)
-                    except FileNotFoundError:
-                        # A committed publisher can unlink and close its guard
-                        # between our open and flock. Leave its result alone.
-                        continue
-                    path.unlink()
+                if guard is not None and not remove_idle_guard(guard, path):
+                    continue
                 abandoned[job_id] = attempt
                 if status == "running":
                     db.execute(
@@ -417,8 +428,13 @@ def finish(db, claim, status, summary=None, error=None, *, review=None, scratch=
             move_guard(claim.guard, claim.job_id, publishing=True) if path else None
         )
     if publishing is not None:
-        check_guard(claim.guard, publishing)
-        publishing.unlink()
+        # Pin the original inode across close and relock. LOCK_UN would also
+        # unlock the engine's inherited description, even if a helper survived.
+        with open_guard(publishing) as probe:
+            if not os.path.sameopenfile(claim.guard.fileno(), probe.fileno()):
+                raise OSError("backtest execution guard replaced")
+            claim.guard.close()
+            remove_idle_guard(probe, publishing)
     outcome = (
         status if update.rowcount else ("cancelled" if was_cancelled else "lease_lost")
     )
@@ -828,7 +844,8 @@ def run_worker(
                 time.sleep(POLL_SECONDS)
         finally:
             for row, job in jobs.values():
-                with row.guard:
+                # A post-COMMIT file error may occur after closing our FD.
+                with closing(row.guard):
                     if not isinstance(job, _Pending):
                         kill_job(job.process)
                     if job.scratch is not None:

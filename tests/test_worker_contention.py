@@ -429,6 +429,145 @@ with patch.object(Path, 'unlink', unlink):
         self.assertEqual(self.rows(), [("succeeded", 1, None)])
         self.assert_clean()
 
+    def check_inherited_guard_after_commit(self, cancelled):
+        row, job = self.fixture()
+        if cancelled:
+            with self.other:
+                self.other.execute(
+                    "UPDATE jobs SET status='failed',error='job_cancelled'"
+                )
+        original = os.fstat(row.guard.fileno())
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import signal; signal.pause()"],
+            pass_fds=(row.guard.fileno(),),
+            start_new_session=True,
+        )
+        status = ("failed", 1, "job_cancelled") if cancelled else ("succeeded", 1, None)
+        try:
+            worker.reap(self.db, {1: (row, job)})
+            self.assertTrue(row.guard.closed)
+            self.assertEqual(self.rows(), [status])
+            self.assertIsNone(self.other.execute("SELECT * FROM job_leases").fetchone())
+            self.assertFalse(job.result.parent.exists())
+            self.assertEqual(list(self.directory.glob("lease-*.lock")), [])
+            worker.recover(self.other, self.directory)
+            path = self.directory / "publishing-1.lock"
+            self.assertTrue(os.path.samestat(original, path.stat()))
+            with worker.open_guard(path) as observer:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(observer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertIsNone(child.poll())
+        finally:
+            worker.kill_job(child)
+        worker.recover(self.other, self.directory)
+        self.assertEqual(self.rows(), [status])
+        self.assertEqual(
+            self.other.execute("SELECT count(*) FROM backtest_reviews").fetchone(),
+            (0 if cancelled else 1,),
+        )
+        self.assert_clean()
+
+    def test_success_keeps_guard_for_a_surviving_child(self):
+        self.check_inherited_guard_after_commit(False)
+
+    def test_cancellation_keeps_guard_for_a_surviving_child(self):
+        self.check_inherited_guard_after_commit(True)
+
+    def test_recovery_can_remove_guard_between_publisher_close_and_relock(self):
+        row, job = self.fixture()
+        path = self.directory / "publishing-1.lock"
+        flock = fcntl.flock
+
+        def recover_first(guard, flags):
+            self.assertTrue(row.guard.closed)
+            self.assertTrue(os.path.samestat(os.fstat(guard.fileno()), path.stat()))
+            with patch.object(fcntl, "flock", flock):
+                worker.recover(self.other, self.directory)
+            self.assertFalse(path.exists())
+            flock(guard, flags)
+
+        with patch.object(fcntl, "flock", side_effect=recover_first) as lock:
+            worker.reap(self.db, {1: (row, job)})
+            lock.assert_called_once()
+        self.assertEqual(self.rows(), [("succeeded", 1, None)])
+        self.assert_clean()
+
+    def test_replacement_guard_cannot_be_removed_at_post_commit_reopen(self):
+        row, job = self.fixture()
+        path = self.directory / "publishing-1.lock"
+        open_guard = worker.open_guard
+
+        def reopen(target):
+            self.assertFalse(row.guard.closed)
+            self.assertEqual(target, path)
+            path.rename(path.with_suffix(".old"))
+            path.touch()
+            return open_guard(path)
+
+        with (
+            patch.object(worker, "open_guard", side_effect=reopen),
+            self.assertRaisesRegex(OSError, "guard replaced"),
+        ):
+            worker.reap(self.db, {1: (row, job)})
+        self.assertTrue(path.is_file())
+        self.assertEqual(self.rows(), [("succeeded", 1, None)])
+
+    def test_replacement_after_relock_cannot_be_unlinked(self):
+        row, job = self.fixture()
+        path = self.directory / "publishing-1.lock"
+        flock = fcntl.flock
+
+        def replace(guard, flags):
+            flock(guard, flags)
+            path.rename(path.with_suffix(".old"))
+            path.touch()
+
+        with (
+            patch.object(fcntl, "flock", side_effect=replace),
+            self.assertRaisesRegex(OSError, "guard replaced"),
+        ):
+            worker.reap(self.db, {1: (row, job)})
+        self.assertTrue(path.is_file())
+        self.assertEqual(self.rows(), [("succeeded", 1, None)])
+
+    def test_recovery_does_not_block_on_or_remove_a_fifo_guard(self):
+        row, job = self.fixture()
+        worker.reap(self.db, {1: (row, job)})
+        path = self.directory / "publishing-1.lock"
+        os.mkfifo(path)
+        # A matching abandoned run also makes recovery inspect the guard.
+        scratch = self.directory / "run-1-1-abandoned"
+        scratch.mkdir()
+        open_file = os.open
+
+        def checked_open(name, flags, mode):
+            self.assertTrue(flags & os.O_NONBLOCK)
+            return open_file(name, flags, mode)
+
+        with (
+            patch.object(os, "open", side_effect=checked_open),
+            self.assertRaisesRegex(OSError, "guard replaced"),
+        ):
+            worker.recover(self.other, self.directory)
+        self.assertTrue(path.is_fifo())
+        self.assertTrue(scratch.exists())
+        self.assertEqual(self.rows(), [("succeeded", 1, None)])
+
+    def test_post_commit_unlink_error_survives_shutdown_and_recovery(self):
+        with (
+            patch.object(worker.signal, "signal"),
+            patch.object(worker.time, "sleep", side_effect=[None, AssertionError]),
+            patch.object(worker, "launch", side_effect=OSError("launch failed")),
+            patch.object(Path, "unlink", side_effect=PermissionError("unlink denied")),
+            self.assertRaisesRegex(PermissionError, "unlink denied"),
+        ):
+            worker.run_worker(self.root, 1, 30, 128)
+        self.assertTrue((self.directory / "publishing-1.lock").is_file())
+        self.assertEqual(self.rows(), [("failed", 1, "launch_failed")])
+        worker.recover(self.other, self.directory)
+        self.assertEqual(self.rows(), [("failed", 1, "launch_failed")])
+        self.assert_clean()
+
     def test_busy_at_commit_retries_with_the_same_publishing_guard(self):
         row, job = self.fixture()
         jobs = {1: (row, job)}
