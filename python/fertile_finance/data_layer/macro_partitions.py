@@ -11,9 +11,9 @@ import sqlite3
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from ..core.macro_event import check_event, lane, nanos, row_digest
+from ..core.macro_event import FutureFiscalPeriod, check_event, lane, nanos, row_digest
 from .history_storage import digest
-from .macro_seed import MAX_LINE, MIB, audit_seed, document
+from .macro_seed import MAX_LINE, MAX_LOCATIONS, MIB, SeedError, audit_seed, document
 
 RAW_LIMIT = 8 * MIB
 ROW_LIMIT = 16_384
@@ -23,11 +23,12 @@ SCHEMA = pa.schema(
         ("available_ns", pa.int64()),
         ("row_sha256", pa.binary(32)),
         ("frame", pa.binary()),
+        ("quarantined", pa.bool_()),
     ]
 )
 
 
-def _space(folder: Path, budget: int):
+def check_space(folder: Path, budget: int):
     usage = shutil.disk_usage(folder)
     if (
         sum(p.stat().st_size for p in folder.iterdir() if p.is_file()) > budget
@@ -40,7 +41,7 @@ def _space(folder: Path, budget: int):
 @contextmanager
 def projection(folder: Path, budget: int, previous: Path | None = None):
     path = folder / "projection.sqlite"
-    _space(folder, budget)
+    check_space(folder, budget)
     path.touch(mode=0o600, exist_ok=False)
     if previous is not None:
         size = previous.stat().st_size
@@ -59,9 +60,10 @@ def projection(folder: Path, budget: int, previous: Path | None = None):
                 frame BLOB NOT NULL, UNIQUE(series,measure,period,lane,available));
             CREATE INDEX IF NOT EXISTS by_time ON events(available,series,measure,period,lane);
             CREATE INDEX IF NOT EXISTS by_release ON events(release_id,available);
+            CREATE UNIQUE INDEX IF NOT EXISTS by_news ON events(series,available) WHERE lane='news';
             """)
         yield db
-    _space(folder, budget)
+    check_space(folder, budget)
     with path.open("rb") as stream:
         os.fsync(stream.fileno())
 
@@ -73,9 +75,13 @@ def _index(
     batch: int,
     recorded: int,
     allow_body: bool,
+    excluded: bool,
 ) -> tuple[bytes, int]:
     if "body" in event["details"] and not allow_body:
         raise ValueError("no grant for news bodies")
+    checksum = bytes.fromhex(row_digest(event))
+    if excluded:
+        return checksum, 0
     key = (
         event["series"],
         event["measure"],
@@ -83,10 +89,9 @@ def _index(
         lane(event),
         nanos(event["available_ns"]),
     )
-    checksum = bytes.fromhex(row_digest(event))
     added = db.execute(
         """INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?,?)
-           ON CONFLICT(series,measure,period,lane,available) DO NOTHING""",
+           ON CONFLICT DO NOTHING""",
         (*key, recorded, event["release_id"], batch, checksum, raw),
     ).rowcount
     if not added:
@@ -124,10 +129,11 @@ def stage(
             if not pending:
                 return
             authorize()
-            _space(folder, budget)
+            check_space(folder, budget)
             path = folder / "partition.tmp"
             table = pa.Table.from_arrays(
-                [[item[index] for item in pending] for index in range(3)], schema=SCHEMA
+                [[item[index] for item in pending] for index in range(len(SCHEMA))],
+                schema=SCHEMA,
             )
             pq.write_table(
                 table,
@@ -158,19 +164,27 @@ def stage(
             size = 0
             db.commit()
 
-        def consume(row: dict, raw: bytes):
+        def consume(row: dict, raw: bytes, excluded: bool):
             nonlocal size, added, news_body
             news_body |= "body" in row["details"]
             if size + len(raw) > RAW_LIMIT or len(pending) >= ROW_LIMIT:
                 write()
-            checksum, novel = _index(db, row, raw, sequence, recorded, allow_body)
+            checksum, novel = _index(
+                db, row, raw, sequence, recorded, allow_body, excluded
+            )
             added += novel
-            pending.append((nanos(row["available_ns"]), checksum, raw))
+            pending.append((nanos(row["available_ns"]), checksum, raw, excluded))
             size += len(raw)
 
         report = audit_seed(
-            archive, source=source, archive_sha256=archive_sha256, consume=consume
+            archive,
+            source=source,
+            archive_sha256=archive_sha256,
+            consume=consume,
+            authorize=authorize,
         )
+        if not report["eligible"]:
+            raise SeedError("no_eligible_events")
         write()
     return {
         "stream": report["streams"][source],
@@ -194,11 +208,13 @@ def rebuild(
     with projection(folder, budget) as db:
         for batch in batches:
             checksum = hashlib.sha256()
-            rows = added = size = 0
+            rows = added = size = quarantined = 0
+            locations = []
             recorded = nanos(batch["recorded_ns"])
             for part in batch["parts"]:
-                _space(folder, budget)
+                check_space(folder, budget)
                 fetch(part, path)
+                check_space(folder, budget)
                 if (
                     digest(path) != part["sha256"]
                     or path.stat().st_size != part["bytes"]
@@ -214,15 +230,30 @@ def rebuild(
                     for chunk in parquet.iter_batches(
                         batch_size=512, use_threads=False
                     ):
-                        for ts, stored, raw in zip(
+                        for ts, stored, raw, excluded in zip(
                             *[a.to_pylist() for a in chunk.columns], strict=True
                         ):
                             if len(raw) > MAX_LINE or not raw.endswith(b"\n"):
                                 raise ValueError("invalid macro frame")
                             event = document(raw)
-                            check_event(event)
+                            try:
+                                check_event(event)
+                                invalid = False
+                            except FutureFiscalPeriod:
+                                invalid = True
+                            if invalid is not excluded:
+                                raise ValueError("macro quarantine mismatch")
+                            quarantined += invalid
+                            if invalid and len(locations) < MAX_LOCATIONS:
+                                locations.append(rows + 1)
                             actual, new = _index(
-                                db, event, raw, batch["sequence"], recorded, allow_body
+                                db,
+                                event,
+                                raw,
+                                batch["sequence"],
+                                recorded,
+                                allow_body,
+                                excluded,
                             )
                             if (
                                 ts != nanos(event["available_ns"])
@@ -241,6 +272,10 @@ def rebuild(
                 rows != spec["rows"]
                 or size != spec["bytes"]
                 or added != batch["added"]
+                or quarantined != spec["quarantined"]
+                or rows - quarantined != spec["eligible"]
+                or locations != spec["future_fiscal_period_lines"]
+                or (len(locations) < quarantined) != spec["locations_truncated"]
                 or checksum.hexdigest() != spec["sha256"]
             ):
                 raise ValueError("restored stream differs from approved stream")
@@ -276,6 +311,15 @@ def query(
             AND f.batch<=:sequence"""
             + (" AND f.recorded<=:cutoff" if visibility == "recorded" else "")
             + ")"
+        )
+        # News is keyed by its stable event ID (=series). A later correction
+        # or withdrawal supersedes the old version even if the period changed.
+        filters.append(
+            """(e.lane!='news' OR NOT EXISTS(SELECT 1 FROM events AS n
+            WHERE n.lane='news' AND n.series=e.series AND n.available>e.available
+            AND n.available<=:cutoff AND n.batch<=:sequence"""
+            + (" AND n.recorded<=:cutoff" if visibility == "recorded" else "")
+            + "))"
         )
     for key, value in (
         ("series", series),

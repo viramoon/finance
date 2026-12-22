@@ -13,7 +13,6 @@ from time import time_ns
 
 from ..core.macro_event import SOURCE, nanos
 from ..core.research_plan import check_digest, digest, encode
-from . import macro_partitions as partitions
 from .history_storage import (
     HISTORY_RIGHTS,
     bind_volume,
@@ -73,6 +72,30 @@ def _series(data: dict, name: str) -> dict:
     return selected
 
 
+def _counts(*batches: dict) -> dict:
+    return {
+        "rows": sum(item["added"] for item in batches),
+        "transport_rows": sum(item["stream"]["rows"] for item in batches),
+        "eligible": sum(item["stream"]["eligible"] for item in batches),
+        "quarantined": sum(item["stream"]["quarantined"] for item in batches),
+    }
+
+
+def _intent(item: dict) -> dict:
+    # Either authenticated record must suffice to reconstruct a damaged stage.
+    return {
+        key: item[key]
+        for key in (
+            "checkpoint",
+            "parent",
+            "sequence",
+            "recorded_ns",
+            "source_version",
+            "archive_sha256",
+        )
+    }
+
+
 class MacroArchive:
     def __init__(self, config: Path, data_root: Path | None = None):
         self.config = config
@@ -95,6 +118,28 @@ class MacroArchive:
             )
         self.cache = cache
         self.settings = data
+
+    def authorize(self, expires: int) -> None:
+        if time_ns() >= expires or file_version(self.config.lstat()) != self.version:
+            raise ValueError("expired or changed macro permission")
+
+    def source(self, name: str) -> str:
+        grant = _series(self.settings["series"], name)
+        self.authorize(nanos(grant["expires_ns"]))
+        return grant["source"]
+
+    def audit(
+        self, name: str, archive: Path, *, archive_sha256: str | None = None
+    ) -> dict:
+        """Resolve an approved alias without opening the cache or either replica."""
+        grant = _series(self.settings["series"], name)
+        expires = nanos(grant["expires_ns"])
+        return audit_seed(
+            archive,
+            source=grant["source"],
+            archive_sha256=archive_sha256,
+            authorize=lambda: self.authorize(expires),
+        )
 
     def _open(self, source: str):
         return _Archive(self, _series(self.settings["series"], source))
@@ -144,6 +189,10 @@ class _Archive:
     """One license and source. Recheck authority throughout long operations."""
 
     def __init__(self, config: MacroArchive, grant: dict):
+        # The transport-only audit can run on a standard-library installation.
+        from . import macro_partitions
+
+        self.partitions = macro_partitions
         self.config = config
         self.expires = nanos(grant["expires_ns"])
         self.authorize()
@@ -166,11 +215,7 @@ class _Archive:
             self.stores = tuple(bind_volume(db, volume) for volume in stores)
 
     def authorize(self):
-        if (
-            time_ns() >= self.expires
-            or file_version(self.config.config.lstat()) != self.config.version
-        ):
-            raise ValueError("expired or changed macro permission")
+        self.config.authorize(self.expires)
 
     @contextmanager
     def lock(self, *, reader: bool = False):
@@ -266,37 +311,116 @@ class _Archive:
         # A second publisher with an obsolete local head must not fork a slot.
         return digest(encode([self.identity, item["sequence"]])) + ".json"
 
+    def proposal(self) -> dict:
+        """Recover the original signed commitment, never a new recording time."""
+        directory(self.pending)
+        try:
+            marker = self.marker(self.pending / "stage.json", "macro-stage.v1")
+        except (OSError, ValueError):
+            marker = None
+        try:
+            raw = private(self.pending / "batch.json")
+            # Authenticate independently of the marker before choosing a fallback.
+            item = self.decode(raw, "macro-batch.v1")
+        except (OSError, ValueError):
+            if marker is None:
+                raise ValueError("isolate unauthenticated pending history") from None
+            return _intent(marker)
+        if item["news_body"] and not self.allow_body:
+            raise ValueError("news body permission required")
+        intent = _intent({**item, "checkpoint": digest(raw)})
+        if marker is not None and _intent(marker) != intent:
+            raise ValueError("conflicting pending history")
+        return intent
+
+    def check_files(self, folder: Path, proposal: dict) -> tuple[dict, dict, bytes]:
+        marker = self.marker(folder / "stage.json", "macro-stage.v1")
+        raw = private(folder / "batch.json")
+        item = self.batch(marker["checkpoint"], raw)
+        if _intent(marker) != _intent(item) or _intent(item) != proposal:
+            raise ValueError("staged manifest mismatch")
+        names = {"batch.json", "stage.json", "projection.sqlite"}
+        extra = 0
+        path = folder / "projection.sqlite"
+        if path.exists() or path.is_symlink():
+            if file_digest(external(path)) != marker["projection"]:
+                raise ValueError("damaged staged macro index")
+        else:
+            # Crash after renaming the projection, before switching the head.
+            extra = self.index(marker).stat().st_size
+        for part in item["parts"]:
+            self.authorize()
+            name = check_digest(part["sha256"]) + ".parquet"
+            names.add(name)
+            path = external(folder / name)
+            if (
+                path.lstat().st_size != part["bytes"]
+                or file_digest(path) != part["sha256"]
+            ):
+                raise ValueError("damaged staged object")
+        if any(p.name not in names for p in folder.iterdir()):
+            raise ValueError("unexpected staged object")
+        self.partitions.check_space(folder, self.budget - extra)
+        return marker, item, raw
+
+    def same_stream(self, item: dict, archive: Path, archive_sha256: str | None):
+        # The authenticated digest already binds all indexed values. Verify the
+        # transport without building a second in-memory uniqueness index.
+        report = audit_seed(
+            archive,
+            source=self.source,
+            archive_sha256=archive_sha256,
+            authorize=self.authorize,
+            consume=lambda row, raw, excluded: None,
+        )
+        if (
+            report["edition"] != item["edition"]
+            or report["streams"][self.source] != item["stream"]
+        ):
+            raise ValueError("finish the pending batch first")
+
     def stage(self, archive: Path, archive_sha256: str | None) -> dict:
         with self.lock(), TemporaryDirectory(dir=self.root) as temp:
-            if self.pending.exists():
-                marker = self.marker(self.pending / "stage.json", "macro-stage.v1")
-                batch = self.batch(
-                    marker["checkpoint"], private(self.pending / "batch.json")
-                )
-                # ZIP timestamps and other sources can change on re-export.
-                # A retry binds this source's exact stream and edition instead.
-                report = audit_seed(
-                    archive, source=self.source, archive_sha256=archive_sha256
-                )
-                checked = report["streams"][self.source]
-                self.authorize()
-                if (
-                    batch["source_version"] != self.version
-                    or batch["edition"] != report["edition"]
-                    or any(checked[k] != value for k, value in batch["stream"].items())
-                ):
-                    raise ValueError("finish the pending batch first")
-                return {"status": "staged", "rows": batch["added"], "changed": False}
             head = self.active()
+            active = head["checkpoint"] if head else None
             prior = self.chain(head["checkpoint"], self.local) if head else []
-            recorded = time_ns()
+            previous = self.index(head) if head else None
+            proposal = self.proposal() if self.pending.exists() else None
+            if proposal is not None:
+                if proposal["source_version"] != self.version:
+                    raise ValueError("stale staged macro source")
+                if head and active == proposal["checkpoint"]:
+                    # The pointer switched and only local cleanup remains.
+                    self.same_stream(prior[-1], archive, archive_sha256)
+                    return {"status": "unchanged", "rows": 0, "changed": False}
+                if (
+                    proposal["parent"] != active
+                    or proposal["sequence"] != len(prior) + 1
+                ):
+                    raise ValueError("stale staged macro parent")
+                try:
+                    _, checked, _ = self.check_files(self.pending, proposal)
+                except (OSError, ValueError):
+                    self.authorize()
+                else:
+                    self.same_stream(checked, archive, archive_sha256)
+                    return {
+                        "status": "staged",
+                        **_counts(checked),
+                        "changed": False,
+                        "repaired": False,
+                    }
+                recorded = nanos(proposal["recorded_ns"])
+            else:
+                recorded = time_ns()
             if prior and nanos(prior[-1]["recorded_ns"]) > recorded:
                 raise ValueError("macro recording clock regressed")
+
             folder = Path(temp)
-            batch = partitions.stage(
+            batch = self.partitions.stage(
                 folder,
                 self.budget,
-                self.index(head) if head else None,
+                previous,
                 source=self.source,
                 archive=archive,
                 archive_sha256=archive_sha256,
@@ -306,41 +430,72 @@ class _Archive:
                 allow_body=self.allow_body,
             )
             self.authorize()
-            if not batch["added"]:
-                return {"status": "unchanged", "rows": 0, "changed": False}
+            if not batch["added"] and not proposal:
+                return {"status": "unchanged", **_counts(batch), "changed": False}
+            # A re-export may only change the ZIP envelope. Rebuild every part
+            # locally, then require an exact match to the original signed batch.
+            if proposal:
+                batch["archive_sha256"] = proposal["archive_sha256"]
             raw = self.sign(
                 "macro-batch.v1",
                 {
                     **batch,
-                    "parent": head["checkpoint"] if head else None,
+                    "parent": active,
                     "sequence": len(prior) + 1,
                     "source_version": self.version,
                     "recorded_ns": str(recorded),
                 },
             )
+            item = self.batch(digest(raw), raw)
+            if proposal and _intent(item) != proposal:
+                raise ValueError("finish the pending batch first")
+            marker = {
+                **_intent(item),
+                "projection": file_digest(folder / "projection.sqlite"),
+            }
             _commit(folder / "batch.json", raw)
-            _commit(
-                folder / "stage.json",
-                self.sign(
-                    "macro-stage.v1",
-                    {
-                        "checkpoint": digest(raw),
-                        "projection": file_digest(folder / "projection.sqlite"),
-                    },
-                ),
-            )
+            _commit(folder / "stage.json", self.sign("macro-stage.v1", marker))
+            self.check_files(folder, _intent(item))
             self.authorize()
-            folder.rename(self.pending)
+            if proposal:
+                # Each replacement has the same commitment. Retain at least
+                # one authenticated intent across any interruption.
+                names = {p.name for p in folder.iterdir()}
+                if any(p.name not in names for p in self.pending.iterdir()):
+                    raise ValueError("unexpected staged object")
+                for name in sorted(names - {"stage.json"}) + ["stage.json"]:
+                    self.authorize()
+                    (folder / name).replace(self.pending / name)
+                flush(self.pending)
+                self.check_files(self.pending, proposal)
+            else:
+                folder.rename(self.pending)
             flush(self.root)
-            return {"status": "staged", "rows": batch["added"], "changed": True}
+            return {
+                "status": "staged",
+                **_counts(batch),
+                "changed": not proposal,
+                "repaired": proposal is not None,
+            }
 
     def promote(self, folder: Path, item: dict, previous: dict | None):
         self.authorize()
         path = folder / "projection.sqlite"
         target = self.root / (item["checkpoint"] + ".sqlite")
         if path.exists():
-            path.replace(target)
-            flush(self.root)
+            if previous and previous["checkpoint"] == item["checkpoint"]:
+                try:
+                    self.index(previous)
+                except (OSError, ValueError):
+                    pass
+                else:
+                    # A healthy active index must survive interrupted rebuilds
+                    # even when SQLite chooses a different valid page layout.
+                    item = previous
+                    path.unlink()
+            if path.exists():
+                path.replace(target)
+                flush(self.root)
         self.index(item)
         self.authorize()
         _commit(
@@ -366,64 +521,66 @@ class _Archive:
             if store.checksum(name) != expected:
                 raise ValueError("macro archive read-back failed")
 
+    def cleanup(self):
+        with TemporaryDirectory(dir=self.root) as finished:
+            self.pending.rename(Path(finished) / "committed")
+            flush(self.root)
+
     def publish(self) -> dict:
         with self.lock():
             head = self.active()
             if not self.pending.exists():
                 return self.verified(head, None)
-            directory(self.pending)
-            marker = self.marker(self.pending / "stage.json", "macro-stage.v1")
-            checkpoint = marker["checkpoint"]
-            path = self.pending / "batch.json"
-            raw = private(path)
-            item = self.batch(checkpoint, raw)
+            proposal = self.proposal()
+            checkpoint = proposal["checkpoint"]
             active = head["checkpoint"] if head else None
+            if active == checkpoint:
+                # The old process may have crashed just after committing.
+                result = self.verified(head, None)
+                self.cleanup()
+                return result
             if (
-                active not in {item["parent"], checkpoint}
-                or item["source_version"] != self.version
+                proposal["parent"] != active
+                or proposal["source_version"] != self.version
             ):
                 raise ValueError("stale staged macro batch")
-            staged = self.pending / "projection.sqlite"
-            if staged.exists():
-                if file_digest(staged) != marker["projection"]:
-                    raise ValueError("damaged staged macro index")
-            else:
-                self.index(marker)  # Crash after renaming the projection.
+            path = self.pending / "batch.json"
+            marker, item, raw = self.check_files(self.pending, proposal)
+            # The slot alone proves neither the local predecessor nor the
+            # presence of its data and permissions on both replicas.
+            if head:
+                self.verified(head, None)
+                parent = self.batch(head["checkpoint"], self.local(head["checkpoint"]))
+                if parent["sequence"] + 1 != item["sequence"] or nanos(
+                    parent["recorded_ns"]
+                ) > nanos(item["recorded_ns"]):
+                    raise ValueError("broken staged macro predecessor")
+            elif item["sequence"] != 1:
+                raise ValueError("missing staged macro predecessor")
             slot = self.slot(item)
             for store in self.stores:
                 self.authorize()
                 if store.exists(slot) and store.checksum(slot) != checkpoint:
                     raise ValueError("conflicting macro publication")
-                if (
-                    item["parent"] is not None
-                    and store.checksum(self.slot({"sequence": item["sequence"] - 1}))
-                    != item["parent"]
-                ):
-                    raise ValueError("missing macro predecessor")
             for part in item["parts"]:
-                name = check_digest(part["sha256"]) + ".parquet"
+                name = part["sha256"] + ".parquet"
                 self.send(name, self.pending / name, part["sha256"])
-            # Both payloads, then both manifests, then the two sequence receipts.
             self.send(checkpoint + ".json", path, checkpoint)
             self.send(slot, path, checkpoint)
             _commit(self.root / (checkpoint + ".json"), raw)
+            # Revalidate dependencies at the commit boundary as uploads can be long.
+            self.check_replicas(self.chain(checkpoint, self.local))
             self.promote(self.pending, marker, head)
-            with TemporaryDirectory(dir=self.root) as finished:
-                self.pending.rename(Path(finished) / "committed")
-                flush(self.root)
+            self.cleanup()
             return {
                 "status": "published",
                 "checkpoint": checkpoint,
                 "replicas": 2,
-                "rows": item["added"],
-                "changed": active != checkpoint,
+                **_counts(item),
+                "changed": True,
             }
 
-    def verified(self, head: dict | None, target: str | None) -> dict:
-        if not head:
-            raise ValueError("no published macro checkpoint")
-        self.index(head)
-        chain = self.chain(head["checkpoint"], self.local, target)
+    def check_replicas(self, chain: list[dict]):
         for batch in chain:
             key = batch["checkpoint"]
             checks = [(key + ".json", key), (self.slot(batch), key)]
@@ -436,11 +593,18 @@ class _Archive:
                     if store.checksum(name) != expected:
                         raise ValueError("macro replica verification failed")
         self.authorize()
+
+    def verified(self, head: dict | None, target: str | None) -> dict:
+        if not head:
+            raise ValueError("no published macro checkpoint")
+        self.index(head)
+        chain = self.chain(head["checkpoint"], self.local, target)
+        self.check_replicas(chain)
         return {
             "status": "verified",
             "checkpoint": chain[-1]["checkpoint"],
             "replicas": 2,
-            "rows": sum(b["added"] for b in chain),
+            **_counts(*chain),
             "changed": False,
         }
 
@@ -461,10 +625,10 @@ class _Archive:
 
     def restore(self, checkpoint: str) -> dict:
         with self.lock(), TemporaryDirectory(dir=self.root) as temp:
-            if self.pending.exists():
-                raise ValueError("finish the staged publication before restoring")
             folder = Path(temp)
             head = self.active()
+            if self.pending.exists() and (not head or checkpoint != head["checkpoint"]):
+                raise ValueError("repair the current head before resuming publication")
 
             def manifest(key: str) -> bytes:
                 path = folder / "record"
@@ -480,7 +644,7 @@ class _Archive:
                 self.fetch(
                     key + ".parquet",
                     key,
-                    min(partitions.PART_LIMIT, item["bytes"]),
+                    min(self.partitions.PART_LIMIT, item["bytes"]),
                     path,
                 )
 
@@ -489,7 +653,7 @@ class _Archive:
                 batch["checkpoint"] == head["checkpoint"] for batch in batches
             ):
                 raise ValueError("refusing macro history rollback or fork")
-            partitions.rebuild(folder, self.budget, batches, part, self.allow_body)
+            self.partitions.rebuild(folder, self.budget, batches, part, self.allow_body)
             self.promote(
                 folder,
                 {
@@ -501,7 +665,7 @@ class _Archive:
             return {
                 "status": "restored",
                 "checkpoint": checkpoint,
-                "rows": sum(batch["added"] for batch in batches),
+                **_counts(*batches),
             }
 
     def read(self, target: str | None, **options) -> Iterator[dict]:
@@ -510,7 +674,7 @@ class _Archive:
             if not head:
                 raise ValueError("no published macro checkpoint")
             chain = self.chain(head["checkpoint"], self.local, target)
-            for row, recorded, seq, checksum in partitions.query(
+            for row, recorded, seq, checksum in self.partitions.query(
                 self.index(head), len(chain), **options
             ):
                 self.authorize()

@@ -13,7 +13,7 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 from fertile_finance.core.research_plan import encode
 from fertile_finance.data_layer.macro_seed import SeedError, audit_seed
 
-from test_macro_events import T, event, forecast
+from test_macro_events import T, event, filing, forecast, news
 
 
 def utc(ts):
@@ -190,3 +190,47 @@ class Seed(TestCase):
             audit_seed(
                 seed(self.path, [event(), event(release_id="report-2", value="9")])
             )
+
+    def test_invalid_filing_identity_and_dates_reject_whole_stream(self):
+        for change in (
+            {"filed": "not-a-date"},
+            {"filed": "2029-02-29"},
+            {"cik": " "},
+            {"cik": "0"},
+            {"cik": "abc"},
+            {"form": " "},
+            {"tag": " "},
+            {"taxonomy": " "},
+            {"period_start": "2030-01-01"},
+            {"accepted_at": "2030-01-01T00:00:00.000000001Z"},
+        ):
+            with (
+                self.subTest(change=change),
+                self.assertRaisesRegex(SeedError, "invalid_event") as error,
+            ):
+                audit_seed(seed(self.path, [event(), filing(**change)]))
+            self.assertEqual((error.exception.member, error.exception.line), (1, 2))
+
+    def test_future_period_keeps_all_source_checks_and_bounded_locations(self):
+        rows = [filing(), filing(period_end="2030-01-02"), filing(filed="2029-12-30")]
+        with patch("fertile_finance.data_layer.macro_seed.MAX_LOCATIONS", 1):
+            report = audit_seed(seed(self.path, rows))
+        self.assertEqual(report["status"], "checked_with_quarantine")
+        self.assertEqual(
+            (report["rows"], report["eligible"], report["quarantined"]), (3, 1, 2)
+        )
+        spec = report["streams"]["example"]
+        self.assertEqual((spec["errors"], spec["future_fiscal_period_lines"]), (2, [2]))
+        self.assertTrue(spec["locations_truncated"])
+        self.assertEqual(spec["counts"], {"first_seen": 3})
+        self.assertEqual(spec["evidence"], {"accepted": 3})
+
+        def damage(manifest, files):
+            manifest["streams"]["example"]["sha256"] = "a" * 64
+
+        with self.assertRaisesRegex(SeedError, "stream_mismatch"):
+            audit_seed(seed(self.path, rows, edit=damage))
+
+    def test_news_cannot_fork_by_changing_target_period(self):
+        with self.assertRaisesRegex(SeedError, "ambiguous_vintage"):
+            audit_seed(seed(self.path, [news(), news(period="2030-03")]))

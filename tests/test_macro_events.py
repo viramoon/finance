@@ -271,3 +271,180 @@ class Surprise(TestCase):
         for opts in ({"cost_bps": "-1"}, {"window_ns": "0"}, {"visibility": "latest"}):
             with self.assertRaises(ValueError):
                 evaluate([a, b], **opts)
+
+    def test_pre_release_visibility_precedes_selection_and_interruptions(self):
+        original = annotate(forecast(T - 3))
+        first = annotate(event())
+        expected = evaluate([original, first], visibility="recorded")
+        for row, public in (
+            (forecast(T - 1) | {"value": "0.25"}, "1.75"),
+            (event("omitted", T - 1, None), None),
+            (event("schedule_moved", T - 1, None), None),
+            (event("first", T - 2, "4"), "2.50"),
+        ):
+            for arrival in (T, T + 1):
+                rows = [first, annotate(row, arrival), original]
+                with self.subTest(kind=row["kind"], arrival=arrival):
+                    if row["kind"] != "first" or arrival > T:
+                        self.assertEqual(
+                            evaluate(rows, visibility="recorded"), expected
+                        )
+                    else:
+                        self.assertEqual(
+                            evaluate(rows, visibility="recorded")["surprise"], public
+                        )
+                    self.assertEqual(evaluate(rows).get("surprise"), public)
+            on_time = [first, original, annotate(row, T - 1)]
+            self.assertEqual(
+                evaluate(on_time, visibility="recorded").get("surprise"), public
+            )
+        delayed = [original, annotate(forecast(), T), annotate(event(), T + 1)]
+        self.assertEqual(
+            evaluate(delayed, visibility="recorded")["evidence"], expected["evidence"]
+        )
+        for order in (True, False):
+            group = [
+                first,
+                annotate(forecast()),
+                annotate(event("omitted", T - 1, None)),
+            ]
+            self.assertEqual(
+                evaluate(group if order else reversed(group))["status"], "pending"
+            )
+
+    def test_only_verified_print_and_consistent_timestamp_evidence(self):
+        for category in (
+            "forecast_snapshot",
+            "nowcast",
+            "survey",
+            "retrospective",
+            "unknown",
+            "news",
+        ):
+            with self.subTest(category=category), self.assertRaises(ValueError):
+                evaluate(
+                    [
+                        annotate(forecast()),
+                        annotate(event(details={"category": category})),
+                    ]
+                )
+        for row in (
+            event(evidence="captured"),
+            event(details={"accepted_at": "2030-01-01T00:00:00Z"}),
+            event(details={"formed_ns": str(T - 3)}),
+            event(details={"published_ns": str(T + 1)}),
+            event(details={"published_ns": str(T - 1)}),
+            forecast(details={"captured_ns": str(T + 2)}),
+            forecast(details={"published_ns": str(T)}),
+            forecast(details={"scheduled_ns": str(T - 3)}),
+            event(details={"body": "unlicensed"}),
+        ):
+            with self.subTest(row=row), self.assertRaises(ValueError):
+                check_event(row)
+        self.assertEqual(
+            evaluate(
+                [
+                    annotate(forecast(details={"captured_ns": str(T - 1)})),
+                    annotate(
+                        event(details={"category": "macro", "published_ns": str(T)})
+                    ),
+                ]
+            )["status"],
+            "evaluated",
+        )
+
+    def test_exact_difference_preserves_maximum_precision_and_carry(self):
+        value = "9" * 40 + "." + "9" * 40
+        difference = "1" + "9" * 40 + "." + "9" * 39 + "8"
+        # Generate the 35-digit print and use integer cents as a separate oracle.
+        digits = "".join(str(i % 10) for i in range(1, 36))
+        units, cents = divmod(int(digits) * 100 - 150, 100)
+        for a, b, want in (
+            ("1.50", digits, f"{units}.{cents:02d}"),
+            ("-" + value, value, difference),
+            (value, "-" + value, "-" + difference),
+        ):
+            with localcontext() as context:
+                context.prec = 2
+                result = evaluate(
+                    [annotate(forecast() | {"value": a}), annotate(event(value=b))]
+                )
+                self.assertEqual(result["surprise"], want)
+                self.assertEqual(result["return_net"], "0.099")
+        for too_long in ("9" * 41, "0." + "9" * 41):
+            with self.assertRaises(ValueError):
+                check_event(event(value=too_long))
+
+    def test_eps_requires_meaningful_basis_and_identical_identity(self):
+        fields = {
+            "issuer": "example",
+            "fiscal_period": "2030-02",
+            "currency": "USD",
+            "split_basis": "original",
+            "eps_basis": "basic",
+            "cik": "123",
+        }
+
+        def match(a, b):
+            return evaluate(
+                [
+                    annotate(forecast(measure="eps", details=a)),
+                    annotate(
+                        event(measure="eps", details=b | {"category": "earnings"})
+                    ),
+                ]
+            )["status"]
+
+        self.assertEqual(match(fields, fields | {"cik": "0000123"}), "evaluated")
+        for key in (*fields, "basis", "issuer_id", "lei"):
+            blank = fields | {key: "   "}
+            with self.subTest(key=key):
+                self.assertEqual(match(blank, blank), "pending")
+        for delta in (
+            {"cik": "124"},
+            {"currency": "usd"},
+            {"issuer_id": "other"},
+            {"period_start": "2029-12-01"},
+        ):
+            self.assertEqual(match(fields, fields | delta), "pending")
+        inverted = fields | {"period_start": "2030-01-01", "period_end": "2029-12-31"}
+        self.assertEqual(match(inverted, inverted), "pending")
+
+
+def filing(**metadata):
+    return event(
+        "first_seen",
+        T,
+        evidence="accepted",
+        details={
+            "accepted_at": "2030-01-01T00:00:00Z",
+            "cik": "123",
+            "form": "test",
+            "filed": "2030-01-02",
+            "period_start": "2029-10-01",
+            "period_end": "2029-12-31",
+            "tag": "profit",
+            "taxonomy": "example",
+            **metadata,
+        },
+    )
+
+
+def news(kind="news", ts=T - 2, *, version="1", extra=None, **dimensions):
+    return event(
+        kind,
+        ts,
+        None,
+        details={
+            "category": "news",
+            "event_id": "policy",
+            "published_ns": str(ts),
+            "captured_ns": str(ts + 1),
+            "source_tz": "UTC",
+            "source_ref": "example",
+            "symbols": "*",
+            "revision": version,
+            **(extra or {}),
+        },
+        **dimensions,
+    )

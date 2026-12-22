@@ -11,10 +11,12 @@ from pathlib import Path
 import stat
 import struct
 from typing import BinaryIO
-from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
+import zlib
 
 from ..core.macro_event import (
     EVIDENCE,
+    FutureFiscalPeriod,
     KINDS,
     SECOND,
     SOURCE,
@@ -34,6 +36,8 @@ MAX_STREAM = 2048 * MIB
 MAX_ROWS = 3_000_000
 MAX_LINE = 64 * 1024
 MAX_MEMBERS = 128
+MAX_LOCATIONS = 4096
+ZIP_ERRORS = (BadZipFile, zlib.error, EOFError, struct.error)
 REPLAY = "checks/macro-replay.json"
 SIDECARS = {"manifest.json", "sources.csv", REPLAY, "README.md"}
 META = {
@@ -244,58 +248,81 @@ def _manifest(archive: ZipFile, count: int) -> tuple[dict, dict]:
     return data, replay
 
 
+def _lines(archive: ZipFile, name: str, ordinal: int):
+    line = 1
+    try:
+        with archive.open(name) as stream:
+            while raw := stream.readline(MAX_LINE + 1):
+                yield raw
+                line += 1
+    except ZIP_ERRORS:
+        raise SeedError("compressed_stream", ordinal, line) from None
+
+
 def _scan(
     archive: ZipFile,
     spec: dict,
     ordinal: int,
-    consume: Callable[[dict, bytes], None] | None,
+    consume: Callable[[dict, bytes, bool], None] | None,
+    authorize: Callable[[], None] | None,
 ) -> dict:
     kinds, proof = Counter(), Counter()
     std = hashlib.sha256()
     first, last, prior = 2**63, -1, -1
-    rows = size = descending = duplicates = 0
+    rows = size = descending = duplicates = quarantined = 0
+    locations: list[int] = []
     identities: dict[bytes, str] = {}
     releases: set[bytes] = set()
-    with archive.open(spec["path"]) as stream:
-        while raw := stream.readline(MAX_LINE + 1):
-            rows += 1
-            size += len(raw)
-            if len(raw) > MAX_LINE or not raw.endswith(b"\n") or rows > spec["rows"]:
-                raise SeedError("row_size", ordinal, rows)
-            std.update(raw)
-            try:
-                row = document(raw)
-                check_event(row)
-                if row["source"] != spec["source"]:
-                    raise ValueError("wrong source")
-                # Validate unicode scalar values before storing raw bytes.
-                if b"\\u" in raw:
-                    json.dumps(row, ensure_ascii=False).encode("utf-8")
-            except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
-                raise SeedError("invalid_event", ordinal, rows) from None
-            ts = nanos(row["available_ns"])
-            first, last = min(first, ts), max(last, ts)
-            descending += ts < prior
-            prior = ts
-            kinds[row["kind"]] += 1
-            proof[row["evidence"]] += 1
-            if consume is not None:
-                # Import checks collisions against every earlier batch on disk.
-                consume(row, raw)
-            else:
-                # Dry run keeps only bounded digests, never the input rows.
-                releases.add(hashlib.sha256(row["release_id"].encode()).digest())
-                key = hashlib.sha256(
-                    encode(
-                        [row["series"], row["measure"], row["period"], lane(row), ts]
-                    )
-                ).digest()
-                identity = row_digest(row)
-                if key in identities:
-                    if identities[key] != identity:
-                        raise SeedError("ambiguous_vintage", ordinal, rows)
-                    duplicates += 1
-                identities[key] = identity
+    for raw in _lines(archive, spec["path"], ordinal):
+        if authorize is not None and rows % 4096 == 0:
+            authorize()
+        rows += 1
+        size += len(raw)
+        if len(raw) > MAX_LINE or not raw.endswith(b"\n") or rows > spec["rows"]:
+            raise SeedError("row_size", ordinal, rows)
+        std.update(raw)
+        excluded = False
+        try:
+            row = document(raw)
+            if row["source"] != spec["source"]:
+                raise ValueError("wrong source")
+            # Validate unicode scalar values before storing raw bytes.
+            if b"\\u" in raw:
+                json.dumps(row, ensure_ascii=False).encode("utf-8")
+            check_event(row)
+        except FutureFiscalPeriod:
+            # Retain the immutable source bytes and count the transport row,
+            # but never publish this observation in the research index.
+            quarantined += 1
+            excluded = True
+            if len(locations) < MAX_LOCATIONS:
+                locations.append(rows)
+        except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
+            raise SeedError("invalid_event", ordinal, rows) from None
+        ts = nanos(row["available_ns"])
+        first, last = min(first, ts), max(last, ts)
+        descending += ts < prior
+        prior = ts
+        kinds[row["kind"]] += 1
+        proof[row["evidence"]] += 1
+        if consume is not None:
+            # Import checks collisions against every earlier batch on disk.
+            consume(row, raw, excluded)
+        else:
+            # Dry run keeps only bounded digests, never the input rows.
+            releases.add(hashlib.sha256(row["release_id"].encode()).digest())
+            if excluded:
+                continue
+            dims = [row["series"], row["measure"], row["period"], lane(row), ts]
+            if lane(row) == "news":
+                dims = [row["series"], "news", ts]
+            key = hashlib.sha256(encode(dims)).digest()
+            identity = row_digest(row)
+            if key in identities:
+                if identities[key] != identity:
+                    raise SeedError("ambiguous_vintage", ordinal, rows)
+                duplicates += 1
+            identities[key] = identity
     if (
         std.hexdigest() != spec["sha256"]
         or rows != spec["rows"]
@@ -306,7 +333,15 @@ def _scan(
         or dict(proof) != spec["evidence"]
     ):
         raise SeedError("stream_mismatch", ordinal)
-    report = {**spec, "descending": descending, "errors": 0}
+    report = {
+        **spec,
+        "descending": descending,
+        "errors": quarantined,
+        "quarantined": quarantined,
+        "eligible": rows - quarantined,
+        "future_fiscal_period_lines": locations,
+        "locations_truncated": len(locations) < quarantined,
+    }
     if consume is None:
         report.update(releases=len(releases), duplicates=duplicates)
     return report
@@ -317,11 +352,14 @@ def audit_seed(
     *,
     source: str | None = None,
     archive_sha256: str | None = None,
-    consume: Callable[[dict, bytes], None] | None = None,
+    consume: Callable[[dict, bytes, bool], None] | None = None,
+    authorize: Callable[[], None] | None = None,
 ) -> dict:
     """Inspect all streams or a single authorized source. Details stay private."""
     if consume is not None and not source:
         raise ValueError("imports require a single approved source")
+    if authorize is not None:
+        authorize()
     fd = os.open(external(path), os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     with os.fdopen(fd, "rb") as stream:
         before = os.fstat(stream.fileno())
@@ -332,30 +370,42 @@ def audit_seed(
             or before.st_mode & 0o077
         ):
             raise SeedError("private_archive_required")
-        count = _directory(stream, before.st_size)
+        try:
+            count = _directory(stream, before.st_size)
+        except struct.error:
+            raise SeedError("archive_directory") from None
         stream.seek(0)
         actual = hashlib.file_digest(stream, "sha256").hexdigest()
         if archive_sha256 is not None and actual != check_digest(archive_sha256):
             raise SeedError("transport_checksum")
         stream.seek(0)
-        with ZipFile(stream) as archive:
-            metadata, replay = _manifest(archive, count)
-            if source is not None and source not in metadata["streams"]:
-                raise SeedError("source_not_found")
-            results = {
-                key: _scan(archive, spec, i, consume)
-                for i, (key, spec) in enumerate(metadata["streams"].items(), 1)
-                if source is None or key == source
-            }
+        try:
+            with ZipFile(stream) as archive:
+                metadata, replay = _manifest(archive, count)
+                if source is not None and source not in metadata["streams"]:
+                    raise SeedError("source_not_found")
+                results = {
+                    key: _scan(archive, spec, i, consume, authorize)
+                    for i, (key, spec) in enumerate(metadata["streams"].items(), 1)
+                    if source is None or key == source
+                }
+        except ZIP_ERRORS:
+            raise SeedError("compressed_metadata") from None
+        if authorize is not None:
+            authorize()
         if file_version(before) != file_version(os.fstat(stream.fileno())) or (
             file_version(before) != file_version(path.lstat())
         ):
             raise SeedError("changed_archive")
+    count = sum(item["quarantined"] for item in results.values())
     return {
         "schema": "macro-audit.v1",
+        "status": "checked_with_quarantine" if count else "checked",
         "archive_sha256": actual,
         "edition": metadata["edition"],
         "rows": sum(item["rows"] for item in results.values()),
+        "eligible": sum(item["eligible"] for item in results.values()),
+        "quarantined": count,
         "streams": results,
         "replay_totals": replay,
     }

@@ -2,11 +2,17 @@
 
 from collections.abc import Iterable
 from decimal import Decimal, localcontext
+import re
 
 from ..core.macro_event import (
+    CIK,
     GAPS,
+    REPORT_CATEGORIES,
+    VALUE_DIGITS,
     check_event,
+    day,
     decimal_value,
+    lane,
     nanos,
     visible_time,
 )
@@ -20,18 +26,50 @@ def _pending(reason: str) -> dict:
 
 def _same_basis(forecast: dict, report: dict) -> bool:
     a, b = forecast["details"], report["details"]
-    if forecast["unit"] != report["unit"] or a.get("basis") != b.get("basis"):
+    if (
+        forecast["unit"] != report["unit"]
+        or a.get("basis") != b.get("basis")
+        or ("basis" in a and not a["basis"].strip())
+        or a.get("currency") != b.get("currency")
+    ):
         return False
+    keys = ("issuer", "fiscal_period", "currency", "split_basis", "eps_basis")
     if (
         "eps" in report["measure"].lower()
         or b.get("category") == "earnings"
-        or "issuer" in a
-        or "issuer" in b
-    ):
-        keys = ("issuer", "fiscal_period", "currency", "split_basis", "eps_basis")
-        return all(a.get(k) and a[k] == b.get(k) for k in keys) and (
-            a["fiscal_period"] == report["period"]
+        or any(
+            k in a or k in b
+            for k in (
+                "issuer",
+                "issuer_id",
+                "cik",
+                "eps_basis",
+                "split_basis",
+                "fiscal_period",
+            )
         )
+    ):
+        if (
+            not all(a.get(k, "").strip() and a[k] == b.get(k) for k in keys)
+            or not re.fullmatch("[A-Z]{3}", a["currency"])
+            or a["fiscal_period"] != report["period"]
+        ):
+            return False
+        if "cik" in a or "cik" in b:
+            if not all(
+                CIK.fullmatch(d.get("cik", "")) and int(d["cik"]) for d in (a, b)
+            ) or int(a["cik"]) != int(b["cik"]):
+                return False
+        for key in ("issuer_id", "lei", "isin", "period_start", "period_end"):
+            if key in a or key in b:
+                if not a.get(key, "").strip() or a[key] != b.get(key):
+                    return False
+        if "period_start" in a or "period_end" in a:
+            try:
+                if day(a["period_start"]) > day(a["period_end"]):
+                    return False
+            except (KeyError, ValueError):
+                return False
     return True
 
 
@@ -39,43 +77,59 @@ def _pair(events: Iterable[dict], cutoff: int, visibility: str):
     """Freeze the first verified report. Later restatements cannot replace it."""
     rows: dict[tuple[int, str], dict] = {}
     identity = None
+    breaks = GAPS | {"schedule_moved", "resumed"}
+    relevant = breaks | {"forecast", "first"}
     for n, event in enumerate(events, 1):
         if n > MAX_MARKS:
             raise ValueError("project a smaller observation history")
         check_event(event, annotated=True)
-        if visible_time(event, visibility) > cutoff:
+        kind = event["kind"]
+        if (
+            visible_time(event, visibility) > cutoff
+            or lane(event) == "news"
+            or kind not in relevant
+        ):
             continue
         current = tuple(event[k] for k in ("source", "series", "measure", "period"))
         if identity is not None and current != identity:
             raise ValueError("expected one source, series, measure and target period")
         identity = current
-        key = (nanos(event["available_ns"]), event["kind"])
+        key = (nanos(event["available_ns"]), kind)
         if rows.setdefault(key, event) != event:
             raise ValueError("ambiguous event vintage")
 
-    forecast = None
-    for (available, kind), event in sorted(rows.items()):
-        if kind in GAPS or kind in {"schedule_moved", "resumed"}:
-            forecast = None
-        elif kind == "forecast":
-            forecast = (
-                event
-                if (
-                    event["value"] is not None
-                    and nanos(event["details"]["scheduled_ns"]) > available
-                )
-                else None
-            )
-        elif kind == "first" and event["evidence"] == "published":
-            if (
-                forecast is None
-                or visible_time(forecast, visibility) >= available
-                or event["value"] is None
-                or not _same_basis(forecast, event)
-            ):
-                return None, event
-            return forecast, event
-    return None, None
+    # Freeze the comparison at the public release, even when the report itself
+    # is recorded late. A late backfill cannot become a pre-release snapshot
+    # or retroactively end its validity in recorded mode.
+    reports = [
+        (when, row)
+        for (when, kind), row in rows.items()
+        if kind == "first"
+        and row["evidence"] == "published"
+        and row["details"].get("category") in REPORT_CATEGORIES
+    ]
+    if not reports:
+        return None, None
+    released, report = min(
+        reports, key=lambda item: (visible_time(item[1], visibility), item[0])
+    )
+    eligible = [
+        (when, kind in breaks, row)
+        for (when, kind), row in rows.items()
+        if kind != "first" and visible_time(row, visibility) < released
+    ]
+    if not eligible or report["value"] is None:
+        return None, report
+    # Prefer a gap on a tied nanosecond; archive order is never a tie-break.
+    when, broken, forecast = max(eligible, key=lambda item: (item[0], item[1]))
+    if (
+        broken
+        or forecast["value"] is None
+        or nanos(forecast["details"]["scheduled_ns"]) <= when
+        or not _same_basis(forecast, report)
+    ):
+        return None, report
+    return forecast, report
 
 
 def evaluate_surprise(
@@ -104,7 +158,9 @@ def evaluate_surprise(
     if forecast is None:
         return _pending("missing_comparable_snapshot")
     try:
-        with localcontext(EXACT_RESEARCH_CONTEXT):
+        with localcontext(EXACT_RESEARCH_CONTEXT) as context:
+            # 40 integer + 40 fractional digits and a possible carry.
+            context.prec = 2 * VALUE_DIGITS + 1
             surprise = decimal_value(report["value"]) - decimal_value(forecast["value"])
     except ValueError:
         return _pending("non_point_value")

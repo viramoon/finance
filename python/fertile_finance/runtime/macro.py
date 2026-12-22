@@ -13,6 +13,7 @@ from zipfile import BadZipFile
 
 from ..core.research_plan import digest, encode
 from ..data_layer.history_storage import external, flush, private
+from ..data_layer.macro_archive import MacroArchive
 from ..data_layer.macro_seed import SeedError, audit_seed, document
 from ..domain.macro_events import evaluate_surprise
 
@@ -38,17 +39,19 @@ def output(path: Path):
 
 
 def run(args) -> dict:
-    if args.command == "audit-seed":
-        result = audit_seed(
+    if args.config is None:
+        if args.command != "audit-seed" or args.data_root is not None:
+            raise ValueError("only standalone audits may omit the configuration")
+        return audit_seed(
             args.archive, source=args.series, archive_sha256=args.archive_sha256
         )
-        return {**result, "status": "checked"}
-    if args.config is None or args.series is None:
-        raise ValueError("supply --config and --series before the operation")
-    # Audits and --help work without the archive node's PyArrow installation.
-    from ..data_layer.macro_archive import MacroArchive
-
+    if args.series is None:
+        raise ValueError("configured commands require a series")
     archive = MacroArchive(args.config, args.data_root)
+    if args.command == "audit-seed":
+        return archive.audit(
+            args.series, args.archive, archive_sha256=args.archive_sha256
+        )
     if args.command == "import-seed":
         return archive.import_seed(
             args.series, args.archive, archive_sha256=args.archive_sha256
@@ -97,7 +100,7 @@ def run(args) -> dict:
             "checkpoint": args.checkpoint,
             "marks_sha256": digest(tape),
             "selector": {
-                "source": args.series,
+                "source": archive.source(args.series),
                 "series": args.event_series,
                 "measure": args.measure,
                 "period": args.period,
@@ -109,12 +112,12 @@ def run(args) -> dict:
 def parser():
     root = _Parser(prog="finance-macro", description=__doc__, allow_abbrev=False)
     root.add_argument(
-        "--config", type=Path, help="private macro-config.v1 (except audit-seed)"
+        "--config", type=Path, help="private macro-config.v1 (optional for audit-seed)"
     )
     root.add_argument(
         "--series",
         "--source",
-        help="approved alias or exact source; required except audit-seed",
+        help="use an alias or source with --config. Standalone audits accept an exact source or all if omitted",
     )
     root.add_argument(
         "--data-root", type=Path, help="must match the configured private cache"
@@ -202,7 +205,17 @@ def main() -> int:
         return 1
     public = {
         key: result[key]
-        for key in ("status", "reason", "rows", "replicas", "changed")
+        for key in (
+            "status",
+            "reason",
+            "rows",
+            "transport_rows",
+            "eligible",
+            "quarantined",
+            "replicas",
+            "changed",
+            "repaired",
+        )
         if key in result
     }
     if "streams" in result:
