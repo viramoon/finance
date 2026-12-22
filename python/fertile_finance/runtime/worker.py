@@ -30,7 +30,7 @@ SCHEMA_READY = REPO / "sql/backtest-queue-ready.sql"
 DEFAULT_LEASE_SECONDS = 15
 CANCELLED_ERROR = "job_cancelled"
 _EXECUTION_ARTIFACT = re.compile(
-    r"(?:lease-([1-9][0-9]{0,18})\.lock|run-([1-9][0-9]{0,18})-([0-2])-.+)"
+    r"(?:lease-([1-9][0-9]{0,18})\.(?:lock|publishing)|run-([1-9][0-9]{0,18})-([0-2])-.+)"
 )
 
 
@@ -62,8 +62,21 @@ def clock_ms():
     return time.time_ns() // 1_000_000
 
 
-def guard_path(directory, job_id):
-    return directory / f"lease-{job_id}.lock"
+def guard_path(directory: Path, job_id: int) -> Path:
+    # Claim, recovery and publication resolve this name under the queue write
+    # lock. A crash on either side of COMMIT can leave the same locked inode
+    # in the publishing phase. Never create a second guard in that case.
+    path = directory / f"lease-{job_id}.lock"
+    publishing = path.with_suffix(".publishing")
+    try:
+        publishing.lstat()
+    except FileNotFoundError:
+        return path
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return publishing
+    raise FileExistsError("conflicting backtest execution guards")
 
 
 def open_guard(path, *, create=False):
@@ -89,8 +102,8 @@ def recovery_candidates(db, directory):
             (now, CANCELLED_ERROR),
         )
     }
-    # A worker can die between the terminal commit and filesystem cleanup.
-    # Discover candidates from the files without scanning terminal history.
+    # A worker can die before removing the publishing guard. Find it, older
+    # scratch files and unleased cancellations without scanning terminal history.
     artifact_jobs = {}
     with os.scandir(directory) as entries:
         for entry in entries:
@@ -193,6 +206,11 @@ class Claim:
     guard: BinaryIO
 
 
+def check_guard(claim, path):
+    if not os.path.samestat(path.lstat(), os.fstat(claim.guard.fileno())):
+        raise OSError("backtest execution guard replaced")
+
+
 def claim(db, directory, lease_seconds, *, stop_requested=None):
     if (
         db.execute("SELECT 1 FROM jobs WHERE status='queued' LIMIT 1").fetchone()
@@ -209,13 +227,16 @@ def claim(db, directory, lease_seconds, *, stop_requested=None):
                 db.execute("SELECT id FROM jobs WHERE status='queued' ORDER BY id")
             ) as queued:
                 for (job_id,) in queued:
-                    guard = open_guard(guard_path(directory, job_id), create=True)
+                    path = guard_path(directory, job_id)
+                    guard = open_guard(path, create=True)
                     try:
                         fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError:
                         # A child surviving rollback can still hold this lock.
                         guard.close()
                         continue
+                    if path.suffix == ".publishing":
+                        path.rename(path.with_suffix(".lock"))
                     break
                 else:
                     return None
@@ -339,8 +360,12 @@ def cancelled(db, claim):
 def finish(db, claim, status, summary=None, error=None, *, review=None, scratch=None):
     if claim.guard.closed:
         return False
+    path = None
     with db:
-        db.execute("BEGIN IMMEDIATE")
+        # In rollback-journal mode a reader can block an IMMEDIATE transaction
+        # at COMMIT. Acquire that lock up front, before deleting any files.
+        # In WAL mode readers keep their old snapshot and cannot block COMMIT.
+        db.execute("BEGIN EXCLUSIVE")
         update = db.execute(
             """UPDATE jobs SET status=?,summary=?,error=? WHERE id=? AND status='running'
                AND attempt=? AND EXISTS (
@@ -352,13 +377,20 @@ def finish(db, claim, status, summary=None, error=None, *, review=None, scratch=
         if update.rowcount and status == "succeeded" and review is not None:
             write_review(db, claim.job_id, review)
         if update.rowcount or was_cancelled:
-            db.execute("DELETE FROM job_leases WHERE job_id=?", (claim.job_id,))
-    # COMMIT itself can be busy even when all writes ran successfully.
-    # Keep the locked inode discoverable until both commit and cleanup finish.
-    if scratch is not None:
-        scratch.cleanup()
-    if update.rowcount or was_cancelled:
-        Path(claim.guard.name).unlink(missing_ok=True)
+            released = db.execute(
+                "DELETE FROM job_leases WHERE job_id=?", (claim.job_id,)
+            )
+            if released.rowcount:
+                path = guard_path(Path(claim.guard.name).parent, claim.job_id)
+                check_guard(claim, path)
+        if scratch is not None:
+            scratch.cleanup()
+        # Remove the active lease name atomically, retaining the same flock.
+        # If COMMIT fails, recovery must still find a surviving child's guard.
+        publishing = path.rename(path.with_suffix(".publishing")) if path else None
+    if publishing is not None:
+        check_guard(claim, publishing)
+        publishing.unlink()
     outcome = (
         status if update.rowcount else ("cancelled" if was_cancelled else "lease_lost")
     )
@@ -682,7 +714,15 @@ def run_worker(
                         db = stack.enter_context(
                             closing(open_queue(directory, timeout=0.025))
                         )
-                    reap(db, jobs, stop=isolated and stopping)
+                    # A short conflict may clear in time for a due heartbeat.
+                    # Keep polling engines first, even on isolated shutdown.
+                    publication_busy = None
+                    try:
+                        reap(db, jobs, stop=isolated and stopping)
+                    except sqlite3.OperationalError as exc:
+                        if not queue_busy(exc):
+                            raise
+                        publication_busy = exc
                     if time.monotonic() >= next_heartbeat:
                         if jobs:
                             lost = renew(
@@ -690,6 +730,10 @@ def run_worker(
                             )
                             for job_id in lost:
                                 row, job = jobs[job_id]
+                                if isinstance(job, _Pending):
+                                    # No running process. Retry only finish(),
+                                    # which fences late cancellation and loss.
+                                    continue
                                 kill_job(job.process)
                                 # finish checks the attempt and lease again and
                                 # releases a cancelled lease in the same transaction.
@@ -702,6 +746,8 @@ def run_worker(
                                     ),
                                 )
                         next_heartbeat = time.monotonic() + heartbeat_interval
+                    if publication_busy is not None:
+                        raise publication_busy
                     if not stopping and time.monotonic() >= next_recovery:
                         recover(db, directory)
                         if not next_recovery:

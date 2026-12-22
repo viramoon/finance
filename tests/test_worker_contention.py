@@ -85,7 +85,296 @@ class QueueContentionTests(unittest.TestCase):
     def assert_clean(self):
         self.assertEqual(self.db.execute("SELECT * FROM job_leases").fetchall(), [])
         self.assertEqual(list(self.directory.glob("lease-*.lock")), [])
+        self.assertEqual(list(self.directory.glob("lease-*.publishing")), [])
         self.assertEqual(list(self.directory.glob("run-*")), [])
+
+    def check_publication(self, status, error=None):
+        row, job = self.fixture(running=status == "timed_out")
+        jobs = {1: (row, job)}
+        before = ("running", None, 1)
+        if error == worker.CANCELLED_ERROR:
+            with self.other:
+                self.other.execute(
+                    "UPDATE jobs SET status='failed',error='job_cancelled'"
+                )
+            # The API commits cancellation first. The lease stays until cleanup.
+            before = ("failed", error, 1)
+        elif error == "invalid_result":
+            job.result.write_text("{}")
+        elif status == "timed_out":
+            job.deadline = 0
+        self.other.execute("PRAGMA busy_timeout=0")
+        snapshot = (
+            "SELECT status,error,job_id FROM jobs LEFT JOIN job_leases ON id=job_id"
+        )
+        cleanup = job.scratch.cleanup
+
+        def observe():
+            self.assert_held(row, job)
+            try:
+                current = self.other.execute(snapshot).fetchone()
+            except sqlite3.OperationalError as exc:
+                self.assertEqual(exc.sqlite_errorcode, sqlite3.SQLITE_BUSY)
+            else:
+                self.assertEqual(current, before)
+            cleanup()
+
+        with patch.object(job.scratch, "cleanup", side_effect=observe) as clean:
+            worker.reap(self.db, jobs)
+            clean.assert_called_once()
+        self.assertEqual(self.other.execute(snapshot).fetchone(), (status, error, None))
+        self.assertEqual(self.rows(), [(status, 1, error)])
+        self.assertEqual(jobs, {})
+        self.assert_clean()
+
+    def test_success_visible_only_after_cleanup(self):
+        self.check_publication("succeeded")
+
+    def test_failure_visible_only_after_cleanup(self):
+        self.check_publication("failed", "invalid_result")
+
+    def test_timeout_visible_only_after_cleanup(self):
+        self.check_publication("timed_out", "job_timeout")
+
+    def test_cancelled_lease_released_only_after_cleanup(self):
+        self.check_publication("failed", worker.CANCELLED_ERROR)
+
+    def test_wal_observer_sees_previous_snapshot_during_cleanup(self):
+        self.assertEqual(
+            self.db.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",)
+        )
+        self.check_publication("succeeded")
+
+    def test_cleanup_failure_rolls_back_review_and_leaves_renewable_attempt(self):
+        row, job = self.fixture()
+        jobs = {1: (row, job)}
+        with self.other:
+            self.other.execute("UPDATE job_leases SET expires_at_ms=0")
+        with patch.object(worker, "job_result", wraps=worker.job_result) as result:
+            with (
+                patch.object(job.scratch, "cleanup", side_effect=PermissionError),
+                self.assertRaises(PermissionError),
+            ):
+                worker.reap(self.db, jobs)
+            self.assertFalse(self.db.in_transaction)
+            self.assert_held(row, job)
+            self.assertIsNone(
+                self.other.execute("SELECT * FROM backtest_reviews").fetchone()
+            )
+            worker.recover(self.other, self.directory)
+            self.assertEqual(self.rows(), [("running", 1, None)])
+            self.assertEqual(worker.renew(self.db, [row], 1), [])
+            worker.reap(self.db, jobs)
+            result.assert_called_once()
+        self.assertEqual(self.rows(), [("succeeded", 1, None)])
+        self.assert_clean()
+
+    def test_commit_error_keeps_inherited_guard_discoverable_for_recovery(self):
+        row, job = self.fixture()
+        with self.other:
+            self.other.execute("UPDATE job_leases SET expires_at_ms=0")
+
+        def deny_commit(action, statement, *_):
+            if action == sqlite3.SQLITE_TRANSACTION and statement == "COMMIT":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import signal; signal.pause()"],
+            pass_fds=(row.guard.fileno(),),
+            start_new_session=True,
+        )
+        self.addCleanup(worker.kill_job, child)
+        original = os.fstat(row.guard.fileno())
+        try:
+            self.db.set_authorizer(deny_commit)
+            try:
+                with self.assertRaises(sqlite3.DatabaseError) as ctx:
+                    worker.reap(self.db, {1: (row, job)})
+                self.assertEqual(ctx.exception.sqlite_errorcode, sqlite3.SQLITE_AUTH)
+            finally:
+                self.db.set_authorizer(None)
+            row.guard.close()
+            self.assertFalse(self.db.in_transaction)
+            self.assertFalse(job.result.parent.exists())
+            self.assertTrue(
+                os.path.samestat(original, worker.guard_path(self.directory, 1).stat())
+            )
+            self.assertIsNone(
+                self.other.execute("SELECT * FROM backtest_reviews").fetchone()
+            )
+            worker.recover(self.other, self.directory)
+            self.assertEqual(self.rows(), [("running", 1, None)])
+            self.assertIsNone(worker.claim(self.other, self.directory, 1))
+            self.assertIsNone(child.poll())
+        finally:
+            worker.kill_job(child)
+        worker.recover(self.other, self.directory)
+        self.assertEqual(self.rows(), [("queued", 1, None)])
+        self.assert_clean()
+
+    def interrupt_publication(self, boundary):
+        # An abrupt exit skips rollback and TemporaryDirectory finalizers.
+        child = """
+import os
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+from fertile_finance.runtime import worker
+
+directory = Path(sys.argv[1])
+db = worker.open_queue(directory)
+row = worker.claim(db, directory, 60)
+assert row is not None
+scratch = TemporaryDirectory(dir=directory, prefix=f'run-1-{row.attempt}-')
+def interrupt(sql):
+    if sql == 'COMMIT':
+        os._exit(23)
+def unlink(path):
+    if path.name == 'lease-1.publishing':
+        os._exit(24)
+    raise AssertionError(path)
+if sys.argv[2] == 'before':
+    db.set_trace_callback(interrupt)
+with patch.object(Path, 'unlink', unlink):
+    worker.finish(db, row, 'succeeded', summary='{}', scratch=scratch)
+"""
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", child, str(self.directory), boundary],
+            timeout=5,
+        )
+        self.assertEqual(proc.returncode, 23 if boundary == "before" else 24)
+        self.assertEqual(list(self.directory.glob("run-*")), [])
+        self.assertEqual(list(self.directory.glob("lease-*.lock")), [])
+        self.assertTrue((self.directory / "lease-1.publishing").is_file())
+
+    def test_process_exit_after_commit_retains_result_and_recovers_guard(self):
+        self.interrupt_publication("after")
+        self.assertEqual(self.rows(), [("succeeded", 1, None)])
+        worker.recover(self.other, self.directory)
+        self.assertEqual(self.rows(), [("succeeded", 1, None)])
+        self.assertEqual(
+            self.db.execute("SELECT summary FROM jobs").fetchone(), ("{}",)
+        )
+        self.assert_clean()
+
+    def test_process_exit_between_cleanup_and_commit_recovers_only_once(self):
+        for attempt in (1, 2):
+            self.interrupt_publication("before")
+            worker.recover(self.other, self.directory)
+            self.assertEqual(self.rows(), [("running", attempt, None)])
+            self.assertIsNone(worker.claim(self.other, self.directory, 1))
+            with self.other:
+                self.other.execute("UPDATE job_leases SET expires_at_ms=0")
+            worker.recover(self.other, self.directory)
+            self.assert_clean()
+            if attempt == 1:
+                self.assertEqual(self.rows(), [("queued", 1, None)])
+        self.assertEqual(self.rows(), [("failed", 2, "worker_lost_twice")])
+        self.assertIsNone(self.db.execute("SELECT summary FROM jobs").fetchone()[0])
+
+    def test_claim_reuses_publishing_guard_only_after_unlock(self):
+        path = self.directory / "lease-1.publishing"
+        with worker.open_guard(path, create=True) as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            original = os.fstat(held.fileno())
+            self.assertIsNone(worker.claim(self.db, self.directory, 1))
+            self.assertEqual(self.rows(), [("queued", 0, None)])
+            self.assertEqual(list(self.directory.glob("lease-*.lock")), [])
+        row = worker.claim(self.db, self.directory, 1)
+        assert row is not None
+        with row.guard:
+            self.assertTrue(os.path.samestat(original, os.fstat(row.guard.fileno())))
+            self.assertTrue((self.directory / "lease-1.lock").is_file())
+            self.assertTrue(
+                worker.finish(self.db, row, "failed", error="engine_failed")
+            )
+        self.assert_clean()
+
+    def test_conflicting_or_replaced_guard_cannot_publish_or_remove_another_lock(self):
+        row, job = self.fixture()
+        original = Path(row.guard.name)
+        moved = original.rename(original.with_suffix(".publishing"))
+        with worker.open_guard(original, create=True) as other:
+            fcntl.flock(other, fcntl.LOCK_EX)
+            jobs = {1: (row, job)}
+            with self.assertRaises(FileExistsError):
+                worker.reap(self.db, jobs)
+            moved.unlink()
+            with self.assertRaisesRegex(OSError, "guard replaced"):
+                worker.reap(self.db, jobs)
+            self.assertTrue(os.path.samestat(os.fstat(other.fileno()), original.stat()))
+            self.assertEqual(self.rows(), [("running", 1, None)])
+            self.assertTrue(job.result.is_file())
+
+    def test_repeated_cancelled_finish_cannot_remove_a_replacement_guard(self):
+        row, job = self.fixture()
+        with self.other:
+            self.other.execute("UPDATE jobs SET status='failed',error='job_cancelled'")
+        self.assertFalse(worker.finish(self.db, row, "succeeded", scratch=job.scratch))
+        self.assert_clean()
+        path = worker.guard_path(self.directory, 1)
+        with worker.open_guard(path, create=True) as other:
+            fcntl.flock(other, fcntl.LOCK_EX)
+            self.assertFalse(worker.finish(self.db, row, "succeeded"))
+            self.assertTrue(os.path.samestat(os.fstat(other.fileno()), path.stat()))
+            self.assertEqual(self.rows(), [("failed", 1, worker.CANCELLED_ERROR)])
+
+    def test_due_heartbeat_survives_busy_publication_and_late_cancellation(self):
+        row, job = self.fixture()
+        handlers = {}
+        tick = 0
+        finish = worker.finish
+
+        def contend(*args, **kwargs):
+            # Each competing transaction ends before this tick's heartbeat.
+            with self.other:
+                if tick == 1:
+                    self.other.execute("BEGIN")
+                    self.other.execute("SELECT * FROM jobs").fetchall()
+                elif tick == 2:
+                    self.other.execute("BEGIN IMMEDIATE")
+                return finish(*args, **kwargs)
+
+        def advance(_):
+            nonlocal tick
+            tick += 1
+            self.assertLessEqual(tick, 4)
+            clock.return_value = tick
+            if tick == 1:
+                handlers[signal.SIGTERM]()
+                with self.other:
+                    self.other.execute("UPDATE job_leases SET expires_at_ms=0")
+            elif tick == 2:
+                self.assert_held(row, job)
+                expires = self.other.execute(
+                    "SELECT expires_at_ms FROM job_leases"
+                ).fetchone()
+                self.assertGreater(expires[0], 0)
+                with self.other:
+                    self.other.execute(
+                        "UPDATE jobs SET status='failed',error='job_cancelled'"
+                    )
+            elif tick == 3:
+                self.assert_held(row, job)
+
+        with (
+            patch.object(worker.signal, "signal", side_effect=handlers.__setitem__),
+            patch.object(worker, "open_queue", return_value=self.other_connection()),
+            patch.object(worker, "claim", return_value=row),
+            patch.object(worker, "launch", return_value=job) as launch,
+            patch.object(worker, "job_result", wraps=worker.job_result) as result,
+            patch.object(worker, "finish", side_effect=contend),
+            patch.object(worker.time, "monotonic", return_value=0) as clock,
+            patch.object(worker.time, "sleep", side_effect=advance),
+        ):
+            worker.run_worker(self.root, 1, 30, 128, lease_seconds=1)
+        launch.assert_called_once()
+        result.assert_called_once()
+        self.assertEqual(self.rows(), [("failed", 1, worker.CANCELLED_ERROR)])
+        self.assertIsNone(self.db.execute("SELECT * FROM backtest_reviews").fetchone())
+        self.assert_clean()
 
     def test_busy_commit_rolls_back_review_and_keeps_the_original_result(self):
         row, job = self.fixture()
