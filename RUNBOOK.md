@@ -83,6 +83,8 @@ worker 发布成功、失败或超时前会清理当次运行目录。持续出�
 
 作业到达终态、租约已删除且 worker 已停机时，指标子进程仍可能持有 `publishing-<id>.lock`。尤其在引擎异常退出后，先核对该作业的执行进程。配套总仓工具检测到持锁者会拒绝恢复。等待原进程退出，由新版 worker 的恢复流程核对并清理过渡文件后再停机检查。若提交后文件打开或删除失败，保留现场并修复目录权限或文件描述符限制，再重启新版 worker。已提交的结果仍有效，无须重派作业或手动删锁。
 
+[清理历史作业](docs/backtest-jobs.md#清理历史作业)前先暂停新提交，让新版 worker 恢复、对账并排空。确认没有排队或运行中的作业、租约、执行子进程、遗留运行目录和执行锁文件，停止 API 和所有相关 worker 后复核，再备份并清理过期终态记录。若仍有残留，保留记录和原件排查，禁止手工删锁。提前删除作业记录会让恢复流程无法识别对应的过渡锁。
+
 ```sh
 cargo test --locked --offline -p finance-api --test bundle_jobs --test jobs --test decision_read --test factor_read --test read_contract --test read_stream
 PYTHONPATH=python "$FINANCE_PYTHON" -m unittest discover -s tests -p 'test_worker_*.py' -v

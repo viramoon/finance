@@ -140,9 +140,17 @@ worker 在打开和升级队列之前先取得 `worker.lock` 共享锁，持有�
 
 启动时自动创建 `job_leases`，已有请求和终态记录继续使用原格式。队列升级时剩余的旧版 `running` 作业按中断恢复。租约过期且锁释放后，首次中断重排一次，第二次中断转 `failed`，错误为 `worker_lost_twice`。使用 GET 详情核对 `status`、`attempt`、`summary`、`error`。长期处于 `running` 时先核对 worker 与其引擎子进程的存活、进度及终止状态，保留数据库和锁文件以便自动恢复。
 
-如需清理历史记录，先停止 API 和 worker，确认没有 queued、running 的作业，用 sqlite3 的 .backup 备份至受保护路径。按已确认的保留截止日期在事务中仅删除终态的旧记录，运行 PRAGMA integrity_check 后再启服务。被删除记录的幂等键将释放，不应清理仍在客户端重试窗口内的作业。
-
 在隔离环境复验崩溃恢复，先 cargo build --locked -p finance-api，设置 FINANCE_API_BIN 为构建出的二进制绝对路径，运行 python3 scripts/test-job-recovery.py。该脚本对临时数据根和独立端口发真实 curl，验证去重、SIGKILL 后子进程回收、一轮重入、终态摘要以及真实超时。FINANCE_DRILL_PORT 可固定演练端口，运行前须确保未被服务占用。
+
+### 清理历史作业
+
+恢复流程依靠 `jobs` 中的作业 ID 识别待清理的执行文件。即使作业已到终态且租约已释放，也可能留有 `publishing-<id>.lock`。过早删除作业记录会让该文件失去归属，妨碍后续回退。
+
+1. 暂停新提交，保留作业记录，让新版 worker 完成恢复、对账并排空队列。
+2. 确认 `jobs` 中没有 `queued` 或 `running` 作业，`job_leases` 为空，引擎和指标子进程均已退出。检查 `finance-state/backtests/`，确认没有遗留的 `run-*` 目录、`lease-*.lock` 或 `publishing-*.lock`。
+3. 停止 API 和共用该队列的所有 worker，再次核对第 2 步。任一检查未通过时暂停清理，保留作业记录和文件原件排查。修复后用新版 worker 重新恢复并复核，禁止手工删锁。
+4. 用 sqlite3 的 `.backup` 将队列数据库备份到受保护路径。备份成功后，按已确认的保留截止日期，在事务中仅删除已超出客户端重试窗口的旧终态记录。删除记录会释放对应的幂等键。
+5. 确认 `PRAGMA integrity_check` 返回 `ok` 后再启动服务，恢复接单。
 
 ## 隔离运行官方历史作业
 
