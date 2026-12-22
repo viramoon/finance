@@ -84,6 +84,18 @@ def _counts(*batches: dict) -> dict:
     }
 
 
+def _unchanged(batch: dict) -> dict:
+    # A replay keeps the verified transport counts, without counting either
+    # kind of original admission a second time after a pointer switch.
+    return {
+        "status": "unchanged",
+        **_counts(batch),
+        "rows": 0,
+        "quarantine_added": 0,
+        "changed": False,
+    }
+
+
 def _intent(item: dict) -> dict:
     # Either authenticated record must suffice to reconstruct a damaged stage.
     return {
@@ -416,7 +428,7 @@ class _Archive:
                     # The pointer switched and only local cleanup remains.
                     self.members(self.pending, prior[-1])
                     self.same_stream(prior[-1], archive, archive_sha256)
-                    return {"status": "unchanged", "rows": 0, "changed": False}
+                    return _unchanged(prior[-1])
                 if (
                     proposal["parent"] != active
                     or proposal["sequence"] != len(prior) + 1
@@ -455,7 +467,7 @@ class _Archive:
             )
             self.authorize()
             if not (batch["added"] or batch["quarantine_added"] or proposal):
-                return {"status": "unchanged", **_counts(batch), "changed": False}
+                return _unchanged(batch)
             # A re-export may only change the ZIP envelope. Rebuild every part
             # locally, then require an exact match to the original signed batch.
             if proposal:

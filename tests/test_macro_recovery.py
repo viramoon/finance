@@ -353,3 +353,41 @@ class Recovery(TestCase):
                 ):
                     self.read_cli(target, empty=empty)
                     self.assertFalse(list(directory.iterdir()))
+
+    def test_repeat_import_counts_are_stable_across_post_commit_cleanup(self):
+        a = self.a
+        a.publish([filing()])
+        future = filing(period_end="2030-01-02")
+        for version, rows, added in (
+            ("example-v2", [filing(), future], 0),
+            (
+                "example-v3",
+                [event(series="another"), filing(period_end="2030-01-03")],
+                1,
+            ),
+        ):
+            with self.subTest(version=version):
+                a.grant["version"] = version
+                a.reset_config()
+                staged = a.stage(rows)
+                self.assertEqual(
+                    (staged["rows"], staged["quarantine_added"]), (added, 1)
+                )
+                key = self.crash("head", a.primary)
+                before = a.stage(rows)
+                self.assertEqual(a.archive.publish("demo")["checkpoint"], key)
+                after = a.stage(rows)
+                self.assertEqual(before, after)
+                self.assertEqual(
+                    before,
+                    {
+                        "status": "unchanged",
+                        "changed": False,
+                        "rows": 0,
+                        "transport_rows": 2,
+                        "eligible": 1,
+                        "quarantined": 1,
+                        "quarantine_added": 0,
+                    },
+                )
+                self.assertEqual(a.archive.verify("demo")["checkpoint"], key)

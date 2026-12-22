@@ -56,7 +56,11 @@ scripts/finance-macro --config "$CFG" --series demo publish --output "$PRIVATE/p
 scripts/finance-macro --config "$CFG" --series demo verify --output "$PRIVATE/verified.json"
 ~~~
 
-`import-seed` 仅在本机校验并暂存选定流。相同复合键、相同规范行保持首次收录时间。仅 ZIP 重新打包允许续传。歧义版本、未知字段、JSON 重复键、未获准消息正文或格式损坏拒绝整批，先核查再另行提交。选中流的全量原行字节保存在 [Parquet 分区](../python/fertile_finance/data_layer/macro_partitions.py)的 `frame` 列，`available_ns` 为 int64，`row_sha256` 为原始 13 字段的规范 JSON 摘要。布尔列 `quarantined` 逐行标明隔离。研究索引、查询和计算只含未隔离的去重事件。独立的去重表 `quarantine_receipts` 只存隔离行的规范摘要，按认证分区中的原行重建。`import-seed` 和首次 `publish` 按本批、`verify` 和 `restore` 按已核历史返回 `transport_rows, eligible, quarantined` 以及实际新增的可研究行数 `rows` 和新隔离证据数 `quarantine_added`。`rows=0, quarantine_added>0` 也会生成新检查点，重复导入不会改变既有事件的收录时间和版本。每片至多 16,384 行、原行共 8 MiB、成品 16 MiB。单个暂存或重建目录受 `max_bytes` 限制，包括索引、分区和认证清单，磁盘达到 95% 暂停。为旧索引、新索引、故障重建时的第二个暂存目录和文件系统开销预留额外空间。
+`import-seed` 仅在本机校验并暂存选定流。相同复合键、相同规范行保持首次收录时间。仅 ZIP 重新打包允许续传。歧义版本、未知字段、JSON 重复键、未获准消息正文或格式损坏拒绝整批，先核查再另行提交。选中流的全量原行字节保存在 [Parquet 分区](../python/fertile_finance/data_layer/macro_partitions.py)的 `frame` 列，`available_ns` 为 int64，`row_sha256` 为原始 13 字段的规范 JSON 摘要。布尔列 `quarantined` 逐行标明隔离。研究索引、查询和计算只含未隔离的去重事件。独立的去重表 `quarantine_receipts` 只存隔离行的规范摘要，按认证分区中的原行重建。
+
+`import-seed` 和首次 `publish` 按本批、`verify` 和 `restore` 按已核历史返回 `transport_rows, eligible, quarantined` 以及实际新增的可研究行数 `rows` 和新隔离证据数 `quarantine_added`。`rows=0, quarantine_added>0` 也会生成新检查点，重复导入不会改变既有事件的收录时间和版本。已提交的同流重导返回 `status=unchanged`。无论指针切换后暂存是否已清理，均保留本流的 `transport_rows, eligible, quarantined`，本次新增数 `rows` 和 `quarantine_added` 均为零。
+
+每片至多 16,384 行、原行共 8 MiB、成品 16 MiB。单个暂存或重建目录受 `max_bytes` 限制，包括索引、分区和认证清单，磁盘达到 95% 暂停。为旧索引、新索引、故障重建时的第二个暂存目录和文件系统开销预留额外空间。
 
 [MacroArchive](../python/fertile_finance/data_layer/macro_archive.py) 每个来源和许可在 `cache/macro-v1/<identity>/` 维护当前认证指针、清单、暂存和查询索引。在任何远端写入前，`publish` 验证暂存对象、本机索引、完整前驱链的权限和两端全部清单、回执及分区。对两个副本分别写入并读回新分区、带前驱和收录时刻的认证清单及顺序回执。提交前再次核验完整链和两端内容，然后原子切换本机指针。读回成本随历史字节数增长。保留 `published.json` 中的 `checkpoint`，用独立可信渠道交给复核端。旧检查点可查询，不能用旧检查点降级当前历史。仅具有私有密钥和许可的归档端执行该流程。远端没有全局锁，不支持多机并发发布。
 
