@@ -59,9 +59,22 @@ impl StudyEntry {
     }
 }
 
-// Compare to zero and one without rounding the 34-digit research context
-// into a narrower trading decimal, including scientific notation.
-fn bounds(value: &str) -> Option<(bool, bool)> {
+// Keep the full coefficient. The research context has 34 significant
+// digits, more than a trading decimal, and supports scientific notation.
+pub(super) struct Metric {
+    pub negative: bool,
+    // Absolute significant digits with decimal point at width. Zero is empty.
+    pub digits: String,
+    pub width: i32,
+}
+
+impl Metric {
+    pub fn within_unit(&self) -> bool {
+        self.width < 1 || (self.width == 1 && self.digits == "1")
+    }
+}
+
+pub(super) fn metric(value: &str) -> Option<Metric> {
     static NUMBER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"^-?[0-9]{1,40}(\.[0-9]{1,40})?(E[+-]?[0-9]{1,5})?$")
             .expect("constant decimal expression")
@@ -78,17 +91,32 @@ fn bounds(value: &str) -> Option<(bool, bool)> {
     let point = mantissa.find('.').unwrap_or(mantissa.len()) as i32;
     let digits = mantissa.replace('.', "");
     let Some(first) = digits.find(|c| c != '0') else {
-        return Some((false, true));
+        return Some(Metric {
+            negative: false,
+            digits: String::new(),
+            width: 0,
+        });
     };
-    let nonzero = &digits[first..];
-    let width = point + exp - first as i32;
-    let unit = width < 1 || (width == 1 && nonzero.trim_end_matches('0') == "1");
-    Some((value.starts_with('-'), unit))
+    Some(Metric {
+        negative: value.starts_with('-'),
+        digits: digits[first..].trim_end_matches('0').to_owned(),
+        width: point + exp - first as i32,
+    })
+}
+
+pub(super) fn bounds(value: &str) -> Option<(bool, bool)> {
+    metric(value).map(|n| (n.negative, n.within_unit()))
 }
 
 fn valid_summary(p: &StudyProgress, r: &Request) -> bool {
     let mut lags = std::collections::BTreeSet::new();
     let completed = p.status == "complete";
+    if p.event_gaps.is_some()
+        != (r.schema == "research.v3" && p.status == "blocked" && p.reason == "no_score")
+        || p.event_gaps.as_ref().is_some_and(|gaps| !gaps.valid(p, r))
+    {
+        return false;
+    }
     if !(p.permission == "unknown"
         || (p.permission == "generated" && r.snapshot == "synthetic")
         || (p.permission == "report_approved" && r.snapshot != "synthetic"))
@@ -99,7 +127,9 @@ fn valid_summary(p: &StudyProgress, r: &Request) -> bool {
     if completed {
         if !hash_ok(&p.report)
             || p.reason != "none"
-            || p.finding.is_none()
+            || p.finding.is_some() != (r.schema == "research.v2")
+            || p.event_finding.is_some() != (r.schema == "research.v3")
+            || p.event_finding.as_ref().is_some_and(|f| !f.valid(p, r))
             || !p.pending.is_empty()
             || p.accepted.len() != r.trials as usize
             || p.attempts <= r.trials
@@ -112,7 +142,11 @@ fn valid_summary(p: &StudyProgress, r: &Request) -> bool {
         {
             return false;
         }
-    } else if p.verdict != "unknown" || !p.report.is_empty() || p.finding.is_some() {
+    } else if p.verdict != "unknown"
+        || !p.report.is_empty()
+        || p.finding.is_some()
+        || p.event_finding.is_some()
+    {
         return false;
     }
     p.finding.as_ref().is_none_or(|f| {

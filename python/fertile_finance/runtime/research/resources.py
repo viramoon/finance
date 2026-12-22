@@ -146,6 +146,7 @@ class Sample:
     sync_ms: int | None = None
     unarchived_bytes: int | None = None
     monthly_cost: str | None = None
+    valid_until: int | None = None
 
     def __post_init__(self):
         for k, v in asdict(self).items():
@@ -167,6 +168,9 @@ class Sample:
             elif k == "monthly_cost":
                 if v is not None:
                     exact(v)
+            elif k == "valid_until":
+                if v is not None:
+                    check_int(v, low=1, high=2**40)
             elif k in {"protected", "user_active", "mounted", "authorized", "fresh"}:
                 if type(v) is not bool:
                     raise ValueError("Missing admission flag")
@@ -210,6 +214,7 @@ class Gate:
         self.good = 0
         self.bad = 0
         self.previous = -1
+        self.until: int | None = None
 
     def observe(self, s: Sample | None, now: int, *, gpu=False) -> Decision:
         if gpu:
@@ -224,6 +229,7 @@ class Gate:
         if (
             s is None
             or not 0 <= now - s.observed <= p.max_sample_age
+            or (s.valid_until is not None and now >= s.valid_until)
             or s.clock_error > p.max_clock_error
             or s.observed < self.previous
         ):
@@ -262,8 +268,12 @@ class Gate:
             reason = "accelerator"
         new = s is not None and s.observed > self.previous
         if s is not None:
-            if self.previous > 0 and s.observed - self.previous > p.max_sample_age:
+            if (
+                self.previous > 0 and s.observed - self.previous > p.max_sample_age
+            ) or (self.until is not None and s.observed > self.until):
                 self.good = 0
+            if s.observed >= self.previous:
+                self.until = s.valid_until
             self.previous = max(self.previous, s.observed)
         if reason:
             self.good = 0
@@ -363,8 +373,13 @@ class Monitor:
             recent = observations(state, limit=self.policy.healthy_samples)
             for sample in recent:
                 if 0 <= now - sample.observed <= self.policy.max_sample_age:
-                    self.gate.observe(sample, now)
-                    self.gate.observe(sample, now, gpu=True)
+                    # Reconstruct a contiguous streak at the observation times.
+                    # The current admission is always checked at wall-clock time.
+                    checked_at = (
+                        sample.observed if sample.valid_until is not None else now
+                    )
+                    self.gate.observe(sample, checked_at)
+                    self.gate.observe(sample, checked_at, gpu=True)
 
     def check(self, gpu=False) -> Decision:
         now = int(time.time())
@@ -391,6 +406,7 @@ class Monitor:
                 and sample.disk >= self.policy.min_disk
             ):
                 record(self.state, sample)
+        now = int(time.time())
         cpu = self.gate.observe(sample, now)
         accelerator = self.gate.observe(sample, now, gpu=True)
         return accelerator if gpu else cpu

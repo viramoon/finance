@@ -16,12 +16,20 @@ from ...core.research_plan import (
     encode,
     verify,
 )
-from ...core.study_request import Control, Directive, Request
+from ...core.study_request import Control, Directive
+from ...core.study_evidence import (
+    load_request,
+    experiment,
+    EvidencePlan,
+    EvidenceRequest,
+)
+from ...domain.event_trial import evaluate_events, best_event, validation_score
+from .event_inputs import generated_holdout
 from ...data_layer.research_snapshot import panel, synthetic
 from ...domain.daily_ridge import evaluate_trial, winner
-from ...domain.research_search import selection_diagnostics
+from ...domain.research_search import freeze_round, selection_diagnostics
 from . import brief
-from .events import View
+from .events import View, checked_result
 from .disclosure import exposure
 from .exchange import (
     Conflict,
@@ -121,7 +129,7 @@ def verify_final(
     m = v.manifest
     r = m.request
     if (
-        m.engine != engine()
+        m.engine != engine(r.template)
         or v.final is None
         or not v.frozen
         or v.status != "complete"
@@ -145,6 +153,7 @@ def verify_final(
                 or report["selection"] != v.freeze
                 or report["receipt"] != v.final_key
                 or report["final"] != v.final
+                or encode(report) != encode(evidence_record(m, v.results, v.final))
                 or ex.directive(r) != v.directive
             ):
                 raise Conflict("Changed verification evidence")
@@ -171,61 +180,146 @@ def _replay(
     r = m.request
     p = m.plan
 
-    def check():
+    next_poll = 0.0
+
+    def check(*, force=True):
+        nonlocal next_poll
         for purpose in ("research", "report", "holdout"):
             check_grant(ex, r, grant, purpose)
-        if ex.directive(r) != v.directive:
-            raise Conflict("Control changed during verification")
+        if force or time.monotonic() >= next_poll:
+            if ex.directive(r) != v.directive:
+                raise Conflict("Control changed during verification")
+            next_poll = time.monotonic() + 5
         if time.monotonic() >= deadline or monitor.check().action != "accept":
             raise Deferred("Resource protection active")
 
     check()
     study = account.load(m, monitor.policy)
-    frame = panel(p, study)
+    frame = None if isinstance(p, EvidencePlan) else panel(p, study)
     decisions = []
     for lag, result in sorted(v.results.items()):
         check()
-        replay = evaluate_trial(p, *frame, lag, None)
+        if isinstance(p, EvidencePlan):
+            replay = evaluate_events(
+                p, study, ex.state.require, lag, None, check=lambda: check(force=False)
+            )
+        else:
+            assert frame is not None
+            replay = evaluate_trial(p, *frame, lag, None)
         if encode(replay) != encode(result):
             raise Conflict("Candidate replay differs")
         decisions.append({"lag": lag, "result": replay})
-    selected = winner(decisions)
+    selected = (
+        best_event(decisions) if isinstance(p, EvidencePlan) else winner(decisions)
+    )
     check()
     v.reconfirm(ex)
     exposure(ex, m, v.freeze, grant)
     check()
-    if r.snapshot == "synthetic":
-        hidden = encode(synthetic(p.seed)[r.train + r.validation :])
+    if isinstance(p, EvidencePlan):
+        if not isinstance(r, EvidenceRequest):
+            raise Conflict("Invalid evidence plan")
+        if r.snapshot == "synthetic":
+            reader = ex.state
+            hidden = generated_holdout(r, p, reader)
+        else:
+            if source is None:
+                raise PermissionError("Separate final input required")
+            reader = source
+            hidden = reader.require(f"part-{p.holdout}.bin")
+        final = evaluate_events(
+            p,
+            hidden,
+            reader.require,
+            selected["lag"],
+            selected["result"]["weights"],
+            check=lambda: check(force=False),
+        )
     else:
-        if source is None:
-            raise PermissionError("Separate final input required")
-        hidden = source.require(f"part-{p.holdout}.bin", MAX_PART)
-    final = evaluate_trial(
-        p,
-        *panel(p, study, verify(hidden, p.holdout)),
-        selected["lag"],
-        selected["result"]["weights"],
-    )
+        if r.snapshot == "synthetic":
+            hidden = encode(synthetic(p.seed)[r.train + r.validation :])
+        else:
+            if source is None:
+                raise PermissionError("Separate final input required")
+            hidden = source.require(f"part-{p.holdout}.bin", MAX_PART)
+        final = evaluate_trial(
+            p,
+            *panel(p, study, verify(hidden, p.holdout)),
+            selected["lag"],
+            selected["result"]["weights"],
+        )
     if encode(final) != encode(v.final):
         raise Conflict("Final replay differs")
     check()
     v.reconfirm(ex)
-    diagnostics = selection_diagnostics(
-        r.lookbacks, {k: row["validation"]["rank_ic_1"] for k, row in v.results.items()}
+    report = evidence_record(m, v.results, final)
+    if report["selection"] != v.freeze or report["receipt"] != v.final_key:
+        raise Conflict("Reconstructed evidence changed")
+    raw = encode(report)
+    key = digest(raw)
+    ex.state.put(f"report-{key}.json", raw)
+    return key, report["verdict"]
+
+
+def evidence_record(m: Release, accepted: dict[int, dict], final: dict) -> dict:
+    """Rebuild the report from its validated candidate and holdout bodies."""
+    r, p = m.request, m.plan
+    if len(accepted) != r.trials or not set(accepted) <= set(r.lookbacks):
+        raise Conflict("Incomplete candidate evidence")
+    decisions = [
+        {"lag": lag, "result": checked_result(m, lag, item, final=False)}
+        for lag, item in sorted(accepted.items())
+    ]
+    scores = {k: validation_score(row) for k, row in accepted.items()}
+    evidence = {
+        k: digest(encode({"experiment": experiment(p, k), "result": row}))
+        for k, row in accepted.items()
+    }
+    frozen = freeze_round(
+        r.lookbacks,
+        context=m.key,
+        method=r.method,
+        seed=r.seed,
+        budget=r.trials,
+        batch_size=r.batch_size,
+        scores=scores,
+        evidence=evidence,
     )
+    if frozen.candidates:
+        raise Conflict("Not all frozen candidates were evaluated")
+    pick = best_event(decisions) if isinstance(p, EvidencePlan) else winner(decisions)
+    lag, weights = pick["lag"], pick["result"]["weights"]
+    checked_result(m, lag, final, final=True)
+    selection = digest(encode([frozen.key, lag, weights]))
+    receipt = digest(
+        encode({"experiment": experiment(p, lag, frozen=weights), "result": final})
+    )
+    diagnostics = selection_diagnostics(r.lookbacks, scores)
     out = final["out_of_sample"]
-    rank = out["rank_ic_1"]
-    # Descriptive only. Do not imply generalization from a single study.
-    verdict = (
-        "simulation"
-        if r.snapshot == "synthetic"
-        else (
-            "rejected"
-            if (rank is not None and Decimal(rank) <= 0)
-            or Decimal(out["net_return"]) <= Decimal(out["benchmark_net_return"])
-            else "inconclusive"
+    if isinstance(p, EvidencePlan):
+        # There is no cross section. A weak single-window result can refute,
+        # but never approve, a hypothesis or attest independent significance.
+        negative = (out["score"] is not None and Decimal(out["score"]) <= 0) or (
+            out["mean_net_return"] is not None and Decimal(out["mean_net_return"]) <= 0
         )
-    )
+        verdict = (
+            "simulation"
+            if r.snapshot == "synthetic"
+            else ("rejected" if negative else "inconclusive")
+        )
+    else:
+        rank = out["rank_ic_1"]
+        # Descriptive only. Do not imply generalization from a single study.
+        verdict = (
+            "simulation"
+            if r.snapshot == "synthetic"
+            else (
+                "rejected"
+                if (rank is not None and Decimal(rank) <= 0)
+                or Decimal(out["net_return"]) <= Decimal(out["benchmark_net_return"])
+                else "inconclusive"
+            )
+        )
     report = {
         "schema": "study-evidence.v2",
         "source": p.source,
@@ -234,12 +328,12 @@ def _replay(
         "spec": asdict(r),
         "request": r.key,
         "release": m.key,
-        "selection": v.freeze,
+        "selection": selection,
         "method": r.method,
         "candidates": decisions,
         "diagnostics": diagnostics,
         "final": final,
-        "receipt": v.final_key,
+        "receipt": receipt,
         "verdict": verdict,
         "hypothesis": "positive_forward_rank_ic_and_net_excess",
         "alternative": "market_drift_or_costs",
@@ -249,10 +343,21 @@ def _replay(
         if not diagnostics["boundary"]
         else "expand_neighborhood_on_fresh_data",
     }
-    raw = encode(report)
-    key = digest(raw)
-    ex.state.put(f"report-{key}.json", raw)
-    return key, verdict
+    if isinstance(p, EvidencePlan):
+        rules = protocol(r, p)
+        report.update(
+            schema=rules["report"],
+            hypothesis=rules["hypothesis"],
+            alternative=rules["alternative"],
+            reject_if=rules["reject_if"],
+            limits=[
+                "dependent_rolling_windows",
+                "no_significance",
+                "no_order_execution",
+                "no_factor_approval",
+            ],
+        )
+    return report
 
 
 def weekly(
@@ -363,6 +468,86 @@ def weekly(
     }
 
 
+def _confirmed_report(
+    v: View, trusted: dict | None, previous: tuple[str, int] | None
+) -> tuple[str, str, bool]:
+    """Match an attestation to the complete immutable receipt set, not its name."""
+    if v.final is None:
+        raise Conflict("Missing final receipt")
+    expected = evidence_record(v.manifest, v.results, v.final)
+    report = digest(encode(expected))
+    verdict = expected["verdict"]
+    revision = v.directive.revision
+    if expected["selection"] != v.freeze or expected["receipt"] != v.final_key:
+        raise Conflict("Evidence changed")
+    if trusted is not None and trusted["revision"] > revision:
+        raise Conflict("Older local control")
+    if (
+        trusted is not None
+        and trusted["revision"] == revision
+        and trusted["status"] == "complete"
+    ):
+        if (
+            trusted["selection"] != v.freeze
+            or trusted["receipt"] != v.final_key
+            or trusted["report"] != report
+            or trusted["verdict"] != verdict
+        ):
+            raise Conflict("Conflicting publication")
+        return report, verdict, False
+    # A scoped --observe-only verifier may have updated this exact inbox
+    # revision without sending anything to Drive. It conveys no right to
+    # publish its attestation. Only reuse the content-addressed local proof.
+    if (
+        previous is not None
+        and previous[1] == revision
+        and v.directive.state == "active"
+    ):
+        local = decode(previous[0].encode())
+        if (
+            isinstance(local, dict)
+            and local.get("revision") == revision
+            and local.get("status") == "complete"
+            and local.get("reason") == "none"
+            and local.get("report") == report
+            and local.get("verdict") == verdict
+        ):
+            return report, verdict, True
+    raise PermissionError("No matching verifier")
+
+
+def _event_gaps(ex: Exchange, v: View, grant: Path | None) -> dict:
+    """Report receipt diagnostics, never a verdict or an early holdout peek."""
+    check_grant(ex, v.manifest.request, grant, "report")
+    current = View.read(ex, v.manifest, int(time.time()))
+    if (
+        current.directive != v.directive
+        or current.status != "blocked"
+        or current.reason != "no_score"
+        or current.freeze != v.freeze
+        or current.evidence != v.evidence
+        or current.final_key != v.final_key
+    ):
+        raise Conflict("Event receipts changed during diagnosis")
+    if current.final is not None:
+        phase = "holdout"
+        windows = [current.final["out_of_sample"]]
+    else:
+        phase = "validation"
+        windows = [item["validation"] for item in current.results.values()]
+    # Each lag uses the same dates. Count the observations once, never
+    # multiply them by the number of trials or trust inconsistent receipts.
+    if not windows or any(row != windows[0] for row in windows):
+        raise Conflict("Candidate diagnostics disagree")
+    check_grant(ex, v.manifest.request, grant, "report")
+    return {
+        "phase": phase,
+        "evaluated": windows[0]["evaluated"],
+        "excluded": windows[0]["excluded"],
+        "exclusions": windows[0]["reasons"],
+    }
+
+
 def snapshot(
     ex: Exchange,
     v: View,
@@ -372,6 +557,8 @@ def snapshot(
     monitor: Monitor | None = None,
     week: dict | None = None,
     deferred: set[str] | None = None,
+    previous: tuple[str, int] | None = None,
+    local_only: set[str] | None = None,
 ) -> dict:
     report = ""
     verdict = "unknown"
@@ -400,39 +587,75 @@ def snapshot(
                     check_grant(ex, v.manifest.request, grant, "report")
                     v.reconfirm(ex)
             if not report:
-                trusted = brief.latest(ex, v.manifest)
-                if (
-                    trusted is None
-                    or trusted["revision"] != v.directive.revision
-                    or trusted["selection"] != v.freeze
-                    or trusted["receipt"] != v.final_key
-                    or trusted["status"] != "complete"
-                ):
-                    raise PermissionError("No matching verifier")
-                report = trusted["report"]
-                verdict = trusted["verdict"]
+                report, verdict, private = _confirmed_report(
+                    v,
+                    brief.latest(ex, v.manifest),
+                    previous if local_only is not None else None,
+                )
+                if private and local_only is not None:
+                    local_only.add(v.manifest.request.key)
         except PermissionError:
             status, reason = "review", "unverified"
         except (ValueError, TypeError, KeyError, IndexError, ArithmeticError):
             status, reason = "review", "conflict"
     week = week or {}
     finding = {}
+    if (
+        status == "blocked"
+        and reason == "no_score"
+        and isinstance(v.manifest.plan, EvidencePlan)
+    ):
+        try:
+            finding["event_gaps"] = _event_gaps(ex, v, grant)
+        except PermissionError:
+            status, reason = "blocked", "permission"
+        except (ValueError, TypeError, KeyError, IndexError, ArithmeticError):
+            status, reason = "review", "conflict"
     if status == "complete" and v.final is not None:
         diag = selection_diagnostics(
             v.manifest.request.lookbacks,
-            {lag: row["validation"]["rank_ic_1"] for lag, row in v.results.items()},
+            {lag: validation_score(row) for lag, row in v.results.items()},
         )
         final = v.final["out_of_sample"]
-        finding["finding"] = {
-            "chosen_lag": diag["best_lag"],
-            "at_boundary": diag["boundary"],
-            "tied": diag["tied"],
-            "rank_ic": final["rank_ic_1"],
-            "net_return": final["net_return"],
-            "benchmark": final["benchmark_net_return"],
-            "drawdown": final["max_drawdown"],
-            "turnover": final["turnover"],
-        }
+        p = v.manifest.plan
+        if isinstance(p, EvidencePlan):
+            finding["event_finding"] = {
+                "chosen_lag": diag["best_lag"],
+                "at_boundary": diag["boundary"],
+                "tied": diag["tied"],
+                "source_sha256": p.source_sha256,
+                "development_sha256": p.study,
+                "holdout_sha256": p.holdout,
+                "code_sha256": p.runner,
+                "checkpoint": p.checkpoint,
+                "exclusions": final["reasons"],
+                **{
+                    k: final[k]
+                    for k in (
+                        "evaluated",
+                        "excluded",
+                        "overlapping",
+                        "joint_misses",
+                        "brier",
+                        "baseline_brier",
+                        "hit_rate",
+                        "baseline_rate",
+                        "score",
+                        "mean_net_return",
+                    )
+                },
+            }
+        else:
+            finding["finding"] = {
+                "chosen_lag": diag["best_lag"],
+                "at_boundary": diag["boundary"],
+                "tied": diag["tied"],
+                "rank_ic": final["rank_ic_1"],
+                "net_return": final["net_return"],
+                "benchmark": final["benchmark_net_return"],
+                "drawdown": final["max_drawdown"],
+                "turnover": final["turnover"],
+            }
     return {
         **finding,
         "revision": v.directive.revision,
@@ -488,7 +711,7 @@ def propagate_stops(ex: Exchange, registry: Path, only: str | None):
             if only is not None and key != only:
                 continue
             try:
-                r = Request.load(body.encode(), key)
+                r = load_request(body.encode(), key)
                 changes = [
                     Control(*row)
                     for row in db.execute(
@@ -515,12 +738,16 @@ def sync(
     week: dict | None = None,
     publish: bool = True,
     only: str | None = None,
+    verify_existing: bool = False,
 ) -> dict:
     """Bridge one local administrator inbox. Workers never depend on this host."""
+    if verify_existing and (monitor is None or only is None):
+        raise ValueError("Scope an independent verification to one request")
     root = Local(external(registry) / "research-v2")
     db = protected_db(root.root / "requests.sqlite", existing=True)
     receipts = {}
     deferred: set[str] = set()
+    local_only: set[str] = set()
     try:
         rows = db.execute(
             "SELECT digest,canonical FROM requests ORDER BY created,digest"
@@ -530,9 +757,9 @@ def sync(
                 continue
             try:
                 previous = db.execute(
-                    "SELECT snapshot FROM summaries WHERE digest=?", (key,)
+                    "SELECT snapshot,revision FROM summaries WHERE digest=?", (key,)
                 ).fetchone()
-                request = Request.load(body.encode(), key)
+                request = load_request(body.encode(), key)
                 changes = [
                     Control(*row)
                     for row in db.execute(
@@ -543,7 +770,11 @@ def sync(
                 directive = Directive.replay(request, changes)
                 m = v = predecessor = None
                 if request.expires_at <= time.time():
-                    if publish and (directive.state != "active" or not directive.limit):
+                    if (
+                        publish
+                        and not verify_existing
+                        and (directive.state != "active" or not directive.limit)
+                    ):
                         ex.control(request, changes)
                     progress = inactive(
                         directive,
@@ -551,7 +782,7 @@ def sync(
                     )
                 else:
                     try:
-                        if publish:
+                        if publish and not verify_existing:
                             m = ex.publish(
                                 request, source=source, grant=grant, changes=changes
                             )
@@ -571,6 +802,8 @@ def sync(
                                 monitor=monitor,
                                 week=week,
                                 deferred=deferred,
+                                previous=previous,
+                                local_only=local_only,
                             )
                     except Stopped:
                         progress = inactive(
@@ -613,7 +846,14 @@ def sync(
                 receipts[key] = (
                     "verification_deferred" if key in deferred else progress["status"]
                 )
-                if publish and m is not None and v is not None and key not in deferred:
+                if (
+                    publish
+                    and m is not None
+                    and v is not None
+                    and key not in deferred
+                    and key not in local_only
+                    and (not verify_existing or progress["status"] == "complete")
+                ):
                     # Only the input writer can attest a verified report.
                     with ex.authorized(request, grant, "report", "publish"):
                         brief.append(ex, v, progress, predecessor=predecessor)

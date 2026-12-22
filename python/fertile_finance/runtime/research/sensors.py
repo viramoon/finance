@@ -93,19 +93,24 @@ def measure(root: Path, signals: Path, policy: Path) -> dict:
     if set(supplied) & set(measured):
         raise ValueError("OS observations may not be supplied by a plan")
     sample = Sample(**supplied, **measured)
+    now = time.time()
     if (
         device != root.stat().st_dev
         or not sample.mounted
         or sample.disk < private.min_disk
-        or not 0 <= time.time() - sample.observed <= private.max_sample_age
+        or not 0 <= now - sample.observed <= private.max_sample_age
+        or (sample.valid_until is not None and now >= sample.valid_until)
     ):
         raise PermissionError("Missing or stale measurement")
     state = Local(root)
-    with NamedTemporaryFile(dir=root, delete=False) as file:
+    with NamedTemporaryFile(dir=root, delete_on_close=False) as file:
         file.write(encode(asdict(sample)))
         file.flush()
         os.fsync(file.fileno())
-    Path(file.name).replace(root / "sample.json")
+        file.close()
+        if sample.valid_until is not None and time.time() >= sample.valid_until:
+            raise PermissionError("Business sample expired during measurement")
+        Path(file.name).replace(root / "sample.json")
     state.flush()
     record(state, sample)
     return {"status": "observed"}

@@ -1,5 +1,7 @@
 # 编码 agent 工作规范
 
+[模块与验证地图](docs/agent-map.md) · [数学工具](docs/math-index.md) · [四仓入口](https://github.com/viramoon/fertile/blob/main/docs/agent-map.md)
+
 本规范从初始化 PR 起生效。开始工作先读本文件、关联 issue 的最新方案和本仓库文档；issue #1 的「方案 v2」优先于正文 v1。
 
 ## 任务与交付
@@ -20,6 +22,8 @@
 - 本仓库专属 Codex skill 放在 `.agents/skills/<名字>/SKILL.md`，元数据必含 `name` 和 `description`；通用 skill 在 [agent](https://github.com/viramoon/agent/tree/main/skills) 维护，不在各仓库复制。
 
 ## 初始化范围与校验
+
+下面的实现范围限制仅用于已完成的 issue #1。后续 issue 按各自的最新审定方案实施，常设的依赖、评审、数据和精度要求继续适用。
 
 issue #1 只写中文文档和仓库组织结构，允许最小文档检查 CI；不写 Rust / Python / TypeScript / JavaScript 实现，不添加 Cargo.toml、package.json、pyproject 等构建配置。未来目录只放 README 说明，未定项写 `TBD` 并说明要填什么，不能把设计占位当成已运行的能力。
 

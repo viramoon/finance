@@ -5,6 +5,7 @@ from pathlib import Path
 import sqlite3
 
 from ...core.research_plan import check_digest, digest, encode
+from ...core.study_evidence import EvidencePlan, timestamp, utc_day
 from .exchange import Exchange, Conflict, Release, access, check_grant, put
 
 
@@ -14,10 +15,19 @@ def disclosure(ex: Exchange, m: Release, selection: str, grant: Path | None) -> 
     return {
         "release": m.key,
         "selection": check_digest(selection),
-        "cohort": digest(encode([p.source, cohort or p.source_sha256])),
+        "cohort": digest(
+            encode(
+                [
+                    "parquet" if p.source == "projection" else p.source,
+                    cohort or p.source_sha256,
+                ]
+            )
+        ),
         "partition": p.holdout,
         "after": p.validation_end,
-        "through": p.holdout_end,
+        "through": utc_day(timestamp(p.scope.as_of_ns))
+        if isinstance(p, EvidencePlan)
+        else p.holdout_end,
     }
 
 

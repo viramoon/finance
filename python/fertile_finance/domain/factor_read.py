@@ -1,9 +1,11 @@
 """Publish reviewed F8 catalog entries and evaluation summaries for the local API."""
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
+import fcntl
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -11,7 +13,6 @@ import re
 from tempfile import NamedTemporaryFile
 
 from .factor_evaluation import FactorEvaluation
-from ..data_layer.historical_research import load_factor_momentum_registration
 from .factor_approvals import RegisteredFactor, ResearchState
 from .research_factors import FactorDefinition, _FACTOR_ID, _FACTOR_VERSION
 
@@ -39,7 +40,9 @@ class FactorReadPermission:
             or self.derive_non_display is not True
             or self.redistribute is not False
         ):
-            raise ValueError("Factor read publication requires matching local recording and derivation permission")
+            raise ValueError(
+                "Factor read publication requires matching local recording and derivation permission"
+            )
         return {
             "license": self.license,
             "record_local": self.record_local,
@@ -79,7 +82,9 @@ def _decimal_wire(value: Decimal | None) -> str | None:
 def _permission(permissions, key, expected_license):
     permission = permissions.get(key)
     if not isinstance(permission, FactorReadPermission):
-        raise ValueError("Provide reviewed read permission for each factor version and evaluation peer")
+        raise ValueError(
+            "Provide reviewed read permission for each factor version and evaluation peer"
+        )
     return permission._wire(expected_license)
 
 
@@ -99,7 +104,10 @@ def _factor_item(entry: RegisteredFactor, access):
         "details": {
             "kind": "factor",
             "definition": definition.definition,
-            "parameters": {name: _parameter_wire(value) for name, value in definition.parameters.items()},
+            "parameters": {
+                name: _parameter_wire(value)
+                for name, value in definition.parameters.items()
+            },
             "unit": definition.unit,
             "asset_scope": list(definition.asset_scope),
             "data_version": definition.data_version,
@@ -107,8 +115,12 @@ def _factor_item(entry: RegisteredFactor, access):
             "missing_policy": definition.missing_policy,
             "warmup_sessions": str(definition.warmup_sessions),
             "history": [
-                {"previous": change.previous.value, "current": change.current.value,
-                 "reason": change.reason, "evidence_ref": change.evidence_ref}
+                {
+                    "previous": change.previous.value,
+                    "current": change.current.value,
+                    "reason": change.reason,
+                    "evidence_ref": change.evidence_ref,
+                }
                 for change in entry.history
             ],
         },
@@ -116,10 +128,15 @@ def _factor_item(entry: RegisteredFactor, access):
 
 
 def _historical_item(repo_root: Path, permissions):
+    from ..data_layer.historical_research import load_factor_momentum_registration
+
     root = repo_root.resolve()
     entry = load_factor_momentum_registration(root)
-    if (not _FACTOR_ID.fullmatch(entry.id) or not _FACTOR_VERSION.fullmatch(entry.version)
-            or not _SOURCE_COMMIT.fullmatch(entry.source_commit)):
+    if (
+        not _FACTOR_ID.fullmatch(entry.id)
+        or not _FACTOR_VERSION.fullmatch(entry.version)
+        or not _SOURCE_COMMIT.fullmatch(entry.source_commit)
+    ):
         raise ValueError("Invalid historical research identity")
     decision = entry.decision
     return {
@@ -159,7 +176,9 @@ def _evaluation_item(item: FactorReadEvaluation, registered, permissions):
         raise ValueError("Invalid evaluation_id")
     factor_id, version = key = _definition_key(report.definition)
     if key not in registered or registered[key].definition != report.definition:
-        raise ValueError("Published evaluation must match a registered factor and data version")
+        raise ValueError(
+            "Published evaluation must match a registered factor and data version"
+        )
     access = _permission(permissions, key, report.definition.license)
     peers = {}
     for peer in report.peer_definitions:
@@ -179,19 +198,26 @@ def _evaluation_item(item: FactorReadEvaluation, registered, permissions):
         redundancy = {}
         for name, result in row.redundancy.items():
             if name not in peers:
-                raise ValueError("Each redundancy statistic requires a declared evaluation peer with permission")
+                raise ValueError(
+                    "Each redundancy statistic requires a declared evaluation peer with permission"
+                )
             redundancy[name] = _distribution(result)
-        windows.append({
-            "window": _window_bounds(row.window),
-            "factor_coverage": _decimal_wire(row.factor_coverage),
-            "scored_coverage": _decimal_wire(row.scored_coverage),
-            "ic": {str(horizon): _distribution(result) for horizon, result in row.ic.items()},
-            "redundancy": redundancy,
-            "quantiles": [_portfolio_summary(result) for result in row.quantiles],
-            "benchmark": _portfolio_summary(row.benchmark),
-            "gross_information": _distribution(row.gross_information),
-            "net_information": _distribution(row.net_information),
-        })
+        windows.append(
+            {
+                "window": _window_bounds(row.window),
+                "factor_coverage": _decimal_wire(row.factor_coverage),
+                "scored_coverage": _decimal_wire(row.scored_coverage),
+                "ic": {
+                    str(horizon): _distribution(result)
+                    for horizon, result in row.ic.items()
+                },
+                "redundancy": redundancy,
+                "quantiles": [_portfolio_summary(result) for result in row.quantiles],
+                "benchmark": _portfolio_summary(row.benchmark),
+                "gross_information": _distribution(row.gross_information),
+                "net_information": _distribution(row.net_information),
+            }
+        )
     return {
         "factor_id": factor_id,
         "version": version,
@@ -206,13 +232,21 @@ def _evaluation_item(item: FactorReadEvaluation, registered, permissions):
 
 
 def _window_bounds(window):
-    return {"name": window.name, "phase": window.phase,
-            "start": window.start.isoformat(), "end": window.end.isoformat()}
+    return {
+        "name": window.name,
+        "phase": window.phase,
+        "start": window.start.isoformat(),
+        "end": window.end.isoformat(),
+    }
 
 
 def _distribution(result):
-    return {"count": result.count, "mean": _decimal_wire(result.mean),
-            "sample_std": _decimal_wire(result.sample_std), "ratio": _decimal_wire(result.ratio)}
+    return {
+        "count": result.count,
+        "mean": _decimal_wire(result.mean),
+        "sample_std": _decimal_wire(result.sample_std),
+        "ratio": _decimal_wire(result.ratio),
+    }
 
 
 def _portfolio_summary(result):
@@ -228,6 +262,73 @@ def _portfolio_summary(result):
     }
 
 
+def _preserve_reviewed(path, prior_digest, as_of, permissions, factors, evaluations):
+    """Carry forward only the exact locally reviewed generation and grants."""
+    if not re.fullmatch("[a-f0-9]{64}", prior_digest):
+        raise ValueError("Expected the previous snapshot digest")
+    if not path.exists():
+        if prior_digest != "0" * 64:
+            raise ValueError("Missing previous factor publication")
+        return
+    if not path.is_file() or path.stat().st_nlink != 1:
+        raise ValueError("Unsafe previous snapshot")
+    with path.open("rb") as stream:
+        raw = stream.read(MAX_BYTES + 1)
+    if len(raw) > MAX_BYTES or sha256(raw).hexdigest() != prior_digest:
+        raise ValueError("Review the current snapshot before merging")
+    old = json.loads(raw)
+    if (
+        set(old) != {"schema_version", "as_of", "factors", "evaluations"}
+        or old["schema_version"] != 1
+        or datetime.fromisoformat(old["as_of"]) > as_of
+    ):
+        raise ValueError("Stale publication or unexpected factor schema")
+
+    def check(record):
+        key = record["factor_id"], record["version"]
+        if (
+            _permission(permissions, key, record["access"]["license"])
+            != record["access"]
+            or not _FACTOR_ID.fullmatch(key[0])
+            or not _FACTOR_VERSION.fullmatch(key[1])
+        ):
+            raise ValueError("Reauthorize all retained entries and peers")
+        return key
+
+    seen = set()
+    for previous in old["factors"]:
+        key = check(previous)
+        if key in seen or previous["tradable"] is not False:
+            raise ValueError("Invalid previous factor record")
+        seen.add(key)
+        current = factors.setdefault(key, previous)
+        if current == previous:
+            continue
+        before, after = previous["details"], current["details"]
+        if (
+            before["kind"] != "factor"
+            or after["kind"] != "factor"
+            or (before | {"history": []}) != (after | {"history": []})
+            or len(before["history"]) >= len(after["history"])
+            or after["history"][: len(before["history"])] != before["history"]
+        ):
+            raise ValueError("Cannot replace a definition or roll back an approval")
+    reports = set()
+    for row in old["evaluations"]:
+        factor = check(row)
+        key = (*factor, row["evaluation_id"])
+        if (
+            key in reports
+            or factor not in seen
+            or factors[factor]["details"]["data_version"] != row["data_version"]
+            or evaluations.setdefault(key, row) != row
+        ):
+            raise ValueError("Conflict in previous evaluation")
+        for peer in row["peer_factors"]:
+            check(peer)
+        reports.add(key)
+
+
 def publish_factor_read_snapshot(
     data_root: Path,
     *,
@@ -236,6 +337,9 @@ def publish_factor_read_snapshot(
     factors: Iterable[RegisteredFactor] = (),
     evaluations: Iterable[FactorReadEvaluation] = (),
     historical_repo_root: Path | None = None,
+    prior_digest: str | None = None,
+    authorize: Callable[[], None] | None = None,
+    receipt: Callable[[str], None] | None = None,
 ) -> Path:
     """Write one complete read snapshot from reviewed offline outputs under an explicit data root."""
     if not data_root.is_absolute() or not data_root.is_dir():
@@ -250,7 +354,9 @@ def publish_factor_read_snapshot(
         if key in registered:
             raise ValueError("Duplicate factor version")
         registered[key] = entry
-        factor_items[key] = _factor_item(entry, _permission(permissions, key, entry.definition.license))
+        factor_items[key] = _factor_item(
+            entry, _permission(permissions, key, entry.definition.license)
+        )
     if historical_repo_root is not None:
         historical = _historical_item(historical_repo_root, permissions)
         key = historical["factor_id"], historical["version"]
@@ -266,21 +372,60 @@ def publish_factor_read_snapshot(
             raise ValueError("Duplicate evaluation ID for a factor version")
         evaluation_items[key] = item
 
-    payload = (json.dumps({
-        "schema_version": 1,
-        "as_of": as_of.astimezone(UTC).isoformat(),
-        "factors": [factor_items[key] for key in sorted(factor_items)],
-        "evaluations": [evaluation_items[key] for key in sorted(evaluation_items)],
-    }, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    path = data_root / SNAPSHOT_PATH
+    if any(p.is_symlink() for p in (path, *path.parents)):
+        raise ValueError("Use a real factor read directory")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if prior_digest is not None:
+            _preserve_reviewed(
+                path, prior_digest, as_of, permissions, factor_items, evaluation_items
+            )
+        expected = _replace(path, as_of, factor_items, evaluation_items, authorize)
+        os.fsync(fd)
+        # A second approved writer may publish immediately after unlock.
+        # Bind any receipt to the bytes checked back under this directory lock.
+        with path.open("rb") as published:
+            if published.read(MAX_BYTES + 1) != expected:
+                raise ValueError("Published factor snapshot differs")
+        if receipt is not None:
+            receipt(sha256(expected).hexdigest())
+    finally:
+        os.close(fd)
+    return path
+
+
+def _replace(path, as_of, factor_items, evaluation_items, authorize):
+    payload = (
+        json.dumps(
+            {
+                "schema_version": 1,
+                "as_of": as_of.astimezone(UTC).isoformat(),
+                "factors": [factor_items[key] for key in sorted(factor_items)],
+                "evaluations": [
+                    evaluation_items[key] for key in sorted(evaluation_items)
+                ],
+            },
+            ensure_ascii=False,
+            allow_nan=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        + "\n"
+    ).encode()
     if len(payload) > MAX_BYTES:
         raise ValueError("Factor read snapshot exceeds 4 MiB")
 
-    path = data_root / SNAPSHOT_PATH
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(dir=path.parent, prefix=".read-v1-", delete_on_close=False) as pending:
+    with NamedTemporaryFile(
+        dir=path.parent, prefix=".read-v1-", delete_on_close=False
+    ) as pending:
         pending.write(payload)
         pending.flush()
         os.fsync(pending.fileno())
         pending.close()
+        if authorize is not None:
+            authorize()
         os.replace(pending.name, path)
-    return path
+    return payload

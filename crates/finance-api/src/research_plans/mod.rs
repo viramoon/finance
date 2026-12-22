@@ -1,5 +1,6 @@
 //! A private, local outbox of immutable requests. No executor, Drive credential or
 //! trading dependency in the API. The CLI and HTTP accept exactly the same bytes.
+mod evidence;
 mod registry;
 
 use crate::{ApiError, AppState, ErrorBody, error};
@@ -49,6 +50,17 @@ struct Request {
     cpu_fallback: bool,
     budget: String,
     expires_at: i64,
+    card_digest: Option<String>,
+    as_of_ns: Option<String>,
+    visibility: Option<String>,
+    category: Option<String>,
+    source_id: Option<String>,
+    instrument: Option<String>,
+    verification: Option<String>,
+    window_ns: Option<String>,
+    latency_ns: Option<String>,
+    timezone: Option<String>,
+    baseline: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, ToSchema)]
@@ -101,6 +113,10 @@ pub struct StudyFinding {
 pub struct StudyProgress {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finding: Option<StudyFinding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_finding: Option<evidence::EventFinding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_gaps: Option<evidence::EventGaps>,
     pub revision: u32,
     pub synced_at: i64,
     pub status: String,
@@ -199,9 +215,7 @@ fn compile(s: &str) -> Result<(Request, StudyPreview)> {
     let last = r.lookbacks.last().copied().ok_or(Problem::Invalid)?;
     let id = r.research_id.as_bytes();
     let (whole, fraction) = r.cost_bps.split_once('.').unwrap_or((&r.cost_bps, ""));
-    if r.schema != "research.v2"
-        || r.template != "daily-ridge-v1"
-        || !(1..=48).contains(&id.len())
+    if !(1..=48).contains(&id.len())
         || !id[0].is_ascii_lowercase()
         || !id
             .iter()
@@ -245,6 +259,9 @@ fn compile(s: &str) -> Result<(Request, StudyPreview)> {
     // All keys and string values are constrained to ASCII. Serialize in sorted
     // order even if another crate enables serde_json's preserve_order feature.
     let sorted: BTreeMap<String, serde_json::Value> = object(s)?;
+    if !evidence::allowed(r, sorted.len()) {
+        return Err(Problem::Invalid);
+    }
     let canonical = serde_json::to_string(&sorted).map_err(|_| Problem::Invalid)?;
     let plan = StudyPreview {
         research_id: r.research_id.clone(),

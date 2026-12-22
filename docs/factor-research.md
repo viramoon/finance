@@ -56,6 +56,35 @@ net_return   = (1 + gross_return) × (1 - fee_fraction) - 1
 
 F7 的新选用入口可调用 `select_for_backtest(factor_id, version)`，只有 `backtest_selectable` 返回定义。目录随调用实例保存在内存中。需要跨进程保存记录的调用方持久化其版本、证据和迁移记录。历史复现继续读取原定义和报告引用。
 
+## 跨进程保管独立审批
+
+使用 [DurableFactorCatalog](../python/fertile_finance/runtime/research/factor_store.py) 复用上表的领域校验。它在独立的 0700 目录保存 `factor-review.v1`，没有在线审批开关。持有审核根写权限的本机研究审核人须逐项核实证据，另存最新 head 作为恢复参照。reviewer 为本机审核角色代号，不能替代操作系统身份或授权。以下片段接在已有的 `definition`、`report` 准备步骤之后。使用全新目录，示例停在观察期。
+
+```python
+from fertile_finance.domain.factor_approvals import ResearchState
+from fertile_finance.runtime.research.factor_store import DurableFactorCatalog, EMPTY
+
+store = DurableFactorCatalog(audit_root)
+head = store.register(definition, expected=EMPTY, reviewer="research")
+key = definition.factor_id, definition.version
+head = store.transition(
+    *key, ResearchState.OUT_OF_SAMPLE_VALIDATION,
+    expected=head, reviewer="protocol-review",
+    reason="冻结方案及样本边界", evidence_ref="protocol-v1",
+)
+head = store.transition(
+    *key, ResearchState.OBSERVE_ONLY,
+    expected=head, reviewer="independent-review",
+    reason="独立核对同一版样本外截面", evidence_ref="evaluation-v1", report=report,
+)
+review = DurableFactorCatalog(audit_root).read(expected=head)
+assert review.catalog.get(*key).state == ResearchState.OBSERVE_ONLY
+```
+
+每项写入均在本机锁内比对前驱，先写内容寻址的评价及关联证据，再提交审核项。带类型且按字段白名单解码，禁止加载可执行对象。上限 10,000 条审核项，单项最多 64 KiB，独立证据最多 16 MiB。缺失、异文、回退、并行旧 head 均应停止。只读检查可以省略 head，恢复验收必须带异地核实的最新摘要，防止截短日志被误作当前版本。恢复时先停止写入，按许可还原同一代审核目录、外存 head 和私有报告，再逐条核验，最后核对已发布摘要。
+
+关联已获准的真实日线研究时，可将上例中本次迁移的 `evidence_ref` 换成 `study=raw_report_bytes`。要求数据版本与 `plan.source_sha256` 相同，来源为已审核的 Parquet，结论没有被否定。输入完整的 `study-evidence.v2`，按候选重建冻结、胜出窗口、回执和报告，逐字节相符后产生 `study:<报告 SHA-256>`。仍需在原评价环境验证数据、授权与 CPU 回放，离线内容核对不认证操作者或市场数据真实性。需要 `FactorEvaluation` 的步骤仍须另给同定义的评价记录。[单资产事件](study-evidence.md) 的命中与收益不具备截面资格。
+
 ## 发布 API 读快照
 
 离线调用方用 `publish_factor_read_snapshot` 把已审核的版本和评价摘要发布到显式指定的 `data_root`。每次发布替换完整快照，API 读取 `finance-state/factor-research/read-v1.json`。首次发布前 API 返回空列表。快照上限 4 MiB，发布临时文件以 `0600` 创建并原子替换，API 进程需要可读权限。部署按产品许可安排文件可见范围。[REST 契约](api.md#首批读契约)
@@ -80,6 +109,18 @@ publish_factor_read_snapshot(
 调用方提供已有绝对路径、带时区的发布时间及其实际审核过的权限。每个因子版本和评价中的关联因子都需匹配许可，允许本地记录和非展示派生，项目禁止再分发。快照只包含因子定义、状态迁移、可见的证据引用与窗口汇总。逐标的研究输入和详细账本留在原研究环境中。使用 `historical_repo_root` 可纳入下方的已验证历史登记，权限表另需列入该登记的 `(id, version)`。
 
 每份评价通过 `peer_definitions` 声明关联因子，各 `(factor_id, version)` 必须唯一。各窗口 `redundancy` 的 `factor_id@version` 键必须精确匹配同一份评价中已授权的声明。发布器在写文件前拒绝缺失声明、版本不匹配、重复声明或许可不符的评价。有此类问题的既有快照在读端返回 `500 / factor_snapshot_invalid`，需从审核通过的报告重新发布。有效的评价响应通过 `peer_factors[].access` 展示对应许可。
+
+经审核的增量发布使用 `distributed factors`。单独的许可文件须位于读目录之外，当前用户所有并限制为 0600。顶层只含 `schema="factor-publication.v1"`、`head`、`prior_digest`、`as_of`（含时区且非未来）、`expires_at`（UTC 秒）和 `items`。每项给出 `factor_id,version,license,record_local,derive_non_display,redistribute`，最后三个布尔值依次为真、真、假。首发用 64 个零作为 `prior_digest`，后续取完整旧文件原始字节的 SHA-256。审核许可须覆盖新旧版本与所有关联因子。在发布锁内核对旧证据与历史前缀，保留其他已发布项。同步临时文件后再核对授权，有冲突或权限改变时不替换。撤权先隔离读服务与相关快照，按条款由审核人以完整获准集合重新发布，不能借旧摘要继续分发。
+
+```bash
+export PYTHONPATH=python
+python -B -m fertile_finance.runtime.research.distributed factors --root "$AUDIT" --head "$HEAD_SHA"
+python -B -m fertile_finance.runtime.research.distributed factors --root "$AUDIT" \
+  --data-root "$FERTILE_DATA_ROOT" --approval "$APPROVAL"
+python -B -m unittest discover -s tests -p test_factor_store.py
+```
+
+读回 API 时按 `factor_id,version` 查历史引用，核对 `/api/v1/research/plans` 的同一报告摘要。不得把同名、同窗口或最新计划当成一份证据。
 
 ## 月频动量
 

@@ -7,6 +7,7 @@ import re
 from ..core.macro_event import (
     CIK,
     GAPS,
+    PER_SHARE,
     REPORT_CATEGORIES,
     VALUE_DIGITS,
     check_event,
@@ -24,6 +25,31 @@ def _pending(reason: str) -> dict:
     return {"status": "pending", "reason": reason}
 
 
+def earnings_identity(event: dict) -> bool:
+    details = event["details"]
+    # Separate period numbers, delimiters and camel-case filing tags. Q1EPS
+    # and EPS12M need the same evidence as EPS; policy steps do not.
+    separated = re.sub(r"(?<=[a-z])(?=[A-Z])", "_", event["measure"])
+    terms = re.findall(r"[a-z]+", separated.lower())
+    return (
+        details.get("category") == "earnings"
+        or PER_SHARE.fullmatch(event.get("unit", "")) is not None
+        or "earningspershare" in "".join(terms)
+        or any(terms[i : i + 3] == ["e", "p", "s"] for i in range(len(terms) - 2))
+        or any(
+            re.match(
+                r"(?:adj|adjusted|gaap|nongaap|basic|diluted|reported|normalized|ttm|fy|fq|q)?eps(?!ilon)",
+                term,
+            )
+            for term in terms
+        )
+        or bool(
+            {"issuer", "issuer_id", "cik", "eps_basis", "split_basis", "fiscal_period"}
+            & details.keys()
+        )
+    )
+
+
 def _same_basis(forecast: dict, report: dict) -> bool:
     a, b = forecast["details"], report["details"]
     if (
@@ -34,26 +60,18 @@ def _same_basis(forecast: dict, report: dict) -> bool:
     ):
         return False
     keys = ("issuer", "fiscal_period", "currency", "split_basis", "eps_basis")
-    if (
-        "eps" in report["measure"].lower()
-        or b.get("category") == "earnings"
-        or any(
-            k in a or k in b
-            for k in (
-                "issuer",
-                "issuer_id",
-                "cik",
-                "eps_basis",
-                "split_basis",
-                "fiscal_period",
-            )
-        )
-    ):
+    if earnings_identity(report) or earnings_identity(forecast):
         if (
             not all(a.get(k, "").strip() and a[k] == b.get(k) for k in keys)
             or not re.fullmatch("[A-Z]{3}", a["currency"])
             or a["fiscal_period"] != report["period"]
         ):
+            return False
+        unit = report["unit"]
+        per_share = PER_SHARE.fullmatch(unit)
+        if per_share and per_share[1].upper() != a["currency"]:
+            return False
+        if re.fullmatch("[A-Za-z]{3}", unit) and unit.upper() != a["currency"]:
             return False
         if "cik" in a or "cik" in b:
             if not all(

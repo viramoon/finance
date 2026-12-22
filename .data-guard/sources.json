@@ -374,7 +374,7 @@
       "source": "合成时间窗、分钟聚合与覆盖校验源码，无真实记录或席位。用 sh scripts/export-study-review-sources.sh 导出并核对摘要。"
     },
     "python/fertile_finance/runtime/research/resources.py": {
-      "sha256": "e35747c4ac08b5e617a49ad740aa1961facb171ae143a48121040ff4f79bab67",
+      "sha256": "358b0b36785c6e183389d63eba1f7e17cf4b4c489b3179823f015633650f28e1",
       "generator": "scripts/export-study-review-sources.sh",
       "seed": "fixed",
       "source": "本地准入规则及只用于隔离测试的固定虚构观测值，无机器实测。用 sh scripts/export-study-review-sources.sh 导出并核对摘要。"
@@ -390,6 +390,12 @@
       "generator": "scripts/export-study-review-sources.sh",
       "seed": "fixed",
       "source": "固定种子的目标函数和候选整数，用于比较搜索顺序与同预算结果。用 sh scripts/export-study-review-sources.sh 导出并核对摘要。"
+    },
+    "crates/finance-api/tests/research_plans.rs": {
+      "sha256": "cafeb4b8177c10c1d3dfff5d89685fddfacdcff6aaac08d2b25f582f69396092",
+      "generator": "scripts/export-study-review-sources.sh",
+      "seed": "fixed",
+      "source": "用固定二元命中数和收益符号在临时收件箱合成事件摘要，核对三分之一的舍入、共同失效与反证结论。连续参数触发表格检查。用 sh scripts/export-study-review-sources.sh 导出源码，运行 cargo test --locked --offline -p finance-api --test research_plans 复验。"
     }
   }
 }

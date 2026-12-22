@@ -247,6 +247,64 @@ class Surprise(TestCase):
         with self.assertRaises(ValueError):
             evaluate([a, annotate(b | {"source": "other"})])
 
+    def test_period_codes_and_share_units_require_matching_earnings_identity(self):
+        def status(metric, unit, fields):
+            pair = [
+                annotate(forecast(measure=metric, unit=unit, details=fields)),
+                annotate(event(measure=metric, unit=unit, details=fields)),
+            ]
+            return evaluate(pair)["status"]
+
+        basis = {
+            "issuer": "example",
+            "fiscal_period": "2030-02",
+            "currency": "USD",
+            "eps_basis": "basic",
+            "split_basis": "as-filed",
+        }
+        for metric in (
+            "Q1EPS",
+            "EPS12M",
+            "EPSFY1",
+            "EPS2023",
+            "2023Q2EPS",
+            "EPSQ1",
+            "EPS_TTM",
+            "EPSFQ1",
+            "EPSNTM",
+            "EPSadj",
+            "E.P.S.",
+            "E-P-S",
+        ):
+            with self.subTest(metric=metric):
+                self.assertEqual(status(metric, "USD", {}), "pending")
+                self.assertEqual(status(metric, "USD", basis), "evaluated")
+                self.assertEqual(
+                    status(metric, "USD", basis | {"currency": "EUR"}), "pending"
+                )
+        for unit in ("USD/share", "USD_per_share", "USD per share", "USD / share"):
+            with self.subTest(unit=unit):
+                self.assertEqual(status("net", unit, {}), "pending")
+                self.assertEqual(status("net", unit, basis), "evaluated")
+                self.assertEqual(
+                    status("net", unit, basis | {"currency": "EUR"}), "pending"
+                )
+        for unit in ("EUR/share", "eur per share", "EUR", "eur"):
+            with self.subTest(unit=unit):
+                self.assertEqual(status("EPS", unit, basis), "pending")
+                self.assertEqual(
+                    status("EPS", unit, basis | {"currency": "EUR"}), "evaluated"
+                )
+        for metric in (
+            "rate_steps_12m",
+            "rateSteps",
+            "epsilon",
+            "EPSILON_RATE",
+            "policy_steps",
+            "FOMC_STEPS_UPPER",
+        ):
+            self.assertEqual(status(metric, "bp", {}), "evaluated")
+
     def test_bad_snapshots_values_and_tape_are_rejected(self):
         a, b = annotate(forecast()), annotate(event())
         for row in (

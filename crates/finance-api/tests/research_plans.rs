@@ -232,3 +232,272 @@ fn only_coherent_simulation_evidence_can_accompany_synthetic_history() {
         assert_eq!(read(&invalid), entry);
     }
 }
+
+fn evidence() -> Value {
+    // Same simulation and expected digest as the Python, Web and UI fixtures.
+    json!({"as_of_ns":"1704067200000000000","baseline":"matched-direction-v1",
+        "batch_size":2,"budget":"bounded",
+        "card_digest":"c758fe7bc3901712ad5f1381f1674f4880ec749767c254b6069587fdbf35c619",
+        "category":"macro","compute":"cpu","cost_bps":"5","cpu_fallback":false,
+        "expires_at":4102444800_u64,"instrument":"SYN","latency_ns":"1",
+        "lookbacks":[2,3,5],"method":"grid","priority":1,"research_id":"simulation",
+        "retries":2,"schema":"research.v3","seed":42,"snapshot":"synthetic",
+        "source_id":"example","template":"event-surprise-v1","timezone":"UTC",
+        "train":12,"trials":3,"validation":10,"verification":"verified","version":1,
+        "visibility":"public","window_ns":"1800000000000"})
+}
+
+#[test]
+fn blocked_events_report_only_bounded_and_reconciled_gaps() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let entry = cli(root, "register", &body(&evidence()));
+    let digest = entry["plan"]["digest"].as_str().unwrap();
+    let db = rusqlite::Connection::open(root.join("research-v2/requests.sqlite")).unwrap();
+    let mut summary = json!({"revision":0,"status":"blocked","reason":"no_score","synced_at":1,
+       "accepted":[2,3,5],"pending":[],"attempts":4,"failures":0,"duplicates":0,
+       "conflicts":0,"sessions":[],"permission":"generated","report":"","verdict":"unknown",
+       "resource_trend":"unknown","paper":"unknown","coverage":"unknown",
+       "event_gaps":{"phase":"holdout","evaluated":0,"excluded":8,
+         "exclusions":{"missing_partition":7,"unsettled":1}}});
+    let read = |value: &Value| {
+        db.execute(
+            "INSERT OR REPLACE INTO summaries VALUES(?1,0,?2)",
+            [digest, &value.to_string()],
+        )
+        .unwrap();
+        cli(root, "list", "")["items"][0].clone()
+    };
+    assert_eq!(read(&summary)["progress"], summary);
+    for (key, value) in [
+        ("phase", json!("unexpected")),
+        ("excluded", json!(7)),
+        ("evaluated", json!(1)),
+        ("exclusions", json!({"text":8})),
+        ("exclusions", json!({"missing_partition":8,"unsettled":0})),
+    ] {
+        let mut invalid = summary.clone();
+        invalid["event_gaps"][key] = value;
+        assert_eq!(read(&invalid), entry);
+    }
+    for (key, value) in [
+        ("permission", json!("unknown")),
+        ("report", json!("a".repeat(64))),
+        ("attempts", json!(3)),
+        ("status", json!("complete")),
+        ("reason", json!("permission")),
+        ("event_gaps", Value::Null),
+    ] {
+        let mut invalid = summary.clone();
+        invalid[key] = value;
+        assert_eq!(read(&invalid), entry);
+    }
+    summary["attempts"] = json!(3);
+    summary["event_gaps"]["phase"] = json!("validation");
+    summary["event_gaps"]["evaluated"] = json!(1);
+    assert_eq!(read(&summary)["progress"], summary);
+    summary["event_gaps"]["evaluated"] = json!(2);
+    assert_eq!(read(&summary), entry);
+}
+
+#[test]
+fn event_completion_requires_a_surviving_observation_even_when_no_window_fits() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let entry = cli(root, "register", &body(&evidence()));
+    let digest = entry["plan"]["digest"].as_str().unwrap();
+    let db = rusqlite::Connection::open(root.join("research-v2/requests.sqlite")).unwrap();
+    let read = |value: &Value| {
+        db.execute(
+            "INSERT OR REPLACE INTO summaries VALUES(?1,0,?2)",
+            [digest, &value.to_string()],
+        )
+        .unwrap();
+        cli(root, "list", "")["items"][0].clone()
+    };
+    let mut summary = json!({"revision":0,"status":"complete","reason":"none","synced_at":1,
+        "accepted":[2,3,5],"pending":[],"attempts":4,"failures":0,"duplicates":0,
+        "conflicts":0,"sessions":[],"permission":"generated","report":"a".repeat(64),
+        "verdict":"simulation","resource_trend":"unknown","paper":"unknown","coverage":"unknown",
+        "event_finding":{"chosen_lag":2,"at_boundary":true,"tied":1,
+            "evaluated":1,"excluded":7,"exclusions":{"missing_partition":7},
+            "overlapping":0,"joint_misses":0,"hit_rate":"1","baseline_rate":"0",
+            "brier":null,"baseline_brier":null,"score":null,"mean_net_return":"0.002",
+            "source_sha256":"b".repeat(64),"development_sha256":"c".repeat(64),
+            "holdout_sha256":"d".repeat(64),"code_sha256":"e".repeat(64),"checkpoint":"f".repeat(64)}
+    });
+    assert_eq!(read(&summary)["progress"], summary);
+    for (key, value) in [
+        ("hit_rate", Value::Null),
+        ("hit_rate", json!("0.5")),
+        ("baseline_rate", json!("0.5")),
+        ("joint_misses", json!(1)),
+        ("hit_rate", json!("1E-99999")),
+        ("baseline_rate", Value::Null),
+        ("mean_net_return", Value::Null),
+        ("score", json!("1")),
+        ("baseline_brier", json!("0")),
+    ] {
+        let mut invalid = summary.clone();
+        invalid["event_finding"][key] = value;
+        assert_eq!(read(&invalid), entry);
+    }
+    let mut thirds = summary.clone();
+    let paired = &mut thirds["event_finding"];
+    paired["evaluated"] = json!(3);
+    paired["hit_rate"] = json!("0.3333333333333333333333333333333333");
+    paired["baseline_rate"] = json!("0.6666666666666666666666666666666667");
+    paired["score"] = json!("-0.5");
+    assert_eq!(read(&thirds)["progress"], thirds);
+    thirds["event_finding"]["joint_misses"] = json!(1);
+    assert_eq!(read(&thirds)["progress"], thirds);
+    thirds["event_finding"]["joint_misses"] = json!(2);
+    assert_eq!(read(&thirds), entry);
+    thirds["event_finding"]["baseline_rate"] = json!("0");
+    thirds["event_finding"]["score"] = json!("0.5");
+    assert_eq!(read(&thirds)["progress"], thirds);
+    thirds["event_finding"]["joint_misses"] = json!(1);
+    assert_eq!(read(&thirds), entry);
+    thirds["event_finding"]["joint_misses"] = json!(2);
+    thirds["event_finding"]["hit_rate"] = json!("0.3333333333333333333333333333333334");
+    assert_eq!(read(&thirds), entry);
+
+    let real = summary.clone();
+    let finding = &mut summary["event_finding"];
+    finding["evaluated"] = json!(0);
+    finding["excluded"] = json!(8);
+    finding["exclusions"] = json!({"missing_partition":8});
+    for key in ["hit_rate", "baseline_rate", "mean_net_return"] {
+        finding[key] = Value::Null;
+    }
+    assert_eq!(read(&summary), entry);
+    summary["event_gaps"] = json!({"phase":"holdout","evaluated":0,"excluded":8,
+        "exclusions":{"missing_partition":8}});
+    assert_eq!(read(&summary), entry);
+
+    // Real reports can refute a hypothesis, never approve it.
+    let mut request = evidence();
+    request["snapshot"] = json!("6".repeat(64));
+    request["research_id"] = json!("private-example");
+    let other = cli(root, "register", &body(&request));
+    let key = other["plan"]["digest"].as_str().unwrap();
+    let mut recorded = real;
+    recorded["permission"] = json!("report_approved");
+    for (n, hits, baseline, misses, score, net, rejected) in [
+        (1, "1", "0", 0, Value::Null, "1E-33", false),
+        (1, "0", "0", 1, Value::Null, "-0.001", true),
+        (1, "0", "0", 1, Value::Null, "-0E-20", true),
+        (2, "1", "1", 0, json!("0"), "0.01", true),
+        (2, "0.5", "1", 0, json!("-0.5"), "0.01", true),
+        (2, "1", "0", 0, json!("1"), "0.01", false),
+    ] {
+        recorded["event_finding"]["evaluated"] = json!(n);
+        recorded["event_finding"]["hit_rate"] = json!(hits);
+        recorded["event_finding"]["baseline_rate"] = json!(baseline);
+        recorded["event_finding"]["joint_misses"] = json!(misses);
+        recorded["event_finding"]["mean_net_return"] = json!(net);
+        recorded["event_finding"]["score"] = score;
+        for verdict in ["rejected", "inconclusive"] {
+            recorded["verdict"] = json!(verdict);
+            db.execute(
+                "INSERT OR REPLACE INTO summaries VALUES(?1,0,?2)",
+                [key, &recorded.to_string()],
+            )
+            .unwrap();
+            let items = cli(root, "list", "");
+            let current = items["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["plan"]["digest"] == key)
+                .unwrap();
+            if (verdict == "rejected") == rejected {
+                assert_eq!(current["progress"], recorded);
+            } else {
+                assert_eq!(current, &other);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn evidence_binds_every_dimension_without_migrating_old_daily_plans() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    let ok = StatusCode::OK;
+    let e = evidence();
+    let preview = call(root, "/preview", Some(body(&e)), ok).await;
+    assert_eq!(preview, cli(root, "preview", &body(&e)));
+    assert_eq!(
+        preview["digest"],
+        "6be7a11f06a10a6b68b02c491955e67132c989d2d5d78a77f6ba2e3e1cca4f28"
+    );
+    assert_eq!(preview["canonical"], e.to_string());
+    assert_eq!(call(root, "", Some(body(&e)), ok).await["plan"], preview);
+    assert_eq!(cli(root, "register", &body(&e))["plan"], preview);
+    let mut newer = e.clone();
+    newer["as_of_ns"] = json!("1704067200000000001");
+    assert_ne!(
+        call(root, "/preview", Some(body(&newer)), ok).await["digest"],
+        preview["digest"]
+    );
+    call(root, "", Some(body(&newer)), StatusCode::CONFLICT).await;
+    call(root, "", Some(body(&mock())), ok).await;
+    assert_eq!(cli(root, "list", "")["items"].as_array().unwrap().len(), 2);
+    for (template, category) in [
+        ("event-surprise-v1", "earnings"),
+        ("decision-window-v1", "macro"),
+        ("news-window-v1", "news"),
+        ("prediction-audit-v1", "prediction"),
+        ("drawdown-audit-v1", "drawdown"),
+        ("expiry-pricing-v1", "expiry"),
+        ("intraday-direction-v1", "intraday"),
+    ] {
+        let mut spec = e.clone();
+        spec["template"] = json!(template);
+        spec["category"] = json!(category);
+        call(root, "/preview", Some(body(&spec)), ok).await;
+    }
+}
+
+#[tokio::test]
+async fn evidence_refuses_ambiguous_dates_permissions_and_unknown_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let bad = StatusCode::UNPROCESSABLE_ENTITY;
+    let e = evidence();
+    for (k, v) in [
+        ("schema", json!("research.v2")),
+        ("category", json!("intraday")),
+        ("timezone", json!("America/New_York")),
+        ("as_of_ns", json!("1704067200.000000001")),
+        ("latency_ns", json!(1)),
+        ("latency_ns", json!("-1")),
+        ("source_id", json!("../demo")),
+        ("source_id", json!("a非")),
+        ("instrument", json!("x")),
+        ("window_ns", json!("0")),
+        ("window_ns", json!("01")),
+        ("window_ns", json!("9".repeat(4096))),
+        ("grant", json!(true)),
+        ("visibility", json!("live")),
+        ("verification", json!("historical")),
+        ("compute", json!("gpu_only")),
+        ("model", json!("other")),
+        ("card_digest", Value::Null),
+        ("as_of_ns", json!("9223372036854775808")),
+        ("cost_bps", json!("0.00000000000000001")),
+        ("budget", json!("unlimited")),
+        ("trials", json!(4)),
+    ] {
+        let mut request = e.clone();
+        request[k] = v;
+        call(root, "/preview", Some(body(&request)), bad).await;
+    }
+    let mut daily = mock();
+    daily["visibility"] = Value::Null;
+    call(root, "/preview", Some(body(&daily)), bad).await;
+    let twice = e.to_string().replacen('{', r#"{"visibility":"public","#, 1);
+    call(root, "", Some(json!({"content":twice}).to_string()), bad).await;
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
+}

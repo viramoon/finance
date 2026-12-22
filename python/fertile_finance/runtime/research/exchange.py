@@ -12,10 +12,12 @@ import os
 from functools import lru_cache
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import re
 import time
 
 from ...core.research_plan import (
+    TEMPLATE,
     MAX_PART,
     MAX_RECORD,
     Plan,
@@ -27,6 +29,10 @@ from ...core.research_plan import (
     verify,
 )
 from ...core.study_request import Control, Directive, Request
+from ...core.study_evidence import EvidenceRequest, EvidencePlan, load_request
+from ...data_layer.event_projection import filename, index
+from ...domain.event_trial import preflight
+from .event_inputs import approved_projection, synthetic_plan, verify_simulation
 from ...data_layer.research_snapshot import panel
 from ...domain import research_search
 from .package import worker_package
@@ -50,10 +56,6 @@ class Stopped(ValueError):
 def access(folder: Folder, check: Callable[[], object], expires_at: int):
     """Non-recursive local authority check around every Drive subprocess."""
     check()
-    if not isinstance(folder, Drive):
-        yield
-        check()
-        return
     saved = folder.check, folder.expires_at, folder.deadline
 
     def guard():
@@ -93,8 +95,19 @@ def private_json(path: Path) -> dict:
     return result
 
 
-@lru_cache(maxsize=1)
-def engine() -> str:
+@lru_cache(maxsize=8)
+def engine(template: str = TEMPLATE) -> str:
+    if template != TEMPLATE:
+        return digest(
+            encode(
+                [
+                    digest(worker_package(template)),
+                    research_search.SEARCH_VERSION,
+                    digest(Path(research_search.__file__).read_bytes()),
+                    "exchange.v3",
+                ]
+            )
+        )
     return digest(
         encode(
             [
@@ -264,8 +277,15 @@ class Exchange:
         found = {}
         ids = {}
         blocked = set()
-        for key, record in self.records(self.inputs, "v2-release-").items():
+        releases = (
+            (version, record)
+            for version in ("v2", "v3")
+            for record in self.records(self.inputs, version + "-release-").values()
+        )
+        for version, record in releases:
             release = Release.load(record)
+            if release.request.schema != "research." + version:
+                raise Conflict("Wrong discovery namespace")
             r = release.request
             identity = (r.research_id, r.version)
             first = ids.setdefault(identity, r.key)
@@ -375,6 +395,8 @@ class Exchange:
             self.control(r, changes, grant=grant)
         if previous is not None:
             return previous
+        if isinstance(r, EvidenceRequest):
+            return self.publish_projection(r, source, permission)
         if r.snapshot == "synthetic":
             study = prepare(
                 seed=r.seed,
@@ -409,6 +431,42 @@ class Exchange:
                 put(self.inputs, name, content)
             return self.manifests()[r.key]
 
+    def publish_projection(
+        self, r: EvidenceRequest, source: Local | None, permission: Callable
+    ):
+        """A publisher with real inputs never receives a path to the evaluator vault."""
+        permission()
+        with TemporaryDirectory(dir=self.state.root) as temp:
+            if r.snapshot == "synthetic":
+                local = Local(Path(temp) / "development")
+                plan = synthetic_plan(r, local, Local(Path(temp) / "generated"))
+            else:
+                if source is None or not isinstance(self.inputs, Drive):
+                    raise PermissionError(
+                        "Approved event vault and destinations required"
+                    )
+                local = source
+                plan = approved_projection(r, local)
+            r.bind(plan)
+            plan.require_time()
+            release = Release(r, plan, engine(r.template))
+            raw = local.require(f"part-{plan.study}.bin")
+            preflight(plan, raw, local.require, r.train, r.validation, check=permission)
+            with access(self.inputs, permission, r.expires_at):
+                for key, size, _ in index(plan, raw, final=False):
+                    permission()
+                    name = filename(key)
+                    data = verify(local.require(name, size), key)
+                    put(self.inputs, name, data)
+                for name, data in (
+                    (f"part-{plan.study}.bin", raw),
+                    (f"v2-input-{plan.key}.json", encode(asdict(plan))),
+                    (f"v3-release-{release.key}.json", encode(release.record())),
+                ):
+                    permission()
+                    put(self.inputs, name, data)
+            return self.manifests()[r.key]
+
 
 @dataclass(frozen=True)
 class Release:
@@ -433,9 +491,11 @@ class Release:
         if set(m) != {"request", "plan", "engine", "protocol"}:
             raise Conflict("Unknown manifest key")
         raw = encode(m["request"])
-        r = Request.load(raw, digest(raw))
+        r = load_request(raw, digest(raw))
         raw = encode(m["plan"])
-        plan = Plan.load(raw, digest(raw))
+        plan = (EvidencePlan if isinstance(r, EvidenceRequest) else Plan).load(
+            raw, digest(raw)
+        )
         r.bind(plan)
         if encode(m["protocol"]) != encode(protocol(r, plan)):
             raise Conflict("Unknown design or selection rule")
@@ -450,29 +510,64 @@ class Release:
             return self._load_input(ex)
 
     def _load_input(self, ex: Exchange) -> bytes:
-        if self.engine != engine() or self.plan.runner != digest(worker_package()):
+        if self.engine != engine(self.request.template) or self.plan.runner != digest(
+            worker_package(self.request.template)
+        ):
             raise ValueError("Unsupported engine")
         p = self.plan
         plan = ex.inputs.get(f"v2-input-{p.key}.json")
         if plan is None:
             raise MissingInput("Missing plan")
         verify(plan, p.key)
-        if p.source == "synthetic":
+        if p.source == "synthetic" and not isinstance(p, EvidencePlan):
             authorize(p, None)
         key = f"part-{p.study}.bin"
-        data = ex.state.get(key, MAX_PART)
+        limit = MAX_RECORD if isinstance(p, EvidencePlan) else MAX_PART
+        data = ex.state.get(key, limit)
         if data is None:
-            data = ex.inputs.get(key, MAX_PART)
+            if self.request.compute == "data_local":
+                raise MissingInput("Preload the verified input on this node")
+            data = ex.inputs.get(key, limit)
             if data is None:
                 raise MissingInput("Missing development input")
             verify(data, p.study)
             ex.state.put(key, data)
-        check_panel(self.request, p, data)
+        if isinstance(p, EvidencePlan):
+            index(p, data, final=False)
+            if p.source == "synthetic":
+                # A synthetic label never authorizes the use of an externally
+                # supplied, unreviewed projection.
+                if not isinstance(self.request, EvidenceRequest):
+                    raise Conflict("Unexpected projection")
+                verify_simulation(self.request, p)
+        else:
+            check_panel(self.request, p, data)
         return data
 
 
 def protocol(r: Request, p: Plan) -> dict:
     """Compile the closed template. Consumers must reproduce all these rules."""
+    if isinstance(r, EvidenceRequest):
+        return {
+            "hypothesis": "positive_paired_rolling_loss_reduction"
+            if r.baseline == "matched-probability-v1"
+            else "positive_paired_rolling_hit_advantage",
+            "alternative": "baseline_or_friction_explains_hit_rate",
+            "reject_if": [
+                "nonpositive_paired_advantage",
+                "nonpositive_net_when_measured",
+            ],
+            "scope": asdict(r.scope),
+            "design": r.design,
+            "permission": "generated"
+            if p.source == "synthetic"
+            else "separate_grants_per_purpose",
+            "objective": "maximum_validation_rolling_advantage_then_shortest_window",
+            "bounds": "nonoverlap_utc_decision_dates_no_labels_across_splits",
+            "rounds": (r.trials + r.batch_size - 1) // r.batch_size,
+            "limits": {"attempts": r.limit, "attempt_seconds": p.attempt_seconds},
+            "report": "event-evidence.v1",
+        }
     return {
         "hypothesis": "positive_forward_rank_ic_and_net_excess",
         "alternative": "market_drift_or_costs",
