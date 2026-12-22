@@ -108,6 +108,54 @@ class FactorStoreTests(unittest.TestCase):
             )
         )
 
+    def test_publication_receipt_cannot_follow_a_later_writer(self):
+        from fertile_finance.runtime.research import factor_store
+
+        second = DurableFactorCatalog(Local(self.area / "second").root)
+        other = replace(self.factor, factor_id="second")
+        head = second.register(other, expected=EMPTY, reviewer="other")
+        observed = []
+
+        def interleave(*args, **kwargs):
+            path = publish_factor_read_snapshot(*args, **kwargs)
+            observed.append(digest(path.read_bytes()))
+            approval = self.area / "other-approval"
+            approval.write_bytes(
+                encode(
+                    {
+                        "schema": "factor-publication.v1",
+                        "head": head,
+                        "prior_digest": observed[0],
+                        "as_of": AS_OF.isoformat(),
+                        "expires_at": int(time.time()) + 100,
+                        "items": [
+                            {
+                                "factor_id": item.factor_id,
+                                "version": item.version,
+                                **asdict(self.access),
+                            }
+                            for item in (self.factor, other)
+                        ],
+                    }
+                )
+            )
+            approval.chmod(0o600)
+            with patch.object(
+                factor_store,
+                "publish_factor_read_snapshot",
+                publish_factor_read_snapshot,
+            ):
+                observed.append(second.publish(self.data, approval)["snapshot"])
+            return path
+
+        with patch.object(factor_store, "publish_factor_read_snapshot", interleave):
+            first = self.publish()
+        self.assertEqual(first["head"], self.head)
+        self.assertEqual(first["snapshot"], observed[0])
+        self.assertNotEqual(*observed)
+        self.assertEqual(digest(self.path.read_bytes()), observed[1])
+        self.assertEqual(len(json.loads(self.path.read_bytes())["factors"]), 2)
+
     def test_revision_conflict_reopening_revocation_and_mirror(self):
         self.assertEqual(
             self.store.register(self.factor, expected=self.head, reviewer="review"),

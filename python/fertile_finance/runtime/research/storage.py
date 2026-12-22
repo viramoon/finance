@@ -46,6 +46,8 @@ def _name(name: str) -> str:
 
 class Folder(ABC):
     deadline = float("inf")
+    expires_at = float("inf")
+    check: Callable[[], None] = staticmethod(lambda: None)
 
     @abstractmethod
     def get(self, name: str, limit: int = MAX_RECORD) -> bytes | None: ...
@@ -96,6 +98,7 @@ class Local(Folder):
                 os.fsync(file.fileno())
             if target.exists() or target.is_symlink():
                 raise ValueError("Research object already exists")
+            self.check()
             path.replace(target)
         self.flush()
 

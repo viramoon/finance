@@ -89,6 +89,12 @@ pub(super) fn bounds(value: &str) -> Option<(bool, bool)> {
 fn valid_summary(p: &StudyProgress, r: &Request) -> bool {
     let mut lags = std::collections::BTreeSet::new();
     let completed = p.status == "complete";
+    if p.event_gaps.is_some()
+        != (r.schema == "research.v3" && p.status == "blocked" && p.reason == "no_score")
+        || p.event_gaps.as_ref().is_some_and(|gaps| !gaps.valid(p, r))
+    {
+        return false;
+    }
     if !(p.permission == "unknown"
         || (p.permission == "generated" && r.snapshot == "synthetic")
         || (p.permission == "report_approved" && r.snapshot != "synthetic"))

@@ -397,7 +397,8 @@ class DurableFactorCatalog:
                 ):
                     raise PermissionError("Publication approval changed or expired")
 
-            path = publish_factor_read_snapshot(
+            snapshots: list[str] = []
+            publish_factor_read_snapshot(
                 data_root,
                 as_of=as_of,
                 permissions=permissions,
@@ -405,5 +406,7 @@ class DurableFactorCatalog:
                 evaluations=view.evaluations,
                 prior_digest=check_digest(grant["prior_digest"]),
                 authorize=authorize,
+                receipt=snapshots.append,
             )
-            return view.brief() | {"snapshot": digest(path.read_bytes())}
+            (published,) = snapshots
+            return view.brief() | {"snapshot": published}

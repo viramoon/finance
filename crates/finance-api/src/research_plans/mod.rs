@@ -115,6 +115,8 @@ pub struct StudyProgress {
     pub finding: Option<StudyFinding>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event_finding: Option<evidence::EventFinding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_gaps: Option<evidence::EventGaps>,
     pub revision: u32,
     pub synced_at: i64,
     pub status: String,

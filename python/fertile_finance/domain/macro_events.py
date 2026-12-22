@@ -24,6 +24,19 @@ def _pending(reason: str) -> dict:
     return {"status": "pending", "reason": reason}
 
 
+def earnings_identity(event: dict) -> bool:
+    details = event["details"]
+    return (
+        details.get("category") == "earnings"
+        or "eps" in event["measure"].lower()
+        or "earnings_per_share" in event["measure"].lower()
+        or bool(
+            {"issuer", "issuer_id", "cik", "eps_basis", "split_basis", "fiscal_period"}
+            & details.keys()
+        )
+    )
+
+
 def _same_basis(forecast: dict, report: dict) -> bool:
     a, b = forecast["details"], report["details"]
     if (
@@ -34,21 +47,7 @@ def _same_basis(forecast: dict, report: dict) -> bool:
     ):
         return False
     keys = ("issuer", "fiscal_period", "currency", "split_basis", "eps_basis")
-    if (
-        "eps" in report["measure"].lower()
-        or b.get("category") == "earnings"
-        or any(
-            k in a or k in b
-            for k in (
-                "issuer",
-                "issuer_id",
-                "cik",
-                "eps_basis",
-                "split_basis",
-                "fiscal_period",
-            )
-        )
-    ):
+    if earnings_identity(report) or earnings_identity(forecast):
         if (
             not all(a.get(k, "").strip() and a[k] == b.get(k) for k in keys)
             or not re.fullmatch("[A-Z]{3}", a["currency"])

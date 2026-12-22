@@ -2,6 +2,7 @@
 
 from calendar import timegm
 from collections.abc import Iterator
+from contextlib import ExitStack
 from dataclasses import asdict, replace
 from datetime import date, timedelta
 from functools import lru_cache
@@ -10,6 +11,7 @@ from itertools import islice
 import os
 from pathlib import Path
 import stat
+from tempfile import TemporaryDirectory
 import time
 
 from ...core.research_plan import (
@@ -40,6 +42,11 @@ from .package import worker_package
 from .storage import Local, external, read_file
 
 
+# Fixed full sessions only for the 2023 synthetic tape. The real compiler
+# always uses the pinned XNYS calendar, including actual shortened sessions.
+_SKIP_2023 = {102, 116, 220, 407, 529, 619, 703, 704, 904, 1123, 1124, 1225}
+
+
 def _synthetic_rows(r: EvidenceRequest) -> Iterator[dict]:
     origin = date(2023, 1, 3)
     width = timestamp(r.window_ns)
@@ -49,9 +56,13 @@ def _synthetic_rows(r: EvidenceRequest) -> Iterator[dict]:
     previous_rate = None
     rate = 80
     for i in range(r.train + r.validation + max(8, max(r.lookbacks))):
-        while origin.weekday() > 4:
+        while origin.weekday() > 4 or origin.month * 100 + origin.day in _SKIP_2023:
             origin += timedelta(days=1)
+        if origin.year != 2023:
+            raise ValueError("Outside the synthetic full-session calendar")
         at = (timegm(origin.timetuple()) + 15 * 3600) * 1_000_000_000
+        summer = date(2023, 3, 12) <= origin < date(2023, 11, 5)
+        session_close = at + (5 if summer else 6) * 3_600_000_000_000
         through = at + delay + width
         signal = 1 if (i + r.seed) % 3 else -1
         right = 1 if (i + r.seed) % 5 else -1
@@ -84,7 +95,7 @@ def _synthetic_rows(r: EvidenceRequest) -> Iterator[dict]:
                     outcome=int(signal * right == 1),
                 )
         elif r.category == "expiry":
-            through = at + 4 * 3600 * 1_000_000_000
+            through = session_close
             values = {
                 "spot": "100",
                 "strike": "100",
@@ -216,14 +227,14 @@ def _synthetic_rows(r: EvidenceRequest) -> Iterator[dict]:
                             "published_ns": str(at),
                             "captured_ns": str(at),
                             "source_tz": "UTC",
-                            "source_ref": "demo",
+                            "source_ref": digest(b"demo"),
                             "symbols": r.instrument,
                             "revision": "1",
                         },
                     }
                 )
             else:
-                values["session_close_ns"] = str(at + 5 * 3600 * 1_000_000_000)
+                values["session_close_ns"] = str(session_close)
         yield {
             "decision_ns": str(at),
             "available_ns": str(at),
@@ -515,25 +526,65 @@ def project(
     if source.is_relative_to(holdout_source) or holdout_source.is_relative_to(source):
         raise PermissionError("Use disjoint evidence vaults")
     dev, hidden = Local(source), Local(holdout_source)
-    with dev.locked(), hidden.locked():
+    # Never put unvalidated rows (including rejected late labels) in either
+    # recipient's directory. Only the offline compiler sees this private area.
+    work = Local(external(records).parent)
+    with TemporaryDirectory(prefix="compile-", dir=work.root) as scratch:
+        training = Local(Path(scratch) / "development")
+        testing = Local(Path(scratch) / "holdout")
         plan = _build(
             r,
             _projection_rows(external(records), source_digest),
             source_digest,
             license_digest,
-            dev,
-            hidden,
+            training,
+            testing,
             simulation=False,
         )
         bound = replace(r, snapshot=plan.key)
         bound.bind(plan)
-        if (
-            read_file(external(approval), MAX_RECORD, private=True) != approved
-            or read_file(external(spec), 16384, private=True) != raw
-        ):
-            raise PermissionError("Projection approval or specification changed")
-        plan.require_time()
-        dev.put(f"plan-{plan.key}.json", encode(asdict(plan)))
+
+        def authorize():
+            if (
+                read_file(external(approval), MAX_RECORD, private=True) != approved
+                or read_file(external(spec), 16384, private=True) != raw
+            ):
+                raise PermissionError("Projection approval or specification changed")
+            plan.require_time()
+
+        with dev.locked(), hidden.locked(), ExitStack() as rollback:
+            # Local._create rechecks immediately before exposing each file.
+            dev.check = hidden.check = authorize
+            # Roll back only objects created by this invocation under the
+            # per-vault writer locks. Existing generations can share slices.
+            rollback.callback(dev.flush)
+            rollback.callback(hidden.flush)
+
+            def deliver(vault: Local, name: str, value: bytes):
+                authorize()
+                existing = vault.get(name, len(value))
+                if existing is None:
+                    rollback.callback((vault.root / name).unlink, missing_ok=True)
+                    vault.put(name, value)
+                elif existing != value:
+                    raise ValueError("Conflicting approved evidence object")
+                authorize()
+
+            for staged, destination, key, final in (
+                (testing, hidden, plan.holdout, True),
+                (training, dev, plan.study, False),
+            ):
+                manifest = f"part-{key}.bin"
+                data = staged.require(manifest)
+                for ref, size, _ in index(plan, data, final=final):
+                    name = filename(ref)
+                    part = verify(staged.require(name, size), ref)
+                    if len(part) != size:
+                        raise ValueError("Incomplete staged evidence")
+                    deliver(destination, name, part)
+                deliver(destination, manifest, data)
+            deliver(dev, f"plan-{plan.key}.json", encode(asdict(plan)))
+            rollback.pop_all()
     return {
         "content": encode(asdict(bound)).decode(),
         "snapshot": plan.key,
@@ -565,8 +616,6 @@ def stage_slices(
 def generated_holdout(r: EvidenceRequest, p: EvidencePlan, destination: Local) -> bytes:
     # Rebuild fixtures only on the independent evaluator; never create the
     # hidden partition in the development cache.
-    from tempfile import TemporaryDirectory
-
     with TemporaryDirectory(dir=destination.root) as temp:
         if synthetic_plan(r, Local(Path(temp)), destination) != p:
             raise ValueError("Changed synthetic release")

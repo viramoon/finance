@@ -4,7 +4,6 @@ from collections import Counter, deque
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, localcontext
-import re
 from zoneinfo import ZoneInfo
 
 from ..core.research_decimal import RESEARCH_CONTEXT
@@ -131,19 +130,10 @@ def _direction(value):
 
 
 def _event(p: EvidencePlan, item: dict):
-    from ..core.macro_event import check_event
+    from .event_disclosure import check_projected
 
-    check_event(item, annotated=True)
-    check_digest(item["batch"])
-    if (
-        item["checkpoint"] != p.checkpoint
-        or item["source"] != p.scope.source_id
-        or not re.fullmatch(
-            r"[A-Za-z0-9][A-Za-z0-9_.@-]{0,159}", item["source_version"]
-        )
-        or not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,63}", item["license"])
-        or "body" in item["details"]
-    ):
+    check_projected(item)
+    if item["checkpoint"] != p.checkpoint or item["source"] != p.scope.source_id:
         raise ValueError("Unapproved event provenance")
 
 
@@ -365,7 +355,7 @@ def observation(p: EvidencePlan, row: dict, phase_limit: int) -> Pair | str:
         return _expiry(x, at, through, earliest, width, fee, benchmark)
     if s.category in ("macro", "earnings"):
         from ..core.macro_event import visible_time
-        from .macro_events import evaluate_surprise
+        from .macro_events import earnings_identity, evaluate_surprise
 
         _fields(x, "events marks")
         events, marks = x["events"], x["marks"]
@@ -373,14 +363,11 @@ def observation(p: EvidencePlan, row: dict, phase_limit: int) -> Pair | str:
             raise ValueError("Expected an ordered event projection")
         for item in events:
             _event(p, item)
-            if (
-                "body" in item["details"]
-                or item["source"] != s.source_id
-                or (
-                    item["details"].get("category") == "earnings"
-                    or "eps" in item["measure"].lower()
-                )
-                != (s.category == "earnings")
+            # A forecast has category forecast_snapshot. Determine the study
+            # from the report and check the pair's identity in _same_basis.
+            if item["details"].get("category") == "news" or (
+                item["kind"] in {"first", "decision"}
+                and earnings_identity(item) != (s.category == "earnings")
             ):
                 raise ValueError("Mixed event categories")
             if visible_time(item, s.visibility) > at:

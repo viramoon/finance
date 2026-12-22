@@ -56,10 +56,6 @@ class Stopped(ValueError):
 def access(folder: Folder, check: Callable[[], object], expires_at: int):
     """Non-recursive local authority check around every Drive subprocess."""
     check()
-    if not isinstance(folder, Drive):
-        yield
-        check()
-        return
     saved = folder.check, folder.expires_at, folder.deadline
 
     def guard():

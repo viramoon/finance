@@ -5,7 +5,7 @@ from pathlib import Path
 import unittest
 import test_macro_archive as fixture
 
-from fertile_finance.core.macro_event import FIELDS
+from fertile_finance.core.macro_event import FIELDS, row_digest
 from fertile_finance.core.research_plan import decode, digest, encode
 from fertile_finance.domain.decision_window import decision_signal
 from fertile_finance.core.study_evidence import EvidencePlan, sample_request
@@ -36,6 +36,19 @@ class JoinedInput(unittest.TestCase):
         path.write_bytes(value if isinstance(value, bytes) else encode(value))
         path.chmod(0o600)
         return path
+
+    def test_synthetic_tape_uses_real_full_sessions_in_both_seasons(self):
+        for template in ("intraday-direction-v1", "expiry-pricing-v1"):
+            req = replace(
+                sample_request(template, 4102444800),
+                train=114,
+                validation=3,
+                lookbacks=(2, 3, 111),
+            )
+            rows = list(_synthetic_rows(req))
+            self.assertEqual(len(rows), 228)
+            for row in rows:
+                _local_session(req, row)
 
     def test_actual_session_boundary_on_black_friday_and_thanksgiving(self):
         for template, key in (
@@ -161,6 +174,115 @@ class JoinedInput(unittest.TestCase):
                     "macro-input", output=self.area / "denied", **(args | delta)
                 )
             self.assertFalse((self.area / "denied").exists())
+
+    def test_simultaneous_indicators_keep_the_approved_order_and_overlap_once(self):
+        request = replace(
+            sample_request("event-surprise-v1", 4102444800), snapshot="0" * 64
+        )
+        events, tape = [], []
+        for day, row in enumerate(_synthetic_rows(request)):
+            del row["available_ns"], row["recorded_ns"]
+            pair = row["observation"].pop("events")
+            for i, measure in enumerate(("head", "core")):
+                series = [
+                    {k: item[k] for k in FIELDS} | {"measure": measure} for item in pair
+                ]
+                events.extend(series)
+                trigger = series[-1]
+                tape.append(
+                    row
+                    | {k: trigger[k] for k in ("series", "measure", "period")}
+                    | {
+                        "event_sha256": row_digest(trigger),
+                        "ref": f"{2 * day + i:064x}",
+                    }
+                )
+        raw = b"".join(encode(row) + b"\n" for row in tape)
+        records = self.area / "joined"
+        spec = self.write("spec", asdict(request))
+        params = dict(
+            spec=spec,
+            tape=self.write("tape", raw),
+            tape_sha256=digest(raw),
+            config=self.history.config,
+            checkpoint=self.history.publish(events),
+        )
+        audit = self.invoke("macro-input", output=records, **params)
+        self.assertEqual(
+            [decode(line)["ref"] for line in records.read_bytes().splitlines()],
+            [row["ref"] for row in tape],
+        )
+        self.assertEqual(
+            self.invoke("macro-input", output=self.area / "replayed", **params), audit
+        )
+        approval = self.write(
+            "grant",
+            {
+                "schema": "projection-grant.v1",
+                "design": request.design,
+                "input_sha256": audit["input_sha256"],
+                "license_digest": digest(b"paired"),
+                "record_local": True,
+                "cross_device": True,
+                "derive_non_display": True,
+                "retain_outputs": True,
+                "redistribute": False,
+                "expires_at": request.expires_at,
+            },
+        )
+        dev, hidden = Local(self.area / "dev"), Local(self.area / "final")
+        result = self.invoke(
+            "project",
+            spec=spec,
+            records=records,
+            approval=approval,
+            source=dev.root,
+            holdout_source=hidden.root,
+        )
+        key = result["snapshot"]
+        plan = EvidencePlan.load(dev.require(f"plan-{key}.json"), key)
+        scores = evaluate_events(
+            plan, dev.require(f"part-{plan.study}.bin"), dev.require, 2, None
+        )
+        self.assertEqual(scores["validation"]["evaluated"], request.validation)
+        self.assertEqual(scores["validation"]["overlapping"], request.validation)
+
+    def test_news_archive_keeps_original_text_only_in_its_licensed_boundary(self):
+        req = replace(sample_request("news-window-v1", 4102444800), snapshot="0" * 64)
+        row = next(_synthetic_rows(req))
+        del row["available_ns"], row["recorded_ns"]
+        src = row["observation"].pop("event")
+        event = {k: src[k] for k in FIELDS}
+        ref = "https://example.invalid/note"
+        event["details"].update(
+            source_ref=ref, body="synthetic article", headline="example headline"
+        )
+        row.update({k: event[k] for k in ("series", "measure", "period")})
+        row["event_sha256"] = row_digest(event)
+        raw = encode(row) + b"\n"
+        self.history.grant["retain_news_text"] = True
+        self.history.reset_config()
+        out = self.area / "approved"
+        self.invoke(
+            "macro-input",
+            spec=self.write("spec", asdict(req)),
+            tape=self.write("tape", raw),
+            tape_sha256=digest(raw),
+            config=self.history.config,
+            checkpoint=self.history.publish([event]),
+            output=out,
+        )
+        data = out.read_bytes()
+        for text in (ref, "synthetic article", "example headline"):
+            self.assertNotIn(text.encode(), data)
+        projected = decode(data[:-1])["observation"]["event"]
+        self.assertEqual(projected["details"]["source_ref"], digest(ref.encode()))
+        self.assertEqual(projected["details"]["archive_sha256"], row_digest(event))
+        self.assertEqual(projected["row_sha256"], row_digest(projected))
+        self.assertNotEqual(row_digest(event), row_digest(projected))
+        self.assertEqual(
+            self.history.read(event["available_ns"])[0]["details"], event["details"]
+        )
 
     def test_publish_decisions_joins_only_the_earlier_matching_metric_and_group(self):
         req = replace(

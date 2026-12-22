@@ -12,6 +12,7 @@ from ...core.study_evidence import EvidencePlan
 from ...data_layer.event_projection import filename, index as slice_index, check_split
 from .events import Event
 from .package import worker_package
+from .resources import Monitor
 from .exchange import (
     Conflict,
     Exchange,
@@ -55,9 +56,12 @@ def protected_db(path: Path, *, existing=False) -> sqlite3.Connection:
 
 
 class Ledger:
-    def __init__(self, ex: Exchange, grant: Path | None):
+    def __init__(
+        self, ex: Exchange, grant: Path | None, monitor: Monitor | None = None
+    ):
         self.ex = ex
         self.grant = grant
+        self.monitor = monitor
         self.db = protected_db(ex.state.root / "charges.sqlite")
         self.db.executescript("""
           CREATE TABLE IF NOT EXISTS outbox (
@@ -375,11 +379,24 @@ class Ledger:
                 raise Conflict("Local upload name does not match content")
             try:
                 expires_at = r.expires_at
+                admission = None
+                reconciled = False
                 if delivery != "research":
                     check_grant(self.ex, r, self.grant, delivery)
                 if name.startswith("v2-event-"):
                     e = Event.load(decode(raw))
-                    if e.kind == "accepted" and self.ex.outputs.get(name) is None:
+                    if e.kind == "accepted":
+                        # Reconcile a lost acknowledgement without authorizing a
+                        # second write, including after a restart or lease expiry.
+                        with self.ex.authorized(r, self.grant, "research", delivery):
+                            remote = self.ex.outputs.get(name)
+                        if remote is not None:
+                            if remote != raw:
+                                raise Conflict(
+                                    "Different acceptance under the same name"
+                                )
+                            reconciled = True
+                    if e.kind == "accepted" and not reconciled:
                         d = self.ex.directive(r)
                         claim = self.db.execute(
                             "SELECT started FROM charges WHERE attempt=?", (e.attempt,)
@@ -401,16 +418,23 @@ class Ledger:
                                     (e.attempt,),
                                 )
                             continue
+                        if self.monitor is None:
+                            raise PermissionError("A live admission check is required")
+                        admission = e.device
+                        expires_at = min(expires_at, self._admit(admission))
 
                 def authorized():
                     check_grant(self.ex, r, self.grant, "research")
                     if delivery == "holdout":
                         check_grant(self.ex, r, self.grant, delivery)
+                    if admission is not None:
+                        self._admit(admission)
                     if time.time() >= expires_at:
                         raise TimeoutError("Delivery deadline exceeded")
 
-                with access(self.ex.outputs, authorized, expires_at):
-                    put(self.ex.outputs, name, raw)
+                if not reconciled:
+                    with access(self.ex.outputs, authorized, expires_at):
+                        put(self.ex.outputs, name, raw)
             except PermissionError:
                 raise
             except (RuntimeError, TimeoutError, OSError):
@@ -430,6 +454,17 @@ class Ledger:
                             (confirmed.attempt,),
                         )
         return True
+
+    def _admit(self, device: str) -> int:
+        monitor = self.monitor
+        if monitor is None or monitor.check(device == "gpu").action not in (
+            "accept",
+            "drain",
+        ):
+            raise TimeoutError("Business signals no longer admit delivery")
+        gate = monitor.gate
+        end = gate.previous + monitor.policy.max_sample_age + 1
+        return min(end, gate.until) if gate.until is not None else end
 
     def deadline(self, event: Event) -> int:
         cursor = event

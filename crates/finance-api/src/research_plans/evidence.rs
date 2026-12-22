@@ -123,34 +123,7 @@ impl EventFinding {
             && self.checkpoint.is_some()
                 == matches!(r.category.as_deref(), Some("macro" | "earnings" | "news"))
             && self.checkpoint.as_deref().is_none_or(hash_ok)
-            && self.exclusions.len() <= 32
-            && self.exclusions.iter().all(|(name, n)| {
-                *n > 0
-                    && matches!(
-                        name.as_str(),
-                        "unsettled"
-                            | "unscored"
-                            | "missing_partition"
-                            | "withdrawn"
-                            | "insufficient_evidence"
-                            | "untradable"
-                            | "overlap"
-                            | "expiry_mismatch"
-                            | "iv_outside_quote"
-                            | "self_report"
-                            | "horizon_mismatch"
-                            | "flat_surprise"
-                            | "unchanged_decision"
-                            | "outside_session"
-                            | "incomplete_window"
-                            | "missing_verified_first"
-                            | "missing_comparable_snapshot"
-                            | "non_point_value"
-                            | "incomplete_tradable_window"
-                    )
-            })
-            && self.exclusions.values().map(|n| u64::from(*n)).sum::<u64>()
-                == u64::from(self.excluded)
+            && valid_exclusions(&self.exclusions, self.excluded)
             && self.exclusions.get("overlap").copied().unwrap_or(0) == self.overlapping
             && [&self.hit_rate, &self.baseline_rate]
                 .iter()
@@ -182,5 +155,69 @@ impl EventFinding {
             ]
             .iter()
             .all(|k| hash_ok(k))
+    }
+}
+
+fn valid_exclusions(reasons: &std::collections::BTreeMap<String, u32>, count: u32) -> bool {
+    reasons.len() <= 32
+        && reasons.iter().all(|(name, n)| {
+            *n > 0
+                && matches!(
+                    name.as_str(),
+                    "unsettled"
+                        | "unscored"
+                        | "missing_partition"
+                        | "withdrawn"
+                        | "insufficient_evidence"
+                        | "untradable"
+                        | "overlap"
+                        | "expiry_mismatch"
+                        | "iv_outside_quote"
+                        | "self_report"
+                        | "horizon_mismatch"
+                        | "flat_surprise"
+                        | "unchanged_decision"
+                        | "outside_session"
+                        | "incomplete_window"
+                        | "missing_verified_first"
+                        | "missing_comparable_snapshot"
+                        | "non_point_value"
+                        | "incomplete_tradable_window"
+                )
+        })
+        && reasons.values().map(|n| u64::from(*n)).sum::<u64>() == u64::from(count)
+}
+
+/// Accepted receipt diagnostics only. No verdict, report or factor approval.
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EventGaps {
+    pub phase: String,
+    pub evaluated: u32,
+    pub excluded: u32,
+    pub exclusions: std::collections::BTreeMap<String, u32>,
+}
+
+impl EventGaps {
+    pub(super) fn valid(&self, p: &StudyProgress, r: &Request) -> bool {
+        let count = u64::from(self.evaluated) + u64::from(self.excluded);
+        r.schema == "research.v3"
+            && p.status == "blocked"
+            && p.reason == "no_score"
+            && p.permission != "unknown"
+            && p.conflicts == 0
+            && p.pending.is_empty()
+            && p.accepted.len() == r.trials as usize
+            && (1..=1_000_000).contains(&count)
+            && valid_exclusions(&self.exclusions, self.excluded)
+            && match self.phase.as_str() {
+                "holdout" => {
+                    self.evaluated == 0
+                        && u64::from(p.attempts)
+                            > u64::from(r.trials) + u64::from(p.failures) + u64::from(p.duplicates)
+                }
+                "validation" => p.accepted.iter().all(|lag| self.evaluated < *lag),
+                _ => false,
+            }
     }
 }

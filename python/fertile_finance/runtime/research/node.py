@@ -210,7 +210,7 @@ class Node:
         self.monitor = monitor
         self.grant = grant
         self.final_source = final_source
-        self.ledger = Ledger(ex, grant)
+        self.ledger = Ledger(ex, grant, monitor)
         self.proof = proof
         self.announced = {}
         self.skips: dict[str, str] = {}

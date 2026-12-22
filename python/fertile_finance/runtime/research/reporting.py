@@ -468,6 +468,86 @@ def weekly(
     }
 
 
+def _confirmed_report(
+    v: View, trusted: dict | None, previous: tuple[str, int] | None
+) -> tuple[str, str, bool]:
+    """Match an attestation to the complete immutable receipt set, not its name."""
+    if v.final is None:
+        raise Conflict("Missing final receipt")
+    expected = evidence_record(v.manifest, v.results, v.final)
+    report = digest(encode(expected))
+    verdict = expected["verdict"]
+    revision = v.directive.revision
+    if expected["selection"] != v.freeze or expected["receipt"] != v.final_key:
+        raise Conflict("Evidence changed")
+    if trusted is not None and trusted["revision"] > revision:
+        raise Conflict("Older local control")
+    if (
+        trusted is not None
+        and trusted["revision"] == revision
+        and trusted["status"] == "complete"
+    ):
+        if (
+            trusted["selection"] != v.freeze
+            or trusted["receipt"] != v.final_key
+            or trusted["report"] != report
+            or trusted["verdict"] != verdict
+        ):
+            raise Conflict("Conflicting publication")
+        return report, verdict, False
+    # A scoped --observe-only verifier may have updated this exact inbox
+    # revision without sending anything to Drive. It conveys no right to
+    # publish its attestation. Only reuse the content-addressed local proof.
+    if (
+        previous is not None
+        and previous[1] == revision
+        and v.directive.state == "active"
+    ):
+        local = decode(previous[0].encode())
+        if (
+            isinstance(local, dict)
+            and local.get("revision") == revision
+            and local.get("status") == "complete"
+            and local.get("reason") == "none"
+            and local.get("report") == report
+            and local.get("verdict") == verdict
+        ):
+            return report, verdict, True
+    raise PermissionError("No matching verifier")
+
+
+def _event_gaps(ex: Exchange, v: View, grant: Path | None) -> dict:
+    """Report receipt diagnostics, never a verdict or an early holdout peek."""
+    check_grant(ex, v.manifest.request, grant, "report")
+    current = View.read(ex, v.manifest, int(time.time()))
+    if (
+        current.directive != v.directive
+        or current.status != "blocked"
+        or current.reason != "no_score"
+        or current.freeze != v.freeze
+        or current.evidence != v.evidence
+        or current.final_key != v.final_key
+    ):
+        raise Conflict("Event receipts changed during diagnosis")
+    if current.final is not None:
+        phase = "holdout"
+        windows = [current.final["out_of_sample"]]
+    else:
+        phase = "validation"
+        windows = [item["validation"] for item in current.results.values()]
+    # Each lag uses the same dates. Count the observations once, never
+    # multiply them by the number of trials or trust inconsistent receipts.
+    if not windows or any(row != windows[0] for row in windows):
+        raise Conflict("Candidate diagnostics disagree")
+    check_grant(ex, v.manifest.request, grant, "report")
+    return {
+        "phase": phase,
+        "evaluated": windows[0]["evaluated"],
+        "excluded": windows[0]["excluded"],
+        "exclusions": windows[0]["reasons"],
+    }
+
+
 def snapshot(
     ex: Exchange,
     v: View,
@@ -477,6 +557,8 @@ def snapshot(
     monitor: Monitor | None = None,
     week: dict | None = None,
     deferred: set[str] | None = None,
+    previous: tuple[str, int] | None = None,
+    local_only: set[str] | None = None,
 ) -> dict:
     report = ""
     verdict = "unknown"
@@ -505,23 +587,30 @@ def snapshot(
                     check_grant(ex, v.manifest.request, grant, "report")
                     v.reconfirm(ex)
             if not report:
-                trusted = brief.latest(ex, v.manifest)
-                if (
-                    trusted is None
-                    or trusted["revision"] != v.directive.revision
-                    or trusted["selection"] != v.freeze
-                    or trusted["receipt"] != v.final_key
-                    or trusted["status"] != "complete"
-                ):
-                    raise PermissionError("No matching verifier")
-                report = trusted["report"]
-                verdict = trusted["verdict"]
+                report, verdict, private = _confirmed_report(
+                    v,
+                    brief.latest(ex, v.manifest),
+                    previous if local_only is not None else None,
+                )
+                if private and local_only is not None:
+                    local_only.add(v.manifest.request.key)
         except PermissionError:
             status, reason = "review", "unverified"
         except (ValueError, TypeError, KeyError, IndexError, ArithmeticError):
             status, reason = "review", "conflict"
     week = week or {}
     finding = {}
+    if (
+        status == "blocked"
+        and reason == "no_score"
+        and isinstance(v.manifest.plan, EvidencePlan)
+    ):
+        try:
+            finding["event_gaps"] = _event_gaps(ex, v, grant)
+        except PermissionError:
+            status, reason = "blocked", "permission"
+        except (ValueError, TypeError, KeyError, IndexError, ArithmeticError):
+            status, reason = "review", "conflict"
     if status == "complete" and v.final is not None:
         diag = selection_diagnostics(
             v.manifest.request.lookbacks,
@@ -658,6 +747,7 @@ def sync(
     db = protected_db(root.root / "requests.sqlite", existing=True)
     receipts = {}
     deferred: set[str] = set()
+    local_only: set[str] = set()
     try:
         rows = db.execute(
             "SELECT digest,canonical FROM requests ORDER BY created,digest"
@@ -667,7 +757,7 @@ def sync(
                 continue
             try:
                 previous = db.execute(
-                    "SELECT snapshot FROM summaries WHERE digest=?", (key,)
+                    "SELECT snapshot,revision FROM summaries WHERE digest=?", (key,)
                 ).fetchone()
                 request = load_request(body.encode(), key)
                 changes = [
@@ -712,6 +802,8 @@ def sync(
                                 monitor=monitor,
                                 week=week,
                                 deferred=deferred,
+                                previous=previous,
+                                local_only=local_only,
                             )
                     except Stopped:
                         progress = inactive(
@@ -759,6 +851,7 @@ def sync(
                     and m is not None
                     and v is not None
                     and key not in deferred
+                    and key not in local_only
                     and (not verify_existing or progress["status"] == "complete")
                 ):
                     # Only the input writer can attest a verified report.

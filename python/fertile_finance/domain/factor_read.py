@@ -339,6 +339,7 @@ def publish_factor_read_snapshot(
     historical_repo_root: Path | None = None,
     prior_digest: str | None = None,
     authorize: Callable[[], None] | None = None,
+    receipt: Callable[[str], None] | None = None,
 ) -> Path:
     """Write one complete read snapshot from reviewed offline outputs under an explicit data root."""
     if not data_root.is_absolute() or not data_root.is_dir():
@@ -382,8 +383,15 @@ def publish_factor_read_snapshot(
             _preserve_reviewed(
                 path, prior_digest, as_of, permissions, factor_items, evaluation_items
             )
-        _replace(path, as_of, factor_items, evaluation_items, authorize)
+        expected = _replace(path, as_of, factor_items, evaluation_items, authorize)
         os.fsync(fd)
+        # A second approved writer may publish immediately after unlock.
+        # Bind any receipt to the bytes checked back under this directory lock.
+        with path.open("rb") as published:
+            if published.read(MAX_BYTES + 1) != expected:
+                raise ValueError("Published factor snapshot differs")
+        if receipt is not None:
+            receipt(sha256(expected).hexdigest())
     finally:
         os.close(fd)
     return path
@@ -420,3 +428,4 @@ def _replace(path, as_of, factor_items, evaluation_items, authorize):
         if authorize is not None:
             authorize()
         os.replace(pending.name, path)
+    return payload

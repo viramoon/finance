@@ -247,6 +247,59 @@ fn evidence() -> Value {
         "visibility":"public","window_ns":"1800000000000"})
 }
 
+#[test]
+fn blocked_events_report_only_bounded_and_reconciled_gaps() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let entry = cli(root, "register", &body(&evidence()));
+    let digest = entry["plan"]["digest"].as_str().unwrap();
+    let db = rusqlite::Connection::open(root.join("research-v2/requests.sqlite")).unwrap();
+    let mut summary = json!({"revision":0,"status":"blocked","reason":"no_score","synced_at":1,
+       "accepted":[2,3,5],"pending":[],"attempts":4,"failures":0,"duplicates":0,
+       "conflicts":0,"sessions":[],"permission":"generated","report":"","verdict":"unknown",
+       "resource_trend":"unknown","paper":"unknown","coverage":"unknown",
+       "event_gaps":{"phase":"holdout","evaluated":0,"excluded":8,
+         "exclusions":{"missing_partition":7,"unsettled":1}}});
+    let read = |value: &Value| {
+        db.execute(
+            "INSERT OR REPLACE INTO summaries VALUES(?1,0,?2)",
+            [digest, &value.to_string()],
+        )
+        .unwrap();
+        cli(root, "list", "")["items"][0].clone()
+    };
+    assert_eq!(read(&summary)["progress"], summary);
+    for (key, value) in [
+        ("phase", json!("unexpected")),
+        ("excluded", json!(7)),
+        ("evaluated", json!(1)),
+        ("exclusions", json!({"text":8})),
+        ("exclusions", json!({"missing_partition":8,"unsettled":0})),
+    ] {
+        let mut invalid = summary.clone();
+        invalid["event_gaps"][key] = value;
+        assert_eq!(read(&invalid), entry);
+    }
+    for (key, value) in [
+        ("permission", json!("unknown")),
+        ("report", json!("a".repeat(64))),
+        ("attempts", json!(3)),
+        ("status", json!("complete")),
+        ("reason", json!("permission")),
+        ("event_gaps", Value::Null),
+    ] {
+        let mut invalid = summary.clone();
+        invalid[key] = value;
+        assert_eq!(read(&invalid), entry);
+    }
+    summary["attempts"] = json!(3);
+    summary["event_gaps"]["phase"] = json!("validation");
+    summary["event_gaps"]["evaluated"] = json!(1);
+    assert_eq!(read(&summary)["progress"], summary);
+    summary["event_gaps"]["evaluated"] = json!(2);
+    assert_eq!(read(&summary), entry);
+}
+
 #[tokio::test]
 async fn evidence_binds_every_dimension_without_migrating_old_daily_plans() {
     let d = tempfile::tempdir().unwrap();

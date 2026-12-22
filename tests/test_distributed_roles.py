@@ -115,6 +115,55 @@ class RoleTest(unittest.TestCase):
         self.assertTrue(received)
         self.assertFalse(View.read(ex, release, now + 2).attempts)
 
+    def test_expired_acknowledgment_remains_pending_until_fresh_after_restart(self):
+        state = Local(self.root / "delivery")
+        ex = Exchange.connect(state, None, self.share)
+        now = int(time.time())
+        sample = replace(fixture_sample(now), valid_until=now + 2)
+        state.put("sample", encode(asdict(sample)))
+        state.put("policy", encode(asdict(fixture_policy())))
+        release = ex.manifests()[self.r.key]
+
+        def start():
+            monitor = Monitor(
+                state, state.root / "policy", state.root / "sample", isolated=False
+            )
+            return Node(ex, monitor, only=self.r.key, phase="candidate")
+
+        node = start()
+        get = ex.outputs.get
+
+        def delayed(name, *args, **kwargs):
+            result = get(name, *args, **kwargs)
+            if result is None and name.startswith("v2-event-"):
+                row = node.ledger.db.execute(
+                    "SELECT payload FROM outbox WHERE name=? AND sent=0", (name,)
+                ).fetchone()
+                if row and json.loads(row[0])["kind"] == "accepted":
+                    clock.return_value = now + 2
+            return result
+
+        with patch.object(time, "time", return_value=now) as clock:
+            try:
+                with patch.object(ex.outputs, "get", delayed):
+                    self.assertEqual(node.once(), "pending")
+                self.assertEqual(node.monitor.check().reason, "stale")
+                self.assertFalse(View.read(ex, release, now + 2).results)
+            finally:
+                node.close()
+            clock.return_value = now + 5
+            node = start()
+            self.addCleanup(node.close)
+            self.assertFalse(node.ledger.flush(release, now + 5))
+            self.assertFalse(View.read(ex, release, now + 5).results)
+            clock.return_value = now + 10
+            (state.root / "sample").write_bytes(
+                encode(asdict(replace(sample, observed=now + 10, valid_until=now + 18)))
+            )
+            self.assertTrue(node.ledger.flush(release, now + 10))
+            self.assertEqual(len(View.read(ex, release, now + 10).results), 1)
+            self.assertEqual(node.ledger.count(self.r.key), 1)
+
     def test_short_signal_expiry_streak_and_legacy_input(self):
         now = int(time.time())
         before = fixture_sample(now - 4)
@@ -250,6 +299,49 @@ class RoleTest(unittest.TestCase):
             ).fetchone()[0],
             1,
         )
+
+    def test_local_review_survives_ordinary_sync_without_remote_attestation(self):
+        self.assertEqual(self.work("dev", "candidate"), {"accepted": 3, "idle": 1})
+        self.assertEqual(self.work("evaluator", "holdout"), {"accepted": 1, "idle": 1})
+        key = self.r.key
+
+        def ordinary():
+            return self.invoke(
+                "pub", "sync", "--registry", self.registry, "--request", key
+            )["studies"][key]
+
+        def local():
+            return json.loads(
+                self.db.execute(
+                    "SELECT snapshot FROM summaries WHERE digest=?", (key,)
+                ).fetchone()[0]
+            )
+
+        self.assertEqual(ordinary(), "review")
+        before = {p: p.read_bytes() for p in self.share.rglob("*") if p.is_file()}
+        self.assertEqual(self.verify("--observe-only"), "complete")
+        prior = local()
+        self.assertEqual(len(prior["report"]), 64)
+        self.assertEqual(ordinary(), "complete")
+        self.assertEqual(local()["report"], prior["report"])
+        self.assertEqual(
+            before, {p: p.read_bytes() for p in self.share.rglob("*") if p.is_file()}
+        )
+        for change in ({"report": "a" * 64}, {"revision": 1}, {"verdict": "rejected"}):
+            with self.db:
+                self.db.execute(
+                    "UPDATE summaries SET snapshot=? WHERE digest=?",
+                    (encode(prior | change).decode(), key),
+                )
+            self.assertEqual(ordinary(), "review")
+            self.assertEqual(local()["report"], "")
+        self.assertEqual(self.verify("--observe-only"), "complete")
+        with self.db:
+            self.db.execute(
+                "INSERT INTO controls VALUES(?,1,'cancel',0,?)", (key, int(time.time()))
+            )
+        self.assertEqual(ordinary(), "cancelled")
+        self.assertEqual(local()["report"], "")
 
     def test_stop_pass_has_no_weekly_or_publication_dependency(self):
         with self.db:

@@ -229,6 +229,79 @@ class EvidenceTest(unittest.TestCase):
                 self.assertIn("no_significance", report["limits"])
                 self.assertIn("no_factor_approval", report["limits"])
 
+    def test_worker_cannot_accept_the_next_lag_after_a_local_package_change(self):
+        from fertile_finance.runtime.research import exchange
+
+        request = sample_request("news-window-v1", EXPIRY)
+        ex = Exchange.connect(Local(self.root / "pub"), None, self.root / "share")
+        release = ex.publish(request)
+        node = self.peer("worker", request)
+        self.assertEqual(node.once(), "accepted")
+        original = worker_package(request.template)
+        with patch.object(exchange, "worker_package", return_value=original + b" "):
+            with self.assertRaisesRegex(ValueError, "Unsupported engine"):
+                release.load_input(node.ex, None)
+            self.assertEqual(node.once(), "idle")
+            self.assertEqual(node.ledger.count(request.key), 1)
+        self.assertEqual(node.once(), "accepted")
+
+    def test_unscored_phases_keep_verified_exclusion_counts_without_a_verdict(self):
+        for phase in ("validation", "holdout"):
+            request = replace(
+                sample_request("prediction-audit-v1", EXPIRY), research_id=phase
+            )
+
+            def incomplete(r):
+                for i, row in enumerate(_synthetic_rows(r)):
+                    if r.key == request.key and (
+                        phase == "validation"
+                        and r.train <= i < r.train + r.validation
+                        or phase == "holdout"
+                        and i >= r.train + r.validation
+                    ):
+                        row["observation"] = {"gap": "missing_partition"}
+                    yield row
+
+            with (
+                self.subTest(phase=phase),
+                patch.object(event_inputs, "_synthetic_rows", incomplete),
+            ):
+                ex = Exchange.connect(
+                    Local(self.root / ("pub-" + phase)), None, self.root / "share"
+                )
+                m = ex.publish(request)
+                candidate = self.peer("dev-" + phase, request)
+                evaluator = self.peer("audit-" + phase, request, final=True)
+                self.assertEqual([candidate.once() for _ in range(3)], ["accepted"] * 3)
+                before = View.read(ex, m, int(time.time()))
+                if phase == "holdout":
+                    self.assertNotIn("event_gaps", reporting.snapshot(ex, before, None))
+                    self.assertEqual(evaluator.once(), "accepted")
+                else:
+                    self.assertEqual(evaluator.once(), "idle")
+                    self.assertFalse(before.final_key)
+                view = View.read(ex, m, int(time.time()))
+                result = reporting.snapshot(ex, view, None)
+                self.assertEqual(
+                    (result["status"], result["reason"]), ("blocked", "no_score")
+                )
+                self.assertEqual((result["report"], result["verdict"]), ("", "unknown"))
+                self.assertNotIn("event_finding", result)
+                n = 8 if phase == "holdout" else request.validation
+                self.assertEqual(
+                    result["event_gaps"],
+                    {
+                        "phase": phase,
+                        "evaluated": 0,
+                        "excluded": n,
+                        "exclusions": {"missing_partition": n},
+                    },
+                )
+                with patch.object(
+                    reporting, "check_grant", side_effect=PermissionError
+                ):
+                    self.assertNotIn("event_gaps", reporting.snapshot(ex, view, None))
+
     def test_content_keys_and_no_access_to_future_rows_in_candidate_check(self):
         p = synthetic_plan(self.r, self.dev, self.vault)
 
@@ -414,6 +487,7 @@ class EvidenceTest(unittest.TestCase):
         )
         bound = load_request(result["content"].encode(), result["request"])
         self.assertIsInstance(bound, EvidenceRequest)
+        assert isinstance(bound, EvidenceRequest)
         self.assertEqual(bound.snapshot, result["snapshot"])
         return bound
 
@@ -439,6 +513,8 @@ class EvidenceTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.projection(mutate=mutate)
             self.assertFalse(list(self.dev.root.glob("plan-*")))
+            self.assertFalse(list(self.dev.root.iterdir()))
+            self.assertFalse(list(self.vault.root.iterdir()))
         with self.assertRaises(ValueError):
             partition(
                 [{"too_big": "x" * MAX_RECORD}],
@@ -547,6 +623,8 @@ class EvidenceTest(unittest.TestCase):
         ):
             self.projection()
         self.assertFalse(list(self.dev.root.glob("plan-*.json")))
+        self.assertFalse(list(self.dev.root.iterdir()))
+        self.assertFalse(list(self.vault.root.iterdir()))
         plan = synthetic_plan(self.r, self.dev, self.vault)
         for role, key, vault in [
             (False, plan.study, self.dev),
@@ -558,6 +636,87 @@ class EvidenceTest(unittest.TestCase):
                     vault.require(f"part-{key}.bin"),
                     final=role,
                 )
+
+    def test_rejected_labels_and_mid_copy_revocation_leave_only_prior_generations(self):
+        request = sample_request("prediction-audit-v1", EXPIRY)
+        first = self.projection(request)
+
+        def contents():
+            return {
+                p: p.read_bytes()
+                for root in (self.dev.root, self.vault.root)
+                for p in root.iterdir()
+            }
+
+        prior = contents()
+        next_request = replace(request, seed=request.seed + 1)
+        split = request.train + request.validation
+
+        def late(rows):
+            rows[split - 1].update(
+                through_ns=rows[split]["through_ns"],
+                settled_ns=rows[split]["settled_ns"],
+            )
+            rows[split - 1]["observation"]["close"] = "777.123"
+
+        with self.assertRaisesRegex(ValueError, "future labels"):
+            self.projection(next_request, mutate=late)
+        self.assertEqual(contents(), prior)
+        original = Local.put
+        copied = []
+
+        def revoke(vault, name, data):
+            original(vault, name, data)
+            if vault.root in (self.dev.root, self.vault.root):
+                copied.append(vault.root)
+                if vault.root == self.dev.root:
+                    self.write("approval", {})
+
+        with patch.object(Local, "put", revoke), self.assertRaises(PermissionError):
+            self.projection(next_request)
+        self.assertIn(self.vault.root, copied)
+        self.assertIn(self.dev.root, copied)
+        self.assertEqual(contents(), prior)
+        self.assertFalse(list(self.root.glob("compile-*")))
+        self.assertEqual(self.projection(request), first)
+        self.assertNotEqual(self.projection(next_request), first)
+
+    def test_forecast_category_and_news_references_are_bounded_at_compilation(self):
+        from fertile_finance.core.macro_event import row_digest
+
+        def earnings(rows):
+            for row in rows:
+                for event in row["observation"]["events"]:
+                    event["measure"] = "diluted_earnings_per_share"
+                    event["row_sha256"] = row_digest(event)
+
+        actual = self.projection(replace(self.r, category="earnings"), mutate=earnings)
+        self.assertEqual(actual.category, "earnings")
+        with self.assertRaisesRegex(ValueError, "Mixed event"):
+            self.projection(self.r, mutate=earnings)
+        request = sample_request("news-window-v1", EXPIRY)
+        for field, value in [
+            ("source_ref", "https://example.invalid/fixture"),
+            ("headline", "unapproved text"),
+            ("body", "unapproved text"),
+            ("event_id", "/local/only"),
+            ("archive_sha256", "unverified"),
+        ]:
+
+            def change(rows):
+                event = rows[0]["observation"]["event"]
+                event["details"][field] = value
+                if field == "event_id":
+                    event["series"] = value
+                event["row_sha256"] = row_digest(event)
+
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.projection(request, mutate=change)
+        self.assertEqual(self.projection(request).category, "news")
+        for vault in (self.dev, self.vault):
+            for part in vault.root.glob("slice-*"):
+                self.assertNotIn(b"example.invalid", part.read_bytes())
+                self.assertNotIn(b"unapproved text", part.read_bytes())
 
     def test_controlled_slices_separate_purposes_replay_and_restore(self):
         r = self.projection()

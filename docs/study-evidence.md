@@ -40,7 +40,7 @@ print(report["schema"], p["event_finding"]["evaluated"])
 PY
 ```
 
-`registry` 是收件箱的**父目录**。请保留整个临时目录直至复核。换模板时重新执行完整示例，使用全新目录。`example --template event-surprise-v1 --expires-at 4102444800` 的规范内文摘要为 `6be7a11f06a10a6b68b02c491955e67132c989d2d5d78a77f6ba2e3e1cca4f28`。改变一个纳秒应得到另一个摘要。重复键、未知参数、浮点、非规范纳秒和路径均须拒绝。过期的声明不能登记或领任务。
+`registry` 是收件箱的**父目录**。请保留整个临时目录直至复核。换模板时重新执行完整示例，使用全新目录。`example --template event-surprise-v1 --expires-at 4102444800` 的规范内文摘要为 `6be7a11f06a10a6b68b02c491955e67132c989d2d5d78a77f6ba2e3e1cca4f28`。改变一个纳秒应得到另一个摘要。盘中和到期合成示例只取 2023 年完整 XNYS 交易日，跳过休市和提前收盘，固定日历由锁定环境的测试核对。真实投影始终读取实际交易日历。重复键、未知参数、浮点、非规范纳秒和路径均须拒绝。过期的声明不能登记或领任务。
 
 ## 从资料到实证
 
@@ -66,7 +66,7 @@ PY
 
 |模板与类别|`observation` 的精确组成|实际可回答的问题及限制|
 |---|---|---|
-|`prediction-audit-v1` / `prediction`|`origin,posted_ns,revised_ns` 加 `low,high,center,center_ns,close`。方向模式改用 `prediction,outcome`|原帖 `original` 和重建 `reconstruction` 分组。自报 `self_report` 不计入。发帖、修订、可见、决策依次不减。等宽闭区间基准中点在决策前可得。独立记录赚赔和命中口径|
+|`prediction-audit-v1` / `prediction`|`origin,posted_ns,revised_ns` 加 `low,high,center,center_ns,close`。方向模式改用 `prediction,outcome`|原帖 `original` 和重建 `reconstruction` 分组。自报 `self_report` 不计入。发帖、修订、可见、决策依次不减。等宽闭区间基准中点在决策前可得。按来源比较命中率与基准，不推算交易盈亏|
 |`drawdown-audit-v1` / `drawdown`|同样的来源三项，加 `spot,peak,probability,reference,outcome`。方向模式把两种概率替换为 `prediction`|仅凭历史峰值分组，比较同一二元目标的两份事前概率。原研究使用的扩展窗、资格筛选与分桶算法仍需从来源逐项重建核账。模板不从汇总表反推出训练样本|
 |`expiry-pricing-v1` / `expiry`|`spot,strike,iv,rate,bid,ask,size,tick,right,quote_ns,expiry_ns,settlement`。`right` 为 `call` 或 `put`|指数欧式单腿、同日常规收盘到期。以 ask 买入，验证 IV 价格包络、最小价位及整数可用量。短腿、多腿同步深度、冲击和净信用须另有逐腿证据。仅有汇总时保留待数据|
 |`intraday-direction-v1` / `intraday`|`prediction,entry_ns,entry,exit,session_close_ns`|严格半小时，入场满足延迟，分美东时段。投影端从锁定 XNYS 取实际开收市，包括提前收市。跨段、重叠与延迟缺口单列|
@@ -109,18 +109,19 @@ python -c 'import json,sys;print(json.dumps({"content":json.load(sys.stdin)["con
 finance-api research preview "$REGISTRY" < "$DOCUMENT"
 ```
 
-- 仅宏观、新闻、财报使用首行。先按 [宏观归档](macro-history.md) 审核和发布，分开种子校验和已提交检查点。交易带行含通用字段，去掉 `available_ns,recorded_ns`，增加 `series,measure,period,event_sha256`，并从 `observation` 去掉 `event` 或 `events`。工具从双副本核实该时点的公告与历史版本，输出到全新文件。`TAPE_HASH` 及 `INPUT_HASH` 必须分别与已复核的带和结果文件一致。新回填不能换入旧报告。
+- 仅宏观、新闻、财报使用首行。先按 [宏观归档](macro-history.md) 审核和发布，分开种子校验和已提交检查点。交易带行含通用字段，去掉 `available_ns,recorded_ns`，增加 `series,measure,period,event_sha256`，并从 `observation` 去掉 `event` 或 `events`。工具从双副本核实该时点的公告与历史版本，输出到全新文件。`TAPE_HASH` 及 `INPUT_HASH` 必须分别与已复核的带和结果文件一致。新回填不能换入旧报告。同一决策纳秒的指标使用已审核的原始 `ref` 作为稳定次序，首报摘要与检查点保存在事件内，不能用新摘要重排样本。
+- 投影只接受 [分发字段白名单](../python/fertile_finance/domain/event_disclosure.py) 中的事件维度与核验字段。使用短标识表示序列、指标、期间、公告、发行人及口径。新闻的 `source_ref` 只发送来源引用的 SHA-256。归档保留获准的原行。离线联接去除新闻正文、标题和额外说明时，`details.archive_sha256` 保留原行摘要，`row_sha256` 另核算实际交付内容。直接提交含自由文本、路径或未摘要来源引用的投影会被拒绝。财报按首报和身份核定类别，事前行保留 `forecast_snapshot`，比较前须核对同一发行人、财期、币种、拆股和每股口径。
 - 政策决定每个公布时点只给一条市场带记录。`event_sha256` 指向其中一个已公布决定。编译器从整个获准序列中找出同一时刻的所有指标及对应前值，不能择取利率走廊的一侧。只接受本次和上次均为 `decision` 且有 `published` 证据的点值。利率单位保持原始文本，配对时完全一致，不换算百分数和基点。预先审核该序列确实表示利率。按 `recorded` 模式，新收录的历史不能充当当时已知的前值。新闻在可见时刻按稳定事件身份应用更正和撤回，即使观测期间发生变更。
 - `review-input` 只校验格式、文件身份和输入摘要并报告设计摘要、观察数、期限。它不会授予权利。人工复核内容和授权后，单独提供紧凑规范 `projection-grant.v1`，严格包含 `schema,design,input_sha256,license_digest,record_local,derive_non_display,cross_device,retain_outputs,redistribute,expires_at`。记录、派生、跨设备及保留为真，再分发为假。许可摘要绑定同一版获批条款，许可期限覆盖研究有效期。投影结束前再核对同份清单与声明。
 - 每段最多 192 片、每片至多 1 MiB、每段最多一百万行，`event-slices.v1` 固定阶段、设计、许可和有序的 `[sha256,字节数,行数]`。逐片核对哈希，索引最后提交。开发者只拿 `DEV_VAULT`，留出只在 `FINAL_VAULT`。编译由获准接触两段的离线身份进行。旧日线的 16 MiB 和 60,000 条限制不变。
-- 编译器在本机校验两段逐条结构、时间、证据和边界，不累计或输出任何留出成绩。错误时不提交计划。发布者重新检查开发段，不能读取留出。最终评价者只有在冻结、独立重算候选并登记揭示后才可打开留出。
+- 编译器在记录文件旁的私有临时目录校验两段逐条结构、时间、证据和边界，不累计或输出任何留出成绩。验证完毕才锁定两个目标目录，交付每片前后复查原始批准、声明和时限，最后提交计划。失败只撤回本次新增内容，保留过去已发布的相同片。断电可能留下无计划的片或编译暂存。核对授权后按同输入接续，按许可处理暂存。发布者重新检查开发段，不能读取留出。最终评价者只有在冻结、独立重算候选并登记揭示后才可打开留出。
 - 只在核对预览后用同一 `DOCUMENT` 登记。每种角色再独立匹配 `study-grant.v2` 与真实远端。一次性配置、传输、业务信号、发布与评价后回写的参数见 [角色限定](distributed-research.md#角色限定与独立回写)。移除发布者的留出权限，计算机不接触收件箱。`inspect --brief` 只读，`sync --observe-only` 仍需本机写权限。
 
 ## 重启和复核
 
 同一内容重编译所得摘要应一致。切分、成本、时点政策、窗口、代码或授权变化均应重新审查。索引未提交时不要挑散片计算。断电后从同一份受审输入重跑，片哈希冲突先隔离。缓存被逐出后按索引从批准的输入区重取。撤权立即停发、撤回、封存或按许可清理缓存。不可回退披露历史。机器时间、健康、数据盘或额度异常时先修复根因并重新采样。
 
-`event-evidence.v1` 包含全部候选、诊断、冻结和最终回执。`report-<摘要>.json` 只留在评价根，HTTP 只返回摘要和受限统计。先核对 `spec,request,release,selection,receipt`，再看 `final.out_of_sample` 的 `groups,reasons`、收益与配对差。非正优势或非正平均净收益构成反证。正值或样本不足最多记 `inconclusive`，不可解释为显著。无法形成验证窗口时不可选择最优。回执不同、最终缺失或审批过期都必须查明，不得改账本强制完成。
+`event-evidence.v1` 包含全部候选、诊断、冻结和最终回执。`report-<摘要>.json` 只留在评价根，HTTP 只返回摘要和受限统计。先核对 `spec,request,release,selection,receipt`，再看 `final.out_of_sample` 的 `groups,reasons`、收益与配对差。非正优势或非正平均净收益构成反证。正值或样本不足最多记 `inconclusive`，不可解释为显著。无法形成验证窗口时不可选择最优。验证段没有可评分窗口或留出全部排除时，受权读端在复核当前回执后提供 `blocked/no_score` 与 `event_gaps`。其中 `phase` 区分 `validation` 和 `holdout`，`evaluated,excluded,exclusions` 仅为缺口诊断。候选共享的日期只计一次。缺留出回执时不展示留出统计。诊断不生成通过结论或报告。回执不同、最终缺失或审批过期都必须查明，不得改账本强制完成。
 
 ```bash
 PYTHONPATH=python python -B -m unittest discover -s tests -p test_event_projection.py

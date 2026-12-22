@@ -5,6 +5,7 @@ from pathlib import Path
 
 from ...core.macro_event import visible_time
 from ...domain.decision_window import decision_history
+from ...domain.event_disclosure import project_event
 from ...core.research_plan import MAX_RECORD, check_digest, digest, encode
 from ...core.study_evidence import (
     EvidenceRequest,
@@ -71,6 +72,7 @@ def join(row: dict, r: EvidenceRequest, read, checkpoint: str) -> dict:
     ):
         raise ValueError("Use an approved tape without macro values")
     rows = []
+    match = []
     size = 0
     for event in read(
         r.source_id,
@@ -84,20 +86,22 @@ def join(row: dict, r: EvidenceRequest, read, checkpoint: str) -> dict:
     ):
         if (event["details"].get("category") == "news") != news:
             continue
-        if "body" in event["details"] or event["checkpoint"] != checkpoint:
-            raise PermissionError("Do not distribute text or a different generation")
-        size += len(encode(event))
+        if event["checkpoint"] != checkpoint:
+            raise PermissionError("Do not distribute a different generation")
+        projected = project_event(event)
+        size += len(encode(projected))
         if size > MAX_RECORD:
             raise ValueError("Project one smaller event history")
-        rows.append(event)
-    match = [e for e in rows if e["row_sha256"] == anchor]
+        rows.append(projected)
+        if event["row_sha256"] == anchor:
+            match.append(event)
     if len(match) != 1 or visible_time(match[0], r.visibility) != decision:
         raise ValueError("The requested event was not visible at the decision")
     trigger = match[0]
     if news:
         if sum(visible_time(e, r.visibility) == decision for e in rows) != 1:
             raise ValueError("Resolve simultaneous news revisions")
-        observation = x | {"event": trigger}
+        observation = x | {"event": project_event(trigger)}
     elif r.template == "decision-window-v1":
         history = read(
             r.source_id,
@@ -108,12 +112,9 @@ def join(row: dict, r: EvidenceRequest, read, checkpoint: str) -> dict:
             latest=False,
         )
         observations = decision_history(history, trigger, r.visibility)
-        if any(
-            e["checkpoint"] != checkpoint or "body" in e["details"]
-            for e in observations
-        ):
+        if any(e["checkpoint"] != checkpoint for e in observations):
             raise PermissionError("Unapproved decision evidence")
-        observation = x | {"events": observations}
+        observation = x | {"events": [project_event(e) for e in observations]}
     else:
         if trigger["kind"] != "first" or trigger["evidence"] != "published":
             raise ValueError("Only a verified first release can trigger a surprise")
@@ -130,7 +131,9 @@ def join(row: dict, r: EvidenceRequest, read, checkpoint: str) -> dict:
                 "benchmark",
             )
         },
-        "ref": digest(encode([check_digest(row["ref"]), checkpoint, anchor])),
+        # The approved tie order must not change with a new checkpoint. Each
+        # observation already carries its immutable checkpoint and row digests.
+        "ref": check_digest(row["ref"]),
         "available_ns": trigger["available_ns"],
         "recorded_ns": trigger["recorded_ns"],
         "observation": observation,
@@ -160,8 +163,13 @@ def macro_input(
         raise ValueError("Review a replicated checkpoint first")
     h = sha256()
     total = count = 0
+    previous = (-1, "")
     with new_output(output, authorize=lambda: archive.source(r.source_id)) as stream:
         for item in _projection_rows(external(tape), check_digest(tape_sha256)):
+            position = timestamp(item["decision_ns"]), check_digest(item["ref"])
+            if position <= previous:
+                raise ValueError("Approve a strictly ordered tape")
+            previous = position
             line = encode(join(item, r, archive.read, checkpoint)) + b"\n"
             total += len(line)
             if len(line) > MAX_RECORD or total > 2 * MAX_SLICES * SLICE_BYTES:
