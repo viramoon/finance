@@ -291,10 +291,24 @@ class BundleDecisionTests(unittest.TestCase):
         self.assertGreater(report["total_orders"], 0)
         return frames, rows
 
-    def _read(self, sql):
+    def _read(self, sql, *, poll_checkpoint=False):
+        # The poller owns the deadline and must be able to check the child
+        # between attempts. Ordinary assertions retain SQLite's default wait.
         with closing(
-            sqlite3.connect(self.database.as_uri() + "?mode=ro", uri=True)
+            sqlite3.connect(
+                self.database.as_uri() + "?mode=ro",
+                uri=True,
+                timeout=0 if poll_checkpoint else 5,
+            )
         ) as connection:
+            if (
+                poll_checkpoint
+                and connection.execute(
+                    "SELECT 1 FROM sqlite_schema WHERE name='decision_checkpoint'"
+                ).fetchone()
+                is None
+            ):
+                return []
             return connection.execute(sql).fetchall()
 
     def _rows(self):
@@ -323,7 +337,7 @@ class BundleDecisionTests(unittest.TestCase):
 
     def _wait_for_checkpoint(self, child, offset):
         deadline = time.monotonic() + 20
-        while time.monotonic() < deadline:
+        while (remaining := deadline - time.monotonic()) > 0:
             if child.poll() is not None:
                 self.fail(child.communicate()[1])
             # The child can create the database between a failed open and a later stat.
@@ -333,14 +347,18 @@ class BundleDecisionTests(unittest.TestCase):
                 pass
             else:
                 try:
-                    if self._read("SELECT replay_offset FROM decision_checkpoint") == [
-                        (offset,)
-                    ]:
-                        return
+                    rows = self._read(
+                        "SELECT replay_offset FROM decision_checkpoint",
+                        poll_checkpoint=True,
+                    )
+                    if rows == [(offset,)]:
+                        if time.monotonic() < deadline:
+                            return
+                        break
                 except sqlite3.OperationalError as error:
-                    if str(error) != "no such table: decision_checkpoint":
+                    if getattr(error, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY:
                         raise
-            time.sleep(0.025)
+            time.sleep(min(0.025, remaining))
         self.fail(f"decision checkpoint did not reach byte {offset}")
 
     def test_checkpoint_wait_tolerates_first_creation_and_pending_schema(self):
@@ -349,9 +367,9 @@ class BundleDecisionTests(unittest.TestCase):
         child.poll.side_effect = [None, None, None]
         read = self._read
 
-        def race(sql):
+        def race(sql, **options):
             try:
-                return read(sql)
+                return read(sql, **options)
             except sqlite3.OperationalError as error:
                 if error.sqlite_errorcode == sqlite3.SQLITE_CANTOPEN:
                     # The writer creates the file before the failed open reaches the waiter.
@@ -407,6 +425,74 @@ class BundleDecisionTests(unittest.TestCase):
                 ):
                     self._wait_for_checkpoint(child, offset)
                 wait.assert_called_once_with(0.025)
+
+    def test_checkpoint_wait_retries_an_exclusive_writer_until_commit(self):
+        self.database.parent.mkdir(parents=True)
+        child = Mock()
+        child.poll.return_value = None
+        with closing(sqlite3.connect(self.database)) as writer:
+            writer.execute("CREATE TABLE decision_checkpoint(replay_offset INTEGER)")
+            writer.execute("BEGIN EXCLUSIVE")
+            writer.execute("INSERT INTO decision_checkpoint VALUES (17)")
+            with (
+                patch.object(
+                    time, "sleep", side_effect=lambda _: writer.commit()
+                ) as wait,
+                patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect,
+            ):
+                self._wait_for_checkpoint(child, 17)
+            wait.assert_called_once_with(0.025)
+            self.assertEqual(child.poll.call_count, 2)
+            self.assertEqual(connect.call_count, 2)
+            for call in connect.call_args_list:
+                self.assertEqual(call.kwargs["timeout"], 0)
+                self.assertTrue(call.args[0].endswith("?mode=ro"))
+
+    def test_busy_checkpoint_cannot_extend_deadline_or_hide_child_exit(self):
+        self.database.parent.mkdir(parents=True)
+        child = Mock()
+        child.poll.return_value = None
+        with closing(sqlite3.connect(self.database)) as writer:
+            writer.execute("CREATE TABLE decision_checkpoint(replay_offset INTEGER)")
+            writer.execute("BEGIN EXCLUSIVE")
+            with (
+                patch.object(time, "monotonic", side_effect=[0, 0, 19.99, 20]),
+                patch.object(time, "sleep") as wait,
+                self.assertRaisesRegex(AssertionError, "did not reach byte 17"),
+            ):
+                self._wait_for_checkpoint(child, 17)
+            self.assertEqual(wait.call_count, 2)
+            self.assertAlmostEqual(wait.call_args_list[-1].args[0], 0.01)
+            child.poll.side_effect = [None, 1]
+            child.communicate.return_value = (None, "child failed while busy")
+            with (
+                patch.object(time, "sleep"),
+                self.assertRaisesRegex(AssertionError, "child failed while busy"),
+            ):
+                self._wait_for_checkpoint(child, 17)
+
+    def test_checkpoint_wait_propagates_non_busy_errors_regardless_of_message(self):
+        self.database.parent.mkdir(parents=True)
+        self.database.touch()
+        child = Mock()
+        child.poll.return_value = None
+        for code, message in [
+            (sqlite3.SQLITE_LOCKED, "database is locked"),
+            (sqlite3.SQLITE_PERM, "database is locked"),
+            (sqlite3.SQLITE_IOERR, "no such table: decision_checkpoint"),
+            (None, "database is locked"),
+        ]:
+            error = sqlite3.OperationalError(message)
+            if code is not None:
+                error.sqlite_errorcode = code
+            with (
+                self.subTest(code=code),
+                patch.object(self, "_read", side_effect=error),
+                patch.object(time, "sleep", side_effect=AssertionError),
+            ):
+                with self.assertRaises(sqlite3.OperationalError) as failure:
+                    self._wait_for_checkpoint(child, 17)
+                self.assertIs(failure.exception, error)
 
     def test_entry_exit_targets_match_backtest_after_process_restart(self):
         frames, expected = self.record_backtest(ranking=False)
