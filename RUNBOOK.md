@@ -2,6 +2,8 @@
 
 [分布式研究](docs/distributed-research.md)先检查摘要和控制修订。证据有分歧时暂停新增、保全本地账本与未上传原件，重建事件并核查授权，再执行独立复算。[Paper 分歧复盘](docs/paper-replay.md)只读获准导出，保留固定运行版本。
 
+[独立 Live 执行](docs/target-execution.md#独立-live-执行) 需要单独的实盘授权、连接和账本。原行情网关只读，Paper 入口拒绝实盘。实盘未联网验收。
+
 [分钟 Paper 策略试跑与诊断](docs/paper-strategies.md)先登记、同步核验、固定版本，再检查执行授权。遇到分歧先查 `scripts/finance-strategies report --last 60` 和对应追踪号。先核对未决与余仓，再决定是否恢复。实盘仍只读。
 
 本仓库已提供源码构建、示例批任务、行情采集、回测 worker 与 HTTP API。交易服务尚未实现，其启动命令、恢复阈值和凭据配置仍为 TBD；下述交易运维段落是后续设计。服务部署以 [fertile deploy/](https://github.com/viramoon/fertile/tree/main/deploy) 为唯一准绳，Maas · Ruler 只按 fertile tag 部署和回滚，不部署任意子模块分支。
