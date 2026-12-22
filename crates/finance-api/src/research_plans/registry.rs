@@ -59,13 +59,35 @@ impl StudyEntry {
     }
 }
 
-fn valid_summary(p: &StudyProgress, r: &Request) -> bool {
-    let mut lags = std::collections::BTreeSet::new();
+// Compare to zero and one without rounding the 34-digit research context
+// into a narrower trading decimal, including scientific notation.
+fn bounds(value: &str) -> Option<(bool, bool)> {
     static NUMBER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"^-?[0-9]{1,40}(\.[0-9]{1,40})?(E[+-]?[0-9]{1,5})?$")
             .expect("constant decimal expression")
     });
-    let numeric = |s: &str| s.len() <= 96 && NUMBER.is_match(s);
+    if value.len() > 96 || !NUMBER.is_match(value) {
+        return None;
+    }
+    let (mantissa, exp) = value
+        .trim_start_matches('-')
+        .split_once('E')
+        .map_or(Some((value.trim_start_matches('-'), 0)), |(m, e)| {
+            e.parse::<i32>().ok().map(|n| (m, n))
+        })?;
+    let point = mantissa.find('.').unwrap_or(mantissa.len()) as i32;
+    let digits = mantissa.replace('.', "");
+    let Some(first) = digits.find(|c| c != '0') else {
+        return Some((false, true));
+    };
+    let nonzero = &digits[first..];
+    let width = point + exp - first as i32;
+    let unit = width < 1 || (width == 1 && nonzero.trim_end_matches('0') == "1");
+    Some((value.starts_with('-'), unit))
+}
+
+fn valid_summary(p: &StudyProgress, r: &Request) -> bool {
+    let mut lags = std::collections::BTreeSet::new();
     let completed = p.status == "complete";
     if !(p.permission == "unknown"
         || (p.permission == "generated" && r.snapshot == "synthetic")
@@ -97,10 +119,23 @@ fn valid_summary(p: &StudyProgress, r: &Request) -> bool {
         p.status == "complete"
             && p.accepted.contains(&f.chosen_lag)
             && (1..=r.trials).contains(&f.tied)
-            && f.rank_ic.as_deref().is_none_or(numeric)
-            && [&f.net_return, &f.benchmark, &f.drawdown, &f.turnover]
+            && f.at_boundary
+                == (r.lookbacks.first() == Some(&f.chosen_lag)
+                    || r.lookbacks.last() == Some(&f.chosen_lag))
+            && f.rank_ic
+                .as_deref()
+                .is_none_or(|s| bounds(s).is_some_and(|(_, unit)| unit))
+            && bounds(&f.turnover).is_some_and(|(negative, _)| !negative)
+            && bounds(&f.drawdown).is_some_and(|(negative, unit)| {
+                unit && (negative
+                    || f.drawdown
+                        .split('E')
+                        .next()
+                        .is_some_and(|s| s.trim_matches(['-', '0', '.']).is_empty()))
+            })
+            && [&f.net_return, &f.benchmark]
                 .iter()
-                .all(|s| numeric(s))
+                .all(|s| bounds(s).is_some_and(|(negative, unit)| !negative || unit))
     }) && p.synced_at > 0
         && p.synced_at <= chrono::Utc::now().timestamp() + 60
         && p.sessions.len() <= 64

@@ -41,6 +41,15 @@ class DevelopmentAuditTest(unittest.TestCase):
             self.assertIsNone(sample["p_one_sided"])
             self.assertIsNone(sample["block_interval"])
 
+    def test_reordering_blocks_preserves_a_high_precision_point_mass(self):
+        values = [
+            Decimal("0.03"),
+            Decimal("-0.01000000000000000000000000000000001"),
+        ] * 8
+        result = excess_diagnostics([values], block=2, draws=199, seed=42)
+        self.assertEqual(result["status"], "degenerate_resampling")
+        self.assertIsNone(result["p_one_sided"])
+
     def test_last_reported_decimal_can_decide_every_split(self):
         better = Decimal("0.5" + "0" * 32 + "1")
         result = cscv({2: [Decimal("0.5")] * 4, 3: [better] * 4}, [7] * 4)

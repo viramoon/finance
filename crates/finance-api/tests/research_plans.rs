@@ -200,6 +200,24 @@ fn only_coherent_simulation_evidence_can_accompany_synthetic_history() {
     };
     assert_eq!(read(&evidence)["progress"], evidence);
     for (key, value) in [
+        ("at_boundary", json!(false)),
+        ("rank_ic", json!("1.0000000000000000000000000000000001")),
+        ("rank_ic", json!("-11E-1")),
+        ("drawdown", json!("1E-20")),
+        ("drawdown", json!("-2")),
+        ("turnover", json!("-1E-33")),
+        ("net_return", json!("-11E-1")),
+        ("benchmark", json!("-20")),
+    ] {
+        let mut invalid = evidence.clone();
+        invalid["finding"][key] = value;
+        assert_eq!(read(&invalid), entry);
+    }
+    let mut precise = evidence.clone();
+    precise["finding"]["rank_ic"] = json!("9.999999999999999999999999999999999E-1");
+    precise["finding"]["drawdown"] = json!("-0E-20");
+    assert_eq!(read(&precise)["progress"], precise);
+    for (key, value) in [
         ("verdict", json!("supported")),
         ("verdict", json!("inconclusive")),
         ("attempts", json!(0)),

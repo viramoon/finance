@@ -616,6 +616,21 @@ class CounterexampleTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             replay.load_report(path)
 
+    def test_order_state_requires_matching_provenance_in_weekly_input(self):
+        for state in (
+            "partial",
+            "pending",
+            "unknown",
+            "cancelled",
+            "not_sent",
+            "session_buy_count",
+        ):
+            report: dict = replay.compare(**self.args)
+            report["source"] = "observed"
+            report["frames"][0]["order"] = state
+            with self.subTest(state=state), self.assertRaises(ValueError):
+                replay.weekly([report])
+
     def test_unavailable_archive_is_not_a_zero_fault_week(self):
         self.args["feed"] = b""
         report = dict(replay.compare(**self.args), source="observed")

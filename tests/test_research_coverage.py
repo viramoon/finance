@@ -1002,6 +1002,33 @@ class Binding(unittest.TestCase):
                 return json.loads(log.getvalue())
 
         self.assertEqual(match(0), {"evidence": "historical"})
+        original = coverage.hashlib.file_digest
+        for revoked_at in (data, details):
+            calls = []
+
+            def revoke(file, *args, **kwargs):
+                result = original(file, *args, **kwargs)
+                calls.append(result.hexdigest())
+                if result.hexdigest() == digest(revoked_at):
+                    (base / "proof").write_bytes(
+                        encode(dict(approval, review_local=False))
+                    )
+                return result
+
+            with (
+                patch.object(coverage.hashlib, "file_digest", side_effect=revoke),
+                patch.object(coverage, "_read", wraps=coverage._read) as read,
+            ):
+                self.assertEqual(match(2)["status"], "blocked")
+                if revoked_at == data:
+                    self.assertFalse(
+                        any(
+                            call.args[0] == base / "template"
+                            for call in read.call_args_list
+                        )
+                    )
+                    self.assertEqual(calls, [digest(data)])
+            (base / "proof").write_bytes(encode(approval))
         (base / "details").write_bytes(b"tampered")
         self.assertEqual(match(1), {"evidence": "report_mismatch"})
         (base / "data").write_bytes(b"other")

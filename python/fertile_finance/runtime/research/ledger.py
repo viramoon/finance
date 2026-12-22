@@ -7,9 +7,17 @@ import sqlite3
 import stat
 import time
 
-from ...core.research_plan import MAX_RECORD, decode, digest, encode, verify
+from ...core.research_plan import MAX_PART, MAX_RECORD, decode, digest, encode, verify
 from .events import Event
-from .exchange import Conflict, Exchange, access, check_grant, put
+from .exchange import (
+    Conflict,
+    Exchange,
+    MissingInput,
+    Release,
+    access,
+    check_grant,
+    put,
+)
 
 
 def protected_db(path: Path, *, existing=False) -> sqlite3.Connection:
@@ -60,6 +68,10 @@ class Ledger:
             device TEXT NOT NULL, elapsed_ms INTEGER, state TEXT NOT NULL, cached INTEGER,
             experiment TEXT NOT NULL, cpu_ms INTEGER, gpu_wall_ms INTEGER
           );
+          CREATE TABLE IF NOT EXISTS checks (
+            id INTEGER PRIMARY KEY, request TEXT NOT NULL, started INTEGER NOT NULL,
+            elapsed_ms INTEGER, outcome TEXT NOT NULL
+          );
           CREATE TABLE IF NOT EXISTS inputs (
             id INTEGER PRIMARY KEY, reserved INTEGER NOT NULL, started INTEGER NOT NULL,
             transferred INTEGER
@@ -78,10 +90,30 @@ class Ledger:
             "SELECT COUNT(*) FROM charges WHERE digest=?", (key,)
         ).fetchone()[0]
 
-    def available(self, key: str, device: str, policy, seconds: int) -> bool:
+    def fits(self, m: Release, device: str, policy, *, verification=False) -> bool:
+        seconds = min(policy.attempt_seconds, m.plan.attempt_seconds)
+        cached = self.ex.state.get(f"part-{m.plan.study}.bin", MAX_PART) is not None
+        if policy.max_local_bytes is not None:
+            used = sum(
+                file.lstat().st_size
+                for folder in (self.ex.state, self.ex.cache)
+                for file in folder.root.iterdir()
+            )
+            if used + (0 if cached else MAX_PART) + MAX_RECORD > policy.max_local_bytes:
+                return False
+        if not cached and not self.can_fetch(policy.max_input_bytes, MAX_PART):
+            return False
+        key = m.request.key
         # Conservative reservations include unknown crash costs. Local limits
         # combine requests. Shared, hard global caps remain unsupported.
-        if self.count(key) >= policy.attempts:
+        attempts = (
+            self.db.execute(
+                "SELECT COUNT(*) FROM checks WHERE request=?", (key,)
+            ).fetchone()[0]
+            if verification
+            else self.count(key)
+        )
+        if attempts >= policy.attempts:
             return False
         used, gpu = self.db.execute(
             """SELECT
@@ -90,6 +122,10 @@ class Ledger:
             FROM charges""",
             (policy.attempt_seconds * 1000, policy.attempt_seconds * 1000),
         ).fetchone()
+        used += self.db.execute(
+            "SELECT COALESCE(SUM(COALESCE(elapsed_ms,?)),0) FROM checks",
+            (policy.attempt_seconds * 1000,),
+        ).fetchone()[0]
         return (
             policy.max_cpu_seconds is None
             or used + seconds * 1000 <= policy.max_cpu_seconds * 1000
@@ -98,6 +134,20 @@ class Ledger:
             or policy.max_gpu_seconds is None
             or gpu + seconds * 1000 <= policy.max_gpu_seconds * 1000
         )
+
+    def load(self, m: Release, policy) -> bytes:
+        row = None
+        if self.ex.state.get(f"part-{m.plan.study}.bin", MAX_PART) is None:
+            row = self.reserve_input(policy.max_input_bytes, MAX_PART)
+        try:
+            data = m.load_input(self.ex, self.grant)
+        except MissingInput:
+            if row is not None:
+                self.input_received(row, 0)
+            raise
+        if row is not None:
+            self.input_received(row, len(data))
+        return data
 
     def account(self, attempt: str, cpu: int, gpu: int):
         with self.db:
@@ -159,7 +209,13 @@ class Ledger:
             else:
                 if not self.db.execute(
                     "UPDATE charges SET elapsed_ms=?,state=?,cached=? WHERE attempt=? AND digest=?",
-                    (e.elapsed_ms, e.kind, e.cached, e.attempt, key),
+                    (
+                        e.elapsed_ms,
+                        "pending_acceptance" if e.kind == "accepted" else e.kind,
+                        e.cached,
+                        e.attempt,
+                        key,
+                    ),
                 ).rowcount:
                     raise Conflict("Missing local charge")
             self.add(
@@ -245,6 +301,13 @@ class Ledger:
                 return False
             with self.db:
                 self.db.execute("UPDATE outbox SET sent=1 WHERE id=?", (index,))
+                if name.startswith("v2-event-"):
+                    confirmed = Event.load(decode(raw))
+                    if confirmed.kind == "accepted":
+                        self.db.execute(
+                            "UPDATE charges SET state='accepted' WHERE attempt=? AND state='pending_acceptance'",
+                            (confirmed.attempt,),
+                        )
         return True
 
     def deadline(self, event: Event) -> int:

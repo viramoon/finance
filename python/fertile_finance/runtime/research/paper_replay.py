@@ -698,6 +698,13 @@ def _validate_report(report):
             _require(diff["trace"] == trace)
             first = first or diff
         gap = frame["model_gap"]
+        expected_gap = _model(frame)
+        if expected_gap is not None:
+            _require(gap == expected_gap)
+        if frame["order"] in ("pending", "unknown") and diff is None:
+            _require(
+                bool({"execution", "confirmation", "recovery"} & set(frame["missing"]))
+            )
         if gap is not None:
             _require(isinstance(gap, str) and gap in _MODEL_STAGES)
             model = model or _issue(trace, (_MODEL_STAGES[gap], gap))

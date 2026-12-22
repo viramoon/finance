@@ -38,6 +38,10 @@ class Conflict(ValueError):
     """A witnessed object changed, disappeared or has more than one identity."""
 
 
+class MissingInput(ValueError):
+    """No development bytes were downloaded. Do not charge a payload reservation."""
+
+
 class Stopped(ValueError):
     """Controls published without moving any data or granting work."""
 
@@ -348,6 +352,13 @@ class Exchange:
         changes = changes or []
         directive = Directive.replay(r, changes)
         stopped = directive.state != "active" or not directive.limit
+        if stopped:
+            # Withdraw the specific request even when another version conflicts.
+            self.control(r, changes, grant=grant)
+            previous = self.manifests(isolate=True).get(r.key)
+            if previous is None:
+                raise Stopped("Control-only publication")
+            return previous
         releases = self.manifests()
         previous = releases.get(r.key)
         if any(
@@ -356,13 +367,6 @@ class Exchange:
             for m in releases.values()
         ):
             raise Conflict("Version already in use")
-        if stopped:
-            # The trusted input writer can always withdraw work, even after
-            # the authority to move data has been withdrawn.
-            self.control(r, changes, grant=grant)
-            if previous is None:
-                raise Stopped("Control-only publication")
-            return previous
 
         def permission():
             check_grant(self, r, grant, "publish")
@@ -449,13 +453,19 @@ class Release:
         if self.engine != engine() or self.plan.runner != digest(worker_package()):
             raise ValueError("Unsupported engine")
         p = self.plan
-        verify(ex.inputs.require(f"v2-input-{p.key}.json"), p.key)
+        plan = ex.inputs.get(f"v2-input-{p.key}.json")
+        if plan is None:
+            raise MissingInput("Missing plan")
+        verify(plan, p.key)
         if p.source == "synthetic":
             authorize(p, None)
         key = f"part-{p.study}.bin"
         data = ex.state.get(key, MAX_PART)
         if data is None:
-            data = verify(ex.inputs.require(key, MAX_PART), p.study)
+            data = ex.inputs.get(key, MAX_PART)
+            if data is None:
+                raise MissingInput("Missing development input")
+            verify(data, p.study)
             ex.state.put(key, data)
         check_panel(self.request, p, data)
         return data

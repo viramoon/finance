@@ -4,6 +4,7 @@ from collections.abc import Mapping, Sequence
 from decimal import Decimal, localcontext
 from fractions import Fraction
 from itertools import combinations
+from math import lcm
 from random import Random
 from statistics import mean
 
@@ -28,8 +29,8 @@ def holm(values: Mapping[int, Decimal | None]) -> dict[int, Decimal | None]:
         return result
 
 
-def _resample(fold: Sequence[Decimal], block: int, rng: Random) -> Decimal:
-    total = Decimal(0)
+def _resample(fold: Sequence[int], block: int, rng: Random) -> int:
+    total = 0
     for start in range(0, len(fold), block):
         offset = rng.randrange(len(fold))
         for i in range(min(block, len(fold) - start)):
@@ -70,21 +71,29 @@ def excess_diagnostics(
             return {**result, "status": "insufficient_blocks"}
         if all(min(f) == max(f) for f in folds):
             return {**result, "status": "no_within_fold_variation"}
+        # Sum blocks as exact integers on a common scale. Addition order
+        # must not turn a point mass into apparent statistical variation.
+        scale = 1
+        for v in values:
+            scale = lcm(scale, Fraction(v).denominator)
+        fixed = [tuple(int(Fraction(v) * scale) for v in fold) for fold in folds]
+        observed_total = sum(map(sum, fixed))
         rng = Random(seed)
         simulated = sorted(
-            sum((_resample(fold, block, rng) for fold in folds), Decimal(0))
-            / len(values)
-            for _ in range(draws)
+            sum(_resample(fold, block, rng) for fold in fixed) for _ in range(draws)
         )
         if simulated[0] == simulated[-1]:
             # Within-fold variation does not imply variation in block sums.
             return {**result, "draws": draws, "status": "degenerate_resampling"}
         # H0: mean excess <= 0. Recenter the empirical distribution at zero.
-        count = sum(sample - observed >= observed for sample in simulated)
+        count = sum(sample >= 2 * observed_total for sample in simulated)
         return {
             **result,
             "status": "exploratory",
-            "block_interval": [str(simulated[(k * draws - 1) // 40]) for k in (1, 39)],
+            "block_interval": [
+                str(Decimal(simulated[(k * draws - 1) // 40]) / (len(values) * scale))
+                for k in (1, 39)
+            ],
             "p_one_sided": str(Decimal(count + 1) / (draws + 1)),
             "draws": draws,
         }

@@ -203,10 +203,10 @@ class Node:
         if r.compute == "gpu_only" or r.compute == "prefer_gpu":
             if self.proof is None:
                 return None
-            proof = private_json(self.proof)
             try:
+                proof = private_json(self.proof)
                 runtime = _environment()
-            except PackageNotFoundError:
+            except (OSError, PackageNotFoundError, RuntimeError, ValueError):
                 return None
             if (
                 set(proof) != {"engine", "parity", "verified", "result", "environment"}
@@ -223,8 +223,8 @@ class Node:
                     self.monitor.policy.gpu_allowed
                     and import_module("torch").cuda.is_available()
                 )
-            except ImportError:
-                accelerated = False
+            except (ImportError, OSError, RuntimeError):
+                return None
             if accelerated:
                 self.authorize(m, "gpu")
             return compatible(r, cached=False, accelerated=accelerated, parity=True)
@@ -257,27 +257,14 @@ class Node:
             # Presence is not a prerequisite for a lease.
             pass
 
-    def fits(self, m: Release, device: str) -> bool:
-        policy = self.monitor.policy
-        seconds = min(policy.attempt_seconds, m.plan.attempt_seconds)
-        if not self.ledger.available(m.request.key, device, policy, seconds):
-            return False
-        cached = self.ex.state.get(f"part-{m.plan.study}.bin", MAX_PART) is not None
-        if policy.max_local_bytes is not None:
-            used = sum(
-                file.lstat().st_size
-                for folder in (self.ex.state, self.ex.cache)
-                for file in folder.root.iterdir()
-            )
-            if used + (0 if cached else MAX_PART) + MAX_RECORD > policy.max_local_bytes:
-                return False
-        return cached or self.ledger.can_fetch(policy.max_input_bytes, MAX_PART)
-
-    def select(self) -> tuple[View, Job, str] | None:
-        self.skips = {}
+    def select(self, *, skip: set[str] | None = None) -> tuple[View, Job, str] | None:
+        if not skip:
+            self.skips = {}
         now = int(time.time())
         offers = []
         for rkey, m in self.ex.manifests(isolate=True).items():
+            if skip and rkey in skip:
+                continue
             r = m.request
             try:
                 self.authorize(m)
@@ -305,7 +292,7 @@ class Node:
                     self.skips[rkey] = "incompatible"
                     self.announce(m, "cpu", "incompatible")
                     continue
-                if not self.fits(m, device):
+                if not self.ledger.fits(m, device, self.monitor.policy):
                     self.skips[rkey] = "budget"
                     continue
                 decision = self.monitor.check(device == "gpu")
@@ -344,20 +331,13 @@ class Node:
             new.directive != view.directive
             or job not in new.free
             or len(new.attempts) >= new.directive.limit
-            or not self.fits(m, device)
+            or not self.ledger.fits(m, device, self.monitor.policy)
             or self.monitor.check(device == "gpu").action != "accept"
             or self.device(m) != device
         ):
             raise YieldWork("Admission changed")
         # Check the input first. A missing or corrupt dependency costs no attempt.
-        row = None
-        if self.ex.state.get(f"part-{m.plan.study}.bin", MAX_PART) is None:
-            row = self.ledger.reserve_input(
-                self.monitor.policy.max_input_bytes, MAX_PART
-            )
-        data = m.load_input(self.ex, self.grant)
-        if row is not None:
-            self.ledger.input_received(row, len(data))
+        self.ledger.load(m, self.monitor.policy)
         if (
             self.monitor.check(device == "gpu").action != "accept"
             or self.ex.directive(r) != new.directive
@@ -373,7 +353,9 @@ class Node:
         self.announce(m, device, "busy")
         return event
 
-    def reveal(self, view: View, study: bytes, check) -> bytes:
+    def reveal(
+        self, view: View, study: bytes, check, *, attempt: str | None = None
+    ) -> bytes:
         """Freeze and witness the winning set before opening any final input."""
         m = view.manifest
         p = m.plan
@@ -384,13 +366,20 @@ class Node:
         frame = panel(p, study)
         for lag, row in sorted(view.results.items()):
             check()
+            if self.ex.directive(m.request) != view.directive:
+                raise YieldWork("Final control changed")
             expected = evaluate_trial(p, *frame, lag, None)
             if encode(expected) != encode(row):
                 raise Conflict("Cannot reproduce candidate")
         check()
         if m.request.snapshot != "synthetic" and self.final_source is None:
             raise PermissionError("Separate holdout source required")
+        if attempt is None:
+            raise Conflict("Final lease required")
+        view.reconfirm(self.ex, attempt=attempt)
+        check()
         exposure(self.ex, m, view.freeze, self.grant, reserve=self.ledger.db)
+        view.reconfirm(self.ex, attempt=attempt)
         check()
         self.authorize(m, "holdout")
         if m.request.snapshot == "synthetic":
@@ -506,7 +495,9 @@ class Node:
             check(force=True)
             study = m.load_input(self.ex, self.grant)
             holdout = (
-                self.reveal(view, study, check) if job.phase == "holdout" else None
+                self.reveal(view, study, check, attempt=claim.attempt)
+                if job.phase == "holdout"
+                else None
             )
             check(force=True)
             cached_name = f"verified-{job.experiment}.json"
@@ -582,12 +573,21 @@ class Node:
             return "pending" if self.ledger.pending(key) else kind
 
     def once(self) -> str:
-        choice = self.select()
-        if choice is None:
-            return "idle"
-        view, job, device = choice
-        try:
-            claim = self.claim(view, job, device)
-        except YieldWork:
-            return "yielded"
-        return self.execute(view.manifest, claim)
+        skipped: set[str] = set()
+        while True:
+            choice = self.select(skip=skipped)
+            if choice is None:
+                return "idle"
+            view, job, device = choice
+            try:
+                claim = self.claim(view, job, device)
+            except YieldWork:
+                return "yielded"
+            except (ValueError, PermissionError) as err:
+                key = view.manifest.request.key
+                self.skips[key] = (
+                    "permission" if isinstance(err, PermissionError) else "input"
+                )
+                skipped.add(key)
+                continue
+            return self.execute(view.manifest, claim)

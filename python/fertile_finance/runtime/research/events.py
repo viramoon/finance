@@ -3,6 +3,7 @@
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal
+import time
 import re
 import secrets
 
@@ -293,6 +294,37 @@ class View:
     def stop(self, status: str, reason: str):
         self.status = status
         self.reason = reason
+
+    def reconfirm(self, ex: Exchange, *, attempt: str | None = None):
+        """A heartbeat is insufficient authority to reveal an unseen window."""
+        m = self.manifest
+        if ex.manifests(isolate=True).get(m.request.key) != m:
+            raise Conflict("Release withdrawn or changed")
+        current = View.read(ex, m, int(time.time()))
+        if (
+            current.directive != self.directive
+            or current.directive.state != "active"
+            or not current.directive.limit
+            or current.freeze != self.freeze
+            or not self.freeze
+            or current.frozen != self.frozen
+            or current.evidence != self.evidence
+            or current.final_key != self.final_key
+            or current.status != ("running" if attempt is not None else "complete")
+            or ex.directive(m.request) != current.directive
+        ):
+            raise Conflict("Frozen evidence or authority changed")
+        if attempt is not None:
+            active = [a for a in current.active if a.first.job.phase == "holdout"]
+            if (
+                not active
+                or min(a.first.attempt for a in active) != attempt
+                or not any(
+                    a.first.attempt == attempt and int(time.time()) < a.until
+                    for a in active
+                )
+            ):
+                raise Conflict("Final attempt no longer active")
 
     def project(self, ex: Exchange):
         m = self.manifest

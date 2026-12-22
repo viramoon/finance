@@ -18,7 +18,7 @@ from .brief import latest
 from .exchange import Exchange, Release, engine, private_json
 from .node import Node, qualify
 from .publish import prepare
-from .reporting import inactive, snapshot, sync, weekly
+from .reporting import inactive, propagate_stops, snapshot, sync, weekly
 from .resources import Monitor, Policy, Sample
 from .storage import Local, external
 from .sensors import measure
@@ -134,7 +134,7 @@ def launch(a: argparse.Namespace) -> dict:
         # A failed mount must never cause creation on the system partition.
         if not external(a.root).is_dir():
             raise PermissionError("A pre-existing local data root is required")
-        if a.operation == "worker" or getattr(a, "verify", False):
+        if a.operation == "worker":
             if a.policy is None or a.health is None:
                 raise PermissionError("Worker policy missing")
             p = Policy(**private_json(a.policy))
@@ -147,6 +147,17 @@ def launch(a: argparse.Namespace) -> dict:
                 raise PermissionError("Disk unavailable")
     with Local(a.root).locked():
         state = Local(a.root)
+        ex = None
+        if a.operation != "weekly":
+            config = a.drive_config
+            if not is_fixture and config is None:
+                configured = os.getenv("FINANCE_RESEARCH_DRIVE_CONFIG")
+                if not configured:
+                    raise PermissionError("No dedicated Drive transport configured")
+                config = Path(configured)
+            ex = Exchange.connect(state, config, a.fixture)
+            if a.operation == "sync" and not a.observe_only:
+                propagate_stops(ex, a.registry, a.request)
         week = None
         if a.operation in ("weekly", "sync"):
             end = a.end if a.end is not None else int(time.time())
@@ -161,13 +172,7 @@ def launch(a: argparse.Namespace) -> dict:
             )
             if a.operation == "weekly":
                 return week
-        config = a.drive_config
-        if not is_fixture and config is None:
-            configured = os.getenv("FINANCE_RESEARCH_DRIVE_CONFIG")
-            if not configured:
-                raise PermissionError("No dedicated Drive transport configured")
-            config = Path(configured)
-        ex = Exchange.connect(state, config, a.fixture)
+        assert ex is not None
         if a.operation == "inspect":
             items = []
             for key, m in ex.manifests().items():

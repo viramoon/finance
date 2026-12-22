@@ -519,6 +519,6 @@ def observations(state: Local, *, limit: int | None = None) -> list[Sample]:
         for line in file:
             if line.endswith(b"\n"):
                 row = Sample(**decode(line[:-1]))
-                by_time[row.observed] = row
+                by_time[(row.observed, row.role, row.period)] = row
         out = [by_time[t] for t in sorted(by_time)]
         return out[-limit:] if limit else out

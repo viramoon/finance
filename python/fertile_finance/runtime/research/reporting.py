@@ -2,7 +2,7 @@
 
 from dataclasses import asdict
 from decimal import Decimal
-from contextlib import contextmanager
+from contextlib import contextmanager, closing
 from pathlib import Path
 import re
 import time
@@ -33,7 +33,7 @@ from .exchange import (
     private_json,
     protocol,
 )
-from .ledger import protected_db
+from .ledger import Ledger, protected_db
 from .resources import Monitor, observations, summarize
 from .storage import Local, external
 
@@ -84,19 +84,11 @@ def verifying(ex: Exchange, m: Release, monitor: Monitor):
     limit = monitor.policy.attempts
     if not limit or monitor.check().action != "accept":
         raise PermissionError("Verification not admitted")
-    db = protected_db(ex.state.root / "verification.sqlite")
-    try:
-        db.execute("""CREATE TABLE IF NOT EXISTS checks
-            (id INTEGER PRIMARY KEY, request TEXT NOT NULL, started INTEGER NOT NULL,
-             elapsed_ms INTEGER, outcome TEXT NOT NULL)""")
+    with closing(Ledger(ex, None)) as account:
+        db = account.db
         with db:
             db.execute("BEGIN IMMEDIATE")
-            if (
-                db.execute(
-                    "SELECT COUNT(*) FROM checks WHERE request=?", (m.request.key,)
-                ).fetchone()[0]
-                >= limit
-            ):
+            if not account.fits(m, "cpu", monitor.policy, verification=True):
                 raise PermissionError("Local verification budget exhausted")
             row = db.execute(
                 "INSERT INTO checks(request,started,outcome) VALUES(?,?,?)",
@@ -105,7 +97,10 @@ def verifying(ex: Exchange, m: Release, monitor: Monitor):
         start = time.monotonic()
         outcome = "interrupted"
         try:
-            yield start + min(monitor.policy.attempt_seconds, m.plan.attempt_seconds)
+            yield (
+                account,
+                start + min(monitor.policy.attempt_seconds, m.plan.attempt_seconds),
+            )
             outcome = "verified"
         finally:
             with db:
@@ -113,8 +108,6 @@ def verifying(ex: Exchange, m: Release, monitor: Monitor):
                     "UPDATE checks SET elapsed_ms=?, outcome=? WHERE id=?",
                     (int((time.monotonic() - start) * 1000), outcome, row),
                 )
-    finally:
-        db.close()
 
 
 def verify_final(
@@ -154,8 +147,9 @@ def verify_final(
             return key, report["verdict"]
         if v.directive.state != "active" or not v.directive.limit:
             raise PermissionError("Verification stopped")
-        with verifying(ex, m, monitor) as deadline:
-            key, verdict = _replay(ex, v, grant, source, monitor, deadline)
+        with verifying(ex, m, monitor) as (account, deadline):
+            account.grant = grant
+            key, verdict = _replay(ex, v, grant, source, monitor, deadline, account)
         ex.state.put(name, encode({"report": key}))
         return key, verdict
 
@@ -167,6 +161,7 @@ def _replay(
     source: Local | None,
     monitor: Monitor,
     deadline: float,
+    account: Ledger,
 ) -> tuple[str, str]:
     m = v.manifest
     r = m.request
@@ -175,11 +170,13 @@ def _replay(
     def check():
         for purpose in ("research", "report", "holdout"):
             check_grant(ex, r, grant, purpose)
+        if ex.directive(r) != v.directive:
+            raise Conflict("Control changed during verification")
         if time.monotonic() >= deadline or monitor.check().action != "accept":
             raise PermissionError("Resource protection active")
 
     check()
-    study = m.load_input(ex, grant)
+    study = account.load(m, monitor.policy)
     frame = panel(p, study)
     decisions = []
     for lag, result in sorted(v.results.items()):
@@ -189,6 +186,9 @@ def _replay(
             raise Conflict("Candidate replay differs")
         decisions.append({"lag": lag, "result": replay})
     selected = winner(decisions)
+    check()
+    v.reconfirm(ex)
+    exposure(ex, m, v.freeze, grant)
     check()
     if r.snapshot == "synthetic":
         hidden = encode(synthetic(p.seed)[r.train + r.validation :])
@@ -205,8 +205,7 @@ def _replay(
     if encode(final) != encode(v.final):
         raise Conflict("Final replay differs")
     check()
-    if ex.directive(r) != v.directive:
-        raise Conflict("Changed control while verifying")
+    v.reconfirm(ex)
     diagnostics = selection_diagnostics(
         r.lookbacks, {k: row["validation"]["rank_ic_1"] for k, row in v.results.items()}
     )
@@ -321,6 +320,9 @@ def weekly(
                 "input_payload_bytes": transferred,
                 "observations": len(rows),
                 "accepted": sum(k == "accepted" for k, *_ in rows),
+                "unconfirmed_acceptances": sum(
+                    k == "pending_acceptance" for k, *_ in rows
+                ),
                 "unknown_duration": sum(ms is None for _, _, ms, _ in rows),
                 "wall_ms": {
                     d: sum(ms for _, dev, ms, _ in rows if ms is not None and dev == d)
@@ -330,7 +332,6 @@ def weekly(
             }
         finally:
             conn.close()
-    db_path = state.root / "verification.sqlite"
     if db_path.exists():
         conn = protected_db(db_path, existing=True)
         try:
@@ -465,6 +466,32 @@ def inactive(d: Directive, reason: str) -> dict:
         "coverage": "unknown",
         "paper": "unknown",
     }
+
+
+def propagate_stops(ex: Exchange, registry: Path, only: str | None):
+    """The ability to stop work cannot depend on optional reports or compute."""
+    root = Local(external(registry) / "research-v2")
+    failed = False
+    with closing(protected_db(root.root / "requests.sqlite", existing=True)) as db:
+        for key, body in db.execute("SELECT digest,canonical FROM requests").fetchall():
+            if only is not None and key != only:
+                continue
+            try:
+                r = Request.load(body.encode(), key)
+                changes = [
+                    Control(*row)
+                    for row in db.execute(
+                        "SELECT revision,action,value,created FROM controls WHERE digest=? ORDER BY revision",
+                        (key,),
+                    )
+                ]
+                d = Directive.replay(r, changes)
+                if d.state != "active" or not d.limit:
+                    ex.control(r, changes)
+            except (ValueError, TypeError, KeyError, IndexError, OSError, RuntimeError):
+                failed = True
+    if failed:
+        raise Conflict("A stop could not be confirmed")
 
 
 def sync(

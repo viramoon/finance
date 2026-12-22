@@ -325,31 +325,56 @@ def _match(args) -> str:
     if proof["review_local"] is not True or time_ns() >= expires:
         raise PermissionError("local review not approved")
 
-    def evidence_hash(path: Path) -> str:
+    def guard():
         current()
+        if time_ns() >= expires:
+            raise PermissionError("expired evidence review")
+
+    def evidence_hash(path: Path) -> str:
+        guard()
         with input_file(path) as file:
-            if os.fstat(file.fileno()).st_size == 0 or time_ns() >= expires:
-                raise ValueError("missing or expired evidence")
-            return hashlib.file_digest(file, "sha256").hexdigest()
+            if os.fstat(file.fileno()).st_size == 0:
+                raise ValueError("missing evidence")
+            guard()
+            value = hashlib.file_digest(file, "sha256").hexdigest()
+        guard()
+        return value
 
     data_sha256 = check_digest(proof["data_sha256"])
     report_sha256 = check_digest(proof["report_sha256"])
     if data_sha256 != evidence_hash(args.data):
         return "data_or_spec_mismatch"
-    preview = compiler(
-        "compile-paper", "--format", "json", "-", raw=_read(args.template, 32 * 1024)
-    )
+    guard()
+    raw = _read(args.template, 32 * 1024)
+    guard()
+    preview = compiler("compile-paper", "--format", "json", "-", raw=raw)
+    guard()
+    binding = document(private(args.binding))
+    guard()
+    report = private(args.report)
+    guard()
+    if hashlib.sha256(report).hexdigest() != report_sha256:
+        raise ValueError("invalid report bytes")
+    receipt = document(report)
+    expected = check_digest(receipt["details_sha256"])
+    guard()
+    # Validate the pinned report and its entire role mapping before opening
+    # the payload it references.
     status = match_evidence(
         preview,
-        document(private(args.binding)),
+        binding,
         data_sha256=data_sha256,
         report_sha256=report_sha256,
-        details_sha256=evidence_hash(args.details),
-        report=private(args.report),
+        details_sha256=expected,
+        report=report,
     )
-    current()
-    if time_ns() >= expires:
-        raise PermissionError("expired evidence review")
+    guard()
+    if (
+        status in ("historical", "synthetic")
+        and evidence_hash(args.details) != expected
+    ):
+        return "report_mismatch"
+    guard()
     return status
 
 

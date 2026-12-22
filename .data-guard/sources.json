@@ -368,13 +368,13 @@
       "source": "合成时间窗、分钟聚合与覆盖校验源码，无真实记录或席位。用 sh scripts/export-study-review-sources.sh 导出并核对摘要。"
     },
     "python/fertile_finance/runtime/research/resources.py": {
-      "sha256": "090f3df41245114b6c61125d493b4db4166ec9bb521279d3116bfddc06db43f0",
+      "sha256": "e35747c4ac08b5e617a49ad740aa1961facb171ae143a48121040ff4f79bab67",
       "generator": "scripts/export-study-review-sources.sh",
       "seed": "fixed",
       "source": "本地准入规则及只用于隔离测试的固定虚构观测值，无机器实测。用 sh scripts/export-study-review-sources.sh 导出并核对摘要。"
     },
     "tests/test_paper_replay.py": {
-      "sha256": "aa1ef9b329f5f4a6f084ffe0ceff0646122801774dbe112cfd659891b02b936c",
+      "sha256": "c690542d528b13de8788ab887a0bc69f13b9f9c0f2b9c44b1d5b28b9f4b392cf",
       "generator": "scripts/export-study-review-sources.sh",
       "seed": "fixed",
       "source": "固定虚构行情、策略版本及执行证据生成函数，用于隔离重放异常。用 sh scripts/export-study-review-sources.sh 导出并核对摘要。"

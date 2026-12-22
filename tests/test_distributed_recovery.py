@@ -546,3 +546,179 @@ class RecoveryTest(unittest.TestCase):
             self.assertEqual(peer.execute(m, claim), "yielded")
         self.assertFalse(self.view(m).results)
         self.assertEqual(self.peer("available").once(), "accepted")
+
+    def test_control_precedes_weekly_and_optional_verifier(self):
+        from fertile_finance.runtime.research.distributed import launch, parser
+
+        path, db = self.inbox(self.r)
+        m = self.ex.publish(self.r)
+        with db:
+            db.execute(
+                "INSERT INTO controls VALUES(?,?,?,?,?)",
+                (self.r.key, 1, "cancel", 0, self.now),
+            )
+        args = parser().parse_args(
+            [
+                "sync",
+                "--registry",
+                str(path),
+                "--root",
+                str(self.ex.state.root),
+                "--fixture",
+                str(self.root / "exchange"),
+                "--coverage",
+                str(self.root / "absent"),
+            ]
+        )
+        with self.assertRaises(FileNotFoundError):
+            launch(args)
+        self.assertEqual(self.view(m).status, "cancelled")
+
+    def test_unrelated_version_collision_does_not_disable_cancellation(self):
+        m = self.ex.publish(self.r)
+        self.ex.publish(replace(self.r, version=2))
+        alternate = Exchange.connect(
+            Local(self.root / "second"), None, self.root / "independent"
+        )
+        fork = alternate.publish(replace(self.r, version=2, seed=123))
+        put(self.ex.inputs, f"v2-release-{fork.key}.json", encode(fork.record()))
+        with self.assertRaises(Conflict):
+            self.ex.manifests()
+        self.ex.publish(self.r, changes=[Control(1, "cancel", 0, self.now)])
+        self.assertEqual(self.view(m).status, "cancelled")
+        self.assertEqual(self.peer("cold").once(), "idle")
+
+    def test_missing_high_priority_input_and_proof_do_not_starve_cpu(self):
+        high = self.ex.publish(replace(self.r, priority=9, seed=99))
+        low = self.ex.publish(replace(self.r, version=2))
+        gpu = self.ex.publish(
+            replace(self.r, version=3, compute="gpu_only", priority=9)
+        )
+        (self.root / f"exchange/input/part-{high.plan.study}.bin").unlink()
+        node = self.peer("chooser")
+        node.proof = self.root / "absent"
+        self.assertEqual(node.once(), "accepted")
+        self.assertEqual(node.skips[high.request.key], "input")
+        self.assertEqual(node.skips[gpu.request.key], "incompatible")
+        self.assertFalse(self.view(high).attempts)
+        self.assertEqual(len(self.view(low).results), 1)
+        sizes = node.ledger.db.execute(
+            "SELECT transferred FROM inputs ORDER BY id"
+        ).fetchall()
+        self.assertEqual(sizes[0], (0,))
+        self.assertGreater(sizes[1][0], 0)
+
+    def test_reveal_rechecks_new_control_and_candidate_divergence(self):
+        from fertile_finance.runtime.research import node
+
+        for i, kind in enumerate(("cancel", "fork"), 1):
+            r = replace(self.r, version=i, seed=i, trials=1, batch_size=1)
+            m = self.ex.publish(r)
+            worker = self.peer("holdout" + kind)
+            self.assertEqual(worker.once(), "accepted")
+            choice = worker.select()
+            assert choice
+            e = worker.claim(*choice)
+            original = node.evaluate_trial
+
+            def changed(*args, **kwargs):
+                result = original(*args, **kwargs)
+                if kind == "cancel":
+                    self.ex.control(r, [Control(1, "cancel", 0, int(time.time()))])
+                else:
+                    other = Event.claim(
+                        replace(e.job, branch="a" * 64),
+                        "a" * 32,
+                        0,
+                        int(time.time()),
+                        30,
+                        "cpu",
+                    )
+                    put(
+                        self.ex.outputs,
+                        f"v2-event-{r.key}-{other.key}.json",
+                        encode(asdict(other)),
+                    )
+                return result
+
+            with (
+                patch.object(node, "evaluate_trial", side_effect=changed),
+                patch.object(
+                    node,
+                    "synthetic",
+                    side_effect=AssertionError("holdout must remain closed"),
+                ),
+            ):
+                self.assertNotEqual(worker.execute(m, e), "accepted")
+            self.assertFalse(names(self.ex.outputs, "v2-open-"))
+
+    def test_verification_honors_all_resource_caps_and_midflight_stop(self):
+        m = self.complete()
+        view = self.view(m)
+        observer = self.exchange("new")
+        monitor = Monitor(observer.state, None, None, isolated=True)
+        default = monitor.policy
+        for key in ("max_cpu_seconds", "max_input_bytes", "max_local_bytes"):
+            monitor.policy = replace(default, **{key: 0})
+            with patch.object(
+                reporting,
+                "evaluate_trial",
+                side_effect=AssertionError("unauthorized verification"),
+            ):
+                self.assertEqual(
+                    reporting.snapshot(observer, view, None, monitor=monitor)["status"],
+                    "review",
+                )
+        self.assertFalse((observer.state.root / f"part-{m.plan.study}.bin").exists())
+        monitor.policy = default
+        original = reporting.evaluate_trial
+
+        def cancel(*args, **kwargs):
+            result = original(*args, **kwargs)
+            self.ex.control(self.r, [Control(1, "cancel", 0, int(time.time()))])
+            return result
+
+        with (
+            patch.object(reporting, "evaluate_trial", side_effect=cancel) as calls,
+            patch.object(
+                reporting,
+                "synthetic",
+                side_effect=AssertionError("cannot verify after cancellation"),
+            ),
+        ):
+            self.assertEqual(
+                reporting.snapshot(observer, view, None, monitor=monitor)["status"],
+                "review",
+            )
+            self.assertEqual(calls.call_count, 1)
+
+    def test_unconfirmed_attempts_and_coincident_service_measurements_are_separate(
+        self,
+    ):
+        self.ex.publish(self.r)
+        node = self.peer("charges")
+        original = ledger.put
+
+        def disconnect(folder, name, raw):
+            if name.startswith("v2-event-") and decode(raw)["kind"] == "accepted":
+                raise OSError("offline")
+            original(folder, name, raw)
+
+        with patch.object(ledger, "put", side_effect=disconnect):
+            self.assertEqual(node.once(), "pending")
+        state = node.ex.state
+        for role in ("paper", "market", "research"):
+            record(state, replace(fixture_sample(self.now), role=role))
+        self.assertEqual(len(observations(state)), 3)
+        week = reporting.weekly(
+            state,
+            start=self.now - 60,
+            end=int(time.time()) + 60,
+            cadence=10,
+            paper=[],
+            coverage=None,
+        )
+        local = decode(state.require("week-" + week["reference"] + ".json"))
+        self.assertEqual(len(local["by_role_and_period"]), 3)
+        self.assertEqual(local["attempts"]["accepted"], 0)
+        self.assertEqual(local["attempts"]["unconfirmed_acceptances"], 1)
