@@ -125,7 +125,7 @@ def latest(ex: Exchange, m: Release) -> dict | None:
     return last
 
 
-def append(ex: Exchange, view: View, progress: dict):
+def append(ex: Exchange, view: View, progress: dict, *, predecessor: dict | None):
     m = view.manifest
     key = m.request.key
     previous = latest(ex, m)
@@ -185,6 +185,10 @@ def append(ex: Exchange, view: View, progress: dict):
             raise Conflict("Stale publisher revision")
         if all(previous[k] == v for k, v in record.items()):
             return
+    if previous != predecessor:
+        # Never splice a projection computed before a different publisher
+        # advanced the history onto the end of that newer history.
+        raise Conflict("Concurrent summary update")
     record.update(
         {
             "previous": digest(encode(previous)) if previous is not None else "",

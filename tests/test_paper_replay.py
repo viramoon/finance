@@ -616,6 +616,22 @@ class CounterexampleTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             replay.load_report(path)
 
+    def test_unknown_execution_is_missing_even_with_an_early_sequence_gap(self):
+        from fertile_finance.runtime.research.paper_orders import Continuity, audit
+
+        review = audit(
+            Continuity(),
+            {"order": "unknown", "attempt": "no_ledger"},
+            {
+                "previous": 0,
+                "events": [{"kind": "position", "seq": 2, "at_ns": "120", "shares": 0}],
+            },
+            target=None,
+            key="0" * 64,
+            committed_ns=100,
+        )
+        self.assertTrue({"execution", "position", "ordering"}.issubset(review.missing))
+
     def test_order_state_requires_matching_provenance_in_weekly_input(self):
         for state in (
             "partial",

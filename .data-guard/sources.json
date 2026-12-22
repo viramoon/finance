@@ -380,7 +380,7 @@
       "source": "本地准入规则及只用于隔离测试的固定虚构观测值，无机器实测。用 sh scripts/export-study-review-sources.sh 导出并核对摘要。"
     },
     "tests/test_paper_replay.py": {
-      "sha256": "c690542d528b13de8788ab887a0bc69f13b9f9c0f2b9c44b1d5b28b9f4b392cf",
+      "sha256": "43dcdca410c141439624149b63e06aa06f431a5a4d9150c392f9f8428abc3f1f",
       "generator": "scripts/export-study-review-sources.sh",
       "seed": "fixed",
       "source": "固定虚构行情、策略版本及执行证据生成函数，用于隔离重放异常。用 sh scripts/export-study-review-sources.sh 导出并核对摘要。"

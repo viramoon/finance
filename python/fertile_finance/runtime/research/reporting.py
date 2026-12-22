@@ -78,18 +78,22 @@ def sessions(ex: Exchange, view: View) -> list[dict]:
     ]
 
 
+class Deferred(PermissionError):
+    """This verifier lacks resources. It cannot revoke a prior valid report."""
+
+
 @contextmanager
 def verifying(ex: Exchange, m: Release, monitor: Monitor):
     """Private, finite verification budget per request, including failed work."""
     limit = monitor.policy.attempts
     if not limit or monitor.check().action != "accept":
-        raise PermissionError("Verification not admitted")
+        raise Deferred("Verification not admitted")
     with closing(Ledger(ex, None)) as account:
         db = account.db
         with db:
             db.execute("BEGIN IMMEDIATE")
             if not account.fits(m, "cpu", monitor.policy, verification=True):
-                raise PermissionError("Local verification budget exhausted")
+                raise Deferred("Local verification budget exhausted")
             row = db.execute(
                 "INSERT INTO checks(request,started,outcome) VALUES(?,?,?)",
                 (m.request.key, int(time.time()), "pending"),
@@ -173,7 +177,7 @@ def _replay(
         if ex.directive(r) != v.directive:
             raise Conflict("Control changed during verification")
         if time.monotonic() >= deadline or monitor.check().action != "accept":
-            raise PermissionError("Resource protection active")
+            raise Deferred("Resource protection active")
 
     check()
     study = account.load(m, monitor.policy)
@@ -367,6 +371,7 @@ def snapshot(
     source: Local | None = None,
     monitor: Monitor | None = None,
     week: dict | None = None,
+    deferred: set[str] | None = None,
 ) -> dict:
     report = ""
     verdict = "unknown"
@@ -387,8 +392,14 @@ def snapshot(
                 raise Conflict("Result set changed")
             v = current
             if monitor is not None:
-                report, verdict = verify_final(ex, v, grant, source, monitor)
-            else:
+                try:
+                    report, verdict = verify_final(ex, v, grant, source, monitor)
+                except Deferred:
+                    if deferred is not None:
+                        deferred.add(v.manifest.request.key)
+                    check_grant(ex, v.manifest.request, grant, "report")
+                    v.reconfirm(ex)
+            if not report:
                 trusted = brief.latest(ex, v.manifest)
                 if (
                     trusted is None
@@ -509,6 +520,7 @@ def sync(
     root = Local(external(registry) / "research-v2")
     db = protected_db(root.root / "requests.sqlite", existing=True)
     receipts = {}
+    deferred: set[str] = set()
     try:
         rows = db.execute(
             "SELECT digest,canonical FROM requests ORDER BY created,digest"
@@ -529,7 +541,7 @@ def sync(
                     )
                 ]
                 directive = Directive.replay(request, changes)
-                m = v = None
+                m = v = predecessor = None
                 if request.expires_at <= time.time():
                     if publish and (directive.state != "active" or not directive.limit):
                         ex.control(request, changes)
@@ -546,11 +558,19 @@ def sync(
                         else:
                             m = ex.manifests()[key]
                         with ex.authorized(request, grant, "report"):
+                            if publish:
+                                predecessor = brief.latest(ex, m)
                             v = View.read(ex, m, int(time.time()))
                             if v.directive != directive:
                                 raise Conflict("Controls not synchronized")
                             progress = snapshot(
-                                ex, v, grant, source=source, monitor=monitor, week=week
+                                ex,
+                                v,
+                                grant,
+                                source=source,
+                                monitor=monitor,
+                                week=week,
+                                deferred=deferred,
                             )
                     except Stopped:
                         progress = inactive(
@@ -590,11 +610,13 @@ def sync(
                     ).rowcount
                 if not updated:
                     raise Conflict("Newer local control")
-                receipts[key] = progress["status"]
-                if publish and m is not None and v is not None:
+                receipts[key] = (
+                    "verification_deferred" if key in deferred else progress["status"]
+                )
+                if publish and m is not None and v is not None and key not in deferred:
                     # Only the input writer can attest a verified report.
                     with ex.authorized(request, grant, "report", "publish"):
-                        brief.append(ex, v, progress)
+                        brief.append(ex, v, progress, predecessor=predecessor)
             except PermissionError:
                 receipts[key] = "permission"
             except (ValueError, TypeError, KeyError, IndexError):

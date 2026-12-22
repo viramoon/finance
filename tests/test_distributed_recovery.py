@@ -722,3 +722,47 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(len(local["by_role_and_period"]), 3)
         self.assertEqual(local["attempts"]["accepted"], 0)
         self.assertEqual(local["attempts"]["unconfirmed_acceptances"], 1)
+
+    def test_delayed_summary_publisher_cannot_roll_back_a_verified_report(self):
+        from fertile_finance.runtime.research import brief
+
+        r = replace(self.r, trials=1, batch_size=1)
+        root, db = self.inbox(r)
+        original = brief.append
+
+        def delayed(*args, **kwargs):
+            worker = self.peer("worker")
+            self.assertEqual(worker.once(), "accepted")
+            self.assertEqual(worker.once(), "accepted")
+            newer = self.exchange("other")
+            monitor = Monitor(newer.state, None, None, isolated=True)
+            with patch.object(brief, "append", original):
+                self.assertEqual(
+                    reporting.sync(newer, root, monitor=monitor), {r.key: "complete"}
+                )
+            return original(*args, **kwargs)
+
+        with patch.object(brief, "append", side_effect=delayed):
+            self.assertEqual(reporting.sync(self.ex, root), {r.key: "conflict"})
+        self.assertEqual(
+            reporting.sync(self.exchange("reader"), root, publish=False),
+            {r.key: "complete"},
+        )
+        verified = decode(
+            db.execute("SELECT snapshot FROM summaries").fetchone()[0].encode()
+        )
+        self.assertTrue(verified["report"])
+        limited = self.exchange("limited")
+        monitor = Monitor(limited.state, None, None, isolated=True)
+        monitor.policy = replace(monitor.policy, max_cpu_seconds=0)
+        self.assertEqual(
+            reporting.sync(limited, root, monitor=monitor),
+            {r.key: "verification_deferred"},
+        )
+        retained = decode(
+            db.execute("SELECT snapshot FROM summaries").fetchone()[0].encode()
+        )
+        self.assertEqual(retained["report"], verified["report"])
+        self.assertEqual(
+            reporting.sync(self.ex, root, publish=False), {r.key: "complete"}
+        )

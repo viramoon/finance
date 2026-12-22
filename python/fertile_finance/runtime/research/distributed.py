@@ -259,7 +259,7 @@ def main() -> int:
     print(json.dumps(result, sort_keys=True, allow_nan=False))
     if set(result.get("outcomes", {})) - {"idle", "accepted"} or set(
         result.get("studies", {}).values()
-    ) & {"permission", "conflict", "review"}:
+    ) & {"permission", "conflict", "review", "verification_deferred"}:
         return 1
     return 0
 

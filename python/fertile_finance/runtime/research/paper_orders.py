@@ -155,6 +155,10 @@ def audit(
     recorded = frame["order"]
     attempt = frame["attempt"]
     result = attempt_evidence(attempt, recorded)
+    # Preserve the missing execution evidence even if a later sequence gap
+    # prevents the ledger from reaching the final reconciliation step.
+    if recorded == "unknown":
+        result.missing.add("execution")
     if target is None and recorded not in ("none", "unknown"):
         result.note("execution", "execution_without_target")
     if recorded in ("none", "unknown", "pending") and target is not None:
