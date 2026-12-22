@@ -329,6 +329,56 @@ else:
             self.addCleanup(second.guard.close)
             self.assertEqual(second.attempt, 2)
 
+    def test_committed_engine_failure_keeps_indicator_guard_after_worker_stops(self):
+        self.insert_jobs(1)
+        helper = self.root / "indicator-helper"
+        helper.write_text(f"#!{sys.executable}\n{INDICATOR_HELPER}")
+        helper.chmod(0o700)
+        ready = self.root / "helper-ready"
+        release = self.root / "helper-release"
+        env = {
+            "FINANCE_STRATEGY_BIN": str(helper),
+            "FINANCE_TEST_INDICATOR_SOURCE": str(
+                Path(worker.__file__).resolve().parents[1]
+            ),
+        }
+        self.prepare_engine(
+            f"import os\nos.environ.update({env!r})\n{INDICATOR_ENGINE}"
+        )
+        holder = self.start_worker()
+        self.addCleanup(release.touch)
+        self.wait_for(ready.is_file)
+        _, engine_pid = json.loads(ready.read_text())
+        original = (self.directory / "lease-1.lock").stat()
+        os.kill(engine_pid, signal.SIGKILL)
+        holder.terminate()
+        self.assertEqual(holder.wait(timeout=5), 0)
+
+        select = "SELECT status,error,attempt FROM jobs"
+        result = ("failed", "engine_failed", 1)
+        self.assertEqual(self.db.execute(select).fetchone(), result)
+        self.assertEqual(self.db.execute("SELECT * FROM job_leases").fetchall(), [])
+        self.assertEqual(list(self.directory.glob("run-*")), [])
+        path = self.directory / "publishing-1.lock"
+        with worker.open_guard(path) as observer:
+            self.assertTrue(os.path.samestat(original, os.fstat(observer.fileno())))
+
+            def released():
+                try:
+                    fcntl.flock(observer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return False
+                return True
+
+            self.assertFalse(released())
+            worker.recover(self.db, self.directory)
+            self.assertTrue(os.path.samestat(original, path.stat()))
+            release.touch()
+            self.wait_for(released)
+        worker.recover(self.db, self.directory)
+        self.assertFalse(path.exists())
+        self.assertEqual(self.db.execute(select).fetchone(), result)
+
     def test_migrates_existing_queue_and_recovers_legacy_running_rows(self):
         self.insert_jobs(3)
         with self.db:
