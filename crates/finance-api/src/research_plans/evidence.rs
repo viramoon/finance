@@ -75,6 +75,7 @@ pub(super) fn allowed(r: &Request, keys: usize) -> bool {
             | ("expiry-pricing-v1", Some("expiry")) => true,
             ("intraday-direction-v1", Some("intraday")) => width == 1_800_000_000_000,
             ("news-window-v1", Some("news"))
+            | ("decision-window-v1", Some("macro"))
             | ("event-surprise-v1", Some("macro" | "earnings")) => {
                 r.verification.as_deref() == Some("verified")
             }
@@ -139,6 +140,7 @@ impl EventFinding {
                             | "self_report"
                             | "horizon_mismatch"
                             | "flat_surprise"
+                            | "unchanged_decision"
                             | "outside_session"
                             | "incomplete_window"
                             | "missing_verified_first"

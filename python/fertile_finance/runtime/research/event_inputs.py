@@ -31,7 +31,6 @@ from ...core.study_evidence import (
     utc_day,
 )
 from ...data_layer.event_projection import (
-    check_split,
     filename,
     index,
     partition,
@@ -47,6 +46,8 @@ def _synthetic_rows(r: EvidenceRequest) -> Iterator[dict]:
     delay = max(1, timestamp(r.latency_ns))
     if width + delay > 4 * 3_600_000_000_000:
         raise ValueError("The synthetic tape covers at most four hours")
+    previous_rate = None
+    rate = 80
     for i in range(r.train + r.validation + max(8, max(r.lookbacks))):
         while origin.weekday() > 4:
             origin += timedelta(days=1)
@@ -98,6 +99,46 @@ def _synthetic_rows(r: EvidenceRequest) -> Iterator[dict]:
                 "expiry_ns": str(through),
                 "settlement": end_price,
             }
+        elif r.template == "decision-window-v1":
+            from ...core.macro_event import FIELDS
+
+            if previous_rate is None:
+                previous_rate = _annotate(
+                    {
+                        "schema": "macro.v1",
+                        "source": r.source_id,
+                        "series": "policy",
+                        "measure": "policy_rate",
+                        "period": "2022-12-31",
+                        "release_id": "decision-initial",
+                        "kind": "decision",
+                        "unit": "bp",
+                        "value": str(rate),
+                        "previous": None,
+                        "evidence": "published",
+                        "available_ns": str(at - 3 * 86_400_000_000_000),
+                        "details": {},
+                    }
+                )
+            rate -= signal
+            current = _annotate(
+                {k: previous_rate[k] for k in FIELDS}
+                | {
+                    "release_id": "decision-" + str(i),
+                    "period": origin.isoformat(),
+                    "available_ns": str(at),
+                    "previous": previous_rate["value"],
+                    "value": str(rate),
+                }
+            )
+            values = {
+                "events": [previous_rate, current],
+                "marks": [
+                    {"ts_ns": str(at + delay), "price": "100"},
+                    {"ts_ns": str(through), "price": end_price},
+                ],
+            }
+            previous_rate = current
         elif r.category in ("macro", "earnings"):
             dim = (
                 {
@@ -336,12 +377,11 @@ def _build(
         (development, dev, False),
         (hidden, final, True),
     ):
-        if is_final:
-            check_split(
-                plan, data, destination.require, r.train, r.validation, final=True
-            )
-        else:
-            preflight(plan, data, destination.require, r.train, r.validation)
+        # Only the local, separately authorized compiler sees both partitions.
+        # Reject unusable records before anyone spends a disclosure on them.
+        preflight(
+            plan, data, destination.require, r.train, r.validation, final=is_final
+        )
         destination.put("part-" + digest(data) + ".bin", data)
     plan.require_time()
     return plan

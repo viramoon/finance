@@ -4,6 +4,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from ...core.macro_event import visible_time
+from ...domain.decision_window import decision_history
 from ...core.research_plan import MAX_RECORD, check_digest, digest, encode
 from ...core.study_evidence import (
     EvidenceRequest,
@@ -79,7 +80,7 @@ def join(row: dict, r: EvidenceRequest, read, checkpoint: str) -> dict:
         measure=row["measure"],
         period=row["period"],
         checkpoint=checkpoint,
-        latest=False,
+        latest=news,
     ):
         if (event["details"].get("category") == "news") != news:
             continue
@@ -97,6 +98,22 @@ def join(row: dict, r: EvidenceRequest, read, checkpoint: str) -> dict:
         if sum(visible_time(e, r.visibility) == decision for e in rows) != 1:
             raise ValueError("Resolve simultaneous news revisions")
         observation = x | {"event": trigger}
+    elif r.template == "decision-window-v1":
+        history = read(
+            r.source_id,
+            cutoff_ns=row["decision_ns"],
+            visibility=r.visibility,
+            series=row["series"],
+            checkpoint=checkpoint,
+            latest=False,
+        )
+        observations = decision_history(history, trigger, r.visibility)
+        if any(
+            e["checkpoint"] != checkpoint or "body" in e["details"]
+            for e in observations
+        ):
+            raise PermissionError("Unapproved decision evidence")
+        observation = x | {"events": observations}
     else:
         if trigger["kind"] != "first" or trigger["evidence"] != "published":
             raise ValueError("Only a verified first release can trigger a surprise")

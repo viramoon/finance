@@ -28,6 +28,7 @@ EXCLUSIONS = GAPS | {
     "self_report",
     "horizon_mismatch",
     "flat_surprise",
+    "unchanged_decision",
     "outside_session",
     "incomplete_window",
     "missing_verified_first",
@@ -208,6 +209,44 @@ def _prices(x: dict, earliest: int, through: int, width: int):
     return b / a - 1
 
 
+def _decision_pair(
+    events: list[dict],
+    marks: list[dict],
+    visibility: str,
+    at: int,
+    earliest: int,
+    through: int,
+    width: int,
+    fee: Decimal,
+    benchmark: int,
+) -> Pair | str:
+    from .decision_window import decision_signal
+
+    signal = decision_signal(events, visibility, at)
+    entry = end = None
+    last = -1
+    for mark in marks:
+        ns = timestamp(mark["ts_ns"])
+        if ns <= last:
+            raise ValueError("Expected increasing policy marks")
+        last = ns
+        if entry is None and ns >= earliest:
+            entry = ns, exact(mark["price"])
+        if entry is not None and end is None and ns >= entry[0] + width:
+            end = ns, exact(mark["price"])
+    if isinstance(signal, str):
+        return signal
+    if entry is None or end is None:
+        return "incomplete_tradable_window"
+    if end[0] != through:
+        raise ValueError("Do not extend the window past its first eligible mark")
+    move = end[1] / entry[1] - 1
+    net = move * signal - fee
+    return Pair(
+        net > 0, move * benchmark > fee, "positive" if signal == 1 else "negative", net
+    )
+
+
 def post_pair(
     s: Scope, x: dict, benchmark: int, available: int, at: int, through: int
 ) -> Pair | str:
@@ -350,6 +389,30 @@ def observation(p: EvidencePlan, row: dict, phase_limit: int) -> Pair | str:
             _fields(m, "ts_ns price")
             if timestamp(m["ts_ns"]) > through or exact(m["price"]) <= 0:
                 raise ValueError("Mark outside label window")
+        kind = "decision" if p.template == "decision-window-v1" else "first"
+        triggers = [
+            event
+            for event in events
+            if event["kind"] == kind and visible_time(event, s.visibility) == at
+        ]
+        if triggers and not any(
+            event["available_ns"] == row["available_ns"]
+            and event["recorded_ns"] == row["recorded_ns"]
+            for event in triggers
+        ):
+            raise ValueError("The projection clock differs from its announcement")
+        if p.template == "decision-window-v1":
+            return _decision_pair(
+                events,
+                marks,
+                s.visibility,
+                at,
+                earliest,
+                through,
+                width,
+                fee,
+                benchmark,
+            )
         result = evaluate_surprise(
             events,
             marks,
@@ -387,6 +450,8 @@ def observation(p: EvidencePlan, row: dict, phase_limit: int) -> Pair | str:
             if (
                 event["source"] != s.source_id
                 or event["details"].get("category") != "news"
+                or event["available_ns"] != row["available_ns"]
+                or event["recorded_ns"] != row["recorded_ns"]
                 or visible_time(event, s.visibility) != at
                 or "body" in event["details"]
                 or not {"*", s.instrument}.intersection(

@@ -22,6 +22,7 @@ CATEGORIES = {
     "expiry-pricing-v1": ("expiry",),
     "intraday-direction-v1": ("intraday",),
     "event-surprise-v1": ("macro", "earnings"),
+    "decision-window-v1": ("macro",),
     "news-window-v1": ("news",),
 }
 DAY_NS = 86_400_000_000_000

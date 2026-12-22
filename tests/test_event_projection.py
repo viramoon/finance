@@ -6,7 +6,8 @@ import unittest
 import test_macro_archive as fixture
 
 from fertile_finance.core.macro_event import FIELDS
-from fertile_finance.core.research_plan import digest, encode
+from fertile_finance.core.research_plan import decode, digest, encode
+from fertile_finance.domain.decision_window import decision_signal
 from fertile_finance.core.study_evidence import EvidencePlan, sample_request
 from fertile_finance.domain.event_trial import evaluate_events
 from fertile_finance.runtime.research.distributed import launch, parser
@@ -160,3 +161,100 @@ class JoinedInput(unittest.TestCase):
                     "macro-input", output=self.area / "denied", **(args | delta)
                 )
             self.assertFalse((self.area / "denied").exists())
+
+    def test_publish_decisions_joins_only_the_earlier_matching_metric_and_group(self):
+        req = replace(
+            sample_request("decision-window-v1", 4102444800), snapshot="0" * 64
+        )
+        rows = list(_synthetic_rows(req))
+        events = [rows[0]["observation"]["events"][0]] + [
+            row["observation"]["events"][-1] for row in rows
+        ]
+        released = [{k: e[k] for k in FIELDS} for e in events]
+        # Two sides of a rate corridor, one release, shared sign.
+        corridor = [row | {"measure": "upper"} for row in released]
+        pin = self.history.publish(list(reversed(released + corridor)))
+        tape = []
+        for row, event in zip(rows, events[1:], strict=True):
+            del row["available_ns"], row["recorded_ns"]
+            del row["observation"]["events"]
+            tape.append(
+                row
+                | {k: event[k] for k in ("series", "measure", "period")}
+                | {"event_sha256": event["row_sha256"]}
+            )
+        raw = b"".join(encode(z) + b"\n" for z in tape)
+        past = self.area / "intake"
+        args = dict(
+            spec=self.write("policy-spec", asdict(req)),
+            tape=self.write("policy-tape", raw),
+            tape_sha256=digest(raw),
+            config=self.history.config,
+            checkpoint=pin,
+        )
+        audit = self.invoke("macro-input", output=past, **args)
+        self.assertEqual(audit["observations"], len(rows))
+        self.assertEqual(audit["input_sha256"], digest(past.read_bytes()))
+        for j, line in enumerate(past.read_bytes().splitlines(), 1):
+            x = decode(line)
+            group = x["observation"]["events"]
+            self.assertEqual(len(group), 4)
+            self.assertEqual(group[0]["row_sha256"], events[j - 1]["row_sha256"])
+            expected = (
+                1 if int(released[j]["value"]) < int(released[j - 1]["value"]) else -1
+            )
+            self.assertEqual(
+                decision_signal(group, "public", int(x["decision_ns"])), expected
+            )
+            self.assertTrue(all(item["checkpoint"] == pin for item in group))
+        # This intake is later than every decision. It cannot inform the historical tape.
+        args["spec"] = self.write(
+            "policy-recorded", asdict(replace(req, visibility="recorded"))
+        )
+        with self.assertRaises(ValueError):
+            self.invoke("macro-input", output=self.area / "blocked", **args)
+        self.assertFalse((self.area / "blocked").exists())
+
+    def test_news_withdrawal_survives_a_period_change_during_late_intake(self):
+        request = replace(
+            sample_request("news-window-v1", 4102444800), snapshot="0" * 64
+        )
+        row = next(_synthetic_rows(request))
+        article = row["observation"].pop("event")
+        initial = {key: article[key] for key in FIELDS}
+        del row["available_ns"], row["recorded_ns"]
+        t = int(row["decision_ns"])
+        removed = initial | {
+            "kind": "withdrawn",
+            "period": "moved",
+            "available_ns": str(t + 1),
+            "details": initial["details"]
+            | {"revision": "2", "published_ns": str(t + 1), "captured_ns": str(t + 1)},
+        }
+        pin = self.history.publish([initial, removed])
+        row.update({key: article[key] for key in ("series", "measure", "period")})
+        row["event_sha256"] = article["row_sha256"]
+
+        def project(visibility, name):
+            raw = encode(row) + b"\n"
+            return self.invoke(
+                "macro-input",
+                spec=self.write(
+                    "spec-" + name, asdict(replace(request, visibility=visibility))
+                ),
+                tape=self.write("tape-" + name, raw),
+                tape_sha256=digest(raw),
+                config=self.history.config,
+                checkpoint=pin,
+                output=self.area / name,
+            )
+
+        self.assertEqual(project("public", "early")["observations"], 1)
+        item = decode((self.area / "early").read_bytes()[:-1])
+        row["decision_ns"] = item["recorded_ns"]
+        # Both versions first arrived together, so the old story may not open a recorded window.
+        late = int(row["decision_ns"])
+        request = replace(request, as_of_ns=str(late + 10**13))
+        with self.assertRaises(ValueError):
+            project("recorded", "stale")
+        self.assertFalse((self.area / "stale").exists())

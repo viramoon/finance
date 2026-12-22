@@ -273,6 +273,7 @@ async fn evidence_binds_every_dimension_without_migrating_old_daily_plans() {
     assert_eq!(cli(root, "list", "")["items"].as_array().unwrap().len(), 2);
     for (template, category) in [
         ("event-surprise-v1", "earnings"),
+        ("decision-window-v1", "macro"),
         ("news-window-v1", "news"),
         ("prediction-audit-v1", "prediction"),
         ("drawdown-audit-v1", "drawdown"),

@@ -71,6 +71,7 @@ PY
 |`expiry-pricing-v1` / `expiry`|`spot,strike,iv,rate,bid,ask,size,tick,right,quote_ns,expiry_ns,settlement`。`right` 为 `call` 或 `put`|指数欧式单腿、同日常规收盘到期。以 ask 买入，验证 IV 价格包络、最小价位及整数可用量。短腿、多腿同步深度、冲击和净信用须另有逐腿证据。仅有汇总时保留待数据|
 |`intraday-direction-v1` / `intraday`|`prediction,entry_ns,entry,exit,session_close_ns`|严格半小时，入场满足延迟，分美东时段。投影端从锁定 XNYS 取实际开收市，包括提前收市。跨段、重叠与延迟缺口单列|
 |`event-surprise-v1` / `macro` 或 `earnings`|`events,marks`。价格点只有 `ts_ns,price`。事件含 `macro.v1` 和本次归档注记|同源同序列、单位、期间和口径。只比事前快照与已核实的首报。调查、事后共识、SEC 接收、不同拆股口径不足以建立这对证据|
+|`decision-window-v1` / `macro`|`events,marks`。同一利率序列在该时刻共同公布的决定和每个指标严格在公布前可见的最近观测|仅核对利率决定。上调对应 -1，下调对应 +1。同批指标方向须一致。无变化、非点值、单位或前值不符、缺报均不入有效样本。不能解释为公告意外值|
 |`news-window-v1` / `news`|`prediction,entry_ns,entry,exit,event`|消息的目标、核验、修订、撤回和可见性随记录核查，内容正文不进入分发。信号由事前固定的获准方法提供，不执行文本或新闻脚本|
 
 单独的 `prediction` 方向为 -1 或 1，`outcome` 允许 0 表示无方向，概率的 `outcome` 必须为 0 或 1。研究员须提供可核对的原始时间、当时基准和报价，不可把今天的选择回填进早期记录。`train`、`validation` 的日期间允许为最长标签留出空档。用经过核准的交易带证明可成交性，普通收盘序列不能冒充当时买卖盘。
@@ -109,8 +110,10 @@ finance-api research preview "$REGISTRY" < "$DOCUMENT"
 ```
 
 - 仅宏观、新闻、财报使用首行。先按 [宏观归档](macro-history.md) 审核和发布，分开种子校验和已提交检查点。交易带行含通用字段，去掉 `available_ns,recorded_ns`，增加 `series,measure,period,event_sha256`，并从 `observation` 去掉 `event` 或 `events`。工具从双副本核实该时点的公告与历史版本，输出到全新文件。`TAPE_HASH` 及 `INPUT_HASH` 必须分别与已复核的带和结果文件一致。新回填不能换入旧报告。
+- 政策决定每个公布时点只给一条市场带记录。`event_sha256` 指向其中一个已公布决定。编译器从整个获准序列中找出同一时刻的所有指标及对应前值，不能择取利率走廊的一侧。只接受本次和上次均为 `decision` 且有 `published` 证据的点值。利率单位保持原始文本，配对时完全一致，不换算百分数和基点。预先审核该序列确实表示利率。按 `recorded` 模式，新收录的历史不能充当当时已知的前值。新闻在可见时刻按稳定事件身份应用更正和撤回，即使观测期间发生变更。
 - `review-input` 只校验格式、文件身份和输入摘要并报告设计摘要、观察数、期限。它不会授予权利。人工复核内容和授权后，单独提供紧凑规范 `projection-grant.v1`，严格包含 `schema,design,input_sha256,license_digest,record_local,derive_non_display,cross_device,retain_outputs,redistribute,expires_at`。记录、派生、跨设备及保留为真，再分发为假。许可摘要绑定同一版获批条款，许可期限覆盖研究有效期。投影结束前再核对同份清单与声明。
 - 每段最多 192 片、每片至多 1 MiB、每段最多一百万行，`event-slices.v1` 固定阶段、设计、许可和有序的 `[sha256,字节数,行数]`。逐片核对哈希，索引最后提交。开发者只拿 `DEV_VAULT`，留出只在 `FINAL_VAULT`。编译由获准接触两段的离线身份进行。旧日线的 16 MiB 和 60,000 条限制不变。
+- 编译器在本机校验两段逐条结构、时间、证据和边界，不累计或输出任何留出成绩。错误时不提交计划。发布者重新检查开发段，不能读取留出。最终评价者只有在冻结、独立重算候选并登记揭示后才可打开留出。
 - 只在核对预览后用同一 `DOCUMENT` 登记。每种角色再独立匹配 `study-grant.v2` 与真实远端。一次性配置、传输、业务信号、发布与评价后回写的参数见 [角色限定](distributed-research.md#角色限定与独立回写)。移除发布者的留出权限，计算机不接触收件箱。`inspect --brief` 只读，`sync --observe-only` 仍需本机写权限。
 
 ## 重启和复核

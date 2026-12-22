@@ -28,6 +28,7 @@ EVENT_MODULES = (
     "core/study_evidence.py",
     "core/macro_event.py",
     "data_layer/event_projection.py",
+    "domain/decision_window.py",
     "domain/event_trial.py",
     "domain/event_windows.py",
     "domain/macro_events.py",

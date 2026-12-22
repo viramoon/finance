@@ -18,15 +18,20 @@ def preflight(
     train: int,
     validation: int,
     *,
+    final: bool = False,
     check: Callable[[], None] | None = None,
 ):
-    """Validate the entire development projection before its first network write."""
-    check_split(plan, manifest, read, train, validation)
+    """Validate one authorized partition without accumulating any statistics."""
+    check_split(plan, manifest, read, train, validation, final=final)
     with localcontext(RESEARCH_CONTEXT):
-        for i, (day, row) in enumerate(read_rows(plan, manifest, read, final=False)):
+        for i, (day, row) in enumerate(read_rows(plan, manifest, read, final=final)):
             if check and i % 256 == 0:
                 check()
-            phase = "train" if day <= plan.train_end else "validation"
+            phase = (
+                "out_of_sample"
+                if final
+                else ("train" if day <= plan.train_end else "validation")
+            )
             observation(plan, row, label_limit(plan, phase))
 
 

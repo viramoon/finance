@@ -422,6 +422,10 @@ class EvidenceTest(unittest.TestCase):
             self.projection(approve=False)
         for mutate in [
             lambda rows: rows[0].update(extra="hidden"),
+            lambda rows: rows[-1].update(extra="unknown_holdout_field"),
+            lambda rows: rows[-1].update(benchmark=False),
+            lambda rows: rows[-1]["observation"]["events"][0].update(value="17"),
+            lambda rows: rows[-1].update(recorded_ns="0"),
             lambda rows: rows[0].update(settled_ns=rows[self.r.train]["decision_ns"]),
             lambda rows: rows[self.r.train].update(settled_ns=rows[-1]["decision_ns"]),
             lambda rows: rows[0].update(observation={"payload": "body"}),
@@ -450,6 +454,84 @@ class EvidenceTest(unittest.TestCase):
         )
         self.assertFalse((self.dev.root / ("part-" + p.holdout + ".bin")).exists())
         self.assertTrue((self.vault.root / ("part-" + p.holdout + ".bin")).exists())
+
+    def test_decision_pairs_at_publication_and_delivery_boundaries(self):
+        from fertile_finance.core.macro_event import row_digest
+        from fertile_finance.domain.decision_window import (
+            decision_history,
+            decision_signal,
+        )
+
+        r = sample_request("decision-window-v1", EXPIRY)
+        with self.assertRaises(ValueError):
+            replace(r, category="earnings")
+        plan = synthetic_plan(r, self.dev, self.vault)
+        row = next(_synthetic_rows(r))
+        old, current = row["observation"]["events"]
+        at = int(row["decision_ns"])
+
+        def changed(item, **kwargs):
+            event = item | kwargs
+            return event | {"row_sha256": row_digest(event)}
+
+        def sign(items):
+            return decision_signal(items, "public", at)
+
+        self.assertEqual(
+            decision_history([current, old], current, "public"), [old, current]
+        )
+        self.assertEqual(sign([current]), "insufficient_evidence")
+        flat = changed(current, value=old["value"])
+        self.assertEqual(sign([old, flat]), "unchanged_decision")
+        self.assertEqual(
+            sign([old, changed(current, unit="%")]), "insufficient_evidence"
+        )
+        self.assertEqual(
+            sign([old, changed(current, previous="7")]), "insufficient_evidence"
+        )
+        self.assertEqual(
+            sign([old, changed(current, previous="<80")]), "non_point_value"
+        )
+        pause = changed(old, available_ns=str(at - 1), kind="omitted", value=None)
+        self.assertEqual(
+            sign(decision_history([old, pause, current], current, "public")),
+            "insufficient_evidence",
+        )
+        late = changed(old, recorded_ns=str(at + 1))
+        self.assertEqual(
+            decision_history([late, current], current, "recorded"), [current]
+        )
+        self.assertEqual(
+            sign([changed(old, recorded_ns=str(at)), current]), sign([old, current])
+        )
+        with self.assertRaises(ValueError):
+            decision_signal([old, current], "public", at - 1)
+        with self.assertRaises(ValueError):
+            decision_history(
+                [old, current, changed(current, value="2")], current, "public"
+            )
+        upper = changed(old, measure="upper", value="100")
+        current_upper = changed(current, measure="upper", value="99", previous="100")
+        low = changed(current, value="79")
+        release = decision_history([old, upper, low, current_upper], low, "public")
+        self.assertEqual(sign(release), 1)
+        release[-1] = changed(current_upper, value="101")
+        self.assertEqual(sign(release), "insufficient_evidence")
+
+        row["observation"]["events"] = [old, low]
+        marks = row["observation"]["marks"]
+        marks[-1]["price"] = "110"
+        self.assertEqual(
+            observation(plan, row, int(r.as_of_ns)),
+            Pair(True, True, "positive", D("0.10") - D(r.cost_bps) / 10000),
+        )
+        marks[0]["ts_ns"] = str(at)
+        self.assertEqual(
+            observation(plan, row, int(r.as_of_ns)), "incomplete_tradable_window"
+        )
+        marks.reverse()
+        with self.assertRaises(ValueError):
+            observation(plan, row, int(r.as_of_ns))
 
     def test_revocation_during_preparation_and_license_misbind(self):
         build = event_inputs._build
