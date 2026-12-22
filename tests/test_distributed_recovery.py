@@ -1,0 +1,768 @@
+"""Multiple independent roots, fake transport and protected local measurements."""
+
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, replace
+from datetime import datetime
+from fnmatch import fnmatchcase
+from importlib.util import find_spec
+from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
+from threading import Barrier
+import time
+import unittest
+from unittest.mock import patch
+
+from fertile_finance.core.research_plan import decode, digest, encode
+from fertile_finance.core.study_request import Control, example
+from fertile_finance.runtime.research import ledger, reporting, storage
+from fertile_finance.runtime.research.disclosure import exposure
+from fertile_finance.runtime.research.events import Event, View
+from fertile_finance.runtime.research.exchange import (
+    Conflict,
+    Exchange,
+    Release,
+    Stopped,
+    put,
+    names,
+)
+from fertile_finance.runtime.research.node import Node
+from fertile_finance.runtime.research.publish import prepare
+from fertile_finance.runtime.research.resources import (
+    Gate,
+    Monitor,
+    fixture_policy,
+    fixture_sample,
+    observations,
+    record,
+    summarize,
+)
+from fertile_finance.runtime.research.sensors import counters, pressure, ticks
+from fertile_finance.runtime.research.storage import Local
+
+
+class SyntheticRemote:
+    """Exercise the real Drive file-ID path. Never spawn a transport process."""
+
+    def __init__(self):
+        self.objects = {}
+        self.calls = []
+        self.after: Callable[[str], None] | None = None
+
+    def __call__(self, args, timeout, **kwargs):
+        if timeout <= 0 or args[0] != "rclone":
+            raise AssertionError("unexpected transport call")
+        operation = args[1]
+        self.calls.append(operation)
+        if operation == "lsjson":
+            pattern = args[args.index("--include") + 1][1:]
+            result = encode(
+                [
+                    {
+                        "Path": name,
+                        "ID": key,
+                        "IsDir": False,
+                        "Size": len(raw),
+                        "ModTime": "immutable",
+                    }
+                    for (remote, name), (key, raw) in self.objects.items()
+                    if args[2] == remote and fnmatchcase(name, pattern)
+                ]
+            )
+        elif operation == "backend":
+            if args[2] != "copyid":
+                raise AssertionError("expected ID read")
+            [(data,)] = [
+                (raw,)
+                for (remote, _), (key, raw) in self.objects.items()
+                if remote == args[3] and args[4] == key
+            ]
+            Path(args[5]).write_bytes(data)
+            result = b""
+        elif operation == "copyto":
+            remote, name = args[3].split(":", 1)
+            if "--immutable" not in args or "--ignore-existing" not in args:
+                raise AssertionError("mutable upload")
+            self.objects.setdefault(
+                (remote + ":", name),
+                (digest(args[3].encode()), Path(args[2]).read_bytes()),
+            )
+            result = b""
+        else:
+            raise AssertionError("unexpected operation")
+        if self.after:
+            self.after(operation)
+        return result
+
+
+class RecoveryTest(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.now = int(time.time())
+        self.r = example(self.now + 3600)
+        self.ex = self.exchange("publisher")
+
+    def exchange(self, name):
+        return Exchange.connect(Local(self.root / name), None, self.root / "exchange")
+
+    def peer(self, name):
+        ex = self.exchange(name)
+        node = Node(ex, Monitor(ex.state, None, None, isolated=True))
+        self.addCleanup(node.close)
+        return node
+
+    def view(self, m):
+        return View.read(self.ex, m, int(time.time()))
+
+    def complete(self):
+        m = self.ex.publish(self.r)
+        node = self.peer("working")
+        for _ in range(4):
+            self.assertEqual(node.once(), "accepted")
+        return m
+
+    def inbox(self, request):
+        folder = self.root / "registry"
+        state = Local(folder / "research-v2")
+        db = sqlite3.connect(state.root / "requests.sqlite")
+        self.addCleanup(db.close)
+        sql = Path(__file__).resolve().parents[1] / "sql/research-requests.sql"
+        db.executescript(sql.read_text())
+        with db:
+            db.execute(
+                "INSERT INTO requests VALUES(?,?,?,?,?)",
+                (
+                    request.key,
+                    request.research_id,
+                    request.version,
+                    encode(asdict(request)).decode(),
+                    self.now,
+                ),
+            )
+        return folder, db
+
+    def test_two_simultaneous_claims_admit_one_result(self):
+        m = self.ex.publish(self.r)
+        before_upload = Barrier(2, timeout=20)
+        claimed = Barrier(2, timeout=20)
+        original = Release.load_input
+
+        def synchronized(release, ex, grant):
+            value = original(release, ex, grant)
+            if not getattr(ex, "crossed", False):
+                ex.crossed = True
+                before_upload.wait()
+            return value
+
+        def run(name):
+            ex = self.exchange(name)
+            peer = Node(ex, Monitor(ex.state, None, None, isolated=True))
+            try:
+                choice = peer.select()
+                assert choice
+                first = peer.claim(*choice)
+                claimed.wait()
+                return peer.execute(m, first)
+            finally:
+                peer.close()
+
+        with (
+            patch.object(Release, "load_input", synchronized),
+            ThreadPoolExecutor(2) as pool,
+        ):
+            results = list(pool.map(run, ("a", "b")))
+        self.assertEqual(sorted(results), ["accepted", "yielded"])
+        final = self.view(m)
+        self.assertEqual(
+            (len(final.attempts), len(final.results), final.failures), (2, 1, 1)
+        )
+
+    def test_lost_result_transfer_recovers_checkpoint_from_terminal_yield(self):
+        m = self.ex.publish(self.r)
+        first = self.peer("first")
+        original = ledger.put
+
+        def offline(folder, name, raw):
+            if name.startswith("v2-result-"):
+                raise OSError("unavailable")
+            original(folder, name, raw)
+
+        with patch.object(ledger, "put", side_effect=offline):
+            self.assertEqual(first.once(), "pending")
+        self.assertTrue(first.ledger.flush(m, int(time.time()) + 10))
+        self.assertEqual(len(self.view(m).checkpoints), 1)
+        with patch(
+            "fertile_finance.runtime.research.node._isolated",
+            side_effect=AssertionError("lost checkpoint"),
+        ):
+            self.assertEqual(self.peer("second").once(), "accepted")
+        self.assertEqual(len(self.view(m).results), 1)
+
+    def test_warm_observer_requires_receipt_but_not_permanent_presence(self):
+        m = self.complete()
+        v = self.view(m)
+        monitor = Monitor(self.ex.state, None, None, isolated=True)
+        monitor.policy = replace(monitor.policy, attempts=0)
+        self.assertEqual(
+            reporting.snapshot(self.ex, v, None, monitor=monitor)["reason"],
+            "unverified",
+        )
+        monitor.policy = replace(monitor.policy, attempts=1)
+        first = reporting.snapshot(self.ex, v, None, monitor=monitor)
+        self.assertEqual(first["status"], "complete")
+        root = self.root / "exchange/output"
+        for file in root.glob("v2-session-*"):
+            file.unlink()
+        with patch.object(
+            reporting, "evaluate_trial", side_effect=AssertionError("duplicate replay")
+        ):
+            second = reporting.snapshot(self.ex, v, None, monitor=monitor)
+        self.assertEqual((second["report"], second["sessions"]), (first["report"], []))
+        (root / f"v2-result-{v.final_key}.json").unlink()
+        self.assertEqual(self.view(m).reason, "conflict")
+        self.assertEqual(
+            reporting.snapshot(self.ex, v, None, monitor=monitor)["status"], "review"
+        )
+
+    def test_disclosure_rejects_intersection_even_for_different_partition_bytes(self):
+        m = self.ex.publish(self.r)
+        other = self.ex.publish(
+            replace(self.r, version=2, validation=self.r.validation - 1)
+        )
+        self.assertNotEqual(m.plan.holdout, other.plan.holdout)
+        db = self.peer("evaluator").ledger.db
+        exposure(self.ex, m, "1" * 64, None, reserve=db)
+        exposure(self.ex, m, "1" * 64, None, reserve=db)
+        with self.assertRaises(Conflict):
+            exposure(self.ex, other, "2" * 64, None, reserve=db)
+        self.assertEqual(len(names(self.ex.outputs, "v2-open-")), 1)
+
+    def test_stopped_before_publication_and_interrupted_controls(self):
+        for i, action in enumerate(("cancel", "pause", "lower_budget"), 1):
+            r = replace(self.r, version=i)
+            with self.assertRaises(Stopped):
+                self.ex.publish(r, changes=[Control(1, action, 0, self.now)])
+        self.assertFalse(self.ex.manifests())
+        self.assertFalse(list((self.root / "exchange/input").glob("part-*")))
+        r = replace(self.r, version=4)
+        m = self.ex.publish(r)
+        changes = [
+            Control(1, "pause", 0, self.now),
+            Control(2, "resume", 0, self.now),
+            Control(3, "pause", 0, self.now),
+        ]
+        send = self.ex.inputs.put
+
+        def interrupt(name, raw):
+            if decode(raw)["revision"] == 2:
+                raise OSError("interrupted suffix")
+            send(name, raw)
+
+        with (
+            patch.object(self.ex.inputs, "put", side_effect=interrupt),
+            self.assertRaises(OSError),
+        ):
+            self.ex.control(r, changes)
+        with self.assertRaises(ValueError):
+            self.ex.directive(r)
+        self.ex.control(r, changes)
+        self.assertEqual(self.view(m).status, "paused")
+
+    def test_control_revision_cannot_authorize_a_claim_while_paused(self):
+        m = self.ex.publish(self.r)
+        job = self.view(m).free[0]
+        self.ex.control(self.r, [Control(1, "pause", 0, self.now)])
+        bad = Event.claim(job, "a" * 32, 1, self.now, 30, "cpu")
+        put(
+            self.ex.outputs,
+            f"v2-event-{self.r.key}-{bad.key}.json",
+            encode(asdict(bad)),
+        )
+        self.assertEqual(self.view(m).status, "review")
+
+    def test_expired_request_is_reported_without_reading_data(self):
+        r = replace(self.r, expires_at=1)
+        path, _ = self.inbox(r)
+        with patch.object(
+            self.ex, "manifests", side_effect=AssertionError("unexpected remote read")
+        ):
+            self.assertEqual(reporting.sync(self.ex, path), {r.key: "expired"})
+
+    def test_old_projection_does_not_erase_progress_of_another_observer(self):
+        path, db = self.inbox(self.r)
+        initial = reporting.snapshot
+
+        def interleaved(*args, **kwargs):
+            first = initial(*args, **kwargs)
+            self.assertEqual(self.peer("worker").once(), "accepted")
+            with patch.object(reporting, "snapshot", initial):
+                self.assertEqual(
+                    reporting.sync(self.exchange("observer"), path),
+                    {self.r.key: "running"},
+                )
+            return first
+
+        with patch.object(reporting, "snapshot", side_effect=interleaved):
+            self.assertEqual(reporting.sync(self.ex, path), {self.r.key: "conflict"})
+        raw = db.execute("SELECT snapshot FROM summaries").fetchone()[0]
+        self.assertEqual(decode(raw.encode())["accepted"], [2])
+
+    def test_clock_is_refreshed_before_flushing_a_late_acceptance(self):
+        m = self.ex.publish(self.r)
+        peer = self.peer("ran")
+        job = self.view(m).free[0]
+        e = Event.claim(job, peer.session, 0, self.now - 200, 30, "cpu")
+        peer.ledger.event(self.r.key, e)
+        for action in ("checkpoint", "completed", "accepted"):
+            e = e.step(action, e.at + 1, result="2" * 64)
+            peer.ledger.event(self.r.key, e)
+        self.assertTrue(peer.ledger.flush(m, e.at))
+        self.assertEqual(self.view(m).attempts[e.attempt].state, "expired")
+        self.assertFalse(self.view(m).results)
+
+    def test_drive_role_checks_read_only_development_and_allow_withdrawal(self):
+        # Generated bytes in a fake controlled source exercise the permission
+        # branch. No actual external account, folder or private asset.
+        config = self.root / "transport"
+        config.write_text(
+            "[research-in]\ntype=drive\nroot_folder_id=fixtureInput\n"
+            "[research-out]\ntype=drive\nroot_folder_id=fixtureOutput\n"
+        )
+        config.chmod(0o600)
+        source = Local(self.root / "source")
+        sample = prepare(expires_at=self.r.expires_at)
+        plan = replace(sample.plan, source="parquet", price_basis="unadjusted")
+        r = replace(self.r, snapshot=plan.key)
+        source.put(f"plan-{plan.key}.json", encode(asdict(plan)))
+        source.put(f"part-{plan.study}.bin", sample.study)
+        # No final partition is present at publication.
+        grant = self.root / "approval"
+        data = {
+            "schema": "study-grant.v2",
+            "request": r.key,
+            "snapshot": r.snapshot,
+            "expires_at": r.expires_at,
+            "input": "fixtureInput",
+            "output": "fixtureOutput",
+            "purposes": ["publish"],
+            "derive_non_display": True,
+            "retain_outputs": True,
+            "cross_device": True,
+            "redistribute": False,
+            "cohort": "1" * 64,
+            "sole_evaluator": False,
+        }
+        grant.write_bytes(encode(data))
+        grant.chmod(0o600)
+        remote = SyntheticRemote()
+        with patch.object(storage, "command", side_effect=remote):
+            ex = Exchange.connect(Local(self.root / "authorized"), config, None)
+            m = ex.publish(r, source=source, grant=grant)
+            self.assertNotIn(
+                ("research-in:", f"part-{plan.holdout}.bin"), remote.objects
+            )
+            with self.assertRaises(PermissionError):
+                m.load_input(ex, grant)
+            data["purposes"] = ["research"]
+            grant.write_bytes(encode(data))
+
+            def withdraw(operation):
+                if operation == "lsjson":
+                    grant.write_bytes(b"{}")
+
+            remote.after = withdraw
+            remote.calls.clear()
+            with self.assertRaises(PermissionError):
+                m.load_input(ex, grant)
+            self.assertEqual(remote.calls, ["lsjson"])
+            remote.after = None
+            ex.publish(r, changes=[Control(1, "cancel", 0, self.now)])
+            self.assertEqual(ex.directive(r).state, "cancelled")
+
+    def test_sensor_counters_restart_and_independent_gpu_warmup(self):
+        a = ticks("cpu 1 2 3 4 5 6 7 8\ncpu0 1 2 3 4 5 6 7 8")
+        b = ticks("cpu 2 3 4 6 6 7 8 10\ncpu0 2 3 4 6 6 7 8 10")
+        self.assertEqual(
+            pressure(a, b), {"cpu_bps": 7000, "core_bps": 7000, "iowait_bps": 1000}
+        )
+        with self.assertRaises(ValueError):
+            pressure(b, a)
+        proc = self.root / "test-counters"
+        (proc / "net").mkdir(parents=True)
+        (proc / "meminfo").write_text(
+            "MemAvailable: 9 kB\nSwapFree: 1 kB\nSwapTotal: 3 kB\n"
+        )
+        (proc / "net/dev").write_text("header\nheader\nlo: 9\neth: 3 0 0 0 0 0 0 0 8\n")
+        self.assertEqual(
+            counters(proc),
+            {"memory": 9216, "swap": 2048, "network_in": 3, "network_out": 8},
+        )
+        s = fixture_sample(self.now - 2)
+        second = replace(
+            s, observed=self.now - 1, gpu_bps=0, power=1, temperature=1, vram=2
+        )
+        policy = replace(fixture_policy(), healthy_samples=2, gpu_allowed=True)
+        g = Gate(policy)
+        g.observe(s, self.now)
+        self.assertEqual(g.observe(second, self.now, gpu=True).action, "wait")
+        self.assertEqual(g.observe(second, self.now).action, "accept")
+        state = self.ex.state
+        record(state, s)
+        record(state, second)
+        state.put("health", encode(asdict(second)))
+        state.put("policy", encode(asdict(policy)))
+        monitor = Monitor(
+            state, state.root / "policy", state.root / "health", isolated=False
+        )
+        self.assertEqual(monitor.check(True).action, "wait")
+        self.assertEqual(monitor.check().action, "accept")
+        (state.root / "policy").write_bytes(encode(asdict(replace(policy, attempts=0))))
+        self.assertEqual(monitor.check().reason, "policy_changed")
+        self.assertEqual(observations(state), [s, second])
+        report = summarize(
+            [replace(s, network_in=3), replace(second, network_in=1)],
+            self.now - 2,
+            self.now,
+            1,
+        )
+        self.assertIsNone(report["received"])
+        self.assertIsNone(report["monthly_cost"])
+        self.assertEqual(report["observed_bps"], 10000)
+
+    def test_protected_root_and_absent_measurements_never_look_healthy(self):
+        state = self.ex.state
+        (state.root / "observations").symlink_to(self.root / "absent")
+        with self.assertRaises(OSError):
+            record(state, fixture_sample(self.now))
+        self.assertFalse((self.root / "absent").exists())
+        with self.assertRaises(PermissionError):
+            Monitor(state, None, None, isolated=False)
+
+    @unittest.skipUnless(find_spec("exchange_calendars"), "optional exchange calendar")
+    def test_early_close_dst_and_user_quiet_hours(self):
+        def stamp(t):
+            return int(datetime.fromisoformat(t + "+00:00").timestamp())
+
+        p = replace(fixture_policy(), protect_market=True)
+        self.assertFalse(p.window(stamp("2025-11-28T17:59")))
+        self.assertTrue(p.window(stamp("2025-11-28T18:01")))
+        self.assertTrue(p.window(stamp("2025-03-07T14:00")))
+        self.assertFalse(p.window(stamp("2025-03-10T14:00")))
+        q = replace(p, mode="both", start_minute=1320, stop_minute=240)
+        self.assertTrue(q.window(stamp("2025-03-08T00:01")))
+        self.assertFalse(q.window(stamp("2025-03-08T04:00")))
+
+    def test_one_summary_chain_no_idle_churn_and_no_peer_asserted_success(self):
+        from fertile_finance.runtime.research.brief import latest
+
+        root, _ = self.inbox(self.r)
+        self.assertEqual(reporting.sync(self.ex, root), {self.r.key: "queued"})
+        m = self.ex.manifests()[self.r.key]
+        reporting.sync(self.ex, root)
+        self.assertEqual(len(names(self.ex.inputs, "v2-summary-")), 1)
+        self.complete()
+        self.assertEqual(reporting.sync(self.ex, root), {self.r.key: "review"})
+        self.assertEqual((latest(self.ex, m) or {})["next"], "verify")
+        monitor = Monitor(self.ex.state, None, None, isolated=True)
+        self.assertEqual(
+            reporting.sync(self.ex, root, monitor=monitor), {self.r.key: "complete"}
+        )
+        record = latest(self.ex, m)
+        assert record
+        self.assertEqual(record["verdict"], "simulation")
+        self.assertEqual(record["sequence"], 3)
+        observer = self.exchange("reader")
+        self.assertEqual(
+            reporting.sync(observer, root, publish=False), {self.r.key: "complete"}
+        )
+        self.assertEqual(record, latest(observer, m))
+        self.assertFalse(
+            {"sessions", "weights", "cpu_bps", "attempts", "cost_bps"} & record.keys()
+        )
+        fork = encode({**record, "next": "wait"})
+        put(self.ex.inputs, f"v2-summary-{self.r.key}-{digest(fork)}.json", fork)
+        with self.assertRaises(Conflict):
+            latest(observer, m)
+
+    def test_local_spend_caps_and_private_accounting(self):
+        self.ex.publish(self.r)
+        peer = self.peer("limited")
+        policy = peer.monitor.policy
+        for field in ("max_cpu_seconds", "max_input_bytes", "max_local_bytes"):
+            peer.monitor.policy = replace(policy, **{field: 0})
+            self.assertEqual(peer.once(), "idle")
+            self.assertEqual(peer.skips[self.r.key], "budget")
+        self.assertEqual(peer.ledger.count(self.r.key), 0)
+        peer.monitor.policy = policy
+        self.assertEqual(peer.once(), "accepted")
+        record(
+            peer.ex.state,
+            replace(
+                fixture_sample(self.now),
+                period="closed",
+                seat_bps=0,
+                monthly_cost="0.25",
+                service_rss=5,
+            ),
+        )
+        summary = reporting.weekly(
+            peer.ex.state,
+            start=self.now - 10,
+            end=int(time.time()) + 10,
+            cadence=5,
+            paper=[],
+            coverage=None,
+        )
+        report = decode(peer.ex.state.require("week-" + summary["reference"] + ".json"))
+        self.assertEqual(report["attempts"]["accepted"], 1)
+        self.assertEqual(report["attempts"]["unmeasured_usage"], 0)
+        self.assertGreater(report["attempts"]["input_payload_bytes"], 0)
+        self.assertEqual(
+            report["by_role_and_period"]["research.closed"]["monthly_cost"], "0.25"
+        )
+        self.assertNotIn("monthly_cost", summary)
+        self.assertNotIn("cpu_ms", summary)
+
+    def test_worker_preemption_after_claim_does_not_start_compute(self):
+        m = self.ex.publish(self.r)
+        peer = self.peer("busy")
+        choice = peer.select()
+        assert choice
+        claim = peer.claim(*choice)
+        from fertile_finance.runtime.research.resources import Decision
+
+        with (
+            patch.object(
+                peer.monitor, "check", return_value=Decision("checkpoint", "disk")
+            ),
+            patch(
+                "fertile_finance.runtime.research.node._isolated",
+                side_effect=AssertionError("resource veto"),
+            ),
+        ):
+            self.assertEqual(peer.execute(m, claim), "yielded")
+        self.assertFalse(self.view(m).results)
+        self.assertEqual(self.peer("available").once(), "accepted")
+
+    def test_control_precedes_weekly_and_optional_verifier(self):
+        from fertile_finance.runtime.research.distributed import launch, parser
+
+        path, db = self.inbox(self.r)
+        m = self.ex.publish(self.r)
+        with db:
+            db.execute(
+                "INSERT INTO controls VALUES(?,?,?,?,?)",
+                (self.r.key, 1, "cancel", 0, self.now),
+            )
+        args = parser().parse_args(
+            [
+                "sync",
+                "--registry",
+                str(path),
+                "--root",
+                str(self.ex.state.root),
+                "--fixture",
+                str(self.root / "exchange"),
+                "--coverage",
+                str(self.root / "absent"),
+            ]
+        )
+        with self.assertRaises(FileNotFoundError):
+            launch(args)
+        self.assertEqual(self.view(m).status, "cancelled")
+
+    def test_unrelated_version_collision_does_not_disable_cancellation(self):
+        m = self.ex.publish(self.r)
+        self.ex.publish(replace(self.r, version=2))
+        alternate = Exchange.connect(
+            Local(self.root / "second"), None, self.root / "independent"
+        )
+        fork = alternate.publish(replace(self.r, version=2, seed=123))
+        put(self.ex.inputs, f"v2-release-{fork.key}.json", encode(fork.record()))
+        with self.assertRaises(Conflict):
+            self.ex.manifests()
+        self.ex.publish(self.r, changes=[Control(1, "cancel", 0, self.now)])
+        self.assertEqual(self.view(m).status, "cancelled")
+        self.assertEqual(self.peer("cold").once(), "idle")
+
+    def test_missing_high_priority_input_and_proof_do_not_starve_cpu(self):
+        high = self.ex.publish(replace(self.r, priority=9, seed=99))
+        low = self.ex.publish(replace(self.r, version=2))
+        gpu = self.ex.publish(
+            replace(self.r, version=3, compute="gpu_only", priority=9)
+        )
+        (self.root / f"exchange/input/part-{high.plan.study}.bin").unlink()
+        node = self.peer("chooser")
+        node.proof = self.root / "absent"
+        self.assertEqual(node.once(), "accepted")
+        self.assertEqual(node.skips[high.request.key], "input")
+        self.assertEqual(node.skips[gpu.request.key], "incompatible")
+        self.assertFalse(self.view(high).attempts)
+        self.assertEqual(len(self.view(low).results), 1)
+        sizes = node.ledger.db.execute(
+            "SELECT transferred FROM inputs ORDER BY id"
+        ).fetchall()
+        self.assertEqual(sizes[0], (0,))
+        self.assertGreater(sizes[1][0], 0)
+
+    def test_reveal_rechecks_new_control_and_candidate_divergence(self):
+        from fertile_finance.runtime.research import node
+
+        for i, kind in enumerate(("cancel", "fork"), 1):
+            r = replace(self.r, version=i, seed=i, trials=1, batch_size=1)
+            m = self.ex.publish(r)
+            worker = self.peer("holdout" + kind)
+            self.assertEqual(worker.once(), "accepted")
+            choice = worker.select()
+            assert choice
+            e = worker.claim(*choice)
+            original = node.evaluate_trial
+
+            def changed(*args, **kwargs):
+                result = original(*args, **kwargs)
+                if kind == "cancel":
+                    self.ex.control(r, [Control(1, "cancel", 0, int(time.time()))])
+                else:
+                    other = Event.claim(
+                        replace(e.job, branch="a" * 64),
+                        "a" * 32,
+                        0,
+                        int(time.time()),
+                        30,
+                        "cpu",
+                    )
+                    put(
+                        self.ex.outputs,
+                        f"v2-event-{r.key}-{other.key}.json",
+                        encode(asdict(other)),
+                    )
+                return result
+
+            with (
+                patch.object(node, "evaluate_trial", side_effect=changed),
+                patch.object(
+                    node,
+                    "synthetic",
+                    side_effect=AssertionError("holdout must remain closed"),
+                ),
+            ):
+                self.assertNotEqual(worker.execute(m, e), "accepted")
+            self.assertFalse(names(self.ex.outputs, "v2-open-"))
+
+    def test_verification_honors_all_resource_caps_and_midflight_stop(self):
+        m = self.complete()
+        view = self.view(m)
+        observer = self.exchange("new")
+        monitor = Monitor(observer.state, None, None, isolated=True)
+        default = monitor.policy
+        for key in ("max_cpu_seconds", "max_input_bytes", "max_local_bytes"):
+            monitor.policy = replace(default, **{key: 0})
+            with patch.object(
+                reporting,
+                "evaluate_trial",
+                side_effect=AssertionError("unauthorized verification"),
+            ):
+                self.assertEqual(
+                    reporting.snapshot(observer, view, None, monitor=monitor)["status"],
+                    "review",
+                )
+        self.assertFalse((observer.state.root / f"part-{m.plan.study}.bin").exists())
+        monitor.policy = default
+        original = reporting.evaluate_trial
+
+        def cancel(*args, **kwargs):
+            result = original(*args, **kwargs)
+            self.ex.control(self.r, [Control(1, "cancel", 0, int(time.time()))])
+            return result
+
+        with (
+            patch.object(reporting, "evaluate_trial", side_effect=cancel) as calls,
+            patch.object(
+                reporting,
+                "synthetic",
+                side_effect=AssertionError("cannot verify after cancellation"),
+            ),
+        ):
+            self.assertEqual(
+                reporting.snapshot(observer, view, None, monitor=monitor)["status"],
+                "review",
+            )
+            self.assertEqual(calls.call_count, 1)
+
+    def test_unconfirmed_attempts_and_coincident_service_measurements_are_separate(
+        self,
+    ):
+        self.ex.publish(self.r)
+        node = self.peer("charges")
+        original = ledger.put
+
+        def disconnect(folder, name, raw):
+            if name.startswith("v2-event-") and decode(raw)["kind"] == "accepted":
+                raise OSError("offline")
+            original(folder, name, raw)
+
+        with patch.object(ledger, "put", side_effect=disconnect):
+            self.assertEqual(node.once(), "pending")
+        state = node.ex.state
+        for role in ("paper", "market", "research"):
+            record(state, replace(fixture_sample(self.now), role=role))
+        self.assertEqual(len(observations(state)), 3)
+        week = reporting.weekly(
+            state,
+            start=self.now - 60,
+            end=int(time.time()) + 60,
+            cadence=10,
+            paper=[],
+            coverage=None,
+        )
+        local = decode(state.require("week-" + week["reference"] + ".json"))
+        self.assertEqual(len(local["by_role_and_period"]), 3)
+        self.assertEqual(local["attempts"]["accepted"], 0)
+        self.assertEqual(local["attempts"]["unconfirmed_acceptances"], 1)
+
+    def test_delayed_summary_publisher_cannot_roll_back_a_verified_report(self):
+        from fertile_finance.runtime.research import brief
+
+        r = replace(self.r, trials=1, batch_size=1)
+        root, db = self.inbox(r)
+        original = brief.append
+
+        def delayed(*args, **kwargs):
+            worker = self.peer("worker")
+            self.assertEqual(worker.once(), "accepted")
+            self.assertEqual(worker.once(), "accepted")
+            newer = self.exchange("other")
+            monitor = Monitor(newer.state, None, None, isolated=True)
+            with patch.object(brief, "append", original):
+                self.assertEqual(
+                    reporting.sync(newer, root, monitor=monitor), {r.key: "complete"}
+                )
+            return original(*args, **kwargs)
+
+        with patch.object(brief, "append", side_effect=delayed):
+            self.assertEqual(reporting.sync(self.ex, root), {r.key: "conflict"})
+        self.assertEqual(
+            reporting.sync(self.exchange("reader"), root, publish=False),
+            {r.key: "complete"},
+        )
+        verified = decode(
+            db.execute("SELECT snapshot FROM summaries").fetchone()[0].encode()
+        )
+        self.assertTrue(verified["report"])
+        limited = self.exchange("limited")
+        monitor = Monitor(limited.state, None, None, isolated=True)
+        monitor.policy = replace(monitor.policy, max_cpu_seconds=0)
+        self.assertEqual(
+            reporting.sync(limited, root, monitor=monitor),
+            {r.key: "verification_deferred"},
+        )
+        retained = decode(
+            db.execute("SELECT snapshot FROM summaries").fetchone()[0].encode()
+        )
+        self.assertEqual(retained["report"], verified["report"])
+        self.assertEqual(
+            reporting.sync(self.ex, root, publish=False), {r.key: "complete"}
+        )

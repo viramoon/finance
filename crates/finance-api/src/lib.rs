@@ -19,6 +19,7 @@ pub mod radar;
 mod read_store;
 pub mod read_stream;
 pub mod research;
+pub mod research_plans;
 pub mod strategy_bundle;
 use axum::{
     Json, Router,
@@ -224,6 +225,7 @@ fn router_with_read_sources(
         .merge(market_context_metrics::routes())
         .merge(bundle_jobs::routes())
         .merge(paper_strategies::routes())
+        .merge(research_plans::routes())
         .merge(decision_read::routes())
         .merge(accounts::routes(
             std::env::var("FERTILE_ENABLE_ACCOUNTS").as_deref() == Ok("1"),
@@ -262,6 +264,10 @@ fn router_with_read_sources(
         backtest_review::backtest_review_fills,
         backtest_review::backtest_review_blocked,
         backtest_review::backtest_review_bars,
+        research_plans::preview,
+        research_plans::register,
+        research_plans::control,
+        research_plans::index,
         paper_strategies::validate,
         paper_strategies::register,
         paper_strategies::versions,

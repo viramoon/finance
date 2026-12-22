@@ -1,5 +1,7 @@
 # finance
 
+[分布式离线研究](docs/distributed-research.md)提供受限计划、对等领取、独立复算和周报。见[覆盖核对](docs/research-coverage.md)、[搜索对照](docs/research-search.md)和[Paper 回放](docs/paper-replay.md)。
+
 [分钟 Paper 策略库](docs/paper-strategies.md)支持私有配置同步、规则投票、分层限额和按追踪号排障。
 
 fertile 的主项目与 submodule，基于 NautilusTrader 的交易与数据系统。负责策略、做市商数据 adapter、配置、trader / collector / projector / backtest / api 入口、运维和研究；以源码 submodule 引入上游，不自研交易核心。

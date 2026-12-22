@@ -1,0 +1,578 @@
+"""Append-only study exchange on the existing input and result remotes.
+
+A directory listing is an observation, never a claim or a lock. Old objects
+are checked against the local witnessed set. Ambiguity stops that stream.
+"""
+
+from collections.abc import Callable
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, replace
+import fcntl
+import os
+from functools import lru_cache
+import json
+from pathlib import Path
+import re
+import time
+
+from ...core.research_plan import (
+    MAX_PART,
+    MAX_RECORD,
+    Plan,
+    check_digest,
+    check_int,
+    decode,
+    digest,
+    encode,
+    verify,
+)
+from ...core.study_request import Control, Directive, Request
+from ...data_layer.research_snapshot import panel
+from ...domain import research_search
+from .package import worker_package
+from .publish import authorize, destination, load_plan, prepare
+from .storage import Drive, Folder, Local, external, read_file
+
+
+class Conflict(ValueError):
+    """A witnessed object changed, disappeared or has more than one identity."""
+
+
+class MissingInput(ValueError):
+    """No development bytes were downloaded. Do not charge a payload reservation."""
+
+
+class Stopped(ValueError):
+    """Controls published without moving any data or granting work."""
+
+
+@contextmanager
+def access(folder: Folder, check: Callable[[], object], expires_at: int):
+    """Non-recursive local authority check around every Drive subprocess."""
+    check()
+    if not isinstance(folder, Drive):
+        yield
+        check()
+        return
+    saved = folder.check, folder.expires_at, folder.deadline
+
+    def guard():
+        saved[0]()
+        check()
+
+    try:
+        folder.check = guard
+        folder.expires_at = min(expires_at, folder.expires_at)
+        folder.deadline = min(
+            folder.deadline, time.monotonic() + expires_at - time.time()
+        )
+        yield
+        guard()
+    finally:
+        folder.check, folder.expires_at, folder.deadline = saved
+
+
+def private_json(path: Path) -> dict:
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("Duplicate policy key")
+        return obj
+
+    def reject(_):
+        raise ValueError("Unexpected policy number")
+
+    result = json.loads(
+        read_file(external(path), MAX_RECORD, private=True),
+        object_pairs_hook=unique,
+        parse_float=reject,
+        parse_constant=reject,
+    )
+    if not isinstance(result, dict):
+        raise ValueError("Expected a private record")
+    return result
+
+
+@lru_cache(maxsize=1)
+def engine() -> str:
+    return digest(
+        encode(
+            [
+                digest(worker_package()),
+                research_search.SEARCH_VERSION,
+                digest(Path(research_search.__file__).read_bytes()),
+                digest(Path(__file__).with_name("isolated.py").read_bytes()),
+                "exchange.v2",
+            ]
+        )
+    )
+
+
+def names(folder: Folder, prefix: str) -> dict[str, str]:
+    """Full metadata reconciliation. Fetch new payloads incrementally by ID."""
+    if isinstance(folder, Drive):
+        rows = json.loads(
+            folder._call(
+                "lsjson",
+                folder.remote,
+                "--files-only",
+                "--include",
+                "/" + prefix + "*.json",
+            )
+        )
+        if not isinstance(rows, list) or len(rows) > 10000:
+            raise Conflict("Invalid or excessive Drive inventory")
+        listing = {}
+        for row in rows:
+            name = row["Path"]
+            if (
+                name in listing
+                or row["IsDir"]
+                or not name.startswith(prefix)
+                or not re.fullmatch(r"[a-z0-9.-]{1,161}", name)
+                or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]{9,159}", row["ID"])
+                or type(row["Size"]) is not int
+                or not 0 < row["Size"] <= MAX_RECORD
+                or not isinstance(row.get("ModTime"), str)
+            ):
+                raise Conflict("Ambiguous Drive inventory")
+            listing[name] = digest(encode([row["ID"], row["Size"], row["ModTime"]]))
+        return listing
+    if not isinstance(folder, Local):
+        raise TypeError("Unsupported study transport")
+    listing = {}
+    for path in folder.root.glob(prefix + "*.json"):
+        if len(listing) >= 10000:
+            raise Conflict("Inventory needs archival")
+        info = path.lstat()
+        listing[path.name] = digest(
+            encode([info.st_ino, info.st_size, info.st_mtime_ns])
+        )
+    return listing
+
+
+def put(folder: Folder, name: str, data: bytes):
+    # The local test transport serializes creation of a single immutable object.
+    # It does not lock claim selection or result projection across participants.
+    if isinstance(folder, Local):
+        fd = os.open(folder.root, os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            folder.put(name, data)
+        finally:
+            os.close(fd)
+    else:
+        folder.put(name, data)
+
+
+class Exchange:
+    def __init__(self, inputs: Folder, outputs: Folder, state: Local):
+        self.inputs = inputs
+        self.outputs = outputs
+        self.state = state
+        self.cache = Local(state.root / "witness")
+        self.identity = digest(
+            encode(
+                [
+                    str(x.root) if isinstance(x, Local) else destination(x)
+                    for x in (inputs, outputs)
+                ]
+            )
+        )
+        if inputs is outputs or (
+            isinstance(inputs, Local)
+            and isinstance(outputs, Local)
+            and inputs.root == outputs.root
+        ):
+            raise ValueError("Separate publisher and result areas required")
+        self.state.put("exchange.id", self.identity.encode())
+
+    @classmethod
+    def connect(cls, state: Local, config: Path | None, fixture: Path | None):
+        if (config is None) == (fixture is None):
+            raise ValueError(
+                "Specify dedicated Drive configuration or isolated fixture"
+            )
+        if config is not None:
+            return cls(
+                Drive(state, config, "research-in"),
+                Drive(state, config, "research-out"),
+                state,
+            )
+        assert fixture is not None
+        root = Local(fixture)
+        return cls(Local(root.root / "input"), Local(root.root / "output"), state)
+
+    @contextmanager
+    def authorized(self, r: Request, grant: Path | None, *purposes: str):
+        def check():
+            for purpose in purposes:
+                check_grant(self, r, grant, purpose)
+
+        with (
+            access(self.inputs, check, r.expires_at),
+            access(self.outputs, check, r.expires_at),
+        ):
+            yield
+
+    def receipt(self, key: str) -> bytes:
+        """Re-resolve one immutable receipt even on a warm observer."""
+        prefix = f"v2-result-{check_digest(key)}"
+        name = prefix + ".json"
+        listing = names(self.outputs, prefix)
+        if set(listing) != {name}:
+            raise Conflict("Missing or ambiguous result")
+        stamp = listing[name].encode()
+        witnessed = self.cache.get(name + ".seen")
+        if witnessed is None:
+            raw = verify(self.outputs.require(name), key)
+            self.cache.put(name, raw)
+            self.cache.put(name + ".seen", stamp)
+        elif witnessed != stamp:
+            raise Conflict("Receipt identity changed")
+        else:
+            raw = self.cache.require(name)
+        return verify(raw, key)
+
+    def records(
+        self, folder: Folder, prefix: str, *, ephemeral=False
+    ) -> dict[str, dict]:
+        listing = names(folder, prefix)
+        records = {}
+        seen = {p.name[:-5] for p in self.cache.root.glob(prefix + "*.json.seen")}
+        if not ephemeral and seen - listing.keys():
+            raise Conflict("Object missing since last synchronization")
+        for name, meta in sorted(listing.items()):
+            key = check_digest(name.removeprefix(prefix).removesuffix(".json"))
+            witness = self.cache.get(name + ".seen")
+            if witness is not None:
+                if witness != meta.encode():
+                    raise Conflict("An immutable object was replaced")
+                raw = self.cache.require(name)
+            else:
+                raw = folder.require(name)
+                verify(raw, key)
+                self.cache.put(name, raw)
+                self.cache.put(name + ".seen", meta.encode())
+            record = decode(verify(raw, key))
+            if not isinstance(record, dict):
+                raise Conflict("Invalid exchange object")
+            records[key] = record
+        return records
+
+    def manifests(self, *, isolate=False) -> dict[str, "Release"]:
+        found = {}
+        ids = {}
+        blocked = set()
+        for key, record in self.records(self.inputs, "v2-release-").items():
+            release = Release.load(record)
+            r = release.request
+            identity = (r.research_id, r.version)
+            first = ids.setdefault(identity, r.key)
+            if first != r.key or r.key in found or identity in blocked:
+                if not isolate:
+                    raise Conflict("Plan version or release conflict")
+                blocked.add(identity)
+                found.pop(first, None)
+                continue
+            found[r.key] = release
+        return found
+
+    def _controls(self, r: Request) -> list[Control]:
+        records = self.records(self.inputs, f"v2-control-{r.key}-")
+        changes = []
+        for record in records.values():
+            if record.get("digest") != r.key:
+                raise Conflict("Control not bound to release")
+            fields = {k: v for k, v in record.items() if k != "digest"}
+            if not isinstance(fields.get("observed"), list):
+                raise Conflict("Invalid control witness")
+            fields["observed"] = tuple(fields["observed"])
+            changes.append(Control(**fields))
+        return sorted(changes, key=lambda x: x.revision)
+
+    def directive(self, r: Request) -> Directive:
+        return Directive.replay(r, self._controls(r))
+
+    def control(self, r: Request, changes: list[Control], *, grant: Path | None = None):
+        changes = list(Directive.replay(r, changes).changes)
+        existing = self._controls(r)
+        present = {c.revision for c in existing}
+        if len(existing) != len(present) or any(
+            c.revision > len(changes) or changes[c.revision - 1] != c for c in existing
+        ):
+            raise Conflict("Cannot overwrite another control history")
+        # A writer may finish an interrupted, matching suffix. Readers still
+        # reject any gap and cannot spend while a stop is only partly visible.
+        missing = [c for c in changes if c.revision not in present]
+        # An acceptance in the same wall-clock second as a control must also
+        # have been visible before that control. Only capture metadata. A
+        # missing report grant must never delay a stop.
+        observed = ()
+        if missing and changes[-1].action != "cancel":
+            prefix = f"v2-event-{r.key}-"
+            try:
+                with self.authorized(r, grant, "report"):
+                    seen = names(self.outputs, prefix)
+                    if len(seen) <= 512:
+                        observed = tuple(
+                            sorted(
+                                check_digest(name[len(prefix) : -5]) for name in seen
+                            )
+                        )
+            except (ValueError, RuntimeError, OSError):
+                observed = ()
+        # An incomplete control suffix must fail closed. Never make a transient
+        # resume visible before a later pause in the same synchronization.
+        for change in reversed(missing):
+            raw = encode(
+                {
+                    "digest": r.key,
+                    **asdict(
+                        replace(
+                            change,
+                            observed=observed if change == missing[0] else (),
+                        )
+                    ),
+                }
+            )
+            put(self.inputs, f"v2-control-{r.key}-{digest(raw)}.json", raw)
+        if self.directive(r).changes != tuple(changes):
+            raise Conflict("Control readback failed")
+
+    def publish(
+        self,
+        r: Request,
+        *,
+        source: Local | None = None,
+        grant: Path | None = None,
+        changes: list[Control] | None = None,
+    ) -> "Release":
+        """No grants, production paths, package bytes or controller ledgers travel."""
+        changes = changes or []
+        directive = Directive.replay(r, changes)
+        stopped = directive.state != "active" or not directive.limit
+        if stopped:
+            # Withdraw the specific request even when another version conflicts.
+            self.control(r, changes, grant=grant)
+            previous = self.manifests(isolate=True).get(r.key)
+            if previous is None:
+                raise Stopped("Control-only publication")
+            return previous
+        releases = self.manifests()
+        previous = releases.get(r.key)
+        if any(
+            (m.request.research_id, m.request.version) == (r.research_id, r.version)
+            and m.request.key != r.key
+            for m in releases.values()
+        ):
+            raise Conflict("Version already in use")
+
+        def permission():
+            check_grant(self, r, grant, "publish")
+
+        with access(self.inputs, permission, r.expires_at):
+            self.control(r, changes, grant=grant)
+        if previous is not None:
+            return previous
+        if r.snapshot == "synthetic":
+            study = prepare(
+                seed=r.seed,
+                train=r.train,
+                validation=r.validation,
+                cost_bps=r.cost_bps,
+                lookbacks=r.lookbacks,
+                retries=r.retries,
+                expires_at=r.expires_at,
+            )
+            plan, development = study.plan, study.study
+        else:
+            if source is None or not isinstance(self.inputs, Drive):
+                raise PermissionError("Approved snapshot and destinations required")
+            plan = load_plan(source, r.snapshot)
+            r.bind(plan)
+            check_grant(self, r, grant, "publish")
+            verify(worker_package(), plan.runner)
+            development = source.require(f"part-{plan.study}.bin", MAX_PART)
+        r.bind(plan)
+        check_panel(r, plan, development)
+        release = Release(r, plan, engine())
+        # A real tuning publisher must not even open the final partition.
+        with access(self.inputs, permission, r.expires_at):
+            for name, content in (
+                (f"part-{plan.study}.bin", development),
+                (f"v2-input-{plan.key}.json", encode(asdict(plan))),
+                (f"v2-release-{release.key}.json", encode(release.record())),
+            ):
+                plan.require_time()
+                permission()
+                put(self.inputs, name, content)
+            return self.manifests()[r.key]
+
+
+@dataclass(frozen=True)
+class Release:
+    request: Request
+    plan: Plan
+    engine: str
+
+    @property
+    def key(self) -> str:
+        return digest(encode(self.record()))
+
+    def record(self) -> dict:
+        return {
+            "request": asdict(self.request),
+            "plan": asdict(self.plan),
+            "engine": self.engine,
+            "protocol": protocol(self.request, self.plan),
+        }
+
+    @classmethod
+    def load(cls, m: dict) -> "Release":
+        if set(m) != {"request", "plan", "engine", "protocol"}:
+            raise Conflict("Unknown manifest key")
+        raw = encode(m["request"])
+        r = Request.load(raw, digest(raw))
+        raw = encode(m["plan"])
+        plan = Plan.load(raw, digest(raw))
+        r.bind(plan)
+        if encode(m["protocol"]) != encode(protocol(r, plan)):
+            raise Conflict("Unknown design or selection rule")
+        return cls(r, plan, check_digest(m["engine"]))
+
+    def load_input(self, ex: Exchange, grant: Path | None) -> bytes:
+        with access(
+            ex.inputs,
+            lambda: check_grant(ex, self.request, grant, "research"),
+            self.request.expires_at,
+        ):
+            return self._load_input(ex)
+
+    def _load_input(self, ex: Exchange) -> bytes:
+        if self.engine != engine() or self.plan.runner != digest(worker_package()):
+            raise ValueError("Unsupported engine")
+        p = self.plan
+        plan = ex.inputs.get(f"v2-input-{p.key}.json")
+        if plan is None:
+            raise MissingInput("Missing plan")
+        verify(plan, p.key)
+        if p.source == "synthetic":
+            authorize(p, None)
+        key = f"part-{p.study}.bin"
+        data = ex.state.get(key, MAX_PART)
+        if data is None:
+            data = ex.inputs.get(key, MAX_PART)
+            if data is None:
+                raise MissingInput("Missing development input")
+            verify(data, p.study)
+            ex.state.put(key, data)
+        check_panel(self.request, p, data)
+        return data
+
+
+def protocol(r: Request, p: Plan) -> dict:
+    """Compile the closed template. Consumers must reproduce all these rules."""
+    return {
+        "hypothesis": "positive_forward_rank_ic_and_net_excess",
+        "alternative": "market_drift_or_costs",
+        "reject_if": ["nonpositive_holdout_rank_ic", "net_no_better_than_equal_weight"],
+        "role": "point_in_time_equity_members",
+        "calendar": "ordered_snapshot_decision_instants_utc",
+        "as_of": "observation_and_membership_published_by_decision",
+        "permission": "generated"
+        if p.source == "synthetic"
+        else "separate_grants_per_purpose",
+        "baseline": "equal_weight_members",
+        "objective": "max_validation_rank_ic_1_then_smallest_lag",
+        "conditions": ["complete_panel", "common_warmup", "train_labels_end_in_train"],
+        "phases": [
+            "validate_inputs",
+            "fit_and_validate",
+            "freeze",
+            "holdout",
+            "cpu_replay",
+        ],
+        "rounds": (r.trials + r.batch_size - 1) // r.batch_size,
+        "limits": {
+            "attempts": r.limit,
+            "attempt_seconds": p.attempt_seconds,
+            "concurrency_per_local_root": 1,
+        },
+        "checkpoint": "end_of_candidate_or_final",
+        "stop": [
+            "expiry",
+            "control",
+            "resource_veto",
+            "budget",
+            "denied",
+            "divergence",
+        ],
+        "failure": "retain_charge_replay_or_quarantine",
+        "counterexamples": ["noise", "boundary", "regime_shift"],
+        "report": "study-evidence.v2",
+    }
+
+
+def check_panel(r: Request, p: Plan, data: bytes):
+    _, training, validation = panel(p, data)
+    if (training, validation) != (r.train, r.train + r.validation):
+        raise ValueError("Different split than approved")
+
+
+def check_grant(
+    ex: Exchange,
+    r: Request,
+    path: Path | None,
+    purpose: str,
+    *,
+    now: Callable = time.time,
+):
+    if now() >= r.expires_at:
+        raise PermissionError("Expired study")
+    if r.snapshot == "synthetic":
+        return
+    if (
+        path is None
+        or not isinstance(ex.inputs, Drive)
+        or not isinstance(ex.outputs, Drive)
+    ):
+        raise PermissionError("Missing study approval")
+    grant = private_json(path)
+    required = {
+        "schema",
+        "request",
+        "snapshot",
+        "expires_at",
+        "input",
+        "output",
+        "purposes",
+        "derive_non_display",
+        "retain_outputs",
+        "cross_device",
+        "redistribute",
+        "cohort",
+        "sole_evaluator",
+    }
+    if set(grant) != required:
+        raise PermissionError("Unrecognized study permission")
+    check_int(grant["expires_at"], low=r.expires_at, high=2**40)
+    allowed = grant["purposes"]
+    if (
+        grant["schema"] != "study-grant.v2"
+        or grant["request"] != r.key
+        or grant["snapshot"] != r.snapshot
+        or grant["input"] != destination(ex.inputs)
+        or grant["output"] != destination(ex.outputs)
+        or not isinstance(allowed, list)
+        or purpose not in allowed
+        or not set(allowed) <= {"publish", "research", "report", "holdout", "gpu"}
+        or grant["derive_non_display"] is not True
+        or grant["retain_outputs"] is not True
+        or grant["cross_device"] is not True
+        or grant["redistribute"] is not False
+        or type(grant["sole_evaluator"]) is not bool
+        or (purpose == "holdout" and not grant["sole_evaluator"])
+    ):
+        raise PermissionError("Insufficient study permission")
+    return check_digest(grant["cohort"])

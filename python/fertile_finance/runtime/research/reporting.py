@@ -1,0 +1,626 @@
+"""Protected evidence and anonymous read models. Nothing here can place orders."""
+
+from dataclasses import asdict
+from decimal import Decimal
+from contextlib import contextmanager, closing
+from pathlib import Path
+import re
+import time
+
+from ...core.research_plan import (
+    MAX_PART,
+    check_digest,
+    check_int,
+    decode,
+    digest,
+    encode,
+    verify,
+)
+from ...core.study_request import Control, Directive, Request
+from ...data_layer.research_snapshot import panel, synthetic
+from ...domain.daily_ridge import evaluate_trial, winner
+from ...domain.research_search import selection_diagnostics
+from . import brief
+from .events import View
+from .disclosure import exposure
+from .exchange import (
+    Conflict,
+    Exchange,
+    Release,
+    Stopped,
+    check_grant,
+    engine,
+    private_json,
+    protocol,
+)
+from .ledger import Ledger, protected_db
+from .resources import Monitor, observations, summarize
+from .storage import Local, external
+
+
+def sessions(ex: Exchange, view: View) -> list[dict]:
+    m, now = view.manifest, view.now
+    recent = {}
+    states = ("incompatible", "protected", "busy", "ready")
+    for row in ex.records(
+        ex.outputs, f"v2-session-{m.request.key}-", ephemeral=True
+    ).values():
+        if (
+            set(row) != {"release", "session", "at", "capability", "availability"}
+            or row["release"] != m.key
+            or not isinstance(row["session"], str)
+            or not re.fullmatch("[a-f0-9]{32}", row["session"])
+            or row["capability"] not in ("cpu", "gpu")
+            or row["availability"] not in states
+        ):
+            continue
+        check_int(row["at"], low=1, high=2**40)
+        if not 0 <= now - row["at"] <= 300:
+            continue
+        k = row["session"]
+        if k not in recent or (row["at"], states.index(row["availability"])) > (
+            recent[k]["at"],
+            states.index(recent[k]["availability"]),
+        ):
+            recent[k] = row
+    return [
+        {
+            "session": digest(k.encode())[:12],
+            "capability": row["capability"],
+            "availability": row["availability"],
+            "attempts": sum(a.first.session == k for a in view.attempts.values()),
+            "accepted": sum(
+                a.first.session == k and a.state == "accepted"
+                for a in view.attempts.values()
+            ),
+        }
+        for k, row in sorted(recent.items())[:64]
+    ]
+
+
+class Deferred(PermissionError):
+    """This verifier lacks resources. It cannot revoke a prior valid report."""
+
+
+@contextmanager
+def verifying(ex: Exchange, m: Release, monitor: Monitor):
+    """Private, finite verification budget per request, including failed work."""
+    limit = monitor.policy.attempts
+    if not limit or monitor.check().action != "accept":
+        raise Deferred("Verification not admitted")
+    with closing(Ledger(ex, None)) as account:
+        db = account.db
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            if not account.fits(m, "cpu", monitor.policy, verification=True):
+                raise Deferred("Local verification budget exhausted")
+            row = db.execute(
+                "INSERT INTO checks(request,started,outcome) VALUES(?,?,?)",
+                (m.request.key, int(time.time()), "pending"),
+            ).lastrowid
+        start = time.monotonic()
+        outcome = "interrupted"
+        try:
+            yield (
+                account,
+                start + min(monitor.policy.attempt_seconds, m.plan.attempt_seconds),
+            )
+            outcome = "verified"
+        finally:
+            with db:
+                db.execute(
+                    "UPDATE checks SET elapsed_ms=?, outcome=? WHERE id=?",
+                    (int((time.monotonic() - start) * 1000), outcome, row),
+                )
+
+
+def verify_final(
+    ex: Exchange, v: View, grant: Path | None, source: Local | None, monitor: Monitor
+) -> tuple[str, str]:
+    """The materialized report is derived from validated results, never peer assertions."""
+    m = v.manifest
+    r = m.request
+    if (
+        m.engine != engine()
+        or v.final is None
+        or not v.frozen
+        or v.status != "complete"
+    ):
+        raise Conflict("Unverified study")
+
+    # A completed local replay remains reusable only for this exact immutable
+    # selection and receipt. Every reuse rechecks access and disclosure.
+    with ex.authorized(r, grant, "research", "report", "holdout"):
+        exposure(ex, m, v.freeze, grant)
+        identity = digest(encode([m.key, v.freeze, v.final_key]))
+        name = f"replayed-{identity}.json"
+        cached = ex.state.get(name)
+        if cached is not None:
+            key = check_digest(decode(cached)["report"])
+            report = decode(
+                verify(ex.state.require(f"report-{key}.json", MAX_PART), key)
+            )
+            if (
+                report["release"] != m.key
+                or report["selection"] != v.freeze
+                or report["receipt"] != v.final_key
+                or report["final"] != v.final
+                or ex.directive(r) != v.directive
+            ):
+                raise Conflict("Changed verification evidence")
+            return key, report["verdict"]
+        if v.directive.state != "active" or not v.directive.limit:
+            raise PermissionError("Verification stopped")
+        with verifying(ex, m, monitor) as (account, deadline):
+            account.grant = grant
+            key, verdict = _replay(ex, v, grant, source, monitor, deadline, account)
+        ex.state.put(name, encode({"report": key}))
+        return key, verdict
+
+
+def _replay(
+    ex: Exchange,
+    v: View,
+    grant: Path | None,
+    source: Local | None,
+    monitor: Monitor,
+    deadline: float,
+    account: Ledger,
+) -> tuple[str, str]:
+    m = v.manifest
+    r = m.request
+    p = m.plan
+
+    def check():
+        for purpose in ("research", "report", "holdout"):
+            check_grant(ex, r, grant, purpose)
+        if ex.directive(r) != v.directive:
+            raise Conflict("Control changed during verification")
+        if time.monotonic() >= deadline or monitor.check().action != "accept":
+            raise Deferred("Resource protection active")
+
+    check()
+    study = account.load(m, monitor.policy)
+    frame = panel(p, study)
+    decisions = []
+    for lag, result in sorted(v.results.items()):
+        check()
+        replay = evaluate_trial(p, *frame, lag, None)
+        if encode(replay) != encode(result):
+            raise Conflict("Candidate replay differs")
+        decisions.append({"lag": lag, "result": replay})
+    selected = winner(decisions)
+    check()
+    v.reconfirm(ex)
+    exposure(ex, m, v.freeze, grant)
+    check()
+    if r.snapshot == "synthetic":
+        hidden = encode(synthetic(p.seed)[r.train + r.validation :])
+    else:
+        if source is None:
+            raise PermissionError("Separate final input required")
+        hidden = source.require(f"part-{p.holdout}.bin", MAX_PART)
+    final = evaluate_trial(
+        p,
+        *panel(p, study, verify(hidden, p.holdout)),
+        selected["lag"],
+        selected["result"]["weights"],
+    )
+    if encode(final) != encode(v.final):
+        raise Conflict("Final replay differs")
+    check()
+    v.reconfirm(ex)
+    diagnostics = selection_diagnostics(
+        r.lookbacks, {k: row["validation"]["rank_ic_1"] for k, row in v.results.items()}
+    )
+    out = final["out_of_sample"]
+    rank = out["rank_ic_1"]
+    # Descriptive only. Do not imply generalization from a single study.
+    verdict = (
+        "simulation"
+        if r.snapshot == "synthetic"
+        else (
+            "rejected"
+            if (rank is not None and Decimal(rank) <= 0)
+            or Decimal(out["net_return"]) <= Decimal(out["benchmark_net_return"])
+            else "inconclusive"
+        )
+    )
+    report = {
+        "schema": "study-evidence.v2",
+        "source": p.source,
+        "plan": asdict(p),
+        "protocol": protocol(r, p),
+        "spec": asdict(r),
+        "request": r.key,
+        "release": m.key,
+        "selection": v.freeze,
+        "method": r.method,
+        "candidates": decisions,
+        "diagnostics": diagnostics,
+        "final": final,
+        "receipt": v.final_key,
+        "verdict": verdict,
+        "hypothesis": "positive_forward_rank_ic_and_net_excess",
+        "alternative": "market_drift_or_costs",
+        "reject_if": ["nonpositive_holdout_rank_ic", "net_no_better_than_equal_weight"],
+        "limits": ["single_window", "no_order_execution", "no_capacity_inference"],
+        "next": "independent_period"
+        if not diagnostics["boundary"]
+        else "expand_neighborhood_on_fresh_data",
+    }
+    raw = encode(report)
+    key = digest(raw)
+    ex.state.put(f"report-{key}.json", raw)
+    return key, verdict
+
+
+def weekly(
+    state: Local,
+    *,
+    start: int,
+    end: int,
+    cadence: int,
+    paper: list[Path],
+    coverage: Path | None,
+) -> dict:
+    from .coverage import summary
+
+    samples = observations(state)
+    health = summarize(samples, start, end, cadence)
+    groups = {(s.role, s.period) for s in samples if start <= s.observed < end}
+    periods = {
+        role + "." + period: summarize(
+            [s for s in samples if (s.role, s.period) == (role, period)],
+            start,
+            end,
+            cadence,
+        )
+        for role, period in sorted(groups)
+    }
+    aggregate = {"status": "unknown"}
+    if paper:
+        from .paper_replay import weekly as paper_weekly, load_report
+
+        aggregate = paper_weekly([load_report(p) for p in paper], start=start, end=end)
+    covered = summary(
+        private_json(coverage) if coverage else None, start=start, end=end
+    )
+    # Counts and machine statistics stay in the private account book.
+    local = {
+        "schema": "local-week.v2",
+        "from": start,
+        "through": end,
+        "sensors": health,
+        "by_role_and_period": periods,
+        "paper": aggregate,
+        "coverage": covered,
+        "attempts": None,
+        "checks": None,
+    }
+    db_path = state.root / "charges.sqlite"
+    if db_path.exists():
+        conn = protected_db(db_path, existing=True)
+        try:
+            rows = conn.execute(
+                "SELECT state,device,elapsed_ms,cached FROM charges WHERE started>=? AND started<?",
+                (start, end),
+            ).fetchall()
+            cpu, gpu, unknown, duplicates = conn.execute(
+                """SELECT SUM(cpu_ms), SUM(gpu_wall_ms), count(*)-count(cpu_ms),
+                    count(*)-count(DISTINCT experiment)
+                    FROM charges WHERE started>=? AND started<?""",
+                (start, end),
+            ).fetchone()
+            transferred = conn.execute(
+                "SELECT SUM(transferred) FROM inputs WHERE started>=? AND started<?",
+                (start, end),
+            ).fetchone()[0]
+            local["attempts"] = {
+                "cpu_ms": cpu,
+                "gpu_wall_ms": gpu,
+                "unmeasured_usage": unknown,
+                "repeated_computations": duplicates,
+                "input_payload_bytes": transferred,
+                "observations": len(rows),
+                "accepted": sum(k == "accepted" for k, *_ in rows),
+                "unconfirmed_acceptances": sum(
+                    k == "pending_acceptance" for k, *_ in rows
+                ),
+                "unknown_duration": sum(ms is None for _, _, ms, _ in rows),
+                "wall_ms": {
+                    d: sum(ms for _, dev, ms, _ in rows if ms is not None and dev == d)
+                    for d in ("cpu", "gpu")
+                },
+                "cache_hits": sum(bool(c) for *_, c in rows),
+            }
+        finally:
+            conn.close()
+    if db_path.exists():
+        conn = protected_db(db_path, existing=True)
+        try:
+            checks = conn.execute(
+                "SELECT outcome,elapsed_ms FROM checks WHERE started>=? AND started<?",
+                (start, end),
+            ).fetchall()
+            local["checks"] = {
+                "count": len(checks),
+                "complete": sum(k == "verified" for k, _ in checks),
+                "wall_ms": sum(ms for _, ms in checks if ms is not None),
+                "unknown_duration": sum(ms is None for _, ms in checks),
+            }
+        finally:
+            conn.close()
+    body = encode(local)
+    key = digest(body)
+    state.put(f"week-{key}.json", body)
+    return {
+        "resource_trend": health["trend"],
+        "paper": aggregate["status"],
+        "coverage": covered["status"],
+        "reference": key,
+        "observation": "unknown" if not health["usable"] else "observed",
+    }
+
+
+def snapshot(
+    ex: Exchange,
+    v: View,
+    grant: Path | None,
+    *,
+    source: Local | None = None,
+    monitor: Monitor | None = None,
+    week: dict | None = None,
+    deferred: set[str] | None = None,
+) -> dict:
+    report = ""
+    verdict = "unknown"
+    status = v.status
+    reason = v.reason
+    if status == "complete":
+        try:
+            check_grant(ex, v.manifest.request, grant, "report")
+            # Do not let a snapshot passed by an older caller stand in for
+            # the current evidence, even on an observer with a warm cache.
+            current = View.read(ex, v.manifest, int(time.time()))
+            if (
+                current.status != "complete"
+                or current.freeze != v.freeze
+                or current.final_key != v.final_key
+                or current.directive != v.directive
+            ):
+                raise Conflict("Result set changed")
+            v = current
+            if monitor is not None:
+                try:
+                    report, verdict = verify_final(ex, v, grant, source, monitor)
+                except Deferred:
+                    if deferred is not None:
+                        deferred.add(v.manifest.request.key)
+                    check_grant(ex, v.manifest.request, grant, "report")
+                    v.reconfirm(ex)
+            if not report:
+                trusted = brief.latest(ex, v.manifest)
+                if (
+                    trusted is None
+                    or trusted["revision"] != v.directive.revision
+                    or trusted["selection"] != v.freeze
+                    or trusted["receipt"] != v.final_key
+                    or trusted["status"] != "complete"
+                ):
+                    raise PermissionError("No matching verifier")
+                report = trusted["report"]
+                verdict = trusted["verdict"]
+        except PermissionError:
+            status, reason = "review", "unverified"
+        except (ValueError, TypeError, KeyError, IndexError, ArithmeticError):
+            status, reason = "review", "conflict"
+    week = week or {}
+    finding = {}
+    if status == "complete" and v.final is not None:
+        diag = selection_diagnostics(
+            v.manifest.request.lookbacks,
+            {lag: row["validation"]["rank_ic_1"] for lag, row in v.results.items()},
+        )
+        final = v.final["out_of_sample"]
+        finding["finding"] = {
+            "chosen_lag": diag["best_lag"],
+            "at_boundary": diag["boundary"],
+            "tied": diag["tied"],
+            "rank_ic": final["rank_ic_1"],
+            "net_return": final["net_return"],
+            "benchmark": final["benchmark_net_return"],
+            "drawdown": final["max_drawdown"],
+            "turnover": final["turnover"],
+        }
+    return {
+        **finding,
+        "revision": v.directive.revision,
+        "synced_at": v.now,
+        "status": status,
+        "reason": reason,
+        "accepted": sorted(v.results),
+        "pending": sorted(j.lag for j in v.pending if j.phase == "candidate"),
+        "attempts": len(v.attempts),
+        "failures": v.failures,
+        "duplicates": v.duplicates,
+        "conflicts": v.conflicts,
+        "sessions": sessions(ex, v),
+        "permission": "generated"
+        if v.manifest.request.snapshot == "synthetic"
+        else "report_approved",
+        "report": report,
+        "verdict": verdict,
+        "resource_trend": week.get("resource_trend", "unknown"),
+        "coverage": week.get("coverage", "unknown"),
+        "paper": week.get("paper", "unknown"),
+    }
+
+
+def inactive(d: Directive, reason: str) -> dict:
+    return {
+        "revision": d.revision,
+        "synced_at": int(time.time()),
+        "status": "blocked" if reason in ("budget", "permission") else reason,
+        "reason": reason,
+        "accepted": [],
+        "pending": [],
+        "attempts": 0,
+        "failures": 0,
+        "duplicates": 0,
+        "conflicts": 0,
+        "sessions": [],
+        "permission": "unknown",
+        "report": "",
+        "verdict": "unknown",
+        "resource_trend": "unknown",
+        "coverage": "unknown",
+        "paper": "unknown",
+    }
+
+
+def propagate_stops(ex: Exchange, registry: Path, only: str | None):
+    """The ability to stop work cannot depend on optional reports or compute."""
+    root = Local(external(registry) / "research-v2")
+    failed = False
+    with closing(protected_db(root.root / "requests.sqlite", existing=True)) as db:
+        for key, body in db.execute("SELECT digest,canonical FROM requests").fetchall():
+            if only is not None and key != only:
+                continue
+            try:
+                r = Request.load(body.encode(), key)
+                changes = [
+                    Control(*row)
+                    for row in db.execute(
+                        "SELECT revision,action,value,created FROM controls WHERE digest=? ORDER BY revision",
+                        (key,),
+                    )
+                ]
+                d = Directive.replay(r, changes)
+                if d.state != "active" or not d.limit:
+                    ex.control(r, changes)
+            except (ValueError, TypeError, KeyError, IndexError, OSError, RuntimeError):
+                failed = True
+    if failed:
+        raise Conflict("A stop could not be confirmed")
+
+
+def sync(
+    ex: Exchange,
+    registry: Path,
+    *,
+    grant: Path | None = None,
+    source: Local | None = None,
+    monitor: Monitor | None = None,
+    week: dict | None = None,
+    publish: bool = True,
+    only: str | None = None,
+) -> dict:
+    """Bridge one local administrator inbox. Workers never depend on this host."""
+    root = Local(external(registry) / "research-v2")
+    db = protected_db(root.root / "requests.sqlite", existing=True)
+    receipts = {}
+    deferred: set[str] = set()
+    try:
+        rows = db.execute(
+            "SELECT digest,canonical FROM requests ORDER BY created,digest"
+        ).fetchall()
+        for key, body in rows:
+            if only is not None and key != only:
+                continue
+            try:
+                previous = db.execute(
+                    "SELECT snapshot FROM summaries WHERE digest=?", (key,)
+                ).fetchone()
+                request = Request.load(body.encode(), key)
+                changes = [
+                    Control(*row)
+                    for row in db.execute(
+                        "SELECT revision,action,value,created FROM controls WHERE digest=? ORDER BY revision",
+                        (key,),
+                    )
+                ]
+                directive = Directive.replay(request, changes)
+                m = v = predecessor = None
+                if request.expires_at <= time.time():
+                    if publish and (directive.state != "active" or not directive.limit):
+                        ex.control(request, changes)
+                    progress = inactive(
+                        directive,
+                        "cancelled" if directive.state == "cancelled" else "expired",
+                    )
+                else:
+                    try:
+                        if publish:
+                            m = ex.publish(
+                                request, source=source, grant=grant, changes=changes
+                            )
+                        else:
+                            m = ex.manifests()[key]
+                        with ex.authorized(request, grant, "report"):
+                            if publish:
+                                predecessor = brief.latest(ex, m)
+                            v = View.read(ex, m, int(time.time()))
+                            if v.directive != directive:
+                                raise Conflict("Controls not synchronized")
+                            progress = snapshot(
+                                ex,
+                                v,
+                                grant,
+                                source=source,
+                                monitor=monitor,
+                                week=week,
+                                deferred=deferred,
+                            )
+                    except Stopped:
+                        progress = inactive(
+                            directive,
+                            directive.state
+                            if directive.state != "active"
+                            else "budget",
+                        )
+                    except PermissionError:
+                        if (
+                            not publish
+                            or directive.state == "active"
+                            and directive.limit
+                        ):
+                            raise
+                        progress = inactive(
+                            directive,
+                            directive.state
+                            if directive.state != "active"
+                            else "budget",
+                        )
+                with db:
+                    # Never let an earlier read undo a concurrent pause or cancellation.
+                    updated = db.execute(
+                        """INSERT INTO summaries(digest,revision,snapshot)
+                        SELECT ?,?,? WHERE (SELECT count(*) FROM controls WHERE digest=?)=?
+                        ON CONFLICT(digest) DO UPDATE SET revision=excluded.revision,snapshot=excluded.snapshot
+                        WHERE excluded.revision>=summaries.revision AND summaries.snapshot IS ?""",
+                        (
+                            key,
+                            len(changes),
+                            encode(progress).decode(),
+                            key,
+                            len(changes),
+                            previous[0] if previous else None,
+                        ),
+                    ).rowcount
+                if not updated:
+                    raise Conflict("Newer local control")
+                receipts[key] = (
+                    "verification_deferred" if key in deferred else progress["status"]
+                )
+                if publish and m is not None and v is not None and key not in deferred:
+                    # Only the input writer can attest a verified report.
+                    with ex.authorized(request, grant, "report", "publish"):
+                        brief.append(ex, v, progress, predecessor=predecessor)
+            except PermissionError:
+                receipts[key] = "permission"
+            except (ValueError, TypeError, KeyError, IndexError):
+                receipts[key] = "conflict"
+    finally:
+        db.close()
+    return receipts
