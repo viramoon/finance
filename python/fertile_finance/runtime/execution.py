@@ -1,4 +1,4 @@
-"""Consume committed targets locally. Broker access always requires explicit paper mode."""
+"""Consume committed targets locally. This CLI only supports simulation and Paper."""
 
 import argparse
 from calendar import timegm
@@ -824,6 +824,12 @@ def _paper_setup(policy, *, strict=False):
     )
     endpoint()
     clients()
+    limits, _ = _read_policy(policy, strict)
+    name = "paper-" + hashlib.sha256(account.encode()).hexdigest()[:24]
+    return account, name, limits
+
+
+def _read_policy(policy, strict):
     require(policy.is_absolute(), "invalid_policy")
     try:
         require(policy.parent.resolve() == policy.parent, "unsafe_policy")
@@ -850,15 +856,19 @@ def _paper_setup(policy, *, strict=False):
         limits = Limits(**json.loads(data, object_pairs_hook=_unique_object))
     except (OSError, TypeError, ValueError, RecursionError):
         raise Halt("invalid_policy") from None
-    name = "paper-" + hashlib.sha256(account.encode()).hexdigest()[:24]
-    return account, name, limits
+    return limits, hashlib.sha256(data).hexdigest()
 
 
-def preflight(root, policy, symbol, market=None, *, minute_plan=None):
+def preflight(root, policy, symbol, market=None, *, minute_plan=None, live=None):
     """Neither path creates an execution ledger, settles orders, or calls submit."""
     from .paper_gateway import Gateway, IBQuotes, _native, endpoint
 
-    account, name, limits = _paper_setup(policy, strict=True)
+    if live is None:
+        account, name, limits = _paper_setup(policy, strict=True)
+    else:
+        require(minute_plan is not None and market is None, "live_minute_required")
+        account, name, limits = live.identity
+        Gateway, IBQuotes, endpoint = live.gateway, live.quotes, live.endpoint
     directory = root / "finance-state/decisions"
     path = directory / (name + ".sqlite3")
     require(
@@ -887,6 +897,8 @@ def preflight(root, policy, symbol, market=None, *, minute_plan=None):
         )
         try:
             selected = checked_file(minute_plan)
+            if live is not None:
+                require(selected.match == "historical", "live_history_required")
         except (OSError, ValueError):
             raise Halt("strategy_not_verified") from None
         require(
@@ -939,7 +951,7 @@ def preflight(root, policy, symbol, market=None, *, minute_plan=None):
                         "session_changed",
                     )
     return {
-        "mode": "paper",
+        "mode": "paper" if live is None else "live",
         "port": endpoint(),
         "approved": len(limits.contracts),
         "check": "account_and_book" if symbol is not None else "offline",
@@ -981,9 +993,18 @@ def _follow_paper(
     verify_every,
     intraday,
     approved,
+    *,
+    live=None,
 ):
     from .paper_gateway import Gateway, IBQuotes, endpoint, clients
 
+    if live is not None:
+        require(
+            follow and intraday and approved is not None and market is None,
+            "live_minute_required",
+        )
+        Gateway, IBQuotes = live.gateway, live.quotes
+        endpoint, clients = live.endpoint, live.clients
     quote = market.source if isinstance(market, Snapshot) else None
     policy = hashlib.sha256(
         json.dumps(
@@ -1009,11 +1030,19 @@ def _follow_paper(
     retry_at = 0
     verify_at = 0
     offset = 0
+    if live is not None:
+        # An approval never releases a target from before the operator armed.
+        seen = offset = checkpoint(source)
+        require(_ledger_offset(db) <= offset, "checkpoint_regressed")
+        verify_at = time.monotonic() + verify_every
     target_count = None
     check_started = None
     probe_offset = None
     try:
         while True:
+            if live is not None:
+                live.guard()
+                _active_decision(source, limits.plan_sha256)
             probe_offset = None
             check_started = time.monotonic_ns()
             current = checkpoint(source)
@@ -1033,7 +1062,7 @@ def _follow_paper(
                     except Halt as exc:
                         # A known idle, read-only probe can straddle the nightly
                         # reset. Do not advance or re-send any execution here.
-                        if str(exc) not in (
+                        if live is not None or str(exc) not in (
                             "gateway_timeout",
                             "gateway_unavailable",
                             "disconnected",
@@ -1069,6 +1098,8 @@ def _follow_paper(
                     "SELECT count(*) FROM execution_targets WHERE replay_offset=?",
                     (offset,),
                 ).fetchone()[0]
+                if live is not None:
+                    live.check_frame(source, offset)
                 progress.beat("checking", offset)
                 before = db.total_changes
                 try:
@@ -1163,7 +1194,7 @@ def _follow_paper(
                     print(
                         json.dumps(
                             {
-                                "mode": "paper",
+                                "mode": "paper" if live is None else "live",
                                 "venue": "ibkr",
                                 "offset": offset,
                                 "orders": count,
@@ -1206,16 +1237,20 @@ def _follow_paper(
         raise
 
 
-def reconcile_only(root, policy):
+def reconcile_only(root, policy, *, live=None):
     from .paper_gateway import Gateway
 
-    account, name, _ = _paper_setup(policy, strict=True)
+    if live is None:
+        account, name, _ = _paper_setup(policy, strict=True)
+    else:
+        account, name, _ = live.identity
+        Gateway = live.gateway
     path = root / "finance-state/decisions" / (name + ".sqlite3")
     require(
         path.resolve().is_relative_to(root)
         and path.is_file()
         and not path.is_symlink(),
-        "missing_paper_ledger",
+        "missing_paper_ledger" if live is None else "missing_live_ledger",
     )
     with (
         open(path, "rb") as lock,
@@ -1225,7 +1260,11 @@ def reconcile_only(root, policy):
         db.execute("PRAGMA synchronous=FULL")
         with quiet_sdk(), Gateway(account) as gateway:
             reconcile_pending(db, gateway)
-        return {"mode": "paper", "check": "reconciled", "orders": 0}
+        return {
+            "mode": "paper" if live is None else "live",
+            "check": "reconciled",
+            "orders": 0,
+        }
 
 
 def run(

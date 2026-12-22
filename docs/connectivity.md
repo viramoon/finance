@@ -2,7 +2,7 @@
 
 本设计沿用 [fertile ADR-001](https://github.com/viramoon/fertile/blob/main/docs/adr/ADR-001-cloud-box-network-constraints.md)。下表描述依赖能力和 finance 需要补的配置、验证与业务规则，不能把上游已有能力等同于本项目已验证可用。
 
-第一版[目标仓位执行](target-execution.md)仅连接隔离的 Paper Gateway，使用 SDK 回调、持久化委托引用及启动对账。下表中完整 Nautilus 执行引擎的能力仍属设计范围。
+[目标仓位执行](target-execution.md)的 Paper 和 Live 入口各自检查隔离连接、账户与账本，复用 SDK 回调、持久化委托引用与对账。Live 写入仅由显式限时授权的独立进程负责，受管行情 Gateway 保持只读。下表中完整 Nautilus 执行引擎的能力仍属设计范围。
 
 | 规则 | Nautilus / ibapi 已有职责 | finance 的职责与验证 |
 | --- | --- | --- |

@@ -12,7 +12,7 @@ v2 的 `plan_sha256` 必须是已核验模板的本机绑定摘要。只在授�
 
 [PaperStrategy 分钟计划](paper-strategies.md)另需经过同步核验并提供同账户日内买入次数与金额预算，只能以 `--follow --intraday` 执行。到达预算、持仓估值上限时拒绝买入并继续跟随，减仓仍需接受单笔和报价检查。收盘前的主动零目标不能保证成交。
 
-[决策进程](decision-process.md)仍只生成目标。使用同一个绝对路径 `FERTILE_DATA_ROOT`，另行启动 `scripts/finance-execute` 选择执行方式。第一版提供本机命令行，未开放 HTTP 下单接口或实盘资金交易。
+[决策进程](decision-process.md)仍只生成目标。使用同一个绝对路径 `FERTILE_DATA_ROOT`，另行启动 `scripts/finance-execute` 选择执行方式。该命令仅支持本地模拟和 Paper。独立的 [Live 通道](#独立-live-执行) 由本机管理员显式授权。finance-api 没有 HTTP 下单接口。
 
 | 需要的结果 | 操作 | 持仓依据 |
 | --- | --- | --- |
@@ -189,4 +189,20 @@ scripts/finance-execute --mode paper --policy "$HOME/session-policy.json" \
 
 `paper-<摘要>.sqlite3` 保留 `trial_heartbeat`、本机账本随机标识与策略配置摘要、`trial_attempts`。空闲心跳约 15 秒一次。只读核验、休市等待、跳过、检查成功、断线和停机分开记录。未发单可能源于预热、仓位不变、同信号去重、策略拦截或只读探测。按引用及 `filled` 与 `abs(delta)` 的关系核定最终结果。SDK 的缺值哨兵不能当作盘口数量或真实订单号。重复同内容回报可接受，矛盾的回报需停机核对。
 
-IBKR 的 [Paper 说明](https://www.interactivebrokers.com/campus/glossary-terms/paper-trading-account/) 与 [TWS API 委托文档](https://www.interactivebrokers.com/docs/tws-api/doc/orders/place-order) 说明了共用 API 与模拟成交的边界。可迁移策略、信号校验和订单状态机。Paper 撮合基于顶档，队列位置、深度、冲击、复杂单和真实清算需另验。当前版本拒绝 Live 写入，切换账户变量不会开放实盘。期权、VIX 期货和多腿委托均不在执行范围内。雷达、0DTE、异常单与推断方向分别验收，均不会绕过审批计划直接发单。
+IBKR 的 [Paper 说明](https://www.interactivebrokers.com/campus/glossary-terms/paper-trading-account/) 与 [TWS API 委托文档](https://www.interactivebrokers.com/docs/tws-api/doc/orders/place-order) 说明了共用 API 与模拟成交的边界。可迁移策略、信号校验和订单状态机。Paper 撮合基于顶档，队列位置、深度、冲击、复杂单和真实清算需另验。原 Paper 入口始终拒绝 Live 写入，切换账户变量不会开放实盘。期权、VIX 期货和多腿委托均不在执行范围内。雷达、0DTE、异常单与推断方向分别验收，均不会绕过审批计划直接发单。
+
+## 独立 Live 执行
+
+**本入口可能产生真实订单，尚未接入券商验证。** 默认不启动。禁止把它写入开机任务。需要专属交易账户、可值守的独立执行会话及核准限额。SDK 沿用 `scripts/requirements-paper.txt` 中的精确版本。受管行情网关必须保持只读。请在外部完成身份验证和双重认证，登录密码不交给执行器。
+
+| 进程 | 账户与连接 | 能力 |
+| --- | --- | --- |
+| 行情及账户采集 | 受管回环端口 4001 或 4002 | 保持只读 |
+| `finance-execute` | 本地或独立 Paper | 内部模拟或模拟委托，拒绝 Live |
+| `finance-execute-live` | Live 单账户，报价只读 4001 客户端 96，委托 4004 客户端 95 | 日内美股与 ETF 整股 IOC 限价单 |
+
+- 要求 `FERTILE_MARKET_SOURCE=ib`、`IB_ACCOUNT_MODE=live`、专用 `IB_ALLOWED_ACCOUNT`（U 加数字）和 `IB_LIVE_GATEWAY_ADDRESS=127.0.0.1:4004`。拒绝 Paper 地址变量。两个连接分别检查券商回传的唯一账户。不要在其他主机、数据根或客户端并行操作同一账户。
+- 使用固定、经过本机缓存核验且匹配历史回测的 v2 分钟绑定。拒绝合成和未匹配记录。该标记来自策略证据，不能代替交易审查。要求唯一目标、合约号、最大股数、单笔金额、报价偏差、不超过 180 秒的信号有效期、日内买入次数和金额上限。必须先核对价格、时段、行情权限、持仓和挂单，确保同一目录的决策心跳新鲜。
+- 在专用环境用 `scripts/finance-execute-live --policy "$POLICY" --minute-plan "$PLAN" --check` 做离线检查。把 `--check` 改成 `--probe` 会连接两套会话，只读核查，不能证明下单权限。两者都不会发单。
+- 只有独立的 `--follow` 消费主机管理员授权。父进程在私有管道发送一条新鲜的账户、计划和限额摘要确认，保持写端打开。授权最长 8 小时，检查墙钟和单调时钟。授权前的目标不执行。读端检测到关闭、额外输入、过期或会话错误时停止，持久化预留后在发送前再次检查。管道管理同一服务用户下的进程生命周期，服务用户及本机私有目录必须可信。
+- 单账户账本为 `finance-state/decisions/live-<摘要>.sqlite3`。保留账本、决策与原始批准文件。未决、失联或意外重启时停止并在券商端核对。经人工确认后可使用同一环境的 `scripts/finance-execute-live --policy "$POLICY" --reconcile-only` 对账，禁止自动重发。撤销授权不能收回已送达订单，也不负责撤单或平仓。回退先停止写入并复核券商记录，再回到只读运行。

@@ -1,4 +1,4 @@
-"""Short-lived IB paper session. No SDK client or callback is shared with market readers."""
+"""Short-lived IB sessions. The default transport accepts Paper accounts only."""
 
 from contextlib import ExitStack
 from datetime import datetime
@@ -84,17 +84,19 @@ def regular_session(info):
 
 
 class _Session:
-    def __init__(self, account, *, quotes=False):
+    def _connection(self, account, quotes):
         require(
             re.fullmatch("DU[0-9]+", account)
             and os.environ.get("IB_ACCOUNT_MODE") == "paper"
             and account == os.environ.get("IB_ALLOWED_ACCOUNT"),
             "paper_account_required",
         )
-        self.account = account
-        self.port = endpoint()
         trader, quote = clients()
-        self.client_id = quote if quotes else trader
+        return endpoint(), quote if quotes else trader
+
+    def __init__(self, account, *, quotes=False):
+        self.account = account
+        self.port, self.client_id = self._connection(account, quotes)
         wrapper, client, self.contract, self.order = _native()
         constants = import_module("ibapi.const")
         unset_price = Decimal(str(constants.UNSET_DOUBLE))
@@ -395,9 +397,13 @@ class IBQuotes:
     def __exit__(self, *args):
         self.stack.close()
 
+    session_type = _Session
+
     def book(self, symbol: str):
         if self.session is None:
-            self.session = self.stack.enter_context(_Session(self.account, quotes=True))
+            self.session = self.stack.enter_context(
+                self.session_type(self.account, quotes=True)
+            )
             self.stack.enter_context(self.subscription)
         # Keep the captured book live through the final check. Cancel it on
         # the next request or before disconnecting, never while reserving.

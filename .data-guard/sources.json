@@ -241,6 +241,12 @@
       "seed": "fixed",
       "source": "使用 protocol/v1/examples.json 的固定合成事件与手写序号、修订及价格，在临时根生成并替换合成 Parquet 行，校验最新查询、目录代际切换、挂起批次重试和旧索引回填。执行 sh scripts/export-projection-review-source.sh 可导出当前提交的测试源码和输入。"
     },
+    "tests/test_live_execution.py": {
+      "sha256": "3ba5384c13e42db87f2851b0d369ee0b9575740081f63451141ab58491c4d2e0",
+      "generator": "scripts/export-execution-review-source.sh",
+      "seed": "fixed",
+      "source": "基于现有离线 SDK 替身、虚构账户及合成报价，使用匿名管道验证独立 Live 通道的临时授权、拒绝和撤销，不接入券商。用 sh scripts/export-execution-review-source.sh 导出测试源码。"
+    },
     "tests/test_target_execution.py": {
       "sha256": "7bfa3af5893985bfdb7047c66c019be6b0f59f76c75bdcc9d5bbdd3808f3289d",
       "generator": "scripts/export-execution-review-source.sh",
