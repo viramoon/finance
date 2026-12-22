@@ -3,7 +3,8 @@
 from copy import deepcopy
 from dataclasses import asdict, replace
 from decimal import Decimal, localcontext
-from io import BytesIO
+from contextlib import redirect_stderr
+from io import BytesIO, StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
@@ -159,6 +160,22 @@ class EvidenceTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             load_request(dup, digest(dup))
 
+    def test_cli_rejects_abbreviations_without_printing_values(self):
+        from fertile_finance.runtime.research.distributed import parser
+
+        for argv in [
+            ["worker", "--root", "/synthetic", "--ph", "candidate"],
+            ["example", "--template", "private-example"],
+            ["worker", "--root", "/synthetic", "--request", "private-example"],
+        ]:
+            errors = StringIO()
+            with redirect_stderr(errors), self.assertRaises(SystemExit) as result:
+                parser().parse_args(argv)
+            self.assertEqual(result.exception.code, 2)
+            self.assertEqual(
+                errors.getvalue(), '{"status":"blocked","reason":"invalid_arguments"}\n'
+            )
+
     def test_every_template_in_separate_isolated_workers_through_report(self):
         publisher = Exchange.connect(
             Local(self.root / "pub"), None, self.root / "share"
@@ -266,6 +283,15 @@ class EvidenceTest(unittest.TestCase):
             p, self.dev.require(f"part-{p.study}.bin"), self.dev.require, 2, None
         )
         validate_result(p, result, 2, final=False)
+        extra = deepcopy(result)
+        extra["validation"].update(excluded=1, reasons={"private": 1})
+        with self.assertRaises(ValueError):
+            validate_result(p, extra, 2, final=False)
+        group = extra["train"]["groups"]
+        group["private"] = group.pop(next(iter(group)))
+        extra["validation"] = result["validation"]
+        with self.assertRaises(ValueError):
+            validate_result(p, extra, 2, final=False)
         for k, v in [
             ("hit_rate", "0"),
             ("score", "NaN"),
@@ -305,6 +331,13 @@ class EvidenceTest(unittest.TestCase):
             changed = deepcopy(row)
             changed["observation"][k] = v
             self.assertEqual(observation(p, changed, int(r.as_of_ns)), reason)
+        close_plus_one = str(int(row["decision_ns"]) + 6 * 3600_000_000_000 + 1)
+        row.update(through_ns=close_plus_one, settled_ns=close_plus_one)
+        row["observation"]["expiry_ns"] = close_plus_one
+        self.assertEqual(observation(p, row, int(r.as_of_ns)), "expiry_mismatch")
+        row["observation"]["strike"] = "private"
+        with self.assertRaises(ValueError):
+            observation(p, row, int(r.as_of_ns))
 
     def test_earnings_basis_intraday_and_prediction_vintages(self):
         from fertile_finance.core.macro_event import row_digest
@@ -338,6 +371,9 @@ class EvidenceTest(unittest.TestCase):
         row = next(_synthetic_rows(r))
         row["observation"]["session_close_ns"] = row["decision_ns"]
         self.assertEqual(observation(p, row, int(r.as_of_ns)), "outside_session")
+        row["observation"]["entry"] = "private"
+        with self.assertRaises(ValueError):
+            observation(p, row, int(r.as_of_ns))
         with self.assertRaises(ValueError):
             replace(r, window_ns="1")
         r = sample_request("prediction-audit-v1", EXPIRY)
@@ -414,6 +450,32 @@ class EvidenceTest(unittest.TestCase):
         )
         self.assertFalse((self.dev.root / ("part-" + p.holdout + ".bin")).exists())
         self.assertTrue((self.vault.root / ("part-" + p.holdout + ".bin")).exists())
+
+    def test_revocation_during_preparation_and_license_misbind(self):
+        build = event_inputs._build
+
+        def revoke(*args, **kwargs):
+            plan = build(*args, **kwargs)
+            self.write("approval", {"revoked": True})
+            return plan
+
+        with (
+            patch.object(event_inputs, "_build", revoke),
+            self.assertRaises(PermissionError),
+        ):
+            self.projection()
+        self.assertFalse(list(self.dev.root.glob("plan-*.json")))
+        plan = synthetic_plan(self.r, self.dev, self.vault)
+        for role, key, vault in [
+            (False, plan.study, self.dev),
+            (True, plan.holdout, self.vault),
+        ]:
+            with self.assertRaises(PermissionError):
+                index(
+                    replace(plan, license_digest="0" * 64),
+                    vault.require(f"part-{key}.bin"),
+                    final=role,
+                )
 
     def test_controlled_slices_separate_purposes_replay_and_restore(self):
         r = self.projection()
@@ -569,3 +631,90 @@ class EvidenceTest(unittest.TestCase):
         last.write_bytes(b"{}\n")
         with self.assertRaises(ValueError):
             list(read_rows(p, raw, self.dev.require, final=False))
+
+    def test_equal_width_and_probability_group_comparisons(self):
+        r = sample_request("prediction-audit-v1", EXPIRY)
+        p = synthetic_plan(r, self.dev, self.vault)
+        row = next(_synthetic_rows(r))
+        predictor = row["observation"]
+        predictor.update(low="95", high="100", center="103", close="100")
+        self.assertEqual(
+            observation(p, row, int(r.as_of_ns)), Pair(True, False, "original")
+        )
+        predictor["center_ns"] = row["settled_ns"]
+        with self.assertRaises(ValueError):
+            observation(p, row, int(r.as_of_ns))
+        r = sample_request("drawdown-audit-v1", EXPIRY)
+        p = synthetic_plan(r, self.dev, self.vault)
+        row = next(_synthetic_rows(r))
+        window = Window(2)
+        for i, spot in enumerate(("95", "90")):
+            row["observation"].update(
+                spot=spot, probability="0.75", reference="0.5", outcome=1
+            )
+            window.add(i, i + 1, observation(p, row, int(r.as_of_ns)))
+        y = window.result()
+        self.assertEqual(y["groups"], {"medium": [1, 1, 1], "deep": [1, 1, 1]})
+        self.assertEqual(
+            (D(y["brier"]), D(y["baseline_brier"]), D(y["score"])),
+            (D(".0625"), D(".25"), D(".1875")),
+        )
+        row["observation"]["probability"] = "1.0000000000000001"
+        with self.assertRaises(ValueError):
+            observation(p, row, int(r.as_of_ns))
+
+    def test_purged_dates_allow_multi_day_targets_only_before_next_phase(self):
+        r = replace(
+            sample_request("prediction-audit-v1", EXPIRY),
+            snapshot="0" * 64,
+            window_ns=str(3 * DAY_NS),
+        )
+
+        def dated(rows):
+            for i, row in enumerate(rows):
+                for k in ("decision_ns", "available_ns", "recorded_ns"):
+                    row[k] = str(int(row[k]) + i * 3 * DAY_NS)
+                observed = row["observation"]
+                for k in ("posted_ns", "revised_ns", "center_ns"):
+                    observed[k] = str(int(observed[k]) + i * 3 * DAY_NS)
+                row["through_ns"] = row["settled_ns"] = str(
+                    int(row["decision_ns"]) + 2 * DAY_NS
+                )
+
+        # Supply the long horizon in approved local records, never via the short simulation.
+        rows = list(_synthetic_rows(sample_request("prediction-audit-v1", EXPIRY)))
+        dated(rows)
+        from fertile_finance.runtime.research.event_inputs import _build
+
+        p = _build(
+            r,
+            iter(rows),
+            digest(b"example"),
+            digest(b"license"),
+            self.dev,
+            self.vault,
+            simulation=False,
+        )
+        score = evaluate_events(
+            p, self.dev.require(f"part-{p.study}.bin"), self.dev.require, 2, None
+        )
+        self.assertEqual(score["train"]["evaluated"], r.train)
+        hidden = evaluate_events(
+            p,
+            self.vault.require(f"part-{p.holdout}.bin"),
+            self.vault.require,
+            2,
+            score["weights"],
+        )
+        self.assertEqual(hidden["out_of_sample"]["evaluated"], 8)
+        rows[r.train - 1]["settled_ns"] = rows[r.train]["decision_ns"]
+        with self.assertRaises(ValueError):
+            _build(
+                r,
+                iter(rows),
+                digest(b"example"),
+                digest(b"license"),
+                self.dev,
+                self.vault,
+                simulation=False,
+            )

@@ -1,5 +1,7 @@
 # finance
 
+[四仓总览](https://github.com/viramoon/fertile/blob/main/docs/agent-map.md) · [Finance 模块与故障定位](docs/agent-map.md) · [数学索引](docs/math-index.md) · [从研究卡到可复算的事件报告](docs/study-evidence.md)
+
 [分布式离线研究](docs/distributed-research.md)提供受限计划、对等领取、独立复算和周报。见[覆盖核对](docs/research-coverage.md)、[搜索对照](docs/research-search.md)和[Paper 回放](docs/paper-replay.md)。
 
 [分钟 Paper 策略库](docs/paper-strategies.md)支持私有配置同步、规则投票、分层限额和按追踪号排障。

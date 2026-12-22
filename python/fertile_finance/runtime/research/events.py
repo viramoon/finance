@@ -226,12 +226,16 @@ def result_for(ex: Exchange, m: Release, job: Job, key: str) -> dict:
         or item["experiment"] != job.experiment
     ):
         raise Conflict("Receipt bound to another computation")
-    result = item["result"]
+    return checked_result(m, job.lag, item["result"], final=job.phase == "holdout")
+
+
+def checked_result(m: Release, lag: int, result: dict, *, final: bool) -> dict:
+    """The same closed receipt format applies to a linked offline report."""
     p = m.plan
     if isinstance(p, EvidencePlan):
-        validate_result(p, result, job.lag, final=job.phase == "holdout")
+        validate_result(p, result, lag, final=final)
         return result
-    if job.phase == "candidate":
+    if not final:
         if (
             not isinstance(result, dict)
             or set(result) != {"weights", "train", "validation"}

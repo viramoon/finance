@@ -4,6 +4,7 @@ from calendar import timegm
 from collections.abc import Iterator
 from dataclasses import asdict, replace
 from datetime import date, timedelta
+from functools import lru_cache
 from hashlib import sha256
 from itertools import islice
 import os
@@ -65,6 +66,22 @@ def _synthetic_rows(r: EvidenceRequest) -> Iterator[dict]:
             }
             if r.category == "drawdown":
                 values.update(spot=str(100 - (i * 3) % 15), peak="100")
+            if r.baseline == "equal-width-v1":
+                del values["prediction"], values["outcome"]
+                values.update(
+                    low="100.5" if signal == 1 else "98.5",
+                    high="101.5" if signal == 1 else "99.5",
+                    close=end_price,
+                    center="101",
+                    center_ns=str(at),
+                )
+            if r.baseline == "matched-probability-v1":
+                del values["prediction"]
+                values.update(
+                    probability="0.75" if signal == 1 else "0.25",
+                    reference="0.55",
+                    outcome=int(signal * right == 1),
+                )
         elif r.category == "expiry":
             through = at + 4 * 3600 * 1_000_000_000
             values = {
@@ -188,7 +205,32 @@ def _annotate(event: dict) -> dict:
         **event,
         "recorded_ns": event["available_ns"],
         "row_sha256": row_digest(event),
+        "batch": digest(b"fixture-batch"),
+        "checkpoint": digest(b"fixture-checkpoint"),
+        "license": "synthetic",
+        "source_version": "example-v1",
     }
+
+
+@lru_cache(maxsize=1)
+def _session(day: str):
+    # Only the offline compiler needs market calendars and Parquet support.
+    from ...data_layer.history_partitions import sessions
+
+    d = date.fromisoformat(day)
+    return sessions(d, d)[0]
+
+
+def _local_session(r: EvidenceRequest, row: dict) -> None:
+    obs = row["observation"]
+    if r.category not in ("expiry", "intraday") or set(obs) == {"gap"}:
+        return
+    at = timestamp(row["decision_ns"])
+    through = timestamp(row["through_ns"])
+    session = _session(utc_day(at))
+    end = timestamp(obs["expiry_ns" if r.category == "expiry" else "session_close_ns"])
+    if not session.opens <= at < through <= session.closes or end != session.closes:
+        raise ValueError("Expected a regular XNYS session with its actual close")
 
 
 def _build(
@@ -205,12 +247,35 @@ def _build(
     dates = 0
     ends = {}
     next_row = None
+    checkpoint = None
 
     def portion(final: bool):
-        nonlocal day, dates, next_row
+        nonlocal day, dates, next_row, checkpoint
         if final and next_row is not None:
             yield next_row
         for row in rows:
+            if not isinstance(row, dict) or not isinstance(
+                row.get("observation"), dict
+            ):
+                raise ValueError("Invalid observation")
+            obs = row["observation"]
+            if not simulation:
+                _local_session(r, row)
+            if r.category in ("macro", "earnings", "news") and "gap" not in obs:
+                events = (
+                    [obs.get("event")] if r.category == "news" else obs.get("events")
+                )
+                if not isinstance(events, list) or not events:
+                    raise ValueError("Use an explicit gap for missing evidence")
+                for event in events:
+                    if not isinstance(event, dict):
+                        raise ValueError("Expected a committed event")
+                    ref = check_digest(event.get("checkpoint", ""))
+                    if checkpoint is not None and ref != checkpoint:
+                        raise ValueError(
+                            "Use one immutable archive generation per study"
+                        )
+                    checkpoint = ref
             current = utc_day(timestamp(row["decision_ns"]))
             if current != day:
                 if current < day:
@@ -251,7 +316,9 @@ def _build(
         holdout=digest(final),
         seed=r.seed,
         train_end=ends[r.train],
+        validation_start=ends[r.train + 1],
         validation_end=ends[r.train + r.validation],
+        holdout_start=ends[r.train + r.validation + 1],
         holdout_end=day,
         lookbacks=r.lookbacks,
         cost_bps=r.cost_bps,
@@ -262,6 +329,8 @@ def _build(
         expires_at=r.expires_at,
         scope=r.scope,
         design=r.design,
+        license_digest=license_digest,
+        checkpoint=checkpoint,
     )
     for destination, data, is_final in (
         (development, dev, False),
@@ -314,12 +383,15 @@ def verify_simulation(r: EvidenceRequest, p: EvidencePlan):
     )
     if (
         digest(data) != p.study
+        or p.license_digest != digest(b"generated")
         or p.source_sha256 != digest(encode(["events-sim.v1", r.design]))
         or p.train_end != days[r.train - 1]
+        or p.validation_start != days[r.train]
         or p.validation_end != days[-1]
         or p.expires_at != r.expires_at
         or p.max_attempts != len(r.lookbacks) + 1 + r.retries
         or p.attempt_seconds != 600
+        or (p.checkpoint is not None and p.checkpoint != digest(b"fixture-checkpoint"))
     ):
         raise ValueError("Synthetic development projection mismatch")
 
@@ -359,7 +431,8 @@ def project(
     r = load_request(raw, digest(raw))
     if not isinstance(r, EvidenceRequest) or r.snapshot != "0" * 64:
         raise ValueError("Expected an event spec with a digest placeholder")
-    grant = decode(read_file(external(approval), MAX_RECORD, private=True))
+    approved = read_file(external(approval), MAX_RECORD, private=True)
+    grant = decode(approved)
     if (
         not isinstance(grant, dict)
         or set(grant)
@@ -387,6 +460,7 @@ def project(
             )
         )
         or grant["redistribute"] is not False
+        or timestamp(r.as_of_ns) > time.time_ns()
         or type(grant["expires_at"]) is not int
         or not time.time() < r.expires_at <= grant["expires_at"]
     ):
@@ -413,6 +487,12 @@ def project(
         )
         bound = replace(r, snapshot=plan.key)
         bound.bind(plan)
+        if (
+            read_file(external(approval), MAX_RECORD, private=True) != approved
+            or read_file(external(spec), 16384, private=True) != raw
+        ):
+            raise PermissionError("Projection approval or specification changed")
+        plan.require_time()
         dev.put(f"plan-{plan.key}.json", encode(asdict(plan)))
     return {
         "content": encode(asdict(bound)).decode(),

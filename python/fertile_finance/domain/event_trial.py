@@ -7,8 +7,8 @@ import re
 from ..core.research_decimal import RESEARCH_CONTEXT
 from ..core.research_plan import check_int
 from ..core.study_evidence import EvidencePlan
-from ..data_layer.event_projection import Reader, day_end, read_rows, check_split
-from .event_windows import Window, observation
+from ..data_layer.event_projection import Reader, label_limit, read_rows, check_split
+from .event_windows import EXCLUSIONS, GROUPS, Window, observation
 
 
 def preflight(
@@ -26,8 +26,8 @@ def preflight(
         for i, (day, row) in enumerate(read_rows(plan, manifest, read, final=False)):
             if check and i % 256 == 0:
                 check()
-            limit = plan.train_end if day <= plan.train_end else plan.validation_end
-            observation(plan, row, day_end(limit))
+            phase = "train" if day <= plan.train_end else "validation"
+            observation(plan, row, label_limit(plan, phase))
 
 
 def evaluate_events(
@@ -47,11 +47,7 @@ def evaluate_events(
         final = frozen is not None
         parts = ("out_of_sample",) if final else ("train", "validation")
         windows = {name: Window(lag) for name in parts}
-        boundaries = {
-            "train": day_end(plan.train_end),
-            "validation": day_end(plan.validation_end),
-            "out_of_sample": day_end(plan.holdout_end),
-        }
+        boundaries = {phase: label_limit(plan, phase) for phase in parts}
         for i, (day, row) in enumerate(read_rows(plan, manifest, read, final=final)):
             if check and i % 256 == 0:
                 check()
@@ -98,6 +94,8 @@ def validate_result(plan: EvidencePlan, result: dict, lag: int, *, final: bool):
             "excluded",
             "overlapping",
             "joint_misses",
+            "brier",
+            "baseline_brier",
             "hit_rate",
             "baseline_rate",
             "mean_net_return",
@@ -111,13 +109,12 @@ def validate_result(plan: EvidencePlan, result: dict, lag: int, *, final: bool):
         check_int(item["excluded"], low=0, high=1_000_000 - n)
         check_int(item["overlapping"], low=0, high=item["excluded"])
         check_int(item["joint_misses"], low=0, high=n)
-        for key in ("groups", "reasons"):
+        for key, allowed in (
+            ("groups", GROUPS[plan.scope.category]),
+            ("reasons", EXCLUSIONS),
+        ):
             groups = item[key]
-            if (
-                not isinstance(groups, dict)
-                or len(groups) > 32
-                or not all(re.fullmatch("[a-z_]{1,40}", k) for k in groups)
-            ):
+            if not isinstance(groups, dict) or not set(groups) <= allowed:
                 raise ValueError("Invalid group dimensions")
         for count in item["reasons"].values():
             check_int(count, low=1, high=item["excluded"])
@@ -138,6 +135,11 @@ def validate_result(plan: EvidencePlan, result: dict, lag: int, *, final: bool):
         if not max(0, n - hits - ref) <= item["joint_misses"] <= n - max(hits, ref):
             raise ValueError("Impossible joint miss count")
         priced = plan.scope.category not in ("prediction", "drawdown")
+        for k in ("brier", "baseline_brier"):
+            if n and plan.scope.baseline == "matched-probability-v1":
+                _metric(item[k], rate=True)
+            elif item[k] is not None:
+                raise ValueError("Unexpected probability score")
         if (item["mean_net_return"] is not None) != (priced and n > 0):
             raise ValueError("Unexpected return statistic")
         with localcontext(RESEARCH_CONTEXT):

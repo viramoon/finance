@@ -553,7 +553,9 @@ def protocol(r: Request, p: Plan) -> dict:
     """Compile the closed template. Consumers must reproduce all these rules."""
     if isinstance(r, EvidenceRequest):
         return {
-            "hypothesis": "positive_paired_rolling_hit_advantage",
+            "hypothesis": "positive_paired_rolling_loss_reduction"
+            if r.baseline == "matched-probability-v1"
+            else "positive_paired_rolling_hit_advantage",
             "alternative": "baseline_or_friction_explains_hit_rate",
             "reject_if": [
                 "nonpositive_paired_advantage",

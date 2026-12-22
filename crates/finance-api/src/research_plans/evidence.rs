@@ -53,7 +53,12 @@ pub(super) fn allowed(r: &Request, keys: usize) -> bool {
         && matches!(r.compute.as_str(), "cpu" | "data_local")
         && r.card_digest.as_deref().is_some_and(hash_ok)
         && r.timezone.as_deref() == Some("UTC")
-        && r.baseline.as_deref() == Some("matched-direction-v1")
+        && matches!(
+            (r.category.as_deref(), r.baseline.as_deref()),
+            (_, Some("matched-direction-v1"))
+                | (Some("prediction"), Some("equal-width-v1"))
+                | (Some("drawdown"), Some("matched-probability-v1"))
+        )
         && r.source_id.as_deref().is_some_and(|x| alias(x, false))
         && r.instrument.as_deref().is_some_and(|x| alias(x, true))
         && matches!(r.visibility.as_deref(), Some("public" | "recorded"))
@@ -62,6 +67,8 @@ pub(super) fn allowed(r: &Request, keys: usize) -> bool {
         && u128::from(cutoff) <= r.expires_at as u128 * 1_000_000_000
         && delay <= DAY
         && (1..=366 * DAY).contains(&width)
+        && (r.snapshot != "synthetic"
+            || (cutoff >= 1_704_067_200_000_000_000 && width + delay.max(1) <= 14_400_000_000_000))
         && match (r.template.as_str(), r.category.as_deref()) {
             ("prediction-audit-v1", Some("prediction"))
             | ("drawdown-audit-v1", Some("drawdown"))
@@ -88,6 +95,8 @@ pub struct EventFinding {
     pub joint_misses: u32,
     pub hit_rate: Option<String>,
     pub baseline_rate: Option<String>,
+    pub brier: Option<String>,
+    pub baseline_brier: Option<String>,
     /// Average of the matched rolling differences. Omitted for too few observations.
     pub score: Option<String>,
     pub mean_net_return: Option<String>,
@@ -95,6 +104,8 @@ pub struct EventFinding {
     pub development_sha256: String,
     pub holdout_sha256: String,
     pub code_sha256: String,
+    pub checkpoint: Option<String>,
+    pub exclusions: std::collections::BTreeMap<String, u32>,
 }
 impl EventFinding {
     pub(super) fn valid(&self, p: &StudyProgress, r: &Request) -> bool {
@@ -108,9 +119,46 @@ impl EventFinding {
             && u64::from(self.evaluated) + u64::from(self.excluded) <= 1_000_000
             && self.joint_misses <= self.evaluated
             && self.overlapping <= self.excluded
+            && self.checkpoint.is_some()
+                == matches!(r.category.as_deref(), Some("macro" | "earnings" | "news"))
+            && self.checkpoint.as_deref().is_none_or(hash_ok)
+            && self.exclusions.len() <= 32
+            && self.exclusions.iter().all(|(name, n)| {
+                *n > 0
+                    && matches!(
+                        name.as_str(),
+                        "unsettled"
+                            | "unscored"
+                            | "missing_partition"
+                            | "withdrawn"
+                            | "insufficient_evidence"
+                            | "untradable"
+                            | "overlap"
+                            | "expiry_mismatch"
+                            | "iv_outside_quote"
+                            | "self_report"
+                            | "horizon_mismatch"
+                            | "flat_surprise"
+                            | "outside_session"
+                            | "incomplete_window"
+                            | "missing_verified_first"
+                            | "missing_comparable_snapshot"
+                            | "non_point_value"
+                            | "incomplete_tradable_window"
+                    )
+            })
+            && self.exclusions.values().map(|n| u64::from(*n)).sum::<u64>()
+                == u64::from(self.excluded)
+            && self.exclusions.get("overlap").copied().unwrap_or(0) == self.overlapping
             && [&self.hit_rate, &self.baseline_rate]
                 .iter()
                 .all(|s| s.is_some() == (self.evaluated > 0) && s.as_deref().is_none_or(unit))
+            && [&self.brier, &self.baseline_brier].iter().all(|s| {
+                s.is_some()
+                    == (self.evaluated > 0
+                        && r.baseline.as_deref() == Some("matched-probability-v1"))
+                    && s.as_deref().is_none_or(unit)
+            })
             && self.mean_net_return.is_some()
                 == (self.evaluated > 0
                     && !matches!(r.category.as_deref(), Some("prediction" | "drawdown")))

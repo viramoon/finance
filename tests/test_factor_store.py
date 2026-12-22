@@ -15,6 +15,8 @@ from test_factor_read import AS_OF
 from fertile_finance.core.research_plan import digest, encode
 from fertile_finance.core.research_errors import ResearchError
 from fertile_finance.core.study_request import example
+from fertile_finance.data_layer.research_snapshot import panel, parts, synthetic
+from fertile_finance.domain.daily_ridge import evaluate_trial, winner
 from fertile_finance.domain.factor_approvals import ResearchState as State
 from fertile_finance.domain.factor_read import (
     FactorReadEvaluation,
@@ -30,6 +32,7 @@ from fertile_finance.runtime.research.factor_store import (
     study_reference,
 )
 from fertile_finance.runtime.research.publish import prepare
+from fertile_finance.runtime.research.reporting import evidence_record
 from fertile_finance.runtime.research.storage import Local
 
 
@@ -207,6 +210,25 @@ class FactorStoreTests(unittest.TestCase):
             self.publish(digest(old), (other,))
         self.assertEqual(changed["snapshot"], digest(self.path.read_bytes()))
 
+    def test_revoke_while_staging_leaves_previous_read_snapshot(self):
+        previous = self.publish()
+        old = self.path.read_bytes()
+        self.advance(State.OUT_OF_SAMPLE_VALIDATION, evidence_ref="protocol")
+        from fertile_finance.runtime.research.exchange import private_json
+
+        def revoke(path):
+            grant = private_json(path)
+            path.write_bytes(encode({"revoked": True}))
+            return grant
+
+        with (
+            patch("fertile_finance.runtime.research.factor_store.private_json", revoke),
+            self.assertRaises(PermissionError),
+        ):
+            self.publish(previous["snapshot"])
+        self.assertEqual(self.path.read_bytes(), old)
+        self.assertFalse(list(self.path.parent.glob(".read-v1-*")))
+
     def test_torn_write_corruption_and_stale_tail_fail_closed(self):
         self.advance(State.OUT_OF_SAMPLE_VALIDATION, evidence_ref="protocol")
         original = Local.put
@@ -234,15 +256,24 @@ class FactorStoreTests(unittest.TestCase):
 
     def test_daily_report_reference_is_not_a_promotion(self):
         request = example(4102444800)
+        # A synthetic panel with persistent, ordered returns exercises the
+        # private-input path without copying an actual market observation.
+        tape = synthetic(request.seed)
+        for day, (_, marks) in enumerate(tape):
+            for i, mark in enumerate(marks):
+                mark[1] = str(10000 + (i + 1) * day)
+        development, holdout = parts(tape, request.train, request.validation)
         plan = replace(
             prepare(expires_at=request.expires_at).plan,
             source="parquet",
             price_basis="unadjusted",
             source_sha256=digest(b"source"),
+            study=digest(development),
+            holdout=digest(holdout),
         )
         request = replace(request, snapshot=plan.key)
         release = Release(request, plan, engine())
-        report = {
+        incomplete = {
             "schema": "study-evidence.v2",
             "source": "parquet",
             "request": request.key,
@@ -259,12 +290,33 @@ class FactorStoreTests(unittest.TestCase):
         )
         key = (definition.factor_id, definition.version)
         head = self.store.register(definition, expected=self.head, reviewer="research")
+        with self.assertRaises(ValueError):
+            study_reference(encode(incomplete), definition)
+        accepted = {
+            lag: evaluate_trial(plan, *panel(plan, development), lag, None)
+            for lag in plan.lookbacks
+        }
+        pick = winner([{"lag": lag, "result": row} for lag, row in accepted.items()])
+        final = evaluate_trial(
+            plan,
+            *panel(plan, development, holdout),
+            pick["lag"],
+            pick["result"]["weights"],
+        )
+        report = evidence_record(release, accepted, final)
+        self.assertEqual(report["verdict"], "inconclusive")
+        self.assertEqual(report["protocol"], incomplete["protocol"])
         for delta in [
             {"source": "synthetic"},
             {"verdict": "rejected"},
             {"schema": "event-evidence.v1"},
             {"release": "9" * 64},
             {"receipt": "short"},
+            {"receipt": "4" * 64},
+            {"selection": "3" * 64},
+            {"limits": []},
+            {"candidates": report["candidates"][:-1]},
+            {"extra": True},
         ]:
             with self.assertRaises(ValueError):
                 study_reference(encode(report | delta), definition)

@@ -102,7 +102,8 @@ def index(plan: EvidencePlan, manifest: bytes, *, final: bool) -> list:
         or not 1 <= len(body["slices"]) <= MAX_SLICES
     ):
         raise ValueError("Unexpected event partition")
-    check_digest(body["license_digest"])
+    if check_digest(body["license_digest"]) != plan.license_digest:
+        raise PermissionError("Different partition rights")
     seen = set()
     total = 0
     for item in body["slices"]:
@@ -123,6 +124,17 @@ def day_end(day: str) -> int:
     return (date.fromisoformat(day) - date(1970, 1, 1)).days * DAY_NS + DAY_NS - 1
 
 
+def label_limit(plan: EvidencePlan, phase: str) -> int:
+    """Permit purged calendar gaps. Keep later targets out of the earlier phase."""
+    if phase == "train":
+        return day_end(plan.validation_start) - DAY_NS
+    if phase == "validation":
+        return day_end(plan.holdout_start) - DAY_NS
+    if phase == "out_of_sample":
+        return timestamp(plan.scope.as_of_ns)
+    raise ValueError("Unknown observation phase")
+
+
 def read_rows(
     plan: EvidencePlan, manifest: bytes, read: Reader, *, final: bool
 ) -> Iterator[tuple[str, dict]]:
@@ -141,7 +153,19 @@ def read_rows(
             at = timestamp(row["decision_ns"])
             position = (at, check_digest(row["ref"]))
             day = utc_day(at)
-            if position <= last or day > end or (final and day <= plan.validation_end):
+            if (
+                position <= last
+                or at > timestamp(plan.scope.as_of_ns)
+                or day > end
+                or final
+                and (
+                    day < plan.holdout_start
+                    or last[0] < 0
+                    and day != plan.holdout_start
+                )
+                or not final
+                and plan.train_end < day < plan.validation_start
+            ):
                 raise ValueError("Non-monotonic or overlapping event partitions")
             last = position
             yield day, row
@@ -167,22 +191,23 @@ def check_split(
         if not final and (
             (dates <= train) != (day <= plan.train_end)
             or (dates == train and day != plan.train_end)
+            or (dates == train + 1 and day != plan.validation_start)
         ):
             raise ValueError("Development boundary mismatch")
         horizon = timestamp(plan.scope.as_of_ns)
         if timestamp(row["decision_ns"]) > horizon:
             raise ValueError("Observation beyond the declared horizon")
-        limit = (
-            plan.holdout_end
+        phase = (
+            "out_of_sample"
             if final
-            else (plan.train_end if day <= plan.train_end else plan.validation_end)
+            else ("train" if day <= plan.train_end else "validation")
         )
         # Never ship a label from a later phase, even if scoring would ignore
         # it. An unavailable target is represented only by a closed gap code.
         obs = row["observation"]
         if not (isinstance(obs, dict) and set(obs) == {"gap"}) and max(
             timestamp(row["through_ns"]), timestamp(row["settled_ns"])
-        ) > min(day_end(limit), horizon):
+        ) > min(label_limit(plan, phase), horizon):
             raise ValueError("Remove future labels before partitioning")
     if not final and dates != train + validation:
         raise ValueError("Different number of decision dates")

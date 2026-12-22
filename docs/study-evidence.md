@@ -1,0 +1,127 @@
+# 历史研究卡、时点输入与独立回执
+
+从 [模块地图](agent-map.md) 或 [部署协议](distributed-research.md) 进入。版本决策见 [ADR-0203](adr/ADR-0203-study-evidence.md)，统计边界见 [数学索引](math-index.md)。以下接口供离线研究，不接账户或下单端。默认不调度、不取私有数据。
+
+## 在新目录内复算一份事件报告
+
+仓库根使用锁定的 Python 3.12 和已构建的 `finance-api`。以下 Bash 例子使用本地合成传输，五个目录权限仅当前用户可见。只有这个例子允许相同 OS 身份模拟多个角色。
+
+```bash
+set -eu
+umask 077
+export PYTHONPATH="$PWD/python"
+run_study() { python -B -S -m fertile_finance.runtime.research.distributed "$@"; }
+area=$(mktemp -d)
+mkdir "$area/registry" "$area/vault"
+run_study example --template event-surprise-v1 > "$area/document"
+finance-api research preview "$area/registry" < "$area/document" > "$area/preview"
+finance-api research register "$area/registry" < "$area/document" > "$area/entry"
+digest=$(python -c 'import json,sys;print(json.load(sys.stdin)["plan"]["digest"])' < "$area/entry")
+fixture=(--fixture "$area/share" --request "$digest")
+run_study sync "${fixture[@]}" --registry "$area/registry" --root "$area/publisher"
+run_study worker "${fixture[@]}" --phase candidate --steps 4 --root "$area/compute"
+run_study worker "${fixture[@]}" --phase holdout --source "$area/vault" --root "$area/evaluator"
+run_study sync "${fixture[@]}" --registry "$area/registry" --root "$area/evaluator" \
+  --source "$area/vault" --verify --verify-existing
+finance-api research list "$area/registry" > "$area/index"
+python - "$area" <<'PY'
+from hashlib import sha256
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+item, = json.loads((root / "index").read_text())["items"]
+p = item["progress"]
+assert (p["status"], p["verdict"]) == ("complete", "simulation")
+data = (root / "evaluator" / ("report-" + p["report"] + ".json")).read_bytes()
+assert sha256(data).hexdigest() == p["report"]
+report = json.loads(data)
+assert report["request"] == item["plan"]["digest"]
+assert report["schema"] == "event-evidence.v1"
+print(report["schema"], p["event_finding"]["evaluated"])
+PY
+```
+
+`registry` 是收件箱的**父目录**。请保留整个临时目录直至复核。换模板时重新执行完整示例，使用全新目录。`example --template event-surprise-v1 --expires-at 4102444800` 的规范内文摘要为 `6be7a11f06a10a6b68b02c491955e67132c989d2d5d78a77f6ba2e3e1cca4f28`。改变一个纳秒应得到另一个摘要。重复键、未知参数、浮点、非规范纳秒和路径均须拒绝。过期的声明不能登记或领任务。
+
+## 从资料到实证
+
+1. 阅读服务保存版本化卡片、原文段落、表格区域和私有标识。登记前审核假设、反例、基线、许可、样本、冻结切分与缺失分区。保留有向关系 `(research_id, card_digest) → (version, request) → snapshot → study / holdout → selection → receipt → report`。回查时按摘要和修订定位，不能使用同名最新项代替旧证据。来源许可、阅读许可、派生授权、研究授权、发布许可、交易批准相互独立。
+2. `research.v2` 仍使用 `daily-ridge-v1`、原始字节和工作包。`research.v3` 复用 19 个已有声明字段，新增下表 11 项。`snapshot` 为 `synthetic` 或已编译计划的 SHA-256。`example` 输出含 `content` 的外层 JSON，`project` 和 `review-input` 要求**内层** ASCII 排序紧凑 JSON 文件，无换行。保留未经解析的编辑文本，先预览差异，再用本人确认的同一文本登记。浏览器不能授予本地读取权。
+3. `template` 和 `category` 必须匹配。`method`、整数种子、成本、候选集合、试验数、批宽、切分和全部作用域参与设计摘要。`EvidencePlan` 额外绑定投影字节、许可、分片索引、源检查点、工作包和各段日期。`experiment` 再绑定选择与计算输入。`v3-release-` 单独发现，旧节点只接原日线任务。新节点仅执行本机版本白名单里的 CPU 代码，`data_local` 必须已有所有开发片。`exclusive` 缺少全局所有权证明时阻塞。
+4. 关联真实报告不改变阅读卡的历史状态。待数据的研究保留原结论、未结算和缺失原因。资料复述、等式核账、独立复算、反证和人工通过分别记录。实验替身永远显示 `simulation`。不从历史表导出可执行程序。
+
+|字段|边界|
+|---|---|
+|`card_digest`|私有版本的 SHA-256，生产来源须在受保护清单中能反查。合成例用模板派生的样本摘要|
+|`category`、`verification`|按下表选择，核实级别只允许 `historical` 或 `verified`。宏观、财报和新闻强制后者，候选日历不能进入|
+|`source_id`、`instrument`|匿名来源和事前固定的单标的映射。版本、发行人身份及许可留在受控凭据与投影，不传真实账户或文件路径|
+|`visibility`、`as_of_ns`、`timezone`|`public` 依据有证据的首次可见时刻，`recorded` 还要求当时已收录。全局截止不得晚于声明到期且真实数据不得来自未来。时区固定 UTC|
+|`window_ns`、`latency_ns`|正窗口最多 366 日，延迟最多一日。UTC 纳秒均为无领先零十进制文本，范围 0 至有符号 64 位上限。可交易入场最早比信号晚 1 ns|
+|`baseline`|默认 `matched-direction-v1`，区间预测可选 `equal-width-v1`，回撤概率可选 `matched-probability-v1`。配对比较必须同目标、同已知信息、同结算|
+
+## 投影字典
+
+按 `(decision_ns, ref)` 严格递增写规范 JSONL，每行含末尾换行最多 64 KiB。每条都含 `ref`（原件定位及版本的 SHA-256）、`source_id`、`instrument`、`available_ns`、`recorded_ns`、`decision_ns`、`through_ns`、`settled_ns`、`benchmark`（事前冻结的方向整数 -1 或 1）和 `observation`。所有时刻以十进制文本保存，费用用基点文本，价格与概率为非负十进制字符串。普通量最多 18 位整数、16 位小数，宏观原值按来源另行保真。原文、链接、账户、路径不能进入投影。
+
+决策输入必须已可见，`decision_ns < through_ns ≤ settled_ns`。训练与验证各按 UTC 决策日期数切分，每段标签最晚至下段首个 UTC 日前一纳秒。留出可在最后一个决策日后结算，但不得超过 `as_of_ns`。跨段标签应清除并按缺口登记。显式空缺只准 `{"gap":"unsettled"}` 这类单字段结构，其他枚举为 `unscored`、`missing_partition`、`withdrawn`、`insufficient_evidence`、`untradable`。不得携带尚未结算的目标值。不得把空缺视作输或零收益。
+
+|模板与类别|`observation` 的精确组成|实际可回答的问题及限制|
+|---|---|---|
+|`prediction-audit-v1` / `prediction`|`origin,posted_ns,revised_ns` 加 `low,high,center,center_ns,close`。方向模式改用 `prediction,outcome`|原帖 `original` 和重建 `reconstruction` 分组。自报 `self_report` 不计入。发帖、修订、可见、决策依次不减。等宽闭区间基准中点在决策前可得。独立记录赚赔和命中口径|
+|`drawdown-audit-v1` / `drawdown`|同样的来源三项，加 `spot,peak,probability,reference,outcome`。方向模式把两种概率替换为 `prediction`|仅凭历史峰值分组，比较同一二元目标的两份事前概率。原研究使用的扩展窗、资格筛选与分桶算法仍需从来源逐项重建核账。模板不从汇总表反推出训练样本|
+|`expiry-pricing-v1` / `expiry`|`spot,strike,iv,rate,bid,ask,size,tick,right,quote_ns,expiry_ns,settlement`。`right` 为 `call` 或 `put`|指数欧式单腿、同日常规收盘到期。以 ask 买入，验证 IV 价格包络、最小价位及整数可用量。短腿、多腿同步深度、冲击和净信用须另有逐腿证据。仅有汇总时保留待数据|
+|`intraday-direction-v1` / `intraday`|`prediction,entry_ns,entry,exit,session_close_ns`|严格半小时，入场满足延迟，分美东时段。投影端从锁定 XNYS 取实际开收市，包括提前收市。跨段、重叠与延迟缺口单列|
+|`event-surprise-v1` / `macro` 或 `earnings`|`events,marks`。价格点只有 `ts_ns,price`。事件含 `macro.v1` 和本次归档注记|同源同序列、单位、期间和口径。只比事前快照与已核实的首报。调查、事后共识、SEC 接收、不同拆股口径不足以建立这对证据|
+|`news-window-v1` / `news`|`prediction,entry_ns,entry,exit,event`|消息的目标、核验、修订、撤回和可见性随记录核查，内容正文不进入分发。信号由事前固定的获准方法提供，不执行文本或新闻脚本|
+
+单独的 `prediction` 方向为 -1 或 1，`outcome` 允许 0 表示无方向，概率的 `outcome` 必须为 0 或 1。研究员须提供可核对的原始时间、当时基准和报价，不可把今天的选择回填进早期记录。`train`、`validation` 的日期间允许为最长标签留出空档。用经过核准的交易带证明可成交性，普通收盘序列不能冒充当时买卖盘。
+
+## 有许可的本地编译
+
+```mermaid
+sequenceDiagram
+    participant I as 离线输入审核
+    participant A as 两份历史归档
+    participant P as 开发发布者
+    participant W as 研究节点
+    participant H as 唯一评价者
+    I->>A: 固定检查点、来源、可见时点
+    A-->>I: 决策时已经可见的版本
+    I->>P: 仅开发分区与计划
+    I->>H: 单独保管留出
+    P->>W: 先发布分片索引的依赖，再交清单
+    W-->>H: 开发候选回执与冻结
+    H->>H: 全量 CPU 复算，登记揭示，计算留出
+    H-->>P: 复核已有最终回执，回写相同修订
+```
+
+在获批的本机输入边界运行以下命令。`run_private_study` 使用有日历和 Parquet 的锁定环境。所有路径为私有绝对路径，目录 0700，文件 0600。`SPEC` 是已审核的内层声明，暂将 `snapshot` 填为 64 个零。只有投影完成后返回的内容才可提交。
+
+```bash
+run_private_study() { python -B -m fertile_finance.runtime.research.distributed "$@"; }
+run_private_study macro-input --spec "$SPEC" --tape "$TAPE" --tape-sha256 "$TAPE_HASH" \
+  --config "$ARCHIVE" --checkpoint "$CHECKPOINT" --output "$RECORDS"
+run_private_study review-input --spec "$SPEC" --records "$RECORDS" --input-sha256 "$INPUT_HASH"
+run_private_study project --spec "$SPEC" --records "$RECORDS" --approval "$PROJECTION_GRANT" \
+  --source "$DEV_VAULT" --holdout-source "$FINAL_VAULT" > "$BOUND"
+python -c 'import json,sys;print(json.dumps({"content":json.load(sys.stdin)["content"]}))' \
+  < "$BOUND" > "$DOCUMENT"
+finance-api research preview "$REGISTRY" < "$DOCUMENT"
+```
+
+- 仅宏观、新闻、财报使用首行。先按 [宏观归档](macro-history.md) 审核和发布，分开种子校验和已提交检查点。交易带行含通用字段，去掉 `available_ns,recorded_ns`，增加 `series,measure,period,event_sha256`，并从 `observation` 去掉 `event` 或 `events`。工具从双副本核实该时点的公告与历史版本，输出到全新文件。`TAPE_HASH` 及 `INPUT_HASH` 必须分别与已复核的带和结果文件一致。新回填不能换入旧报告。
+- `review-input` 只校验格式、文件身份和输入摘要并报告设计摘要、观察数、期限。它不会授予权利。人工复核内容和授权后，单独提供紧凑规范 `projection-grant.v1`，严格包含 `schema,design,input_sha256,license_digest,record_local,derive_non_display,cross_device,retain_outputs,redistribute,expires_at`。记录、派生、跨设备及保留为真，再分发为假。许可摘要绑定同一版获批条款，许可期限覆盖研究有效期。投影结束前再核对同份清单与声明。
+- 每段最多 192 片、每片至多 1 MiB、每段最多一百万行，`event-slices.v1` 固定阶段、设计、许可和有序的 `[sha256,字节数,行数]`。逐片核对哈希，索引最后提交。开发者只拿 `DEV_VAULT`，留出只在 `FINAL_VAULT`。编译由获准接触两段的离线身份进行。旧日线的 16 MiB 和 60,000 条限制不变。
+- 只在核对预览后用同一 `DOCUMENT` 登记。每种角色再独立匹配 `study-grant.v2` 与真实远端。一次性配置、传输、业务信号、发布与评价后回写的参数见 [角色限定](distributed-research.md#角色限定与独立回写)。移除发布者的留出权限，计算机不接触收件箱。`inspect --brief` 只读，`sync --observe-only` 仍需本机写权限。
+
+## 重启和复核
+
+同一内容重编译所得摘要应一致。切分、成本、时点政策、窗口、代码或授权变化均应重新审查。索引未提交时不要挑散片计算。断电后从同一份受审输入重跑，片哈希冲突先隔离。缓存被逐出后按索引从批准的输入区重取。撤权立即停发、撤回、封存或按许可清理缓存。不可回退披露历史。机器时间、健康、数据盘或额度异常时先修复根因并重新采样。
+
+`event-evidence.v1` 包含全部候选、诊断、冻结和最终回执。`report-<摘要>.json` 只留在评价根，HTTP 只返回摘要和受限统计。先核对 `spec,request,release,selection,receipt`，再看 `final.out_of_sample` 的 `groups,reasons`、收益与配对差。非正优势或非正平均净收益构成反证。正值或样本不足最多记 `inconclusive`，不可解释为显著。无法形成验证窗口时不可选择最优。回执不同、最终缺失或审批过期都必须查明，不得改账本强制完成。
+
+```bash
+PYTHONPATH=python python -B -m unittest discover -s tests -p test_event_projection.py
+PYTHONPATH=python python -B -m unittest discover -s tests -p test_distributed_evidence.py
+PYTHONPATH=python python -B -m unittest discover -s tests -p test_factor_store.py
+cargo test --locked -p finance-api --test research_plans
+```

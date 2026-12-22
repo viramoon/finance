@@ -17,14 +17,19 @@ from ...core.research_plan import (
     verify,
 )
 from ...core.study_request import Control, Directive
-from ...core.study_evidence import load_request, EvidencePlan, EvidenceRequest
+from ...core.study_evidence import (
+    load_request,
+    experiment,
+    EvidencePlan,
+    EvidenceRequest,
+)
 from ...domain.event_trial import evaluate_events, best_event, validation_score
 from .event_inputs import generated_holdout
 from ...data_layer.research_snapshot import panel, synthetic
 from ...domain.daily_ridge import evaluate_trial, winner
-from ...domain.research_search import selection_diagnostics
+from ...domain.research_search import freeze_round, selection_diagnostics
 from . import brief
-from .events import View
+from .events import View, checked_result
 from .disclosure import exposure
 from .exchange import (
     Conflict,
@@ -148,6 +153,7 @@ def verify_final(
                 or report["selection"] != v.freeze
                 or report["receipt"] != v.final_key
                 or report["final"] != v.final
+                or encode(report) != encode(evidence_record(m, v.results, v.final))
                 or ex.directive(r) != v.directive
             ):
                 raise Conflict("Changed verification evidence")
@@ -174,11 +180,16 @@ def _replay(
     r = m.request
     p = m.plan
 
-    def check():
+    next_poll = 0.0
+
+    def check(*, force=True):
+        nonlocal next_poll
         for purpose in ("research", "report", "holdout"):
             check_grant(ex, r, grant, purpose)
-        if ex.directive(r) != v.directive:
-            raise Conflict("Control changed during verification")
+        if force or time.monotonic() >= next_poll:
+            if ex.directive(r) != v.directive:
+                raise Conflict("Control changed during verification")
+            next_poll = time.monotonic() + 5
         if time.monotonic() >= deadline or monitor.check().action != "accept":
             raise Deferred("Resource protection active")
 
@@ -189,7 +200,9 @@ def _replay(
     for lag, result in sorted(v.results.items()):
         check()
         if isinstance(p, EvidencePlan):
-            replay = evaluate_events(p, study, ex.state.require, lag, None, check=check)
+            replay = evaluate_events(
+                p, study, ex.state.require, lag, None, check=lambda: check(force=False)
+            )
         else:
             assert frame is not None
             replay = evaluate_trial(p, *frame, lag, None)
@@ -220,7 +233,7 @@ def _replay(
             reader.require,
             selected["lag"],
             selected["result"]["weights"],
-            check=check,
+            check=lambda: check(force=False),
         )
     else:
         if r.snapshot == "synthetic":
@@ -239,9 +252,49 @@ def _replay(
         raise Conflict("Final replay differs")
     check()
     v.reconfirm(ex)
-    diagnostics = selection_diagnostics(
-        r.lookbacks, {k: validation_score(row) for k, row in v.results.items()}
+    report = evidence_record(m, v.results, final)
+    if report["selection"] != v.freeze or report["receipt"] != v.final_key:
+        raise Conflict("Reconstructed evidence changed")
+    raw = encode(report)
+    key = digest(raw)
+    ex.state.put(f"report-{key}.json", raw)
+    return key, report["verdict"]
+
+
+def evidence_record(m: Release, accepted: dict[int, dict], final: dict) -> dict:
+    """Rebuild the report from its validated candidate and holdout bodies."""
+    r, p = m.request, m.plan
+    if len(accepted) != r.trials or not set(accepted) <= set(r.lookbacks):
+        raise Conflict("Incomplete candidate evidence")
+    decisions = [
+        {"lag": lag, "result": checked_result(m, lag, item, final=False)}
+        for lag, item in sorted(accepted.items())
+    ]
+    scores = {k: validation_score(row) for k, row in accepted.items()}
+    evidence = {
+        k: digest(encode({"experiment": experiment(p, k), "result": row}))
+        for k, row in accepted.items()
+    }
+    frozen = freeze_round(
+        r.lookbacks,
+        context=m.key,
+        method=r.method,
+        seed=r.seed,
+        budget=r.trials,
+        batch_size=r.batch_size,
+        scores=scores,
+        evidence=evidence,
     )
+    if frozen.candidates:
+        raise Conflict("Not all frozen candidates were evaluated")
+    pick = best_event(decisions) if isinstance(p, EvidencePlan) else winner(decisions)
+    lag, weights = pick["lag"], pick["result"]["weights"]
+    checked_result(m, lag, final, final=True)
+    selection = digest(encode([frozen.key, lag, weights]))
+    receipt = digest(
+        encode({"experiment": experiment(p, lag, frozen=weights), "result": final})
+    )
+    diagnostics = selection_diagnostics(r.lookbacks, scores)
     out = final["out_of_sample"]
     if isinstance(p, EvidencePlan):
         # There is no cross section. A weak single-window result can refute,
@@ -275,12 +328,12 @@ def _replay(
         "spec": asdict(r),
         "request": r.key,
         "release": m.key,
-        "selection": v.freeze,
+        "selection": selection,
         "method": r.method,
         "candidates": decisions,
         "diagnostics": diagnostics,
         "final": final,
-        "receipt": v.final_key,
+        "receipt": receipt,
         "verdict": verdict,
         "hypothesis": "positive_forward_rank_ic_and_net_excess",
         "alternative": "market_drift_or_costs",
@@ -304,10 +357,7 @@ def _replay(
                 "no_factor_approval",
             ],
         )
-    raw = encode(report)
-    key = digest(raw)
-    ex.state.put(f"report-{key}.json", raw)
-    return key, verdict
+    return report
 
 
 def weekly(
@@ -488,6 +538,8 @@ def snapshot(
                 "development_sha256": p.study,
                 "holdout_sha256": p.holdout,
                 "code_sha256": p.runner,
+                "checkpoint": p.checkpoint,
+                "exclusions": final["reasons"],
                 **{
                     k: final[k]
                     for k in (
@@ -495,6 +547,8 @@ def snapshot(
                         "excluded",
                         "overlapping",
                         "joint_misses",
+                        "brier",
+                        "baseline_brier",
                         "hit_rate",
                         "baseline_rate",
                         "score",

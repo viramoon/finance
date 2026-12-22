@@ -27,6 +27,10 @@ CATEGORIES = {
 DAY_NS = 86_400_000_000_000
 HALF_HOUR_NS = 1_800_000_000_000
 BASELINE = "matched-direction-v1"
+HISTORICAL_BASELINES = {
+    "prediction": "equal-width-v1",
+    "drawdown": "matched-probability-v1",
+}
 DAY_LIMIT = 12_000
 MAX_SLICES = 192
 SLICE_BYTES = 1 << 20
@@ -74,7 +78,8 @@ class Scope:
             or self.category in ("macro", "earnings", "news")
             and self.verification != "verified"
             or self.timezone != "UTC"
-            or self.baseline != BASELINE
+            or not isinstance(self.baseline, str)
+            or self.baseline not in (BASELINE, HISTORICAL_BASELINES.get(self.category))
             or not 0 < width <= 366 * DAY_NS
             or delay > DAY_NS
             or (self.category == "intraday" and width != HALF_HOUR_NS)
@@ -92,6 +97,12 @@ class EvidenceRequest(Request, Scope):
         base = {k.name: getattr(self, k.name) for k in fields(Request)}
         Request(**(base | {"schema": "research.v2", "template": TEMPLATE}))
         self.validate(self.template, self.expires_at)
+        if self.snapshot == "synthetic" and (
+            timestamp(self.window_ns) + max(timestamp(self.latency_ns), 1)
+            > 14_400_000_000_000
+            or timestamp(self.as_of_ns) < 1_704_067_200_000_000_000
+        ):
+            raise ValueError("Outside the synthetic tape")
 
     @property
     def scope(self) -> Scope:
@@ -132,12 +143,23 @@ class EvidenceRequest(Request, Scope):
 class EvidencePlan(Plan):
     scope: Scope
     design: str
+    license_digest: str
+    checkpoint: str | None
+    validation_start: str
+    holdout_start: str
 
     def __post_init__(self):
         if self.source not in ("synthetic", "projection") or self.device != "CPU":
             raise ValueError("Unsupported evidence input")
         self.scope.validate(self.template, self.expires_at)
         check_digest(self.design)
+        check_digest(self.license_digest)
+        if self.scope.category in ("macro", "earnings", "news"):
+            if self.checkpoint is None:
+                raise ValueError("Pin an archive checkpoint")
+            check_digest(self.checkpoint)
+        elif self.checkpoint is not None:
+            raise ValueError("Spurious archive checkpoint")
         base = {k.name: getattr(self, k.name) for k in fields(Plan)}
         Plan(
             **(
@@ -151,6 +173,17 @@ class EvidencePlan(Plan):
         if (
             self.source != "synthetic"
             and self.price_basis != "unadjusted"
+            or any(
+                date.fromisoformat(day).isoformat() != day
+                for day in (self.validation_start, self.holdout_start)
+            )
+            or not (
+                self.train_end
+                < self.validation_start
+                <= self.validation_end
+                < self.holdout_start
+                <= self.holdout_end
+            )
             or date.fromisoformat(self.holdout_end)
             > date.fromisoformat(utc_day(timestamp(self.scope.as_of_ns)))
         ):
@@ -201,7 +234,7 @@ def sample_request(template: str, expires_at: int) -> EvidenceRequest:
                 "visibility": "public",
                 "instrument": "SYN",
                 "verification": "verified",
-                "baseline": BASELINE,
+                "baseline": HISTORICAL_BASELINES.get(CATEGORIES[template][0], BASELINE),
                 "timezone": "UTC",
                 "as_of_ns": "1704067200000000000",
                 "window_ns": str(HALF_HOUR_NS),

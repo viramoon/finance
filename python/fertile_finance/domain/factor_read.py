@@ -1,6 +1,6 @@
 """Publish reviewed F8 catalog entries and evaluation summaries for the local API."""
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -338,6 +338,7 @@ def publish_factor_read_snapshot(
     evaluations: Iterable[FactorReadEvaluation] = (),
     historical_repo_root: Path | None = None,
     prior_digest: str | None = None,
+    authorize: Callable[[], None] | None = None,
 ) -> Path:
     """Write one complete read snapshot from reviewed offline outputs under an explicit data root."""
     if not data_root.is_absolute() or not data_root.is_dir():
@@ -381,14 +382,14 @@ def publish_factor_read_snapshot(
             _preserve_reviewed(
                 path, prior_digest, as_of, permissions, factor_items, evaluation_items
             )
-        _replace(path, as_of, factor_items, evaluation_items)
+        _replace(path, as_of, factor_items, evaluation_items, authorize)
         os.fsync(fd)
     finally:
         os.close(fd)
     return path
 
 
-def _replace(path, as_of, factor_items, evaluation_items):
+def _replace(path, as_of, factor_items, evaluation_items, authorize):
     payload = (
         json.dumps(
             {
@@ -416,4 +417,6 @@ def _replace(path, as_of, factor_items, evaluation_items):
         pending.flush()
         os.fsync(pending.fileno())
         pending.close()
+        if authorize is not None:
+            authorize()
         os.replace(pending.name, path)

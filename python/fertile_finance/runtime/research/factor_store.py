@@ -31,6 +31,7 @@ from ...domain.factor_read import (
 )
 from ...domain.research_factors import FactorDefinition
 from .exchange import Release, engine, private_json
+from .reporting import evidence_record
 from .storage import Local, external
 
 EMPTY = "0" * 64
@@ -127,8 +128,16 @@ def study_reference(raw: bytes, definition: FactorDefinition) -> str:
         "engine": engine(),
         "protocol": report["protocol"],
     }
-    if Release.load(release).key != report["release"]:
+    m = Release.load(release)
+    if m.key != report["release"]:
         raise ValueError("Wrong study release")
+    if not isinstance(report.get("candidates"), list) or not isinstance(
+        report.get("final"), dict
+    ):
+        raise ValueError("Incomplete daily evidence")
+    accepted = {row["lag"]: row["result"] for row in report["candidates"]}
+    if encode(evidence_record(m, accepted, report["final"])) != raw:
+        raise ValueError("Daily report differs from the frozen receipts")
     return "study:" + digest(raw)
 
 
@@ -366,11 +375,28 @@ class DurableFactorCatalog:
             view = self._view(check_digest(grant["head"]))
             permissions = {}
             for row in grant["items"]:
+                if not isinstance(row, dict) or set(row) != {
+                    "factor_id",
+                    "version",
+                    "license",
+                    "record_local",
+                    "derive_non_display",
+                    "redistribute",
+                }:
+                    raise PermissionError("Review all local publication rights")
                 item = dict(row)
                 key = item.pop("factor_id"), item.pop("version")
                 if key in permissions:
                     raise ValueError("Duplicate permission")
                 permissions[key] = FactorReadPermission(**item)
+
+            def authorize():
+                if (
+                    encode(private_json(approval)) != encode(grant)
+                    or time.time() >= grant["expires_at"]
+                ):
+                    raise PermissionError("Publication approval changed or expired")
+
             path = publish_factor_read_snapshot(
                 data_root,
                 as_of=as_of,
@@ -378,5 +404,6 @@ class DurableFactorCatalog:
                 factors=[view.catalog.get(*key) for key in view.keys],
                 evaluations=view.evaluations,
                 prior_digest=check_digest(grant["prior_digest"]),
+                authorize=authorize,
             )
             return view.brief() | {"snapshot": digest(path.read_bytes())}

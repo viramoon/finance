@@ -67,8 +67,16 @@ def demo() -> dict:
         }
 
 
+class _Parser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **(kwargs | {"allow_abbrev": False}))
+
+    def error(self, message):
+        self.exit(2, '{"status":"blocked","reason":"invalid_arguments"}\n')
+
+
 def parser():
-    p = argparse.ArgumentParser(description=__doc__)
+    p = _Parser(description=__doc__, prog="study")
     commands = p.add_subparsers(dest="operation", required=True)
     commands.add_parser("demo")
     factors = commands.add_parser("factors")
@@ -82,6 +90,15 @@ def parser():
     spec = commands.add_parser("example")
     spec.add_argument("--expires-at", type=int)
     spec.add_argument("--template", choices=tuple(CATEGORIES))
+    tape = commands.add_parser("macro-input", allow_abbrev=False)
+    for name in ("spec", "tape", "config", "output"):
+        tape.add_argument("--" + name, required=True, type=Path)
+    for name in ("tape-sha256", "checkpoint"):
+        tape.add_argument("--" + name, required=True, type=check_digest)
+    review = commands.add_parser("review-input", allow_abbrev=False)
+    for name in ("spec", "records"):
+        review.add_argument("--" + name, required=True, type=Path)
+    review.add_argument("--input-sha256", required=True, type=check_digest)
     projection = commands.add_parser("project", allow_abbrev=False)
     for name in ("spec", "records", "approval", "source", "holdout-source"):
         projection.add_argument("--" + name, required=True, type=Path)
@@ -149,6 +166,21 @@ def launch(a: argparse.Namespace) -> dict:
         return measure(a.root, a.signals, a.policy)
     if a.operation == "demo":
         return demo()
+    if a.operation == "macro-input":
+        from .macro_projection import macro_input
+
+        return macro_input(
+            spec=a.spec,
+            tape=a.tape,
+            tape_sha256=a.tape_sha256,
+            config=a.config,
+            checkpoint=a.checkpoint,
+            output=a.output,
+        )
+    if a.operation == "review-input":
+        from .macro_projection import review
+
+        return review(a.spec, a.records, a.input_sha256)
     if a.operation == "project":
         from .event_inputs import project
 

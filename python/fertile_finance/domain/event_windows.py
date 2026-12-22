@@ -4,11 +4,12 @@ from collections import Counter, deque
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, localcontext
+import re
 from zoneinfo import ZoneInfo
 
 from ..core.research_decimal import RESEARCH_CONTEXT
 from ..core.research_plan import check_digest, exact
-from ..core.study_evidence import DAY_NS, EvidencePlan, timestamp
+from ..core.study_evidence import DAY_NS, EvidencePlan, Scope, timestamp
 
 D = Decimal
 NY = ZoneInfo("America/New_York")
@@ -20,6 +21,29 @@ GAPS = {
     "insufficient_evidence",
     "untradable",
 }
+EXCLUSIONS = GAPS | {
+    "overlap",
+    "expiry_mismatch",
+    "iv_outside_quote",
+    "self_report",
+    "horizon_mismatch",
+    "flat_surprise",
+    "outside_session",
+    "incomplete_window",
+    "missing_verified_first",
+    "missing_comparable_snapshot",
+    "non_point_value",
+    "incomplete_tradable_window",
+}
+GROUPS = {
+    "prediction": {"original", "reconstruction"},
+    "drawdown": {"shallow", "medium", "deep"},
+    "expiry": {"call", "put"},
+    "news": {"news", "correction"},
+    "intraday": {"opening", "middle", "closing"},
+    "macro": {"positive", "negative"},
+    "earnings": {"positive", "negative"},
+}
 
 
 @dataclass(frozen=True)
@@ -28,10 +52,16 @@ class Pair:
     baseline: bool
     group: str
     net: Decimal | None = None
+    brier: tuple[Decimal, Decimal] | None = None
 
 
 def _time(ns: int):
     return datetime.fromtimestamp(ns // 1_000_000_000, UTC).astimezone(NY)
+
+
+def _late(ns: int) -> bool:
+    t = _time(ns)
+    return (t.hour, t.minute, t.second, ns % 1_000_000_000) > (16, 0, 0, 0)
 
 
 def _cdf(x: Decimal) -> Decimal:
@@ -99,6 +129,23 @@ def _direction(value):
     return value
 
 
+def _event(p: EvidencePlan, item: dict):
+    from ..core.macro_event import check_event
+
+    check_event(item, annotated=True)
+    check_digest(item["batch"])
+    if (
+        item["checkpoint"] != p.checkpoint
+        or item["source"] != p.scope.source_id
+        or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9_.@-]{0,159}", item["source_version"]
+        )
+        or not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,63}", item["license"])
+        or "body" in item["details"]
+    ):
+        raise ValueError("Unapproved event provenance")
+
+
 def _expiry(
     x: dict,
     at: int,
@@ -113,6 +160,14 @@ def _expiry(
     )
     quote = timestamp(x["quote_ns"])
     expiry = timestamp(x["expiry_ns"])
+    spot, strike, iv, bid, ask, size, tick, settlement = (
+        exact(x[key])
+        for key in ("spot", "strike", "iv", "bid", "ask", "size", "tick", "settlement")
+    )
+    rate = x["rate"]
+    if not isinstance(rate, str) or x["right"] not in ("call", "put"):
+        raise ValueError("Expected decimal rate and option side")
+    r = -exact(rate[1:]) if rate.startswith("-") else exact(rate)
     if (
         expiry != through
         or quote < earliest
@@ -122,13 +177,9 @@ def _expiry(
         or _time(at).date() != _time(expiry).date()
         or _time(quote).weekday() > 4
         or (_time(quote).hour, _time(quote).minute) < (9, 30)
-        or (_time(expiry).hour, _time(expiry).minute, _time(expiry).second) > (16, 0, 0)
+        or _late(expiry)
     ):
         return "expiry_mismatch"
-    spot, strike, iv, bid, ask, size, tick, settlement = (
-        exact(x[key])
-        for key in ("spot", "strike", "iv", "bid", "ask", "size", "tick", "settlement")
-    )
     if (
         min(bid, ask, size, tick, settlement) <= 0
         or bid > ask
@@ -138,10 +189,6 @@ def _expiry(
         or ask % tick
     ):
         return "untradable"
-    rate = x["rate"]
-    if not isinstance(rate, str):
-        raise ValueError("Expected decimal rate")
-    r = -exact(rate[1:]) if rate.startswith("-") else exact(rate)
     fair = european_value(spot, strike, iv, r, expiry - quote, x["right"])
     if not bid - tick <= fair <= ask + tick:
         return "iv_outside_quote"
@@ -153,12 +200,89 @@ def _expiry(
 
 def _prices(x: dict, earliest: int, through: int, width: int):
     start = timestamp(x["entry_ns"])
-    if start < earliest or through - start != width:
-        return None
     a, b = exact(x["entry"]), exact(x["exit"])
     if a <= 0 or b <= 0:
         raise ValueError("Nonpositive marks")
+    if start < earliest or through - start != width:
+        return None
     return b / a - 1
+
+
+def post_pair(
+    s: Scope, x: dict, benchmark: int, available: int, at: int, through: int
+) -> Pair | str:
+    """Match the same target and width, or score both probability forecasts."""
+    if s.category not in (
+        "prediction",
+        "drawdown",
+    ) or not 0 <= available <= at < through <= timestamp(s.as_of_ns):
+        raise ValueError("Unsupported prediction or unavailable target")
+    common = "origin posted_ns revised_ns "
+    if not isinstance(x, dict) or x.get("origin") not in (
+        "original",
+        "self_report",
+        "reconstruction",
+    ):
+        raise ValueError("Unknown prediction origin")
+    if not timestamp(x["posted_ns"]) <= timestamp(x["revised_ns"]) <= available:
+        raise ValueError("Not a point-in-time post")
+    group = x["origin"]
+    if s.category == "drawdown":
+        peak, spot = exact(x["peak"]), exact(x["spot"])
+        if not 0 < spot <= peak:
+            raise ValueError("Invalid historical peak")
+        loss = 1 - spot / peak
+        group = (
+            "deep" if loss >= D(".10") else "medium" if loss >= D(".05") else "shallow"
+        )
+    if s.baseline == "equal-width-v1":
+        _fields(x, common + "low high center center_ns close")
+        low, high, center, closing = (
+            exact(x[k]) for k in ("low", "high", "center", "close")
+        )
+        if (
+            not 0 < low < high
+            or min(center, closing) <= 0
+            or timestamp(x["center_ns"]) > at
+        ):
+            raise ValueError("Invalid equal-width benchmark")
+        pair = Pair(
+            low <= closing <= high, abs(closing - center) <= (high - low) / 2, group
+        )
+    elif s.baseline == "matched-probability-v1":
+        _fields(x, common + "spot peak probability reference outcome")
+        pred, ref, y = exact(x["probability"]), exact(x["reference"]), x["outcome"]
+        if max(pred, ref) > 1 or type(y) is not int or y not in (0, 1):
+            raise ValueError("Expected two probabilities for one binary event")
+        pair = Pair(
+            int(pred >= D(".5")) == y,
+            int(ref >= D(".5")) == y,
+            group,
+            brier=((pred - y) ** 2, (ref - y) ** 2),
+        )
+    else:
+        _fields(
+            x,
+            common
+            + "prediction outcome"
+            + (" spot peak" if s.category == "drawdown" else ""),
+        )
+        y = x["outcome"]
+        if type(y) is not int or y not in (-1, 0, 1):
+            raise ValueError("Unknown directional label")
+        pair = Pair(_direction(x["prediction"]) == y, benchmark == y, group)
+    if x["origin"] == "self_report":
+        return "self_report"
+    elapsed = through - at
+    width = timestamp(s.window_ns)
+    if (
+        elapsed > width
+        or max(1, timestamp(s.latency_ns)) > elapsed
+        or s.baseline == "matched-direction-v1"
+        and elapsed != width
+    ):
+        return "horizon_mismatch"
+    return pair
 
 
 def observation(p: EvidencePlan, row: dict, phase_limit: int) -> Pair | str:
@@ -197,38 +321,11 @@ def observation(p: EvidencePlan, row: dict, phase_limit: int) -> Pair | str:
     earliest = at + max(1, timestamp(s.latency_ns))
     width = timestamp(s.window_ns)
     if s.category in ("prediction", "drawdown"):
-        cols = "origin posted_ns revised_ns prediction outcome"
-        _fields(x, cols if s.category == "prediction" else cols + " spot peak")
-        if x["origin"] not in ("original", "self_report", "reconstruction"):
-            raise ValueError("Unknown prediction origin")
-        if not timestamp(x["posted_ns"]) <= timestamp(x["revised_ns"]) <= available:
-            raise ValueError("Not a point-in-time post")
-        y = x["outcome"]
-        if type(y) is not int or y not in (-1, 0, 1):
-            raise ValueError("Unknown directional label")
-        group = x["origin"]
-        if s.category == "drawdown":
-            peak, spot = exact(x["peak"]), exact(x["spot"])
-            if not 0 < spot <= peak:
-                raise ValueError("Invalid historical peak")
-            loss = 1 - spot / peak
-            group = (
-                "deep"
-                if loss >= D(".10")
-                else "medium"
-                if loss >= D(".05")
-                else "shallow"
-            )
-        prediction = _direction(x["prediction"])
-        if x["origin"] == "self_report":
-            return "self_report"
-        if through - at != width or earliest > through:
-            return "horizon_mismatch"
-        return Pair(prediction == y, benchmark == y, group)
+        return post_pair(s, x, benchmark, available, at, through)
     if s.category == "expiry":
         return _expiry(x, at, through, earliest, width, fee, benchmark)
     if s.category in ("macro", "earnings"):
-        from ..core.macro_event import check_event, visible_time
+        from ..core.macro_event import visible_time
         from .macro_events import evaluate_surprise
 
         _fields(x, "events marks")
@@ -236,7 +333,7 @@ def observation(p: EvidencePlan, row: dict, phase_limit: int) -> Pair | str:
         if not isinstance(events, list) or not isinstance(marks, list):
             raise ValueError("Expected an ordered event projection")
         for item in events:
-            check_event(item, annotated=True)
+            _event(p, item)
             if (
                 "body" in item["details"]
                 or item["source"] != s.source_id
@@ -281,11 +378,12 @@ def observation(p: EvidencePlan, row: dict, phase_limit: int) -> Pair | str:
             else columns + " session_close_ns",
         )
         signal = _direction(x["prediction"])
+        move = _prices(x, earliest, through, width)
         if s.category == "news":
-            from ..core.macro_event import check_event, visible_time
+            from ..core.macro_event import visible_time
 
             event = x["event"]
-            check_event(event, annotated=True)
+            _event(p, event)
             if (
                 event["source"] != s.source_id
                 or event["details"].get("category") != "news"
@@ -307,7 +405,7 @@ def observation(p: EvidencePlan, row: dict, phase_limit: int) -> Pair | str:
                 or local.date() != _time(session_close).date()
                 or (local.hour, local.minute) < (9, 30)
                 or through > session_close
-                or (_time(session_close).hour, _time(session_close).minute) > (16, 0)
+                or _late(session_close)
             ):
                 return "outside_session"
             group = (
@@ -317,7 +415,6 @@ def observation(p: EvidencePlan, row: dict, phase_limit: int) -> Pair | str:
                 if local.hour < 14
                 else "closing"
             )
-        move = _prices(x, earliest, through, width)
         if move is None:
             return "incomplete_window"
     net = move * signal - fee
@@ -337,6 +434,9 @@ class Window:
         self.groups: dict[str, list[int]] = {}
         self.net = D(0)
         self.returns = 0
+        self.brier = D(0)
+        self.ref_brier = D(0)
+        self.probabilities = 0
 
     def add(self, at: int, through: int, paired: Pair | str):
         if isinstance(paired, str):
@@ -357,7 +457,14 @@ class Window:
         if paired.net is not None:
             self.net += paired.net
             self.returns += 1
-        delta = int(paired.hit) - int(paired.baseline)
+        if paired.brier is not None:
+            model, reference = paired.brier
+            delta = reference - model
+            self.brier += model
+            self.ref_brier += reference
+            self.probabilities += 1
+        else:
+            delta = D(int(paired.hit) - int(paired.baseline))
         self.roll.append(delta)
         self.running += delta
         if len(self.roll) > self.lag:
@@ -372,6 +479,12 @@ class Window:
             "excluded": sum(self.exclusions.values()),
             "overlapping": self.exclusions["overlap"],
             "joint_misses": self.both,
+            "brier": str(self.brier / self.probabilities)
+            if self.probabilities
+            else None,
+            "baseline_brier": str(self.ref_brier / self.probabilities)
+            if self.probabilities
+            else None,
             "hit_rate": str(D(self.hits) / self.n) if self.n else None,
             "baseline_rate": str(D(self.ref) / self.n) if self.n else None,
             "score": str(D(self.total) / (self.lag * self.windows))

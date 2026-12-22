@@ -1,5 +1,7 @@
 # 分布式研究请求、续跑和复核
 
+日线使用原 v2 契约。新增 v3 的六种单标的模板、按时间选择宏观版本、私有授权与端到端命令见 [研究输入及回执](study-evidence.md)。统计与算法边界见 [数学索引](math-index.md)。
+
 [设计依据](adr/ADR-0198-distributed-research.md) · [优化与反例](research-search.md) · [覆盖和对账](research-coverage.md) · [Paper 复盘](paper-replay.md) · [旧控制端](colab-research.md)
 
 ## 先跑一份可复算的合成报告
@@ -31,7 +33,7 @@ Agent、浏览器和本地工具交给同一[编译器](../crates/finance-api/sr
 
 |声明|用途|
 |---|---|
-|`schema`、`research_id`、`version`、`template`|固定 `research.v2` 和 `daily-ridge-v1`，匿名研究代号与正整数版本永久绑定一个内容摘要|
+|`schema`、`research_id`、`version`、`template`|日线固定 `research.v2` 和 `daily-ridge-v1`，事件用 `research.v3` 及十一项附加字段。匿名研究代号与正整数版本永久绑定一个内容摘要|
 |`snapshot`、`seed`、`train`、`validation`、`lookbacks`、`cost_bps`|生成数据或已核实的快照计划摘要，固定种子、训练与验证会话数、递增的候选窗口和精确单边成本字符串|
 |`method`、`trials`、`batch_size`|网格、随机、Sobol 或贝叶斯，指定总候选数和每轮上限。先核对组合数、可用样本和暖机，再展开。不能只登记胜者|
 |`retries`、`budget`、`priority`、`expires_at`|总尝试额度含开发候选、一次最终计算与共享重试余量。到期为 UTC 秒。普通任务用 `bounded`，要求严格排他的 `exclusive` 在本协议下等待所有权证明|
@@ -90,7 +92,7 @@ PYTHONPATH=python python -B -m unittest discover -s tests -p 'test_paper_replay.
 cargo test --locked -p finance-api --test research_plans
 ```
 
-当前限制包括日频闭合模板、有限候选、单一真实评价账本、单目标执行诊断边界和有限的市场日历。新增统计模型、多市场日历、供应商席位调整、严格共享额度、异构设备认证和持续运行均需另行实现或验证。未授权的策略、行情、账户、真实部署与付费服务不属于演练。
+当前限制包括固定日线与单标的事件模板、有限候选、单一真实评价账本、单目标执行诊断边界和有限的市场日历。新增统计模型、多市场日历、供应商席位调整、严格共享额度和异构设备认证均需另行实现或验证。长期调度由总仓显式配置。未授权的策略、行情、账户、真实部署与付费服务不属于演练。
 
 ### 合成来源复核
 
