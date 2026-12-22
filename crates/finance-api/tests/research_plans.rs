@@ -234,9 +234,15 @@ fn only_coherent_simulation_evidence_can_accompany_synthetic_history() {
     }
 }
 
-// Reusing the same verified evidence is possible after a pause. Updating both
-// revision numbers must never carry it across a terminal cancellation.
-fn check_final_after_stop(request: &Value, mut progress: Value) {
+// A pause or zero budget can retain verified evidence. Updating both revision
+// numbers must never carry it across a terminal cancellation.
+fn check_final_after_stop(request: &Value, progress: Value) {
+    for action in ["pause", "lower_budget"] {
+        check_final_then_cancel(request, progress.clone(), action);
+    }
+}
+
+fn check_final_then_cancel(request: &Value, mut progress: Value, action: &str) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let entry = cli(root, "register", &body(request));
@@ -255,10 +261,10 @@ fn check_final_after_stop(request: &Value, mut progress: Value) {
         )
         .unwrap();
     };
-    let mut paused = control(0, "pause");
+    let mut limited = control(0, action);
     inject(1, &mut progress);
-    paused["progress"] = progress.clone();
-    assert_eq!(cli(root, "list", "")["items"][0], paused);
+    limited["progress"] = progress.clone();
+    assert_eq!(cli(root, "list", "")["items"][0], limited);
     let stopped = control(1, "cancel");
     inject(2, &mut progress);
     assert_eq!(cli(root, "list", "")["items"][0], stopped);
@@ -312,15 +318,24 @@ async fn inconsistent_progress_is_local_and_cannot_block_stop_or_hide_diagnostic
         )
     };
     check(&entry, "blocked", "budget", true);
+    check(&entry, "queued", "none", true);
+    check(&entry, "running", "lease", true);
     check(&entry, "paused", "paused", false);
     check(&entry, "cancelled", "cancelled", false);
-    let paused = call(root, "/control", action(0, "pause"), StatusCode::OK).await;
+    let limited = call(root, "/control", action(0, "lower_budget"), StatusCode::OK).await;
+    assert_eq!(limited["attempt_limit"], 0);
+    check(&limited, "queued", "none", false);
+    check(&limited, "running", "none", false);
+    check(&limited, "running", "lease", false);
+    check(&limited, "blocked", "budget", true);
+    check(&limited, "review", "unverified", true);
+    let paused = call(root, "/control", action(1, "pause"), StatusCode::OK).await;
     check(&paused, "paused", "paused", true);
     check(&paused, "expired", "expired", true);
     check(&paused, "review", "unverified", true);
     check(&paused, "review", "divergence", true);
     check(&paused, "running", "lease", false);
-    let stopped = call(root, "/control", action(1, "cancel"), StatusCode::OK).await;
+    let stopped = call(root, "/control", action(2, "cancel"), StatusCode::OK).await;
     check(&stopped, "cancelled", "cancelled", true);
     check(&stopped, "review", "conflict", true);
     check(&stopped, "blocked", "permission", true);
@@ -341,6 +356,40 @@ async fn inconsistent_progress_is_local_and_cannot_block_stop_or_hide_diagnostic
         call(root, "", None, StatusCode::OK).await,
         cli(root, "list", "")
     );
+}
+
+#[tokio::test]
+async fn invalid_utf8_in_one_projection_cannot_block_list_retry_or_cancel() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let request = body(&mock());
+    let entry = cli(root, "register", &request);
+    let other = cli(root, "register", &body(&evidence()));
+    let digest = entry["plan"]["digest"].as_str().unwrap();
+    let db = rusqlite::Connection::open(root.join("research-v2/requests.sqlite")).unwrap();
+    let pause = json!({"digest":digest,"expected_revision":0,"action":"pause","value":0});
+    let paused = cli(root, "control", &pause.to_string());
+    db.execute(
+        "INSERT INTO summaries VALUES(?1,1,CAST(X'FF' AS TEXT))",
+        [digest],
+    )
+    .unwrap();
+    let list = call(root, "", None, StatusCode::OK).await;
+    assert_eq!(list, cli(root, "list", ""));
+    let items = list["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert!(items.contains(&paused) && items.contains(&other));
+    assert_eq!(cli(root, "register", &request), paused);
+    assert_eq!(cli(root, "control", &pause.to_string()), paused);
+    let cancel = json!({"digest":digest,"expected_revision":1,"action":"cancel","value":0});
+    let result = call(root, "/control", Some(cancel.to_string()), StatusCode::OK).await;
+    assert_eq!(result["state"], "cancelled");
+    let stored: String = db
+        .query_row("SELECT hex(snapshot) FROM summaries", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(stored, "FF");
+    db.execute_batch("DROP TABLE summaries").unwrap();
+    call(root, "", None, StatusCode::SERVICE_UNAVAILABLE).await;
 }
 
 fn evidence() -> Value {

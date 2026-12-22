@@ -86,10 +86,12 @@ impl StudyEntry {
                     | ("review", "conflict" | "unverified" | "divergence")
                     | ("expired", "expired")
             ),
-            "active" => !matches!(
-                outcome,
-                ("paused" | "cancelled", _) | (_, "paused" | "cancelled")
-            ),
+            "active" => {
+                !matches!(
+                    outcome,
+                    ("paused" | "cancelled", _) | (_, "paused" | "cancelled")
+                ) && (self.attempt_limit != 0 || !matches!(p.status.as_str(), "queued" | "running"))
+            }
             _ => false,
         }
     }
@@ -315,12 +317,14 @@ fn load(db: &Connection, key: &str) -> Result<StudyEntry> {
     // A broken projection cannot block a cancellation. Never forward its bytes.
     if let Some(data) = db
         .query_row(
-            "SELECT snapshot FROM summaries WHERE digest=?1 AND revision=?2 AND length(CAST(snapshot AS BLOB))<=16384",
+            "SELECT CAST(snapshot AS BLOB) FROM summaries
+             WHERE digest=?1 AND revision=?2 AND length(CAST(snapshot AS BLOB))<=16384",
             params![key, view.revision],
-            |row| row.get::<_, String>(0),
+            |row| row.get::<_, Vec<u8>>(0),
         )
         .optional()?
-        && let Ok(p) = object::<StudyProgress>(&data)
+        && let Ok(text) = std::str::from_utf8(&data)
+        && let Ok(p) = object::<StudyProgress>(text)
         && view.accepts_progress(&p)
         && valid_summary(&p, &r)
     {

@@ -310,6 +310,55 @@ class RecoveryTest(unittest.TestCase):
         raw = db.execute("SELECT snapshot FROM summaries").fetchone()[0]
         self.assertEqual(decode(raw.encode())["accepted"], [2])
 
+    def test_invalid_summary_bytes_recover_without_losing_concurrent_changes(self):
+        path, db = self.inbox(self.r)
+        key = self.r.key
+        self.assertEqual(reporting.sync(self.ex, path), {key: "queued"})
+        with db:
+            db.execute("INSERT INTO controls VALUES(?,1,'pause',0,?)", (key, self.now))
+        self.assertEqual(reporting.sync(self.ex, path), {key: "paused"})
+        with db:
+            db.execute("UPDATE summaries SET snapshot=CAST(snapshot || X'FF' AS TEXT)")
+        other = replace(self.r, research_id="another")
+        self.inbox(other)
+        self.assertEqual(
+            reporting.sync(self.ex, path), {key: "paused", other.key: "queued"}
+        )
+
+        def corrupt(raw):
+            with db:
+                db.execute(
+                    "UPDATE summaries SET snapshot=CAST(? AS TEXT) WHERE digest=?",
+                    (raw, key),
+                )
+
+        initial = reporting.snapshot
+
+        def interleaved(*args, **kwargs):
+            first = initial(*args, **kwargs)
+            corrupt(b"\xfe")
+            return first
+
+        corrupt(b"\xff")
+        with patch.object(reporting, "snapshot", side_effect=interleaved):
+            self.assertEqual(reporting.sync(self.ex, path, only=key), {key: "conflict"})
+        self.assertEqual(
+            db.execute(
+                "SELECT hex(snapshot) FROM summaries WHERE digest=?", (key,)
+            ).fetchone(),
+            ("FE",),
+        )
+        with db:
+            db.execute("INSERT INTO controls VALUES(?,2,'cancel',0,?)", (key, self.now))
+        self.assertEqual(reporting.sync(self.ex, path, only=key), {key: "cancelled"})
+        raw = db.execute(
+            "SELECT snapshot FROM summaries WHERE digest=?", (key,)
+        ).fetchone()
+        self.assertEqual(decode(raw[0].encode())["status"], "cancelled")
+        db.execute("DROP TABLE summaries")
+        with self.assertRaises(sqlite3.OperationalError):
+            reporting.sync(self.ex, path)
+
     def test_clock_is_refreshed_before_flushing_a_late_acceptance(self):
         m = self.ex.publish(self.r)
         peer = self.peer("ran")

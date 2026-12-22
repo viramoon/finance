@@ -469,7 +469,7 @@ def weekly(
 
 
 def _confirmed_report(
-    v: View, trusted: dict | None, previous: tuple[str, int] | None
+    v: View, trusted: dict | None, previous: tuple[bytes, int] | None
 ) -> tuple[str, str, bool]:
     """Match an attestation to the complete immutable receipt set, not its name."""
     if v.final is None:
@@ -503,7 +503,7 @@ def _confirmed_report(
         and previous[1] == revision
         and v.directive.state == "active"
     ):
-        local = decode(previous[0].encode())
+        local = decode(previous[0])
         if (
             isinstance(local, dict)
             and local.get("revision") == revision
@@ -557,7 +557,7 @@ def snapshot(
     monitor: Monitor | None = None,
     week: dict | None = None,
     deferred: set[str] | None = None,
-    previous: tuple[str, int] | None = None,
+    previous: tuple[bytes, int] | None = None,
     local_only: set[str] | None = None,
 ) -> dict:
     report = ""
@@ -756,8 +756,11 @@ def sync(
             if only is not None and key != only:
                 continue
             try:
+                # Keep the exact bytes for the conditional write, even if the
+                # old projection cannot be decoded. Only proof reuse parses it.
                 previous = db.execute(
-                    "SELECT snapshot,revision FROM summaries WHERE digest=?", (key,)
+                    "SELECT CAST(snapshot AS BLOB),revision FROM summaries WHERE digest=?",
+                    (key,),
                 ).fetchone()
                 request = load_request(body.encode(), key)
                 changes = [
@@ -831,7 +834,8 @@ def sync(
                         """INSERT INTO summaries(digest,revision,snapshot)
                         SELECT ?,?,? WHERE (SELECT count(*) FROM controls WHERE digest=?)=?
                         ON CONFLICT(digest) DO UPDATE SET revision=excluded.revision,snapshot=excluded.snapshot
-                        WHERE excluded.revision>=summaries.revision AND summaries.snapshot IS ?""",
+                        WHERE excluded.revision>=summaries.revision
+                          AND CAST(summaries.snapshot AS BLOB) IS ?""",
                         (
                             key,
                             len(changes),
