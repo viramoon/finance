@@ -329,6 +329,10 @@ fn event_completion_requires_a_surviving_observation_even_when_no_window_fits() 
     assert_eq!(read(&summary)["progress"], summary);
     for (key, value) in [
         ("hit_rate", Value::Null),
+        ("hit_rate", json!("0.5")),
+        ("baseline_rate", json!("0.5")),
+        ("joint_misses", json!(1)),
+        ("hit_rate", json!("1E-99999")),
         ("baseline_rate", Value::Null),
         ("mean_net_return", Value::Null),
         ("score", json!("1")),
@@ -338,6 +342,27 @@ fn event_completion_requires_a_surviving_observation_even_when_no_window_fits() 
         invalid["event_finding"][key] = value;
         assert_eq!(read(&invalid), entry);
     }
+    let mut thirds = summary.clone();
+    let paired = &mut thirds["event_finding"];
+    paired["evaluated"] = json!(3);
+    paired["hit_rate"] = json!("0.3333333333333333333333333333333333");
+    paired["baseline_rate"] = json!("0.6666666666666666666666666666666667");
+    paired["score"] = json!("-0.5");
+    assert_eq!(read(&thirds)["progress"], thirds);
+    thirds["event_finding"]["joint_misses"] = json!(1);
+    assert_eq!(read(&thirds)["progress"], thirds);
+    thirds["event_finding"]["joint_misses"] = json!(2);
+    assert_eq!(read(&thirds), entry);
+    thirds["event_finding"]["baseline_rate"] = json!("0");
+    thirds["event_finding"]["score"] = json!("0.5");
+    assert_eq!(read(&thirds)["progress"], thirds);
+    thirds["event_finding"]["joint_misses"] = json!(1);
+    assert_eq!(read(&thirds), entry);
+    thirds["event_finding"]["joint_misses"] = json!(2);
+    thirds["event_finding"]["hit_rate"] = json!("0.3333333333333333333333333333333334");
+    assert_eq!(read(&thirds), entry);
+
+    let real = summary.clone();
     let finding = &mut summary["event_finding"];
     finding["evaluated"] = json!(0);
     finding["excluded"] = json!(8);
@@ -349,6 +374,50 @@ fn event_completion_requires_a_surviving_observation_even_when_no_window_fits() 
     summary["event_gaps"] = json!({"phase":"holdout","evaluated":0,"excluded":8,
         "exclusions":{"missing_partition":8}});
     assert_eq!(read(&summary), entry);
+
+    // Real reports can refute a hypothesis, never approve it.
+    let mut request = evidence();
+    request["snapshot"] = json!("6".repeat(64));
+    request["research_id"] = json!("private-example");
+    let other = cli(root, "register", &body(&request));
+    let key = other["plan"]["digest"].as_str().unwrap();
+    let mut recorded = real;
+    recorded["permission"] = json!("report_approved");
+    for (n, hits, baseline, misses, score, net, rejected) in [
+        (1, "1", "0", 0, Value::Null, "1E-33", false),
+        (1, "0", "0", 1, Value::Null, "-0.001", true),
+        (1, "0", "0", 1, Value::Null, "-0E-20", true),
+        (2, "1", "1", 0, json!("0"), "0.01", true),
+        (2, "0.5", "1", 0, json!("-0.5"), "0.01", true),
+        (2, "1", "0", 0, json!("1"), "0.01", false),
+    ] {
+        recorded["event_finding"]["evaluated"] = json!(n);
+        recorded["event_finding"]["hit_rate"] = json!(hits);
+        recorded["event_finding"]["baseline_rate"] = json!(baseline);
+        recorded["event_finding"]["joint_misses"] = json!(misses);
+        recorded["event_finding"]["mean_net_return"] = json!(net);
+        recorded["event_finding"]["score"] = score;
+        for verdict in ["rejected", "inconclusive"] {
+            recorded["verdict"] = json!(verdict);
+            db.execute(
+                "INSERT OR REPLACE INTO summaries VALUES(?1,0,?2)",
+                [key, &recorded.to_string()],
+            )
+            .unwrap();
+            let items = cli(root, "list", "");
+            let current = items["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["plan"]["digest"] == key)
+                .unwrap();
+            if (verdict == "rejected") == rejected {
+                assert_eq!(current["progress"], recorded);
+            } else {
+                assert_eq!(current, &other);
+            }
+        }
+    }
 }
 
 #[tokio::test]

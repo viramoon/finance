@@ -390,6 +390,12 @@
       "generator": "scripts/export-study-review-sources.sh",
       "seed": "fixed",
       "source": "固定种子的目标函数和候选整数，用于比较搜索顺序与同预算结果。用 sh scripts/export-study-review-sources.sh 导出并核对摘要。"
+    },
+    "crates/finance-api/tests/research_plans.rs": {
+      "sha256": "cafeb4b8177c10c1d3dfff5d89685fddfacdcff6aaac08d2b25f582f69396092",
+      "generator": "scripts/export-study-review-sources.sh",
+      "seed": "fixed",
+      "source": "用固定二元命中数和收益符号在临时收件箱合成事件摘要，核对三分之一的舍入、共同失效与反证结论。连续参数触发表格检查。用 sh scripts/export-study-review-sources.sh 导出源码，运行 cargo test --locked --offline -p finance-api --test research_plans 复验。"
     }
   }
 }

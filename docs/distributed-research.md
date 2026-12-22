@@ -98,7 +98,7 @@ cargo test --locked -p finance-api --test research_plans
 
 ### 合成来源复核
 
-`sh scripts/export-study-review-sources.sh` 从当前提交导出被表格检测命中的固定合成参数和测试源码。将标准输出保存在仓库外的临时目录，按 [来源清单](../.data-guard/sources.json) 核对五份源码原始字节的 SHA-256，再运行上述隔离测试。没有使用实收行情、账户或运行配置。
+`sh scripts/export-study-review-sources.sh` 从当前提交导出被表格检测命中的固定合成参数和测试源码。将标准输出保存在仓库外的临时目录，按 [来源清单](../.data-guard/sources.json) 核对六份源码原始字节的 SHA-256，再运行上述隔离测试。没有使用实收行情、账户或运行配置。
 
 ## 角色限定与独立回写
 

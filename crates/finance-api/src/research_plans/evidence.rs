@@ -1,6 +1,12 @@
 //! A closed extension to the existing inbox. No paths or free-form metadata.
 //! Unknown and duplicate keys are rejected by the typed deserializer first.
-use super::{Request, StudyProgress, hash_ok, registry::bounds};
+use super::{
+    Request, StudyProgress, hash_ok,
+    registry::{bounds, metric},
+};
+use crate::indicators::math::rounded_quotient;
+use num_bigint_dig::BigInt;
+use num_traits::{Pow, ToPrimitive};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -108,7 +114,59 @@ pub struct EventFinding {
     pub checkpoint: Option<String>,
     pub exclusions: std::collections::BTreeMap<String, u32>,
 }
+
+/// Invert Window.result at its original precision. With at most a million
+/// observations the rounded rate identifies at most one integer count.
+fn hit_count(text: &str, n: u32) -> Option<u32> {
+    let rate = metric(text)?;
+    if !(1..=1_000_000).contains(&n) || rate.negative || !rate.within_unit() {
+        return None;
+    }
+    if rate.digits.is_empty() {
+        return Some(0);
+    }
+    // The smallest nonzero rate is 1E-6. Check the exponent before pow.
+    if rate.width < -5 || rate.digits.len() > 34 {
+        return None;
+    }
+    let scale = BigInt::from(10_u8).pow((34 - rate.width) as u32);
+    let value = rate.digits.parse::<BigInt>().ok()? * 10_u128.pow(34 - rate.digits.len() as u32);
+    let total = BigInt::from(n);
+    let hits = rounded_quotient(&(&value * &total), &scale);
+    // Do not just round fractional hit counts to the closest plausible one.
+    if rounded_quotient(&(&hits * &scale), &total) != value {
+        return None;
+    }
+    hits.to_u32()
+}
+
 impl EventFinding {
+    fn pairs_match(&self) -> bool {
+        let hits = |value: &Option<String>| hit_count(value.as_deref()?, self.evaluated);
+        let (Some(a), Some(b)) = (hits(&self.hit_rate), hits(&self.baseline_rate)) else {
+            return false;
+        };
+        let least = self.evaluated.saturating_sub(a + b);
+        let most = self.evaluated - a.max(b);
+        (least..=most).contains(&self.joint_misses)
+    }
+
+    fn verdict_matches(&self, p: &StudyProgress, r: &Request) -> bool {
+        let mut rejected = false;
+        for (text, bounded) in [(&self.score, true), (&self.mean_net_return, false)] {
+            if let Some(text) = text {
+                let Some(number) = metric(text) else {
+                    return false;
+                };
+                if bounded && !number.within_unit() {
+                    return false;
+                }
+                rejected |= number.negative || number.digits.is_empty();
+            }
+        }
+        r.snapshot == "synthetic" || (p.verdict == "rejected") == rejected
+    }
+
     pub(super) fn valid(&self, p: &StudyProgress, r: &Request) -> bool {
         let unit = |x: &str| bounds(x).is_some_and(|(negative, one)| !negative && one);
         p.accepted.contains(&self.chosen_lag)
@@ -119,16 +177,13 @@ impl EventFinding {
             // A fully excluded holdout is blocked/no_score with EventGaps.
             && self.evaluated > 0
             && u64::from(self.evaluated) + u64::from(self.excluded) <= 1_000_000
-            && self.joint_misses <= self.evaluated
+            && self.pairs_match()
             && self.overlapping <= self.excluded
             && self.checkpoint.is_some()
                 == matches!(r.category.as_deref(), Some("macro" | "earnings" | "news"))
             && self.checkpoint.as_deref().is_none_or(hash_ok)
             && valid_exclusions(&self.exclusions, self.excluded)
             && self.exclusions.get("overlap").copied().unwrap_or(0) == self.overlapping
-            && [&self.hit_rate, &self.baseline_rate]
-                .iter()
-                .all(|s| s.as_deref().is_some_and(unit))
             && [&self.brier, &self.baseline_brier].iter().all(|s| {
                 s.is_some() == (r.baseline.as_deref() == Some("matched-probability-v1"))
                     && s.as_deref().is_none_or(unit)
@@ -136,14 +191,7 @@ impl EventFinding {
             && self.mean_net_return.is_none()
                 == matches!(r.category.as_deref(), Some("prediction" | "drawdown"))
             && self.score.is_some() == (self.evaluated >= self.chosen_lag)
-            && self
-                .score
-                .as_deref()
-                .is_none_or(|s| bounds(s).is_some_and(|(_, unit)| unit))
-            && self
-                .mean_net_return
-                .as_deref()
-                .is_none_or(|s| bounds(s).is_some())
+            && self.verdict_matches(p,r)
             && self.development_sha256 != self.holdout_sha256
             && [
                 &self.source_sha256,
