@@ -26,10 +26,26 @@ def _pending(reason: str) -> dict:
 
 def earnings_identity(event: dict) -> bool:
     details = event["details"]
+    # Split snake_case, punctuated codes and common filing tag spellings.
+    # A macro series such as rate_steps is not an EPS measurement.
+    separated = re.sub(
+        r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", "_", event["measure"]
+    )
+    terms = re.findall(r"[a-z0-9]+", separated.lower())
     return (
         details.get("category") == "earnings"
-        or "eps" in event["measure"].lower()
-        or "earnings_per_share" in event["measure"].lower()
+        or any(
+            re.fullmatch(
+                r"(?:eps|earningspershare)(?:basic|diluted|adjusted|ttm|gaap|q[1-4])?"
+                r"|(?:adjusted|gaap|nongaap|basic|diluted|reported)eps",
+                term,
+            )
+            for term in terms
+        )
+        or any(
+            terms[i : i + 3] == ["earnings", "per", "share"]
+            for i in range(len(terms) - 2)
+        )
         or bool(
             {"issuer", "issuer_id", "cik", "eps_basis", "split_basis", "fiscal_period"}
             & details.keys()

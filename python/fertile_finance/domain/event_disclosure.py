@@ -34,7 +34,10 @@ def check_projected(event: dict):
     check_digest(event["checkpoint"])
     for field in ("series", "measure", "period", "release_id"):
         _identifier(event[field])
-    if event["unit"] not in ("basis points", "percentage points", "USD/share"):
+    if event["unit"] != "USD/share" and event["unit"].lower() not in (
+        "basis points",
+        "percentage points",
+    ):
         _identifier(event["unit"])
     if not re.fullmatch(
         r"[A-Za-z0-9][A-Za-z0-9_.-]{0,159}", event["source_version"]

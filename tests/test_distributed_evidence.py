@@ -531,6 +531,66 @@ class EvidenceTest(unittest.TestCase):
         self.assertFalse((self.dev.root / ("part-" + p.holdout + ".bin")).exists())
         self.assertTrue((self.vault.root / ("part-" + p.holdout + ".bin")).exists())
 
+    def test_indicator_tokens_distinguish_policy_steps_from_earnings_per_share(self):
+        from fertile_finance.core.macro_event import row_digest
+        from fertile_finance.domain.macro_events import earnings_identity
+
+        request = sample_request("decision-window-v1", EXPIRY)
+        for metric, unit in (
+            ("rate_steps", "Basis Points"),
+            ("rate_steps_upper", "Percentage Points"),
+            ("policy_steps", "BASIS POINTS"),
+        ):
+
+            def rename(rows):
+                for row in rows:
+                    for event in row["observation"]["events"]:
+                        event.update(measure=metric, unit=unit)
+                        event["details"]["category"] = "macro"
+                        event["row_sha256"] = row_digest(event)
+
+            with self.subTest(metric=metric, unit=unit):
+                bound = self.projection(request, mutate=rename)
+                p = EvidencePlan.load(
+                    self.dev.require(f"plan-{bound.snapshot}.json"), bound.snapshot
+                )
+                manifest = self.dev.require(f"part-{p.study}.bin")
+                day, row = next(read_rows(p, manifest, self.dev.require, final=False))
+                self.assertEqual(day, "2023-01-03")
+                self.assertIsInstance(observation(p, row, int(request.as_of_ns)), Pair)
+                before, current = row["observation"]["events"]
+                self.assertEqual(current["unit"], unit)
+                before["unit"] = unit.lower()
+                before["row_sha256"] = row_digest(before)
+                self.assertEqual(
+                    observation(p, row, int(request.as_of_ns)), "insufficient_evidence"
+                )
+
+        def free_text(rows):
+            event = rows[0]["observation"]["events"][0]
+            event.update(unit="basis points updated")
+            event["row_sha256"] = row_digest(event)
+
+        with self.assertRaisesRegex(ValueError, "bounded code"):
+            self.projection(request, mutate=free_text)
+        for metric in (
+            "EPS",
+            "diluted_eps",
+            "EPSBasic",
+            "reportedEPS",
+            "EarningsPerShareDiluted",
+            "EARNINGSPERSHAREDILUTED",
+            "NonGAAPEPS",
+            "EPSQ2",
+            "EPSTTM",
+            "earnings_per_share",
+            "diluted_earnings_per_share",
+        ):
+            self.assertTrue(earnings_identity({"measure": metric, "details": {}}))
+        self.assertTrue(
+            earnings_identity({"measure": "other", "details": {"issuer": "sample"}})
+        )
+
     def test_decision_pairs_at_publication_and_delivery_boundaries(self):
         from fertile_finance.core.macro_event import row_digest
         from fertile_finance.domain.decision_window import (
