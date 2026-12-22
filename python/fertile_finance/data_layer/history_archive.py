@@ -31,7 +31,7 @@ from .history_partitions import (
     sessions,
 )
 from .history_storage import (
-    Mounted,
+    bind_volume,
     Replica,
     digest,
     directory,
@@ -186,7 +186,7 @@ class History:
         with self._index() as db:
             db.execute("""CREATE TABLE IF NOT EXISTS volumes(
                 path TEXT PRIMARY KEY, device TEXT NOT NULL, inode TEXT NOT NULL)""")
-            self.volumes = tuple(self._bind_volume(db, volume) for volume in volumes)
+            self.volumes = tuple(bind_volume(db, volume) for volume in volumes)
             db.execute("""CREATE TABLE IF NOT EXISTS cache(
                 key TEXT PRIMARY KEY, series TEXT NOT NULL, instrument TEXT NOT NULL,
                 day TEXT NOT NULL, receipt BLOB NOT NULL, size INTEGER NOT NULL,
@@ -205,21 +205,6 @@ class History:
                        BEGIN UPDATE usage SET bytes=bytes+NEW.size-OLD.size; END""")
             db.execute("""CREATE TRIGGER IF NOT EXISTS removed AFTER DELETE ON cache
                        BEGIN UPDATE usage SET n=n-1, bytes=bytes-OLD.size; END""")
-
-    @staticmethod
-    def _bind_volume(db, volume: Replica) -> Replica:
-        if not isinstance(volume, Mounted) or volume.identity is None:
-            return volume
-        # Pin the first approved mount across follow batches and restarts.
-        key = hashlib.sha256(os.fsencode(volume.root)).hexdigest()
-        db.execute(
-            "INSERT OR IGNORE INTO volumes VALUES(?,?,?)",
-            (key, *map(str, volume.identity)),
-        )
-        dev, inode = db.execute(
-            "SELECT device,inode FROM volumes WHERE path=?", (key,)
-        ).fetchone()
-        return Mounted(volume.root, (int(dev), int(inode)))
 
     @contextmanager
     def _index(self):
