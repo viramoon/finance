@@ -15,6 +15,16 @@ from fertile_finance.core.research_plan import encode
 from fertile_finance.core.study_request import example
 from fertile_finance.runtime.research.distributed import launch, parser
 from fertile_finance.runtime.research.exchange import Exchange
+from fertile_finance.runtime.research.events import View
+from fertile_finance.runtime.research.node import Node, YieldWork
+from fertile_finance.runtime.research.resources import (
+    Gate,
+    Monitor,
+    fixture_policy,
+    fixture_sample,
+    record,
+)
+from fertile_finance.runtime.research import sensors
 from fertile_finance.runtime.research.storage import Local
 
 
@@ -65,6 +75,110 @@ class RoleTest(unittest.TestCase):
                 ]
             )
         )
+
+    def test_original_business_deadline_stops_before_claim_even_during_transport(self):
+        state = Local(self.root / "strict-worker")
+        ex = Exchange.connect(state, None, self.share)
+        now = int(time.time())
+        sample = replace(fixture_sample(now), valid_until=now + 2)
+        state.put("sample", encode(asdict(sample)))
+        state.put("policy", encode(asdict(fixture_policy())))
+        monitor = Monitor(
+            state, state.root / "policy", state.root / "sample", isolated=False
+        )
+        release = ex.manifests()[self.r.key]
+        view = View.read(ex, release, now)
+        node = Node(ex, monitor, only=self.r.key, phase="candidate")
+        self.addCleanup(node.close)
+        directive, load = ex.directive, node.ledger.load
+        received = False
+
+        def loaded(*args, **kwargs):
+            nonlocal received
+            data = load(*args, **kwargs)
+            received = True
+            return data
+
+        def delayed(*args, **kwargs):
+            control = directive(*args, **kwargs)
+            if received:
+                clock.return_value = now + 2
+            return control
+
+        with (
+            patch.object(time, "time", return_value=now) as clock,
+            patch.object(ex, "directive", delayed),
+            patch.object(node.ledger, "load", loaded),
+            self.assertRaises(YieldWork),
+        ):
+            node.claim(view, view.free[0], "cpu")
+        self.assertTrue(received)
+        self.assertFalse(View.read(ex, release, now + 2).attempts)
+
+    def test_short_signal_expiry_streak_and_legacy_input(self):
+        now = int(time.time())
+        before = fixture_sample(now - 4)
+        for invalid in (False, 0, -1, "1", 2**40 + 1):
+            with self.assertRaises(ValueError):
+                replace(before, valid_until=invalid)
+        policy = replace(fixture_policy(), healthy_samples=2)
+        sample = replace(before, valid_until=now - 2)
+        gate = Gate(policy)
+        self.assertEqual(gate.observe(sample, now - 3).action, "wait")
+        self.assertEqual(gate.observe(sample, now - 2).reason, "stale")
+        for delay, expected in [(0, "accept"), (1, "wait")]:
+            state = Local(self.root / f"health-{delay}")
+            record(state, sample)
+            current = replace(sample, observed=now - 2 + delay, valid_until=now + 3)
+            record(state, current)
+            state.put("sample", encode(asdict(current)))
+            state.put("policy", encode(asdict(policy)))
+            with patch.object(time, "time", return_value=now) as clock:
+                monitor = Monitor(
+                    state, state.root / "policy", state.root / "sample", isolated=False
+                )
+                self.assertEqual(monitor.check().action, expected)
+                clock.return_value = now + 3
+                self.assertEqual(monitor.check().reason, "stale")
+        self.assertEqual(Gate(fixture_policy()).observe(before, now).action, "accept")
+
+    def test_measure_cannot_extend_a_short_business_deadline(self):
+        state = Local(self.root / "meter")
+        now = int(time.time())
+        sample = replace(fixture_sample(now), valid_until=now + 1)
+        supplied = asdict(sample)
+        for key in (
+            "cpu_bps",
+            "core_bps",
+            "iowait_bps",
+            "network_in",
+            "network_out",
+            "memory",
+            "swap",
+            "disk",
+        ):
+            del supplied[key]
+        state.put("signal", encode(supplied))
+        state.put("policy", encode(asdict(fixture_policy())))
+        with (
+            patch.object(
+                sensors,
+                "pressure",
+                return_value={"cpu_bps": 0, "core_bps": 0, "iowait_bps": 0},
+            ),
+            patch.object(sensors, "counters", return_value={"memory": 2, "swap": 0}),
+            patch.object(time, "sleep"),
+            patch.object(time, "time", return_value=now) as clock,
+        ):
+            args = (state.root, state.root / "signal", state.root / "policy")
+            sensors.measure(*args)
+            prior = state.require("sample.json")
+            self.assertEqual(json.loads(prior)["valid_until"], now + 1)
+            for moments in ([now + 1], [now, now + 1]):
+                clock.side_effect = moments
+                with self.assertRaises(PermissionError):
+                    sensors.measure(*args)
+                self.assertEqual(state.require("sample.json"), prior)
 
     def work(self, who, phase):
         return self.invoke(

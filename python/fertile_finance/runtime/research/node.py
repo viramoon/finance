@@ -373,8 +373,8 @@ class Node:
         if isinstance(m.plan, EvidencePlan) and job.phase == "candidate":
             self.ledger.stage_room(m.plan, study, self.monitor.policy, final=False)
         if (
-            self.monitor.check(device == "gpu").action != "accept"
-            or self.ex.directive(r) != new.directive
+            self.ex.directive(r) != new.directive
+            or self.monitor.check(device == "gpu").action != "accept"
         ):
             raise YieldWork("Admission changed during input transfer")
         lease = min(self.monitor.policy.attempt_seconds, m.plan.attempt_seconds)
@@ -518,6 +518,8 @@ class Node:
                     return
                 if d.state != "active" or d.revision != event.revision:
                     raise YieldWork("Directive changed")
+                # The preceding remote lookup may outlive the business signal.
+                check(local_only=True)
                 last_health = time.monotonic()
             if renew:
                 step("renewed")
@@ -612,6 +614,7 @@ class Node:
             check(force=True)
             if encode(result_for(self.ex, m, job, receipt)) != encode(cpu):
                 raise Conflict("Result readback failed")
+            check(local_only=True)
             step("completed", result=receipt, cached=cached)
             check(force=True)
             step("accepted", result=receipt, cached=cached)

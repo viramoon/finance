@@ -215,8 +215,9 @@ def launch(a: argparse.Namespace) -> dict:
                 (p.require_mount and not a.root.is_mount())
                 or not s.mounted
                 or s.disk < p.min_disk
+                or (s.valid_until is not None and time.time() >= s.valid_until)
             ):
-                raise PermissionError("Disk unavailable")
+                raise PermissionError("Disk or health sample unavailable")
     with Local(a.root).locked():
         state = Local(a.root)
         ex = None
