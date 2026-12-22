@@ -2,7 +2,6 @@
 
 import argparse
 from configparser import ConfigParser, Error as ConfigError
-import ctypes
 import fcntl
 from hashlib import sha256
 import json
@@ -16,6 +15,7 @@ import sys
 from tempfile import NamedTemporaryFile
 import time
 
+from ..core.atomic_file import rename_new
 from ..domain.minute_strategy import MinutePlan
 from ..domain.strategy_evaluation import _unique_object
 
@@ -69,24 +69,10 @@ def _read(path, limit=SIZE):
 
 
 def _publish(tmp, path):
-    # Linux renameat2 publishes without overwrite in a single operation.
-    # A killed writer can leave a hidden staging file but never an object
-    # with a second link that all other readers must reject.
-    rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
-    if rename is None:
-        raise LibraryError("strategy_atomic_move_unavailable")
-    rename.argtypes = [
-        ctypes.c_int,
-        ctypes.c_char_p,
-        ctypes.c_int,
-        ctypes.c_char_p,
-        ctypes.c_uint,
-    ]
-    rename.restype = ctypes.c_int
-    cwd, noreplace = -100, 1
-    if rename(cwd, os.fsencode(tmp), cwd, os.fsencode(path), noreplace) != 0:
-        code = ctypes.get_errno()
-        raise OSError(code, os.strerror(code))
+    try:
+        rename_new(tmp, path)
+    except NotImplementedError:
+        raise LibraryError("strategy_atomic_move_unavailable") from None
 
 
 def _write(path, raw, *, replace=False):

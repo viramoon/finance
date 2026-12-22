@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
+exec "${FINANCE_PYTHON:-python3}" -I -B -c '
+import sys
+sys.path.insert(0, sys.argv.pop(1))
+from fertile_finance.runtime.macro import main
+raise SystemExit(main())
+' "$repo/python" "$@"
