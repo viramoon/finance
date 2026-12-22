@@ -1,6 +1,7 @@
 """Audit, stage, publish and query licensed macro.v1 event history offline."""
 
 import argparse
+from collections.abc import Callable
 from contextlib import contextmanager
 import csv
 import json
@@ -8,9 +9,9 @@ import os
 from pathlib import Path
 import sqlite3
 import sys
-from tempfile import NamedTemporaryFile
 from zipfile import BadZipFile
 
+from ..core.atomic_file import create_new
 from ..core.research_plan import digest, encode
 from ..data_layer.history_storage import external, flush, private
 from ..data_layer.macro_archive import MacroArchive
@@ -25,20 +26,30 @@ class _Parser(argparse.ArgumentParser):
 
 
 @contextmanager
-def output(path: Path):
+def output(path: Path, *, authorize: Callable[[], object] | None = None):
     external(path)
     info = path.parent.lstat()
     if info.st_mode & 0o077 or info.st_uid != os.getuid() or path.exists():
         raise ValueError("expected a new private output")
-    with NamedTemporaryFile(dir=path.parent) as stream:
+
+    def confirm():
+        external(path)
+        final = path.parent.lstat()
+        if (
+            not os.path.samestat(info, final)
+            or final.st_mode & 0o077
+            or final.st_uid != os.getuid()
+        ):
+            raise ValueError("private output directory changed")
+        if authorize is not None:
+            authorize()
+
+    with create_new(path, authorize=confirm) as stream:
         yield stream
-        stream.flush()
-        os.fsync(stream.fileno())
-        os.link(stream.name, path)
     flush(path.parent)
 
 
-def run(args) -> dict:
+def run(args, archive: MacroArchive | None = None) -> dict:
     if args.config is None:
         if args.command != "audit-seed" or args.data_root is not None:
             raise ValueError("only standalone audits may omit the configuration")
@@ -47,7 +58,8 @@ def run(args) -> dict:
         )
     if args.series is None:
         raise ValueError("configured commands require a series")
-    archive = MacroArchive(args.config, args.data_root)
+    if archive is None:
+        archive = MacroArchive(args.config, args.data_root)
     if args.command == "audit-seed":
         return archive.audit(
             args.series, args.archive, archive_sha256=args.archive_sha256
@@ -72,7 +84,9 @@ def run(args) -> dict:
     }
     if args.command == "read":
         count = 0
-        with output(args.output) as target:
+        with output(
+            args.output, authorize=lambda: archive.source(args.series)
+        ) as target:
             for row in archive.read(
                 args.series, **query, latest=args.latest, release_id=args.release_id
             ):
@@ -172,12 +186,18 @@ def parser():
 def main() -> int:
     args = parser().parse_args()
     try:
+        archive = MacroArchive(args.config, args.data_root) if args.config else None
         if args.output and args.command != "read":
-            with output(args.output) as stream:
-                result = run(args)
+            # Hold one configuration version from open through the final sync.
+            def confirm():
+                if archive is not None:
+                    archive.source(args.series)
+
+            with output(args.output, authorize=confirm) as stream:
+                result = run(args, archive)
                 stream.write(encode(result) + b"\n")
         else:
-            result = run(args)
+            result = run(args, archive)
     except SeedError as exc:
         print(
             f"finance-macro: {exc.stage} member={exc.member} line={exc.line}",
@@ -212,6 +232,7 @@ def main() -> int:
             "transport_rows",
             "eligible",
             "quarantined",
+            "quarantine_added",
             "replicas",
             "changed",
             "repaired",

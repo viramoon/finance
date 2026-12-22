@@ -24,7 +24,7 @@ scripts/finance-macro audit-seed --archive "$ZIP" --output "$PRIVATE/audit.json"
 
 `rows` 为核账原行数，`eligible` 为通过语义核对的行数，尚未去重。每个流的 `skipped` 是上游报告的排除项。归档端另计 `quarantined`，两种排除互不替代。日期、时区、字段类型、证据或流摘要不符直接拒绝。终端只给固定错误类别和可确定的成员、行号。压缩流损坏导致无法识别具体行时，位置指向解压失败时正在读取的行。
 
-申报需有非空的表单、标签和分类，CIK 为至多十位且非全零的数字，`filed, period_start, period_end` 为有效日历日且期间不倒置。申报日期可与接收日不同。若历史期间终点晚于申报日期或 UTC 接收日，只保留原始证据并隔离该行。含隔离行的核账状态为 `checked_with_quarantine`，流内 `errors` 记录隔离总数，`future_fiscal_period_lines` 保留最先遇到的 4,096 个行号，行号从 1 开始，`locations_truncated` 标出截断。全量原行仍须逐字节、种类、计数、证据与时间范围通过传输验证。某一来源的整条流均被隔离时不可暂存。核账结果不能直接用作研究结论。
+申报需有非空的表单、标签和分类，CIK 为至多十位且非全零的数字，`filed, period_start, period_end` 为有效日历日且期间不倒置。申报日期可与接收日不同。若历史期间终点晚于申报日期或 UTC 接收日，只保留原始证据并隔离该行。含隔离行的核账状态为 `checked_with_quarantine`，流内 `errors` 记录隔离总数，`future_fiscal_period_lines` 保留最先遇到的 4,096 个行号，行号从 1 开始，`locations_truncated` 标出截断。全量原行仍须逐字节、种类、计数、证据与时间范围通过传输验证。某一来源的整条流均被隔离时不可暂存。混合流只要包含首次出现的隔离证据，即使合格事件均已收录，也要保留该版全流。核账结果不能直接用作研究结论。
 
 ## 私有许可和发布
 
@@ -47,7 +47,7 @@ scripts/finance-macro audit-seed --archive "$ZIP" --output "$PRIVATE/audit.json"
 }
 ~~~
 
-`--data-root` 如给出，必须与配置中 `cache` 的绝对路径完全匹配。`--series` 或 `--source` 选择获准的别名或来源。传入新的来源版本须更新 `version`，批次中保留当时的版本、许可和来源版次。不同许可证分属独立历史。任何授权被撤回，立即停止相关任务，撤回配置并按协议处置所有副本。程序拒绝继续使用失效或运行中变化的授权，不会自动删除已存档历史。
+`--data-root` 如给出，必须与配置中 `cache` 的绝对路径完全匹配。`--series` 或 `--source` 选择获准的别名或来源。传入新的来源版本须更新 `version`，批次中保留当时的版本、许可和来源版次。不同许可证分属独立历史。任何授权被撤回，立即停止相关任务，撤回配置并按协议处置所有副本。程序拒绝继续使用失效或运行中变化的授权，不会自动删除已存档历史。查询每次返回行、读到流末尾时都复核同一版许可，空结果也要复核。受许可的 CLI 输出在文件数据写入并同步后、向目标路径发布前，再次核对私有目录身份、配置版本和有效期。校验失败不生成目标文件。
 
 ~~~sh
 scripts/finance-macro --config "$CFG" --series demo audit-seed --archive "$ZIP" --output "$PRIVATE/source.json"
@@ -56,7 +56,7 @@ scripts/finance-macro --config "$CFG" --series demo publish --output "$PRIVATE/p
 scripts/finance-macro --config "$CFG" --series demo verify --output "$PRIVATE/verified.json"
 ~~~
 
-`import-seed` 仅在本机校验并暂存选定流。相同复合键、相同规范行保持首次收录时间。仅 ZIP 重新打包允许续传。歧义版本、未知字段、JSON 重复键、未获准消息正文或格式损坏拒绝整批，先核查再另行提交。选中流的全量原行字节保存在 [Parquet 分区](../python/fertile_finance/data_layer/macro_partitions.py)的 `frame` 列，`available_ns` 为 int64，`row_sha256` 为原始 13 字段的规范 JSON 摘要。布尔列 `quarantined` 逐行标明隔离。索引、查询和计算只含未隔离的去重事件。`import-seed` 和首次 `publish` 按本批、`verify` 和 `restore` 按已核历史返回 `transport_rows, eligible, quarantined` 以及实际新增的去重行数 `rows`。每片至多 16,384 行、原行共 8 MiB、成品 16 MiB。单个暂存或重建目录受 `max_bytes` 限制，包括索引、分区和认证清单，磁盘达到 95% 暂停。为旧索引、新索引、故障重建时的第二个暂存目录和文件系统开销预留额外空间。
+`import-seed` 仅在本机校验并暂存选定流。相同复合键、相同规范行保持首次收录时间。仅 ZIP 重新打包允许续传。歧义版本、未知字段、JSON 重复键、未获准消息正文或格式损坏拒绝整批，先核查再另行提交。选中流的全量原行字节保存在 [Parquet 分区](../python/fertile_finance/data_layer/macro_partitions.py)的 `frame` 列，`available_ns` 为 int64，`row_sha256` 为原始 13 字段的规范 JSON 摘要。布尔列 `quarantined` 逐行标明隔离。研究索引、查询和计算只含未隔离的去重事件。独立的去重表 `quarantine_receipts` 只存隔离行的规范摘要，按认证分区中的原行重建。`import-seed` 和首次 `publish` 按本批、`verify` 和 `restore` 按已核历史返回 `transport_rows, eligible, quarantined` 以及实际新增的可研究行数 `rows` 和新隔离证据数 `quarantine_added`。`rows=0, quarantine_added>0` 也会生成新检查点，重复导入不会改变既有事件的收录时间和版本。每片至多 16,384 行、原行共 8 MiB、成品 16 MiB。单个暂存或重建目录受 `max_bytes` 限制，包括索引、分区和认证清单，磁盘达到 95% 暂停。为旧索引、新索引、故障重建时的第二个暂存目录和文件系统开销预留额外空间。
 
 [MacroArchive](../python/fertile_finance/data_layer/macro_archive.py) 每个来源和许可在 `cache/macro-v1/<identity>/` 维护当前认证指针、清单、暂存和查询索引。在任何远端写入前，`publish` 验证暂存对象、本机索引、完整前驱链的权限和两端全部清单、回执及分区。对两个副本分别写入并读回新分区、带前驱和收录时刻的认证清单及顺序回执。提交前再次核验完整链和两端内容，然后原子切换本机指针。读回成本随历史字节数增长。保留 `published.json` 中的 `checkpoint`，用独立可信渠道交给复核端。旧检查点可查询，不能用旧检查点降级当前历史。仅具有私有密钥和许可的归档端执行该流程。远端没有全局锁，不支持多机并发发布。
 
@@ -117,7 +117,9 @@ scripts/finance-macro --config "$CFG" --series demo evaluate --checkpoint "$CHEC
 
 1. CLI 成功退出 0，校验或许可失败退出 1，参数错误或尚待数据退出 2。终端不回显来源、原行、输出路径、摘要或凭据。指定 `--output` 只接受新文件。先核对参数和私有配置，坏包按成员序号和行号私下核实。
 2. 上传中断或回执丢失，保持挂载、密钥和来源版本不变，重试 `publish`。不得覆盖异文或清空待提交目录。挂载变更先复原原挂载。暂存后未解决的冲突保留现场，要求操作人核对受信检查点和副本。
-3. 暂存分区、索引或单份认证清单损坏时，保持原版次和来源，使用同一原流重试 `import-seed`。程序核对旧承诺，在独立目录重新生成，只有新清单逐字节匹配已认证检查点才逐项原子替换损坏内容。成功修复返回 `repaired=true, changed=false`。首次收录时间、原包摘要及已写入的顺序回执均不改变。再执行 `publish`。即使索引已移出暂存目录、或指针已切换仅剩清理，也可重复执行。
-4. 若两份暂存凭据均无法认证、互相矛盾或有未知文件，立即停止写者，原目录只读隔离，保留所有现场。不要把未确认发布的传输包作为新批重试。先从独立渠道确认最后已发布检查点与远端回执，另用全新私有缓存恢复该检查点并核实双副本。无法确定未完成批次的真实首次收录时间时停止接续，须取回原认证凭据或已获确认的完整检查点。
+3. 暂存分区、索引或单份认证清单损坏时，保持原版次和来源，使用同一原流重试 `import-seed`。程序核对旧承诺，在独立目录重新生成，只有新清单逐字节匹配已认证检查点才逐项原子替换损坏内容。成功修复返回 `repaired=true, changed=false`。首次收录时间、原包摘要及已写入的顺序回执均不改变。再执行 `publish`。指针切换后仍有 `pending` 或 `retiring` 时，先重试 `publish`。程序在核实当前历史和两份副本后，只回收指针中记录且摘要一致的上一份索引，并对照认证批次逐项清理已确认的临时文件。原始分区、清单和其他索引不参与回收。
+4. 指针切换前后均检查目录成员和文件类型。若两份暂存凭据均无法认证、互相矛盾或有未知文件、链接或异常目录，立即停止写者，原目录只读隔离，保留所有现场。不要把未确认发布的传输包作为新批重试。先从独立渠道确认最后已发布检查点与远端回执，另用全新私有缓存恢复该检查点并核实双副本。无法确定未完成批次的真实首次收录时间时停止接续，须取回原认证凭据或已获确认的完整检查点。
 5. 读坏或丢失本机索引、前驱清单时，在已核准的原缓存或空缓存执行 `scripts/finance-macro --config "$CFG" --series demo restore --checkpoint "$CHECKPOINT"`。有未完成暂存时，原缓存只允许修复当前已发布检查点，保留暂存后再重试发布。仅接受受认证的完整前驱链，按原批次恢复，逐行重算并核对流摘要、隔离位和隔离统计，成功后切换。可从健康副本恢复，恢复不改写损坏的远端，也不代表双副本已通过。
 6. 执行 `scripts/finance-macro --config "$CFG" --series demo verify --sha256 "$CHECKPOINT"` 复核两份完整历史。若某份损坏，在独立维护流程修复并重新核查，禁止用传输包摘要、未知旧检查点或直接复制 SQLite 代替。密钥、可信检查点和全部健康副本丢失时停止依赖该历史的计算。
+
+子进程退出回归见 [test_macro_recovery.py](../tests/test_macro_recovery.py)。使用合成证据，在两份独立挂载的分区、清单和回执各自安装后立即退出进程，另覆盖指针落盘和临时文件清理中断。该演练仅验证进程被中止时的接续，整机掉电后的持久性还取决于实际文件系统与挂载设置。

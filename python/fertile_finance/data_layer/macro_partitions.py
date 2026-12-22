@@ -53,6 +53,8 @@ def projection(folder: Path, budget: int, previous: Path | None = None):
         page_size = db.execute("PRAGMA page_size").fetchone()[0]
         db.execute(f"PRAGMA max_page_count={max(1, budget // page_size)}")
         db.executescript("""
+            CREATE TABLE IF NOT EXISTS quarantine_receipts(
+                digest BLOB PRIMARY KEY) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS events(
                 series TEXT NOT NULL, measure TEXT NOT NULL, period TEXT NOT NULL,
                 lane TEXT NOT NULL, available INTEGER NOT NULL, recorded INTEGER NOT NULL,
@@ -81,7 +83,13 @@ def _index(
         raise ValueError("no grant for news bodies")
     checksum = bytes.fromhex(row_digest(event))
     if excluded:
-        return checksum, 0
+        # Only the canonical receipt belongs here. No quarantined fields,
+        # values or payloads enter the event index used for research.
+        added = db.execute(
+            "INSERT INTO quarantine_receipts VALUES(?) ON CONFLICT DO NOTHING",
+            (checksum,),
+        ).rowcount
+        return checksum, added
     key = (
         event["series"],
         event["measure"],
@@ -120,7 +128,7 @@ def stage(
 ) -> dict:
     parts = []
     pending = []
-    size = added = 0
+    size = added = quarantine_added = 0
     news_body = False
     with projection(folder, budget, previous) as db:
 
@@ -165,14 +173,17 @@ def stage(
             db.commit()
 
         def consume(row: dict, raw: bytes, excluded: bool):
-            nonlocal size, added, news_body
+            nonlocal size, added, quarantine_added, news_body
             news_body |= "body" in row["details"]
             if size + len(raw) > RAW_LIMIT or len(pending) >= ROW_LIMIT:
                 write()
             checksum, novel = _index(
                 db, row, raw, sequence, recorded, allow_body, excluded
             )
-            added += novel
+            if excluded:
+                quarantine_added += novel
+            else:
+                added += novel
             pending.append((nanos(row["available_ns"]), checksum, raw, excluded))
             size += len(raw)
 
@@ -193,6 +204,7 @@ def stage(
         "parts": parts,
         "news_body": news_body,
         "added": added,
+        "quarantine_added": quarantine_added,
     }
 
 
@@ -208,7 +220,7 @@ def rebuild(
     with projection(folder, budget) as db:
         for batch in batches:
             checksum = hashlib.sha256()
-            rows = added = size = quarantined = 0
+            rows = added = size = quarantined = quarantine_added = 0
             locations = []
             recorded = nanos(batch["recorded_ns"])
             for part in batch["parts"]:
@@ -262,7 +274,10 @@ def rebuild(
                             ):
                                 raise ValueError("invalid macro derivation")
                             checksum.update(raw)
-                            added += new
+                            if invalid:
+                                quarantine_added += new
+                            else:
+                                added += new
                             rows += 1
                             size += len(raw)
                 path.unlink()
@@ -272,6 +287,7 @@ def rebuild(
                 rows != spec["rows"]
                 or size != spec["bytes"]
                 or added != batch["added"]
+                or quarantine_added != batch["quarantine_added"]
                 or quarantined != spec["quarantined"]
                 or rows - quarantined != spec["eligible"]
                 or locations != spec["future_fiscal_period_lines"]

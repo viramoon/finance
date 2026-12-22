@@ -9,9 +9,9 @@ import re
 import shutil
 import stat
 import subprocess
-from tempfile import NamedTemporaryFile
 from typing import Protocol
 
+from ..core.atomic_file import create_new
 from ..core.history_paths import validate_history_root
 
 
@@ -147,30 +147,34 @@ class Mounted:
         if not target.parent.exists():
             target.parent.mkdir(mode=0o700, exist_ok=True)
             flush(self.root)
-        if target.exists():
-            return
-        with NamedTemporaryFile(dir=target.parent) as temp:
-            with source.open("rb") as stream:
-                shutil.copyfileobj(stream, temp)
-            temp.flush()
-            os.fsync(temp.fileno())
+        if not target.exists():
             try:
-                os.link(temp.name, target)
+                with create_new(target, authorize=lambda: self.path(name)) as temp:
+                    with source.open("rb") as stream:
+                        shutil.copyfileobj(stream, temp)
             except FileExistsError:
-                pass  # All puts are followed by a read-back from the destination.
+                pass  # A concurrent commit must still pass the caller's read-back.
+        # Also sync on retry after a crash immediately following installation.
         flush(target.parent)
 
     def fetch(self, name: str, target: Path, limit: int) -> None:
         source = self.path(name)
-        if not stat.S_ISREG(source.lstat().st_mode) or source.stat().st_size > limit:
-            raise ValueError("invalid history object size or type")
-        with source.open("rb") as stream, target.open("wb") as out:
-            remaining = limit + 1
-            while remaining and (chunk := stream.read(min(remaining, 1024 * 1024))):
-                out.write(chunk)
-                remaining -= len(chunk)
-            if not remaining:
-                raise ValueError("oversized history object")
+        fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1
+                or info.st_size > limit
+            ):
+                raise ValueError("invalid history object size or type")
+            with target.open("wb") as out:
+                remaining = limit + 1
+                while remaining and (chunk := stream.read(min(remaining, 1024 * 1024))):
+                    out.write(chunk)
+                    remaining -= len(chunk)
+                if not remaining:
+                    raise ValueError("oversized history object")
 
     def checksum(self, name: str) -> str:
         return digest(self.path(name))

@@ -8,9 +8,11 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from time import time_ns
 
+from ..core.atomic_file import rename_new
 from ..core.macro_event import SOURCE, nanos
 from ..core.research_plan import check_digest, digest, encode
 from .history_storage import (
@@ -78,6 +80,7 @@ def _counts(*batches: dict) -> dict:
         "transport_rows": sum(item["stream"]["rows"] for item in batches),
         "eligible": sum(item["stream"]["eligible"] for item in batches),
         "quarantined": sum(item["stream"]["quarantined"] for item in batches),
+        "quarantine_added": sum(item["quarantine_added"] for item in batches),
     }
 
 
@@ -205,6 +208,7 @@ class _Archive:
         base = directory(directory(config.cache) / "macro-v1")
         self.root = directory(base / self.identity)
         self.pending = self.root / "pending"
+        self.retiring = self.root / "retiring"
         self.head = self.root / "head.json"
         stores = replicas(config.settings["storage"], config.cache)
         index = external(base / "volumes.sqlite")
@@ -311,27 +315,47 @@ class _Archive:
         # A second publisher with an obsolete local head must not fork a slot.
         return digest(encode([self.identity, item["sequence"]])) + ".json"
 
-    def proposal(self) -> dict:
+    def proposal(self, folder: Path) -> tuple[dict, str]:
         """Recover the original signed commitment, never a new recording time."""
-        directory(self.pending)
+        directory(folder)
         try:
-            marker = self.marker(self.pending / "stage.json", "macro-stage.v1")
+            marker = self.marker(folder / "stage.json", "macro-stage.v1")
         except (OSError, ValueError):
             marker = None
         try:
-            raw = private(self.pending / "batch.json")
+            raw = private(folder / "batch.json")
             # Authenticate independently of the marker before choosing a fallback.
             item = self.decode(raw, "macro-batch.v1")
         except (OSError, ValueError):
             if marker is None:
                 raise ValueError("isolate unauthenticated pending history") from None
-            return _intent(marker)
+            return _intent(marker), "stage.json"
         if item["news_body"] and not self.allow_body:
             raise ValueError("news body permission required")
         intent = _intent({**item, "checkpoint": digest(raw)})
         if marker is not None and _intent(marker) != intent:
             raise ValueError("conflicting pending history")
-        return intent
+        return intent, "batch.json"
+
+    @staticmethod
+    def members(folder: Path, item: dict) -> list[Path]:
+        """Leave unexpected evidence in place, even after the active head changes."""
+        names = {"batch.json", "stage.json", "projection.sqlite"}
+        names.update(
+            check_digest(part["sha256"]) + ".parquet" for part in item["parts"]
+        )
+        entries = list(directory(folder).iterdir())
+        for path in entries:
+            info = path.lstat()
+            if (
+                path.name not in names
+                or not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1
+                or info.st_uid != os.getuid()
+                or info.st_mode & 0o077
+            ):
+                raise ValueError("unexpected staged object")
+        return entries
 
     def check_files(self, folder: Path, proposal: dict) -> tuple[dict, dict, bytes]:
         marker = self.marker(folder / "stage.json", "macro-stage.v1")
@@ -339,7 +363,7 @@ class _Archive:
         item = self.batch(marker["checkpoint"], raw)
         if _intent(marker) != _intent(item) or _intent(item) != proposal:
             raise ValueError("staged manifest mismatch")
-        names = {"batch.json", "stage.json", "projection.sqlite"}
+        self.members(folder, item)
         extra = 0
         path = folder / "projection.sqlite"
         if path.exists() or path.is_symlink():
@@ -351,15 +375,12 @@ class _Archive:
         for part in item["parts"]:
             self.authorize()
             name = check_digest(part["sha256"]) + ".parquet"
-            names.add(name)
             path = external(folder / name)
             if (
                 path.lstat().st_size != part["bytes"]
                 or file_digest(path) != part["sha256"]
             ):
                 raise ValueError("damaged staged object")
-        if any(p.name not in names for p in folder.iterdir()):
-            raise ValueError("unexpected staged object")
         self.partitions.check_space(folder, self.budget - extra)
         return marker, item, raw
 
@@ -385,12 +406,15 @@ class _Archive:
             active = head["checkpoint"] if head else None
             prior = self.chain(head["checkpoint"], self.local) if head else []
             previous = self.index(head) if head else None
-            proposal = self.proposal() if self.pending.exists() else None
+            if self.retiring.exists() or self.retiring.is_symlink():
+                raise ValueError("resume publication before staging")
+            proposal = self.proposal(self.pending)[0] if self.pending.exists() else None
             if proposal is not None:
                 if proposal["source_version"] != self.version:
                     raise ValueError("stale staged macro source")
                 if head and active == proposal["checkpoint"]:
                     # The pointer switched and only local cleanup remains.
+                    self.members(self.pending, prior[-1])
                     self.same_stream(prior[-1], archive, archive_sha256)
                     return {"status": "unchanged", "rows": 0, "changed": False}
                 if (
@@ -430,7 +454,7 @@ class _Archive:
                 allow_body=self.allow_body,
             )
             self.authorize()
-            if not batch["added"] and not proposal:
+            if not (batch["added"] or batch["quarantine_added"] or proposal):
                 return {"status": "unchanged", **_counts(batch), "changed": False}
             # A re-export may only change the ZIP envelope. Rebuild every part
             # locally, then require an exact match to the original signed batch.
@@ -461,8 +485,7 @@ class _Archive:
                 # Each replacement has the same commitment. Retain at least
                 # one authenticated intent across any interruption.
                 names = {p.name for p in folder.iterdir()}
-                if any(p.name not in names for p in self.pending.iterdir()):
-                    raise ValueError("unexpected staged object")
+                self.members(self.pending, item)
                 for name in sorted(names - {"stage.json"}) + ["stage.json"]:
                     self.authorize()
                     (folder / name).replace(self.pending / name)
@@ -498,18 +521,38 @@ class _Archive:
                 flush(self.root)
         self.index(item)
         self.authorize()
-        _commit(
-            self.head,
-            self.sign(
-                "macro-head.v1",
-                {
-                    "checkpoint": item["checkpoint"],
-                    "projection": item["projection"],
-                },
-            ),
-        )
-        if previous and previous["checkpoint"] != item["checkpoint"]:
-            (self.root / (previous["checkpoint"] + ".sqlite")).unlink(missing_ok=True)
+        # Keep exactly one authenticated reclamation receipt across an
+        # interruption between the atomic switch and old index removal.
+        previous_index = None
+        if previous:
+            if previous["checkpoint"] == item["checkpoint"]:
+                previous_index = previous.get("previous_index")
+            else:
+                previous_index = {
+                    key: previous[key] for key in ("checkpoint", "projection")
+                }
+        pointer = {
+            "checkpoint": item["checkpoint"],
+            "projection": item["projection"],
+            "previous_index": previous_index,
+        }
+        _commit(self.head, self.sign("macro-head.v1", pointer))
+        self.reclaim(pointer)
+
+    def reclaim(self, head: dict):
+        previous = head.get("previous_index")
+        if not previous:
+            return
+        checkpoint = check_digest(previous["checkpoint"])
+        if checkpoint == head["checkpoint"]:
+            raise ValueError("cannot reclaim the active projection")
+        path = self.root / (checkpoint + ".sqlite")
+        if path.exists() or path.is_symlink():
+            # Never glob old databases or delete an unverified file at this name.
+            index = self.index(previous)
+            self.authorize()
+            index.unlink()
+            flush(self.root)
 
     def send(self, name: str, path: Path, expected: str):
         if file_digest(external(path)) != expected:
@@ -521,23 +564,47 @@ class _Archive:
             if store.checksum(name) != expected:
                 raise ValueError("macro archive read-back failed")
 
-    def cleanup(self):
-        with TemporaryDirectory(dir=self.root) as finished:
-            self.pending.rename(Path(finished) / "committed")
+    def cleanup(self, item: dict):
+        # Only a fully verified active batch can enter this state. Move it
+        # atomically, then remove only known regular files, keeping an
+        # authenticated receipt until last so an interrupted cleanup can resume.
+        if self.pending.exists():
+            self.members(self.pending, item)
+            self.authorize()
+            rename_new(self.pending, self.retiring)
             flush(self.root)
+        entries = self.members(self.retiring, item)
+        if entries:
+            intent, last = self.proposal(self.retiring)
+            if intent != _intent(item):
+                raise ValueError("unrecognized committed batch")
+            for path in sorted(entries, key=lambda p: p.name == last):
+                self.authorize()
+                path.unlink()
+        self.retiring.rmdir()
+        flush(self.root)
 
     def publish(self) -> dict:
         with self.lock():
             head = self.active()
             if not self.pending.exists():
-                return self.verified(head, None)
-            proposal = self.proposal()
+                result = self.verified(head, None)
+                if head:
+                    self.reclaim(head)
+                    if self.retiring.exists() or self.retiring.is_symlink():
+                        key = head["checkpoint"]
+                        self.cleanup(self.batch(key, self.local(key)))
+                return result
+            proposal, _ = self.proposal(self.pending)
             checkpoint = proposal["checkpoint"]
             active = head["checkpoint"] if head else None
-            if active == checkpoint:
+            if head and active == checkpoint:
                 # The old process may have crashed just after committing.
                 result = self.verified(head, None)
-                self.cleanup()
+                item = self.batch(checkpoint, self.local(checkpoint))
+                self.members(self.pending, item)
+                self.reclaim(head)
+                self.cleanup(item)
                 return result
             if (
                 proposal["parent"] != active
@@ -570,8 +637,9 @@ class _Archive:
             _commit(self.root / (checkpoint + ".json"), raw)
             # Revalidate dependencies at the commit boundary as uploads can be long.
             self.check_replicas(self.chain(checkpoint, self.local))
+            self.members(self.pending, item)
             self.promote(self.pending, marker, head)
-            self.cleanup()
+            self.cleanup(item)
             return {
                 "status": "published",
                 "checkpoint": checkpoint,
@@ -627,7 +695,9 @@ class _Archive:
         with self.lock(), TemporaryDirectory(dir=self.root) as temp:
             folder = Path(temp)
             head = self.active()
-            if self.pending.exists() and (not head or checkpoint != head["checkpoint"]):
+            if (self.pending.exists() or self.retiring.exists()) and (
+                not head or checkpoint != head["checkpoint"]
+            ):
                 raise ValueError("repair the current head before resuming publication")
 
             def manifest(key: str) -> bytes:
@@ -688,3 +758,6 @@ class _Archive:
                     "license": self.license,
                     "checkpoint": chain[-1]["checkpoint"],
                 }
+            # Exhaustion is a separate trust boundary, including a zero-row
+            # query and revocation between the final yield and the next call.
+            self.authorize()
