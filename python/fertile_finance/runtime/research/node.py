@@ -1,0 +1,593 @@
+"""Pull one eligible study batch from a dedicated exchange, without a dispatcher."""
+
+from dataclasses import asdict
+from importlib import import_module
+from importlib.metadata import PackageNotFoundError, version
+from functools import lru_cache
+from pathlib import Path
+import os
+import secrets
+import resource
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import time
+
+from ...core.research_plan import MAX_PART, MAX_RECORD, decode, digest, encode, verify
+from ...core.study_request import computation, example
+from ...data_layer.research_snapshot import panel, synthetic
+from ...domain.daily_ridge import evaluate_trial
+from .events import Event, Job, View, result_for
+from .disclosure import exposure
+from .exchange import (
+    Conflict,
+    Exchange,
+    Release,
+    check_grant,
+    engine,
+    private_json,
+    put,
+)
+from .ledger import Ledger
+from .package import worker_package
+from .publish import prepare
+from .resources import Monitor, compatible, rank
+from .storage import Local, read_file
+
+
+def _cpu_ms():
+    parent = resource.getrusage(resource.RUSAGE_SELF)
+    children = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return int(
+        1000
+        * (parent.ru_utime + parent.ru_stime + children.ru_utime + children.ru_stime)
+    )
+
+
+class YieldWork(RuntimeError):
+    """No new work. The current attempt can be retried at a safe boundary."""
+
+
+def _isolated(
+    root: Path,
+    m: Release,
+    development: bytes,
+    holdout: bytes | None,
+    lag: int,
+    frozen: list[str] | None,
+    device: str,
+    deadline: float,
+    check,
+) -> dict:
+    # A fixed local bootstrap and the previously allowlisted v1 worker package.
+    # Neither site packages (CPU) nor controller credentials are inherited.
+    with TemporaryDirectory(dir=root) as folder:
+        tmp = Path(folder)
+        request = encode({"lag": lag, "frozen": frozen, "device": device})
+        (tmp / "task").write_bytes(request)
+        (tmp / "plan").write_bytes(encode(asdict(m.plan)))
+        (tmp / "runner.pyz").write_bytes(verify(worker_package(), m.plan.runner))
+        (tmp / "study").write_bytes(verify(development, m.plan.study))
+        if holdout is not None:
+            (tmp / "holdout").write_bytes(verify(holdout, m.plan.holdout))
+        (tmp / "run.py").write_bytes(
+            Path(__file__).with_name("isolated.py").read_bytes()
+        )
+        args = [sys.executable, "-I", "-B"]
+        env = {}
+        if device == "cpu":
+            args.append("-S")
+        elif device == "gpu":
+            env = {
+                k: os.environ[k]
+                for k in (
+                    "CUDA_VISIBLE_DEVICES",
+                    "CUDA_DEVICE_ORDER",
+                    "NVIDIA_VISIBLE_DEVICES",
+                )
+                if k in os.environ
+            }
+        else:
+            raise ValueError("Unsupported execution class")
+        args.extend(["run.py", m.plan.key, digest(request)])
+        check()
+        with subprocess.Popen(
+            args,
+            cwd=tmp,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ) as child:
+            try:
+                while child.poll() is None:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        raise TimeoutError("Worker execution limit reached")
+                    try:
+                        child.wait(timeout=min(1, left))
+                    except subprocess.TimeoutExpired:
+                        check()
+                if child.returncode:
+                    raise RuntimeError("Isolated computation failed")
+                check()
+            finally:
+                if child.poll() is None:
+                    child.terminate()
+                    try:
+                        child.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        child.wait()
+        return decode(read_file(tmp / "result", MAX_RECORD))
+
+
+def _environment() -> str:
+    return digest(encode([list(sys.version_info[:3]), version("torch"), engine()]))
+
+
+@lru_cache(maxsize=1)
+def _reference() -> str:
+    # The fixed synthetic probe has no plan ID, expiration or host-specific data
+    # in its numerical result. A mere label is not a parity certificate.
+    r = example(int(time.time()) + 600)
+    s = prepare(expires_at=r.expires_at)
+    cpu = evaluate_trial(s.plan, *panel(s.plan, s.study), r.lookbacks[0], None)
+    return digest(encode(cpu))
+
+
+def qualify(state: Local, manifest: Release, study: bytes) -> dict:
+    """Local, explicit GPU probe on synthetic data, always with a CPU comparison."""
+    if manifest.request.snapshot != "synthetic" or manifest.engine != engine():
+        raise PermissionError("Use a local synthetic qualification")
+    from .publish import authorize
+
+    authorize(manifest.plan, None)
+    lag = manifest.request.lookbacks[0]
+    cpu = evaluate_trial(manifest.plan, *panel(manifest.plan, study), lag, None)
+    gpu = _isolated(
+        state.root,
+        manifest,
+        study,
+        None,
+        lag,
+        None,
+        "gpu",
+        time.monotonic() + 120,
+        lambda: None,
+    )
+    if encode(cpu) != encode(gpu) or digest(encode(cpu)) != _reference():
+        raise Conflict("Accelerator result differs from CPU")
+    evidence = {
+        "engine": engine(),
+        "parity": "exact",
+        "environment": _environment(),
+        "verified": int(time.time()),
+        "result": digest(encode(cpu)),
+    }
+    return evidence
+
+
+class Node:
+    def __init__(
+        self,
+        ex: Exchange,
+        monitor: Monitor,
+        *,
+        grant: Path | None = None,
+        final_source: Local | None = None,
+        proof: Path | None = None,
+    ):
+        if monitor.isolated and not isinstance(ex.inputs, Local):
+            raise PermissionError("Fixture admission forbidden on Drive")
+        self.session = secrets.token_hex(16)
+        self.ex = ex
+        self.monitor = monitor
+        self.grant = grant
+        self.final_source = final_source
+        self.ledger = Ledger(ex, grant)
+        self.proof = proof
+        self.announced = {}
+        self.skips: dict[str, str] = {}
+
+    def close(self):
+        self.ledger.close()
+
+    def authorize(self, m: Release, purpose="research"):
+        if self.monitor.isolated and m.request.snapshot != "synthetic":
+            raise PermissionError("Fixture-only worker")
+        check_grant(self.ex, m.request, self.grant, purpose)
+
+    def device(self, m: Release) -> str | None:
+        r = m.request
+        if r.compute == "gpu_only" or r.compute == "prefer_gpu":
+            if self.proof is None:
+                return None
+            proof = private_json(self.proof)
+            try:
+                runtime = _environment()
+            except PackageNotFoundError:
+                return None
+            if (
+                set(proof) != {"engine", "parity", "verified", "result", "environment"}
+                or proof["environment"] != runtime
+                or proof["result"] != _reference()
+                or proof["engine"] != engine()
+                or proof["parity"] != "exact"
+                or type(proof["verified"]) is not int
+                or not 0 <= time.time() - proof["verified"] < 86400
+            ):
+                return None
+            try:
+                accelerated = (
+                    self.monitor.policy.gpu_allowed
+                    and import_module("torch").cuda.is_available()
+                )
+            except ImportError:
+                accelerated = False
+            if accelerated:
+                self.authorize(m, "gpu")
+            return compatible(r, cached=False, accelerated=accelerated, parity=True)
+        cached = self.ex.state.get(f"part-{m.plan.study}.bin", MAX_PART) is not None
+        return compatible(r, cached=cached, accelerated=False, parity=False)
+
+    def announce(self, m: Release, device: str, state: str):
+        now = int(time.time())
+        key = (m.key, device, state)
+        if self.announced.get(key, 0) + 120 > now:
+            return
+        raw = encode(
+            {
+                "release": m.key,
+                "session": self.session,
+                "capability": device,
+                "availability": state,
+                "at": now,
+            }
+        )
+        try:
+            with self.ex.authorized(m.request, self.grant, "research"):
+                put(
+                    self.ex.outputs,
+                    f"v2-session-{m.request.key}-{digest(raw)}.json",
+                    raw,
+                )
+            self.announced[key] = now
+        except (ValueError, OSError, RuntimeError):
+            # Presence is not a prerequisite for a lease.
+            pass
+
+    def fits(self, m: Release, device: str) -> bool:
+        policy = self.monitor.policy
+        seconds = min(policy.attempt_seconds, m.plan.attempt_seconds)
+        if not self.ledger.available(m.request.key, device, policy, seconds):
+            return False
+        cached = self.ex.state.get(f"part-{m.plan.study}.bin", MAX_PART) is not None
+        if policy.max_local_bytes is not None:
+            used = sum(
+                file.lstat().st_size
+                for folder in (self.ex.state, self.ex.cache)
+                for file in folder.root.iterdir()
+            )
+            if used + (0 if cached else MAX_PART) + MAX_RECORD > policy.max_local_bytes:
+                return False
+        return cached or self.ledger.can_fetch(policy.max_input_bytes, MAX_PART)
+
+    def select(self) -> tuple[View, Job, str] | None:
+        self.skips = {}
+        now = int(time.time())
+        offers = []
+        for rkey, m in self.ex.manifests(isolate=True).items():
+            r = m.request
+            try:
+                self.authorize(m)
+                if not self.ledger.flush(m, now):
+                    self.skips[rkey] = "offline"
+                    continue
+                if m.engine != engine():
+                    self.skips[rkey] = "incompatible"
+                    continue
+                with self.ex.authorized(r, self.grant, "research"):
+                    view = View.read(self.ex, m, int(time.time()))
+                if not view.free or len(view.attempts) >= view.directive.limit:
+                    self.skips[rkey] = view.status
+                    continue
+                if self.ledger.count(rkey) >= self.monitor.policy.attempts:
+                    self.skips[rkey] = "budget"
+                    continue
+                if view.frozen is not None and r.snapshot != "synthetic":
+                    if self.final_source is None:
+                        self.skips[rkey] = "holdout"
+                        continue
+                    self.authorize(m, "holdout")
+                device = self.device(m)
+                if device is None:
+                    self.skips[rkey] = "incompatible"
+                    self.announce(m, "cpu", "incompatible")
+                    continue
+                if not self.fits(m, device):
+                    self.skips[rkey] = "budget"
+                    continue
+                decision = self.monitor.check(device == "gpu")
+                if decision.action != "accept":
+                    self.skips[rkey] = decision.reason
+                    self.announce(m, device, "protected")
+                    continue
+                cached = (
+                    self.ex.state.get(f"part-{m.plan.study}.bin", MAX_PART) is not None
+                )
+                order = rank(
+                    view.directive.priority,
+                    self.ledger.age(rkey, now),
+                    cached,
+                    r.train + r.validation,
+                    rkey,
+                )
+                offers.append((order, view, view.free[0], device))
+            except PermissionError:
+                self.skips[rkey] = "permission"
+            except (ValueError, TypeError, KeyError, IndexError):
+                self.skips[rkey] = "conflict"
+        if not offers:
+            return None
+        _, view, job, device = min(offers, key=lambda x: x[0])
+        return view, job, device
+
+    def claim(self, view: View, job: Job, device: str) -> Event:
+        m = view.manifest
+        r = m.request
+        self.authorize(m)
+        now = int(time.time())
+        with self.ex.authorized(r, self.grant, "research"):
+            new = View.read(self.ex, m, now)
+        if (
+            new.directive != view.directive
+            or job not in new.free
+            or len(new.attempts) >= new.directive.limit
+            or not self.fits(m, device)
+            or self.monitor.check(device == "gpu").action != "accept"
+            or self.device(m) != device
+        ):
+            raise YieldWork("Admission changed")
+        # Check the input first. A missing or corrupt dependency costs no attempt.
+        row = None
+        if self.ex.state.get(f"part-{m.plan.study}.bin", MAX_PART) is None:
+            row = self.ledger.reserve_input(
+                self.monitor.policy.max_input_bytes, MAX_PART
+            )
+        data = m.load_input(self.ex, self.grant)
+        if row is not None:
+            self.ledger.input_received(row, len(data))
+        if (
+            self.monitor.check(device == "gpu").action != "accept"
+            or self.ex.directive(r) != new.directive
+        ):
+            raise YieldWork("Admission changed during input transfer")
+        lease = min(self.monitor.policy.attempt_seconds, m.plan.attempt_seconds)
+        event = Event.claim(
+            job, self.session, view.directive.revision, int(time.time()), lease, device
+        )
+        self.ledger.event(r.key, event)
+        if not self.ledger.flush(m, int(time.time())):
+            raise YieldWork("Offline before claim confirmation")
+        self.announce(m, device, "busy")
+        return event
+
+    def reveal(self, view: View, study: bytes, check) -> bytes:
+        """Freeze and witness the winning set before opening any final input."""
+        m = view.manifest
+        p = m.plan
+        self.authorize(m, "holdout")
+        if not view.frozen or not view.freeze or len(view.results) != m.request.trials:
+            raise Conflict("Winner is not frozen")
+        # Worker-supplied scores alone cannot unlock a holdout.
+        frame = panel(p, study)
+        for lag, row in sorted(view.results.items()):
+            check()
+            expected = evaluate_trial(p, *frame, lag, None)
+            if encode(expected) != encode(row):
+                raise Conflict("Cannot reproduce candidate")
+        check()
+        if m.request.snapshot != "synthetic" and self.final_source is None:
+            raise PermissionError("Separate holdout source required")
+        exposure(self.ex, m, view.freeze, self.grant, reserve=self.ledger.db)
+        check()
+        self.authorize(m, "holdout")
+        if m.request.snapshot == "synthetic":
+            return verify(
+                encode(synthetic(p.seed)[m.request.train + m.request.validation :]),
+                p.holdout,
+            )
+        if self.final_source is None:
+            raise PermissionError(
+                "Only the authorized local evaluator may open the final partition"
+            )
+        # Real holdout bytes stay in the separately protected publisher vault.
+        return verify(
+            self.final_source.require(f"part-{p.holdout}.bin", MAX_PART), p.holdout
+        )
+
+    def execute(self, m: Release, claim: Event) -> str:
+        start = time.monotonic()
+        cpu = _cpu_ms()
+        try:
+            with self.ex.authorized(m.request, self.grant, "research"):
+                return self._execute(m, claim)
+        except PermissionError:
+            return "denied"
+        finally:
+            self.ledger.account(
+                claim.attempt,
+                max(0, _cpu_ms() - cpu),
+                int(1000 * (time.monotonic() - start)) if claim.device == "gpu" else 0,
+            )
+
+    def _execute(self, m: Release, claim: Event) -> str:
+        r = m.request
+        key = r.key
+        job = claim.job
+        t0 = time.monotonic()
+        deadline = t0 + min(m.plan.attempt_seconds, self.monitor.policy.attempt_seconds)
+        event = claim
+        device = event.device
+        last_health = t0
+
+        def elapsed():
+            return int((time.monotonic() - t0) * 1000)
+
+        def step(kind, *, result="", cached=False):
+            nonlocal event
+            now = int(time.time())
+            event = event.step(
+                kind, now, result=result, elapsed_ms=elapsed(), cached=cached
+            )
+            self.ledger.event(key, event)
+            if not self.ledger.flush(m, now):
+                raise YieldWork("Awaiting replication")
+
+        def check(*, force=False, local_only=False):
+            nonlocal last_health
+            self.authorize(m)
+            if device == "gpu":
+                self.authorize(m, "gpu")
+            if job.phase == "holdout":
+                self.authorize(m, "holdout")
+            now = int(time.time())
+            if (
+                time.monotonic() >= deadline
+                or now < claim.at
+                or now >= self.ledger.deadline(event)
+            ):
+                raise TimeoutError("Lease or local limit expired")
+            if self.monitor.check(device == "gpu").action in (
+                "terminate",
+                "checkpoint",
+                "wait",
+            ):
+                raise YieldWork("Yield to protected activity")
+            renew = now - event.at >= max(1, event.lease // 3) and event.kind in (
+                "claimed",
+                "renewed",
+            )
+            if local_only:
+                return
+            if force or renew or time.monotonic() - last_health >= 5:
+                try:
+                    d = self.ex.directive(r)
+                except (RuntimeError, OSError) as err:
+                    # Only finish already granted work within the unrenewed lease.
+                    if force or isinstance(err, PermissionError):
+                        raise
+                    return
+                if d.state != "active" or d.revision != event.revision:
+                    raise YieldWork("Directive changed")
+                last_health = time.monotonic()
+            if renew:
+                step("renewed")
+
+        try:
+            view = View.read(self.ex, m, int(time.time()))
+            att = view.attempts.get(claim.attempt)
+            if (
+                not att
+                or att.last != claim
+                or claim.session != self.session
+                or view.status not in ("queued", "running")
+                or job not in view.pending
+                or r.budget == "exclusive"
+                or self.device(m) != device
+            ):
+                raise YieldWork("Stale claim")
+            # Concurrent claims can be observed in either order. Tie-breaking
+            # reduces waste, correctness comes from content-based acceptance.
+            others = sorted(a.first.attempt for a in view.active if a.first.job == job)
+            if not others or others[0] != claim.attempt:
+                raise YieldWork("Concurrent work observed")
+            check(force=True)
+            study = m.load_input(self.ex, self.grant)
+            holdout = (
+                self.reveal(view, study, check) if job.phase == "holdout" else None
+            )
+            check(force=True)
+            cached_name = f"verified-{job.experiment}.json"
+            cache = self.ex.state.get(cached_name)
+            cached = False
+            if job.phase == "candidate" and cache:
+                candidate = decode(cache)
+                cached = True
+            elif job.batch in view.checkpoints:
+                candidate = result_for(self.ex, m, job, view.checkpoints[job.batch])
+                cached = True
+            else:
+                candidate = _isolated(
+                    self.ex.state.root,
+                    m,
+                    study,
+                    holdout,
+                    job.lag,
+                    view.frozen,
+                    device,
+                    deadline,
+                    check,
+                )
+            check(local_only=True)
+            if computation(m.plan, job.lag, frozen=view.frozen) != job.experiment:
+                raise Conflict("Stale dependency key")
+            cpu = evaluate_trial(
+                m.plan, *panel(m.plan, study, holdout), job.lag, view.frozen
+            )
+            if encode(cpu) != encode(candidate):
+                raise Conflict("Independent CPU replay mismatch")
+            check(local_only=True)
+            if job.phase == "candidate":
+                self.ex.state.put(cached_name, encode(cpu))
+            raw = encode({"experiment": job.experiment, "result": cpu})
+            receipt = digest(raw)
+            self.ledger.enqueue(
+                key,
+                f"v2-result-{receipt}.json",
+                raw,
+                purpose="holdout" if job.phase == "holdout" else "research",
+            )
+            step("checkpoint", result=receipt, cached=cached)
+            check(force=True)
+            if encode(result_for(self.ex, m, job, receipt)) != encode(cpu):
+                raise Conflict("Result readback failed")
+            step("completed", result=receipt, cached=cached)
+            check(force=True)
+            step("accepted", result=receipt, cached=cached)
+            after = View.read(self.ex, m, int(time.time()))
+            if (
+                after.status in ("review", "cancelled")
+                or after.attempts[claim.attempt].state != "accepted"
+            ):
+                return "review"
+            self.announce(m, device, "ready")
+            return "accepted"
+        except (ValueError, TypeError, KeyError, RuntimeError, OSError) as error:
+            kind = (
+                "expired"
+                if isinstance(error, TimeoutError)
+                else "yielded"
+                if isinstance(error, YieldWork)
+                else "failed"
+            )
+            if event.kind not in ("accepted", "failed", "expired", "yielded"):
+                if event.kind == "completed" and kind == "yielded":
+                    kind = "expired"
+                try:
+                    step(kind)
+                except (ValueError, RuntimeError, OSError):
+                    return "pending"
+            return "pending" if self.ledger.pending(key) else kind
+
+    def once(self) -> str:
+        choice = self.select()
+        if choice is None:
+            return "idle"
+        view, job, device = choice
+        try:
+            claim = self.claim(view, job, device)
+        except YieldWork:
+            return "yielded"
+        return self.execute(view.manifest, claim)

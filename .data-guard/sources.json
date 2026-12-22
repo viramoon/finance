@@ -354,6 +354,36 @@
       "generator": "scripts/export-ingest-review-sources.sh",
       "seed": "fixed",
       "source": "用内存 SQLite、虚构标的和固定价格验证授权、覆盖和分钟边界。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
+    },
+    "python/fertile_finance/core/study_request.py": {
+      "sha256": "f04df09807b964dfe92e6f77c9cae9aa7a72662470a78b5a3ad6ef21b8594964",
+      "generator": "scripts/export-study-review-sources.sh",
+      "seed": "fixed",
+      "source": "受限模板的固定合成请求参数和字段边界，无真实研究计划。用 sh scripts/export-study-review-sources.sh 导出并核对摘要。"
+    },
+    "python/fertile_finance/domain/research_coverage.py": {
+      "sha256": "7a0c701df7a7623f64bc25d71bfd36e24024aa2c0f079b6713396043ddefd496",
+      "generator": "scripts/export-study-review-sources.sh",
+      "seed": "fixed",
+      "source": "合成时间窗、分钟聚合与覆盖校验源码，无真实记录或席位。用 sh scripts/export-study-review-sources.sh 导出并核对摘要。"
+    },
+    "python/fertile_finance/runtime/research/resources.py": {
+      "sha256": "090f3df41245114b6c61125d493b4db4166ec9bb521279d3116bfddc06db43f0",
+      "generator": "scripts/export-study-review-sources.sh",
+      "seed": "fixed",
+      "source": "本地准入规则及只用于隔离测试的固定虚构观测值，无机器实测。用 sh scripts/export-study-review-sources.sh 导出并核对摘要。"
+    },
+    "tests/test_paper_replay.py": {
+      "sha256": "aa1ef9b329f5f4a6f084ffe0ceff0646122801774dbe112cfd659891b02b936c",
+      "generator": "scripts/export-study-review-sources.sh",
+      "seed": "fixed",
+      "source": "固定虚构行情、策略版本及执行证据生成函数，用于隔离重放异常。用 sh scripts/export-study-review-sources.sh 导出并核对摘要。"
+    },
+    "tests/test_research_search.py": {
+      "sha256": "e28582394a0ce670b6295c0f9ab6f8e7ff51e79cf932e2b481c5b95dc3a05b28",
+      "generator": "scripts/export-study-review-sources.sh",
+      "seed": "fixed",
+      "source": "固定种子的目标函数和候选整数，用于比较搜索顺序与同预算结果。用 sh scripts/export-study-review-sources.sh 导出并核对摘要。"
     }
   }
 }

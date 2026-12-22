@@ -1,0 +1,216 @@
+use axum::{
+    body::{Body, to_bytes},
+    http::{Request, StatusCode},
+};
+use finance_api::{AppState, router};
+use serde_json::{Value, json};
+use std::{
+    io::Write,
+    path::Path,
+    process::{Command, Stdio},
+};
+use tower::ServiceExt;
+
+const API: &str = "/api/v1/research/plans";
+fn mock() -> Value {
+    json!({"schema":"research.v2","research_id":"demo","version":1,
+        "template":"daily-ridge-v1","snapshot":"synthetic","seed":42,
+        "train":60,"validation":30,"lookbacks":[2,5,10],"cost_bps":"5",
+        "method":"bayes","trials":3,"batch_size":2,"retries":2,"priority":3,
+        "compute":"cpu","cpu_fallback":false,"budget":"bounded","expires_at":4102444800_u64})
+}
+fn body(spec: &Value) -> String {
+    json!({"content":serde_json::to_string_pretty(spec).unwrap()}).to_string()
+}
+async fn call(root: &Path, method: &str, raw: Option<String>, status: StatusCode) -> Value {
+    let app = router(AppState {
+        research_root: root.into(),
+        data_root: root.join("unused"),
+    });
+    let route = format!("{API}{method}");
+    let req = match raw {
+        Some(s) => Request::post(route)
+            .header("content-type", "application/json")
+            .body(Body::from(s)),
+        None => Request::get(route).body(Body::empty()),
+    }
+    .unwrap();
+    let res = app.oneshot(req).await.unwrap();
+    assert_eq!(res.headers()["cache-control"], "private, no-store");
+    let code = res.status();
+    let json: Value =
+        serde_json::from_slice(&to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
+    assert_eq!(status, code, "{json}");
+    json
+}
+fn cli(root: &Path, op: &str, bytes: &str) -> Value {
+    let mut p = Command::new(env!("CARGO_BIN_EXE_finance-api"))
+        .args(["research", op])
+        .arg(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    p.stdin.take().unwrap().write_all(bytes.as_bytes()).unwrap();
+    let output = p.wait_with_output().unwrap();
+    assert!(output.status.success());
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[tokio::test]
+async fn cli_and_http_bind_identical_content_and_audit_controls() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    let request = body(&mock());
+    let ok = StatusCode::OK;
+    let conflict = StatusCode::CONFLICT;
+    let preview = call(root, "/preview", Some(request.clone()), ok).await;
+    assert_eq!(preview, cli(root, "preview", &request));
+    assert_eq!(preview["canonical"], mock().to_string());
+    assert_eq!(preview["rounds"], 2);
+    assert_eq!(call(root, "", None, ok).await, json!({"items":[]}));
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
+    let saved = cli(root, "register", &request);
+    assert_eq!(saved["plan"], preview);
+    assert_eq!(
+        call(
+            root,
+            "",
+            Some(json!({"content":mock().to_string()}).to_string()),
+            ok
+        )
+        .await,
+        saved
+    );
+    let mut changed = mock();
+    changed["seed"] = json!(10);
+    call(root, "", Some(body(&changed)), conflict).await;
+    let act = |revision: u32, action: &str, value: u32| {
+        Some(json!({"digest":preview["digest"],"expected_revision":revision,"action":action,"value":value}).to_string())
+    };
+    let post = "/control";
+    let paused = call(root, post, act(0, "pause", 0), ok).await;
+    assert_eq!(paused["state"], "paused");
+    assert_eq!(call(root, post, act(0, "pause", 0), ok).await, paused);
+    call(root, post, act(0, "resume", 0), conflict).await;
+    call(root, post, act(2, "priority", 1), conflict).await;
+    call(root, post, act(1, "lower_budget", 7), conflict).await;
+    let limited = call(root, post, act(1, "lower_budget", 4), ok).await;
+    assert_eq!(limited["attempt_limit"], 4);
+    call(root, post, act(2, "lower_budget", 5), conflict).await;
+    call(root, post, act(2, "priority", 1), ok).await;
+    let resumed = cli(root, "control", &act(3, "resume", 0).unwrap());
+    assert_eq!(resumed["priority"], 1);
+    let cancelled = call(root, post, act(4, "cancel", 0), ok).await;
+    call(root, post, act(5, "resume", 0), conflict).await;
+    assert_eq!(cancelled["actions"].as_array().unwrap().len(), 5);
+    assert_eq!(cli(root, "list", ""), json!({"items":[cancelled]}));
+    assert!(!root.join("unused").exists());
+}
+
+#[tokio::test]
+async fn refuses_ambiguous_or_privileged_input_and_unsafe_storage() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for (key, value) in [
+        ("extra", json!("invalid")),
+        ("expires_at", json!(1)),
+        ("compute", json!("custom")),
+        ("trials", json!(true)),
+        ("cost_bps", json!(1.25)),
+        ("retries", json!(10)),
+        ("lookbacks", json!([2, 2])),
+        ("cpu_fallback", json!(true)),
+        ("seed", json!(-1)),
+        ("schema", json!("unknown")),
+        ("research_id", json!("../bad")),
+    ] {
+        let mut doc = mock();
+        doc[key] = value;
+        call(root, "", Some(body(&doc)), StatusCode::UNPROCESSABLE_ENTITY).await;
+    }
+    let duplicate = mock().to_string().replacen('{', "{\"seed\":42,", 1);
+    for bad in [
+        json!({"content":duplicate}).to_string(),
+        json!([mock().to_string()]).to_string(),
+        body(&mock()).replacen('{', "{\"content\":\"x\",", 1),
+    ] {
+        call(
+            root,
+            "/preview",
+            Some(bad),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+        .await;
+    }
+    let other = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(other.path(), root.join("research-v2")).unwrap();
+    call(
+        root,
+        "",
+        Some(body(&mock())),
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await;
+    assert_eq!(std::fs::read_dir(other.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn racing_changes_use_one_revision_and_ignore_tainted_summaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let entry = cli(root, "register", &body(&mock()));
+    let digest = entry["plan"]["digest"].as_str().unwrap();
+    let db = rusqlite::Connection::open(root.join("research-v2/requests.sqlite")).unwrap();
+    db.execute(
+        "INSERT INTO summaries VALUES(?1,0,?2)",
+        [digest, "{\"secret\":\"redacted\"}"],
+    )
+    .unwrap();
+    assert_eq!(cli(root, "list", "")["items"][0], entry);
+    let command =
+        json!({"digest":digest,"expected_revision":0,"action":"pause","value":0}).to_string();
+    let first = call(root, "/control", Some(command.clone()), StatusCode::OK);
+    let second = call(root, "/control", Some(command), StatusCode::OK);
+    let (a, b) = tokio::join!(first, second);
+    assert_eq!(a, b);
+    assert_eq!(a["revision"], 1);
+}
+
+#[test]
+fn only_coherent_simulation_evidence_can_accompany_synthetic_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let entry = cli(root, "register", &body(&mock()));
+    let digest = entry["plan"]["digest"].as_str().unwrap();
+    let db = rusqlite::Connection::open(root.join("research-v2/requests.sqlite")).unwrap();
+    let evidence = json!({"revision":0,"status":"complete","reason":"none","synced_at":1,
+       "accepted":[2,5,10],"pending":[],"attempts":4,"failures":0,"duplicates":0,
+       "conflicts":0,"sessions":[],"permission":"generated","report":"a".repeat(64),"verdict":"simulation",
+       "resource_trend":"unknown","paper":"unknown","coverage":"unknown",
+       "finding":{"chosen_lag":2,"at_boundary":true,"tied":1,"rank_ic":null,
+         "net_return":"0.04","benchmark":"0.01","drawdown":"-0.1","turnover":"3"}});
+    let read = |summary: &Value| {
+        db.execute(
+            "INSERT OR REPLACE INTO summaries VALUES(?1,0,?2)",
+            [digest, &summary.to_string()],
+        )
+        .unwrap();
+        cli(root, "list", "")["items"][0].clone()
+    };
+    assert_eq!(read(&evidence)["progress"], evidence);
+    for (key, value) in [
+        ("verdict", json!("supported")),
+        ("verdict", json!("inconclusive")),
+        ("attempts", json!(0)),
+        ("finding", Value::Null),
+        ("report", json!("")),
+        ("status", json!("running")),
+        ("pending", json!([5])),
+        ("failures", json!(2)),
+    ] {
+        let mut invalid = evidence.clone();
+        invalid[key] = value;
+        assert_eq!(read(&invalid), entry);
+    }
+}

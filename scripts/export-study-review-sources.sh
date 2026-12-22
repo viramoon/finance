@@ -1,0 +1,10 @@
+#!/bin/sh
+# Export only the committed fixed-parameter examples and synthetic test sources.
+set -eu
+root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
+exec git -C "$root" archive --format=tar HEAD -- \
+    python/fertile_finance/core/study_request.py \
+    python/fertile_finance/domain/research_coverage.py \
+    python/fertile_finance/runtime/research/resources.py \
+    tests/test_paper_replay.py \
+    tests/test_research_search.py
