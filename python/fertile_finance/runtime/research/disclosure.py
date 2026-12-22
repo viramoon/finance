@@ -14,7 +14,14 @@ def disclosure(ex: Exchange, m: Release, selection: str, grant: Path | None) -> 
     return {
         "release": m.key,
         "selection": check_digest(selection),
-        "cohort": digest(encode([p.source, cohort or p.source_sha256])),
+        "cohort": digest(
+            encode(
+                [
+                    "parquet" if p.source == "projection" else p.source,
+                    cohort or p.source_sha256,
+                ]
+            )
+        ),
         "partition": p.holdout,
         "after": p.validation_end,
         "through": p.holdout_end,

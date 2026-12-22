@@ -61,7 +61,7 @@ impl StudyEntry {
 
 // Compare to zero and one without rounding the 34-digit research context
 // into a narrower trading decimal, including scientific notation.
-fn bounds(value: &str) -> Option<(bool, bool)> {
+pub(super) fn bounds(value: &str) -> Option<(bool, bool)> {
     static NUMBER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"^-?[0-9]{1,40}(\.[0-9]{1,40})?(E[+-]?[0-9]{1,5})?$")
             .expect("constant decimal expression")
@@ -99,7 +99,9 @@ fn valid_summary(p: &StudyProgress, r: &Request) -> bool {
     if completed {
         if !hash_ok(&p.report)
             || p.reason != "none"
-            || p.finding.is_none()
+            || p.finding.is_some() != (r.schema == "research.v2")
+            || p.event_finding.is_some() != (r.schema == "research.v3")
+            || p.event_finding.as_ref().is_some_and(|f| !f.valid(p, r))
             || !p.pending.is_empty()
             || p.accepted.len() != r.trials as usize
             || p.attempts <= r.trials
@@ -112,7 +114,11 @@ fn valid_summary(p: &StudyProgress, r: &Request) -> bool {
         {
             return false;
         }
-    } else if p.verdict != "unknown" || !p.report.is_empty() || p.finding.is_some() {
+    } else if p.verdict != "unknown"
+        || !p.report.is_empty()
+        || p.finding.is_some()
+        || p.event_finding.is_some()
+    {
         return false;
     }
     p.finding.as_ref().is_none_or(|f| {

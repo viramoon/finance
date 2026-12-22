@@ -14,7 +14,10 @@ from tempfile import TemporaryDirectory
 import time
 
 from ...core.research_plan import MAX_PART, MAX_RECORD, decode, digest, encode, verify
-from ...core.study_request import computation, example
+from ...core.study_request import example
+from ...core.study_evidence import EvidencePlan, EvidenceRequest, experiment
+from ...domain.event_trial import evaluate_events
+from .event_inputs import stage_slices, generated_holdout
 from ...data_layer.research_snapshot import panel, synthetic
 from ...domain.daily_ridge import evaluate_trial
 from .events import Event, Job, View, result_for
@@ -58,6 +61,7 @@ def _isolated(
     device: str,
     deadline: float,
     check,
+    event_source: Local | None = None,
 ) -> dict:
     # A fixed local bootstrap and the previously allowlisted v1 worker package.
     # Neither site packages (CPU) nor controller credentials are inherited.
@@ -66,13 +70,26 @@ def _isolated(
         request = encode({"lag": lag, "frozen": frozen, "device": device})
         (tmp / "task").write_bytes(request)
         (tmp / "plan").write_bytes(encode(asdict(m.plan)))
-        (tmp / "runner.pyz").write_bytes(verify(worker_package(), m.plan.runner))
+        (tmp / "runner.pyz").write_bytes(
+            verify(worker_package(m.plan.template), m.plan.runner)
+        )
         (tmp / "study").write_bytes(verify(development, m.plan.study))
         if holdout is not None:
             (tmp / "holdout").write_bytes(verify(holdout, m.plan.holdout))
-        (tmp / "run.py").write_bytes(
-            Path(__file__).with_name("isolated.py").read_bytes()
-        )
+        entry = "isolated.py"
+        if isinstance(m.plan, EvidencePlan):
+            if event_source is None or device != "cpu":
+                raise ValueError("Unavailable event partition")
+            entry = "isolated_events.py"
+            stage_slices(
+                m.plan,
+                holdout if holdout is not None else development,
+                event_source,
+                tmp,
+                final=holdout is not None,
+                check=check,
+            )
+        (tmp / "run.py").write_bytes(Path(__file__).with_name(entry).read_bytes())
         args = [sys.executable, "-I", "-B"]
         env = {}
         if device == "cpu":
@@ -236,7 +253,7 @@ class Node:
             if accelerated:
                 self.authorize(m, "gpu")
             return compatible(r, cached=False, accelerated=accelerated, parity=True)
-        cached = self.ex.state.get(f"part-{m.plan.study}.bin", MAX_PART) is not None
+        cached = self.ledger.input_cached(m)
         return compatible(r, cached=cached, accelerated=False, parity=False)
 
     def announce(self, m: Release, device: str, state: str):
@@ -281,7 +298,7 @@ class Node:
                 if not self.ledger.flush(m, now):
                     self.skips[rkey] = "offline"
                     continue
-                if m.engine != engine():
+                if m.engine != engine(m.request.template):
                     self.skips[rkey] = "incompatible"
                     continue
                 with self.ex.authorized(r, self.grant, "research"):
@@ -313,9 +330,7 @@ class Node:
                     self.skips[rkey] = decision.reason
                     self.announce(m, device, "protected")
                     continue
-                cached = (
-                    self.ex.state.get(f"part-{m.plan.study}.bin", MAX_PART) is not None
-                )
+                cached = self.ledger.input_cached(m)
                 order = rank(
                     view.directive.priority,
                     self.ledger.age(rkey, now),
@@ -354,7 +369,9 @@ class Node:
         ):
             raise YieldWork("Admission changed")
         # Check the input first. A missing or corrupt dependency costs no attempt.
-        self.ledger.load(m, self.monitor.policy)
+        study = self.ledger.load(m, self.monitor.policy)
+        if isinstance(m.plan, EvidencePlan) and job.phase == "candidate":
+            self.ledger.stage_room(m.plan, study, self.monitor.policy, final=False)
         if (
             self.monitor.check(device == "gpu").action != "accept"
             or self.ex.directive(r) != new.directive
@@ -380,12 +397,18 @@ class Node:
         if not view.frozen or not view.freeze or len(view.results) != m.request.trials:
             raise Conflict("Winner is not frozen")
         # Worker-supplied scores alone cannot unlock a holdout.
-        frame = panel(p, study)
+        frame = None if isinstance(p, EvidencePlan) else panel(p, study)
         for lag, row in sorted(view.results.items()):
             check()
             if self.ex.directive(m.request) != view.directive:
                 raise YieldWork("Final control changed")
-            expected = evaluate_trial(p, *frame, lag, None)
+            if isinstance(p, EvidencePlan):
+                expected = evaluate_events(
+                    p, study, self.ex.state.require, lag, None, check=check
+                )
+            else:
+                assert frame is not None
+                expected = evaluate_trial(p, *frame, lag, None)
             if encode(expected) != encode(row):
                 raise Conflict("Cannot reproduce candidate")
         check()
@@ -399,6 +422,14 @@ class Node:
         view.reconfirm(self.ex, attempt=attempt)
         check()
         self.authorize(m, "holdout")
+        if isinstance(p, EvidencePlan):
+            if not isinstance(m.request, EvidenceRequest):
+                raise Conflict("Incompatible evidence request")
+            if m.request.snapshot == "synthetic":
+                return generated_holdout(m.request, p, self.ex.state)
+            if self.final_source is None:
+                raise PermissionError("Missing event holdout")
+            return verify(self.final_source.require(f"part-{p.holdout}.bin"), p.holdout)
         if m.request.snapshot == "synthetic":
             return verify(
                 encode(synthetic(p.seed)[m.request.train + m.request.validation :]),
@@ -517,6 +548,13 @@ class Node:
                 else None
             )
             check(force=True)
+            if isinstance(m.plan, EvidencePlan) and holdout is not None:
+                self.ledger.stage_room(m.plan, holdout, self.monitor.policy, final=True)
+            event_source = (
+                self.ex.state
+                if holdout is None or r.snapshot == "synthetic"
+                else self.final_source
+            )
             cached_name = f"verified-{job.experiment}.json"
             cache = self.ex.state.get(cached_name)
             cached = False
@@ -537,13 +575,26 @@ class Node:
                     device,
                     deadline,
                     check,
+                    event_source,
                 )
             check(local_only=True)
-            if computation(m.plan, job.lag, frozen=view.frozen) != job.experiment:
+            if experiment(m.plan, job.lag, frozen=view.frozen) != job.experiment:
                 raise Conflict("Stale dependency key")
-            cpu = evaluate_trial(
-                m.plan, *panel(m.plan, study, holdout), job.lag, view.frozen
-            )
+            if isinstance(m.plan, EvidencePlan):
+                if event_source is None:
+                    raise PermissionError("Missing event storage")
+                cpu = evaluate_events(
+                    m.plan,
+                    holdout if holdout is not None else study,
+                    event_source.require,
+                    job.lag,
+                    view.frozen,
+                    check=lambda: check(local_only=True),
+                )
+            else:
+                cpu = evaluate_trial(
+                    m.plan, *panel(m.plan, study, holdout), job.lag, view.frozen
+                )
             if encode(cpu) != encode(candidate):
                 raise Conflict("Independent CPU replay mismatch")
             check(local_only=True)

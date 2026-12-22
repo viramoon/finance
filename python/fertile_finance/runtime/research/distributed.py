@@ -13,6 +13,7 @@ import time
 
 from ...core.research_plan import check_digest, check_int, encode
 from ...core.study_request import Directive, example
+from ...core.study_evidence import CATEGORIES, sample_request
 from .events import View
 from .brief import latest
 from .exchange import Exchange, Release, engine, private_json
@@ -70,11 +71,20 @@ def parser():
     p = argparse.ArgumentParser(description=__doc__)
     commands = p.add_subparsers(dest="operation", required=True)
     commands.add_parser("demo")
+    factors = commands.add_parser("factors")
+    factors.add_argument("--root", type=Path, required=True)
+    factors.add_argument("--head", type=check_digest)
+    factors.add_argument("--data-root", type=Path)
+    factors.add_argument("--approval", type=Path)
     sensor = commands.add_parser("measure")
     for name in ("root", "signals", "policy"):
         sensor.add_argument("--" + name, type=Path, required=True)
     spec = commands.add_parser("example")
     spec.add_argument("--expires-at", type=int)
+    spec.add_argument("--template", choices=tuple(CATEGORIES))
+    projection = commands.add_parser("project", allow_abbrev=False)
+    for name in ("spec", "records", "approval", "source", "holdout-source"):
+        projection.add_argument("--" + name, required=True, type=Path)
     check = commands.add_parser("qualify")
     check.add_argument("--root", required=True, type=Path)
     for name in ("worker", "sync", "inspect", "weekly"):
@@ -116,6 +126,15 @@ def parser():
 
 
 def launch(a: argparse.Namespace) -> dict:
+    if a.operation == "factors":
+        from .factor_store import DurableFactorCatalog
+
+        store = DurableFactorCatalog(a.root)
+        if a.data_root is None and a.approval is None:
+            return store.read(expected=a.head).brief()
+        if a.data_root is None or a.approval is None or a.head is not None:
+            raise ValueError("Publish with a separate read root and reviewed approval")
+        return store.publish(a.data_root, a.approval)
     if a.operation == "sync":
         if a.stops_only and (a.observe_only or a.verify or a.verify_existing):
             raise ValueError("A stop pass cannot observe or verify")
@@ -130,10 +149,19 @@ def launch(a: argparse.Namespace) -> dict:
         return measure(a.root, a.signals, a.policy)
     if a.operation == "demo":
         return demo()
-    if a.operation == "example":
-        spec = example(
-            a.expires_at if a.expires_at is not None else int(time.time()) + 86400
+    if a.operation == "project":
+        from .event_inputs import project
+
+        return project(
+            spec=a.spec,
+            records=a.records,
+            approval=a.approval,
+            source=a.source,
+            holdout_source=a.holdout_source,
         )
+    if a.operation == "example":
+        expires = a.expires_at if a.expires_at is not None else int(time.time()) + 86400
+        spec = sample_request(a.template, expires) if a.template else example(expires)
         return {"content": encode(asdict(spec)).decode()}
     if a.operation == "qualify":
         state = Local(a.root)

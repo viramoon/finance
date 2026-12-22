@@ -232,3 +232,98 @@ fn only_coherent_simulation_evidence_can_accompany_synthetic_history() {
         assert_eq!(read(&invalid), entry);
     }
 }
+
+fn evidence() -> Value {
+    // Same simulation and expected digest as the Python, Web and UI fixtures.
+    json!({"as_of_ns":"1704067200000000000","baseline":"matched-direction-v1",
+        "batch_size":2,"budget":"bounded",
+        "card_digest":"c758fe7bc3901712ad5f1381f1674f4880ec749767c254b6069587fdbf35c619",
+        "category":"macro","compute":"cpu","cost_bps":"5","cpu_fallback":false,
+        "expires_at":4102444800_u64,"instrument":"SYN","latency_ns":"1",
+        "lookbacks":[2,3,5],"method":"grid","priority":1,"research_id":"simulation",
+        "retries":2,"schema":"research.v3","seed":42,"snapshot":"synthetic",
+        "source_id":"example","template":"event-surprise-v1","timezone":"UTC",
+        "train":12,"trials":3,"validation":10,"verification":"verified","version":1,
+        "visibility":"public","window_ns":"1800000000000"})
+}
+
+#[tokio::test]
+async fn evidence_binds_every_dimension_without_migrating_old_daily_plans() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    let ok = StatusCode::OK;
+    let e = evidence();
+    let preview = call(root, "/preview", Some(body(&e)), ok).await;
+    assert_eq!(preview, cli(root, "preview", &body(&e)));
+    assert_eq!(
+        preview["digest"],
+        "6be7a11f06a10a6b68b02c491955e67132c989d2d5d78a77f6ba2e3e1cca4f28"
+    );
+    assert_eq!(preview["canonical"], e.to_string());
+    assert_eq!(call(root, "", Some(body(&e)), ok).await["plan"], preview);
+    assert_eq!(cli(root, "register", &body(&e))["plan"], preview);
+    let mut newer = e.clone();
+    newer["as_of_ns"] = json!("1704067200000000001");
+    assert_ne!(
+        call(root, "/preview", Some(body(&newer)), ok).await["digest"],
+        preview["digest"]
+    );
+    call(root, "", Some(body(&newer)), StatusCode::CONFLICT).await;
+    call(root, "", Some(body(&mock())), ok).await;
+    assert_eq!(cli(root, "list", "")["items"].as_array().unwrap().len(), 2);
+    for (template, category) in [
+        ("event-surprise-v1", "earnings"),
+        ("news-window-v1", "news"),
+        ("prediction-audit-v1", "prediction"),
+        ("drawdown-audit-v1", "drawdown"),
+        ("expiry-pricing-v1", "expiry"),
+        ("intraday-direction-v1", "intraday"),
+    ] {
+        let mut spec = e.clone();
+        spec["template"] = json!(template);
+        spec["category"] = json!(category);
+        call(root, "/preview", Some(body(&spec)), ok).await;
+    }
+}
+
+#[tokio::test]
+async fn evidence_refuses_ambiguous_dates_permissions_and_unknown_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let bad = StatusCode::UNPROCESSABLE_ENTITY;
+    let e = evidence();
+    for (k, v) in [
+        ("schema", json!("research.v2")),
+        ("category", json!("intraday")),
+        ("timezone", json!("America/New_York")),
+        ("as_of_ns", json!("1704067200.000000001")),
+        ("latency_ns", json!(1)),
+        ("latency_ns", json!("-1")),
+        ("source_id", json!("../demo")),
+        ("source_id", json!("a非")),
+        ("instrument", json!("x")),
+        ("window_ns", json!("0")),
+        ("window_ns", json!("01")),
+        ("window_ns", json!("9".repeat(4096))),
+        ("grant", json!(true)),
+        ("visibility", json!("live")),
+        ("verification", json!("historical")),
+        ("compute", json!("gpu_only")),
+        ("model", json!("other")),
+        ("card_digest", Value::Null),
+        ("as_of_ns", json!("9223372036854775808")),
+        ("cost_bps", json!("0.00000000000000001")),
+        ("budget", json!("unlimited")),
+        ("trials", json!(4)),
+    ] {
+        let mut request = e.clone();
+        request[k] = v;
+        call(root, "/preview", Some(body(&request)), bad).await;
+    }
+    let mut daily = mock();
+    daily["visibility"] = Value::Null;
+    call(root, "/preview", Some(body(&daily)), bad).await;
+    let twice = e.to_string().replacen('{', r#"{"visibility":"public","#, 1);
+    call(root, "", Some(json!({"content":twice}).to_string()), bad).await;
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
+}

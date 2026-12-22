@@ -14,7 +14,9 @@ from ...core.research_plan import (
     digest,
     encode,
 )
-from ...core.study_request import Directive, computation
+from ...core.study_request import Directive
+from ...core.study_evidence import EvidencePlan, experiment
+from ...domain.event_trial import best_event, validation_score, validate_result
 from ...domain.daily_ridge import winner
 from ...domain.research_search import freeze_round
 from .exchange import Conflict, Exchange, Release
@@ -226,6 +228,9 @@ def result_for(ex: Exchange, m: Release, job: Job, key: str) -> dict:
         raise Conflict("Receipt bound to another computation")
     result = item["result"]
     p = m.plan
+    if isinstance(p, EvidencePlan):
+        validate_result(p, result, job.lag, final=job.phase == "holdout")
+        return result
     if job.phase == "candidate":
         if (
             not isinstance(result, dict)
@@ -369,8 +374,7 @@ class View:
         # proposal blocks expansion, even when its result has not arrived yet.
         while True:
             scores = {
-                lag: result["validation"]["rank_ic_1"]
-                for lag, result in self.results.items()
+                lag: validation_score(result) for lag, result in self.results.items()
             }
             frozen = freeze_round(
                 r.lookbacks,
@@ -385,7 +389,8 @@ class View:
             final = not frozen.candidates
             if final:
                 try:
-                    pick = winner(
+                    choose = best_event if isinstance(m.plan, EvidencePlan) else winner
+                    pick = choose(
                         [
                             {"lag": lag, "result": result}
                             for lag, result in self.results.items()
@@ -406,7 +411,7 @@ class View:
                     self.freeze or frozen.key,
                     lag,
                     "holdout" if final else "candidate",
-                    computation(m.plan, lag, frozen=self.frozen),
+                    experiment(m.plan, lag, frozen=self.frozen),
                 )
                 rows = batches.pop(job, [])
                 receipts = [a.last.result for a in rows if a.state == "accepted"]
@@ -436,7 +441,13 @@ class View:
             self.conflicts = len(batches)
             self.stop("review", "divergence")
         elif self.final is not None:
-            self.stop("complete", "none")
+            if (
+                isinstance(m.plan, EvidencePlan)
+                and not self.final["out_of_sample"]["evaluated"]
+            ):
+                self.stop("blocked", "no_score")
+            else:
+                self.stop("complete", "none")
         elif d.state == "paused":
             self.stop("paused", "paused")
         elif self.now >= r.expires_at:

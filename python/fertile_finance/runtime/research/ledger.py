@@ -8,7 +8,10 @@ import stat
 import time
 
 from ...core.research_plan import MAX_PART, MAX_RECORD, decode, digest, encode, verify
+from ...core.study_evidence import EvidencePlan
+from ...data_layer.event_projection import filename, index as slice_index, check_split
 from .events import Event
+from .package import worker_package
 from .exchange import (
     Conflict,
     Exchange,
@@ -76,6 +79,9 @@ class Ledger:
             id INTEGER PRIMARY KEY, reserved INTEGER NOT NULL, started INTEGER NOT NULL,
             transferred INTEGER
           );
+          CREATE TABLE IF NOT EXISTS development_cache (
+            sha256 TEXT PRIMARY KEY, bytes INTEGER NOT NULL, touched INTEGER NOT NULL
+          );
           CREATE TABLE IF NOT EXISTS seen (
             digest TEXT PRIMARY KEY, first_seen INTEGER NOT NULL
           );
@@ -90,18 +96,79 @@ class Ledger:
             "SELECT COUNT(*) FROM charges WHERE digest=?", (key,)
         ).fetchone()[0]
 
+    def input_cached(self, m: Release) -> bool:
+        data = self.ex.state.get(f"part-{m.plan.study}.bin", MAX_PART)
+        if data is None:
+            return False
+        if not isinstance(m.plan, EvidencePlan):
+            return True
+        return all(
+            (self.ex.state.root / filename(key)).is_file()
+            and (self.ex.state.root / filename(key)).lstat().st_size == size
+            for key, size, _ in slice_index(m.plan, data, final=False)
+        )
+
+    def _room(
+        self, limit: int | None, reserve: int, keep: set[str], *, evict: bool
+    ) -> bool:
+        """Only reclaim previously checked, replicated development payloads."""
+        if limit is None:
+            return True
+        used = sum(
+            file.lstat().st_size
+            for folder in (self.ex.state, self.ex.cache)
+            for file in folder.root.iterdir()
+        )
+        if used + reserve <= limit:
+            return True
+        for key, size in self.db.execute(
+            "SELECT sha256,bytes FROM development_cache ORDER BY touched,sha256"
+        ).fetchall():
+            if key in keep:
+                continue
+            name = filename(key)
+            local = self.ex.state.get(name, size)
+            if local is None:
+                continue
+            verify(local, key)
+            if evict:
+                # Caller holds the controller's Local lock. Never remove the
+                # index, authority, witness, charge, result or disclosure log.
+                (self.ex.state.root / name).unlink()
+                self.ex.state.flush()
+                with self.db:
+                    self.db.execute(
+                        "DELETE FROM development_cache WHERE sha256=?", (key,)
+                    )
+            used -= len(local)
+            if used + reserve <= limit:
+                return True
+        return False
+
+    def stage_room(self, plan: EvidencePlan, data: bytes, policy, *, final: bool):
+        parts = slice_index(plan, data, final=final)
+        reserve = (
+            sum(n for _, n, _ in parts)
+            + 4 * MAX_RECORD
+            + len(worker_package(plan.template))
+        )
+        if not self._room(
+            policy.max_local_bytes, reserve, {k for k, _, _ in parts}, evict=True
+        ):
+            raise PermissionError("Insufficient scratch space for this projection")
+
     def fits(self, m: Release, device: str, policy, *, verification=False) -> bool:
         seconds = min(policy.attempt_seconds, m.plan.attempt_seconds)
         cached = self.ex.state.get(f"part-{m.plan.study}.bin", MAX_PART) is not None
-        if policy.max_local_bytes is not None:
-            used = sum(
-                file.lstat().st_size
-                for folder in (self.ex.state, self.ex.cache)
-                for file in folder.root.iterdir()
-            )
-            if used + (0 if cached else MAX_PART) + MAX_RECORD > policy.max_local_bytes:
-                return False
-        if not cached and not self.can_fetch(policy.max_input_bytes, MAX_PART):
+        estimate = MAX_RECORD if isinstance(m.plan, EvidencePlan) else MAX_PART
+        if not self._room(
+            policy.max_local_bytes,
+            (0 if cached else estimate) + MAX_RECORD,
+            set(),
+            evict=False,
+        ):
+            return False
+        if not cached and not self.can_fetch(policy.max_input_bytes, estimate):
             return False
         key = m.request.key
         # Conservative reservations include unknown crash costs. Local limits
@@ -137,8 +204,17 @@ class Ledger:
 
     def load(self, m: Release, policy) -> bytes:
         row = None
+        if m.request.compute == "data_local" and not self.input_cached(m):
+            raise MissingInput("Preload all approved parts on this host")
         if self.ex.state.get(f"part-{m.plan.study}.bin", MAX_PART) is None:
-            row = self.reserve_input(policy.max_input_bytes, MAX_PART)
+            if isinstance(m.plan, EvidencePlan) and not self._room(
+                policy.max_local_bytes, 2 * MAX_RECORD, set(), evict=True
+            ):
+                raise PermissionError("No space for a projection index")
+            row = self.reserve_input(
+                policy.max_input_bytes,
+                MAX_RECORD if isinstance(m.plan, EvidencePlan) else MAX_PART,
+            )
         try:
             data = m.load_input(self.ex, self.grant)
         except MissingInput:
@@ -147,6 +223,51 @@ class Ledger:
             raise
         if row is not None:
             self.input_received(row, len(data))
+        if isinstance(m.plan, EvidencePlan):
+            with self.ex.authorized(m.request, self.grant, "research"):
+                parts = slice_index(m.plan, data, final=False)
+                keep = {key for key, _, _ in parts}
+                for key, size, _ in parts:
+                    name = filename(key)
+                    cached = self.ex.state.get(name, size)
+                    if cached is None:
+                        if m.request.compute == "data_local":
+                            raise MissingInput("Missing preloaded projection slice")
+                        if not self._room(
+                            policy.max_local_bytes, size + MAX_RECORD, keep, evict=True
+                        ):
+                            raise PermissionError(
+                                "Cannot retain another projection slice"
+                            )
+                        charge = self.reserve_input(policy.max_input_bytes, size)
+                        cached = self.ex.inputs.get(name, size)
+                        self.input_received(
+                            charge, len(cached) if cached is not None else 0
+                        )
+                        if cached is None:
+                            raise MissingInput("Missing event slice")
+                        if len(cached) != size:
+                            raise Conflict("Unexpected event slice size")
+                        self.ex.state.put(name, verify(cached, key))
+                        with self.db:
+                            self.db.execute(
+                                "INSERT OR REPLACE INTO development_cache VALUES(?,?,?)",
+                                (key, size, time.time_ns()),
+                            )
+                    else:
+                        with self.db:
+                            self.db.execute(
+                                "UPDATE development_cache SET touched=? WHERE sha256=?",
+                                (time.time_ns(), key),
+                            )
+                    verify(cached, key)
+                check_split(
+                    m.plan,
+                    data,
+                    self.ex.state.require,
+                    m.request.train,
+                    m.request.validation,
+                )
         return data
 
     def account(self, attempt: str, cpu: int, gpu: int):

@@ -1,0 +1,571 @@
+"""No real storage or accounts. Exercise both controlled and fixture transports."""
+
+from copy import deepcopy
+from dataclasses import asdict, replace
+from decimal import Decimal, localcontext
+from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import time
+import unittest
+from unittest.mock import patch
+from zipfile import ZipFile
+
+from test_distributed_recovery import SyntheticRemote
+
+from fertile_finance.core.research_decimal import RESEARCH_CONTEXT
+from fertile_finance.core.research_plan import decode, digest, encode, MAX_RECORD
+from fertile_finance.core.study_request import example
+from fertile_finance.core.study_evidence import (
+    CATEGORIES,
+    DAY_NS,
+    EvidencePlan,
+    EvidenceRequest,
+    experiment,
+    load_request,
+    sample_request,
+)
+from fertile_finance.data_layer.event_projection import (
+    filename,
+    index,
+    partition,
+    read_rows,
+)
+from fertile_finance.domain.event_windows import (
+    Pair,
+    Window,
+    european_value,
+    observation,
+)
+from fertile_finance.domain.event_trial import evaluate_events, validate_result
+from fertile_finance.runtime.research import event_inputs, reporting, storage
+from fertile_finance.runtime.research.event_inputs import (
+    _synthetic_rows,
+    project,
+    synthetic_plan,
+    verify_simulation,
+)
+from fertile_finance.runtime.research.events import View
+from fertile_finance.runtime.research.exchange import Exchange, MissingInput, engine
+from fertile_finance.runtime.research.node import Node
+from fertile_finance.runtime.research.package import worker_package, EVENT_MODULES
+from fertile_finance.runtime.research.resources import (
+    Monitor,
+    fixture_policy,
+    fixture_sample,
+)
+from fertile_finance.runtime.research.storage import Local
+
+D = Decimal
+TEMPLATE = "event-surprise-v1"
+EXPIRY = 4102444800
+
+
+class EvidenceTest(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.dev, self.vault = Local(self.root / "dev"), Local(self.root / "vault")
+        self.r = sample_request(TEMPLATE, EXPIRY)
+
+    def write(self, name, value):
+        file = self.root / name
+        file.write_bytes(value if isinstance(value, bytes) else encode(value))
+        file.chmod(0o600)
+        return file
+
+    def peer(self, name, request, *, final=False, config=None, grant=None):
+        state = Local(self.root / name)
+        ex = Exchange.connect(state, config, None if config else self.root / "share")
+        if config:
+            monitor = Monitor(
+                state,
+                self.write(name + "-policy", asdict(fixture_policy())),
+                self.write(name + "-sample", asdict(fixture_sample(int(time.time())))),
+                isolated=False,
+            )
+        else:
+            monitor = Monitor(state, None, None, isolated=True)
+        node = Node(
+            ex,
+            monitor,
+            grant=grant,
+            only=request.key,
+            phase="holdout" if final else "candidate",
+            final_source=self.vault if final else None,
+        )
+        self.addCleanup(node.close)
+        return node
+
+    def test_cross_language_wire_and_daily_byte_identity(self):
+        self.assertEqual(
+            self.r.key,
+            "6be7a11f06a10a6b68b02c491955e67132c989d2d5d78a77f6ba2e3e1cca4f28",
+        )
+        self.assertEqual(
+            engine(), "1db21362bb0d82c96a9e154cf7098ee0cf9f2a316fd61008e9716954ab7252f5"
+        )
+        self.assertEqual(
+            digest(worker_package()),
+            "ab78b19565eceb48f572cbfe5d7508157fc590310dc480c98111344e5670cc1d",
+        )
+        daily = example(2000000000)
+        self.assertEqual(
+            daily.key,
+            "d0042e137d7c57b6944576c2e6a908e4ff71a0749b361e866b35d880a7d7820b",
+        )
+        for r in [daily, self.r]:
+            self.assertEqual(load_request(encode(asdict(r)), r.key), r)
+        with ZipFile(BytesIO(worker_package(TEMPLATE))) as z:
+            self.assertEqual(
+                {n for n in z.namelist() if "__" not in n},
+                {"fertile_finance/" + n for n in EVENT_MODULES},
+            )
+            self.assertFalse(
+                any("storage" in n or "gateway" in n for n in z.namelist())
+            )
+        self.assertNotEqual(engine(TEMPLATE), engine())
+        with self.assertRaises(ValueError):
+            worker_package("echo")
+        for k, v in [
+            ("schema", "research.v2"),
+            ("category", "intraday"),
+            ("timezone", "America/New_York"),
+            ("as_of_ns", "1704067200.000000001"),
+            ("latency_ns", 1),
+            ("latency_ns", "-1"),
+            ("source_id", "../demo"),
+            ("source_id", "a非"),
+            ("instrument", "x"),
+            ("window_ns", "0"),
+            ("window_ns", "01"),
+            ("window_ns", "9" * 4096),
+            ("grant", True),
+            ("visibility", "live"),
+            ("verification", "historical"),
+            ("compute", "gpu_only"),
+            ("model", "other"),
+            ("card_digest", None),
+            ("as_of_ns", "9223372036854775808"),
+            ("cost_bps", "0.00000000000000001"),
+            ("budget", "unlimited"),
+            ("trials", 4),
+        ]:
+            with self.subTest(key=k), self.assertRaises((TypeError, ValueError)):
+                raw = encode(asdict(self.r) | {k: v})
+                load_request(raw, digest(raw))
+        dup = encode(asdict(self.r)).replace(b"{", b'{"visibility":"public",', 1)
+        with self.assertRaises(ValueError):
+            load_request(dup, digest(dup))
+
+    def test_every_template_in_separate_isolated_workers_through_report(self):
+        publisher = Exchange.connect(
+            Local(self.root / "pub"), None, self.root / "share"
+        )
+        assert isinstance(publisher.inputs, Local)
+        daily = publisher.publish(example(EXPIRY))
+        for i, t in enumerate(CATEGORIES):
+            with self.subTest(template=t):
+                request = replace(
+                    sample_request(t, EXPIRY), research_id="sample-" + str(i)
+                )
+                m = publisher.publish(request)
+                self.assertIn(request.key, publisher.manifests())
+                self.assertIn(daily.request.key, publisher.manifests())
+                self.assertEqual(
+                    len(list(publisher.inputs.root.glob("v2-release-*"))), 1
+                )
+                self.assertFalse(
+                    (publisher.inputs.root / f"part-{m.plan.holdout}.bin").exists()
+                )
+                dev = self.peer("node-" + str(i), request)
+                reviewer = self.peer("audit-" + str(i), request, final=True)
+                self.assertEqual(reviewer.once(), "idle")
+                with patch.object(
+                    event_inputs, "synthetic_plan", side_effect=AssertionError
+                ):
+                    self.assertEqual(
+                        [dev.once() for _ in range(4)], ["accepted"] * 3 + ["idle"]
+                    )
+                self.assertFalse(list(dev.ex.state.root.glob(f"*{m.plan.holdout}*")))
+                self.assertEqual(reviewer.once(), "accepted")
+                view = View.read(reviewer.ex, m, int(time.time()))
+                progress = reporting.snapshot(
+                    reviewer.ex, view, None, monitor=reviewer.monitor, source=self.vault
+                )
+                self.assertEqual(progress["status"], "complete")
+                self.assertEqual(progress["verdict"], "simulation")
+                self.assertNotIn("finding", progress)
+                event = progress["event_finding"]
+                self.assertGreater(event["evaluated"], 0)
+                self.assertEqual(event["development_sha256"], m.plan.study)
+                self.assertEqual(event["code_sha256"], m.plan.runner)
+                raw = reviewer.ex.state.require(
+                    "report-" + progress["report"] + ".json", 1 << 20
+                )
+                self.assertEqual(digest(raw), progress["report"])
+                report = decode(raw)
+                self.assertEqual(report["schema"], "event-evidence.v1")
+                self.assertEqual(report["spec"]["card_digest"], request.card_digest)
+                self.assertNotIn(b"rank_ic", raw)
+                self.assertIn("no_significance", report["limits"])
+                self.assertIn("no_factor_approval", report["limits"])
+
+    def test_content_keys_and_no_access_to_future_rows_in_candidate_check(self):
+        p = synthetic_plan(self.r, self.dev, self.vault)
+
+        def bounded(r):
+            for i, x in enumerate(_synthetic_rows(r)):
+                if i == r.train + r.validation:
+                    raise AssertionError("early reveal")
+                yield x
+
+        with patch.object(event_inputs, "_synthetic_rows", side_effect=bounded):
+            verify_simulation(self.r, p)
+        for change in [
+            {"card_digest": "a" * 64},
+            {"visibility": "recorded"},
+            {"as_of_ns": str(int(self.r.as_of_ns) + 1)},
+            {"latency_ns": "2"},
+            {"instrument": "QQQ"},
+            {"source_id": "other"},
+            {"method": "random"},
+            {"seed": 3},
+            {"cost_bps": "5.01"},
+            {"window_ns": "1200000000000"},
+        ]:
+            r = replace(self.r, **change)
+            with self.assertRaises(ValueError):
+                r.bind(p)
+            self.assertNotEqual(
+                experiment(synthetic_plan(r, self.dev, self.vault), 2), experiment(p, 2)
+            )
+        self.assertNotEqual(
+            experiment(p, 2), experiment(replace(p, runner="0" * 64), 2)
+        )
+        with self.assertRaises(ValueError):
+            verify_simulation(self.r, replace(p, study="f" * 64))
+        with self.assertRaises(ValueError):
+            evaluate_events(p, b"", self.dev.require, 2, ["3", p.design])
+
+    def test_paired_rolls_exclusions_and_impossible_receipt(self):
+        w = Window(2)
+        w.add(1, 3, Pair(True, False, "a"))
+        w.add(2, 4, Pair(False, True, "a"))
+        w.add(3, 4, Pair(False, False, "b"))
+        w.add(5, 6, "withdrawn")
+        w.add(6, 9, Pair(True, False, "a"))
+        y = w.result()
+        self.assertEqual((y["evaluated"], y["joint_misses"], y["score"]), (3, 1, "0.5"))
+        self.assertEqual(y["reasons"], {"overlap": 1, "withdrawn": 1})
+        self.assertEqual(y["groups"], {"a": [2, 2, 0], "b": [1, 0, 0]})
+        self.assertIsNone(Window(3).result()["hit_rate"])
+        p = synthetic_plan(self.r, self.dev, self.vault)
+        result = evaluate_events(
+            p, self.dev.require(f"part-{p.study}.bin"), self.dev.require, 2, None
+        )
+        validate_result(p, result, 2, final=False)
+        for k, v in [
+            ("hit_rate", "0"),
+            ("score", "NaN"),
+            ("joint_misses", 10),
+            ("overlapping", 1),
+            ("mean_net_return", None),
+        ]:
+            bad = deepcopy(result)
+            bad["validation"][k] = v
+            with self.assertRaises(ValueError):
+                validate_result(p, bad, 2, final=False)
+
+    def test_independent_expiry_price_and_execution_boundaries(self):
+        # One ACT/365 day at zero carry. Independent high-precision reference.
+        for right in ("call", "put"):
+            mark = european_value(D(100), D(100), D(".20"), D(0), DAY_NS, right)
+            self.assertLess(abs(mark - D("0.41762995960262")), D("1e-13"))
+        with self.assertRaises(ValueError):
+            european_value(D(100), D(100), D(0), D(0), DAY_NS, "call")
+        r = sample_request("expiry-pricing-v1", EXPIRY)
+        p = synthetic_plan(r, self.dev, self.vault)
+        row = next(_synthetic_rows(r))
+        self.assertIsInstance(observation(p, row, int(r.as_of_ns)), Pair)
+        for k, v, reason in [
+            ("quote_ns", row["decision_ns"], "expiry_mismatch"),
+            (
+                "quote_ns",
+                str(int(row["decision_ns"]) + int(r.window_ns) + 2),
+                "expiry_mismatch",
+            ),
+            ("expiry_ns", str(int(row["through_ns"]) + DAY_NS), "expiry_mismatch"),
+            ("size", "0", "untradable"),
+            ("bid", "0.24", "untradable"),
+            ("bid", "0.111", "untradable"),
+            ("iv", "0.60", "iv_outside_quote"),
+        ]:
+            changed = deepcopy(row)
+            changed["observation"][k] = v
+            self.assertEqual(observation(p, changed, int(r.as_of_ns)), reason)
+
+    def test_earnings_basis_intraday_and_prediction_vintages(self):
+        from fertile_finance.core.macro_event import row_digest
+
+        for category in ("earnings", "macro"):
+            r = replace(self.r, category=category)
+            p = synthetic_plan(r, self.dev, self.vault)
+            row = next(_synthetic_rows(r))
+            cutoff = int(row["settled_ns"])
+            with localcontext(RESEARCH_CONTEXT):
+                self.assertIsInstance(observation(p, row, cutoff), Pair)
+                with self.assertRaises(ValueError):
+                    observation(p, row, cutoff - 1)
+                with self.assertRaises(ValueError):
+                    observation(
+                        p,
+                        row | {"available_ns": str(int(row["decision_ns"]) + 1)},
+                        cutoff,
+                    )
+                forecast = row["observation"]["events"][0]
+                if category == "earnings":
+                    forecast["details"]["split_basis"] = "later"
+                else:
+                    forecast["unit"] = "USD"
+                forecast["row_sha256"] = row_digest(forecast)
+                self.assertEqual(
+                    observation(p, row, cutoff), "missing_comparable_snapshot"
+                )
+        r = sample_request("intraday-direction-v1", EXPIRY)
+        p = synthetic_plan(r, self.dev, self.vault)
+        row = next(_synthetic_rows(r))
+        row["observation"]["session_close_ns"] = row["decision_ns"]
+        self.assertEqual(observation(p, row, int(r.as_of_ns)), "outside_session")
+        with self.assertRaises(ValueError):
+            replace(r, window_ns="1")
+        r = sample_request("prediction-audit-v1", EXPIRY)
+        p = synthetic_plan(r, self.dev, self.vault)
+        row = next(_synthetic_rows(r))
+        row["observation"]["origin"] = "self_report"
+        self.assertEqual(observation(p, row, int(r.as_of_ns)), "self_report")
+        row["observation"]["revised_ns"] = row["settled_ns"]
+        with self.assertRaises(ValueError):
+            observation(p, row, int(r.as_of_ns))
+        row["observation"] = {"gap": "unsettled"}
+        self.assertEqual(observation(p, row, 0), "unsettled")
+
+    def projection(self, request=None, *, mutate=None, approve=True):
+        r = replace(request or self.r, snapshot="0" * 64)
+        rows = list(_synthetic_rows(r))
+        if mutate:
+            mutate(rows)
+        content = b"".join(encode(row) + b"\n" for row in rows)
+        grant = {
+            "schema": "projection-grant.v1",
+            "design": r.design,
+            "input_sha256": digest(content),
+            "license_digest": digest(b"simulated-use"),
+            "record_local": True,
+            "derive_non_display": True,
+            "cross_device": approve,
+            "retain_outputs": True,
+            "redistribute": False,
+            "expires_at": EXPIRY,
+        }
+        result = project(
+            spec=self.write("spec", asdict(r)),
+            records=self.write("records", content),
+            approval=self.write("approval", grant),
+            source=self.dev.root,
+            holdout_source=self.vault.root,
+        )
+        bound = load_request(result["content"].encode(), result["request"])
+        self.assertIsInstance(bound, EvidenceRequest)
+        self.assertEqual(bound.snapshot, result["snapshot"])
+        return bound
+
+    def test_projection_grants_bounded_rows_and_prepublication_cut(self):
+        with self.assertRaises(PermissionError):
+            self.projection(approve=False)
+        for mutate in [
+            lambda rows: rows[0].update(extra="hidden"),
+            lambda rows: rows[0].update(settled_ns=rows[self.r.train]["decision_ns"]),
+            lambda rows: rows[self.r.train].update(settled_ns=rows[-1]["decision_ns"]),
+            lambda rows: rows[0].update(observation={"payload": "body"}),
+            lambda rows: rows[0].update(benchmark=False),
+            lambda rows: rows[0]["observation"]["events"][0]["details"].update(
+                body="not for distribution"
+            ),
+            lambda rows: rows.insert(1, rows[0]),
+            lambda rows: rows.reverse(),
+        ]:
+            with self.assertRaises(ValueError):
+                self.projection(mutate=mutate)
+            self.assertFalse(list(self.dev.root.glob("plan-*")))
+        with self.assertRaises(ValueError):
+            partition(
+                [{"too_big": "x" * MAX_RECORD}],
+                self.dev.put,
+                phase="development",
+                design=self.r.design,
+                license_digest="0" * 64,
+            )
+        r = self.projection()
+        self.assertEqual(self.projection(), r)
+        p = EvidencePlan.load(
+            self.dev.require("plan-" + r.snapshot + ".json"), r.snapshot
+        )
+        self.assertFalse((self.dev.root / ("part-" + p.holdout + ".bin")).exists())
+        self.assertTrue((self.vault.root / ("part-" + p.holdout + ".bin")).exists())
+
+    def test_controlled_slices_separate_purposes_replay_and_restore(self):
+        r = self.projection()
+        config = self.write(
+            "transport",
+            b"[research-in]\ntype=drive\nroot_folder_id=fixtureInput\n"
+            b"[research-out]\ntype=drive\nroot_folder_id=fixtureOutput\n",
+        )
+
+        def approval(role, purposes):
+            return self.write(
+                role + "-auth",
+                {
+                    "schema": "study-grant.v2",
+                    "request": r.key,
+                    "snapshot": r.snapshot,
+                    "expires_at": r.expires_at,
+                    "input": "fixtureInput",
+                    "output": "fixtureOutput",
+                    "purposes": purposes,
+                    "derive_non_display": True,
+                    "retain_outputs": True,
+                    "cross_device": True,
+                    "redistribute": False,
+                    "cohort": "1" * 64,
+                    "sole_evaluator": "holdout" in purposes,
+                },
+            )
+
+        pub = approval("pub", ["publish", "report"])
+        worker = approval("worker", ["research"])
+        check = approval("evaluator", ["research", "report", "holdout"])
+        remote = SyntheticRemote()
+        with patch.object(storage, "command", side_effect=remote):
+            ex = Exchange.connect(Local(self.root / "pub"), config, None)
+            with self.assertRaises(PermissionError):
+                ex.publish(r, source=self.dev, grant=worker)
+            m = ex.publish(r, source=self.dev, grant=pub)
+            assert isinstance(m.plan, EvidencePlan)
+            hidden = self.vault.require("part-" + m.plan.holdout + ".bin")
+            for key, _, _ in index(m.plan, hidden, final=True):
+                self.assertNotIn(("research-in:", filename(key)), remote.objects)
+            self.assertNotIn(
+                ("research-in:", f"part-{m.plan.holdout}.bin"), remote.objects
+            )
+            candidate = self.peer("node", r, config=config, grant=worker)
+            reviewer = self.peer("audit", r, config=config, grant=check, final=True)
+            with self.assertRaises(PermissionError):
+                candidate.authorize(m, "holdout")
+            self.assertEqual(reviewer.once(), "idle")
+            self.assertEqual(
+                [candidate.once() for _ in range(4)], ["accepted"] * 3 + ["idle"]
+            )
+            self.assertFalse(any("v2-open-" in name for (_, name) in remote.objects))
+            self.assertEqual(reviewer.once(), "accepted")
+            self.assertEqual(sum("v2-open-" in name for (_, name) in remote.objects), 1)
+
+            def verify():
+                return reporting.verify_final(
+                    reviewer.ex,
+                    View.read(reviewer.ex, m, int(time.time())),
+                    check,
+                    self.vault,
+                    reviewer.monitor,
+                )
+
+            key, verdict = verify()
+            self.assertIn(verdict, ("rejected", "inconclusive"))
+            self.assertEqual(verify(), (key, verdict))
+            self.assertIn("backend", remote.calls)
+            check.write_bytes(b"{}")
+            with self.assertRaises(PermissionError):
+                verify()
+
+    def test_interrupted_input_metering_cache_removal_and_local_only(self):
+        publisher = Exchange.connect(
+            Local(self.root / "publisher"), None, self.root / "share"
+        )
+        m = publisher.publish(self.r)
+        assert isinstance(m.plan, EvidencePlan)
+        node = self.peer("node", self.r)
+        state = node.ex.state
+        store = node.ledger
+        policy = fixture_policy()
+        raw = publisher.inputs.require(f"part-{m.plan.study}.bin")
+        ((key, size, _),) = index(m.plan, raw, final=False)
+        name = filename(key)
+        original = node.ex.inputs.get
+
+        def interrupted(name, limit=MAX_RECORD):
+            if name.startswith("slice-"):
+                raise OSError("lost input")
+            return original(name, limit)
+
+        with patch.object(node.ex.inputs, "get", side_effect=interrupted):
+            with self.assertRaises(OSError):
+                store.load(m, policy)
+        self.assertEqual(store.count(self.r.key), 0)
+        self.assertFalse(store.input_cached(m))
+        self.assertFalse(store.can_fetch(len(raw) + size - 1, 0))
+        with self.assertRaises(PermissionError):
+            store.load(m, replace(policy, max_input_bytes=len(raw) + size))
+        self.assertEqual(store.load(m, policy), raw)
+        self.assertTrue(store.input_cached(m))
+        with self.assertRaises(PermissionError):
+            store.stage_room(
+                m.plan, raw, replace(policy, max_local_bytes=0), final=False
+            )
+        self.assertTrue(store.input_cached(m))
+        state.put("audit.bin", b"permanent")
+        used = sum(
+            f.lstat().st_size
+            for folder in (state, node.ex.cache)
+            for f in folder.root.iterdir()
+        )
+        self.assertTrue(store._room(used - 1, 0, set(), evict=True))
+        self.assertFalse((state.root / name).exists())
+        self.assertEqual(state.require("audit.bin"), b"permanent")
+        self.assertEqual(state.require(f"part-{m.plan.study}.bin"), raw)
+        local = replace(m, request=replace(self.r, compute="data_local"))
+        with patch.object(node.ex.inputs, "get", side_effect=AssertionError):
+            self.assertIsNone(node.device(local))
+            with self.assertRaises(MissingInput):
+                store.load(local, policy)
+        self.assertEqual(store.load(m, policy), raw)
+        self.assertEqual(node.device(local), "cpu")
+        (state.root / name).write_bytes(b"x" * size)
+        with self.assertRaises(ValueError):
+            store.load(m, policy)
+
+    def test_multi_slice_input_stream_and_tamper_detection(self):
+        r = replace(self.r, snapshot="0" * 64)
+
+        def duplicate(rows):
+            first = rows[0]
+            rows[:1] = [first | {"ref": f"{i:064x}"} for i in range(1200)]
+
+        bound = self.projection(r, mutate=duplicate)
+        p = EvidencePlan.load(
+            self.dev.require(f"plan-{bound.snapshot}.json"), bound.snapshot
+        )
+        raw = self.dev.require(f"part-{p.study}.bin")
+        parts = index(p, raw, final=False)
+        self.assertGreater(len(parts), 1)
+        rows = read_rows(p, raw, self.dev.require, final=False)
+        self.assertEqual(sum(1 for _ in rows), r.train + r.validation + 1199)
+        result = evaluate_events(p, raw, self.dev.require, 2, None)
+        self.assertEqual(result["train"]["overlapping"], 1199)
+        for bad in [raw + b" ", raw[:-1]]:
+            with self.assertRaises(ValueError):
+                index(p, bad, final=False)
+        last = self.dev.root / filename(parts[-1][0])
+        last.write_bytes(b"{}\n")
+        with self.assertRaises(ValueError):
+            list(read_rows(p, raw, self.dev.require, final=False))

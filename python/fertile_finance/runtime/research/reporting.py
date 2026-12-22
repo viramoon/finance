@@ -16,7 +16,10 @@ from ...core.research_plan import (
     encode,
     verify,
 )
-from ...core.study_request import Control, Directive, Request
+from ...core.study_request import Control, Directive
+from ...core.study_evidence import load_request, EvidencePlan, EvidenceRequest
+from ...domain.event_trial import evaluate_events, best_event, validation_score
+from .event_inputs import generated_holdout
 from ...data_layer.research_snapshot import panel, synthetic
 from ...domain.daily_ridge import evaluate_trial, winner
 from ...domain.research_search import selection_diagnostics
@@ -121,7 +124,7 @@ def verify_final(
     m = v.manifest
     r = m.request
     if (
-        m.engine != engine()
+        m.engine != engine(r.template)
         or v.final is None
         or not v.frozen
         or v.status != "complete"
@@ -181,51 +184,89 @@ def _replay(
 
     check()
     study = account.load(m, monitor.policy)
-    frame = panel(p, study)
+    frame = None if isinstance(p, EvidencePlan) else panel(p, study)
     decisions = []
     for lag, result in sorted(v.results.items()):
         check()
-        replay = evaluate_trial(p, *frame, lag, None)
+        if isinstance(p, EvidencePlan):
+            replay = evaluate_events(p, study, ex.state.require, lag, None, check=check)
+        else:
+            assert frame is not None
+            replay = evaluate_trial(p, *frame, lag, None)
         if encode(replay) != encode(result):
             raise Conflict("Candidate replay differs")
         decisions.append({"lag": lag, "result": replay})
-    selected = winner(decisions)
+    selected = (
+        best_event(decisions) if isinstance(p, EvidencePlan) else winner(decisions)
+    )
     check()
     v.reconfirm(ex)
     exposure(ex, m, v.freeze, grant)
     check()
-    if r.snapshot == "synthetic":
-        hidden = encode(synthetic(p.seed)[r.train + r.validation :])
+    if isinstance(p, EvidencePlan):
+        if not isinstance(r, EvidenceRequest):
+            raise Conflict("Invalid evidence plan")
+        if r.snapshot == "synthetic":
+            reader = ex.state
+            hidden = generated_holdout(r, p, reader)
+        else:
+            if source is None:
+                raise PermissionError("Separate final input required")
+            reader = source
+            hidden = reader.require(f"part-{p.holdout}.bin")
+        final = evaluate_events(
+            p,
+            hidden,
+            reader.require,
+            selected["lag"],
+            selected["result"]["weights"],
+            check=check,
+        )
     else:
-        if source is None:
-            raise PermissionError("Separate final input required")
-        hidden = source.require(f"part-{p.holdout}.bin", MAX_PART)
-    final = evaluate_trial(
-        p,
-        *panel(p, study, verify(hidden, p.holdout)),
-        selected["lag"],
-        selected["result"]["weights"],
-    )
+        if r.snapshot == "synthetic":
+            hidden = encode(synthetic(p.seed)[r.train + r.validation :])
+        else:
+            if source is None:
+                raise PermissionError("Separate final input required")
+            hidden = source.require(f"part-{p.holdout}.bin", MAX_PART)
+        final = evaluate_trial(
+            p,
+            *panel(p, study, verify(hidden, p.holdout)),
+            selected["lag"],
+            selected["result"]["weights"],
+        )
     if encode(final) != encode(v.final):
         raise Conflict("Final replay differs")
     check()
     v.reconfirm(ex)
     diagnostics = selection_diagnostics(
-        r.lookbacks, {k: row["validation"]["rank_ic_1"] for k, row in v.results.items()}
+        r.lookbacks, {k: validation_score(row) for k, row in v.results.items()}
     )
     out = final["out_of_sample"]
-    rank = out["rank_ic_1"]
-    # Descriptive only. Do not imply generalization from a single study.
-    verdict = (
-        "simulation"
-        if r.snapshot == "synthetic"
-        else (
-            "rejected"
-            if (rank is not None and Decimal(rank) <= 0)
-            or Decimal(out["net_return"]) <= Decimal(out["benchmark_net_return"])
-            else "inconclusive"
+    if isinstance(p, EvidencePlan):
+        # There is no cross section. A weak single-window result can refute,
+        # but never approve, a hypothesis or attest independent significance.
+        negative = (out["score"] is not None and Decimal(out["score"]) <= 0) or (
+            out["mean_net_return"] is not None and Decimal(out["mean_net_return"]) <= 0
         )
-    )
+        verdict = (
+            "simulation"
+            if r.snapshot == "synthetic"
+            else ("rejected" if negative else "inconclusive")
+        )
+    else:
+        rank = out["rank_ic_1"]
+        # Descriptive only. Do not imply generalization from a single study.
+        verdict = (
+            "simulation"
+            if r.snapshot == "synthetic"
+            else (
+                "rejected"
+                if (rank is not None and Decimal(rank) <= 0)
+                or Decimal(out["net_return"]) <= Decimal(out["benchmark_net_return"])
+                else "inconclusive"
+            )
+        )
     report = {
         "schema": "study-evidence.v2",
         "source": p.source,
@@ -249,6 +290,20 @@ def _replay(
         if not diagnostics["boundary"]
         else "expand_neighborhood_on_fresh_data",
     }
+    if isinstance(p, EvidencePlan):
+        rules = protocol(r, p)
+        report.update(
+            schema=rules["report"],
+            hypothesis=rules["hypothesis"],
+            alternative=rules["alternative"],
+            reject_if=rules["reject_if"],
+            limits=[
+                "dependent_rolling_windows",
+                "no_significance",
+                "no_order_execution",
+                "no_factor_approval",
+            ],
+        )
     raw = encode(report)
     key = digest(raw)
     ex.state.put(f"report-{key}.json", raw)
@@ -420,19 +475,44 @@ def snapshot(
     if status == "complete" and v.final is not None:
         diag = selection_diagnostics(
             v.manifest.request.lookbacks,
-            {lag: row["validation"]["rank_ic_1"] for lag, row in v.results.items()},
+            {lag: validation_score(row) for lag, row in v.results.items()},
         )
         final = v.final["out_of_sample"]
-        finding["finding"] = {
-            "chosen_lag": diag["best_lag"],
-            "at_boundary": diag["boundary"],
-            "tied": diag["tied"],
-            "rank_ic": final["rank_ic_1"],
-            "net_return": final["net_return"],
-            "benchmark": final["benchmark_net_return"],
-            "drawdown": final["max_drawdown"],
-            "turnover": final["turnover"],
-        }
+        p = v.manifest.plan
+        if isinstance(p, EvidencePlan):
+            finding["event_finding"] = {
+                "chosen_lag": diag["best_lag"],
+                "at_boundary": diag["boundary"],
+                "tied": diag["tied"],
+                "source_sha256": p.source_sha256,
+                "development_sha256": p.study,
+                "holdout_sha256": p.holdout,
+                "code_sha256": p.runner,
+                **{
+                    k: final[k]
+                    for k in (
+                        "evaluated",
+                        "excluded",
+                        "overlapping",
+                        "joint_misses",
+                        "hit_rate",
+                        "baseline_rate",
+                        "score",
+                        "mean_net_return",
+                    )
+                },
+            }
+        else:
+            finding["finding"] = {
+                "chosen_lag": diag["best_lag"],
+                "at_boundary": diag["boundary"],
+                "tied": diag["tied"],
+                "rank_ic": final["rank_ic_1"],
+                "net_return": final["net_return"],
+                "benchmark": final["benchmark_net_return"],
+                "drawdown": final["max_drawdown"],
+                "turnover": final["turnover"],
+            }
     return {
         **finding,
         "revision": v.directive.revision,
@@ -488,7 +568,7 @@ def propagate_stops(ex: Exchange, registry: Path, only: str | None):
             if only is not None and key != only:
                 continue
             try:
-                r = Request.load(body.encode(), key)
+                r = load_request(body.encode(), key)
                 changes = [
                     Control(*row)
                     for row in db.execute(
@@ -535,7 +615,7 @@ def sync(
                 previous = db.execute(
                     "SELECT snapshot FROM summaries WHERE digest=?", (key,)
                 ).fetchone()
-                request = Request.load(body.encode(), key)
+                request = load_request(body.encode(), key)
                 changes = [
                     Control(*row)
                     for row in db.execute(
