@@ -13,7 +13,7 @@ from ...core.research_plan import MAX_PART, MAX_RECORD, decode, digest, encode, 
 from ...core.study_evidence import EvidencePlan
 from .events import Event
 from .package import worker_package
-from .resources import Monitor
+from .resources import Monitor, Policy
 from .storage import Local
 from .exchange import (
     Conflict,
@@ -83,6 +83,70 @@ def protected_db(path: Path, *, existing=False) -> sqlite3.Connection:
     return conn
 
 
+def _reservation_proof(attempt, check_id, request, started, device, seconds) -> str:
+    # Detect mismatched local rows. Only an independent seal can attest history.
+    return digest(encode([attempt, check_id, request, started, device, seconds]))
+
+
+def reservation_usage(
+    db: sqlite3.Connection, *, require_all: bool = False
+) -> tuple[int, int] | None:
+    """Read CPU and GPU milliseconds in the caller's snapshot, or fail closed.
+
+    Completed work from an older ledger may have measurements but no reservation.
+    A sealed installation can require a reservation even for those rows.
+    """
+    rows = db.execute("""
+        SELECT c.attempt,NULL,c.digest,c.started,c.device,c.cpu_ms,c.gpu_wall_ms,
+               r.seconds,r.proof,r.check_id
+        FROM charges c LEFT JOIN reservations r ON r.attempt=c.attempt
+        UNION ALL
+        SELECT NULL,c.id,c.request,c.started,'cpu',c.elapsed_ms,0,
+               r.seconds,r.proof,r.attempt
+        FROM checks c LEFT JOIN reservations r ON r.check_id=c.id
+    """)
+    cpu_total = gpu_total = matched = count = 0
+    for row in rows:
+        attempt, check_id, key, started, device = row[:5]
+        cpu, gpu, seconds, proof, other = row[5:]
+        count += 1
+        if (
+            (attempt is None) == (check_id is None)
+            or (attempt is not None and not isinstance(attempt, str))
+            or (check_id is not None and type(check_id) is not int)
+            or not isinstance(key, str)
+            or type(started) is not int
+            or other is not None
+            or device not in ("cpu", "gpu")
+            or (device == "cpu" and gpu not in (None, 0))
+            or any(type(v) is not int or v < 0 for v in (cpu, gpu) if v is not None)
+        ):
+            return None
+        if seconds is None:
+            if require_all or cpu is None or (device == "gpu" and gpu is None):
+                return None
+        else:
+            if (
+                type(seconds) is not int
+                or not 5 <= seconds <= 1800
+                or proof
+                != _reservation_proof(attempt, check_id, key, started, device, seconds)
+            ):
+                return None
+            matched += 1
+        cpu_total += cpu if cpu is not None else seconds * 1000
+        if device == "gpu":
+            gpu_total += gpu if gpu is not None else seconds * 1000
+    # Also reject orphans and duplicate matches in a damaged database.
+    expected = db.execute("""
+        SELECT (SELECT count(*) FROM charges) + (SELECT count(*) FROM checks),
+               (SELECT count(*) FROM reservations)
+    """).fetchone()
+    if (count, matched) != tuple(expected):
+        return None
+    return cpu_total, gpu_total
+
+
 class Ledger:
     def __init__(
         self, ex: Exchange, grant: Path | None, monitor: Monitor | None = None
@@ -106,6 +170,13 @@ class Ledger:
           CREATE TABLE IF NOT EXISTS checks (
             id INTEGER PRIMARY KEY, request TEXT NOT NULL, started INTEGER NOT NULL,
             elapsed_ms INTEGER, outcome TEXT NOT NULL
+          );
+          CREATE TABLE IF NOT EXISTS reservations (
+            attempt TEXT UNIQUE REFERENCES charges(attempt),
+            check_id INTEGER UNIQUE REFERENCES checks(id),
+            seconds INTEGER NOT NULL CHECK(typeof(seconds)='integer' AND seconds BETWEEN 5 AND 1800),
+            proof TEXT NOT NULL,
+            CHECK((attempt IS NULL) != (check_id IS NULL))
           );
           CREATE TABLE IF NOT EXISTS inputs (
             id INTEGER PRIMARY KEY, reserved INTEGER NOT NULL, started INTEGER NOT NULL,
@@ -213,7 +284,13 @@ class Ledger:
             return False
         if not cached and not self.can_fetch(policy.max_input_bytes, estimate):
             return False
-        key = m.request.key
+        return self._fits_time(
+            m.request.key, device, seconds, policy, verification=verification
+        )
+
+    def _fits_time(
+        self, key: str, device: str, seconds: int, policy: Policy, *, verification=False
+    ) -> bool:
         # Conservative reservations include unknown crash costs. Local limits
         # combine requests. Shared, hard global caps remain unsupported.
         attempts = (
@@ -225,17 +302,10 @@ class Ledger:
         )
         if attempts >= policy.attempts:
             return False
-        used, gpu = self.db.execute(
-            """SELECT
-            coalesce(sum(coalesce(cpu_ms, ?)),0),
-            coalesce(sum(CASE WHEN device='gpu' THEN coalesce(gpu_wall_ms,?) ELSE 0 END),0)
-            FROM charges""",
-            (policy.attempt_seconds * 1000, policy.attempt_seconds * 1000),
-        ).fetchone()
-        used += self.db.execute(
-            "SELECT COALESCE(SUM(COALESCE(elapsed_ms,?)),0) FROM checks",
-            (policy.attempt_seconds * 1000,),
-        ).fetchone()[0]
+        usage = reservation_usage(self.db)
+        if usage is None:
+            return False
+        used, gpu = usage
         return (
             policy.max_cpu_seconds is None
             or used + seconds * 1000 <= policy.max_cpu_seconds * 1000
@@ -316,6 +386,26 @@ class Ledger:
                 )
         return data
 
+    def _reserve_time(self, attempt, check_id, key, started, device, seconds):
+        proof = _reservation_proof(attempt, check_id, key, started, device, seconds)
+        if not self.db.execute(
+            "INSERT INTO reservations(attempt,check_id,seconds,proof) VALUES(?,?,?,?)",
+            (attempt, check_id, seconds, proof),
+        ).rowcount:
+            raise Conflict("Missing local time reservation")
+
+    def start_check(self, key: str, seconds: int) -> int:
+        """Append a pending check and its limit in the admission transaction."""
+        started = int(time.time())
+        cursor = self.db.execute(
+            "INSERT INTO checks(request,started,outcome) VALUES(?,?,?)",
+            (key, started, "pending"),
+        )
+        if not cursor.rowcount or cursor.lastrowid is None:
+            raise Conflict("Missing local verification charge")
+        self._reserve_time(None, cursor.lastrowid, key, started, "cpu", seconds)
+        return cursor.lastrowid
+
     def account(self, attempt: str, cpu: int, gpu: int):
         with self.db:
             self.db.execute(
@@ -369,10 +459,16 @@ class Ledger:
     def event(self, key: str, e: Event):
         with self.db:
             if e.kind == "claimed":
+                self.db.execute("BEGIN IMMEDIATE")
+                if self.monitor is not None and not self._fits_time(
+                    key, e.device, e.lease, self.monitor.policy
+                ):
+                    raise PermissionError("Local computation budget exhausted")
                 self.db.execute(
                     "INSERT INTO charges VALUES(?,?,?,?,NULL,?,NULL,?,NULL,NULL)",
                     (e.attempt, key, e.at, e.device, e.kind, e.job.experiment),
                 )
+                self._reserve_time(e.attempt, None, key, e.at, e.device, e.lease)
             else:
                 if not self.db.execute(
                     "UPDATE charges SET elapsed_ms=?,state=?,cached=? WHERE attempt=? AND digest=?",
