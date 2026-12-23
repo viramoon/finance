@@ -103,6 +103,16 @@ PYTHONPATH=python python -B -m unittest discover -s tests -p 'test_paper_replay.
 cargo test --locked -p finance-api --test research_plans
 ```
 
+单独复查领取前的时钟与计费边界时，在仓库根目录运行下面两个合成用例。它们使用临时本地交换区，无需等待真实时钟跨秒。
+
+```bash
+PYTHONPATH=python:tests python -B -m unittest -v \
+  test_distributed_recovery.RecoveryTest.test_only_one_final_read_and_no_charge_after_a_local_veto \
+  test_distributed_recovery.RecoveryTest.test_clock_rollback_after_selection_yields_before_input_and_charge
+```
+
+以夹具建立时的整秒为 `T`。第一个用例在 `T+1` 选择任务并采集健康样本，在 `T+2` 领取。试写完成后只做一次完整控制回读，再分别验证计划到期、见证目录失去写权限和引擎代码变化都会阻止记账。第二个用例从 `T+1` 退回 `T`，健康样本早于上次观测，领取端应在读取输入前让路。两组都要求尝试数和待发数为零。
+
 停控回归在内存中模拟最多五条修订，假设已确认对象对双方可见，逐一组合未尝试、已确认、写入但未确认、尝试后未到达四种情况。检查可安全发送的收紧是否覆盖仍能消费的节点，以及补发是否激活额外权限。另以本地交换区和传输替身运行计算进程并核对实际账本。该枚举不覆盖任意长度的历史、跨机并发写入或任意网络分区。
 
 当前限制包括固定日线与单标的事件模板、有限候选、单一真实评价账本、单目标执行诊断边界和有限的市场日历。新增统计模型、多市场日历、供应商席位调整、严格共享额度和异构设备认证均需另行实现或验证。长期调度由总仓显式配置。未授权的策略、行情、账户、真实部署与付费服务不属于演练。

@@ -35,7 +35,7 @@ from fertile_finance.runtime.research.exchange import (
     put,
     names,
 )
-from fertile_finance.runtime.research.node import Node
+from fertile_finance.runtime.research.node import Node, YieldWork
 from fertile_finance.runtime.research.publish import prepare
 from fertile_finance.runtime.research.resources import (
     Gate,
@@ -777,7 +777,12 @@ class RecoveryTest(unittest.TestCase):
             ("storage", PermissionError),
             ("engine", package.EngineChanged),
         ):
-            with self.subTest(veto=veto):
+            # Selection may already sample the next second after setUp. Keep
+            # the same clock through claim, advancing past another boundary.
+            with (
+                self.subTest(veto=veto),
+                patch.object(time, "time", return_value=self.now + 1) as clock,
+            ):
                 node = self.peer(veto)
                 cache = node.ex.cache.root
                 probe, directive, source = (
@@ -787,6 +792,8 @@ class RecoveryTest(unittest.TestCase):
                 )
                 choice = node.select()
                 assert choice
+                self.assertEqual(node.monitor.gate.previous, self.now + 1)
+                clock.return_value += 1
                 prepared = False
                 reads = []
 
@@ -800,6 +807,7 @@ class RecoveryTest(unittest.TestCase):
                     result = directive(*args, **kwargs)
                     if prepared:
                         reads.append(kwargs.get("require_settled"))
+                        self.assertEqual(node.monitor.gate.previous, self.now + 2)
                         if veto == "expired":
                             clock.return_value = self.r.expires_at
                         if veto == "storage":
@@ -813,12 +821,11 @@ class RecoveryTest(unittest.TestCase):
 
                 try:
                     with (
-                        patch.object(time, "time", return_value=self.now) as clock,
                         patch.object(node, "_check_claim_storage", prepare_storage),
                         patch.object(node.ex, "directive", control),
                         patch.object(package, "_CHANGED", set()),
                         patch.object(package, "_source", installed),
-                        self.assertRaises(error),
+                        self.assertRaises(error) as denied,
                     ):
                         node.claim(*choice)
                 finally:
@@ -826,6 +833,29 @@ class RecoveryTest(unittest.TestCase):
                 self.assertEqual(reads, [True])
                 self.assertEqual(node.ledger.count(self.r.key), 0)
                 self.assertEqual(node.ledger.pending(self.r.key), 0)
+                if veto == "expired":
+                    self.assertEqual(str(denied.exception), "Expired study")
+                if veto == "storage":
+                    self.assertEqual(
+                        str(denied.exception), "Worker witness storage unavailable"
+                    )
+
+    def test_clock_rollback_after_selection_yields_before_input_and_charge(self):
+        self.ex.publish(self.r)
+        node = self.peer("rollback")
+        with patch.object(time, "time", return_value=self.now + 1) as clock:
+            choice = node.select()
+            assert choice
+            self.assertEqual(node.monitor.gate.previous, self.now + 1)
+            clock.return_value = self.now
+            with (
+                patch.object(node.ledger, "load", wraps=node.ledger.load) as load,
+                self.assertRaisesRegex(YieldWork, "^Admission changed$"),
+            ):
+                node.claim(*choice)
+        load.assert_not_called()
+        self.assertEqual(node.ledger.count(self.r.key), 0)
+        self.assertEqual(node.ledger.pending(self.r.key), 0)
 
     def test_local_inventory_failure_is_never_an_empty_listing(self):
         r = self.r
