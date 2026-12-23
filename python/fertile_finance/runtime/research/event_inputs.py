@@ -344,14 +344,14 @@ def _build(
 
     dev = partition(
         portion(False),
-        development.put,
+        development.write_part,
         phase="development",
         design=r.design,
         license_digest=license_digest,
     )
     final = partition(
         portion(True),
-        hidden.put,
+        hidden.write_part,
         phase="holdout",
         design=r.design,
         license_digest=license_digest,

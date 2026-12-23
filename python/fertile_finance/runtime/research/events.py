@@ -16,11 +16,8 @@ from ...core.research_plan import (
 )
 from ...core.study_request import Directive
 from ...core.study_evidence import EvidencePlan, experiment
-from ...domain.event_trial import best_event, validation_score, validate_result
-from ...domain.daily_ridge import winner
-from ...domain.research_search import freeze_round
-from .exchange import Conflict, Exchange, Release
-from .journal import _check_results, _number
+from .exchange import Conflict, Exchange, Release, engine
+from .package import EngineChanged
 
 # Allow observations from bounded-skew peers. Exceeding this allowance never
 # serves as proof of ownership. Strict tasks require a different authority.
@@ -229,12 +226,36 @@ def result_for(ex: Exchange, m: Release, job: Job, key: str) -> dict:
     return checked_result(m, job.lag, item["result"], final=job.phase == "holdout")
 
 
+def scoring_rules(plan):
+    """Load only the algorithms needed by the selected kind of study."""
+    if isinstance(plan, EvidencePlan):
+        from ...domain.event_trial import best_event, validation_score
+
+        return best_event, validation_score
+
+    from ...domain.daily_ridge import winner
+
+    return winner, lambda result: result["validation"]["rank_ic_1"]
+
+
+def evaluate_trial(*args, **kwargs):
+    """Keep daily evaluation out of the event and control import paths."""
+    from ...domain.daily_ridge import evaluate_trial as evaluate
+
+    return evaluate(*args, **kwargs)
+
+
 def checked_result(m: Release, lag: int, result: dict, *, final: bool) -> dict:
     """The same closed receipt format applies to a linked offline report."""
     p = m.plan
     if isinstance(p, EvidencePlan):
+        from ...domain.event_trial import validate_result
+
         validate_result(p, result, lag, final=final)
         return result
+
+    from .journal import _check_results, _number
+
     if not final:
         if (
             not isinstance(result, dict)
@@ -320,7 +341,7 @@ class View:
             or current.evidence != self.evidence
             or current.final_key != self.final_key
             or current.status != ("running" if attempt is not None else "complete")
-            or ex.directive(m.request) != current.directive
+            or ex.directive(m.request, require_settled=True) != current.directive
         ):
             raise Conflict("Frozen evidence or authority changed")
         if attempt is not None:
@@ -371,6 +392,12 @@ class View:
         if d.state == "cancelled":
             self.stop("cancelled", "cancelled")
             return
+        # Full projection loads scoring code. Check the local installation
+        # before importing it, without requiring an old manifest to be runnable.
+        engine(r.template)
+        from ...domain.research_search import freeze_round
+
+        choose, validation_score = scoring_rules(m.plan)
         batches = defaultdict(list)
         for a in self.attempts.values():
             batches[a.first.job].append(a)
@@ -393,7 +420,6 @@ class View:
             final = not frozen.candidates
             if final:
                 try:
-                    choose = best_event if isinstance(m.plan, EvidencePlan) else winner
                     pick = choose(
                         [
                             {"lag": lag, "result": result}
@@ -465,9 +491,11 @@ class View:
 
     @classmethod
     def read(cls, ex: Exchange, m: Release, now: int) -> "View":
-        view = cls(m, ex.directive(m.request), now)
+        view = cls(m, ex.directive(m.request, require_settled=True), now)
         try:
             view.project(ex)
+        except EngineChanged:
+            raise
         except (
             ValueError,
             TypeError,

@@ -10,17 +10,13 @@ import secrets
 import resource
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 import time
 
 from ...core.research_plan import MAX_PART, MAX_RECORD, decode, digest, encode, verify
 from ...core.study_request import example
 from ...core.study_evidence import EvidencePlan, EvidenceRequest, experiment
-from ...domain.event_trial import evaluate_events
-from .event_inputs import stage_slices, generated_holdout
-from ...data_layer.research_snapshot import panel, synthetic
-from ...domain.daily_ridge import evaluate_trial
-from .events import Event, Job, View, result_for
+from .events import Event, Job, View, evaluate_trial, result_for
 from .disclosure import exposure
 from .exchange import (
     Conflict,
@@ -32,8 +28,8 @@ from .exchange import (
     put,
 )
 from .ledger import Ledger
-from .package import worker_package
-from .publish import prepare
+from .package import DAILY_ENTRY, EVENT_ENTRY, EngineChanged, checked_source
+from .publish import prepare, synthetic
 from .resources import Monitor, compatible, rank
 from .storage import Local, read_file
 
@@ -70,17 +66,17 @@ def _isolated(
         request = encode({"lag": lag, "frozen": frozen, "device": device})
         (tmp / "task").write_bytes(request)
         (tmp / "plan").write_bytes(encode(asdict(m.plan)))
-        (tmp / "runner.pyz").write_bytes(
-            verify(worker_package(m.plan.template), m.plan.runner)
-        )
+        (tmp / "runner.pyz").write_bytes(m.checked_worker())
         (tmp / "study").write_bytes(verify(development, m.plan.study))
         if holdout is not None:
             (tmp / "holdout").write_bytes(verify(holdout, m.plan.holdout))
-        entry = "isolated.py"
+        entry = DAILY_ENTRY
         if isinstance(m.plan, EvidencePlan):
             if event_source is None or device != "cpu":
                 raise ValueError("Unavailable event partition")
-            entry = "isolated_events.py"
+            from .event_inputs import stage_slices
+
+            entry = EVENT_ENTRY
             stage_slices(
                 m.plan,
                 holdout if holdout is not None else development,
@@ -89,7 +85,7 @@ def _isolated(
                 final=holdout is not None,
                 check=check,
             )
-        (tmp / "run.py").write_bytes(Path(__file__).with_name(entry).read_bytes())
+        (tmp / "run.py").write_bytes(checked_source(entry))
         args = [sys.executable, "-I", "-B"]
         env = {}
         if device == "cpu":
@@ -125,6 +121,10 @@ def _isolated(
                         child.wait(timeout=min(1, left))
                     except subprocess.TimeoutExpired:
                         check()
+                if child.returncode == 65 and isinstance(m.plan, EvidencePlan):
+                    from ...domain.event_returns import UnresolvedMean
+
+                    raise UnresolvedMean("Unresolved event return mean")
                 if child.returncode:
                     raise RuntimeError("Isolated computation failed")
                 check()
@@ -147,6 +147,8 @@ def _environment() -> str:
 def _reference() -> str:
     # The fixed synthetic probe has no plan ID, expiration or host-specific data
     # in its numerical result. A mere label is not a parity certificate.
+    from ...data_layer.research_snapshot import panel
+
     r = example(int(time.time()) + 600)
     s = prepare(expires_at=r.expires_at)
     cpu = evaluate_trial(s.plan, *panel(s.plan, s.study), r.lookbacks[0], None)
@@ -157,6 +159,7 @@ def qualify(state: Local, manifest: Release, study: bytes) -> dict:
     """Local, explicit GPU probe on synthetic data, always with a CPU comparison."""
     if manifest.request.snapshot != "synthetic" or manifest.engine != engine():
         raise PermissionError("Use a local synthetic qualification")
+    from ...data_layer.research_snapshot import panel
     from .publish import authorize
 
     authorize(manifest.plan, None)
@@ -295,11 +298,13 @@ class Node:
             r = m.request
             try:
                 self.authorize(m)
+                try:
+                    m.checked_worker()
+                except Conflict:
+                    self.skips[rkey] = "incompatible"
+                    continue
                 if not self.ledger.flush(m, now):
                     self.skips[rkey] = "offline"
-                    continue
-                if m.engine != engine(m.request.template):
-                    self.skips[rkey] = "incompatible"
                     continue
                 with self.ex.authorized(r, self.grant, "research"):
                     view = View.read(self.ex, m, int(time.time()))
@@ -339,6 +344,8 @@ class Node:
                     rkey,
                 )
                 offers.append((order, view, view.free[0], device))
+            except EngineChanged:
+                self.skips[rkey] = "restart_required"
             except PermissionError:
                 self.skips[rkey] = "permission"
             except (ValueError, TypeError, KeyError, IndexError):
@@ -348,6 +355,22 @@ class Node:
         _, view, job, device = min(offers, key=lambda x: x[0])
         return view, job, device
 
+    def _check_claim_storage(self, *, probe: bool = False) -> None:
+        """A new claim requires new witnesses even when all inputs are cached."""
+        root = self.ex.cache.root
+        try:
+            if not root.stat().st_mode & 0o200 or not os.access(root, os.W_OK):
+                raise PermissionError
+            if probe:
+                # Only test a selected job, never idle polling or read-only
+                # reconciliation. An anonymous file cannot become a witness.
+                with TemporaryFile(dir=root) as file:
+                    file.write(b"1")
+                    file.flush()
+                    os.fsync(file.fileno())
+        except OSError:
+            raise PermissionError("Worker witness storage unavailable") from None
+
     def claim(self, view: View, job: Job, device: str) -> Event:
         m = view.manifest
         r = m.request
@@ -356,30 +379,45 @@ class Node:
         ):
             raise PermissionError("Outside worker scope")
         self.authorize(m)
+        purposes = ["research"]
+        if job.phase == "holdout":
+            purposes.append("holdout")
+        if device == "gpu":
+            purposes.append("gpu")
+        m.checked_worker()
         now = int(time.time())
-        with self.ex.authorized(r, self.grant, "research"):
+        with self.ex.authorized(r, self.grant, *purposes):
             new = View.read(self.ex, m, now)
-        if (
-            new.directive != view.directive
-            or job not in new.free
-            or len(new.attempts) >= new.directive.limit
-            or not self.ledger.fits(m, device, self.monitor.policy)
-            or self.monitor.check(device == "gpu").action != "accept"
-            or self.device(m) != device
-        ):
-            raise YieldWork("Admission changed")
+            if (
+                new.directive != view.directive
+                or job not in new.free
+                or len(new.attempts) >= new.directive.limit
+                or not self.ledger.fits(m, device, self.monitor.policy)
+                or self.monitor.check(device == "gpu").action != "accept"
+                or self.device(m) != device
+            ):
+                raise YieldWork("Admission changed")
+            self._check_claim_storage()
         # Check the input first. A missing or corrupt dependency costs no attempt.
         study = self.ledger.load(m, self.monitor.policy)
         if isinstance(m.plan, EvidencePlan) and job.phase == "candidate":
             self.ledger.stage_room(m.plan, study, self.monitor.policy, final=False)
-        if (
-            self.ex.directive(r) != new.directive
-            or self.monitor.check(device == "gpu").action != "accept"
-        ):
-            raise YieldWork("Admission changed during input transfer")
+        # Complete local preparation, including the potentially slow fsync,
+        # before the last control read. Recheck all selected purposes on exit.
+        self._check_claim_storage(probe=True)
+        with self.ex.authorized(r, self.grant, *purposes):
+            if self.ex.directive(r, require_settled=True) != new.directive:
+                raise YieldWork("Admission changed during input transfer")
+            self._check_claim_storage()
+            m.checked_worker()
+            if self.monitor.check(device == "gpu").action != "accept":
+                raise YieldWork("Admission changed during input transfer")
+        now = int(time.time())
+        if now >= r.expires_at:
+            raise PermissionError("Expired study")
         lease = min(self.monitor.policy.attempt_seconds, m.plan.attempt_seconds)
         event = Event.claim(
-            job, self.session, view.directive.revision, int(time.time()), lease, device
+            job, self.session, view.directive.revision, now, lease, device
         )
         self.ledger.event(r.key, event)
         if not self.ledger.flush(m, int(time.time())):
@@ -397,10 +435,18 @@ class Node:
         if not view.frozen or not view.freeze or len(view.results) != m.request.trials:
             raise Conflict("Winner is not frozen")
         # Worker-supplied scores alone cannot unlock a holdout.
-        frame = None if isinstance(p, EvidencePlan) else panel(p, study)
+        if isinstance(p, EvidencePlan):
+            from ...domain.event_trial import evaluate_events
+            from .event_inputs import generated_holdout
+
+            frame = None
+        else:
+            from ...data_layer.research_snapshot import panel
+
+            frame = panel(p, study)
         for lag, row in sorted(view.results.items()):
             check()
-            if self.ex.directive(m.request) != view.directive:
+            if self.ex.directive(m.request, require_settled=True) != view.directive:
                 raise YieldWork("Final control changed")
             if isinstance(p, EvidencePlan):
                 expected = evaluate_events(
@@ -418,10 +464,12 @@ class Node:
             raise Conflict("Final lease required")
         view.reconfirm(self.ex, attempt=attempt)
         check()
+        m.checked_worker()
         exposure(self.ex, m, view.freeze, self.grant, reserve=self.ledger.db)
         view.reconfirm(self.ex, attempt=attempt)
         check()
         self.authorize(m, "holdout")
+        m.checked_worker()
         if isinstance(p, EvidencePlan):
             if not isinstance(m.request, EvidenceRequest):
                 raise Conflict("Incompatible evidence request")
@@ -510,7 +558,7 @@ class Node:
                 return
             if force or renew or time.monotonic() - last_health >= 5:
                 try:
-                    d = self.ex.directive(r)
+                    d = self.ex.directive(r, require_settled=True)
                 except (RuntimeError, OSError) as err:
                     # Only finish already granted work within the unrenewed lease.
                     if force or isinstance(err, PermissionError):
@@ -557,6 +605,7 @@ class Node:
                 if holdout is None or r.snapshot == "synthetic"
                 else self.final_source
             )
+            m.checked_worker()
             cached_name = f"verified-{job.experiment}.json"
             cache = self.ex.state.get(cached_name)
             cached = False
@@ -585,6 +634,8 @@ class Node:
             if isinstance(m.plan, EvidencePlan):
                 if event_source is None:
                     raise PermissionError("Missing event storage")
+                from ...domain.event_trial import evaluate_events
+
                 cpu = evaluate_events(
                     m.plan,
                     holdout if holdout is not None else study,
@@ -594,12 +645,15 @@ class Node:
                     check=lambda: check(local_only=True),
                 )
             else:
+                from ...data_layer.research_snapshot import panel
+
                 cpu = evaluate_trial(
                     m.plan, *panel(m.plan, study, holdout), job.lag, view.frozen
                 )
             if encode(cpu) != encode(candidate):
                 raise Conflict("Independent CPU replay mismatch")
             check(local_only=True)
+            m.checked_worker()
             if job.phase == "candidate":
                 self.ex.state.put(cached_name, encode(cpu))
             raw = encode({"experiment": job.experiment, "result": cpu})
@@ -617,6 +671,7 @@ class Node:
             check(local_only=True)
             step("completed", result=receipt, cached=cached)
             check(force=True)
+            m.checked_worker()
             step("accepted", result=receipt, cached=cached)
             after = View.read(self.ex, m, int(time.time()))
             if (
@@ -627,6 +682,13 @@ class Node:
             self.announce(m, device, "ready")
             return "accepted"
         except (ValueError, TypeError, KeyError, RuntimeError, OSError) as error:
+            if isinstance(error, EngineChanged):
+                self.skips[key] = "restart_required"
+            elif isinstance(m.plan, EvidencePlan):
+                from ...domain.event_returns import UnresolvedMean
+
+                if isinstance(error, UnresolvedMean):
+                    self.skips[key] = "unresolved_mean"
             kind = (
                 "expired"
                 if isinstance(error, TimeoutError)
@@ -654,6 +716,10 @@ class Node:
                 claim = self.claim(view, job, device)
             except YieldWork:
                 return "yielded"
+            except EngineChanged:
+                self.skips[view.manifest.request.key] = "restart_required"
+                skipped.add(view.manifest.request.key)
+                continue
             except (ValueError, PermissionError) as err:
                 key = view.manifest.request.key
                 self.skips[key] = (

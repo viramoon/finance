@@ -197,7 +197,7 @@ def append(ex: Exchange, view: View, progress: dict, *, predecessor: dict | None
         }
     )
     _check(record, m)
-    if ex.directive(m.request) != view.directive:
+    if ex.directive(m.request, require_settled=True) != view.directive:
         raise Conflict("Stale summary control")
     raw = encode(record)
     put(ex.inputs, f"v2-summary-{key}-{digest(raw)}.json", raw)

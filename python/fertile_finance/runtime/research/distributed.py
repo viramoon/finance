@@ -16,8 +16,9 @@ from ...core.study_request import Directive, example
 from ...core.study_evidence import CATEGORIES, sample_request
 from .events import View
 from .brief import latest
-from .exchange import Exchange, Release, engine, private_json
+from .exchange import Exchange, Release, RequiresPublication, engine, private_json
 from .node import Node, qualify
+from .package import EngineChanged
 from .publish import prepare
 from .reporting import inactive, propagate_stops, snapshot, sync, weekly
 from .resources import Monitor, Policy, Sample
@@ -230,8 +231,16 @@ def launch(a: argparse.Namespace) -> dict:
                 config = Path(configured)
             ex = Exchange.connect(state, config, a.fixture)
             if a.operation == "sync" and not a.observe_only and not a.verify_existing:
-                propagate_stops(ex, a.registry, a.request)
+                pending = propagate_stops(
+                    ex,
+                    a.registry,
+                    a.request,
+                    publishing=not a.stops_only,
+                    grant=a.grant,
+                )
                 if a.stops_only:
+                    if pending:
+                        return {"stops": "requires_publication", "pending": pending}
                     return {"stops": "synchronized"}
         week = None
         if a.operation in ("weekly", "sync"):
@@ -322,6 +331,12 @@ def main() -> int:
     a = parser().parse_args()
     try:
         result = launch(a)
+    except EngineChanged:
+        print('{"status":"blocked","reason":"restart_required"}', file=sys.stderr)
+        return 2
+    except RequiresPublication:
+        print('{"status":"blocked","reason":"requires_publication"}', file=sys.stderr)
+        return 2
     except (
         ValueError,
         TypeError,
@@ -340,10 +355,21 @@ def main() -> int:
             file=sys.stderr,
         )
         return 2
+    if result.get("stops") == "requires_publication":
+        print(json.dumps(result, separators=(",", ":"), allow_nan=False))
+        return 1
     print(json.dumps(result, sort_keys=True, allow_nan=False))
+    if "restart_required" in result.get("waiting", {}):
+        return 1
     if set(result.get("outcomes", {})) - {"idle", "accepted"} or set(
         result.get("studies", {}).values()
-    ) & {"permission", "conflict", "review", "verification_deferred"}:
+    ) & {
+        "permission",
+        "conflict",
+        "review",
+        "verification_deferred",
+        "restart_required",
+    }:
         return 1
     return 0
 

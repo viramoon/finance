@@ -4,12 +4,11 @@ A directory listing is an observation, never a claim or a lock. Old objects
 are checked against the local witnessed set. Ambiguity stops that stream.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 import fcntl
 import os
-from functools import lru_cache
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -30,12 +29,7 @@ from ...core.research_plan import (
 )
 from ...core.study_request import Control, Directive, Request
 from ...core.study_evidence import EvidenceRequest, EvidencePlan, load_request
-from ...data_layer.event_projection import filename, index
-from ...domain.event_trial import preflight
-from .event_inputs import approved_projection, synthetic_plan, verify_simulation
-from ...data_layer.research_snapshot import panel
-from ...domain import research_search
-from .package import worker_package
+from .package import DAILY_ENTRY, SEARCH, EngineChanged, checked_source, worker_package
 from .publish import authorize, destination, load_plan, prepare
 from .storage import Drive, Folder, Local, external, read_file
 
@@ -50,6 +44,95 @@ class MissingInput(ValueError):
 
 class Stopped(ValueError):
     """Controls published without moving any data or granting work."""
+
+
+class RequiresPublication(Conflict):
+    """Only an authorized publisher may send this mixed control suffix."""
+
+
+def _protect_possible_peers(
+    r: Request,
+    changes: list[Control],
+    present: set[int],
+    uncertain: frozenset[int],
+    cuts: list[Control],
+) -> list[Control]:
+    """A peer may already have any subset of the unacknowledged writes."""
+
+    def prefix(revisions: set[int]) -> int:
+        return next(
+            (c.revision - 1 for c in changes if c.revision not in revisions),
+            len(changes),
+        )
+
+    possible = present | uncertain
+    # Only contiguous histories can spend. Such a history must include all
+    # confirmed revisions and cannot cross a command we never attempted.
+    first = max(present, default=0)
+    last = prefix(possible)
+    if first > last:
+        return []
+    peer = Directive.replay(r, changes[:first])
+    if peer.state != "active":
+        # A pause can end only at a resume. A zero limit can never increase.
+        resume = next((c for c in changes[first:last] if c.action == "resume"), None)
+        if resume is None:
+            return []
+        peer = Directive.replay(r, changes[: resume.revision])
+    if not peer.limit:
+        return []
+
+    # Prefer the latest effective cut. Anyone already beyond it has it.
+    # For an earlier prefix this either tightens authority or leaves a gap.
+    for cut in reversed(cuts):
+        if cut.revision <= peer.revision:
+            break
+        # Adding this revision must not complete the prefix of a later
+        # grant, even if every other uncertain upload actually succeeded.
+        through = prefix(possible | {cut.revision})
+        if not any(
+            c.action in ("resume", "priority") for c in changes[cut.revision : through]
+        ):
+            return [cut]
+    return []
+
+
+def _stops(
+    r: Request,
+    changes: list[Control],
+    existing: list[Control],
+    missing: list[Control],
+    *,
+    uncertain: frozenset[int] = frozenset(),
+) -> tuple[list[Control], bool]:
+    """Return safe writes and whether a mixed suffix still needs admission."""
+    start = missing[0].revision - 1
+    pending = changes[start:]
+    restrictions = {"pause", "cancel", "lower_budget"}
+    cuts = [c for c in pending if c.action in restrictions]
+    if not cuts:
+        # An earlier budget cut does not make a later resume a stop.
+        return [], bool(uncertain)
+    if len(cuts) == len(pending):
+        return missing, False
+    if len(existing) != start or any(
+        c.revision in uncertain and c.action not in restrictions for c in missing
+    ):
+        present = {c.revision for c in existing}
+        return _protect_possible_peers(r, changes, present, uncertain, cuts), True
+    end = next(c.revision - 1 for c in pending if c.action not in restrictions)
+    writes = changes[start:end]
+    after_prefix = Directive.replay(r, changes[:end])
+    if (
+        after_prefix.state == "active"
+        and after_prefix.limit
+        and cuts[-1].revision > end
+    ):
+        # An active peer must not keep spending past a blocked stop. Write
+        # the actual later restriction first, leaving the intervening grant
+        # absent. All protocol versions reject a non-contiguous history.
+        writes.append(cuts[-1])
+    return writes, True
 
 
 @contextmanager
@@ -95,30 +178,59 @@ def private_json(path: Path) -> dict:
     return result
 
 
-@lru_cache(maxsize=8)
+def _local_code(template: str) -> tuple[bytes, str, str]:
+    package = worker_package(template)
+    runner = digest(package)
+    search = checked_source(SEARCH)
+    from ...domain.research_search import SEARCH_VERSION
+
+    parts = [runner, SEARCH_VERSION, digest(search)]
+    if template == TEMPLATE:
+        parts.extend([digest(checked_source(DAILY_ENTRY)), "exchange.v2"])
+    else:
+        parts.append("exchange.v3")
+    return package, runner, digest(encode(parts))
+
+
 def engine(template: str = TEMPLATE) -> str:
-    if template != TEMPLATE:
-        return digest(
-            encode(
-                [
-                    digest(worker_package(template)),
-                    research_search.SEARCH_VERSION,
-                    digest(Path(research_search.__file__).read_bytes()),
-                    "exchange.v3",
-                ]
-            )
-        )
-    return digest(
-        encode(
-            [
-                digest(worker_package()),
-                research_search.SEARCH_VERSION,
-                digest(Path(research_search.__file__).read_bytes()),
-                digest(Path(__file__).with_name("isolated.py").read_bytes()),
-                "exchange.v2",
-            ]
-        )
-    )
+    return _local_code(template)[2]
+
+
+def _entries(folder: Local, prefix: str) -> Iterator[os.DirEntry[str]]:
+    """An inaccessible or interrupted inventory must never look empty."""
+    try:
+        fd = os.open(folder.root, os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if info.st_uid != os.getuid() or info.st_mode & 0o777 not in (0o500, 0o700):
+                raise Conflict("Local inventory unavailable")
+            with os.scandir(fd) as entries:
+                for entry in entries:
+                    if entry.name.startswith(prefix):
+                        yield entry
+        finally:
+            os.close(fd)
+    except OSError:
+        raise Conflict("Local inventory unavailable") from None
+
+
+def _witness_directory(state: Local) -> Local:
+    path = state.root / "witness"
+    if state.get("exchange.id") is not None:
+        return Local(path, create=False)
+    # Preloaded development bytes and health measurements can precede the
+    # first binding. A ledger or previous verification cannot.
+    for entry in _entries(state, ""):
+        if re.fullmatch(
+            r"charges\.sqlite(?:-wal|-shm|-journal)?", entry.name
+        ) or re.fullmatch(
+            r"(?:verified|replayed|report)-[0-9a-f]{64}\.json", entry.name
+        ):
+            raise Conflict("Missing exchange identity")
+    cache = Local(path)
+    if any(_entries(cache, "")):
+        raise Conflict("Unbound witness history")
+    return cache
 
 
 def names(folder: Folder, prefix: str) -> dict[str, str]:
@@ -154,28 +266,29 @@ def names(folder: Folder, prefix: str) -> dict[str, str]:
     if not isinstance(folder, Local):
         raise TypeError("Unsupported study transport")
     listing = {}
-    for path in folder.root.glob(prefix + "*.json"):
+    for path in _entries(folder, prefix):
+        if not path.name.endswith(".json"):
+            continue
         if len(listing) >= 10000:
             raise Conflict("Inventory needs archival")
-        info = path.lstat()
+        info = path.stat(follow_symlinks=False)
         listing[path.name] = digest(
             encode([info.st_ino, info.st_size, info.st_mtime_ns])
         )
     return listing
 
 
-def put(folder: Folder, name: str, data: bytes):
+def put(folder: Folder, name: str, data: bytes) -> bytes:
     # The local test transport serializes creation of a single immutable object.
     # It does not lock claim selection or result projection across participants.
     if isinstance(folder, Local):
         fd = os.open(folder.root, os.O_DIRECTORY)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
-            folder.put(name, data)
+            return folder.put(name, data)
         finally:
             os.close(fd)
-    else:
-        folder.put(name, data)
+    return folder.put(name, data)
 
 
 class Exchange:
@@ -183,7 +296,9 @@ class Exchange:
         self.inputs = inputs
         self.outputs = outputs
         self.state = state
-        self.cache = Local(state.root / "witness")
+        # A bound controller must recover its original inventory, including
+        # any byte-verified controls that do not yet have a listing stamp.
+        self.cache = _witness_directory(state)
         self.identity = digest(
             encode(
                 [
@@ -247,31 +362,47 @@ class Exchange:
             raw = self.cache.require(name)
         return verify(raw, key)
 
+    def _witnessed(self, prefix: str):
+        control = prefix.startswith("v2-control-")
+        for path in _entries(self.cache, prefix):
+            if path.name.endswith(".json.seen"):
+                yield path.name[:-5]
+            elif control and path.name.endswith(".json"):
+                # Direct byte verification can precede a conflicting listing.
+                yield path.name
+
     def records(
         self, folder: Folder, prefix: str, *, ephemeral=False
     ) -> dict[str, dict]:
         listing = names(folder, prefix)
         records = {}
-        seen = {p.name[:-5] for p in self.cache.root.glob(prefix + "*.json.seen")}
-        if not ephemeral and seen - listing.keys():
+        missing = not ephemeral and set(self._witnessed(prefix)) - listing.keys()
+        if missing and not prefix.startswith("v2-control-"):
             raise Conflict("Object missing since last synchronization")
+        # A partial control listing may be the only evidence of a competing
+        # writer. Keep that evidence before rejecting the missing originals.
         for name, meta in sorted(listing.items()):
             key = check_digest(name.removeprefix(prefix).removesuffix(".json"))
-            witness = self.cache.get(name + ".seen")
-            if witness is not None:
-                if witness != meta.encode():
-                    raise Conflict("An immutable object was replaced")
-                raw = self.cache.require(name)
-            else:
-                raw = folder.require(name)
-                verify(raw, key)
-                self.cache.put(name, raw)
-                self.cache.put(name + ".seen", meta.encode())
-            record = decode(verify(raw, key))
-            if not isinstance(record, dict):
-                raise Conflict("Invalid exchange object")
-            records[key] = record
+            records[key] = self._record(folder, name, key, meta)
+        if missing:
+            raise Conflict("Control readback failed (missing witnessed object)")
         return records
+
+    def _record(self, folder: Folder, name: str, key: str, meta: str) -> dict:
+        witness = self.cache.get(name + ".seen")
+        if witness is not None:
+            if witness != meta.encode():
+                raise Conflict("An immutable object was replaced")
+            raw = self.cache.require(name)
+        else:
+            raw = folder.require(name)
+            verify(raw, key)
+            self.cache.put(name, raw)
+            self.cache.put(name + ".seen", meta.encode())
+        record = decode(verify(raw, key))
+        if not isinstance(record, dict):
+            raise Conflict("Invalid exchange object")
+        return record
 
     def manifests(self, *, isolate=False) -> dict[str, "Release"]:
         found = {}
@@ -298,38 +429,148 @@ class Exchange:
             found[r.key] = release
         return found
 
+    @staticmethod
+    def _control(r: Request, record: object) -> Control:
+        if not isinstance(record, dict) or record.get("digest") != r.key:
+            raise Conflict("Control not bound to release")
+        fields = {k: v for k, v in record.items() if k != "digest"}
+        if not isinstance(fields.get("observed"), list):
+            raise Conflict("Invalid control witness")
+        fields["observed"] = tuple(fields["observed"])
+        return Control(**fields)
+
     def _controls(self, r: Request) -> list[Control]:
         records = self.records(self.inputs, f"v2-control-{r.key}-")
-        changes = []
-        for record in records.values():
-            if record.get("digest") != r.key:
-                raise Conflict("Control not bound to release")
-            fields = {k: v for k, v in record.items() if k != "digest"}
-            if not isinstance(fields.get("observed"), list):
-                raise Conflict("Invalid control witness")
-            fields["observed"] = tuple(fields["observed"])
-            changes.append(Control(**fields))
+        changes = (self._control(r, record) for record in records.values())
         return sorted(changes, key=lambda x: x.revision)
 
-    def directive(self, r: Request) -> Directive:
-        return Directive.replay(r, self._controls(r))
+    def _intent(self, r: Request, change: Control) -> tuple[str, bytes]:
+        record = {"digest": r.key, **asdict(change)}
+        return f"v2-intent-{r.key}-{change.revision}.json", encode(
+            {
+                "exchange": self.identity,
+                "record": record,
+                "sha256": digest(encode(record)),
+            }
+        )
 
-    def control(self, r: Request, changes: list[Control], *, grant: Path | None = None):
+    def _intents(self, r: Request) -> dict[int, Control]:
+        """Private retry bytes, never proof of delivery or a grant."""
+        archive = {}
+        for path in _entries(self.cache, f"v2-intent-{r.key}-"):
+            raw = self.cache.require(path.name)
+            envelope = decode(raw)
+            if not isinstance(envelope, dict):
+                raise Conflict("Invalid control intent")
+            change = self._control(r, envelope.get("record"))
+            if (path.name, raw) != self._intent(r, change):
+                raise Conflict("Invalid control intent")
+            archive[change.revision] = change
+        return archive
+
+    def _history(self, r: Request) -> tuple[list[Control], dict[int, Control]]:
+        actual = self._controls(r)
+        intents = self._intents(r)
+        for c in actual:
+            original = intents.get(c.revision)
+            # Control equality deliberately ignores observed for SQL commands.
+            if original is not None and asdict(c) != asdict(original):
+                raise Conflict("Control differs from original intent")
+        return actual, intents
+
+    def directive(self, r: Request, *, require_settled: bool = False) -> Directive:
+        actual, intents = self._history(r)
+        if require_settled and intents.keys() - {c.revision for c in actual}:
+            raise Conflict("Unconfirmed control intent")
+        return Directive.replay(r, actual)
+
+    def confirm_no_controls(self, keys: set[str]) -> None:
+        """Check revision zero with one inventory, after independent stops."""
+        if not keys:
+            return
+        prefix = "v2-control-"
+        scope = prefix + (
+            check_digest(next(iter(keys))) + "-" if len(keys) == 1 else ""
+        )
+        conflict = False
+        for name, meta in names(self.inputs, scope).items():
+            owner, _, suffix = name.removeprefix(prefix).partition("-")
+            if owner in keys:
+                # Retain every conflicting object, even on a cold publisher.
+                key = check_digest(suffix.removesuffix(".json"))
+                self._record(self.inputs, name, key, meta)
+                conflict = True
+        if conflict:
+            raise Conflict("Cannot overwrite another control history")
+        for name in self._witnessed(scope):
+            if name.removeprefix(prefix).partition("-")[0] in keys:
+                raise Conflict("Object missing since last synchronization")
+        for entry in _entries(self.cache, "v2-intent-"):
+            if entry.name.removeprefix("v2-intent-").partition("-")[0] in keys:
+                raise Conflict("Cannot discard a control intent")
+
+    def tighten(
+        self,
+        r: Request,
+        changes: list[Control],
+        *,
+        grant: Path | None = None,
+        publishing: bool = False,
+    ) -> bool:
+        """Input writers can always reduce authority, even for an old engine."""
+        if not changes:
+            self.confirm_no_controls({r.key})
+            return False
+        try:
+            return self.control(r, changes, grant=grant, restrictions_only=True)
+        except RequiresPublication:
+            # A full sync can still send the suffix after normal admission.
+            if publishing:
+                return False
+            raise
+
+    def control(
+        self,
+        r: Request,
+        changes: list[Control],
+        *,
+        grant: Path | None = None,
+        restrictions_only: bool = False,
+    ) -> bool:
         changes = list(Directive.replay(r, changes).changes)
-        existing = self._controls(r)
+        existing, intents = self._history(r)
         present = {c.revision for c in existing}
         if len(existing) != len(present) or any(
-            c.revision > len(changes) or changes[c.revision - 1] != c for c in existing
+            c.revision > len(changes) or changes[c.revision - 1] != c
+            for c in (*existing, *intents.values())
         ):
             raise Conflict("Cannot overwrite another control history")
         # A writer may finish an interrupted, matching suffix. Readers still
         # reject any gap and cannot spend while a stop is only partly visible.
         missing = [c for c in changes if c.revision not in present]
+        if not missing:
+            return True
+        writes, pending = missing, False
+        if restrictions_only:
+            writes, pending = _stops(
+                r,
+                changes,
+                existing,
+                missing,
+                uncertain=frozenset(intents.keys() - present),
+            )
+            if not writes and not pending:
+                return False
         # An acceptance in the same wall-clock second as a control must also
         # have been visible before that control. Only capture metadata. A
         # missing report grant must never delay a stop.
         observed = ()
-        if missing and changes[-1].action != "cancel":
+        if (
+            writes
+            and writes[0] == missing[0]
+            and missing[0].revision not in intents
+            and changes[-1].action != "cancel"
+        ):
             prefix = f"v2-event-{r.key}-"
             try:
                 with self.authorized(r, grant, "report"):
@@ -340,25 +581,46 @@ class Exchange:
                                 check_digest(name[len(prefix) : -5]) for name in seen
                             )
                         )
-            except (ValueError, RuntimeError, OSError):
+            except (ValueError, TypeError, KeyError, IndexError, RuntimeError, OSError):
                 observed = ()
         # An incomplete control suffix must fail closed. Never make a transient
         # resume visible before a later pause in the same synchronization.
-        for change in reversed(missing):
-            raw = encode(
-                {
-                    "digest": r.key,
-                    **asdict(
-                        replace(
-                            change,
-                            observed=observed if change == missing[0] else (),
-                        )
-                    ),
-                }
+        expected = list(existing)
+        for change in reversed(writes):
+            emitted = intents.get(change.revision) or replace(
+                change, observed=observed if change == missing[0] else ()
             )
-            put(self.inputs, f"v2-control-{r.key}-{digest(raw)}.json", raw)
-        if self.directive(r).changes != tuple(changes):
+            # Persist the exact observed set before attempting an upload.
+            # A later listing may show only a different writer's object.
+            if not self.cache.root.stat().st_mode & 0o200:
+                raise Conflict("Control storage is read-only")
+            key, intent = self._intent(r, emitted)
+            if self.cache.put(key, intent) != intent:
+                raise Conflict("Control intent readback failed")
+            intents[change.revision] = emitted
+            raw = encode({"digest": r.key, **asdict(emitted)})
+            name = f"v2-control-{r.key}-{digest(raw)}.json"
+            verified = put(self.inputs, name, raw)
+            if verified != raw:
+                # Do not expose an earlier grant before verifying its later cut.
+                raise OSError("Control acknowledgement unavailable")
+            # A later listing can be empty or show only another writer.
+            self.cache.put(name, verified)
+            expected.append(emitted)
+        # Local inbox commands omit the same-second witnesses. Readback must
+        # match the complete objects, including these witnesses, even for a gap.
+        expected.sort(key=lambda c: c.revision)
+        actual = self._controls(r)
+        if [asdict(c) for c in actual] != [asdict(c) for c in expected]:
             raise Conflict("Control readback failed")
+        after = self._intents(r)
+        if after.keys() != intents.keys() or any(
+            asdict(after[i]) != asdict(c) for i, c in intents.items()
+        ):
+            raise Conflict("Control intent changed during publication")
+        if pending:
+            raise RequiresPublication("Pending controls require authorized publication")
+        return True
 
     def publish(
         self,
@@ -372,9 +634,12 @@ class Exchange:
         changes = changes or []
         directive = Directive.replay(r, changes)
         stopped = directive.state != "active" or not directive.limit
-        if stopped:
+        if (
+            changes
+            and self.tighten(r, changes, grant=grant, publishing=True)
+            and stopped
+        ):
             # Withdraw the specific request even when another version conflicts.
-            self.control(r, changes, grant=grant)
             previous = self.manifests(isolate=True).get(r.key)
             if previous is None:
                 raise Stopped("Control-only publication")
@@ -391,10 +656,17 @@ class Exchange:
         def permission():
             check_grant(self, r, grant, "publish")
 
+        permission()
+        if previous is not None:
+            previous.checked_worker()
+        else:
+            engine(r.template)
         with access(self.inputs, permission, r.expires_at):
             self.control(r, changes, grant=grant)
         if previous is not None:
             return previous
+        if stopped:
+            raise Stopped("Control-only publication")
         if isinstance(r, EvidenceRequest):
             return self.publish_projection(r, source, permission)
         if r.snapshot == "synthetic":
@@ -418,7 +690,7 @@ class Exchange:
             development = source.require(f"part-{plan.study}.bin", MAX_PART)
         r.bind(plan)
         check_panel(r, plan, development)
-        release = Release(r, plan, engine())
+        release = Release.local(r, plan)
         # A real tuning publisher must not even open the final partition.
         with access(self.inputs, permission, r.expires_at):
             for name, content in (
@@ -428,6 +700,7 @@ class Exchange:
             ):
                 plan.require_time()
                 permission()
+                release.checked_worker()
                 put(self.inputs, name, content)
             return self.manifests()[r.key]
 
@@ -436,6 +709,10 @@ class Exchange:
     ):
         """A publisher with real inputs never receives a path to the evaluator vault."""
         permission()
+        from ...data_layer.event_projection import filename, index
+        from ...domain.event_trial import preflight
+        from .event_inputs import approved_projection, synthetic_plan
+
         with TemporaryDirectory(dir=self.state.root) as temp:
             if r.snapshot == "synthetic":
                 local = Local(Path(temp) / "development")
@@ -449,7 +726,7 @@ class Exchange:
                 plan = approved_projection(r, local)
             r.bind(plan)
             plan.require_time()
-            release = Release(r, plan, engine(r.template))
+            release = Release.local(r, plan)
             raw = local.require(f"part-{plan.study}.bin")
             preflight(plan, raw, local.require, r.train, r.validation, check=permission)
             with access(self.inputs, permission, r.expires_at):
@@ -464,6 +741,7 @@ class Exchange:
                     (f"v3-release-{release.key}.json", encode(release.record())),
                 ):
                     permission()
+                    release.checked_worker()
                     put(self.inputs, name, data)
             return self.manifests()[r.key]
 
@@ -509,11 +787,28 @@ class Release:
         ):
             return self._load_input(ex)
 
+    @classmethod
+    def local(cls, request: Request, plan: Plan) -> "Release":
+        _, runner, identity = _local_code(request.template)
+        if plan.runner != runner:
+            raise Conflict("Unsupported engine")
+        return cls(request, plan, identity)
+
+    def checked_worker(self, reason: str = "Unsupported engine") -> bytes:
+        package, runner, identity = _local_code(self.request.template)
+        if (self.plan.runner, self.engine) != (runner, identity):
+            raise Conflict(reason)
+        return package
+
+    def supported(self) -> bool:
+        try:
+            self.checked_worker()
+        except (Conflict, EngineChanged):
+            return False
+        return True
+
     def _load_input(self, ex: Exchange) -> bytes:
-        if self.engine != engine(self.request.template) or self.plan.runner != digest(
-            worker_package(self.request.template)
-        ):
-            raise ValueError("Unsupported engine")
+        self.checked_worker()
         p = self.plan
         plan = ex.inputs.get(f"v2-input-{p.key}.json")
         if plan is None:
@@ -533,6 +828,9 @@ class Release:
             verify(data, p.study)
             ex.state.put(key, data)
         if isinstance(p, EvidencePlan):
+            from ...data_layer.event_projection import index
+            from .event_inputs import verify_simulation
+
             index(p, data, final=False)
             if p.source == "synthetic":
                 # A synthetic label never authorizes the use of an externally
@@ -610,6 +908,8 @@ def protocol(r: Request, p: Plan) -> dict:
 
 
 def check_panel(r: Request, p: Plan, data: bytes):
+    from ...data_layer.research_snapshot import panel
+
     _, training, validation = panel(p, data)
     if (training, validation) != (r.train, r.train + r.validation):
         raise ValueError("Different split than approved")

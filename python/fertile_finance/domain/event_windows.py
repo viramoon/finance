@@ -1,14 +1,15 @@
 """Bounded, paired event observations. Independent from cross-sectional IC."""
 
 from collections import Counter, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal, localcontext
 from zoneinfo import ZoneInfo
 
-from ..core.research_decimal import RESEARCH_CONTEXT
+from ..core.research_decimal import EXACT_RESEARCH_CONTEXT, RESEARCH_CONTEXT
 from ..core.research_plan import check_digest, exact
 from ..core.study_evidence import DAY_NS, EvidencePlan, Scope, timestamp
+from .event_returns import ReturnMean, net_amount, net_return
 
 D = Decimal
 NY = ZoneInfo("America/New_York")
@@ -53,6 +54,10 @@ class Pair:
     group: str
     net: Decimal | None = None
     brier: tuple[Decimal, Decimal] | None = None
+    # Keep the public single-trade decimal and its private, exact basis.
+    basis: tuple[Decimal, Decimal] | None = field(
+        default=None, compare=False, repr=False
+    )
 
 
 def _time(ns: int):
@@ -137,13 +142,33 @@ def _event(p: EvidencePlan, item: dict):
         raise ValueError("Unapproved event provenance")
 
 
+def _priced_pair(
+    prices: tuple[Decimal, Decimal],
+    signal: int,
+    benchmark: int,
+    cost_bps: Decimal,
+    group: str,
+    *,
+    underlying: tuple[Decimal, Decimal] | None = None,
+) -> Pair:
+    amount = net_amount(*prices, signal, cost_bps)
+    reference = net_amount(*(underlying or prices), benchmark, cost_bps)
+    return Pair(
+        amount > 0,
+        reference > 0,
+        group,
+        net_return(amount, prices[0]),
+        basis=(amount, prices[0]),
+    )
+
+
 def _expiry(
     x: dict,
     at: int,
     through: int,
     earliest: int,
     width: int,
-    fee: Decimal,
+    cost_bps: Decimal,
     benchmark: int,
 ) -> Pair | str:
     _fields(
@@ -158,7 +183,7 @@ def _expiry(
     rate = x["rate"]
     if not isinstance(rate, str) or x["right"] not in ("call", "put"):
         raise ValueError("Expected decimal rate and option side")
-    r = -exact(rate[1:]) if rate.startswith("-") else exact(rate)
+    r = exact(rate[1:]).copy_negate() if rate.startswith("-") else exact(rate)
     if (
         expiry != through
         or quote < earliest
@@ -171,22 +196,26 @@ def _expiry(
         or _late(expiry)
     ):
         return "expiry_mismatch"
-    if (
-        min(bid, ask, size, tick, settlement) <= 0
-        or bid > ask
-        or size < 1
-        or size != size.to_integral_value()
-        or bid % tick
-        or ask % tick
-    ):
-        return "untradable"
-    fair = european_value(spot, strike, iv, r, expiry - quote, x["right"])
-    if not bid - tick <= fair <= ask + tick:
-        return "iv_outside_quote"
-    # Long one contract at the displayed ask, no midpoint fills or short credit.
-    payoff = max(D(0), (settlement - strike) * (1 if x["right"] == "call" else -1))
-    net = payoff / ask - 1 - fee
-    return Pair(net > 0, (settlement / spot - 1) * benchmark > fee, x["right"], net)
+    # One possible carry when widening the quote by a tick.
+    with localcontext(EXACT_RESEARCH_CONTEXT, prec=35):
+        if (
+            min(bid, ask, size, tick, settlement) <= 0
+            or bid > ask
+            or size < 1
+            or size != size.to_integral_value()
+            or bid % tick
+            or ask % tick
+        ):
+            return "untradable"
+        fair = european_value(spot, strike, iv, r, expiry - quote, x["right"])
+        if not bid - tick <= fair <= ask + tick:
+            return "iv_outside_quote"
+        # Long one contract at the displayed ask, no midpoint fills or short credit.
+        sign = 1 if x["right"] == "call" else -1
+        payoff = max(D(0), sign * (settlement - strike))
+    return _priced_pair(
+        (ask, payoff), 1, benchmark, cost_bps, x["right"], underlying=(spot, settlement)
+    )
 
 
 def _prices(x: dict, earliest: int, through: int, width: int):
@@ -196,7 +225,7 @@ def _prices(x: dict, earliest: int, through: int, width: int):
         raise ValueError("Nonpositive marks")
     if start < earliest or through - start != width:
         return None
-    return b / a - 1
+    return a, b
 
 
 def _decision_pair(
@@ -207,7 +236,7 @@ def _decision_pair(
     earliest: int,
     through: int,
     width: int,
-    fee: Decimal,
+    cost_bps: Decimal,
     benchmark: int,
 ) -> Pair | str:
     from .decision_window import decision_signal
@@ -230,10 +259,12 @@ def _decision_pair(
         return "incomplete_tradable_window"
     if end[0] != through:
         raise ValueError("Do not extend the window past its first eligible mark")
-    move = end[1] / entry[1] - 1
-    net = move * signal - fee
-    return Pair(
-        net > 0, move * benchmark > fee, "positive" if signal == 1 else "negative", net
+    return _priced_pair(
+        (entry[1], end[1]),
+        signal,
+        benchmark,
+        cost_bps,
+        "positive" if signal == 1 else "negative",
     )
 
 
@@ -346,16 +377,16 @@ def observation(p: EvidencePlan, row: dict, phase_limit: int) -> Pair | str:
         raise ValueError("Label not yet settled within this phase")
     if available > at or (s.visibility == "recorded" and recorded > at):
         raise ValueError("Unavailable decision input")
-    fee = exact(p.cost_bps) / 10000
+    cost_bps = exact(p.cost_bps)
     earliest = at + max(1, timestamp(s.latency_ns))
     width = timestamp(s.window_ns)
     if s.category in ("prediction", "drawdown"):
         return post_pair(s, x, benchmark, available, at, through)
     if s.category == "expiry":
-        return _expiry(x, at, through, earliest, width, fee, benchmark)
+        return _expiry(x, at, through, earliest, width, cost_bps, benchmark)
     if s.category in ("macro", "earnings"):
         from ..core.macro_event import visible_time
-        from .macro_events import earnings_identity, evaluate_surprise
+        from .macro_events import earnings_identity, match_surprise
 
         _fields(x, "events marks")
         events, marks = x["events"], x["marks"]
@@ -397,27 +428,25 @@ def observation(p: EvidencePlan, row: dict, phase_limit: int) -> Pair | str:
                 earliest,
                 through,
                 width,
-                fee,
+                cost_bps,
                 benchmark,
             )
-        result = evaluate_surprise(
+        result = match_surprise(
             events,
             marks,
             cutoff_ns=str(through),
             visibility=s.visibility,
             latency_ns=s.latency_ns,
             window_ns=s.window_ns,
-            cost_bps=p.cost_bps,
         )
-        if result["status"] != "evaluated":
-            return result["reason"]
-        if result["event_ns"] != str(at) or result["exit_ns"] != str(through):
+        if isinstance(result, str):
+            return result
+        if result.event_ns != at or result.exit_mark[0] != through:
             raise ValueError("Misaligned event time")
-        surprise = D(result["surprise"])
-        if not surprise:
+        if not result.surprise:
             return "flat_surprise"
-        signal = 1 if surprise > 0 else -1
-        move = D(result["return_net"]) + fee
+        signal = 1 if result.surprise > 0 else -1
+        prices = result.entry[1], result.exit_mark[1]
         group = "positive" if signal == 1 else "negative"
     else:
         columns = "entry_ns entry exit prediction"
@@ -428,7 +457,7 @@ def observation(p: EvidencePlan, row: dict, phase_limit: int) -> Pair | str:
             else columns + " session_close_ns",
         )
         signal = _direction(x["prediction"])
-        move = _prices(x, earliest, through, width)
+        prices = _prices(x, earliest, through, width)
         if s.category == "news":
             from ..core.macro_event import visible_time
 
@@ -467,10 +496,9 @@ def observation(p: EvidencePlan, row: dict, phase_limit: int) -> Pair | str:
                 if local.hour < 14
                 else "closing"
             )
-        if move is None:
+        if prices is None:
             return "incomplete_window"
-    net = move * signal - fee
-    return Pair(net > 0, move * benchmark > fee, group, net)
+    return _priced_pair(prices, signal, benchmark, cost_bps, group)
 
 
 class Window:
@@ -484,8 +512,7 @@ class Window:
         self.end = -1
         self.exclusions = Counter()
         self.groups: dict[str, list[int]] = {}
-        self.net = D(0)
-        self.returns = 0
+        self.returns = ReturnMean()
         self.brier = D(0)
         self.ref_brier = D(0)
         self.probabilities = 0
@@ -506,9 +533,11 @@ class Window:
         group[0] += 1
         group[1] += paired.hit
         group[2] += paired.baseline
-        if paired.net is not None:
-            self.net += paired.net
-            self.returns += 1
+        if paired.basis is not None:
+            self.returns.add(*paired.basis)
+        elif paired.net is not None:
+            # A directly supplied decimal observation is already exact.
+            self.returns.add(paired.net, D(1))
         if paired.brier is not None:
             model, reference = paired.brier
             delta = reference - model
@@ -526,6 +555,7 @@ class Window:
             self.windows += 1
 
     def result(self) -> dict:
+        mean = self.returns.result()
         return {
             "evaluated": self.n,
             "excluded": sum(self.exclusions.values()),
@@ -542,7 +572,7 @@ class Window:
             "score": str(D(self.total) / (self.lag * self.windows))
             if self.windows
             else None,
-            "mean_net_return": str(self.net / self.returns) if self.returns else None,
+            "mean_net_return": str(mean) if mean is not None else None,
             "groups": self.groups,
             "reasons": dict(self.exclusions),
         }
