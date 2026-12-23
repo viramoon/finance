@@ -13,6 +13,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from test_distributed_recovery import SyntheticRemote
+from test_event_returns import BOUNDARIES, COST, expected, rounded
 
 from fertile_finance.core.research_decimal import RESEARCH_CONTEXT
 from fertile_finance.core.research_plan import decode, digest, encode, MAX_RECORD
@@ -823,8 +824,7 @@ class EvidenceTest(unittest.TestCase):
                 self.assertNotIn(b"example.invalid", part.read_bytes())
                 self.assertNotIn(b"unapproved text", part.read_bytes())
 
-    def test_controlled_slices_separate_purposes_replay_and_restore(self):
-        r = self.projection()
+    def controlled_grants(self, r):
         config = self.write(
             "transport",
             b"[research-in]\ntype=drive\nroot_folder_id=fixtureInput\n"
@@ -854,6 +854,79 @@ class EvidenceTest(unittest.TestCase):
         pub = approval("pub", ["publish", "report"])
         worker = approval("worker", ["research"])
         check = approval("evaluator", ["research", "report", "holdout"])
+        return config, pub, worker, check
+
+    def test_projected_fee_boundary_through_isolated_workers_and_verdict(self):
+        request = replace(
+            sample_request("intraday-direction-v1", EXPIRY),
+            train=5,
+            validation=3,
+            lookbacks=(2,),
+            trials=1,
+            batch_size=1,
+            cost_bps=COST,
+        )
+        for i, (a, b, _) in enumerate(BOUNDARIES):
+
+            def set_prices(rows):
+                for row in rows:
+                    row["observation"].update(entry=a, exit=b, prediction=1)
+                    row["benchmark"] = -1
+
+            with (
+                self.subTest(entry=a),
+                patch.object(storage, "command", side_effect=SyntheticRemote()),
+            ):
+                r = self.projection(request, mutate=set_prices)
+                config, pub, worker, check = self.controlled_grants(r)
+                ex = Exchange.connect(Local(self.root / f"pub-{i}"), config, None)
+                m = ex.publish(r, source=self.dev, grant=pub)
+                self.assertEqual(m.plan.runner, digest(worker_package(r.template)))
+                self.assertEqual(m.engine, engine(r.template))
+                self.assertIsNone(self.dev.get(f"part-{m.plan.holdout}.bin"))
+                node = self.peer(f"node-{i}", r, config=config, grant=worker)
+                reviewer = self.peer(
+                    f"audit-{i}", r, config=config, grant=check, final=True
+                )
+                self.assertEqual(node.once(), "accepted")
+                self.assertEqual(reviewer.once(), "accepted")
+                view = View.read(reviewer.ex, m, int(time.time()))
+                progress = reporting.snapshot(
+                    reviewer.ex,
+                    view,
+                    check,
+                    monitor=reviewer.monitor,
+                    source=self.vault,
+                )
+                self.assertEqual(progress["status"], "complete")
+                self.assertEqual(
+                    progress["event_finding"]["code_sha256"], m.plan.runner
+                )
+                key = progress["report"]
+                raw = reviewer.ex.state.require(f"report-{key}.json", 1 << 20)
+                self.assertEqual(digest(raw), key)
+                report = decode(raw)
+                net = expected(a, b, 1)
+                hit = str(int(net > 0))
+                candidate = report["candidates"][0]["result"]
+                for stats, n in (
+                    (candidate["train"], 5),
+                    (candidate["validation"], 3),
+                    (report["final"]["out_of_sample"], 8),
+                ):
+                    self.assertEqual(stats["evaluated"], n)
+                    self.assertEqual(stats["hit_rate"], hit)
+                    self.assertEqual(stats["baseline_rate"], "0")
+                    self.assertEqual(stats["score"], hit)
+                    self.assertIsInstance(stats["mean_net_return"], str)
+                    self.assertEqual(D(stats["mean_net_return"]), rounded(net))
+                self.assertEqual(
+                    report["verdict"], "inconclusive" if net > 0 else "rejected"
+                )
+
+    def test_controlled_slices_separate_purposes_replay_and_restore(self):
+        r = self.projection()
+        config, pub, worker, check = self.controlled_grants(r)
         remote = SyntheticRemote()
         with patch.object(storage, "command", side_effect=remote):
             ex = Exchange.connect(Local(self.root / "pub"), config, None)
@@ -890,6 +963,15 @@ class EvidenceTest(unittest.TestCase):
 
             key, verdict = verify()
             self.assertIn(verdict, ("rejected", "inconclusive"))
+            self.assertEqual(verify(), (key, verdict))
+            # Even a warm replay and cached engine ID must not authorize
+            # verification under a different local event package.
+            with patch(
+                "fertile_finance.runtime.research.exchange.worker_package",
+                return_value=b"different local version",
+            ):
+                with self.assertRaisesRegex(ValueError, "Unverified study"):
+                    verify()
             self.assertEqual(verify(), (key, verdict))
             self.assertIn("backend", remote.calls)
             check.write_bytes(b"{}")

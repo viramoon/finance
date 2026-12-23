@@ -546,6 +546,45 @@ fn event_completion_requires_a_surviving_observation_even_when_no_window_fits() 
     recorded["permission"] = json!("report_approved");
     for (n, hits, baseline, misses, score, net, rejected) in [
         (1, "1", "0", 0, Value::Null, "1E-33", false),
+        // Keep the full decimal34 coefficient and exponent when deciding
+        // whether a non-simulation receipt agrees with its verdict.
+        (
+            8,
+            "1",
+            "0",
+            0,
+            json!("1"),
+            "1.000000000000000001000000000000000E-38",
+            false,
+        ),
+        (
+            8,
+            "1",
+            "0",
+            0,
+            json!("1"),
+            "1.010101010101009998979695949392929E-54",
+            false,
+        ),
+        (
+            1,
+            "0",
+            "0",
+            1,
+            Value::Null,
+            "-1.010101010101010100999897969594939E-40",
+            true,
+        ),
+        (
+            1,
+            "0",
+            "0",
+            1,
+            Value::Null,
+            "-1.010101010101010203040506070809111E-54",
+            true,
+        ),
+        (1, "0", "0", 1, Value::Null, "0E-16", true),
         (1, "0", "0", 1, Value::Null, "-0.001", true),
         (1, "0", "0", 1, Value::Null, "-0E-20", true),
         (2, "1", "1", 0, json!("0"), "0.01", true),

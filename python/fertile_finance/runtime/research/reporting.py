@@ -37,7 +37,6 @@ from .exchange import (
     Release,
     Stopped,
     check_grant,
-    engine,
     private_json,
     protocol,
 )
@@ -128,12 +127,7 @@ def verify_final(
     """The materialized report is derived from validated results, never peer assertions."""
     m = v.manifest
     r = m.request
-    if (
-        m.engine != engine(r.template)
-        or v.final is None
-        or not v.frozen
-        or v.status != "complete"
-    ):
+    if not m.supported() or v.final is None or not v.frozen or v.status != "complete":
         raise Conflict("Unverified study")
 
     # A completed local replay remains reusable only for this exact immutable

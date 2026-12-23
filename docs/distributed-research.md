@@ -34,7 +34,7 @@ Agent、浏览器和本地工具交给同一[编译器](../crates/finance-api/sr
 |声明|用途|
 |---|---|
 |`schema`、`research_id`、`version`、`template`|日线固定 `research.v2` 和 `daily-ridge-v1`，事件用 `research.v3` 及十一项附加字段。匿名研究代号与正整数版本永久绑定一个内容摘要|
-|`snapshot`、`seed`、`train`、`validation`、`lookbacks`、`cost_bps`|生成数据或已核实的快照计划摘要，固定种子、训练与验证会话数、递增的候选窗口和精确单边成本字符串|
+|`snapshot`、`seed`、`train`、`validation`、`lookbacks`、`cost_bps`|生成数据或已核实的快照计划摘要，固定种子、训练与验证会话数、递增的候选窗口和精确成本基点字符串。日线按单边计，事件按整窗计一次|
 |`method`、`trials`、`batch_size`|网格、随机、Sobol 或贝叶斯，指定总候选数和每轮上限。先核对组合数、可用样本和暖机，再展开。不能只登记胜者|
 |`retries`、`budget`、`priority`、`expires_at`|总尝试额度含开发候选、一次最终计算与共享重试余量。到期为 UTC 秒。普通任务用 `bounded`，要求严格排他的 `exclusive` 在本协议下等待所有权证明|
 |`compute`、`cpu_fallback`|通用 CPU、数据已在本地、优先 GPU 或仅 GPU。优先 GPU 可显式允许已验证回退，其余组合拒绝回退|

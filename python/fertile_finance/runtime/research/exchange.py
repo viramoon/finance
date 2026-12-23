@@ -509,10 +509,14 @@ class Release:
         ):
             return self._load_input(ex)
 
+    def supported(self) -> bool:
+        template = self.request.template
+        return self.engine == engine(template) and self.plan.runner == digest(
+            worker_package(template)
+        )
+
     def _load_input(self, ex: Exchange) -> bytes:
-        if self.engine != engine(self.request.template) or self.plan.runner != digest(
-            worker_package(self.request.template)
-        ):
+        if not self.supported():
             raise ValueError("Unsupported engine")
         p = self.plan
         plan = ex.inputs.get(f"v2-input-{p.key}.json")

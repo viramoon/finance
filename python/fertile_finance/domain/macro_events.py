@@ -1,6 +1,7 @@
 """One auditable event window, without cross-sectional inference or execution."""
 
 from collections.abc import Iterable
+from dataclasses import dataclass
 from decimal import Decimal, localcontext
 import re
 
@@ -17,12 +18,9 @@ from ..core.macro_event import (
     nanos,
     visible_time,
 )
-from ..core.research_decimal import EXACT_RESEARCH_CONTEXT, RESEARCH_CONTEXT
+from ..core.research_decimal import EXACT_RESEARCH_CONTEXT
 from ..core.research_plan import MAX_MARKS, exact
-
-
-def _pending(reason: str) -> dict:
-    return {"status": "pending", "reason": reason}
+from .event_returns import net_amount, net_return
 
 
 def earnings_identity(event: dict) -> bool:
@@ -150,7 +148,16 @@ def _pair(events: Iterable[dict], cutoff: int, visibility: str):
     return forecast, report
 
 
-def evaluate_surprise(
+@dataclass(frozen=True)
+class SurpriseWindow:
+    event_ns: int
+    entry: tuple[int, Decimal]
+    exit_mark: tuple[int, Decimal]
+    surprise: Decimal
+    evidence: tuple[str, str]
+
+
+def match_surprise(
     events: Iterable[dict],
     marks: Iterable[dict],
     *,
@@ -158,8 +165,7 @@ def evaluate_surprise(
     visibility: str,
     latency_ns: str,
     window_ns: str,
-    cost_bps: str,
-) -> dict:
+) -> SurpriseWindow | str:
     """Evaluate a first print against an actual ex ante snapshot of the same basis.
 
     Marks must represent an approved tradable tape for one mapped instrument.
@@ -167,21 +173,20 @@ def evaluate_surprise(
     cannot place a backfilled report into a historical trading opportunity.
     """
     cutoff, delay, width = map(nanos, (cutoff_ns, latency_ns, window_ns))
-    cost = exact(cost_bps)
-    if visibility not in {"public", "recorded"} or width == 0 or cost > 10000:
+    if visibility not in {"public", "recorded"} or width == 0:
         raise ValueError("invalid event window")
     forecast, report = _pair(events, cutoff, visibility)
     if report is None:
-        return _pending("missing_verified_first")
+        return "missing_verified_first"
     if forecast is None:
-        return _pending("missing_comparable_snapshot")
+        return "missing_comparable_snapshot"
     try:
         with localcontext(EXACT_RESEARCH_CONTEXT) as context:
             # 40 integer + 40 fractional digits and a possible carry.
             context.prec = 2 * VALUE_DIGITS + 1
             surprise = decimal_value(report["value"]) - decimal_value(forecast["value"])
     except ValueError:
-        return _pending("non_point_value")
+        return "non_point_value"
     when = visible_time(report, visibility)
     first_allowed = when + max(1, delay)
     last, entry, exit_mark = -1, None, None
@@ -203,16 +208,45 @@ def evaluate_surprise(
         if entry is not None and exit_mark is None and ts >= entry[0] + width:
             exit_mark = ts, price
     if entry is None or exit_mark is None:
-        return _pending("incomplete_tradable_window")
-    with localcontext(RESEARCH_CONTEXT):
-        net = exit_mark[1] / entry[1] - Decimal(1) - cost / 10000
+        return "incomplete_tradable_window"
+    return SurpriseWindow(
+        when, entry, exit_mark, surprise, (forecast["row_sha256"], report["row_sha256"])
+    )
+
+
+def evaluate_surprise(
+    events: Iterable[dict],
+    marks: Iterable[dict],
+    *,
+    cutoff_ns: str,
+    visibility: str,
+    latency_ns: str,
+    window_ns: str,
+    cost_bps: str,
+) -> dict:
+    """The standalone report always measures the long market return."""
+    cost = exact(cost_bps)
+    if cost > 10000:
+        raise ValueError("invalid event window")
+    result = match_surprise(
+        events,
+        marks,
+        cutoff_ns=cutoff_ns,
+        visibility=visibility,
+        latency_ns=latency_ns,
+        window_ns=window_ns,
+    )
+    if isinstance(result, str):
+        return {"status": "pending", "reason": result}
+    entry = result.entry[1]
+    amount = net_amount(entry, result.exit_mark[1], 1, cost)
     return {
         "status": "evaluated",
         "reason": None,
-        "event_ns": str(when),
-        "entry_ns": str(entry[0]),
-        "exit_ns": str(exit_mark[0]),
-        "surprise": format(surprise, "f"),
-        "return_net": format(net, "f"),
-        "evidence": [forecast["row_sha256"], report["row_sha256"]],
+        "event_ns": str(result.event_ns),
+        "entry_ns": str(result.entry[0]),
+        "exit_ns": str(result.exit_mark[0]),
+        "surprise": format(result.surprise, "f"),
+        "return_net": format(net_return(amount, entry), "f"),
+        "evidence": list(result.evidence),
     }

@@ -30,6 +30,7 @@ EVENT_MODULES = (
     "data_layer/event_projection.py",
     "domain/decision_window.py",
     "domain/event_disclosure.py",
+    "domain/event_returns.py",
     "domain/event_trial.py",
     "domain/event_windows.py",
     "domain/macro_events.py",
