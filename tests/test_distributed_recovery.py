@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import asdict, replace
 from datetime import datetime
 from fnmatch import fnmatchcase
@@ -12,7 +13,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Barrier
 import time
 import unittest
@@ -21,7 +22,7 @@ from unittest.mock import patch
 from fertile_finance.core.research_plan import decode, digest, encode
 from fertile_finance.core.study_evidence import sample_request
 from fertile_finance.core.study_request import Control, example
-from fertile_finance.runtime.research import ledger, reporting, storage
+from fertile_finance.runtime.research import ledger, package, reporting, storage
 from fertile_finance.runtime.research.disclosure import exposure
 from fertile_finance.runtime.research.events import Event, View
 from fertile_finance.runtime.research.exchange import (
@@ -665,6 +666,166 @@ class RecoveryTest(unittest.TestCase):
             self.assertEqual(node.once(), "idle")
             self.assertEqual(node.skips[r.key], "blocked")
             probe.assert_not_called()
+
+    def test_stop_during_storage_probe_keeps_the_last_holdout_attempt(self):
+        templates = (self.r, sample_request("intraday-direction-v1", self.r.expires_at))
+        cases = product(
+            templates,
+            ("pause", "lower_budget", "cancel"),
+            ("before", "return", "charged"),
+        )
+        for version, (base, action, when) in enumerate(cases, 1):
+            with self.subTest(template=base.template, action=action, when=when):
+                r = replace(
+                    base,
+                    version=version,
+                    train=6,
+                    validation=5,
+                    lookbacks=(2,),
+                    trials=1,
+                    batch_size=1,
+                    retries=0,
+                )
+                self.assertEqual(r.limit, 2)
+                # A separate exchange per case keeps identical receipts and
+                # disclosure histories from carrying over across scenarios.
+                root = self.root / str(version)
+
+                def connect(name):
+                    return Exchange.connect(Local(root / name), None, root / "objects")
+
+                def worker():
+                    ex = connect("worker")
+                    node = Node(ex, Monitor(ex.state, None, None, isolated=True))
+                    self.addCleanup(node.close)
+                    return node
+
+                publisher = connect("publisher")
+                m = publisher.publish(r)
+                node = worker()
+                self.assertEqual(node.once(), "accepted")
+                stop = Control(
+                    1, action, int(action == "lower_budget"), int(time.time())
+                )
+                record = node.ledger.event
+                deliveries = []
+
+                def deliver():
+                    sent = pool.submit(publisher.tighten, r, [stop])
+                    self.assertTrue(sent.result(timeout=20))
+                    observed = connect("observer").directive(r, require_settled=True)
+                    self.assertEqual(observed.revision, 1)
+                    deliveries.append(node.ledger.count(r.key))
+
+                @contextmanager
+                def slow_file(**kwargs):
+                    if when == "before":
+                        deliver()
+                    with TemporaryFile(**kwargs) as file:
+                        yield file
+                        if when == "return":
+                            deliver()
+
+                def record_then_stop(key, event):
+                    record(key, event)
+                    if when == "charged" and event.kind == "claimed":
+                        deliver()
+
+                with (
+                    ThreadPoolExecutor(1) as pool,
+                    patch(
+                        "fertile_finance.runtime.research.node.TemporaryFile", slow_file
+                    ),
+                    patch.object(node.ledger, "event", record_then_stop),
+                ):
+                    self.assertEqual(node.once(), "yielded")
+                spent = 2 if when == "charged" else 1
+                self.assertEqual(deliveries, [spent])
+                self.assertEqual(node.ledger.count(r.key), spent)
+                self.assertEqual(node.ledger.pending(r.key), 0)
+                self.assertEqual(
+                    len(View.read(publisher, m, int(time.time())).attempts), spent
+                )
+                self.assertEqual(len(names(publisher.outputs, "v2-result-")), 1)
+                self.assertEqual(len(names(publisher.outputs, "v2-open-")), 0)
+                node.close()
+                if action == "pause":
+                    publisher.control(
+                        r, [stop, Control(2, "resume", 0, int(time.time()))]
+                    )
+                restart = worker()
+                finish = action == "pause" and when != "charged"
+                self.assertEqual(restart.once(), "accepted" if finish else "idle")
+                final = View.read(publisher, m, int(time.time()))
+                expected = "cancelled" if action == "cancel" else "blocked"
+                self.assertEqual(final.status, "complete" if finish else expected)
+                self.assertEqual(
+                    final.directive.limit, 1 if action == "lower_budget" else 2
+                )
+                self.assertEqual(len(final.attempts), spent + finish)
+                self.assertEqual(restart.ledger.count(r.key), spent + finish)
+                self.assertEqual(restart.ledger.pending(r.key), 0)
+                self.assertEqual(
+                    len(names(publisher.outputs, "v2-result-")), 1 + finish
+                )
+                self.assertEqual(len(names(publisher.outputs, "v2-open-")), int(finish))
+
+    def test_only_one_final_read_and_no_charge_after_a_local_veto(self):
+        self.ex.publish(self.r)
+        for veto, error in (
+            ("expired", PermissionError),
+            ("storage", PermissionError),
+            ("engine", package.EngineChanged),
+        ):
+            with self.subTest(veto=veto):
+                node = self.peer(veto)
+                cache = node.ex.cache.root
+                probe, directive, source = (
+                    node._check_claim_storage,
+                    node.ex.directive,
+                    package._source,
+                )
+                choice = node.select()
+                assert choice
+                prepared = False
+                reads = []
+
+                def prepare_storage(**kwargs):
+                    nonlocal prepared
+                    probe(**kwargs)
+                    if kwargs.get("probe"):
+                        prepared = True
+
+                def control(*args, **kwargs):
+                    result = directive(*args, **kwargs)
+                    if prepared:
+                        reads.append(kwargs.get("require_settled"))
+                        if veto == "expired":
+                            clock.return_value = self.r.expires_at
+                        if veto == "storage":
+                            cache.chmod(0o500)
+                    return result
+
+                def installed(name):
+                    if reads and veto == "engine" and name == package.SEARCH:
+                        return b"changed during control read"
+                    return source(name)
+
+                try:
+                    with (
+                        patch.object(time, "time", return_value=self.now) as clock,
+                        patch.object(node, "_check_claim_storage", prepare_storage),
+                        patch.object(node.ex, "directive", control),
+                        patch.object(package, "_CHANGED", set()),
+                        patch.object(package, "_source", installed),
+                        self.assertRaises(error),
+                    ):
+                        node.claim(*choice)
+                finally:
+                    cache.chmod(0o700)
+                self.assertEqual(reads, [True])
+                self.assertEqual(node.ledger.count(self.r.key), 0)
+                self.assertEqual(node.ledger.pending(self.r.key), 0)
 
     def test_local_inventory_failure_is_never_an_empty_listing(self):
         r = self.r

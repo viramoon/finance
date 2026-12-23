@@ -59,6 +59,7 @@ from fertile_finance.runtime.research.events import View
 from fertile_finance.runtime.research.exchange import Exchange, MissingInput, engine
 from fertile_finance.runtime.research.node import Node
 from fertile_finance.runtime.research.package import worker_package, EVENT_MODULES
+from fertile_finance.runtime.research.publish import prepare
 from fertile_finance.runtime.research.resources import (
     Monitor,
     fixture_policy,
@@ -863,6 +864,112 @@ class EvidenceTest(unittest.TestCase):
         worker = approval("worker", ["research"])
         check = approval("evaluator", ["research", "report", "holdout"])
         return config, pub, worker, check
+
+    def assert_revoked_before_claim(self, node, grant, purpose, when):
+        choice = node.select()
+        assert choice
+        key = choice[0].manifest.request.key
+        original = grant.read_bytes()
+        revoked = decode(original)
+        revoked["purposes"].remove(purpose)
+        probe = node._check_claim_storage
+        directive = node.ex.directive
+        prepared = False
+
+        def check_storage(**kwargs):
+            nonlocal prepared
+            probe(**kwargs)
+            if kwargs.get("probe"):
+                prepared = True
+                if when == "probe":
+                    grant.write_bytes(encode(revoked))
+
+        def read_control(*args, **kwargs):
+            result = directive(*args, **kwargs)
+            if prepared and when == "control":
+                grant.write_bytes(encode(revoked))
+            return result
+
+        if when == "selected":
+            grant.write_bytes(encode(revoked))
+        try:
+            with (
+                patch.object(node, "_check_claim_storage", check_storage),
+                patch.object(node.ex, "directive", read_control),
+                patch.object(node.ledger, "load", wraps=node.ledger.load) as transfer,
+                self.assertRaises(PermissionError),
+            ):
+                node.claim(*choice)
+            self.assertEqual(grant.read_bytes(), encode(revoked))
+            self.assertEqual(transfer.call_count, int(when != "selected"))
+            self.assertEqual(node.ledger.count(key), 0)
+            self.assertEqual(node.ledger.pending(key), 0)
+            self.assertEqual(
+                node.ledger.db.execute("SELECT count(*) FROM reveals").fetchone(), (0,)
+            )
+        finally:
+            grant.write_bytes(original)
+
+    def test_selected_worker_rechecks_research_and_holdout_before_charging(self):
+        r = self.projection(
+            replace(self.r, lookbacks=(2,), trials=1, batch_size=1, retries=0)
+        )
+        config, pub, worker, check = self.controlled_grants(r)
+        remote = SyntheticRemote()
+        with patch.object(storage, "command", side_effect=remote):
+            ex = Exchange.connect(Local(self.root / "pub"), config, None)
+            m = ex.publish(r, source=self.dev, grant=pub)
+            for final, grant, purposes in (
+                (False, worker, ("research",)),
+                (True, check, ("research", "holdout")),
+            ):
+                node = self.peer(
+                    "node-" + grant.name, r, config=config, grant=grant, final=final
+                )
+                previous = remote.objects.copy()
+                for purpose in purposes:
+                    for when in ("selected", "probe", "control"):
+                        with self.subTest(final=final, purpose=purpose, when=when):
+                            self.assert_revoked_before_claim(node, grant, purpose, when)
+                            self.assertEqual(remote.objects, previous)
+                self.assertEqual(node.once(), "accepted")
+                self.assertEqual(node.ledger.count(r.key), 1)
+            view = View.read(ex, m, int(time.time()))
+            self.assertEqual((view.status, len(view.attempts)), ("complete", 2))
+            self.assertEqual(sum("v2-open-" in k for _, k in remote.objects), 1)
+
+    def test_selected_accelerator_requires_current_gpu_permission(self):
+        sample = prepare(expires_at=EXPIRY)
+        plan = replace(sample.plan, source="parquet", price_basis="unadjusted")
+        self.dev.put(f"plan-{plan.key}.json", encode(asdict(plan)))
+        self.dev.put(f"part-{plan.study}.bin", sample.study)
+        r = replace(example(EXPIRY), snapshot=plan.key, compute="gpu_only")
+        config, pub, worker, _ = self.controlled_grants(r)
+        grant = decode(worker.read_bytes())
+        grant["purposes"].append("gpu")
+        worker.write_bytes(encode(grant))
+        policy = replace(fixture_policy(), gpu_allowed=True)
+        health = replace(
+            fixture_sample(int(time.time())), gpu_bps=0, vram=2, temperature=1, power=1
+        )
+        with patch.object(storage, "command", side_effect=SyntheticRemote()):
+            ex = Exchange.connect(Local(self.root / "pub"), config, None)
+            ex.publish(r, source=self.dev, grant=pub)
+            state = Local(self.root / "gpu")
+            monitor = Monitor(
+                state,
+                self.write("policy", asdict(policy)),
+                self.write("health", asdict(health)),
+                isolated=False,
+            )
+            node = Node(Exchange.connect(state, config, None), monitor, grant=worker)
+            self.addCleanup(node.close)
+            # Simulate only the qualified device. Admission uses the real grant
+            # and ledger and must stop before any GPU computation is attempted.
+            with patch.object(node, "device", return_value="gpu"):
+                for when in ("selected", "probe", "control"):
+                    with self.subTest(when=when):
+                        self.assert_revoked_before_claim(node, worker, "gpu", when)
 
     def test_projected_fee_boundary_through_isolated_workers_and_verdict(self):
         request = replace(

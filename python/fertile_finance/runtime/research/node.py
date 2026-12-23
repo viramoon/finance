@@ -379,34 +379,46 @@ class Node:
         ):
             raise PermissionError("Outside worker scope")
         self.authorize(m)
+        purposes = ["research"]
+        if job.phase == "holdout":
+            purposes.append("holdout")
+        if device == "gpu":
+            purposes.append("gpu")
         m.checked_worker()
         now = int(time.time())
-        with self.ex.authorized(r, self.grant, "research"):
+        with self.ex.authorized(r, self.grant, *purposes):
             new = View.read(self.ex, m, now)
-        if (
-            new.directive != view.directive
-            or job not in new.free
-            or len(new.attempts) >= new.directive.limit
-            or not self.ledger.fits(m, device, self.monitor.policy)
-            or self.monitor.check(device == "gpu").action != "accept"
-            or self.device(m) != device
-        ):
-            raise YieldWork("Admission changed")
-        self._check_claim_storage()
+            if (
+                new.directive != view.directive
+                or job not in new.free
+                or len(new.attempts) >= new.directive.limit
+                or not self.ledger.fits(m, device, self.monitor.policy)
+                or self.monitor.check(device == "gpu").action != "accept"
+                or self.device(m) != device
+            ):
+                raise YieldWork("Admission changed")
+            self._check_claim_storage()
         # Check the input first. A missing or corrupt dependency costs no attempt.
         study = self.ledger.load(m, self.monitor.policy)
         if isinstance(m.plan, EvidencePlan) and job.phase == "candidate":
             self.ledger.stage_room(m.plan, study, self.monitor.policy, final=False)
-        if self.ex.directive(r, require_settled=True) != new.directive:
-            raise YieldWork("Admission changed during input transfer")
+        # Complete local preparation, including the potentially slow fsync,
+        # before the last control read. Recheck all selected purposes on exit.
         self._check_claim_storage(probe=True)
-        if self.monitor.check(device == "gpu").action != "accept":
-            raise YieldWork("Admission changed during input transfer")
+        with self.ex.authorized(r, self.grant, *purposes):
+            if self.ex.directive(r, require_settled=True) != new.directive:
+                raise YieldWork("Admission changed during input transfer")
+            self._check_claim_storage()
+            m.checked_worker()
+            if self.monitor.check(device == "gpu").action != "accept":
+                raise YieldWork("Admission changed during input transfer")
+        now = int(time.time())
+        if now >= r.expires_at:
+            raise PermissionError("Expired study")
         lease = min(self.monitor.policy.attempt_seconds, m.plan.attempt_seconds)
         event = Event.claim(
-            job, self.session, view.directive.revision, int(time.time()), lease, device
+            job, self.session, view.directive.revision, now, lease, device
         )
-        m.checked_worker()
         self.ledger.event(r.key, event)
         if not self.ledger.flush(m, int(time.time())):
             raise YieldWork("Offline before claim confirmation")
