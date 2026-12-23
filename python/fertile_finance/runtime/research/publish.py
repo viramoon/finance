@@ -15,7 +15,6 @@ from ...core.research_plan import (
     encode,
     verify,
 )
-from ...data_layer.research_snapshot import panel, parquet_panel, parts, synthetic
 from .package import worker_package
 from .storage import Drive, Folder, external, read_file
 
@@ -53,6 +52,13 @@ def _approval(path: Path | None, expires_at: int) -> dict:
 
 def destination(folder: Folder) -> str:
     return folder.folder_id if isinstance(folder, Drive) else "local"
+
+
+def synthetic(seed: int) -> list:
+    """Generate daily rows only on a host using the daily package."""
+    from ...data_layer.research_snapshot import synthetic as generate
+
+    return generate(seed)
 
 
 def authorize(
@@ -106,6 +112,8 @@ class Study:
     holdout: bytes
 
     def __post_init__(self):
+        from ...data_layer.research_snapshot import panel
+
         verify(self.runner, self.plan.runner)
         panel(self.plan, self.study, self.holdout)
 
@@ -149,6 +157,8 @@ def prepare(
     attempt_seconds: int = 600,
     expires_at: int,
 ) -> Study:
+    from ...data_layer.research_snapshot import parquet_panel, parts
+
     if parquet is None:
         rows = synthetic(seed)
         source_hash = digest(encode(rows))

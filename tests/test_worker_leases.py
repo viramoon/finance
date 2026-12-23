@@ -638,7 +638,7 @@ else:
             + "\n".join(path.read_text() for path in self.log_paths)
         )
 
-    def start_worker(self):
+    def spawn_worker(self):
         log = self.root / f"worker-{len(self.log_paths)}.log"
         self.log_paths.append(log)
         with log.open("w") as stream:
@@ -678,10 +678,56 @@ else:
                 process.wait(timeout=5)
 
         self.addCleanup(stop)
-        self.wait_for(
-            lambda: log.read_text().startswith("finance-backtest-worker ready\n")
-        )
+        return process, log
+
+    def worker_ready(self, process, log):
+        # stderr is merged into stdout. Only complete SQLite retry lines may
+        # precede the exact readiness announcement from a live process.
+        lines = log.read_bytes().splitlines(keepends=True)
+        self.assertIsNone(process.poll(), f"worker exited before ready: {lines!r}")
+        for line in lines:
+            if line != b"backtest queue busy, retrying\n":
+                return line == b"finance-backtest-worker ready\n"
+        return False
+
+    def start_worker(self):
+        process, log = self.spawn_worker()
+        self.wait_for(lambda: self.worker_ready(process, log))
         return process
+
+    def test_ready_after_locked_queue_retries(self):
+        self.prepare_engine()
+        self.db.execute("BEGIN EXCLUSIVE")
+        try:
+            process, log = self.spawn_worker()
+            self.wait_for(
+                lambda: log.read_bytes().startswith(b"backtest queue busy, retrying\n")
+            )
+            self.assertFalse(self.worker_ready(process, log))
+        finally:
+            self.db.rollback()
+        self.wait_for(lambda: self.worker_ready(process, log))
+        self.assertIsNone(process.poll())
+
+    def test_ready_rejects_partial_or_unexpected_lines_and_dead_workers(self):
+        live = SimpleNamespace(poll=lambda: None)
+        log = self.root / "startup.log"
+        ready = b"finance-backtest-worker ready\n"
+        retry = b"backtest queue busy, retrying\n"
+        for raw in (
+            b"",
+            retry,
+            ready[:-1],
+            b"fake " + ready,
+            ready[:-1] + b"!\n",
+            b"other\n" + ready,
+        ):
+            log.write_bytes(raw)
+            self.assertFalse(self.worker_ready(live, log))
+        log.write_bytes(2 * retry + ready + b"job=2 attempt=1 running\n")
+        self.assertTrue(self.worker_ready(live, log))
+        with self.assertRaisesRegex(AssertionError, "worker exited"):
+            self.worker_ready(SimpleNamespace(poll=lambda: 0), log)
 
     def test_two_workers_execute_each_queued_job_once(self):
         self.insert_jobs(6)

@@ -16,12 +16,7 @@ import time
 from ...core.research_plan import MAX_PART, MAX_RECORD, decode, digest, encode, verify
 from ...core.study_request import example
 from ...core.study_evidence import EvidencePlan, EvidenceRequest, experiment
-from ...domain.event_returns import UnresolvedMean
-from ...domain.event_trial import evaluate_events
-from .event_inputs import stage_slices, generated_holdout
-from ...data_layer.research_snapshot import panel, synthetic
-from ...domain.daily_ridge import evaluate_trial
-from .events import Event, Job, View, result_for
+from .events import Event, Job, View, evaluate_trial, result_for
 from .disclosure import exposure
 from .exchange import (
     Conflict,
@@ -34,7 +29,7 @@ from .exchange import (
 )
 from .ledger import Ledger
 from .package import DAILY_ENTRY, EVENT_ENTRY, EngineChanged, checked_source
-from .publish import prepare
+from .publish import prepare, synthetic
 from .resources import Monitor, compatible, rank
 from .storage import Local, read_file
 
@@ -79,6 +74,8 @@ def _isolated(
         if isinstance(m.plan, EvidencePlan):
             if event_source is None or device != "cpu":
                 raise ValueError("Unavailable event partition")
+            from .event_inputs import stage_slices
+
             entry = EVENT_ENTRY
             stage_slices(
                 m.plan,
@@ -125,6 +122,8 @@ def _isolated(
                     except subprocess.TimeoutExpired:
                         check()
                 if child.returncode == 65 and isinstance(m.plan, EvidencePlan):
+                    from ...domain.event_returns import UnresolvedMean
+
                     raise UnresolvedMean("Unresolved event return mean")
                 if child.returncode:
                     raise RuntimeError("Isolated computation failed")
@@ -148,6 +147,8 @@ def _environment() -> str:
 def _reference() -> str:
     # The fixed synthetic probe has no plan ID, expiration or host-specific data
     # in its numerical result. A mere label is not a parity certificate.
+    from ...data_layer.research_snapshot import panel
+
     r = example(int(time.time()) + 600)
     s = prepare(expires_at=r.expires_at)
     cpu = evaluate_trial(s.plan, *panel(s.plan, s.study), r.lookbacks[0], None)
@@ -158,6 +159,7 @@ def qualify(state: Local, manifest: Release, study: bytes) -> dict:
     """Local, explicit GPU probe on synthetic data, always with a CPU comparison."""
     if manifest.request.snapshot != "synthetic" or manifest.engine != engine():
         raise PermissionError("Use a local synthetic qualification")
+    from ...data_layer.research_snapshot import panel
     from .publish import authorize
 
     authorize(manifest.plan, None)
@@ -404,7 +406,15 @@ class Node:
         if not view.frozen or not view.freeze or len(view.results) != m.request.trials:
             raise Conflict("Winner is not frozen")
         # Worker-supplied scores alone cannot unlock a holdout.
-        frame = None if isinstance(p, EvidencePlan) else panel(p, study)
+        if isinstance(p, EvidencePlan):
+            from ...domain.event_trial import evaluate_events
+            from .event_inputs import generated_holdout
+
+            frame = None
+        else:
+            from ...data_layer.research_snapshot import panel
+
+            frame = panel(p, study)
         for lag, row in sorted(view.results.items()):
             check()
             if self.ex.directive(m.request) != view.directive:
@@ -595,6 +605,8 @@ class Node:
             if isinstance(m.plan, EvidencePlan):
                 if event_source is None:
                     raise PermissionError("Missing event storage")
+                from ...domain.event_trial import evaluate_events
+
                 cpu = evaluate_events(
                     m.plan,
                     holdout if holdout is not None else study,
@@ -604,6 +616,8 @@ class Node:
                     check=lambda: check(local_only=True),
                 )
             else:
+                from ...data_layer.research_snapshot import panel
+
                 cpu = evaluate_trial(
                     m.plan, *panel(m.plan, study, holdout), job.lag, view.frozen
                 )
@@ -639,10 +653,13 @@ class Node:
             self.announce(m, device, "ready")
             return "accepted"
         except (ValueError, TypeError, KeyError, RuntimeError, OSError) as error:
-            if isinstance(error, UnresolvedMean):
-                self.skips[key] = "unresolved_mean"
-            elif isinstance(error, EngineChanged):
+            if isinstance(error, EngineChanged):
                 self.skips[key] = "restart_required"
+            elif isinstance(m.plan, EvidencePlan):
+                from ...domain.event_returns import UnresolvedMean
+
+                if isinstance(error, UnresolvedMean):
+                    self.skips[key] = "unresolved_mean"
             kind = (
                 "expired"
                 if isinstance(error, TimeoutError)

@@ -23,18 +23,14 @@ from ...core.study_evidence import (
     EvidencePlan,
     EvidenceRequest,
 )
-from ...domain.event_trial import evaluate_events, best_event, validation_score
-from .event_inputs import generated_holdout
-from ...data_layer.research_snapshot import panel, synthetic
-from ...domain.daily_ridge import evaluate_trial, winner
-from ...domain.research_search import freeze_round, selection_diagnostics
 from . import brief
-from .events import View, checked_result
+from .events import View, checked_result, evaluate_trial, scoring_rules
 from .disclosure import exposure
 from .exchange import (
     Conflict,
     Exchange,
     Release,
+    RequiresPublication,
     Stopped,
     check_grant,
     private_json,
@@ -42,6 +38,7 @@ from .exchange import (
 )
 from .ledger import Ledger, protected_db
 from .package import EngineChanged
+from .publish import synthetic
 from .resources import Monitor, observations, summarize
 from .storage import Local, external
 
@@ -194,7 +191,15 @@ def _replay(
 
     check()
     study = account.load(m, monitor.policy)
-    frame = None if isinstance(p, EvidencePlan) else panel(p, study)
+    if isinstance(p, EvidencePlan):
+        from ...domain.event_trial import evaluate_events
+        from .event_inputs import generated_holdout
+
+        frame = None
+    else:
+        from ...data_layer.research_snapshot import panel
+
+        frame = panel(p, study)
     decisions = []
     for lag, result in sorted(v.results.items()):
         check()
@@ -208,9 +213,8 @@ def _replay(
         if encode(replay) != encode(result):
             raise Conflict("Candidate replay differs")
         decisions.append({"lag": lag, "result": replay})
-    selected = (
-        best_event(decisions) if isinstance(p, EvidencePlan) else winner(decisions)
-    )
+    choose, _ = scoring_rules(p)
+    selected = choose(decisions)
     check()
     v.reconfirm(ex)
     m.checked_worker("Unverified study")
@@ -271,6 +275,9 @@ def evidence_record(m: Release, accepted: dict[int, dict], final: dict) -> dict:
         {"lag": lag, "result": checked_result(m, lag, item, final=False)}
         for lag, item in sorted(accepted.items())
     ]
+    from ...domain.research_search import freeze_round, selection_diagnostics
+
+    choose, validation_score = scoring_rules(p)
     scores = {k: validation_score(row) for k, row in accepted.items()}
     evidence = {
         k: digest(encode({"experiment": experiment(p, k), "result": row}))
@@ -288,7 +295,7 @@ def evidence_record(m: Release, accepted: dict[int, dict], final: dict) -> dict:
     )
     if frozen.candidates:
         raise Conflict("Not all frozen candidates were evaluated")
-    pick = best_event(decisions) if isinstance(p, EvidencePlan) else winner(decisions)
+    pick = choose(decisions)
     lag, weights = pick["lag"], pick["result"]["weights"]
     checked_result(m, lag, final, final=True)
     selection = digest(encode([frozen.key, lag, weights]))
@@ -615,6 +622,9 @@ def snapshot(
         except (ValueError, TypeError, KeyError, IndexError, ArithmeticError):
             status, reason = "review", "conflict"
     if status == "complete" and v.final is not None:
+        from ...domain.research_search import selection_diagnostics
+
+        _, validation_score = scoring_rules(v.manifest.plan)
         diag = selection_diagnostics(
             v.manifest.request.lookbacks,
             {lag: validation_score(row) for lag, row in v.results.items()},
@@ -705,14 +715,24 @@ def inactive(d: Directive, reason: str) -> dict:
     }
 
 
-def propagate_stops(ex: Exchange, registry: Path, only: str | None):
+def propagate_stops(
+    ex: Exchange,
+    registry: Path,
+    only: str | None,
+    *,
+    publishing: bool = False,
+    grant: Path | None = None,
+) -> int:
     """The ability to stop work cannot depend on optional reports or compute."""
     root = Local(external(registry) / "research-v2")
     failed = False
+    found = False
+    pending = 0
     with closing(protected_db(root.root / "requests.sqlite", existing=True)) as db:
         for key, body in db.execute("SELECT digest,canonical FROM requests").fetchall():
             if only is not None and key != only:
                 continue
+            found = True
             try:
                 r = load_request(body.encode(), key)
                 changes = [
@@ -722,13 +742,18 @@ def propagate_stops(ex: Exchange, registry: Path, only: str | None):
                         (key,),
                     )
                 ]
-                d = Directive.replay(r, changes)
-                if d.state != "active" or not d.limit:
-                    ex.control(r, changes)
+                ex.tighten(r, changes, grant=grant, publishing=publishing)
+            except RequiresPublication:
+                # Finish independent stops. A scheduler can dispatch a normal
+                # authorized pass, but must not attest all controls as applied.
+                pending += 1
             except (ValueError, TypeError, KeyError, IndexError, OSError, RuntimeError):
                 failed = True
-    if failed:
+    if failed or (only is not None and not found and not publishing):
         raise Conflict("A stop could not be confirmed")
+    if only is not None and pending:
+        raise RequiresPublication("A stop could not be confirmed without publication")
+    return pending
 
 
 def sync(
@@ -776,12 +801,8 @@ def sync(
                 directive = Directive.replay(request, changes)
                 m = v = predecessor = None
                 if request.expires_at <= time.time():
-                    if (
-                        publish
-                        and not verify_existing
-                        and (directive.state != "active" or not directive.limit)
-                    ):
-                        ex.control(request, changes)
+                    if publish and not verify_existing:
+                        ex.tighten(request, changes)
                     progress = inactive(
                         directive,
                         "cancelled" if directive.state == "cancelled" else "expired",
@@ -819,8 +840,13 @@ def sync(
                             else "budget",
                         )
                     except PermissionError:
+                        # Only a confirmed control can stand in for a report.
+                        # An input write or mixed-suffix admission may itself
+                        # have failed before publication returned a manifest.
                         if (
                             not publish
+                            or verify_existing
+                            or m is None
                             or directive.state == "active"
                             and directive.limit
                         ):

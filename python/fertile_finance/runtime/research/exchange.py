@@ -29,11 +29,6 @@ from ...core.research_plan import (
 )
 from ...core.study_request import Control, Directive, Request
 from ...core.study_evidence import EvidenceRequest, EvidencePlan, load_request
-from ...data_layer.event_projection import filename, index
-from ...domain.event_trial import preflight
-from .event_inputs import approved_projection, synthetic_plan, verify_simulation
-from ...data_layer.research_snapshot import panel
-from ...domain import research_search
 from .package import DAILY_ENTRY, SEARCH, EngineChanged, checked_source, worker_package
 from .publish import authorize, destination, load_plan, prepare
 from .storage import Drive, Folder, Local, external, read_file
@@ -49,6 +44,42 @@ class MissingInput(ValueError):
 
 class Stopped(ValueError):
     """Controls published without moving any data or granting work."""
+
+
+class RequiresPublication(Conflict):
+    """Only an authorized publisher may send this mixed control suffix."""
+
+
+def _stops(
+    r: Request, changes: list[Control], existing: list[Control], missing: list[Control]
+) -> tuple[list[Control], bool]:
+    """Return safe writes and whether a mixed suffix still needs admission."""
+    start = missing[0].revision - 1
+    pending = changes[start:]
+    restrictions = {"pause", "cancel", "lower_budget"}
+    cuts = [c for c in pending if c.action in restrictions]
+    if not cuts:
+        # An earlier budget cut does not make a later resume a stop.
+        return [], False
+    if len(cuts) == len(pending):
+        return missing, False
+    if len(existing) != start:
+        # A gap already prevents execution. Filling it might activate a
+        # previously delivered resume or priority change.
+        return [], True
+    end = next(c.revision - 1 for c in pending if c.action not in restrictions)
+    writes = changes[start:end]
+    after_prefix = Directive.replay(r, changes[:end])
+    if (
+        after_prefix.state == "active"
+        and after_prefix.limit
+        and cuts[-1].revision > end
+    ):
+        # An active peer must not keep spending past a blocked stop. Write
+        # the actual later restriction first, leaving the intervening grant
+        # absent. All protocol versions reject a non-contiguous history.
+        writes.append(cuts[-1])
+    return writes, True
 
 
 @contextmanager
@@ -97,7 +128,10 @@ def private_json(path: Path) -> dict:
 def _local_code(template: str) -> tuple[bytes, str, str]:
     package = worker_package(template)
     runner = digest(package)
-    parts = [runner, research_search.SEARCH_VERSION, digest(checked_source(SEARCH))]
+    search = checked_source(SEARCH)
+    from ...domain.research_search import SEARCH_VERSION
+
+    parts = [runner, SEARCH_VERSION, digest(search)]
     if template == TEMPLATE:
         parts.extend([digest(checked_source(DAILY_ENTRY)), "exchange.v2"])
     else:
@@ -302,7 +336,33 @@ class Exchange:
     def directive(self, r: Request) -> Directive:
         return Directive.replay(r, self._controls(r))
 
-    def control(self, r: Request, changes: list[Control], *, grant: Path | None = None):
+    def tighten(
+        self,
+        r: Request,
+        changes: list[Control],
+        *,
+        grant: Path | None = None,
+        publishing: bool = False,
+    ) -> bool:
+        """Input writers can always reduce authority, even for an old engine."""
+        if not changes:
+            return False
+        try:
+            return self.control(r, changes, grant=grant, restrictions_only=True)
+        except RequiresPublication:
+            # A full sync can still send the suffix after normal admission.
+            if publishing:
+                return False
+            raise
+
+    def control(
+        self,
+        r: Request,
+        changes: list[Control],
+        *,
+        grant: Path | None = None,
+        restrictions_only: bool = False,
+    ) -> bool:
         changes = list(Directive.replay(r, changes).changes)
         existing = self._controls(r)
         present = {c.revision for c in existing}
@@ -313,11 +373,16 @@ class Exchange:
         # A writer may finish an interrupted, matching suffix. Readers still
         # reject any gap and cannot spend while a stop is only partly visible.
         missing = [c for c in changes if c.revision not in present]
+        writes, pending = missing, False
+        if restrictions_only and missing:
+            writes, pending = _stops(r, changes, existing, missing)
+            if not writes and not pending:
+                return False
         # An acceptance in the same wall-clock second as a control must also
         # have been visible before that control. Only capture metadata. A
         # missing report grant must never delay a stop.
         observed = ()
-        if missing and changes[-1].action != "cancel":
+        if writes and writes[0] == missing[0] and changes[-1].action != "cancel":
             prefix = f"v2-event-{r.key}-"
             try:
                 with self.authorized(r, grant, "report"):
@@ -328,11 +393,11 @@ class Exchange:
                                 check_digest(name[len(prefix) : -5]) for name in seen
                             )
                         )
-            except (ValueError, RuntimeError, OSError):
+            except (ValueError, TypeError, KeyError, IndexError, RuntimeError, OSError):
                 observed = ()
         # An incomplete control suffix must fail closed. Never make a transient
         # resume visible before a later pause in the same synchronization.
-        for change in reversed(missing):
+        for change in reversed(writes):
             raw = encode(
                 {
                     "digest": r.key,
@@ -345,8 +410,15 @@ class Exchange:
                 }
             )
             put(self.inputs, f"v2-control-{r.key}-{digest(raw)}.json", raw)
+        if pending:
+            # A deliberately incomplete history cannot be replayed. Verify
+            # the exact targeted revisions before reporting pending work.
+            if self._controls(r) != existing + writes:
+                raise Conflict("Control readback failed")
+            raise RequiresPublication("Pending controls require authorized publication")
         if self.directive(r).changes != tuple(changes):
             raise Conflict("Control readback failed")
+        return True
 
     def publish(
         self,
@@ -360,9 +432,8 @@ class Exchange:
         changes = changes or []
         directive = Directive.replay(r, changes)
         stopped = directive.state != "active" or not directive.limit
-        if stopped:
+        if self.tighten(r, changes, grant=grant, publishing=True) and stopped:
             # Withdraw the specific request even when another version conflicts.
-            self.control(r, changes, grant=grant)
             previous = self.manifests(isolate=True).get(r.key)
             if previous is None:
                 raise Stopped("Control-only publication")
@@ -388,6 +459,8 @@ class Exchange:
             self.control(r, changes, grant=grant)
         if previous is not None:
             return previous
+        if stopped:
+            raise Stopped("Control-only publication")
         if isinstance(r, EvidenceRequest):
             return self.publish_projection(r, source, permission)
         if r.snapshot == "synthetic":
@@ -430,6 +503,10 @@ class Exchange:
     ):
         """A publisher with real inputs never receives a path to the evaluator vault."""
         permission()
+        from ...data_layer.event_projection import filename, index
+        from ...domain.event_trial import preflight
+        from .event_inputs import approved_projection, synthetic_plan
+
         with TemporaryDirectory(dir=self.state.root) as temp:
             if r.snapshot == "synthetic":
                 local = Local(Path(temp) / "development")
@@ -545,6 +622,9 @@ class Release:
             verify(data, p.study)
             ex.state.put(key, data)
         if isinstance(p, EvidencePlan):
+            from ...data_layer.event_projection import index
+            from .event_inputs import verify_simulation
+
             index(p, data, final=False)
             if p.source == "synthetic":
                 # A synthetic label never authorizes the use of an externally
@@ -622,6 +702,8 @@ def protocol(r: Request, p: Plan) -> dict:
 
 
 def check_panel(r: Request, p: Plan, data: bytes):
+    from ...data_layer.research_snapshot import panel
+
     _, training, validation = panel(p, data)
     if (training, validation) != (r.train, r.train + r.validation):
         raise ValueError("Different split than approved")

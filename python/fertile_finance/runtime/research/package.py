@@ -3,6 +3,7 @@
 from functools import cache
 from io import BytesIO
 from pathlib import Path
+import stat
 from zipfile import ZipFile, ZipInfo
 
 from ...core.research_plan import TEMPLATE
@@ -43,12 +44,25 @@ EVENT_MODULES = (
 
 
 _ROOT = Path(__file__).resolve().parents[2]
-# Freeze the trusted installation when loading this runtime, before a first
-# request can populate any cache. A changed file invalidates all templates
-# depending on it for the rest of the process, even after a disk rollback.
+
+
+def _source(name: str) -> bytes | None:
+    path = _ROOT / name
+    try:
+        mode = path.stat().st_mode
+        if stat.S_ISREG(mode) and mode & 0o444:
+            return path.read_bytes()
+    except OSError:
+        pass
+    return None
+
+
+# Pin both available and missing dependencies at startup. Control-only
+# operations do not need an installed worker. Never fill gaps on demand.
 _STARTUP = {
-    name: (_ROOT / name).read_bytes()
+    name: source
     for name in {*WORKER_MODULES, *EVENT_MODULES, SEARCH, DAILY_ENTRY}
+    if (source := _source(name)) is not None
 }
 _CHANGED: set[str] = set()
 
@@ -58,15 +72,13 @@ class EngineChanged(ValueError):
 
 
 def checked_source(name: str) -> bytes:
-    original = _STARTUP[name]
-    if name not in _CHANGED:
-        try:
-            if (_ROOT / name).read_bytes() == original:
-                return original
-        except OSError:
-            pass
-        _CHANGED.add(name)
-    raise EngineChanged("Research code changed. Restart from a trusted version")
+    original = _STARTUP.get(name)
+    if original is not None and name not in _CHANGED and _source(name) == original:
+        return original
+    _CHANGED.add(name)
+    raise EngineChanged(
+        "Research code unavailable or changed. Restart from a trusted version"
+    )
 
 
 def worker_package(template: str = TEMPLATE) -> bytes:

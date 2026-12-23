@@ -1,6 +1,6 @@
 # finance 运行手册
 
-[分布式研究](docs/distributed-research.md)先检查摘要和控制修订。证据有分歧时暂停新增、保全本地账本与未上传原件，重建事件并核查授权，再执行独立复算。事件研究升级、复核费用与均值边界或收到 `restart_required`、`unresolved_mean` 时，按[工作包与报告核对步骤](docs/study-evidence.md#重启和复核)检查计算版本和留出揭示历史。[Paper 分歧复盘](docs/paper-replay.md)只读获准导出，保留固定运行版本。
+[分布式研究](docs/distributed-research.md)先检查摘要和控制修订。紧急暂停、取消或降低尝试总额时，用 `sync --stops-only` 核对送达，勿以本地登记或旧简报作为确认。全局预检返回 `requires_publication` 时，待授权的混合修订尚未完整送达。工作节点可能因控制修订有缺口而停止领取，按请求核对原历史、发布许可与引擎后正常同步，勿删除或重编号。证据有分歧时暂停新增、保全本地账本与未上传原件，重建事件并核查授权，再执行独立复算。事件研究升级、复核费用与均值边界或收到 `restart_required`、`unresolved_mean` 时，按[工作包与报告核对步骤](docs/study-evidence.md#重启和复核)检查计算版本和留出揭示历史。[Paper 分歧复盘](docs/paper-replay.md)只读获准导出，保留固定运行版本。
 
 [独立 Live 执行](docs/target-execution.md#独立-live-执行) 需要单独的实盘授权、连接和账本。原行情网关只读，Paper 入口拒绝实盘。实盘未联网验收。
 

@@ -9,7 +9,6 @@ import time
 
 from ...core.research_plan import MAX_PART, MAX_RECORD, decode, digest, encode, verify
 from ...core.study_evidence import EvidencePlan
-from ...data_layer.event_projection import filename, index as slice_index, check_split
 from .events import Event
 from .package import worker_package
 from .resources import Monitor
@@ -106,10 +105,12 @@ class Ledger:
             return False
         if not isinstance(m.plan, EvidencePlan):
             return True
+        from ...data_layer.event_projection import filename, index
+
         return all(
             (self.ex.state.root / filename(key)).is_file()
             and (self.ex.state.root / filename(key)).lstat().st_size == size
-            for key, size, _ in slice_index(m.plan, data, final=False)
+            for key, size, _ in index(m.plan, data, final=False)
         )
 
     def _room(
@@ -130,6 +131,13 @@ class Ledger:
         ).fetchall():
             if key in keep:
                 continue
+            try:
+                from ...data_layer.event_projection import filename
+            except ImportError:
+                # A daily worker cannot count unrecognized event files as
+                # space available for reclamation.
+                return False
+
             name = filename(key)
             local = self.ex.state.get(name, size)
             if local is None:
@@ -150,7 +158,9 @@ class Ledger:
         return False
 
     def stage_room(self, plan: EvidencePlan, data: bytes, policy, *, final: bool):
-        parts = slice_index(plan, data, final=final)
+        from ...data_layer.event_projection import index
+
+        parts = index(plan, data, final=final)
         reserve = (
             sum(n for _, n, _ in parts)
             + 4 * MAX_RECORD
@@ -229,8 +239,10 @@ class Ledger:
         if row is not None:
             self.input_received(row, len(data))
         if isinstance(m.plan, EvidencePlan):
+            from ...data_layer.event_projection import check_split, filename, index
+
             with self.ex.authorized(m.request, self.grant, "research"):
-                parts = slice_index(m.plan, data, final=False)
+                parts = index(m.plan, data, final=False)
                 keep = {key for key, _, _ in parts}
                 for key, size, _ in parts:
                     name = filename(key)

@@ -6,8 +6,11 @@ from dataclasses import asdict, replace
 from datetime import datetime
 from fnmatch import fnmatchcase
 from importlib.util import find_spec
+import json
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from threading import Barrier
 import time
@@ -15,6 +18,7 @@ import unittest
 from unittest.mock import patch
 
 from fertile_finance.core.research_plan import decode, digest, encode
+from fertile_finance.core.study_evidence import sample_request
 from fertile_finance.core.study_request import Control, example
 from fertile_finance.runtime.research import ledger, reporting, storage
 from fertile_finance.runtime.research.disclosure import exposure
@@ -23,6 +27,7 @@ from fertile_finance.runtime.research.exchange import (
     Conflict,
     Exchange,
     Release,
+    RequiresPublication,
     Stopped,
     put,
     names,
@@ -282,6 +287,337 @@ class RecoveryTest(unittest.TestCase):
             encode(asdict(bad)),
         )
         self.assertEqual(self.view(m).status, "review")
+
+    def test_old_worker_obeys_positive_cuts_before_engine_conflict(self):
+        for version, (spent, cap) in enumerate(((1, 1), (2, 1), (1, 2)), 1):
+            with self.subTest(spent=spent, cap=cap):
+                r = replace(
+                    sample_request("intraday-direction-v1", self.r.expires_at),
+                    version=version,
+                    train=6,
+                    validation=4,
+                    lookbacks=(2, 3),
+                    trials=2,
+                    batch_size=1,
+                    method="grid",
+                )
+                path, db = self.inbox(r)
+                m = self.ex.publish(r)
+                worker = self.peer(f"old-{version}")
+                worker.only = r.key
+                for _ in range(spent):
+                    self.assertEqual(worker.once(), "accepted")
+                self.assertEqual(self.ex.directive(r).limit, 5)
+                with db:
+                    db.execute(
+                        "INSERT INTO controls VALUES(?,1,'lower_budget',?,?)",
+                        (r.key, cap, int(time.time())),
+                    )
+                self.assertEqual(
+                    reporting.sync(self.ex, path, only=r.key, publish=False),
+                    {r.key: "conflict"},
+                )
+                self.assertEqual(self.ex.directive(r).limit, 5)
+                self.assertEqual(
+                    reporting.sync(
+                        self.ex,
+                        path,
+                        only=r.key,
+                        verify_existing=True,
+                        monitor=worker.monitor,
+                    ),
+                    {r.key: "conflict"},
+                )
+                self.assertEqual(self.ex.directive(r).limit, 5)
+                with patch(
+                    "fertile_finance.runtime.research.exchange.worker_package",
+                    return_value=b"another installation",
+                ):
+                    self.assertEqual(
+                        reporting.sync(self.ex, path, only=r.key), {r.key: "conflict"}
+                    )
+                self.assertEqual(worker.ex.directive(r).limit, cap)
+                if cap > spent:
+                    self.assertEqual(worker.once(), "accepted")
+                self.assertEqual(worker.once(), "idle")
+                self.assertEqual(len(self.view(m).attempts), max(spent, cap))
+                self.assertEqual(worker.ledger.count(r.key), max(spent, cap))
+
+    def test_control_only_cuts_require_confirmation_and_no_result_access(self):
+        r = replace(self.r, snapshot="1" * 64)
+        path, db = self.inbox(r)
+        with db:
+            db.execute(
+                "INSERT INTO controls VALUES(?,1,'lower_budget',2,?)",
+                (r.key, self.now),
+            )
+        with (
+            patch.object(self.ex.inputs, "put", return_value=None),
+            self.assertRaisesRegex(Conflict, "not be confirmed"),
+        ):
+            reporting.propagate_stops(self.ex, path, r.key)
+        self.assertEqual(self.ex.directive(r).revision, 0)
+        with self.assertRaises(Conflict):
+            reporting.propagate_stops(self.ex, path, "2" * 64)
+
+        def input_only(folder, prefix):
+            self.assertIs(folder, self.ex.inputs)
+            return names(folder, prefix)
+
+        with patch("fertile_finance.runtime.research.exchange.names", input_only):
+            reporting.propagate_stops(self.ex, path, r.key)
+            self.assertEqual(self.ex.directive(r).limit, 2)
+            self.assertEqual(reporting.sync(self.ex, path), {r.key: "permission"})
+            self.assertFalse(self.ex.manifests())
+            self.assertFalse(list((self.root / "exchange/input").glob("part-*")))
+            self.assertFalse(db.execute("SELECT * FROM summaries").fetchall())
+            with db:
+                db.execute(
+                    "INSERT INTO controls VALUES(?,2,'lower_budget',1,?)",
+                    (r.key, self.now),
+                )
+            self.assertEqual(reporting.sync(self.ex, path), {r.key: "permission"})
+            self.assertEqual(self.ex.directive(r).limit, 1)
+
+    def test_failed_input_write_or_pending_resume_cannot_attest_a_stop(self):
+        r = replace(self.r, snapshot="1" * 64)
+        path, db = self.inbox(r)
+        with db:
+            db.execute(
+                "INSERT INTO controls VALUES(?,1,'pause',0,?)", (r.key, self.now)
+            )
+        with patch.object(self.ex.inputs, "put", side_effect=PermissionError):
+            self.assertEqual(reporting.sync(self.ex, path), {r.key: "permission"})
+        self.assertEqual(self.ex.directive(r).revision, 0)
+        self.assertFalse(db.execute("SELECT * FROM summaries").fetchall())
+        with db:
+            db.execute(
+                "INSERT INTO controls VALUES(?,2,'resume',0,?)", (r.key, self.now)
+            )
+            db.execute(
+                "INSERT INTO controls VALUES(?,3,'lower_budget',0,?)", (r.key, self.now)
+            )
+        with self.assertRaisesRegex(Conflict, "not be confirmed"):
+            reporting.propagate_stops(self.ex, path, r.key)
+        self.assertEqual(reporting.sync(self.ex, path), {r.key: "permission"})
+        self.assertFalse(db.execute("SELECT * FROM summaries").fetchall())
+        self.assertEqual(
+            self.ex.directive(r).changes, (Control(1, "pause", 0, self.now),)
+        )
+
+    def test_only_a_confirmed_resume_or_priority_may_precede_a_cut(self):
+        for version, activation in enumerate(("resume", "priority"), 1):
+            r = replace(self.r, version=version)
+            self.ex.publish(r)
+            pause = Control(1, "pause", 0, self.now)
+            self.ex.publish(r, changes=[pause])
+            prefix = [pause, Control(2, activation, 0, self.now)]
+            for cap in (1, 0):
+                changes = [*prefix, Control(3, "lower_budget", cap, self.now)]
+                with self.assertRaisesRegex(Conflict, "authorized publication"):
+                    self.ex.tighten(r, changes)
+                with (
+                    patch.object(Release, "checked_worker", side_effect=Conflict),
+                    self.assertRaises(Conflict),
+                ):
+                    self.ex.publish(r, changes=changes)
+                self.assertEqual(self.ex.directive(r).changes, (pause,))
+            self.ex.publish(r, changes=prefix)
+            lower = Control(3, "lower_budget", 1, self.now)
+            self.ex.tighten(r, [*prefix, lower])
+            self.assertEqual(self.ex.directive(r).changes, (*prefix, lower))
+            with self.assertRaises(Conflict):
+                self.ex.tighten(r, [*prefix, replace(lower, value=0)])
+            self.assertEqual(self.ex.directive(r).limit, 1)
+
+    def test_previous_stop_does_not_deadlock_an_authorized_publisher(self):
+        path, db = self.inbox(self.r)
+        self.ex.publish(self.r)
+        for revision, (action, value, status) in enumerate(
+            (
+                ("lower_budget", 2, "queued"),
+                ("pause", 0, "paused"),
+                ("priority", 9, "paused"),
+                ("resume", 0, "queued"),
+                ("priority", 3, "queued"),
+                ("lower_budget", 0, "blocked"),
+            ),
+            1,
+        ):
+            with db:
+                db.execute(
+                    "INSERT INTO controls VALUES(?,?,?,?,?)",
+                    (self.r.key, revision, action, value, self.now),
+                )
+            # The global pre-pass precedes every authorized publishing turn.
+            for _ in range(2):
+                self.assertEqual(reporting.propagate_stops(self.ex, path, None), 0)
+                self.assertEqual(
+                    self.ex.directive(self.r).revision,
+                    revision - int(action in ("resume", "priority")),
+                )
+            receipt = reporting.sync(self.ex, path, only=self.r.key)
+            self.assertEqual(receipt, {self.r.key: status})
+            self.assertEqual(self.ex.directive(self.r).revision, revision)
+        self.assertEqual(self.ex.directive(self.r).limit, 0)
+
+    def test_mixed_controls_prevent_spending_until_authorized_completion(self):
+        priority = ("priority", 9)
+        pause = ("pause", 0)
+        cut = ("lower_budget", 1)
+        spare = ("lower_budget", 2)
+        for version, (actions, visible, reason) in enumerate(
+            (
+                ((priority, pause), (2,), "conflict"),
+                ((priority, ("cancel", 0)), (2,), "conflict"),
+                ((priority, cut), (2,), "conflict"),
+                ((cut, priority), (1,), "blocked"),
+                ((pause, ("resume", 0), cut), (1,), "paused"),
+                ((spare, priority, cut), (1, 3), "conflict"),
+                ((priority, spare), (2,), "conflict"),
+            ),
+            1,
+        ):
+            with self.subTest(actions=actions):
+                r = replace(self.r, version=version)
+                self.ex.publish(r)
+                worker = self.peer(f"old-{version}")
+                worker.only = r.key
+                self.assertEqual(worker.once(), "accepted")
+                now = int(time.time())
+                changes = [
+                    Control(i, op, value, now)
+                    for i, (op, value) in enumerate(actions, 1)
+                ]
+                with self.assertRaises(RequiresPublication):
+                    self.ex.tighten(r, changes)
+                if reason == "conflict":
+                    with self.assertRaises(RequiresPublication):
+                        self.ex.tighten(r, changes)
+                    with self.assertRaises(ValueError):
+                        worker.ex.directive(r)
+                with (
+                    patch.object(Release, "checked_worker", side_effect=Conflict),
+                    self.assertRaises(Conflict),
+                ):
+                    self.ex.publish(r, changes=changes)
+                self.assertEqual(
+                    worker.ex._controls(r), [changes[i - 1] for i in visible]
+                )
+                self.assertEqual(worker.once(), "idle")
+                self.assertEqual(worker.skips[r.key], reason)
+                self.assertEqual(worker.ledger.count(r.key), 1)
+                self.ex.publish(r, changes=changes)
+                self.assertEqual(worker.ex.directive(r).changes, tuple(changes))
+                if actions[-1] == spare:
+                    self.assertEqual(worker.once(), "accepted")
+                    self.assertEqual(worker.ledger.count(r.key), 2)
+                self.assertEqual(worker.once(), "idle")
+
+    def test_global_sweep_reports_mixed_requests_and_confirms_independent_cuts(self):
+        first, second, third = (replace(self.r, version=i) for i in range(1, 4))
+        path, db = self.inbox(first)
+        self.inbox(second)
+        self.inbox(third)
+        for r, actions in (
+            (first, (("pause", 0), ("resume", 0), ("lower_budget", 1))),
+            (second, (("priority", 9), ("pause", 0))),
+            (third, (("lower_budget", 2),)),
+        ):
+            self.ex.publish(r)
+            with db:
+                for revision, (action, value) in enumerate(actions, 1):
+                    db.execute(
+                        "INSERT INTO controls VALUES(?,?,?,?,?)",
+                        (r.key, revision, action, value, self.now),
+                    )
+
+        def sweep(*args, rc):
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-S",
+                    "-m",
+                    "fertile_finance.runtime.research.distributed",
+                    "sync",
+                    "--registry",
+                    str(path),
+                    "--fixture",
+                    str(self.root / "exchange"),
+                    "--root",
+                    str(self.root / "sweep"),
+                    "--stops-only",
+                    *args,
+                ],
+                env={"PYTHONPATH": str(Path(__file__).resolve().parents[1] / "python")},
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertEqual(result.returncode, rc)
+            self.assertEqual(result.stdout if rc == 2 else result.stderr, b"")
+            return json.loads(result.stderr if rc == 2 else result.stdout)
+
+        with (
+            patch.object(self.ex.inputs, "put", return_value=None),
+            self.assertRaisesRegex(Conflict, "not be confirmed"),
+        ):
+            reporting.propagate_stops(self.ex, path, None)
+        self.assertEqual(sweep(rc=1), {"stops": "requires_publication", "pending": 2})
+        self.assertEqual(
+            sweep("--request", first.key, rc=2),
+            {"status": "blocked", "reason": "requires_publication"},
+        )
+        self.assertEqual(
+            self.ex.directive(first).changes, (Control(1, "pause", 0, self.now),)
+        )
+        self.assertEqual(self.ex._controls(second), [Control(2, "pause", 0, self.now)])
+        with self.assertRaises(ValueError):
+            self.ex.directive(second)
+        self.assertEqual(self.ex.directive(third).limit, 2)
+        self.assertEqual(
+            reporting.sync(self.ex, path, only=first.key), {first.key: "queued"}
+        )
+        self.assertEqual(self.ex.directive(first).limit, 1)
+        self.assertEqual(sweep(rc=1), {"stops": "requires_publication", "pending": 1})
+        with db:
+            db.execute("UPDATE controls SET value=1 WHERE digest=?", (third.key,))
+        self.assertEqual(
+            sweep(rc=2)["reason"], "check_local_permissions_inputs_or_transport"
+        )
+        self.assertEqual(self.ex.directive(third).limit, 2)
+
+    def test_interrupted_history_cannot_activate_a_stranded_resume(self):
+        pause = Control(1, "pause", 0, self.now)
+        resume = Control(2, "resume", 0, self.now)
+        lower = Control(3, "lower_budget", 1, self.now)
+        send = self.ex.inputs.put
+
+        def interrupt(name, raw):
+            if decode(raw)["revision"] == 1:
+                raise OSError("interrupted prefix")
+            send(name, raw)
+
+        with (
+            patch.object(self.ex.inputs, "put", side_effect=interrupt),
+            self.assertRaises(OSError),
+        ):
+            self.ex.control(self.r, [pause, resume])
+        with self.assertRaisesRegex(Conflict, "authorized publication"):
+            self.ex.tighten(self.r, [pause, resume, lower])
+        self.assertEqual(self.ex._controls(self.r), [resume])
+        with self.assertRaises(ValueError):
+            self.ex.directive(self.r)
+
+        r = replace(self.r, version=2)
+        cuts = [pause, replace(lower, revision=2)]
+        with (
+            patch.object(self.ex.inputs, "put", side_effect=interrupt),
+            self.assertRaises(OSError),
+        ):
+            self.ex.tighten(r, cuts)
+        self.ex.tighten(r, cuts)
+        self.assertEqual(self.ex.directive(r).changes, tuple(cuts))
 
     def test_expired_request_is_reported_without_reading_data(self):
         r = replace(self.r, expires_at=1)
