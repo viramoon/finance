@@ -3,11 +3,13 @@
 from dataclasses import replace
 from decimal import Context, Decimal, Inexact, ROUND_HALF_EVEN, localcontext
 from fractions import Fraction
+from math import comb, gcd
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
 from fertile_finance.core.study_evidence import sample_request
+from fertile_finance.domain.event_returns import ReturnMean, UnresolvedMean
 from fertile_finance.domain.event_windows import Pair, Window, observation
 from fertile_finance.domain.macro_events import evaluate_surprise
 from fertile_finance.runtime.research.event_inputs import (
@@ -35,6 +37,24 @@ BOUNDARIES = (
         "989999999999999900.0000000000000001",
         "999899999999999899.0099000000000001",
         "980099999999999900.9901000000000001",
+    ),
+)
+
+
+MEAN_COST = "7.0000000000000001"
+# A, B. The two *rounded* returns sum to zero in all three examples.
+CANCELLATIONS = (
+    (
+        ("97.2434412272374133", "103.5706307716630117"),
+        ("96.6796101291487950", "90.5244579704550274"),
+    ),
+    (
+        ("101.0099621411426317", "106.2703844161924375"),
+        ("102.8983077467636174", "97.6836013640194638"),
+    ),
+    (
+        ("104.0000000000000000", "110.2399999998717277"),
+        ("99.9927520751953125", "94.1331768037121970"),
     ),
 )
 
@@ -221,3 +241,112 @@ class EventReturns(TestCase):
                 w.add(i, i + 1, Pair(value > 0, False, "opening", value))
             mean = sum(map(Fraction, values), Fraction()) / len(values)
             self.assertEqual(Decimal(w.result()["mean_net_return"]), rounded(mean))
+
+    def test_mean_uses_unrounded_trade_ratios_in_both_directions(self):
+        p, row = self.sample("intraday-direction-v1", "intraday")
+        p = replace(p, cost_bps=MEAN_COST)
+        for (a, b), expected_sign in zip(CANCELLATIONS, (1, -1, 0), strict=True):
+            for side in (1, -1):
+                for prices in ((b, a, a, b), (a, b, b, a)):
+                    w = Window(3)
+                    raw = []
+                    for i, (entry, exit_mark) in enumerate(prices):
+                        if side == -1:
+                            # Mirror the price move, retaining the same fee.
+                            exit_mark = str(2 * Decimal(entry) - Decimal(exit_mark))
+                        row["observation"].update(
+                            entry=entry, exit=exit_mark, prediction=side
+                        )
+                        row["benchmark"] = -side
+                        pair = observation(p, row, int(row["through_ns"]))
+                        w.add(i, i + 1, pair)
+                        raw.append(expected(entry, exit_mark, side, MEAN_COST))
+                    self.assertEqual(sum(Fraction(rounded(r)) for r in raw), 0)
+                    mean = sum(raw, Fraction()) / len(raw)
+                    self.assertEqual((mean > 0) - (mean < 0), expected_sign)
+                    stats = w.result()
+                    self.assertEqual(Decimal(stats["mean_net_return"]), rounded(mean))
+                    self.assertEqual(stats["hit_rate"], "0.5")
+                    self.assertEqual(stats["baseline_rate"], "0.5")
+
+    def test_fallback_resolves_nonzero_cancellation_and_exact_halfway(self):
+        # Alternating binomial coefficients cancel the first five orders
+        # of the expansion of 1/(a+i). All marks differ by one legal tick.
+        p, row = self.sample("intraday-direction-v1", "intraday")
+        p = replace(p, cost_bps="0")
+        for side in (1, -1):
+            w = Window(2)
+            raw = []
+            for i in range(6):
+                entry = f"900000000000000000.{i:016d}"
+                exit_mark = f"900000000000000000.{i + 1:016d}"
+                signal = side * (-1) ** i
+                row["observation"].update(
+                    entry=entry, exit=exit_mark, prediction=signal
+                )
+                pair = observation(p, row, int(row["through_ns"]))
+                for _ in range(comb(5, i)):
+                    w.add(len(raw), len(raw) + 1, pair)
+                    raw.append(expected(entry, exit_mark, signal, "0"))
+            mean = sum(raw, Fraction()) / len(raw)
+            self.assertTrue(0 < side * mean < Fraction(1, ReturnMean.SCALE))
+            self.assertEqual(Decimal(w.result()["mean_net_return"]), rounded(mean))
+
+            # The thirds straddle each midpoint in the fast enclosure.
+            for offset in (1, 3):
+                numerator = side * (2**34 + offset)
+                aggregate = ReturnMean()
+                for amount, entry in ((1, 3), (-1, 3), (3 * numerator, 2**35)):
+                    aggregate.add(Decimal(amount), Decimal(entry))
+                self.assertEqual(
+                    aggregate.result(), rounded(Fraction(numerator, 2**35))
+                )
+
+    def test_residual_budget_fails_closed_only_for_ambiguous_rounding(self):
+        aggregate = ReturnMean()
+        self.assertIsNone(aggregate.result())
+        for i in range(ReturnMean.MAX_DENOMINATORS + 1):
+            for side in (-1, 1):
+                aggregate.add(Decimal(side), Decimal(10 * i + 3))
+        with self.assertRaisesRegex(UnresolvedMean, "exact residual budget"):
+            aggregate.result()
+        aggregate.add(Decimal(1), Decimal(3))
+        self.assertEqual(aggregate.result(), rounded(Fraction(1, 3 * aggregate.count)))
+
+    def test_unrepresentable_mean_is_never_published_as_zero(self):
+        # Pairwise coprime entry ticks. Choose the profit ticks so that
+        # sum(profit / entry) has numerator exactly one after cancellation.
+        entries = []
+        product = 1
+        ticks = 3 * 10**33
+        while len(entries) < 30:
+            ticks += 1
+            if gcd(ticks, product) == 1:
+                entries.append(ticks)
+                product *= ticks
+        profits = [pow(product // a, -1, a) for a in entries]
+        whole = sum((Fraction(b, a) for a, b in zip(entries, profits)), Fraction()) // 1
+        aggregate = ReturnMean()
+        value = Fraction()
+        for i, (a, b) in enumerate(zip(entries, profits, strict=True)):
+            amount = b - a if i < whole else b
+            value += Fraction(amount, a)
+            aggregate.add(Decimal(f"{amount}E-16"), Decimal(f"{a}E-16"))
+        self.assertEqual(value, Fraction(1, product))
+        self.assertTrue(0 < value / len(entries) < Fraction(1, 10**999))
+        with self.assertRaisesRegex(UnresolvedMean, "exponent range"):
+            aggregate.result()
+
+    def test_million_rows_stream_without_accumulating_denominators(self):
+        aggregate = ReturnMean()
+        one = Decimal(1)
+        loss = Decimal(-1)
+        for i in range(499_999):
+            entry = Decimal(10 * i + 3)
+            aggregate.add(one, entry)
+            aggregate.add(loss, entry)
+        aggregate.add(one, Decimal(3))
+        aggregate.add(one, Decimal(3))
+        self.assertEqual(aggregate.count, 1_000_000)
+        self.assertIsNone(aggregate.residuals)
+        self.assertEqual(aggregate.result(), rounded(Fraction(2, 3_000_000)))

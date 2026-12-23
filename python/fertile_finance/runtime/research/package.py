@@ -1,13 +1,17 @@
 """Build the exact same small Python worker on each trusted control machine."""
 
+from functools import cache
 from io import BytesIO
 from pathlib import Path
 from zipfile import ZipFile, ZipInfo
 
-
 from ...core.research_plan import TEMPLATE
 from ...core.study_evidence import CATEGORIES
 
+
+SEARCH = "domain/research_search.py"
+DAILY_ENTRY = "runtime/research/isolated.py"
+EVENT_ENTRY = "runtime/research/isolated_events.py"
 
 WORKER_MODULES = (
     "core/research_decimal.py",
@@ -34,16 +38,49 @@ EVENT_MODULES = (
     "domain/event_trial.py",
     "domain/event_windows.py",
     "domain/macro_events.py",
-    "runtime/research/isolated_events.py",
+    EVENT_ENTRY,
 )
+
+
+_ROOT = Path(__file__).resolve().parents[2]
+# Freeze the trusted installation when loading this runtime, before a first
+# request can populate any cache. A changed file invalidates all templates
+# depending on it for the rest of the process, even after a disk rollback.
+_STARTUP = {
+    name: (_ROOT / name).read_bytes()
+    for name in {*WORKER_MODULES, *EVENT_MODULES, SEARCH, DAILY_ENTRY}
+}
+_CHANGED: set[str] = set()
+
+
+class EngineChanged(ValueError):
+    """The in-memory runtime cannot adopt a new version from disk."""
+
+
+def checked_source(name: str) -> bytes:
+    original = _STARTUP[name]
+    if name not in _CHANGED:
+        try:
+            if (_ROOT / name).read_bytes() == original:
+                return original
+        except OSError:
+            pass
+        _CHANGED.add(name)
+    raise EngineChanged("Research code changed. Restart from a trusted version")
 
 
 def worker_package(template: str = TEMPLATE) -> bytes:
     if template != TEMPLATE and template not in CATEGORIES:
         raise ValueError("Unknown local worker")
     event = template != TEMPLATE
-    # Explicit source list, no recursive checkout, no .pyc, original mtimes or paths.
-    root = Path(__file__).resolve().parents[2]
+    for name in EVENT_MODULES if event else WORKER_MODULES:
+        checked_source(name)
+    return _archive(event)
+
+
+@cache
+def _archive(event: bool) -> bytes:
+    # Cache only the zip of immutable bytes, never a compatibility decision.
     buffer = BytesIO()
     with ZipFile(buffer, "w") as archive:
         for package in (
@@ -56,9 +93,7 @@ def worker_package(template: str = TEMPLATE) -> bytes:
         ):
             archive.writestr(ZipInfo(f"fertile_finance/{package}__init__.py"), b"")
         for name in EVENT_MODULES if event else WORKER_MODULES:
-            archive.writestr(
-                ZipInfo("fertile_finance/" + name), (root / name).read_bytes()
-            )
+            archive.writestr(ZipInfo("fertile_finance/" + name), _STARTUP[name])
         archive.writestr(
             ZipInfo("__main__.py"),
             b"from fertile_finance.runtime.research.isolated_events import main\nmain()\n"

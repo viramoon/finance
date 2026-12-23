@@ -1,7 +1,7 @@
 """Bounded, paired event observations. Independent from cross-sectional IC."""
 
 from collections import Counter, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal, localcontext
 from zoneinfo import ZoneInfo
@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 from ..core.research_decimal import EXACT_RESEARCH_CONTEXT, RESEARCH_CONTEXT
 from ..core.research_plan import check_digest, exact
 from ..core.study_evidence import DAY_NS, EvidencePlan, Scope, timestamp
-from .event_returns import net_amount, net_return
+from .event_returns import ReturnMean, net_amount, net_return
 
 D = Decimal
 NY = ZoneInfo("America/New_York")
@@ -54,6 +54,10 @@ class Pair:
     group: str
     net: Decimal | None = None
     brier: tuple[Decimal, Decimal] | None = None
+    # Keep the public single-trade decimal and its private, exact basis.
+    basis: tuple[Decimal, Decimal] | None = field(
+        default=None, compare=False, repr=False
+    )
 
 
 def _time(ns: int):
@@ -149,7 +153,13 @@ def _priced_pair(
 ) -> Pair:
     amount = net_amount(*prices, signal, cost_bps)
     reference = net_amount(*(underlying or prices), benchmark, cost_bps)
-    return Pair(amount > 0, reference > 0, group, net_return(amount, prices[0]))
+    return Pair(
+        amount > 0,
+        reference > 0,
+        group,
+        net_return(amount, prices[0]),
+        basis=(amount, prices[0]),
+    )
 
 
 def _expiry(
@@ -502,8 +512,7 @@ class Window:
         self.end = -1
         self.exclusions = Counter()
         self.groups: dict[str, list[int]] = {}
-        self.net = D(0)
-        self.returns = 0
+        self.returns = ReturnMean()
         self.brier = D(0)
         self.ref_brier = D(0)
         self.probabilities = 0
@@ -524,13 +533,11 @@ class Window:
         group[0] += 1
         group[1] += paired.hit
         group[2] += paired.baseline
-        if paired.net is not None:
-            # Nonzero returns exceed 1E-54 in magnitude, so decimal34
-            # values need at most 87 places after the point. At most 1E6
-            # returns of magnitude <= 1E34 need at most 41 before it.
-            with localcontext(EXACT_RESEARCH_CONTEXT, prec=41 + 87):
-                self.net += paired.net
-            self.returns += 1
+        if paired.basis is not None:
+            self.returns.add(*paired.basis)
+        elif paired.net is not None:
+            # A directly supplied decimal observation is already exact.
+            self.returns.add(paired.net, D(1))
         if paired.brier is not None:
             model, reference = paired.brier
             delta = reference - model
@@ -548,8 +555,7 @@ class Window:
             self.windows += 1
 
     def result(self) -> dict:
-        with localcontext(RESEARCH_CONTEXT):
-            mean = str(self.net / self.returns) if self.returns else None
+        mean = self.returns.result()
         return {
             "evaluated": self.n,
             "excluded": sum(self.exclusions.values()),
@@ -566,7 +572,7 @@ class Window:
             "score": str(D(self.total) / (self.lag * self.windows))
             if self.windows
             else None,
-            "mean_net_return": mean,
+            "mean_net_return": str(mean) if mean is not None else None,
             "groups": self.groups,
             "reasons": dict(self.exclusions),
         }

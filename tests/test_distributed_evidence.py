@@ -3,6 +3,7 @@
 from copy import deepcopy
 from dataclasses import asdict, replace
 from decimal import Decimal, localcontext
+from fractions import Fraction
 from contextlib import redirect_stderr
 from io import BytesIO, StringIO
 from pathlib import Path
@@ -13,7 +14,14 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from test_distributed_recovery import SyntheticRemote
-from test_event_returns import BOUNDARIES, COST, expected, rounded
+from test_event_returns import (
+    BOUNDARIES,
+    CANCELLATIONS,
+    COST,
+    MEAN_COST,
+    expected,
+    rounded,
+)
 
 from fertile_finance.core.research_decimal import RESEARCH_CONTEXT
 from fertile_finance.core.research_plan import decode, digest, encode, MAX_RECORD
@@ -923,6 +931,124 @@ class EvidenceTest(unittest.TestCase):
                 self.assertEqual(
                     report["verdict"], "inconclusive" if net > 0 else "rejected"
                 )
+
+    def test_projected_mean_cancellation_after_freezing_the_three_day_window(self):
+        request = replace(
+            sample_request("intraday-direction-v1", EXPIRY),
+            train=6,
+            validation=5,
+            lookbacks=(2, 3),
+            trials=2,
+            batch_size=2,
+            method="grid",
+            cost_bps=MEAN_COST,
+        )
+        for i, (a, b) in enumerate(CANCELLATIONS):
+            holdout = (b, a, a, b)
+
+            def set_prices(rows):
+                split = request.train + request.validation
+                # A single win in the middle of validation selects lag 3
+                # (1/3 vs 1/4). Both sides miss on unchanged marks.
+                validation = [("100", "100")] * 5
+                validation[2] = a
+                prices = [a] * request.train + validation + list(holdout)
+                del rows[split + len(holdout) :]
+                for row, (entry, exit_mark) in zip(rows, prices, strict=True):
+                    row["observation"].update(entry=entry, exit=exit_mark, prediction=1)
+                    row["benchmark"] = -1
+
+            with (
+                self.subTest(entry=a[0]),
+                patch.object(storage, "command", side_effect=SyntheticRemote()),
+            ):
+                r = self.projection(request, mutate=set_prices)
+                config, pub, worker, check = self.controlled_grants(r)
+                ex = Exchange.connect(Local(self.root / f"pub-{i}"), config, None)
+                m = ex.publish(r, source=self.dev, grant=pub)
+                node = self.peer(f"node-{i}", r, config=config, grant=worker)
+                reviewer = self.peer(
+                    f"audit-{i}", r, config=config, grant=check, final=True
+                )
+                self.assertEqual([node.once(), node.once()], ["accepted"] * 2)
+                self.assertEqual(reviewer.once(), "accepted")
+                view = View.read(reviewer.ex, m, int(time.time()))
+                self.assertEqual(view.frozen, ["3", r.design])
+                self.assertEqual(view.results[2]["validation"]["score"], "0.25")
+                self.assertEqual(
+                    D(view.results[3]["validation"]["score"]), rounded(Fraction(1, 3))
+                )
+                mean = sum(
+                    (expected(x, y, 1, MEAN_COST) for x, y in holdout), Fraction()
+                ) / len(holdout)
+                for _ in range(2):
+                    key, verdict = reporting.verify_final(
+                        reviewer.ex, view, check, self.vault, reviewer.monitor
+                    )
+                    self.assertEqual(
+                        verdict, "inconclusive" if mean > 0 else "rejected"
+                    )
+                    raw = reviewer.ex.state.require(f"report-{key}.json", 1 << 20)
+                    self.assertEqual(digest(raw), key)
+                    stats = decode(raw)["final"]["out_of_sample"]
+                    self.assertEqual(D(stats["score"]), rounded(Fraction(1, 3)))
+                    self.assertEqual(D(stats["mean_net_return"]), rounded(mean))
+                self.assertEqual(node.ledger.count(r.key), 2)
+                self.assertEqual(reviewer.ledger.count(r.key), 1)
+                for table in ("reveals", "checks"):
+                    count = reviewer.ledger.db.execute(
+                        "SELECT count(*) FROM " + table
+                    ).fetchone()
+                    self.assertEqual(count, (1,))
+
+    def test_uncertified_mean_cannot_supply_a_candidate_or_open_holdout(self):
+        request = replace(
+            sample_request("intraday-direction-v1", EXPIRY),
+            train=103,
+            validation=3,
+            lookbacks=(2,),
+            trials=1,
+            batch_size=1,
+            cost_bps="0",
+        )
+
+        def cancelling_rows(rows):
+            # Five disjoint windows per day. 257 opposite pairs (one
+            # denominator each) and a flat mark exhaust the exact fallback.
+            records = []
+            for day in rows[: request.train]:
+                for j in range(5):
+                    i = len(records)
+                    row = deepcopy(day)
+                    shift = j * (int(request.window_ns) + int(request.latency_ns) + 1)
+                    for field in ("decision_ns", "through_ns", "settled_ns"):
+                        row[field] = str(int(row[field]) + shift)
+                    row["ref"] = digest(encode(i))
+                    obs = row["observation"]
+                    entry = 10 * (i // 2) + 3
+                    obs.update(
+                        entry_ns=str(int(obs["entry_ns"]) + shift),
+                        entry=str(entry),
+                        exit=str(entry + int(i < 514)),
+                        prediction=1 if i % 2 == 0 else -1,
+                    )
+                    records.append(row)
+            rows[: request.train] = records
+
+        with patch.object(storage, "command", side_effect=SyntheticRemote()):
+            r = self.projection(request, mutate=cancelling_rows)
+            config, pub, worker, _ = self.controlled_grants(r)
+            ex = Exchange.connect(Local(self.root / "publisher"), config, None)
+            m = ex.publish(r, source=self.dev, grant=pub)
+            node = self.peer("node", r, config=config, grant=worker)
+            self.assertEqual(node.once(), "failed")
+            self.assertEqual(node.skips[r.key], "unresolved_mean")
+            self.assertEqual(node.ledger.count(r.key), 1)
+            view = View.read(node.ex, m, int(time.time()))
+            self.assertFalse(view.results)
+            self.assertIsNone(view.frozen)
+            self.assertIsNone(view.final)
+            self.assertFalse(list(node.ex.state.root.glob("verified-*.json")))
 
     def test_controlled_slices_separate_purposes_replay_and_restore(self):
         r = self.projection()

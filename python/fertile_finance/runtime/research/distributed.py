@@ -18,6 +18,7 @@ from .events import View
 from .brief import latest
 from .exchange import Exchange, Release, engine, private_json
 from .node import Node, qualify
+from .package import EngineChanged
 from .publish import prepare
 from .reporting import inactive, propagate_stops, snapshot, sync, weekly
 from .resources import Monitor, Policy, Sample
@@ -322,6 +323,9 @@ def main() -> int:
     a = parser().parse_args()
     try:
         result = launch(a)
+    except EngineChanged:
+        print('{"status":"blocked","reason":"restart_required"}', file=sys.stderr)
+        return 2
     except (
         ValueError,
         TypeError,
@@ -341,9 +345,17 @@ def main() -> int:
         )
         return 2
     print(json.dumps(result, sort_keys=True, allow_nan=False))
+    if "restart_required" in result.get("waiting", {}):
+        return 1
     if set(result.get("outcomes", {})) - {"idle", "accepted"} or set(
         result.get("studies", {}).values()
-    ) & {"permission", "conflict", "review", "verification_deferred"}:
+    ) & {
+        "permission",
+        "conflict",
+        "review",
+        "verification_deferred",
+        "restart_required",
+    }:
         return 1
     return 0
 

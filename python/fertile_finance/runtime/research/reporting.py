@@ -41,6 +41,7 @@ from .exchange import (
     protocol,
 )
 from .ledger import Ledger, protected_db
+from .package import EngineChanged
 from .resources import Monitor, observations, summarize
 from .storage import Local, external
 
@@ -127,7 +128,8 @@ def verify_final(
     """The materialized report is derived from validated results, never peer assertions."""
     m = v.manifest
     r = m.request
-    if not m.supported() or v.final is None or not v.frozen or v.status != "complete":
+    m.checked_worker("Unverified study")
+    if v.final is None or not v.frozen or v.status != "complete":
         raise Conflict("Unverified study")
 
     # A completed local replay remains reusable only for this exact immutable
@@ -151,12 +153,15 @@ def verify_final(
                 or ex.directive(r) != v.directive
             ):
                 raise Conflict("Changed verification evidence")
+            m.checked_worker("Unverified study")
             return key, report["verdict"]
         if v.directive.state != "active" or not v.directive.limit:
             raise PermissionError("Verification stopped")
+        m.checked_worker("Unverified study")
         with verifying(ex, m, monitor) as (account, deadline):
             account.grant = grant
             key, verdict = _replay(ex, v, grant, source, monitor, deadline, account)
+        m.checked_worker("Unverified study")
         ex.state.put(name, encode({"report": key}))
         return key, verdict
 
@@ -208,6 +213,7 @@ def _replay(
     )
     check()
     v.reconfirm(ex)
+    m.checked_worker("Unverified study")
     exposure(ex, m, v.freeze, grant)
     check()
     if isinstance(p, EvidencePlan):
@@ -251,6 +257,7 @@ def _replay(
         raise Conflict("Reconstructed evidence changed")
     raw = encode(report)
     key = digest(raw)
+    m.checked_worker("Unverified study")
     ex.state.put(f"report-{key}.json", raw)
     return key, report["verdict"]
 
@@ -588,6 +595,8 @@ def snapshot(
                 )
                 if private and local_only is not None:
                     local_only.add(v.manifest.request.key)
+        except EngineChanged:
+            raise
         except PermissionError:
             status, reason = "review", "unverified"
         except (ValueError, TypeError, KeyError, IndexError, ArithmeticError):
@@ -855,6 +864,8 @@ def sync(
                     # Only the input writer can attest a verified report.
                     with ex.authorized(request, grant, "report", "publish"):
                         brief.append(ex, v, progress, predecessor=predecessor)
+            except EngineChanged:
+                receipts[key] = "restart_required"
             except PermissionError:
                 receipts[key] = "permission"
             except (ValueError, TypeError, KeyError, IndexError):

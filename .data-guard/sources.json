@@ -398,7 +398,7 @@
       "source": "用固定二元命中数和收益符号在临时收件箱合成事件摘要，核对三分之一的舍入、共同失效与反证结论。连续参数触发表格检查。用 sh scripts/export-study-review-sources.sh 导出源码，运行 cargo test --locked --offline -p finance-api --test research_plans 复验。用同一批日线与事件样例对照暂停、取消、零额度、冲突和权限诊断。在临时 SQLite 中改写摘要修订号或注入非法 UTF-8 字节，核对读回与停止边界。另以有理数复算的极小正负回报与打平值核对十进制原文及报告判定。"
     },
     "tests/test_event_returns.py": {
-      "sha256": "1c68e382aa714aa86f95eedbda898dae7b7e8e97ff8fb5ee9cbf42c5eb13bbdf",
+      "sha256": "98a2efee7afd43343fe2b0c86ddf5d0621fd000f7d4214c7612f74bfaad3b875",
       "generator": "scripts/export-study-review-sources.sh",
       "seed": "fixed",
       "source": "固定虚构价格、成本和方向配合本地合成事件，按 Fraction 独立计算费用边界、期权支付、基准命中和平均回报。用 sh scripts/export-study-review-sources.sh 导出源码，运行 PYTHONPATH=python python -B -S -m unittest discover -s tests -p test_event_returns.py 复验。"

@@ -207,6 +207,7 @@ class Ledger:
         )
 
     def load(self, m: Release, policy) -> bytes:
+        m.checked_worker()
         row = None
         if m.request.compute == "data_local" and not self.input_cached(m):
             raise MissingInput("Preload all approved parts on this host")
@@ -397,6 +398,7 @@ class Ledger:
                                 )
                             reconciled = True
                     if e.kind == "accepted" and not reconciled:
+                        m.checked_worker()
                         d = self.ex.directive(r)
                         claim = self.db.execute(
                             "SELECT started FROM charges WHERE attempt=?", (e.attempt,)

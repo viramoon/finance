@@ -9,7 +9,6 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 import fcntl
 import os
-from functools import lru_cache
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -35,7 +34,7 @@ from ...domain.event_trial import preflight
 from .event_inputs import approved_projection, synthetic_plan, verify_simulation
 from ...data_layer.research_snapshot import panel
 from ...domain import research_search
-from .package import worker_package
+from .package import DAILY_ENTRY, SEARCH, EngineChanged, checked_source, worker_package
 from .publish import authorize, destination, load_plan, prepare
 from .storage import Drive, Folder, Local, external, read_file
 
@@ -95,30 +94,19 @@ def private_json(path: Path) -> dict:
     return result
 
 
-@lru_cache(maxsize=8)
+def _local_code(template: str) -> tuple[bytes, str, str]:
+    package = worker_package(template)
+    runner = digest(package)
+    parts = [runner, research_search.SEARCH_VERSION, digest(checked_source(SEARCH))]
+    if template == TEMPLATE:
+        parts.extend([digest(checked_source(DAILY_ENTRY)), "exchange.v2"])
+    else:
+        parts.append("exchange.v3")
+    return package, runner, digest(encode(parts))
+
+
 def engine(template: str = TEMPLATE) -> str:
-    if template != TEMPLATE:
-        return digest(
-            encode(
-                [
-                    digest(worker_package(template)),
-                    research_search.SEARCH_VERSION,
-                    digest(Path(research_search.__file__).read_bytes()),
-                    "exchange.v3",
-                ]
-            )
-        )
-    return digest(
-        encode(
-            [
-                digest(worker_package()),
-                research_search.SEARCH_VERSION,
-                digest(Path(research_search.__file__).read_bytes()),
-                digest(Path(__file__).with_name("isolated.py").read_bytes()),
-                "exchange.v2",
-            ]
-        )
-    )
+    return _local_code(template)[2]
 
 
 def names(folder: Folder, prefix: str) -> dict[str, str]:
@@ -391,6 +379,11 @@ class Exchange:
         def permission():
             check_grant(self, r, grant, "publish")
 
+        permission()
+        if previous is not None:
+            previous.checked_worker()
+        else:
+            engine(r.template)
         with access(self.inputs, permission, r.expires_at):
             self.control(r, changes, grant=grant)
         if previous is not None:
@@ -418,7 +411,7 @@ class Exchange:
             development = source.require(f"part-{plan.study}.bin", MAX_PART)
         r.bind(plan)
         check_panel(r, plan, development)
-        release = Release(r, plan, engine())
+        release = Release.local(r, plan)
         # A real tuning publisher must not even open the final partition.
         with access(self.inputs, permission, r.expires_at):
             for name, content in (
@@ -428,6 +421,7 @@ class Exchange:
             ):
                 plan.require_time()
                 permission()
+                release.checked_worker()
                 put(self.inputs, name, content)
             return self.manifests()[r.key]
 
@@ -449,7 +443,7 @@ class Exchange:
                 plan = approved_projection(r, local)
             r.bind(plan)
             plan.require_time()
-            release = Release(r, plan, engine(r.template))
+            release = Release.local(r, plan)
             raw = local.require(f"part-{plan.study}.bin")
             preflight(plan, raw, local.require, r.train, r.validation, check=permission)
             with access(self.inputs, permission, r.expires_at):
@@ -464,6 +458,7 @@ class Exchange:
                     (f"v3-release-{release.key}.json", encode(release.record())),
                 ):
                     permission()
+                    release.checked_worker()
                     put(self.inputs, name, data)
             return self.manifests()[r.key]
 
@@ -509,15 +504,28 @@ class Release:
         ):
             return self._load_input(ex)
 
+    @classmethod
+    def local(cls, request: Request, plan: Plan) -> "Release":
+        _, runner, identity = _local_code(request.template)
+        if plan.runner != runner:
+            raise Conflict("Unsupported engine")
+        return cls(request, plan, identity)
+
+    def checked_worker(self, reason: str = "Unsupported engine") -> bytes:
+        package, runner, identity = _local_code(self.request.template)
+        if (self.plan.runner, self.engine) != (runner, identity):
+            raise Conflict(reason)
+        return package
+
     def supported(self) -> bool:
-        template = self.request.template
-        return self.engine == engine(template) and self.plan.runner == digest(
-            worker_package(template)
-        )
+        try:
+            self.checked_worker()
+        except (Conflict, EngineChanged):
+            return False
+        return True
 
     def _load_input(self, ex: Exchange) -> bytes:
-        if not self.supported():
-            raise ValueError("Unsupported engine")
+        self.checked_worker()
         p = self.plan
         plan = ex.inputs.get(f"v2-input-{p.key}.json")
         if plan is None:
