@@ -50,13 +50,60 @@ class RequiresPublication(Conflict):
     """Only an authorized publisher may send this mixed control suffix."""
 
 
+def _protect_possible_peers(
+    r: Request,
+    changes: list[Control],
+    present: set[int],
+    uncertain: frozenset[int],
+    cuts: list[Control],
+) -> list[Control]:
+    """A peer may already have any subset of the unacknowledged writes."""
+
+    def prefix(revisions: set[int]) -> int:
+        return next(
+            (c.revision - 1 for c in changes if c.revision not in revisions),
+            len(changes),
+        )
+
+    possible = present | uncertain
+    # Only contiguous histories can spend. Such a history must include all
+    # confirmed revisions and cannot cross a command we never attempted.
+    first = max(present, default=0)
+    last = prefix(possible)
+    if first > last:
+        return []
+    peer = Directive.replay(r, changes[:first])
+    if peer.state != "active":
+        # A pause can end only at a resume. A zero limit can never increase.
+        resume = next((c for c in changes[first:last] if c.action == "resume"), None)
+        if resume is None:
+            return []
+        peer = Directive.replay(r, changes[: resume.revision])
+    if not peer.limit:
+        return []
+
+    # Prefer the latest effective cut. Anyone already beyond it has it.
+    # For an earlier prefix this either tightens authority or leaves a gap.
+    for cut in reversed(cuts):
+        if cut.revision <= peer.revision:
+            break
+        # Adding this revision must not complete the prefix of a later
+        # grant, even if every other uncertain upload actually succeeded.
+        through = prefix(possible | {cut.revision})
+        if not any(
+            c.action in ("resume", "priority") for c in changes[cut.revision : through]
+        ):
+            return [cut]
+    return []
+
+
 def _stops(
     r: Request,
     changes: list[Control],
     existing: list[Control],
     missing: list[Control],
     *,
-    uncertain_grant: int = 0,
+    uncertain: frozenset[int] = frozenset(),
 ) -> tuple[list[Control], bool]:
     """Return safe writes and whether a mixed suffix still needs admission."""
     start = missing[0].revision - 1
@@ -65,24 +112,21 @@ def _stops(
     cuts = [c for c in pending if c.action in restrictions]
     if not cuts:
         # An earlier budget cut does not make a later resume a stop.
-        return [], bool(uncertain_grant)
+        return [], bool(uncertain)
     if len(cuts) == len(pending):
         return missing, False
-    if len(existing) != start:
-        # A gap already prevents execution. Filling it might activate a
-        # previously delivered resume or priority change.
-        return [], True
+    if len(existing) != start or any(
+        c.revision in uncertain and c.action not in restrictions for c in missing
+    ):
+        present = {c.revision for c in existing}
+        return _protect_possible_peers(r, changes, present, uncertain, cuts), True
     end = next(c.revision - 1 for c in pending if c.action not in restrictions)
-    if uncertain_grant:
-        # The last grant could have reached a peer before acknowledgement
-        # failed. Leave its prefix open even when the listing looks empty.
-        end = start
     writes = changes[start:end]
     after_prefix = Directive.replay(r, changes[:end])
     if (
         after_prefix.state == "active"
         and after_prefix.limit
-        and cuts[-1].revision > max(end, uncertain_grant)
+        and cuts[-1].revision > end
     ):
         # An active peer must not keep spending past a blocked stop. Write
         # the actual later restriction first, leaving the intervening grant
@@ -170,6 +214,25 @@ def _entries(folder: Local, prefix: str) -> Iterator[os.DirEntry[str]]:
         raise Conflict("Local inventory unavailable") from None
 
 
+def _witness_directory(state: Local) -> Local:
+    path = state.root / "witness"
+    if state.get("exchange.id") is not None:
+        return Local(path, create=False)
+    # Preloaded development bytes and health measurements can precede the
+    # first binding. A ledger or previous verification cannot.
+    for entry in _entries(state, ""):
+        if re.fullmatch(
+            r"charges\.sqlite(?:-wal|-shm|-journal)?", entry.name
+        ) or re.fullmatch(
+            r"(?:verified|replayed|report)-[0-9a-f]{64}\.json", entry.name
+        ):
+            raise Conflict("Missing exchange identity")
+    cache = Local(path)
+    if any(_entries(cache, "")):
+        raise Conflict("Unbound witness history")
+    return cache
+
+
 def names(folder: Folder, prefix: str) -> dict[str, str]:
     """Full metadata reconciliation. Fetch new payloads incrementally by ID."""
     if isinstance(folder, Drive):
@@ -235,9 +298,7 @@ class Exchange:
         self.state = state
         # A bound controller must recover its original inventory, including
         # any byte-verified controls that do not yet have a listing stamp.
-        self.cache = Local(
-            state.root / "witness", create=state.get("exchange.id") is None
-        )
+        self.cache = _witness_directory(state)
         self.identity = digest(
             encode(
                 [
@@ -419,10 +480,9 @@ class Exchange:
 
     def directive(self, r: Request, *, require_settled: bool = False) -> Directive:
         actual, intents = self._history(r)
-        directive = Directive.replay(r, actual)
-        if require_settled and any(i > directive.revision for i in intents):
+        if require_settled and intents.keys() - {c.revision for c in actual}:
             raise Conflict("Unconfirmed control intent")
-        return directive
+        return Directive.replay(r, actual)
 
     def confirm_no_controls(self, keys: set[str]) -> None:
         """Check revision zero with one inventory, after independent stops."""
@@ -492,16 +552,12 @@ class Exchange:
             return True
         writes, pending = missing, False
         if restrictions_only:
-            uncertain_grant = max(
-                (
-                    c.revision
-                    for c in missing
-                    if c.revision in intents and c.action in ("resume", "priority")
-                ),
-                default=0,
-            )
             writes, pending = _stops(
-                r, changes, existing, missing, uncertain_grant=uncertain_grant
+                r,
+                changes,
+                existing,
+                missing,
+                uncertain=frozenset(intents.keys() - present),
             )
             if not writes and not pending:
                 return False
@@ -545,10 +601,11 @@ class Exchange:
             raw = encode({"digest": r.key, **asdict(emitted)})
             name = f"v2-control-{r.key}-{digest(raw)}.json"
             verified = put(self.inputs, name, raw)
-            if verified == raw:
-                # A later listing can be empty or show only another writer.
-                # A failed write must never create a witness from intent alone.
-                self.cache.put(name, verified)
+            if verified != raw:
+                # Do not expose an earlier grant before verifying its later cut.
+                raise OSError("Control acknowledgement unavailable")
+            # A later listing can be empty or show only another writer.
+            self.cache.put(name, verified)
             expected.append(emitted)
         # Local inbox commands omit the same-second witnesses. Readback must
         # match the complete objects, including these witnesses, even for a gap.

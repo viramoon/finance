@@ -10,7 +10,7 @@ import secrets
 import resource
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 import time
 
 from ...core.research_plan import MAX_PART, MAX_RECORD, decode, digest, encode, verify
@@ -355,6 +355,22 @@ class Node:
         _, view, job, device = min(offers, key=lambda x: x[0])
         return view, job, device
 
+    def _check_claim_storage(self, *, probe: bool = False) -> None:
+        """A new claim requires new witnesses even when all inputs are cached."""
+        root = self.ex.cache.root
+        try:
+            if not root.stat().st_mode & 0o200 or not os.access(root, os.W_OK):
+                raise PermissionError
+            if probe:
+                # Only test a selected job, never idle polling or read-only
+                # reconciliation. An anonymous file cannot become a witness.
+                with TemporaryFile(dir=root) as file:
+                    file.write(b"1")
+                    file.flush()
+                    os.fsync(file.fileno())
+        except OSError:
+            raise PermissionError("Worker witness storage unavailable") from None
+
     def claim(self, view: View, job: Job, device: str) -> Event:
         m = view.manifest
         r = m.request
@@ -376,14 +392,15 @@ class Node:
             or self.device(m) != device
         ):
             raise YieldWork("Admission changed")
+        self._check_claim_storage()
         # Check the input first. A missing or corrupt dependency costs no attempt.
         study = self.ledger.load(m, self.monitor.policy)
         if isinstance(m.plan, EvidencePlan) and job.phase == "candidate":
             self.ledger.stage_room(m.plan, study, self.monitor.policy, final=False)
-        if (
-            self.ex.directive(r, require_settled=True) != new.directive
-            or self.monitor.check(device == "gpu").action != "accept"
-        ):
+        if self.ex.directive(r, require_settled=True) != new.directive:
+            raise YieldWork("Admission changed during input transfer")
+        self._check_claim_storage(probe=True)
+        if self.monitor.check(device == "gpu").action != "accept":
             raise YieldWork("Admission changed during input transfer")
         lease = min(self.monitor.policy.attempt_seconds, m.plan.attempt_seconds)
         event = Event.claim(
