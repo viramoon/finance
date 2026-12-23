@@ -402,6 +402,12 @@
       "generator": "scripts/export-study-review-sources.sh",
       "seed": "fixed",
       "source": "固定虚构价格、成本和方向配合本地合成事件，按 Fraction 独立计算费用边界、期权支付、基准命中和平均回报。用 sh scripts/export-study-review-sources.sh 导出源码，运行 PYTHONPATH=python python -B -S -m unittest discover -s tests -p test_event_returns.py 复验。"
+    },
+    "tests/test_event_predictions.py": {
+      "sha256": "75095491f53d26ad20135c7537ced0deb104c4d3bf8838453e0690254d1ee5f1",
+      "generator": "scripts/export-study-review-sources.sh",
+      "seed": "214",
+      "source": "固定整数刻度和 Random(214) 生成二元预测与区间边界。百万条用例按四段常量构造，连续参数触发表格检查。按完整窗口的覆盖次数和有理数独立复算。用 sh scripts/export-study-review-sources.sh 导出源码，运行 PYTHONPATH=python python -B -S -m unittest discover -s tests -p test_event_predictions.py 复验。"
     }
   }
 }

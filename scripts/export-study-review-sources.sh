@@ -7,6 +7,7 @@ exec git -C "$root" archive --format=tar HEAD -- \
     python/fertile_finance/core/study_request.py \
     python/fertile_finance/domain/research_coverage.py \
     python/fertile_finance/runtime/research/resources.py \
+    tests/test_event_predictions.py \
     tests/test_event_returns.py \
     tests/test_paper_replay.py \
     tests/test_research_search.py

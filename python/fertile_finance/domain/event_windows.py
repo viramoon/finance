@@ -291,10 +291,17 @@ def post_pair(
         peak, spot = exact(x["peak"]), exact(x["spot"])
         if not 0 < spot <= peak:
             raise ValueError("Invalid historical peak")
-        loss = 1 - spot / peak
-        group = (
-            "deep" if loss >= D(".10") else "medium" if loss >= D(".05") else "shallow"
-        )
+        # exact() allows 18 integer and 16 fractional places. Compare
+        # cross products (at most two extra digits), never a rounded ratio.
+        with localcontext(EXACT_RESEARCH_CONTEXT, prec=18 + 16 + 2):
+            scaled = 100 * spot
+            group = (
+                "deep"
+                if scaled <= 90 * peak
+                else "medium"
+                if scaled <= 95 * peak
+                else "shallow"
+            )
     if s.baseline == "equal-width-v1":
         _fields(x, common + "low high center center_ns close")
         low, high, center, closing = (
@@ -306,19 +313,23 @@ def post_pair(
             or timestamp(x["center_ns"]) > at
         ):
             raise ValueError("Invalid equal-width benchmark")
-        pair = Pair(
-            low <= closing <= high, abs(closing - center) <= (high - low) / 2, group
-        )
+        # A half-tick must stay outside. Doubling the distance can carry.
+        with localcontext(EXACT_RESEARCH_CONTEXT, prec=18 + 16 + 1):
+            matched = 2 * abs(closing - center) <= high - low
+        pair = Pair(low <= closing <= high, matched, group)
     elif s.baseline == "matched-probability-v1":
         _fields(x, common + "spot peak probability reference outcome")
         pred, ref, y = exact(x["probability"]), exact(x["reference"]), x["outcome"]
         if max(pred, ref) > 1 or type(y) is not int or y not in (0, 1):
             raise ValueError("Expected two probabilities for one binary event")
+        # Both losses are in [0, 1], with at most 2 * 16 decimal places.
+        with localcontext(EXACT_RESEARCH_CONTEXT):
+            losses = (pred - y) ** 2, (ref - y) ** 2
         pair = Pair(
             int(pred >= D(".5")) == y,
             int(ref >= D(".5")) == y,
             group,
-            brier=((pred - y) ** 2, (ref - y) ** 2),
+            brier=losses,
         )
     else:
         _fields(
@@ -501,6 +512,13 @@ def observation(p: EvidencePlan, row: dict, phase_limit: int) -> Pair | str:
     return _priced_pair(prices, signal, benchmark, cost_bps, group)
 
 
+def _mean(total: int | Decimal, count: int) -> str | None:
+    if not count:
+        return None
+    with localcontext(RESEARCH_CONTEXT):
+        return str(D(total) / count)
+
+
 class Window:
     """Non-overlapping matched samples. Rolling windows are descriptive, not IID."""
 
@@ -538,21 +556,26 @@ class Window:
         elif paired.net is not None:
             # A directly supplied decimal observation is already exact.
             self.returns.add(paired.net, D(1))
-        if paired.brier is not None:
-            model, reference = paired.brier
-            delta = reference - model
-            self.brier += model
-            self.ref_brier += reference
-            self.probabilities += 1
-        else:
-            delta = D(int(paired.hit) - int(paired.baseline))
-        self.roll.append(delta)
-        self.running += delta
-        if len(self.roll) > self.lag:
-            self.running -= self.roll.popleft()
-        if len(self.roll) == self.lag:
-            self.total += self.running
-            self.windows += 1
+        # Each difference is in [-1, 1] on the 10^-32 grid. Even before
+        # eviction the window holds at most 253 terms. At most 1,000,000
+        # windows of length <= 252 give |total| < 10^9, also bounding each
+        # loss sum. Trap any rounding until the final division.
+        with localcontext(EXACT_RESEARCH_CONTEXT, prec=9 + 2 * 16):
+            if paired.brier is not None:
+                model, reference = paired.brier
+                delta = reference - model
+                self.brier += model
+                self.ref_brier += reference
+                self.probabilities += 1
+            else:
+                delta = D(int(paired.hit) - int(paired.baseline))
+            self.roll.append(delta)
+            self.running += delta
+            if len(self.roll) > self.lag:
+                self.running -= self.roll.popleft()
+            if len(self.roll) == self.lag:
+                self.total += self.running
+                self.windows += 1
 
     def result(self) -> dict:
         mean = self.returns.result()
@@ -561,17 +584,11 @@ class Window:
             "excluded": sum(self.exclusions.values()),
             "overlapping": self.exclusions["overlap"],
             "joint_misses": self.both,
-            "brier": str(self.brier / self.probabilities)
-            if self.probabilities
-            else None,
-            "baseline_brier": str(self.ref_brier / self.probabilities)
-            if self.probabilities
-            else None,
-            "hit_rate": str(D(self.hits) / self.n) if self.n else None,
-            "baseline_rate": str(D(self.ref) / self.n) if self.n else None,
-            "score": str(D(self.total) / (self.lag * self.windows))
-            if self.windows
-            else None,
+            "brier": _mean(self.brier, self.probabilities),
+            "baseline_brier": _mean(self.ref_brier, self.probabilities),
+            "hit_rate": _mean(self.hits, self.n),
+            "baseline_rate": _mean(self.ref, self.n),
+            "score": _mean(self.total, self.lag * self.windows),
             "mean_net_return": str(mean) if mean is not None else None,
             "groups": self.groups,
             "reasons": dict(self.exclusions),
