@@ -1,5 +1,7 @@
 """Local, durable charges and outbox. One writer under the existing Local lock."""
 
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from dataclasses import asdict
 import os
 from pathlib import Path
@@ -12,6 +14,7 @@ from ...core.study_evidence import EvidencePlan
 from .events import Event
 from .package import worker_package
 from .resources import Monitor
+from .storage import Local
 from .exchange import (
     Conflict,
     Exchange,
@@ -21,6 +24,45 @@ from .exchange import (
     check_grant,
     put,
 )
+
+
+def _check_files(path: Path, *, optional=False) -> bool:
+    present = False
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        file = path.with_name(path.name + suffix)
+        try:
+            meta = file.lstat()
+        except FileNotFoundError:
+            if not suffix and not optional:
+                raise
+            continue
+        if suffix and not present:
+            raise ValueError("Ledger sidecar without database")
+        if (
+            not stat.S_ISREG(meta.st_mode)
+            or meta.st_nlink != 1
+            or meta.st_uid != os.getuid()
+        ):
+            raise ValueError("Unsafe ledger path")
+        present = True
+    return present
+
+
+@contextmanager
+def charges_snapshot(state: Local) -> Iterator[sqlite3.Connection | None]:
+    """Read committed WAL frames without checkpointing or recovering the ledger."""
+    path = state.root / "charges.sqlite"
+    if not _check_files(path, optional=True):
+        yield None
+        return
+    with closing(
+        sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=3)
+    ) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA query_only=ON")
+        # SELECT alone would release its snapshot after each completed query.
+        db.execute("BEGIN")
+        yield db
 
 
 def protected_db(path: Path, *, existing=False) -> sqlite3.Connection:
@@ -33,20 +75,7 @@ def protected_db(path: Path, *, existing=False) -> sqlite3.Connection:
             pass
         else:
             os.close(fd)
-    for suffix in ("", "-wal", "-shm", "-journal"):
-        file = path.with_name(path.name + suffix)
-        try:
-            meta = file.lstat()
-        except FileNotFoundError:
-            if not suffix:
-                raise
-            continue
-        if (
-            not stat.S_ISREG(meta.st_mode)
-            or meta.st_nlink != 1
-            or meta.st_uid != os.getuid()
-        ):
-            raise ValueError("Unsafe ledger path")
+    _check_files(path)
     conn = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=3)
     conn.execute("PRAGMA trusted_schema=OFF")
     conn.execute("PRAGMA synchronous=FULL")

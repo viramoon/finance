@@ -36,7 +36,7 @@ from .exchange import (
     private_json,
     protocol,
 )
-from .ledger import Ledger, protected_db
+from .ledger import Ledger, charges_snapshot, protected_db
 from .package import EngineChanged
 from .publish import synthetic
 from .resources import Monitor, observations, summarize
@@ -411,10 +411,8 @@ def weekly(
         "attempts": None,
         "checks": None,
     }
-    db_path = state.root / "charges.sqlite"
-    if db_path.exists():
-        conn = protected_db(db_path, existing=True)
-        try:
+    with charges_snapshot(state) as conn:
+        if conn is not None:
             rows = conn.execute(
                 "SELECT state,device,elapsed_ms,cached FROM charges WHERE started>=? AND started<?",
                 (start, end),
@@ -447,11 +445,6 @@ def weekly(
                 },
                 "cache_hits": sum(bool(c) for *_, c in rows),
             }
-        finally:
-            conn.close()
-    if db_path.exists():
-        conn = protected_db(db_path, existing=True)
-        try:
             checks = conn.execute(
                 "SELECT outcome,elapsed_ms FROM checks WHERE started>=? AND started<?",
                 (start, end),
@@ -462,8 +455,6 @@ def weekly(
                 "wall_ms": sum(ms for _, ms in checks if ms is not None),
                 "unknown_duration": sum(ms is None for _, ms in checks),
             }
-        finally:
-            conn.close()
     body = encode(local)
     key = digest(body)
     state.put(f"week-{key}.json", body)
