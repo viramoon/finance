@@ -14,6 +14,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from test_distributed_recovery import SyntheticRemote
+from test_event_predictions import MAXIMUM, PEAK, UNIT, ticks
 from test_event_returns import (
     BOUNDARIES,
     CANCELLATIONS,
@@ -970,6 +971,170 @@ class EvidenceTest(unittest.TestCase):
                 for when in ("selected", "probe", "control"):
                     with self.subTest(when=when):
                         self.assert_revoked_before_claim(node, worker, "gpu", when)
+
+    def prediction_report(self, request, mutate):
+        r = self.projection(request, mutate=mutate)
+        self.assertEqual(self.projection(request, mutate=mutate), r)
+        config, pub, worker, check = self.controlled_grants(r)
+        with patch.object(storage, "command", side_effect=SyntheticRemote()):
+            ex = Exchange.connect(Local(self.root / ("pub-" + r.key)), config, None)
+            m = ex.publish(r, source=self.dev, grant=pub)
+            node = self.peer("node-" + r.key, r, config=config, grant=worker)
+            for _ in range(r.trials):
+                self.assertEqual(node.once(), "accepted")
+            audit = "audit-" + r.key
+            reviewer = self.peer(audit, r, config=config, grant=check, final=True)
+            self.assertEqual(reviewer.once(), "accepted")
+            view = View.read(reviewer.ex, m, int(time.time()))
+            progress = reporting.snapshot(
+                reviewer.ex, view, check, monitor=reviewer.monitor, source=self.vault
+            )
+            self.assertEqual(progress["status"], "complete")
+            key = progress["report"]
+            raw = reviewer.ex.state.require(f"report-{key}.json", 1 << 20)
+            self.assertEqual(digest(raw), key)
+            report = decode(raw)
+            finding = progress["event_finding"]
+            self.assertEqual(report["plan"]["runner"], finding["code_sha256"])
+            self.assertEqual(report["verdict"], progress["verdict"])
+            self.assertEqual(view.frozen, [str(finding["chosen_lag"]), r.design])
+            stats = report["final"]["out_of_sample"]
+            for field in (
+                "evaluated",
+                "hit_rate",
+                "baseline_rate",
+                "joint_misses",
+                "brier",
+                "baseline_brier",
+                "score",
+            ):
+                self.assertEqual(finding[field], stats[field], field)
+
+            reviewer.close()
+            restarted = self.peer(audit, r, config=config, grant=check, final=True)
+            self.assertEqual(
+                reporting.verify_final(
+                    restarted.ex,
+                    View.read(restarted.ex, m, int(time.time())),
+                    check,
+                    self.vault,
+                    restarted.monitor,
+                ),
+                (key, progress["verdict"]),
+            )
+            self.assertEqual(restarted.ledger.count(r.key), 1)
+            return report
+
+    def test_projected_brier_selects_window_and_preserves_tiny_holdout_sign(self):
+        request = replace(
+            sample_request("drawdown-audit-v1", EXPIRY),
+            train=12,
+            validation=105,
+            lookbacks=(2, 8),
+            trials=2,
+            batch_size=2,
+            snapshot="0" * 64,
+        )
+        # The 105-day case appears both in validation and as a separate
+        # holdout. The 50-day cases differ only in the central pair or side.
+        long = [("0", "1")] * 52 + [("0", ticks(1))] + [("1", "0")] * 52
+        side = [("0.1", "0.9")] * 24
+        for size, sign in ((105, 1), (50, 1), (50, -1), (50, 0)):
+
+            def observations(rows):
+                rows[:] = list(
+                    _synthetic_rows(replace(request, train=request.train + size - 8))
+                )
+                if size == 105:
+                    validation, holdout = [("0", "1")] * 105, long
+                else:
+                    validation = long
+                    middle = [
+                        ("0.5", ticks(UNIT // 2 + d * abs(sign))) for d in (1, -1)
+                    ]
+                    holdout = side + middle + [("0.9", "0.1")] * 24
+                    if sign < 0:
+                        holdout = [(b, a) for a, b in holdout]
+                for i, (row, (p, q)) in enumerate(
+                    zip(rows[request.train :], validation + holdout, strict=True)
+                ):
+                    percent = 95 if (i - request.validation) < size // 2 else 90
+                    row["observation"].update(
+                        outcome=0,
+                        probability=p,
+                        reference=q,
+                        peak=ticks(PEAK),
+                        spot=ticks((PEAK * percent + 99) // 100),
+                    )
+
+            with self.subTest(n=size, sign=sign):
+                report = self.prediction_report(request, observations)
+                stats = report["final"]["out_of_sample"]
+                self.assertEqual(stats["evaluated"], size)
+                diag = report["diagnostics"]
+                if size == 105:
+                    self.assertEqual((diag["best_lag"], diag["tied"]), (2, 2))
+                    score = Fraction(2, 208 * UNIT**2)
+                    loss = Fraction(52, 105)
+                    extra = Fraction(1, 105 * UNIT**2)
+                    groups = {"shallow": [52, 52, 0], "medium": [53, 1, 53]}
+                else:
+                    self.assertEqual((diag["best_lag"], diag["tied"]), (8, 1))
+                    for candidate in report["candidates"]:
+                        raw = candidate["result"]["validation"]["score"]
+                        self.assertEqual(
+                            D(raw),
+                            rounded(Fraction(1, (106 - candidate["lag"]) * UNIT**2)),
+                        )
+                    score = Fraction(2 * sign, 43 * UNIT**2)
+                    loss = Fraction(4036, 10000)
+                    extra = Fraction(2 * abs(sign), 50 * UNIT**2)
+                    groups = {
+                        "shallow": [25, 24, 0],
+                        "medium": [25, 0, 24 + int(bool(sign))],
+                    }
+                    if sign < 0:
+                        groups = {k: [n, b, a] for k, (n, a, b) in groups.items()}
+                losses = (rounded(loss), rounded(loss + extra))
+                self.assertEqual(
+                    (D(stats["brier"]), D(stats["baseline_brier"])),
+                    losses if sign >= 0 else losses[::-1],
+                )
+                self.assertEqual(stats["groups"], groups)
+                self.assertEqual(D(stats["score"]), rounded(score))
+                self.assertEqual(
+                    report["verdict"], "inconclusive" if sign > 0 else "rejected"
+                )
+
+    def test_projected_equal_width_and_incomplete_holdout(self):
+        request = replace(
+            sample_request("prediction-audit-v1", EXPIRY),
+            train=5,
+            validation=3,
+            lookbacks=(2,),
+            trials=1,
+            batch_size=1,
+        )
+        for size in (8, 1):
+
+            def observations(rows):
+                for row in rows:
+                    row["observation"].update(
+                        low=ticks(4),
+                        high=ticks(MAXIMUM),
+                        center=ticks(2),
+                        close="500000000000000000",
+                    )
+                for row in rows[request.train + request.validation + size :]:
+                    row["observation"] = {"gap": "unsettled"}
+
+            with self.subTest(n=size):
+                report = self.prediction_report(request, observations)
+                stats = report["final"]["out_of_sample"]
+                self.assertEqual(stats["groups"], {"original": [size, size, 0]})
+                self.assertEqual(stats["excluded"], 8 - size)
+                self.assertEqual(stats["score"], "1" if size == 8 else None)
+                self.assertEqual(report["verdict"], "inconclusive")
 
     def test_projected_fee_boundary_through_isolated_workers_and_verdict(self):
         request = replace(
