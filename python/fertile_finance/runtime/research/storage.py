@@ -73,11 +73,16 @@ class Folder(ABC):
 
 
 class Local(Folder):
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, create: bool = True):
         self.root = external(path)
-        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if create:
+            self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         info = self.root.stat()
-        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o077
+        ):
             raise ValueError("Use a private research root (mode 0700)")
 
     def write_part(self, name: str, data: bytes) -> None:

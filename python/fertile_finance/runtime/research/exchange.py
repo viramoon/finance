@@ -4,7 +4,7 @@ A directory listing is an observation, never a claim or a lock. Old objects
 are checked against the local witnessed set. Ambiguity stops that stream.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 import fcntl
@@ -51,7 +51,12 @@ class RequiresPublication(Conflict):
 
 
 def _stops(
-    r: Request, changes: list[Control], existing: list[Control], missing: list[Control]
+    r: Request,
+    changes: list[Control],
+    existing: list[Control],
+    missing: list[Control],
+    *,
+    uncertain_grant: int = 0,
 ) -> tuple[list[Control], bool]:
     """Return safe writes and whether a mixed suffix still needs admission."""
     start = missing[0].revision - 1
@@ -60,7 +65,7 @@ def _stops(
     cuts = [c for c in pending if c.action in restrictions]
     if not cuts:
         # An earlier budget cut does not make a later resume a stop.
-        return [], False
+        return [], bool(uncertain_grant)
     if len(cuts) == len(pending):
         return missing, False
     if len(existing) != start:
@@ -68,12 +73,16 @@ def _stops(
         # previously delivered resume or priority change.
         return [], True
     end = next(c.revision - 1 for c in pending if c.action not in restrictions)
+    if uncertain_grant:
+        # The last grant could have reached a peer before acknowledgement
+        # failed. Leave its prefix open even when the listing looks empty.
+        end = start
     writes = changes[start:end]
     after_prefix = Directive.replay(r, changes[:end])
     if (
         after_prefix.state == "active"
         and after_prefix.limit
-        and cuts[-1].revision > end
+        and cuts[-1].revision > max(end, uncertain_grant)
     ):
         # An active peer must not keep spending past a blocked stop. Write
         # the actual later restriction first, leaving the intervening grant
@@ -143,6 +152,24 @@ def engine(template: str = TEMPLATE) -> str:
     return _local_code(template)[2]
 
 
+def _entries(folder: Local, prefix: str) -> Iterator[os.DirEntry[str]]:
+    """An inaccessible or interrupted inventory must never look empty."""
+    try:
+        fd = os.open(folder.root, os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if info.st_uid != os.getuid() or info.st_mode & 0o777 not in (0o500, 0o700):
+                raise Conflict("Local inventory unavailable")
+            with os.scandir(fd) as entries:
+                for entry in entries:
+                    if entry.name.startswith(prefix):
+                        yield entry
+        finally:
+            os.close(fd)
+    except OSError:
+        raise Conflict("Local inventory unavailable") from None
+
+
 def names(folder: Folder, prefix: str) -> dict[str, str]:
     """Full metadata reconciliation. Fetch new payloads incrementally by ID."""
     if isinstance(folder, Drive):
@@ -176,10 +203,12 @@ def names(folder: Folder, prefix: str) -> dict[str, str]:
     if not isinstance(folder, Local):
         raise TypeError("Unsupported study transport")
     listing = {}
-    for path in folder.root.glob(prefix + "*.json"):
+    for path in _entries(folder, prefix):
+        if not path.name.endswith(".json"):
+            continue
         if len(listing) >= 10000:
             raise Conflict("Inventory needs archival")
-        info = path.lstat()
+        info = path.stat(follow_symlinks=False)
         listing[path.name] = digest(
             encode([info.st_ino, info.st_size, info.st_mtime_ns])
         )
@@ -204,7 +233,11 @@ class Exchange:
         self.inputs = inputs
         self.outputs = outputs
         self.state = state
-        self.cache = Local(state.root / "witness")
+        # A bound controller must recover its original inventory, including
+        # any byte-verified controls that do not yet have a listing stamp.
+        self.cache = Local(
+            state.root / "witness", create=state.get("exchange.id") is None
+        )
         self.identity = digest(
             encode(
                 [
@@ -270,9 +303,7 @@ class Exchange:
 
     def _witnessed(self, prefix: str):
         control = prefix.startswith("v2-control-")
-        for path in self.cache.root.glob(
-            prefix + ("*.json*" if control else "*.json.seen")
-        ):
+        for path in _entries(self.cache, prefix):
             if path.name.endswith(".json.seen"):
                 yield path.name[:-5]
             elif control and path.name.endswith(".json"):
@@ -337,21 +368,61 @@ class Exchange:
             found[r.key] = release
         return found
 
+    @staticmethod
+    def _control(r: Request, record: object) -> Control:
+        if not isinstance(record, dict) or record.get("digest") != r.key:
+            raise Conflict("Control not bound to release")
+        fields = {k: v for k, v in record.items() if k != "digest"}
+        if not isinstance(fields.get("observed"), list):
+            raise Conflict("Invalid control witness")
+        fields["observed"] = tuple(fields["observed"])
+        return Control(**fields)
+
     def _controls(self, r: Request) -> list[Control]:
         records = self.records(self.inputs, f"v2-control-{r.key}-")
-        changes = []
-        for record in records.values():
-            if record.get("digest") != r.key:
-                raise Conflict("Control not bound to release")
-            fields = {k: v for k, v in record.items() if k != "digest"}
-            if not isinstance(fields.get("observed"), list):
-                raise Conflict("Invalid control witness")
-            fields["observed"] = tuple(fields["observed"])
-            changes.append(Control(**fields))
+        changes = (self._control(r, record) for record in records.values())
         return sorted(changes, key=lambda x: x.revision)
 
-    def directive(self, r: Request) -> Directive:
-        return Directive.replay(r, self._controls(r))
+    def _intent(self, r: Request, change: Control) -> tuple[str, bytes]:
+        record = {"digest": r.key, **asdict(change)}
+        return f"v2-intent-{r.key}-{change.revision}.json", encode(
+            {
+                "exchange": self.identity,
+                "record": record,
+                "sha256": digest(encode(record)),
+            }
+        )
+
+    def _intents(self, r: Request) -> dict[int, Control]:
+        """Private retry bytes, never proof of delivery or a grant."""
+        archive = {}
+        for path in _entries(self.cache, f"v2-intent-{r.key}-"):
+            raw = self.cache.require(path.name)
+            envelope = decode(raw)
+            if not isinstance(envelope, dict):
+                raise Conflict("Invalid control intent")
+            change = self._control(r, envelope.get("record"))
+            if (path.name, raw) != self._intent(r, change):
+                raise Conflict("Invalid control intent")
+            archive[change.revision] = change
+        return archive
+
+    def _history(self, r: Request) -> tuple[list[Control], dict[int, Control]]:
+        actual = self._controls(r)
+        intents = self._intents(r)
+        for c in actual:
+            original = intents.get(c.revision)
+            # Control equality deliberately ignores observed for SQL commands.
+            if original is not None and asdict(c) != asdict(original):
+                raise Conflict("Control differs from original intent")
+        return actual, intents
+
+    def directive(self, r: Request, *, require_settled: bool = False) -> Directive:
+        actual, intents = self._history(r)
+        directive = Directive.replay(r, actual)
+        if require_settled and any(i > directive.revision for i in intents):
+            raise Conflict("Unconfirmed control intent")
+        return directive
 
     def confirm_no_controls(self, keys: set[str]) -> None:
         """Check revision zero with one inventory, after independent stops."""
@@ -374,6 +445,9 @@ class Exchange:
         for name in self._witnessed(scope):
             if name.removeprefix(prefix).partition("-")[0] in keys:
                 raise Conflict("Object missing since last synchronization")
+        for entry in _entries(self.cache, "v2-intent-"):
+            if entry.name.removeprefix("v2-intent-").partition("-")[0] in keys:
+                raise Conflict("Cannot discard a control intent")
 
     def tighten(
         self,
@@ -404,10 +478,11 @@ class Exchange:
         restrictions_only: bool = False,
     ) -> bool:
         changes = list(Directive.replay(r, changes).changes)
-        existing = self._controls(r)
+        existing, intents = self._history(r)
         present = {c.revision for c in existing}
         if len(existing) != len(present) or any(
-            c.revision > len(changes) or changes[c.revision - 1] != c for c in existing
+            c.revision > len(changes) or changes[c.revision - 1] != c
+            for c in (*existing, *intents.values())
         ):
             raise Conflict("Cannot overwrite another control history")
         # A writer may finish an interrupted, matching suffix. Readers still
@@ -417,14 +492,29 @@ class Exchange:
             return True
         writes, pending = missing, False
         if restrictions_only:
-            writes, pending = _stops(r, changes, existing, missing)
+            uncertain_grant = max(
+                (
+                    c.revision
+                    for c in missing
+                    if c.revision in intents and c.action in ("resume", "priority")
+                ),
+                default=0,
+            )
+            writes, pending = _stops(
+                r, changes, existing, missing, uncertain_grant=uncertain_grant
+            )
             if not writes and not pending:
                 return False
         # An acceptance in the same wall-clock second as a control must also
         # have been visible before that control. Only capture metadata. A
         # missing report grant must never delay a stop.
         observed = ()
-        if writes and writes[0] == missing[0] and changes[-1].action != "cancel":
+        if (
+            writes
+            and writes[0] == missing[0]
+            and missing[0].revision not in intents
+            and changes[-1].action != "cancel"
+        ):
             prefix = f"v2-event-{r.key}-"
             try:
                 with self.authorized(r, grant, "report"):
@@ -441,7 +531,17 @@ class Exchange:
         # resume visible before a later pause in the same synchronization.
         expected = list(existing)
         for change in reversed(writes):
-            emitted = replace(change, observed=observed if change == missing[0] else ())
+            emitted = intents.get(change.revision) or replace(
+                change, observed=observed if change == missing[0] else ()
+            )
+            # Persist the exact observed set before attempting an upload.
+            # A later listing may show only a different writer's object.
+            if not self.cache.root.stat().st_mode & 0o200:
+                raise Conflict("Control storage is read-only")
+            key, intent = self._intent(r, emitted)
+            if self.cache.put(key, intent) != intent:
+                raise Conflict("Control intent readback failed")
+            intents[change.revision] = emitted
             raw = encode({"digest": r.key, **asdict(emitted)})
             name = f"v2-control-{r.key}-{digest(raw)}.json"
             verified = put(self.inputs, name, raw)
@@ -456,6 +556,11 @@ class Exchange:
         actual = self._controls(r)
         if [asdict(c) for c in actual] != [asdict(c) for c in expected]:
             raise Conflict("Control readback failed")
+        after = self._intents(r)
+        if after.keys() != intents.keys() or any(
+            asdict(after[i]) != asdict(c) for i, c in intents.items()
+        ):
+            raise Conflict("Control intent changed during publication")
         if pending:
             raise RequiresPublication("Pending controls require authorized publication")
         return True

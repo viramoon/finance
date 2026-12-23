@@ -147,7 +147,7 @@ def verify_final(
                 or report["receipt"] != v.final_key
                 or report["final"] != v.final
                 or encode(report) != encode(evidence_record(m, v.results, v.final))
-                or ex.directive(r) != v.directive
+                or ex.directive(r, require_settled=True) != v.directive
             ):
                 raise Conflict("Changed verification evidence")
             m.checked_worker("Unverified study")
@@ -183,7 +183,7 @@ def _replay(
         for purpose in ("research", "report", "holdout"):
             check_grant(ex, r, grant, purpose)
         if force or time.monotonic() >= next_poll:
-            if ex.directive(r) != v.directive:
+            if ex.directive(r, require_settled=True) != v.directive:
                 raise Conflict("Control changed during verification")
             next_poll = time.monotonic() + 5
         if time.monotonic() >= deadline or monitor.check().action != "accept":

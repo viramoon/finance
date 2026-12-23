@@ -506,6 +506,301 @@ class RecoveryTest(unittest.TestCase):
             self.assertTrue(restored.tighten(self.r, changes))
         self.assertEqual(restored.directive(self.r).state, "paused")
 
+    def test_initialized_controller_requires_the_original_witness_directory(self):
+        state = Local(self.root / "restored")
+        cache = state.root / "witness"
+        with (
+            patch.object(state, "put", side_effect=OSError),
+            self.assertRaises(OSError),
+        ):
+            Exchange.connect(state, None, self.root / "exchange")
+        self.assertTrue(cache.is_dir())
+        self.assertIsNone(state.get("exchange.id"))
+        self.exchange("restored")
+        self.assertTrue(state.get("exchange.id"))
+        # A verified empty backup may restore an empty directory explicitly.
+        cache.rmdir()
+        with self.assertRaises(FileNotFoundError):
+            self.exchange("restored")
+        self.assertFalse(cache.exists())
+        cache.mkdir(mode=0o700)
+        observer = self.exchange("restored")
+        r = self.r
+        path, _ = self.inbox(r)
+        self.ex.publish(r)
+        observer.manifests()
+        pause = Control(1, "pause", 0, self.now)
+        self.ex.control(r, [pause])
+        self.assertEqual(observer.directive(r).state, "paused")
+        (obj,) = (self.root / "exchange/input").glob("v2-control-*.json")
+        (cache / (obj.name + ".seen")).unlink()
+        obj.rename(self.root / "hidden")
+        kept = cache.rename(self.root / "offline")
+        with self.assertRaises(FileNotFoundError):
+            self.exchange("restored")
+        with self.assertRaises(Conflict):
+            observer.tighten(r, [])
+        self.assertFalse(cache.exists())
+        kept.rename(cache)
+        self.assertTrue((cache / obj.name).is_file())
+        for scope in (None, r.key):
+            with self.assertRaises(Conflict):
+                reporting.propagate_stops(self.exchange("restored"), path, scope)
+        peer = self.peer("restored")
+        self.assertEqual(peer.once(), "idle")
+        self.assertEqual(peer.skips[r.key], "conflict")
+        (self.root / "hidden").rename(obj)
+        self.assertEqual(peer.once(), "idle")
+        self.assertEqual(peer.skips[r.key], "paused")
+        self.assertEqual(peer.ledger.count(r.key), 0)
+
+    def test_local_inventory_failure_is_never_an_empty_listing(self):
+        r = self.r
+        path, _ = self.inbox(r)
+        self.ex.publish(r)
+        node = self.peer("local")
+        other = replace(r, version=2)
+        changes = [Control(1, "pause", 0, self.now)]
+        self.ex.control(other, changes)
+        cold = self.exchange("cold")
+        for folder in (
+            cold.cache.root,
+            self.ex.cache.root,
+            self.root / "exchange/input",
+        ):
+            for mode in (0o300, 0o100, 0o000, 0o600):
+                with self.subTest(folder=folder.name, mode=mode):
+                    ex = cold if folder == cold.cache.root else self.ex
+                    try:
+                        folder.chmod(mode)
+                        for scope in (None, r.key):
+                            with self.assertRaisesRegex(Conflict, "inventory"):
+                                reporting.propagate_stops(ex, path, scope)
+                        with self.assertRaisesRegex(Conflict, "inventory"):
+                            ex.directive(other)
+                    finally:
+                        folder.chmod(0o700)
+                    self.assertEqual(reporting.propagate_stops(ex, path, None), 0)
+        for folder in (node.ex.cache.root, self.root / "exchange/output"):
+            try:
+                folder.chmod(0o300)
+                if folder == node.ex.cache.root:
+                    with self.assertRaisesRegex(Conflict, "inventory"):
+                        node.once()
+                else:
+                    self.assertEqual(node.once(), "idle")
+                    self.assertEqual(node.skips[r.key], "review")
+                self.assertEqual(node.ledger.count(r.key), 0)
+            finally:
+                folder.chmod(0o700)
+        self.assertEqual(node.once(), "accepted")
+        try:
+            self.ex.cache.root.chmod(0o500)
+            self.assertTrue(self.ex.tighten(other, changes))
+            self.assertEqual(self.ex.directive(other).state, "paused")
+        finally:
+            self.ex.cache.root.chmod(0o700)
+
+    def test_verified_control_survives_an_interrupted_local_commit(self):
+        r = self.r
+        changes = [Control(1, "pause", 0, self.now)]
+        config = self.root / "transport"
+        config.write_text(
+            "[research-in]\ntype=drive\nroot_folder_id=fixtureInput\n"
+            "[research-out]\ntype=drive\nroot_folder_id=fixtureOutput\n"
+        )
+        config.chmod(0o600)
+        state = Local(self.root / "writer")
+        ex = Exchange.connect(state, config, None)
+        remote = SyntheticRemote()
+        event = f"v2-event-{r.key}-{'a' * 64}.json"
+        remote.objects["research-out:", event] = ("exampleEvent", b"{}")
+        store = ex.cache.put
+
+        def interrupt(name, raw):
+            if name.startswith("v2-control-"):
+                raise OSError("storage interrupted after read by ID")
+            return store(name, raw)
+
+        with patch.object(storage, "command", side_effect=remote):
+            try:
+                ex.cache.root.chmod(0o500)
+                with self.assertRaisesRegex(Conflict, "read-only"):
+                    ex.tighten(r, changes)
+            finally:
+                ex.cache.root.chmod(0o700)
+            self.assertNotIn("copyto", remote.calls)
+            self.assertFalse(list(ex.cache.root.iterdir()))
+            with patch.object(ex.cache, "put", interrupt), self.assertRaises(OSError):
+                ex.tighten(r, changes)
+            self.assertEqual(remote.calls.count("copyto"), 1)
+            self.assertEqual(remote.calls.count("backend"), 1)
+            self.assertEqual(
+                [p.name for p in ex.cache.root.iterdir()], [f"v2-intent-{r.key}-1.json"]
+            )
+            (original,) = [k for k in remote.objects if k[0] == "research-in:"]
+            saved = remote.objects.pop(original)
+            row = decode(saved[1])
+            self.assertEqual(row["observed"], ["a" * 64])
+            other = encode({**row, "observed": []})
+            alternate = f"v2-control-{r.key}-{digest(other)}.json"
+            remote.objects["research-in:", alternate] = ("otherObject", other)
+            for _ in range(2):
+                restored = Exchange.connect(state, config, None)
+                with self.assertRaises(Conflict):
+                    restored.tighten(r, changes)
+                with self.assertRaises(Conflict):
+                    restored.directive(r)
+                remote.objects[original] = saved
+            self.assertEqual(remote.calls.count("copyto"), 1)
+
+    def test_intent_only_cold_restore_retries_the_original_control_once(self):
+        r = self.r
+        self.ex.publish(r)
+        path, db = self.inbox(r)
+        stop = replace(r, version=2)
+        self.inbox(stop)
+        with db:
+            db.execute(
+                "INSERT INTO controls VALUES(?,1,'cancel',0,?)", (stop.key, self.now)
+            )
+        pause = Control(1, "pause", 0, self.now)
+        put(self.ex.outputs, f"v2-event-{r.key}-{'a' * 64}.json", b"{}")
+        with (
+            patch.object(self.ex.inputs, "put", side_effect=OSError),
+            self.assertRaises(OSError),
+        ):
+            self.ex.tighten(r, [pause])
+        key = f"v2-intent-{r.key}-1.json"
+        original = self.ex.cache.require(key)
+        record = {"digest": r.key, **asdict(pause), "observed": ["a" * 64]}
+        self.assertEqual(
+            decode(original),
+            {
+                "exchange": self.ex.identity,
+                "record": record,
+                "sha256": digest(encode(record)),
+            },
+        )
+        state = Local(self.root / "backup")
+        state.put("exchange.id", self.ex.state.require("exchange.id"))
+        Local(state.root / "witness").put(key, original)
+        ex = self.exchange("backup")
+        self.assertEqual(ex.directive(r).revision, 0)
+        self.assertFalse(list(ex.cache.root.glob("v2-control-*")))
+        self.assertFalse(list(ex.cache.root.glob("*.seen")))
+        with self.assertRaisesRegex(Conflict, "Unconfirmed"):
+            ex.directive(r, require_settled=True)
+        peer = self.peer("backup")
+        self.assertEqual(peer.once(), "idle")
+        self.assertEqual(peer.skips[r.key], "conflict")
+        self.assertEqual(peer.ledger.count(r.key), 0)
+        for scope in (r.key, None):
+            with self.assertRaisesRegex(Conflict, "intent"):
+                reporting.propagate_stops(ex, path, scope)
+        self.assertEqual(self.ex.directive(stop).state, "cancelled")
+        with self.assertRaises(Conflict):
+            ex.publish(r)
+        with self.assertRaises(Conflict):
+            ex.tighten(r, [replace(pause, created=self.now + 1)])
+        put(self.ex.outputs, f"v2-event-{r.key}-{'b' * 64}.json", b"{}")
+        with (
+            patch.object(
+                ex, "authorized", side_effect=AssertionError("new report access")
+            ),
+            patch.object(ex.inputs, "put", wraps=ex.inputs.put) as write,
+        ):
+            try:
+                ex.cache.root.chmod(0o500)
+                with self.assertRaisesRegex(Conflict, "read-only"):
+                    ex.tighten(r, [pause])
+                write.assert_not_called()
+            finally:
+                ex.cache.root.chmod(0o700)
+            for _ in range(2):
+                self.assertTrue(ex.tighten(r, [pause]))
+            write.assert_called_once()
+        self.assertEqual(ex.cache.require(key), original)
+        actual = ex.directive(r, require_settled=True)
+        self.assertEqual(actual.state, "paused")
+        self.assertEqual(actual.changes[0].observed, ("a" * 64,))
+        self.assertTrue(self.ex.tighten(r, [pause]))
+
+    def test_control_intent_checks_binding_revision_and_exact_bytes(self):
+        r = self.r
+        pause = Control(1, "pause", 0, self.now)
+        key = f"v2-intent-{r.key}-1.json"
+        record = {"digest": r.key, **asdict(pause)}
+        envelope = {
+            "exchange": self.ex.identity,
+            "record": record,
+            "sha256": digest(encode(record)),
+        }
+        for i, (name, raw) in enumerate(
+            (
+                (key, encode({**envelope, "exchange": "0" * 64})),
+                (key, encode({**envelope, "sha256": "0" * 64})),
+                (
+                    key,
+                    encode({**envelope, "record": {**record, "observed": ["a" * 64]}}),
+                ),
+                (key, encode({**envelope, "record": {**record, "digest": "a" * 64}})),
+                (key, encode(envelope) + b"\n"),
+                (key.replace("-1.json", "-2.json"), encode(envelope)),
+                (key + ".seen", encode(envelope)),
+            )
+        ):
+            ex = self.exchange(f"bad-{i}")
+            ex.cache.put(name, raw)
+            with self.assertRaises(ValueError):
+                ex.tighten(r, [pause])
+            self.assertFalse(names(ex.inputs, "v2-control-"))
+        with (
+            patch.object(self.ex.cache, "put", return_value=None),
+            self.assertRaisesRegex(Conflict, "intent readback"),
+        ):
+            self.ex.tighten(r, [pause])
+        self.assertFalse(names(self.ex.inputs, "v2-control-"))
+
+    def test_uncertain_resume_cannot_be_activated_by_a_stop_only_retry(self):
+        r = self.r
+        self.ex.publish(r)
+        changes = [Control(1, "pause", 0, self.now), Control(2, "resume", 0, self.now)]
+        send = self.ex.inputs.put
+
+        def lose_ack(name, raw):
+            send(name, raw)
+            raise OSError("interrupted acknowledgement")
+
+        with patch.object(self.ex.inputs, "put", lose_ack), self.assertRaises(OSError):
+            self.ex.control(r, changes)
+        (obj,) = (self.root / "exchange/input").glob("v2-control-*.json")
+        self.assertEqual(decode(obj.read_bytes())["action"], "resume")
+        hidden = obj.rename(self.root / "hidden")
+        ex = self.exchange("publisher")
+        with self.assertRaises(Conflict):
+            ex.tighten(r, changes[:1])
+        with self.assertRaises(RequiresPublication):
+            ex.tighten(r, changes)
+        self.assertFalse(ex._controls(r))
+        changes.append(Control(3, "lower_budget", 1, self.now))
+        with self.assertRaises(RequiresPublication):
+            ex.tighten(r, changes)
+        hidden.rename(obj)
+        with (
+            patch(
+                "fertile_finance.runtime.research.exchange.check_grant",
+                side_effect=PermissionError,
+            ),
+            self.assertRaises(PermissionError),
+        ):
+            ex.publish(r, changes=changes)
+        self.assertEqual(ex._controls(r), changes[1:])
+        with self.assertRaises(ValueError):
+            ex.directive(r)
+        ex.publish(r, changes=changes)
+        self.assertEqual(ex.directive(r, require_settled=True).changes, tuple(changes))
+
     def test_old_worker_obeys_positive_cuts_before_engine_conflict(self):
         for version, (spent, cap) in enumerate(((1, 1), (2, 1), (1, 2)), 1):
             with self.subTest(spent=spent, cap=cap):

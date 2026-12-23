@@ -381,7 +381,7 @@ class Node:
         if isinstance(m.plan, EvidencePlan) and job.phase == "candidate":
             self.ledger.stage_room(m.plan, study, self.monitor.policy, final=False)
         if (
-            self.ex.directive(r) != new.directive
+            self.ex.directive(r, require_settled=True) != new.directive
             or self.monitor.check(device == "gpu").action != "accept"
         ):
             raise YieldWork("Admission changed during input transfer")
@@ -417,7 +417,7 @@ class Node:
             frame = panel(p, study)
         for lag, row in sorted(view.results.items()):
             check()
-            if self.ex.directive(m.request) != view.directive:
+            if self.ex.directive(m.request, require_settled=True) != view.directive:
                 raise YieldWork("Final control changed")
             if isinstance(p, EvidencePlan):
                 expected = evaluate_events(
@@ -529,7 +529,7 @@ class Node:
                 return
             if force or renew or time.monotonic() - last_health >= 5:
                 try:
-                    d = self.ex.directive(r)
+                    d = self.ex.directive(r, require_settled=True)
                 except (RuntimeError, OSError) as err:
                     # Only finish already granted work within the unrenewed lease.
                     if force or isinstance(err, PermissionError):

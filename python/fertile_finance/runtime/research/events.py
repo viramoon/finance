@@ -341,7 +341,7 @@ class View:
             or current.evidence != self.evidence
             or current.final_key != self.final_key
             or current.status != ("running" if attempt is not None else "complete")
-            or ex.directive(m.request) != current.directive
+            or ex.directive(m.request, require_settled=True) != current.directive
         ):
             raise Conflict("Frozen evidence or authority changed")
         if attempt is not None:
@@ -491,7 +491,7 @@ class View:
 
     @classmethod
     def read(cls, ex: Exchange, m: Release, now: int) -> "View":
-        view = cls(m, ex.directive(m.request), now)
+        view = cls(m, ex.directive(m.request, require_settled=True), now)
         try:
             view.project(ex)
         except EngineChanged:

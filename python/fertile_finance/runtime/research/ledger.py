@@ -411,7 +411,7 @@ class Ledger:
                             reconciled = True
                     if e.kind == "accepted" and not reconciled:
                         m.checked_worker()
-                        d = self.ex.directive(r)
+                        d = self.ex.directive(r, require_settled=True)
                         claim = self.db.execute(
                             "SELECT started FROM charges WHERE attempt=?", (e.attempt,)
                         ).fetchone()
