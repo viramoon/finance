@@ -35,6 +35,7 @@ data = (root / "evaluator" / ("report-" + p["report"] + ".json")).read_bytes()
 assert sha256(data).hexdigest() == p["report"]
 report = json.loads(data)
 assert report["request"] == item["plan"]["digest"]
+assert report["plan"]["runner"] == p["event_finding"]["code_sha256"]
 assert report["schema"] == "event-evidence.v1"
 print(report["schema"], p["event_finding"]["evaluated"])
 PY
@@ -66,8 +67,8 @@ PY
 
 |模板与类别|`observation` 的精确组成|实际可回答的问题及限制|
 |---|---|---|
-|`prediction-audit-v1` / `prediction`|`origin,posted_ns,revised_ns` 加 `low,high,center,center_ns,close`。方向模式改用 `prediction,outcome`|原帖 `original` 和重建 `reconstruction` 分组。自报 `self_report` 不计入。发帖、修订、可见、决策依次不减。等宽闭区间基准中点在决策前可得。按来源比较命中率与基准，不推算交易盈亏|
-|`drawdown-audit-v1` / `drawdown`|同样的来源三项，加 `spot,peak,probability,reference,outcome`。方向模式把两种概率替换为 `prediction`|仅凭历史峰值分组，比较同一二元目标的两份事前概率。原研究使用的扩展窗、资格筛选与分桶算法仍需从来源逐项重建核账。模板不从汇总表反推出训练样本|
+|`prediction-audit-v1` / `prediction`|`origin,posted_ns,revised_ns` 加 `low,high,center,center_ns,close`。方向模式改用 `prediction,outcome`|原帖 `original` 和重建 `reconstruction` 分组。自报 `self_report` 不计入。发帖、修订、可见、决策依次不减。等宽基准的中点至迟在决策时可得。若收盘价到中点的距离乘二不超过原区间宽度，基准命中。按来源比较命中率与基准，不推算交易盈亏|
+|`drawdown-audit-v1` / `drawdown`|同样的来源三项，加 `spot,peak,probability,reference,outcome`。方向模式把两种概率替换为 `prediction`|按现值相对当时历史峰值的回撤分组。浅档不足 5%，中档从 5% 到不足 10%，深档从 10% 起。概率模式比较同一二元目标的两份事前概率。原研究使用的扩展窗、资格筛选与分桶算法仍需从来源逐项重建核账。模板不从汇总表反推出训练样本|
 |`expiry-pricing-v1` / `expiry`|`spot,strike,iv,rate,bid,ask,size,tick,right,quote_ns,expiry_ns,settlement`。`right` 为 `call` 或 `put`|指数欧式单腿、同日常规收盘到期。以 ask 买入，验证 IV 价格包络、最小价位及整数可用量。短腿、多腿同步深度、冲击和净信用须另有逐腿证据。仅有汇总时保留待数据|
 |`intraday-direction-v1` / `intraday`|`prediction,entry_ns,entry,exit,session_close_ns`|严格半小时，入场满足延迟，分美东时段。投影端从锁定 XNYS 取实际开收市，包括提前收市。跨段、重叠与延迟缺口单列|
 |`event-surprise-v1` / `macro` 或 `earnings`|`events,marks`。价格点只有 `ts_ns,price`。事件含 `macro.v1` 和本次归档注记|同源同序列、单位、期间和口径。只比事前快照与已核实的首报。调查、事后共识、SEC 接收、不同拆股口径不足以建立这对证据|
@@ -127,11 +128,13 @@ finance-api research preview "$REGISTRY" < "$DOCUMENT"
 
 在控制协议与交换目录可用时，纯暂停、取消及降额（含降至正数）可独立[同步并读回](distributed-research.md#角色限定与独立回写)。获准查看报告的角色仍可用 `inspect --brief` 读取简报，无需加载计算模块。
 
-对照摘要中的 `event_finding.code_sha256` 与原计划的 `runner`。独立核验即使已有缓存也要检查本机包和引擎，缓存只对应同一清单、冻结选择和最终回执。
+核对摘要中的 `event_finding.code_sha256` 与评价根原报告的 `plan.runner`。这里的 `plan` 是编译后的 `EvidencePlan`。对于投影，还可按声明中的 `snapshot` 在开发输入区查 `plan-<snapshot>.json` 的顶层 `runner`。CLI 和 HTTP 登记条目的 `plan` 是声明预览，不含 `runner`。独立核验即使已有缓存也要检查本机包和引擎，缓存只对应同一清单、冻结选择和最终回执。
 
-旧报告保留原始字节及原有判定。尤其在费用边界附近，用原版计划和回执核对历史结论，按[净额公式](math-index.md#事件预测和修订)复核差异。要按新版计算时，重新审核输入和权限、编译快照、登记新版本。已揭示的留出不能再次用作新版本的独立验证。缺少获准的新留出时保持阻塞。回退时先停发，再恢复同版代码和配套原件，保留完整账本与控制历史。
+旧报告保留原始字节及原有判定。若原版出现概率得分接近零、等宽区间临界、回撤接近 5% 或 10%、费用接近打平，先按原工作包和回执还原历史结论，再按[配对与收益公式](math-index.md#事件预测和修订)独立复核。核对验证段的全部候选、冻结窗长和留出结论。不可就地修正旧分数或改用新工作包签收旧回执。要按新版计算时，重新审核输入和权限、编译快照、登记新版本。已揭示的留出不能再次用作新版本的独立验证。缺少获准的新留出时保持阻塞。回退时先停发，再恢复同版代码和配套原件，保留完整账本与控制历史。
 
 `complete` 的事件摘要必须至少有一个有效留出观察。若只剩一条，命中率和适用的收益仍能读回，滚动评分 `score` 留空。若一条也没有，只有 `blocked/no_score` 的缺口诊断可以展示。读端忽略把这类摘要写成完成、或同时附带两种结果的损坏记录，保留原计划供重新核对。
+
+概率模式的 `brier` 和 `baseline_brier` 分别是有效观察的两项平均损失。滚动评分使用同一观察的精确损失差，只有完整窗才参与。两侧命中率仍按概率大于等于 0.5 判正。区间和方向模式使用配对命中差。核对分组计数时读评价根的 `final.out_of_sample.groups`，每组依次是有效数、预测命中数、基准命中数。CLI 和 HTTP 的 `event_finding` 提供总量及得分，保留十进制原文和科学计数法。对这两种预测模板，投影留出分数为零或负值记 `rejected`，正值或有观察但缺完整窗记 `inconclusive`。内置模拟完成后仍标为 `simulation`。
 
 单笔回报按精确净额判号，打平不命中。训练、验证和留出各段从每笔原净额与入场价计算等权均值，汇总后才取 34 位十进制有效数字、最接近且同距取偶。切勿从已经显示的单笔回报重算报告。遇到 `unresolved_mean` 时，按[均值边界](math-index.md#事件预测和修订)核查原始分子、分母和指数范围。保留原尝试和揭示记录，不填零、不删样本、不据此作出反证结论。
 
@@ -140,6 +143,7 @@ finance-api research preview "$REGISTRY" < "$DOCUMENT"
 `event-evidence.v1` 包含全部候选、诊断、冻结和最终回执。`report-<摘要>.json` 只留在评价根，HTTP 只返回摘要和受限统计。先核对 `spec,request,release,selection,receipt`，再看 `final.out_of_sample` 的 `groups,reasons`、收益与配对差。非正优势或非正平均净收益构成反证。正值或样本不足最多记 `inconclusive`，不可解释为显著。无法形成验证窗口时不可选择最优。验证段没有可评分窗口或留出全部排除时，受权读端在复核当前回执后提供 `blocked/no_score` 与 `event_gaps`。其中 `phase` 区分 `validation` 和 `holdout`，`evaluated,excluded,exclusions` 仅为缺口诊断。候选共享的日期只计一次。缺留出回执时不展示留出统计。诊断不生成通过结论或报告。回执不同、最终缺失或审批过期都必须查明，不得改账本强制完成。
 
 ```bash
+PYTHONPATH=python python -B -S -m unittest discover -s tests -p test_event_predictions.py
 PYTHONPATH=python python -B -S -m unittest discover -s tests -p test_event_returns.py
 PYTHONPATH=python python -B -S -m unittest discover -s tests -p test_research_identity.py
 PYTHONPATH=python python -B -m unittest discover -s tests -p test_event_projection.py
