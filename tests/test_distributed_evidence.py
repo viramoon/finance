@@ -527,7 +527,7 @@ class EvidenceTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             partition(
                 [{"too_big": "x" * MAX_RECORD}],
-                self.dev.put,
+                self.dev.write_part,
                 phase="development",
                 design=self.r.design,
                 license_digest="0" * 64,

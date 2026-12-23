@@ -728,6 +728,7 @@ def propagate_stops(
     failed = False
     found = False
     pending = 0
+    empty: set[str] = set()
     with closing(protected_db(root.root / "requests.sqlite", existing=True)) as db:
         for key, body in db.execute("SELECT digest,canonical FROM requests").fetchall():
             if only is not None and key != only:
@@ -742,7 +743,12 @@ def propagate_stops(
                         (key,),
                     )
                 ]
-                ex.tighten(r, changes, grant=grant, publishing=publishing)
+                if changes:
+                    ex.tighten(r, changes, grant=grant, publishing=publishing)
+                elif not publishing:
+                    # Ordinary publication checks the history on admission.
+                    # A stop-only sweep must also reject a rolled-back inbox.
+                    empty.add(key)
             except RequiresPublication:
                 # Finish independent stops. A scheduler can dispatch a normal
                 # authorized pass, but must not attest all controls as applied.
@@ -751,6 +757,8 @@ def propagate_stops(
                 failed = True
     if failed or (only is not None and not found and not publishing):
         raise Conflict("A stop could not be confirmed")
+    if empty:
+        ex.confirm_no_controls(empty)
     if only is not None and pending:
         raise RequiresPublication("A stop could not be confirmed without publication")
     return pending
@@ -801,7 +809,7 @@ def sync(
                 directive = Directive.replay(request, changes)
                 m = v = predecessor = None
                 if request.expires_at <= time.time():
-                    if publish and not verify_existing:
+                    if publish and not verify_existing and changes:
                         ex.tighten(request, changes)
                     progress = inactive(
                         directive,

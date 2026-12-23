@@ -288,6 +288,224 @@ class RecoveryTest(unittest.TestCase):
         )
         self.assertEqual(self.view(m).status, "review")
 
+    def test_zero_revision_detects_remote_history_and_missing_witnesses(self):
+        first, second, empty, stop, mixed = (
+            replace(self.r, version=i) for i in range(1, 6)
+        )
+        path, db = self.inbox(first)
+        for r in (second, empty, stop, mixed):
+            self.inbox(r)
+        pause = Control(1, "pause", 0, self.now)
+        self.ex.publish(first)
+        self.ex.control(first, [pause, Control(2, "resume", 0, self.now)])
+        self.ex.control(second, [pause])
+        with db:
+            db.execute(
+                "INSERT INTO controls VALUES(?,1,'cancel',0,?)", (stop.key, self.now)
+            )
+            db.execute(
+                "INSERT INTO controls VALUES(?,1,'priority',2,?)", (mixed.key, self.now)
+            )
+            db.execute(
+                "INSERT INTO controls VALUES(?,2,'cancel',0,?)", (mixed.key, self.now)
+            )
+
+        cold = self.exchange("restored")
+        with self.assertRaisesRegex(Conflict, "another control history"):
+            reporting.propagate_stops(cold, path, None)
+        for r, count in ((first, 2), (second, 1)):
+            seen = list(cold.cache.root.glob(f"v2-control-{r.key}-*.json.seen"))
+            self.assertEqual(len(seen), count)
+        self.assertEqual(self.ex.directive(stop).state, "cancelled")
+        self.assertEqual(self.ex._controls(mixed), [Control(2, "cancel", 0, self.now)])
+        self.assertEqual(self.ex.directive(first).revision, 2)
+        self.assertEqual(self.ex.directive(second).revision, 1)
+        self.assertEqual(reporting.propagate_stops(cold, path, empty.key), 0)
+        self.assertFalse(cold.tighten(empty, []))
+        with self.assertRaises(Conflict):
+            self.exchange("single").tighten(first, [])
+        for publish in (False, True):
+            self.assertEqual(
+                reporting.sync(cold, path, only=first.key, publish=publish),
+                {first.key: "conflict"},
+            )
+        self.assertFalse(db.execute("SELECT * FROM summaries").fetchall())
+        with db:
+            db.execute(
+                "INSERT INTO controls VALUES(?,1,'pause',0,?)", (first.key, self.now)
+            )
+        with self.assertRaises(Conflict):
+            reporting.propagate_stops(cold, path, first.key)
+        with db:
+            db.execute("DELETE FROM controls WHERE digest=?", (first.key,))
+        for r in (first, second):
+            for obj in (self.root / "exchange/input").glob(
+                f"v2-control-{r.key}-*.json"
+            ):
+                obj.unlink()
+        # Restart the same root. Each previously witnessed history is still
+        # required, even when the listing has rolled all the way back to zero.
+        cold = self.exchange("restored")
+        for scope in (None, first.key, second.key):
+            with self.assertRaises(Conflict):
+                reporting.propagate_stops(cold, path, scope)
+        self.assertEqual(reporting.propagate_stops(cold, path, empty.key), 0)
+
+    def test_many_empty_histories_share_one_inventory_after_actual_stops(self):
+        path, db = self.inbox(self.r)
+        stop = replace(self.r, version=130)
+        with db:
+            db.executemany(
+                "INSERT INTO requests VALUES(?,?,?,?,?)",
+                (
+                    (
+                        r.key,
+                        r.research_id,
+                        r.version,
+                        encode(asdict(r)).decode(),
+                        self.now,
+                    )
+                    for r in (replace(self.r, version=i) for i in range(2, 131))
+                ),
+            )
+            db.execute(
+                "INSERT INTO controls VALUES(?,1,'cancel',0,?)", (stop.key, self.now)
+            )
+        config = self.root / "transport"
+        config.write_text(
+            "[research-in]\ntype=drive\nroot_folder_id=fixtureInput\n"
+            "[research-out]\ntype=drive\nroot_folder_id=fixtureOutput\n"
+        )
+        config.chmod(0o600)
+        ex = Exchange.connect(Local(self.root / "sweep"), config, None)
+        remote = SyntheticRemote()
+        target = f"/v2-control-{stop.key}-*.json"
+        bulk = "/v2-control-*.json"
+        with patch.object(storage, "command", side_effect=remote) as transport:
+            for scope, expected in (
+                (None, [target, target, bulk]),
+                (None, [target, bulk]),
+                (self.r.key, [f"/v2-control-{self.r.key}-*.json"]),
+            ):
+                transport.reset_mock()
+                self.assertEqual(reporting.propagate_stops(ex, path, scope), 0)
+                listings = []
+                for call in transport.call_args_list:
+                    args = call.args[0]
+                    if args[1] == "lsjson":
+                        self.assertEqual(args[2], "research-in:")
+                        pattern = args[args.index("--include") + 1]
+                        if "*" in pattern:
+                            listings.append(pattern)
+                self.assertEqual(listings, expected)
+            self.assertEqual(remote.calls.count("copyto"), 1)
+            self.assertEqual(ex.directive(stop).state, "cancelled")
+            transport.reset_mock()
+            reporting.propagate_stops(ex, path, self.r.key, publishing=True)
+            transport.assert_not_called()
+            with (
+                patch.object(storage, "command", side_effect=OSError),
+                self.assertRaises(OSError),
+            ):
+                reporting.propagate_stops(ex, path, self.r.key)
+
+    def test_concurrent_writers_cannot_merge_different_control_witnesses(self):
+        self.ex.publish(self.r)
+        worker = self.peer("worker")
+        self.assertEqual(worker.once(), "accepted")
+        prefix = f"v2-event-{self.r.key}-"
+        seen = tuple(
+            sorted(n[len(prefix) : -5] for n in names(self.ex.outputs, prefix))
+        )
+        self.assertTrue(seen)
+        changes = [Control(1, "lower_budget", 2, int(time.time()))]
+        second = self.exchange("no-report")
+        before, after = Barrier(2, timeout=20), Barrier(2, timeout=20)
+
+        def race(folder, name, raw):
+            before.wait()
+            verified = put(folder, name, raw)
+            after.wait()
+            return verified
+
+        with (
+            patch.object(second, "authorized", side_effect=PermissionError),
+            patch("fertile_finance.runtime.research.exchange.put", side_effect=race),
+            ThreadPoolExecutor(2) as pool,
+        ):
+            attempts = [
+                pool.submit(ex.tighten, self.r, changes) for ex in (self.ex, second)
+            ]
+            for attempt in attempts:
+                with self.assertRaisesRegex(Conflict, "Control readback failed"):
+                    attempt.result()
+        rows = self.ex._controls(self.r)
+        self.assertEqual(rows, changes * 2)
+        self.assertCountEqual([row.observed for row in rows], [(), seen])
+        with self.assertRaises(Conflict):
+            second.tighten(self.r, changes)
+        self.assertEqual(worker.once(), "idle")
+        self.assertEqual(worker.skips[self.r.key], "conflict")
+        self.assertEqual(worker.ledger.count(self.r.key), 1)
+
+    def test_control_readback_cannot_substitute_another_witness(self):
+        pause = Control(1, "pause", 0, self.now)
+        mixed = [Control(1, "priority", 2, self.now), replace(pause, revision=2)]
+        for version, (changes, initial) in enumerate(
+            ((c, m) for c in ([pause], mixed) for m in ("other", "empty")), 1
+        ):
+            r = replace(self.r, version=version)
+            original = set()
+            mode = initial
+
+            def fork(folder, name, raw):
+                verified = put(folder, name, raw)
+                original.add(name)
+                other = encode({**decode(raw), "observed": ["a" * 64]})
+                put(folder, f"v2-control-{r.key}-{digest(other)}.json", other)
+                return verified
+
+            def partial(folder, prefix):
+                if mode == "empty":
+                    return {}
+                return {
+                    k: v
+                    for k, v in names(folder, prefix).items()
+                    if (k in original) == (mode == "original")
+                }
+
+            with patch(
+                "fertile_finance.runtime.research.exchange.names",
+                side_effect=partial,
+            ):
+                with (
+                    patch(
+                        "fertile_finance.runtime.research.exchange.put",
+                        side_effect=fork,
+                    ),
+                    self.assertRaisesRegex(Conflict, "readback failed"),
+                ):
+                    self.ex.tighten(r, changes)
+                for mode in ("other", "original", "empty"):
+                    with self.assertRaisesRegex(Conflict, "missing"):
+                        self.exchange("publisher").tighten(r, changes)
+            with self.assertRaises(Conflict):
+                self.ex.tighten(r, changes)
+
+    def test_verified_control_recovers_after_a_temporarily_empty_listing(self):
+        changes = [Control(1, "pause", 0, self.now)]
+        with (
+            patch("fertile_finance.runtime.research.exchange.names", return_value={}),
+            self.assertRaisesRegex(Conflict, "missing"),
+        ):
+            self.ex.tighten(self.r, changes)
+        restored = self.exchange("publisher")
+        with patch.object(
+            restored.inputs, "put", side_effect=AssertionError("repeat write")
+        ):
+            self.assertTrue(restored.tighten(self.r, changes))
+        self.assertEqual(restored.directive(self.r).state, "paused")
+
     def test_old_worker_obeys_positive_cuts_before_engine_conflict(self):
         for version, (spent, cap) in enumerate(((1, 1), (2, 1), (1, 2)), 1):
             with self.subTest(spent=spent, cap=cap):
