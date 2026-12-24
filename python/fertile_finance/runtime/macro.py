@@ -70,6 +70,8 @@ def run(args, archive: MacroArchive | None = None) -> dict:
         )
     if args.command == "publish":
         return archive.publish(args.series)
+    if args.command == "resume":
+        return archive.resume(args.series)
     if args.command == "verify":
         return archive.verify(args.series, checkpoint=args.checkpoint)
     if args.command == "restore":
@@ -141,6 +143,10 @@ def parser():
         ("audit-seed", "validate transport, optionally one source; no publication"),
         ("import-seed", "stage one source locally without publishing it"),
         ("publish", "verify both replicas and commit the staged batch"),
+        (
+            "resume",
+            "resume a staged batch or rebuild from matching authenticated replicas",
+        ),
         ("verify", "verify both copies through the selected checkpoint"),
         ("restore", "rebuild from an independently retained checkpoint"),
         ("read", "write events visible as of a UTC nanosecond cutoff"),

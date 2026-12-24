@@ -201,6 +201,15 @@ pub fn router(state: AppState) -> Router {
     router_with_market_reads(state, market_options::MarketReadSources::default())
 }
 
+/// Same private local projections as the core API, without any account,
+/// job, subscription-demand, research control or execution endpoints.
+pub fn radar_router(state: AppState, sources: market_options::MarketReadSources) -> Router {
+    market_options::radar_routes()
+        .layer(axum::Extension(Arc::new(sources)))
+        .layer(middleware::from_fn(private_read))
+        .with_state(state)
+}
+
 pub fn router_with_market_reads(
     state: AppState,
     sources: market_options::MarketReadSources,

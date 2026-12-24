@@ -18,6 +18,10 @@
 
 按 [ThetaData 订阅表](https://thetadata.net/docs/Articles/Getting-Started/Subscriptions.html)，期权 Value、Standard、Pro 标示的历史最早可访问日分别为 2020-01-01、2016-01-01、2012-06-01。以当前账号授权、产品实际记录和合约挂牌时间为准。Stocks、Indices 按独立产品授权。这里仅使用 Options，不从 Greeks 附带的底层中间价合成股票 OHLCV。
 
+生产机自动配置按已确认档位设置 `history_start`，在最近交易日之外，每分钟最多向前扩展一个交易日，积压过多时暂停扩展。持久化游标和原工作表共同恢复，不重复消费已完成分片。启用 `all_roots` 后可加 `all_details`，对每日目录发现的根复用已获权的逐笔配对、分钟 Greeks 和历史 OHLC 采集。降档或缩小范围会冻结越界任务。实际可用起点和缺口以提供方响应为准。
+
+可选的 `archive_config` 指向与本机许可匹配的私有 History 配置。历史对账遇到已释放的实收分区时核验原始逐笔回执。已迁移的研究明细在再次计算或补录前按需读回。没有原始连接记录时断线数保持未知。[生产恢复和按需读取](market-ingest.md)介绍了冷分区的读取条件。
+
 在下方配置中选择以下开关。原有配置默认 `ohlc="off"`、`intraday_ohlc=[]`、`trade_quotes=true`。只订 Options Value 时，可将以下字段合并进配置。雷达授权同时用 `theta.history_only: true`，关闭 `capture_trades`。
 
 ```json
@@ -31,7 +35,7 @@
 ```
 
 - [OHLC](https://thetadata.net/docs/operations/option_history_ohlc.html) 直取一分钟成交柱。每个根按全部到期日、行权价、两侧查询，保留精确价格、成交量、笔数和本地可见时间。`minutes` 仍只表示二阶 Greeks，`trade_quotes` 控制历史逐笔配对。OI 仍是日级发布。
-- `focus` 对重点根安排全日复核。`ohlc="all"` 要求 `all_roots=true`，按两份每日目录并集扩展，先评估磁盘和时间。`plan --daily-only` 不创建新分钟计划。切换权限会暂停越界任务，历史区间需重新 `plan`。跟随模式首次默认只排最近两个交易日。
+- `focus` 对重点根安排全日复核。`ohlc="all"` 要求 `all_roots=true`，按两份每日目录并集扩展，先评估磁盘和时间。`plan --daily-only` 不创建新分钟计划。切换权限会暂停越界任务，历史区间需重新 `plan`。未配置 `history_start` 的旧跟随模式首次只排最近两个交易日。
 - `intraday_ohlc` 须是 `focus` 的子集。盘中从闭合后约 3 秒开始请求，按最近一次覆盖轮转，繁忙时每五次优先分三次给热点，另两次给当日与深历史。超过五分钟的过时请求由盘后复核接管。全日请求在收市后约五分钟到期，响应过大按整分钟递归分片。频率是目标，根越多、响应越慢越容易落后。
 - 商品时间戳是分钟起点，收盘整点不另建柱。已收到的盘中柱在复核前标为临时。盘后漏掉盘中有成交的分钟会再查一次，仍缺时保留临时标识。也可运行 `option_study retry --start 2025-11-28 --end 2025-11-28 --recheck-ohlc SPY`，再执行同步。相同记录保留首次可见时间，单次响应内重复、已确认值冲突或未闭合柱整批拒绝。明确返回零量零笔只记状态，不造价格。
 

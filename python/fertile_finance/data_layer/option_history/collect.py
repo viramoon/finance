@@ -10,6 +10,7 @@ from itertools import groupby
 import sqlite3
 from time import time_ns
 
+from ..ingest_continuity import hydrate
 from ..ingest_minutes import NY, OPTIONS, ledger
 from ..ingest_snapshots import RequestError
 from .analysis import dirty, rebuild
@@ -78,7 +79,7 @@ def plan_root(db, cfg, day, root, now, *, focus=True, daily_only=False):
                 hi = lo + bars.MINUTE
                 if now < after(hi + bars.LAG):
                     enqueue(db, day, root, "ohlc_live", lo, hi, after(hi) + 3 * SECOND)
-    if not focus or not (cfg.trade_quotes or cfg.minutes):
+    if not (focus or cfg.all_details) or not (cfg.trade_quotes or cfg.minutes):
         return
     next_day = day_start + DAY * MS
     step = cfg.slice_minutes * 60000
@@ -97,6 +98,8 @@ def plan_root(db, cfg, day, root, now, *, focus=True, daily_only=False):
 
 
 def plan(db, cfg, start, end, now, *, daily_only=False):
+    if cfg.history_start and str(start) < cfg.history_start:
+        raise ValueError("session precedes subscription history")
     if end > datetime.fromtimestamp(now // SECOND, NY).date():
         raise ValueError("future session")
     writable(db, cfg)
@@ -108,7 +111,7 @@ def plan(db, cfg, start, end, now, *, daily_only=False):
             if cfg.all_roots:
                 for kind in ("quotes", "trades"):
                     enqueue(db, s.day, "*", kind, due=s.closes + 3600 * SECOND)
-                if cfg.ohlc == "all" and not daily_only:
+                if (cfg.ohlc == "all" or cfg.all_details) and not daily_only:
                     before += db.execute(
                         "INSERT OR IGNORE INTO ohlc_discovery VALUES(?)", (str(s.day),)
                     ).rowcount
@@ -116,7 +119,10 @@ def plan(db, cfg, start, end, now, *, daily_only=False):
                     for (symbol,) in db.execute(
                         "SELECT root FROM work WHERE day=? AND kind='oi'", (str(s.day),)
                     ).fetchall():
-                        settle_bars(db, cfg, s.day, symbol)
+                        if cfg.all_details:
+                            plan_root(db, cfg, s.day, symbol, now, focus=False)
+                        else:
+                            settle_bars(db, cfg, s.day, symbol)
                 if cfg.daily_greeks:
                     # Reuse a completed directory when the EOD tier is added.
                     db.execute(
@@ -152,7 +158,7 @@ def since_listing(db, cfg, terminal, through, now):
             with terminal.rows("list/dates/trade", params) as (items, _):
                 days.update(date.fromisoformat(x["date"]) for x in items)
         for d in sorted(days):
-            if d <= through:
+            if d <= through and (not cfg.history_start or str(d) >= cfg.history_start):
                 writable(db, cfg)
                 with db:
                     plan_root(db, cfg, d, root, now)
@@ -276,6 +282,7 @@ def import_rows(db, cfg, job, items, ns):
 def attempt(db, cfg, terminal, job, today):
     """Writer lock is held for the process. A crash before COMMIT leaves the job due."""
     kind = job[2]
+    hydrate(db, cfg, job[0], job[1])
     try:
         path, params = request(job, today)
         require_space(terminal.base, cfg)
@@ -520,6 +527,7 @@ def _pages(tape, day, root, lo, hi):
 def tape_coverage(tape, day, root, symbol):
     capture = tape.execute(
         """SELECT t.interruptions,t.invalid,s.trades,s.archive,
+         (t.sealed=1 AND t.connections=0 AND t.interruptions=0 AND t.last_ns IS NULL) AS unknown,
          (t.active OR EXISTS(SELECT 1 FROM tape_intervals i WHERE i.day=t.day AND i.reason IS NULL)) AS open
          FROM tape_days t
          LEFT JOIN tape_series s ON s.day=t.day AND s.symbol=? WHERE t.day=?""",
@@ -542,6 +550,10 @@ def tape_coverage(tape, day, root, symbol):
 
 
 def record_stream(db, day, root, capture, conflict, released):
+    if capture["unknown"]:
+        # A receipt from a pre-index machine proves a trade, never a gap-free
+        # websocket connection. Keep the interruption count unknown.
+        return
     # Stream-wide invalid messages cannot be attributed to an option root.
     # Keep them separate from per-root rejected rows and source conflicts.
     metadata = (
@@ -573,6 +585,7 @@ def read_live(db, cfg, base, d, root, *, force=False, now=None):
         return 0
     require_space(base, cfg)
     day = str(d)
+    hydrate(db, cfg, day, root)
     symbol = ALIASES.get(root, root)
     lo, hi = cfg.bounds(d, root)
     count_new = 0
@@ -682,7 +695,7 @@ def read_live(db, cfg, base, d, root, *, force=False, now=None):
                     if (
                         cfg.trade_quotes
                         and current
-                        and root in cfg.focus
+                        and (root in cfg.focus or cfg.all_details)
                         and count_new > previous
                     ):
                         # Only a newly seen live identity can reopen a completed

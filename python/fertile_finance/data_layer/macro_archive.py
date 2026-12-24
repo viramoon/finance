@@ -171,6 +171,44 @@ class MacroArchive:
     def verify(self, source: str, *, checkpoint: str | None = None) -> dict:
         return self._open(source).verify(checkpoint)
 
+    def resume(self, source: str) -> dict:
+        """Resume a staged publish, or rebuild a missing index from agreeing slots."""
+        repo = self._open(source)
+        if repo.pending.exists() or repo.retiring.exists():
+            return repo.publish()
+        with repo.lock(reader=True), TemporaryDirectory(dir=repo.root) as temp:
+            head = repo.active()
+            previous = None
+            sequence = 0
+            if head:
+                repo.index(head)
+                previous = head["checkpoint"]
+                sequence = repo.batch(previous, repo.local(previous))["sequence"]
+            while True:
+                repo.authorize()
+                name = repo.slot({"sequence": sequence + 1})
+                copies = [s.exists(name) for s in repo.stores]
+                if not any(copies):
+                    break
+                if not all(copies):
+                    raise ValueError("incomplete macro publication")
+                path = Path(temp) / "batch"
+                repo.stores[0].fetch(name, path, MIB)
+                key = file_digest(path)
+                batch = repo.batch(key, path.read_bytes())
+                if (
+                    repo.stores[1].checksum(name) != key
+                    or batch["sequence"] != sequence + 1
+                    or batch["parent"] != previous
+                ):
+                    raise ValueError("inconsistent macro publication")
+                previous, sequence = key, sequence + 1
+        if previous is None:
+            return {"status": "empty", "rows": 0}
+        if head and previous == head["checkpoint"]:
+            return {"status": "current", "checkpoint": previous}
+        return repo.restore(previous)
+
     def restore(self, source: str, *, checkpoint: str) -> dict:
         return self._open(source).restore(check_digest(checkpoint))
 
