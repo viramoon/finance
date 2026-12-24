@@ -29,6 +29,26 @@ def parser():
     cli = argparse.ArgumentParser(prog="finance-ingest", description=__doc__)
     cli.add_argument("--data-root", type=Path, required=True)
     commands = cli.add_subparsers(dest="command", required=True)
+    auto = commands.add_parser(
+        "automatic", help="refresh official listings, initialize only a missing ledger"
+    )
+    auto.add_argument("--approved", action="store_true", required=True)
+    auto.add_argument("--ib-license", required=True)
+    for name in ("resume", "checkpoint"):
+        cmd = commands.add_parser(
+            name, help="synchronize the approved market coverage index"
+        )
+        cmd.add_argument("--config", type=Path, required=True)
+        cmd.add_argument("--series", required=True)
+        if name == "resume":
+            cmd.add_argument(
+                "--recover-legacy",
+                action="store_true",
+                help="scan pre-index receipts and renew the official cash roster when needed",
+            )
+        if name == "checkpoint":
+            cmd.add_argument("--limit", type=int, default=128)
+            cmd.add_argument("--release", action="store_true")
     for action in ("init", "roster"):
         cmd = commands.add_parser(action)
         cmd.add_argument("--universe", type=Path, help="approved listing CSV")
@@ -170,7 +190,30 @@ def _archive(root: Path, args, stop: Event):
 
 
 def run(args):
-    root = radar_root(args.data_root, create=args.command == "init")
+    root = radar_root(
+        args.data_root, create=args.command in ("init", "automatic", "resume")
+    )
+    if args.command in ("resume", "checkpoint"):
+        from ..data_layer.ingest_continuity import DATASETS, LEDGERS, checkpoint, resume
+        from ..data_layer.ingest_index import Index
+
+        history = History(args.config)
+        report = {}
+        for kind in DATASETS[history.series[args.series].source]:
+            index = Index(history, args.series, kind)
+            if args.command == "resume":
+                report[kind] = resume(root, index)
+            elif (root / LEDGERS[kind][0]).exists():
+                report[kind] = checkpoint(root, index, args.limit, release=args.release)
+        if args.command == "resume" and args.recover_legacy:
+            from ..data_layer.ingest_legacy import recover_legacy
+
+            recover_legacy(root, history, history.series[args.series], report)
+        return report
+    if args.command == "automatic":
+        from ..data_layer.ingest_auto import maintain
+
+        return maintain(root, args.ib_license)
     if args.command in ("init", "roster"):
         rows, digest, stats = roster(args.universe, args.listed, args.other_listed)
         if args.command == "init":

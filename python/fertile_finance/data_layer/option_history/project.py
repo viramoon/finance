@@ -6,6 +6,7 @@ from decimal import Decimal as D
 import json
 from time import time_ns
 
+from ..ingest_continuity import hydrate
 from .analysis import amounts, merge_audit
 from .exposure import exposure, flip
 from .rows import dump
@@ -38,6 +39,8 @@ def materialize(db, cfg, day, root):
     writable(db, cfg)
     d = date.fromisoformat(day)
     previous = str(prior(d))
+    hydrate(db, cfg, day, root)
+    hydrate(db, cfg, previous, root)
     mult = cfg.multiplier(root)
     evidence = db.execute(
         "SELECT * FROM source_days LEFT JOIN stream_status USING(day,root) WHERE day=? AND root=?",

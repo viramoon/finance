@@ -173,6 +173,9 @@ def roster(manual: Path | None, listed: Path | None, other: Path | None):
     output: dict[str, Listing] = {}
 
     def add(item):
+        if not manual and output.get(item.symbol) == item:
+            stats["duplicates"] = stats.get("duplicates", 0) + 1
+            return
         if item.symbol in output or len(output) >= 50000:
             raise ValueError("duplicate or oversized reference roster")
         output[item.symbol] = item

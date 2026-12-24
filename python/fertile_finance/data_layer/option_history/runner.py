@@ -12,6 +12,7 @@ from ..ingest_minutes import NY
 from .analysis import merge_audit
 from .collect import SECOND, attempt, next_job, plan, read_live
 from .project import publish
+from .restore import reconcile
 from .terminal import Terminal
 from .store import (
     check_managed_grants,
@@ -106,10 +107,48 @@ def schedule(db, cfg, today, now):
     if start > today:
         raise ValueError("clock reversed")
     through = recent[-1].day
+    if cfg.history_start:
+        start = max(start, date.fromisoformat(cfg.history_start))
+        if start > through:
+            return []
     plan(db, cfg, min(start, through), through, now)
     with db:
         db.execute("INSERT OR REPLACE INTO schedules VALUES(?,?)", (key, str(through)))
-    return [x.day for x in recent]
+    return [
+        x.day
+        for x in recent
+        if not cfg.history_start or str(x.day) >= cfg.history_start
+    ]
+
+
+def backfill(db, cfg, today, now):
+    """Extend the same work queue backwards. Never enqueue decades in one pass."""
+    if not cfg.history_start:
+        return 0
+    key = "before:" + sha256(cfg.scope()).hexdigest()
+    old = db.execute(
+        "SELECT through_day FROM schedules WHERE identity=?", (key,)
+    ).fetchone()
+    floor = date.fromisoformat(cfg.history_start)
+    end = date.fromisoformat(old[0]) if old else today
+    if end < floor:
+        return 0
+    if db.execute(
+        """SELECT 1 FROM work INDEXED BY due WHERE state IN ('waiting','retry')
+                         AND next_ns<=? AND day<? LIMIT 1 OFFSET 50000""",
+        (now, str(today)),
+    ).fetchone():
+        return 0
+    days = sessions(max(floor, end - timedelta(days=14)), end, allow_empty=True)
+    through = days[-1].day if days else floor
+    count = plan(db, cfg, through, through, now) if days else 0
+    # In a crash before this update, INSERT OR IGNORE will revisit the same day.
+    with db:
+        db.execute(
+            "INSERT OR REPLACE INTO schedules VALUES(?,?)",
+            (key, str(through - timedelta(days=1))),
+        )
+    return count
 
 
 def drain(db, cfg, base, stop, *, limit, follow, emit):
@@ -118,7 +157,7 @@ def drain(db, cfg, base, stop, *, limit, follow, emit):
     failures = Counter()
     last_plan = None
     active = []
-    last_publish = last_live = retry_after = next_heartbeat = 0
+    last_publish = last_live = retry_after = next_heartbeat = next_backfill = 0
     updates = 0
     while not stop.is_set():
         now = time_ns()
@@ -135,6 +174,9 @@ def drain(db, cfg, base, stop, *, limit, follow, emit):
                 active = schedule(db, cfg, today, now)
                 last_plan = today
                 last_live = 0
+            if follow and cfg.history_start and monotonic_ns() >= next_backfill:
+                backfill(db, cfg, today, now)
+                next_backfill = monotonic_ns() + 60 * SECOND
             if follow and monotonic_ns() >= last_live:
                 for d in active:
                     for root in cfg.focus:
@@ -159,11 +201,13 @@ def drain(db, cfg, base, stop, *, limit, follow, emit):
                     break
                 continue
             if (
-                job[1] in cfg.focus
+                (job[1] in cfg.focus or cfg.all_details)
                 and job[2] in ("strict", "inclusive", "ordered")
                 and (job[3] == cfg.start_minute * 60000 or job[2] == "ordered")
             ):
-                updates += read_live(db, cfg, base, date.fromisoformat(job[0]), job[1])
+                updates += reconcile(
+                    db, cfg, base, date.fromisoformat(job[0]), job[1], stop
+                )
             try:
                 outcome = attempt(db, cfg, terminal, job, today)
             except InterruptedError:

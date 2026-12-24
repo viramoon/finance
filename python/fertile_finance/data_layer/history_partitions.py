@@ -9,7 +9,7 @@ from io import FileIO
 import json
 from pathlib import Path
 import re
-from typing import BinaryIO, Iterator
+from typing import BinaryIO, Generator
 from zoneinfo import ZoneInfo
 
 import exchange_calendars
@@ -23,6 +23,7 @@ from ..core.market_protocol import AssetKind, BarClosed, DecimalText, Event, U64
 MINUTE = 60_000_000_000
 MAX_FRAME = 1_048_576
 HOT_SESSIONS = {
+    "ingest.rows": 7,
     "bars.1m": 30,
     "bars.1d": None,
     "option.trade_quote": 7,
@@ -322,7 +323,21 @@ def pack(
         while raw := stream.readline(MAX_FRAME + 1):
             if len(raw) > MAX_FRAME or not raw.endswith(b"\n"):
                 raise ValueError("invalid history frame boundary")
-            if series.channel.startswith("bars."):
+            if series.channel == "ingest.rows":
+                # These are evidence rows, never a synthetic F1 price or an
+                # option trade. Their own timestamps remain in the payload.
+                row = document(raw)
+                if (
+                    set(row) != {"table", "day", "symbol", "values", "captured_ns"}
+                    or row["day"] != str(session.day)
+                    or not isinstance(row["table"], str)
+                    or not isinstance(row["values"], list)
+                    or not part.instrument.startswith(row["symbol"] + ".R")
+                ):
+                    raise ValueError("wrong study partition")
+                timestamp = session.closes
+                available = unix_nanos(int(row["captured_ns"]))
+            elif series.channel.startswith("bars."):
                 event = Event.from_json(raw)
                 event.validate_successor(previous)
                 if (
@@ -367,7 +382,7 @@ def pack(
     return count, latest
 
 
-def frames(path: Path, count: int) -> Iterator[bytes]:
+def frames(path: Path, count: int) -> Generator[bytes, None, None]:
     with pq.ParquetFile(path) as file:
         if file.schema_arrow != SCHEMA or file.metadata.num_rows != count:
             raise ValueError("unexpected history partition schema or row count")

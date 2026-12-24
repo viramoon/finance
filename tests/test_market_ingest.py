@@ -131,6 +131,117 @@ class MarketIngestTests(unittest.TestCase):
             env={"FINANCE_PYTHON": sys.executable, "PATH": os.defpath},
         )
 
+    def test_legacy_drive_recovers_only_verified_licensed_partitions(self):
+        from fertile_finance.data_layer.ingest_legacy import recover_legacy
+        from fertile_finance.data_layer.ingest_archive import read_sessions
+
+        self.tape()
+        self.assertEqual(publish(self.base, self.history, "options")["rows"], 2)
+        self.assertEqual(
+            publish(self.base, self.history, "prints", release=True)["rows"], 3
+        )
+        self.init()
+        self.settings["series"]["broker"]["basis"] = "split_adjusted"
+        self.config.write_text(json.dumps(self.settings))
+        history = History(self.config)
+        day = date(2025, 12, 1)
+        bars = {
+            str(i): dict(open="1.1", high="1.9", low="1", close="1.7", volume="200")
+            for i in range(571, 961)
+        }
+        with ledger(self.base, MINUTES, write=True) as db, db:
+            db.execute(
+                """INSERT INTO jobs(day,symbol,venue,asset,source,expected,actual,state,bars,updated_ns)
+                  VALUES(?,'TEST.B','NYSE','stock','ibkr',390,390,'complete',?,?)""",
+                (str(day), json.dumps(bars).encode(), time_ns()),
+            )
+        self.assertEqual(
+            publish(self.base, history, "broker", release=True)["rows"], 390
+        )
+        folder = self.root / "replacement"
+        folder.mkdir()
+        new = radar_root(folder, create=True)
+        report = {"tape": "empty", "snapshots": "empty"}
+        recover_legacy(new, history, history.series["prints"], report)
+        self.assertEqual(report, {"tape": "legacy", "snapshots": "empty"})
+        self.assertFalse((new / MINUTES).exists())
+        with ledger(new, OPTIONS) as db:
+            self.assertEqual(
+                tuple(
+                    db.execute(
+                        "SELECT trades,unpaired,corrections,minute_archive IS NOT NULL FROM tape_series"
+                    ).fetchone()
+                ),
+                (3, 1, 1, 1),
+            )
+            self.assertEqual(db.execute("SELECT count(*) FROM prints").fetchone()[0], 0)
+
+        from fertile_finance.data_layer.option_history.restore import reconcile
+        from fertile_finance.data_layer.option_history.store import Settings, research
+
+        cfg = Settings(
+            "thetadata-approved",
+            ("SYN",),
+            archive_config=str(self.config),
+            min_free_mb=128,
+            extra_minutes={"SYN": 15},
+        )
+        with research(new, cfg, write=True) as study:
+            self.assertGreater(reconcile(study, cfg, new, DAY, "SYN", Event()), 0)
+            self.assertEqual(
+                study.execute("SELECT count(*) FROM source_days").fetchone()[0], 0
+            )
+            self.assertEqual(reconcile(study, cfg, new, DAY, "SYN", Event()), 0)
+
+        def restore_directory(base, license_id):
+            return initialize(
+                base,
+                self.members,
+                self.digest,
+                date(2007, 1, 1),
+                license_id,
+                files=[],
+                seed_license=None,
+                price_format=None,
+                no_seed=True,
+            )
+
+        report = {"minutes": "empty"}
+        with patch(
+            "fertile_finance.data_layer.ingest_legacy.maintain", restore_directory
+        ):
+            recover_legacy(new, history, history.series["broker"], report)
+        self.assertEqual(report["minutes"], "legacy")
+        with ledger(new, MINUTES) as db:
+            self.assertEqual(
+                db.execute(
+                    "SELECT count(*) FROM jobs WHERE bars IS NULL AND archive IS NOT NULL"
+                ).fetchone()[0],
+                1,
+            )
+        history.trim(all_cold=True)
+        pages = list(
+            read_sessions(
+                new, history, "TEST.B.NYSE", day, day, seed="seed", broker="broker"
+            )
+        )
+        self.assertEqual(len(pages[0][1]), 390)
+        self.assertEqual(json.loads(pages[0][1][0])["payload"]["low"], "1")
+        (self.b / next(self.a.rglob("*.parquet")).relative_to(self.a)).write_bytes(
+            b"corrupt"
+        )
+        again = self.root / "spare"
+        again.mkdir(mode=0o700)
+        with self.assertRaises(ValueError):
+            for alias, kind in (("prints", "tape"), ("broker", "minutes")):
+                with patch(
+                    "fertile_finance.data_layer.ingest_legacy.maintain",
+                    restore_directory,
+                ):
+                    recover_legacy(
+                        again, history, history.series[alias], {kind: "empty"}
+                    )
+
     def test_mapped_ohlcv_handoff_is_atomic_one_off_and_recoverable(self):
         self.file.write_text(HEADER + "".join(self.lines * 2))
         with self.assertRaises(sqlite3.IntegrityError):

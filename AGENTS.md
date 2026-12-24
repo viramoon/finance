@@ -36,3 +36,5 @@ issue #1 只写中文文档和仓库组织结构，允许最小文档检查 CI�
 - IBKR 默认 `IB_ACCOUNT_MODE=paper`。受管 Gateway 的 `live` 仅用于只读访问，必须配置单账户 `IB_ALLOWED_ACCOUNT`，并由 fertile 校验 Gateway 的 `ReadOnlyApi=yes`。仅 [独立执行通道](docs/target-execution.md#独立-live-执行) 可使用专门的 Live 委托网关，要求显式临时授权，禁止自动启用或复用采集连接。账户号、凭据和原始报文不得入仓，操作输出须脱敏。
 - 测试不得依赖真实账户环境变量、实盘账户或真实下单；使用隔离配置和可控替身，当前联调仅限另行授权的 paper 环境。
 - 先阅读 [Nautilus 边界](docs/nautilus.md)、[连接职责](docs/connectivity.md) 及 [依赖 ADR](docs/adr/ADR-0002-nautilus-dependency.md)。本 issue 不新增任何交易实现或自研核心 crate。
+
+- 改动[自动采集和恢复](docs/integrations/market-ingest.md)时，用 `cargo test --workspace --locked` 和 `PYTHONPATH=python python -B -m unittest discover -s tests -p "test_*ingest*.py"` 核对调度与合成归档。测试目录须在源码树外。

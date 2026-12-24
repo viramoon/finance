@@ -78,6 +78,34 @@ def _split(archive, args):
 
 def _run(args):
     history = History(args.config)
+    if args.command == "study":
+        from ..data_layer.ingest_continuity import read
+        from ..data_layer.ingest_index import Index
+        from ..data_layer.history_partitions import canonical
+        from ..core.atomic_file import create_new
+        from time import time_ns
+
+        index = Index(history, args.series, args.kind)
+        if not index.find(args.day, args.instrument) or args.refresh:
+            index.sync()
+        if not 0 <= args.hold_seconds <= 604800:
+            raise ValueError("invalid prefetch duration")
+        path = external(args.output)
+        info = path.parent.lstat()
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("choose a private output directory")
+        count = 0
+        with create_new(path) as output:
+            for row in read(
+                index,
+                args.day,
+                args.instrument,
+                hold=time_ns() + args.hold_seconds * 10**9,
+            ):
+                if not args.table or row["table"] in args.table:
+                    output.write(canonical(row) + b"\n")
+                    count += 1
+        return {"rows": count}
     if args.command == "status":
         return history.status()
     if args.command == "trim":
@@ -115,6 +143,19 @@ def main() -> int:
         "--config", required=True, type=Path, help="private history configuration"
     )
     commands = parser.add_subparsers(dest="command", required=True)
+    cmd = commands.add_parser(
+        "study", help="read one licensed root and date, pinning missing data on demand"
+    )
+    cmd.add_argument(
+        "--kind", choices=("minutes", "study", "tape", "snapshots"), required=True
+    )
+    cmd.add_argument("--series", required=True)
+    cmd.add_argument("--instrument", required=True)
+    cmd.add_argument("--day", type=date.fromisoformat, required=True)
+    cmd.add_argument("--table", action="append")
+    cmd.add_argument("--hold-seconds", type=int, default=3600)
+    cmd.add_argument("--refresh", action="store_true")
+    cmd.add_argument("--output", type=Path, required=True)
     commands.add_parser("status")
     trim = commands.add_parser(
         "trim", help="respect pins, hot windows, readers and both replicas"

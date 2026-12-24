@@ -1,11 +1,15 @@
 """Rehydrate licensed native evidence through the existing verified archive."""
 
 import json
+from pathlib import Path
 
+from ..history_archive import History
+
+from ..ingest_continuity import hydrate
 from ..history_partitions import frames
 from ..ingest_minutes import OPTIONS, ledger
 from .analysis import dirty, rebuild
-from .collect import insert_sql, record_stream, tape_coverage
+from .collect import insert_sql, read_live, record_stream, tape_coverage
 from .rows import EmptyTrade, count, dump, live
 from .store import ALIASES, MS, midnight, require_space, verify_tape
 
@@ -53,6 +57,7 @@ def restore(db, cfg, base, archive, alias, d, root, stop):
         raise ValueError("requires licensed native trade archive")
     symbol = ALIASES.get(root, root)
     day = str(d)
+    hydrate(db, cfg, day, root)
     (part,) = archive.window(alias, symbol, d, d)
     lo, hi = cfg.bounds(d, root)
     marker = None
@@ -133,3 +138,29 @@ def restore(db, cfg, base, archive, alias, d, root, stop):
         )
         dirty(db, day, root)
     return inserted
+
+
+def reconcile(db, cfg, base, d, root, stop):
+    """Follow local revisions first. Reconcile released prints under their own grant."""
+    if (
+        cfg.archive_config
+        and (base / OPTIONS).exists()
+        and not db.execute(
+            "SELECT 1 FROM restored WHERE day=? AND root=?", (str(d), root)
+        ).fetchone()
+    ):
+        with ledger(base, OPTIONS) as tape:
+            verify_tape(tape, cfg)
+            _, _, released = tape_coverage(tape, str(d), root, ALIASES.get(root, root))
+        if released:
+            archive = History(Path(cfg.archive_config))
+            aliases = [
+                name
+                for name, series in archive.series.items()
+                if series.channel == "option.trade_quote"
+                and series.license == cfg.license
+                and series.source == "thetadata"
+            ]
+            if len(aliases) == 1:
+                return restore(db, cfg, base, archive, aliases[0], d, root, stop)
+    return read_live(db, cfg, base, d, root)
