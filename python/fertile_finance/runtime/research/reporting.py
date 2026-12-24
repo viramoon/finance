@@ -99,17 +99,12 @@ def verifying(ex: Exchange, m: Release, monitor: Monitor):
             db.execute("BEGIN IMMEDIATE")
             if not account.fits(m, "cpu", monitor.policy, verification=True):
                 raise Deferred("Local verification budget exhausted")
-            row = db.execute(
-                "INSERT INTO checks(request,started,outcome) VALUES(?,?,?)",
-                (m.request.key, int(time.time()), "pending"),
-            ).lastrowid
+            seconds = min(monitor.policy.attempt_seconds, m.plan.attempt_seconds)
+            row = account.start_check(m.request.key, seconds)
         start = time.monotonic()
         outcome = "interrupted"
         try:
-            yield (
-                account,
-                start + min(monitor.policy.attempt_seconds, m.plan.attempt_seconds),
-            )
+            yield account, start + seconds
             outcome = "verified"
         finally:
             with db:
@@ -418,7 +413,8 @@ def weekly(
                 (start, end),
             ).fetchall()
             cpu, gpu, unknown, duplicates = conn.execute(
-                """SELECT SUM(cpu_ms), SUM(gpu_wall_ms), count(*)-count(cpu_ms),
+                """SELECT SUM(cpu_ms), SUM(gpu_wall_ms),
+                    count(*) FILTER (WHERE cpu_ms IS NULL OR (device='gpu' AND gpu_wall_ms IS NULL)),
                     count(*)-count(DISTINCT experiment)
                     FROM charges WHERE started>=? AND started<?""",
                 (start, end),
