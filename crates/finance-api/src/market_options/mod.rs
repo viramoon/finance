@@ -77,12 +77,8 @@ impl<T> Licensed<T> {
 
 const OPRA: &str = "opra";
 
-pub(crate) fn routes(sources: MarketReadSources) -> Router<AppState> {
+pub(crate) fn radar_routes() -> Router<AppState> {
     Router::new()
-        .route(
-            "/api/v1/market/binance/status",
-            get(crate::binance_read::binance_status),
-        )
         .route("/api/v1/market/radar", get(crate::radar::market_radar))
         .route(
             "/api/v1/market/radar/coverage",
@@ -108,6 +104,15 @@ pub(crate) fn routes(sources: MarketReadSources) -> Router<AppState> {
             "/api/v1/market/radar/interest",
             get(crate::radar::interest::radar_interest),
         )
+}
+
+pub(crate) fn routes(sources: MarketReadSources) -> Router<AppState> {
+    Router::new()
+        .route(
+            "/api/v1/market/binance/status",
+            get(crate::binance_read::binance_status),
+        )
+        .merge(radar_routes())
         .route("/api/v1/market/book", get(book))
         .route("/api/v1/market/subscriptions", get(subscriptions))
         .route("/api/v1/market/subscriptions/coverage", get(coverage))

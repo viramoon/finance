@@ -104,10 +104,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .await;
     }
     let check_radar = args == ["check-market-radar"];
+    let socket = match args.as_slice() {
+        [cmd, path] if cmd == "serve-radar" => Some(Path::new(path)),
+        _ => None,
+    };
     let evidence = matches!(args.as_slice(), [cmd, _, _] if cmd == "radar-evidence");
-    if !args.is_empty() && !check_radar && !evidence {
+    if !args.is_empty() && !check_radar && !evidence && socket.is_none() {
         return Err(
-            "usage: finance-api [research preview|register|list|control RESEARCH_ROOT|check-market-radar|radar-evidence FROM THROUGH|export-openapi|export-read-stream DIRECTORY|serve-isolated DATA_ROOT RESEARCH_ROOT PORT]"
+            "usage: finance-api [research preview|register|list|control RESEARCH_ROOT|check-market-radar|serve-radar SOCKET|radar-evidence FROM THROUGH|export-openapi|export-read-stream DIRECTORY|serve-isolated DATA_ROOT RESEARCH_ROOT PORT]"
                 .into(),
         );
     }
@@ -156,6 +160,28 @@ async fn main() -> Result<(), Box<dyn Error>> {
         return finance_api::radar::Owner::check(cfg, &settings.paths.data_root, || {
             finance_ib::IbConfig::from_environment(&dir, profile)
         });
+    }
+    if let Some(socket) = socket {
+        if settings.api.subscription_owner.is_some()
+            || env.get("FERTILE_MARKET_SOURCE").map(String::as_str) != Some("ib")
+            || settings.paths.data_root.ends_with("replay")
+        {
+            return Err("private radar requires a dedicated non-replay root and owner".into());
+        }
+        let cfg = settings.api.market_radar.ok_or("missing radar grant")?;
+        let mut sources = MarketReadSources::default();
+        let owner = finance_api::radar::Owner::attach(
+            &mut sources,
+            Some(cfg),
+            settings.paths.data_root.clone(),
+            || finance_ib::IbConfig::from_environment(&dir, profile),
+        )?
+        .ok_or("missing radar owner")?;
+        let state = AppState {
+            data_root: settings.paths.data_root,
+            research_root: settings.paths.research_root,
+        };
+        return serve_radar(socket, finance_api::radar_router(state, sources), owner).await;
     }
     let binance_config = std::env::var_os("FINANCE_BINANCE_CONFIG")
         .map(PathBuf::from)
@@ -236,6 +262,42 @@ async fn serve(
     if let Some(owner) = owner {
         owner.await?;
     }
+    result?;
+    Ok(())
+}
+
+/// A supervised live feed can reconnect without replacing a running simulation
+/// or moving its job database. The host owns the socket directory and cleanup.
+async fn serve_radar(
+    socket: &Path,
+    router: axum::Router,
+    owner: finance_api::radar::Owner,
+) -> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::MetadataExt;
+    let parent = socket.parent().ok_or("missing private socket directory")?;
+    let info = parent.symlink_metadata()?;
+    if !socket.is_absolute()
+        || !info.is_dir()
+        || parent.canonicalize()? != parent
+        || info.uid() != rustix::process::geteuid().as_raw()
+        || info.mode() & 0o077 != 0
+    {
+        return Err("expected a private socket directory".into());
+    }
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let listener = tokio::net::UnixListener::bind(socket)?;
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let radar = tokio::spawn(owner.run(shutdown));
+    let result = axum::serve(listener, router)
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {},
+                _ = terminate.recv() => {},
+            }
+        })
+        .await;
+    stop.send_replace(true);
+    radar.await?;
     result?;
     Ok(())
 }
