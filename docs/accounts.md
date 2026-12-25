@@ -71,6 +71,14 @@ IBKR 可设置 `options.flex_xml` 为私有 Activity Flex XML 文件路径。使
 
 总览和明细都返回同一个本地随机标识 `view_id`。更换账本、账户配置或出现身份冲突时，客户端必须停止展示旧标识的明细。这个标识不能用于认证，也不含券商编号或凭据。受管采集器读取配置前后核对同一文件描述符的版本，防止预检后的文件替换。离线预检还检查现有账本及伴随文件权限和 SQLite 文件头，完整性核验仍需使用独立备份和恢复演练。
 
+## 实体至虚拟子账户内部账本
+
+[domain/subaccount_ledger.py](../python/fertile_finance/domain/subaccount_ledger.py) 在单个实体账户（中性别名 `account_id`、`environment` 限 `simulate | paper | live`、`currency`、`verified_capital`、默认 `execution_enabled = False`）内部维护 `0..N` 个虚拟子账户（稳定 `sub_account_id`、`strategy_version_ref`、`risk_profile_ref`、`allocated_capital`、`available_cash`、`reserved_cash`、与 [domain/accounting.py](../python/fertile_finance/domain/accounting.py) 对齐的 FIFO 批次持仓与成本、`realized_pnl`、`unrealized_pnl`、`fees_paid`、默认 `execution_enabled = False`）、显式未分配缓冲池 `unallocated_cash` 以及隔离桶 `external_unassigned`。全部金额、比例、价格、数量、预留现金、手续费与损益均使用精确 `Decimal` 或 `int`，传入 `float` 直接拒绝。
+
+- 未配置虚拟子账户时处于整户默认组合模式（`whole_account`），`unallocated_cash` 等于 `verified_capital`。切分虚拟子账户支持固定十进制金额分配（如实体 `100000` 切分为 `60000` 与 `30000`，保留 `10000` 未分配）以及向下取整的精确十进制比例分配（分币尾差留在 `unallocated_cash`）。
+- 严格拒绝 `sum(sub.allocated_capital) > entity.verified_capital` 的超额分配，也拒绝将任一子账户的分配额缩减至其当前 `reserved_cash + 持仓占用成本` 以下或超过其当前 `available_cash`。
+- 外部券商手工成交与未归因资金调整单独记入 `external_unassigned`，不混入任何策略虚拟子账户。账本始终保持逐分守恒恒等式 `sum(sub.available_cash + sub.reserved_cash + sub.cost_basis) + unallocated_cash + external_unassigned.cash + external_unassigned.cost_basis == entity_cash + entity_cost_basis`。与券商回报对账时逐项核对总现金、总成本与汇总持仓，显式返回现金差额、成本差额、持仓差额与 `external_unassigned` 活动标记，不静默吞并或掩盖差异。
+
 ## 离线验证
 
-在锁定的 SDK 环境运行 `PYTHONPATH=python python -B -m unittest discover -s tests -p 'test_accounts*.py' -v`，另运行 `cargo test --locked -p finance-api --lib accounts::`。使用 `sh scripts/export-account-review-sources.sh` 可导出合成测试和 SDK 特殊值对应的当前源码。
+在锁定的 SDK 环境运行 `PYTHONPATH=python python -B -m unittest discover -s tests -p 'test_accounts*.py' -v` 与 `PYTHONPATH=python python3 -B -m unittest discover -s tests -p 'test_subaccount_ledger_and_risk.py' -v`，另运行 `cargo test --locked -p finance-api --lib accounts::`。使用 `sh scripts/export-account-review-sources.sh` 可导出合成测试和 SDK 特殊值对应的当前源码。

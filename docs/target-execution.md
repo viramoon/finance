@@ -206,3 +206,12 @@ IBKR 的 [Paper 说明](https://www.interactivebrokers.com/campus/glossary-terms
 - 在专用环境用 `scripts/finance-execute-live --policy "$POLICY" --minute-plan "$PLAN" --check` 做离线检查。把 `--check` 改成 `--probe` 会连接两套会话，只读核查，不能证明下单权限。两者都不会发单。
 - 只有独立的 `--follow` 消费主机管理员授权。父进程在私有管道发送一条新鲜的账户、计划和限额摘要确认，保持写端打开。授权最长 8 小时，检查墙钟和单调时钟。授权前的目标不执行。读端检测到关闭、额外输入、过期或会话错误时停止，持久化预留后在发送前再次检查。管道管理同一服务用户下的进程生命周期，服务用户及本机私有目录必须可信。
 - 单账户账本为 `finance-state/decisions/live-<摘要>.sqlite3`。保留账本、决策与原始批准文件。未决、失联或意外重启时停止并在券商端核对。经人工确认后可使用同一环境的 `scripts/finance-execute-live --policy "$POLICY" --reconcile-only` 对账，禁止自动重发。撤销授权不能收回已送达订单，也不负责撤单或平仓。回退先停止写入并复核券商记录，再回到只读运行。
+
+## 虚拟子账户双层下单前风控与三级停发新单围栏
+
+在单实体账户划分多虚拟子账户的场景下，领域账本 [domain/subaccount_ledger.py](../python/fertile_finance/domain/subaccount_ledger.py) 与持久化风控引擎 [runtime/subaccount_risk.py](../python/fertile_finance/runtime/subaccount_risk.py) 在委托发往场所适配器前提供精确十进制的双层拦截与隔离能力（多子账户同标的净额协调器与 HTTP 管理面由后续阶段独立承接，当前 `finance-api` 仍无 HTTP 下单接口）：
+
+- **研究权重至精确整股目标转换守卫**：研究模型输出的浮点、张量或文本权重必须先经 `convert_research_weights_to_targets` 校验有限性（拒绝 `NaN`、`Inf`）、单标的上下界、总敞口/净敞口权重上限与最小交易手数（`lot_size`），按保守向零取整转换为精确 `Decimal` 权重与 `int` 整股目标意图；进入账本与风控引擎后，所有金额、价格、数量、预留与阈值一律拒绝 `float`。
+- **版本化父子双层风控档案与严格支配规则**：实体（父）与虚拟子账户（子）分别绑定带规范 JSON SHA-256 `digest` 的不可变 `RiskProfile`（支持上线前无副作用预览、绑定与版本切换），包含 `max_order_notional`、`max_symbol_notional` / `max_symbol_weight`、`max_gross_exposure`、`max_daily_buy_notional`、`max_daily_orders`、`max_daily_loss`、`max_drawdown_bps`、`max_quote_age_ns`、`max_signal_age_ns` 及 `emergency_disabled`。其中 `max_drawdown_bps` 基于实体与子账户各自的**实际已实现损益加实时盯市（MTM）权益峰值**计算，不以模型 K 线收盘曲线代替。绑定或调整子风控档案时，任何放宽父实体上限或超过子账户 `allocated_capital` 的阈值一律按 `parent_child_dominance_violation` 拒绝。
+- **SQLite 原子并发预检、预留与审计**：本机 SQLite（`WAL` + `synchronous=FULL`、`BEGIN IMMEDIATE`）持久化实体与子账户分配、绑定关系（默认 `execution_enabled = False`，进程重启或网关重连绝不自动开启执行，Live 仍需显式短期内存授权）、发送前落盘的在途订单预留 `tracking_id` 以及不可变 `risk_audit_log`（完整记录输入快照、父子规则 `version + digest`、`allowed/blocked` 与机器可读原因码）。并发信号在子层与父层同时汇总“当前持仓 + 未结挂单 + 在途预留 + 本笔候选单”做原子校验，防止多子账户并发委托之和击穿父实体总上限。
+- **持久化三级 `stop_new_orders` 围栏与故障作用域隔离**：支持 `sub_account`、`entity`、`global` 三级“停发新单”围栏，落盘记录 `operator`、`reason` 与 `triggered_at_ns`。触发后立即阻断对应作用域的新委托预留，不静默撤单或强平既有仓位，并显式返回当前未结挂单与剩余持仓快照供人工核查。当某一作用域缺少授权、报价/持仓估值陈旧、出现对账不一致或存在未确认的 `external_unassigned` 外部手工成交时，仅冻结该受影响作用域（如 Live 未授权时委托数为 `0`），其余合规账户与 Paper/模拟通道继续独立运行。离线合成验收运行 `PYTHONPATH=python python3 -B -m unittest discover -s tests -p "test_subaccount_ledger_and_risk.py" -v`。
