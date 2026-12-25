@@ -8,9 +8,9 @@
 
 fertile 的主项目与 submodule，基于 NautilusTrader 的交易与数据系统。负责策略、做市商数据 adapter、配置、trader / collector / projector / backtest / api 入口、运维和研究；以源码 submodule 引入上游，不自研交易核心。
 
-本仓库按 [issue #1 方案 v2](https://github.com/viramoon/finance/issues/1#issuecomment-6834604073) 初始化。当前提供 [Nautilus 源码构建](docs/build.md)、上游离线回测批任务、[配置策略回测](docs/backtest-jobs.md#配置策略作业)、[行情与回测 HTTP API](docs/api.md) 及 [只读实时决策](docs/decision-process.md)。可选用独立的[内部模拟与 IBKR Paper 执行入口](docs/target-execution.md)。开发从 [AGENTS.md](AGENTS.md) 开始。
+本仓库按 [issue #1 方案 v2](https://github.com/viramoon/finance/issues/1#issuecomment-6834604073) 初始化。当前提供 [Nautilus 源码构建](docs/build.md)、实时与长期采集（`finance-collector`、`finance-binance`、`finance-hyperliquid`、`finance-market-wal`、`finance-ingest`、`finance-options`、`finance-macro`）、`finance-projector`、上游离线回测批任务、[配置策略回测](docs/backtest-jobs.md#配置策略作业)、[只读实时决策](docs/decision-process.md) 及 [行情与回测 HTTP API](docs/api.md)（无下单接口）。可选用默认关闭的独立执行入口（`scripts/finance-execute` 本地模拟与专用 `4003` Paper、`scripts/finance-execute-live` 需显式临时授权的 `4004` Live，均使用本机 SQLite 决策与执行恢复账本），详见 [目标仓位执行](docs/target-execution.md)。开发从 [AGENTS.md](AGENTS.md) 开始。
 
-`finance-ib` 提供 IBKR 只读的美股及 OPRA 顶档订阅接口，以及需显式启用的私有权限探针。`IB_ACCOUNT_MODE` 默认 `paper`，`live` 必须配置单账户 `IB_ALLOWED_ACCOUNT`，并使用启用 `ReadOnlyApi=yes` 的 Gateway。真实账户各产品权限仍待验收。[IBKR 接入](docs/integrations/ib.md)
+`finance-ib` 提供 IBKR 只读的美股及 OPRA 顶档订阅接口，以及需显式启用的私有权限探针。受管行情与账户采集 Gateway 默认 `IB_ACCOUNT_MODE=paper`（`127.0.0.1:4002`），受管 `live`（`127.0.0.1:4001`）仅用于只读访问，必须配置单账户 `IB_ALLOWED_ACCOUNT` 并启用 `ReadOnlyApi=yes`；委托执行严禁复用采集连接，仅走默认关闭的独立执行通道（`4003` Paper / `4004` Live）。真实账户各产品权限仍待验收。[IBKR 接入](docs/integrations/ib.md)
 
 `finance_collector::line_budget` 为美股 L1 和 OPRA 提供进程内订阅调度、分批期权链轮询、共享读者和覆盖查询。使用方显式启动调度器，默认分配 9 个股票行、16 个热点期权行、45 个轮换行并预留 30 行。[IBKR 行情线预算](docs/integrations/ib-line-budget.md)
 
@@ -60,17 +60,21 @@ finance 提供 `GET /api/v1/backtests?visibility=legacy`，供 web 匿名回测�
 finance/
 ├── README.md / AGENTS.md / RUNBOOK.md / service.yaml
 ├── .agents/skills/          本仓库专属 skill 约定
-├── strategies/             策略配置、示例和研究
-├── adapters/mm_api/        做市商数据 adapter 边界
-├── nodes/                  trader / collector / decision / backtest / api
-├── config/                 base / cloudbox / stable 字段设计
-├── python/                 Python API、notebook 与研究约定
-├── catalog/                Parquet 数据约定，真实数据不进 git
-├── docs/                   架构、依赖、连接、IB、接口与 ADR
-└── .github/                模板与文档检查
+├── crates/                  finance-api / finance-collector / finance-ib / finance-market-protocol
+├── python/fertile_finance/  core / data_layer / domain / runtime 分层实现与顶层兼容入口
+├── scripts/                 构建、校验及 finance-{ingest,options,macro,decision,execute*} CLI
+├── tests/                   源码树外的合成单元测试与回归测试
+├── strategies/              策略配置契约、示例和离线研究
+├── adapters/mm_api/         做市商数据 adapter 边界说明（设计占位）
+├── nodes/                   通用节点职责边界说明（设计占位）
+├── config/                  base / cloudbox / stable 分层配置
+├── catalog/                 Parquet 数据约定，真实数据不进 git
+├── vendor/nautilus_trader/  上游 NautilusTrader 源码 submodule
+├── docs/                    架构、依赖、连接、IB、接口、研究与 ADR
+└── .github/                 模板、数据防护与 CI 工作流
 ```
 
-目录中的 README 说明职责和边界。策略目录提供配置契约、示例和离线研究。vendor 源码与构建入口按 issue #3 实现。
+目录中的 README 说明职责和边界。已运行的进程入口由 `crates/` 与 `scripts/finance-*` 提供；`adapters/mm_api/` 与 `nodes/` 下仅含说明的条目保持设计占位。策略目录提供配置契约、示例和离线研究。
 
 ## 文档索引
 
@@ -92,6 +96,7 @@ finance/
 - [期权流观察与历史核验](docs/option-flow.md)
 - [StrategyBundle v1 配置与编译](docs/strategy-bundle.md)
 - [实时决策进程与共享求值](docs/decision-process.md)
+- [目标仓位模拟、IBKR Paper 与独立 Live 执行](docs/target-execution.md)
 - [离线因子评价与研究登记](docs/factor-research.md)
 - [技术栈决策](docs/adr/ADR-0001-tech-stack.md)
 - [依赖、许可与替换](docs/adr/ADR-0002-nautilus-dependency.md)

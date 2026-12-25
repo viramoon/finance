@@ -27,12 +27,12 @@
 | [frontend](https://github.com/viramoon/frontend) | React + TypeScript + Vite 单页应用；只调用 web |
 | [agent](https://github.com/viramoon/agent) | 独立的开发流程知识库；通用 skill、prompt、工作流、评估和复盘 |
 
-fertile 以 git submodule 引入 finance、web、frontend，agent 单独维护。finance 提供可独立运行的 collector、finance-projector、回测 worker、finance-decision 和 API，trader 入口由后续 issue 实现。web 托管 frontend 的构建产物。进程部署由 fertile 管理。[架构与进程边界](architecture.md)
+fertile 以 git submodule 引入 finance、web、frontend，agent 单独维护。finance 提供可独立运行的实时与长期采集（`finance-collector`、`finance-binance`、`finance-hyperliquid`、`finance-market-wal`、`finance-ingest`、`finance-options`、`finance-macro`）、`finance-projector`、回测 worker（`finance-backtest-worker`）、`finance-decision`、可选只读对账（`finance-accounts`）和 `finance-api`，以及默认关闭的独立执行入口 `finance-execute`（本地模拟与专用 Paper）和 `finance-execute-live`（需显式临时授权的独立 Live 通道）；`nodes/` 下仅含说明的通用 trader 节点仍为设计占位。web 托管 frontend 的构建产物。进程部署由 fertile 管理。[架构与进程边界](architecture.md)
 
 - **发布**由 fertile 统一管理。子仓先通过 PR 合入主线，总仓锁定完整提交、核对契约和集成结果，在发布 PR 内更新 `VERSION` 和脚本生成的 `RELEASES.md`。正式发布另行授权，只给总仓打对应版本的标签。部署和回滚按总仓标签还原各组件。详见 [fertile 发版规则](https://github.com/viramoon/fertile/blob/main/docs/release.md)。
 - **部署**：服务部署以 [fertile deploy/](https://github.com/viramoon/fertile/tree/main/deploy) 为唯一准绳。agent 的 deploy-map.yaml 只管 skill / prompt / 工作流分发，涉及服务只引用 fertile。
 - **契约**：web 通过 HTTP 调用 finance，frontend 只调用 web。finance、web 的 OpenAPI 从代码导出（Rust 侧用 utoipa）。web 固定 `openapi/finance.commit` 并生成客户端，frontend 随后固定 `openapi/web.commit`，fertile 最后同步已合并的 gitlink 和集成快照。WS/SSE 消息 schema 另按版本核对。CI 比对生成物，更新使用相应生成器。[finance 导出流程](api.md#openapi-与契约) · [fertile contracts](https://github.com/viramoon/fertile/tree/main/contracts)
-- **配置**：部署环境使用 `config/base.yaml` + `config/cloudbox.yaml` 或 `config/stable.yaml`，profile 与运行模式是两个独立维度。finance 的运行模式为 Backtest / Sandbox / Live。IBKR 账户模式默认 paper，live 只读且需要单账户白名单。[配置](../config/README.md)
+- **配置**：部署环境使用 `config/base.yaml` + `config/cloudbox.yaml` 或 `config/stable.yaml`，profile 与运行模式是两个独立维度。finance 的运行模式为 Backtest / Sandbox / Live。IBKR 受管行情与账户采集 Gateway 默认 `paper`（`4002`），受管 `live`（`4001`）始终保持只读（`ReadOnlyApi=yes` 且须配置单账户白名单 `IB_ALLOWED_ACCOUNT`）；委托仅走默认关闭的独立执行通道（`4003` Paper `finance-execute` 与需本机管理员显式临时授权的 `4004` Live `finance-execute-live`），绝不复用行情采集连接。[配置](../config/README.md) · [目标仓位执行](target-execution.md)
 - **路径与恢复**：按只有 `/home/box` 持久处理。所有运行时路径从配置读取，默认根目录位于 `/home/box` 下，不硬编码 `/srv`、`/etc`。系统级改动纳入可重复执行的初始化设计。环境约束见 [fertile ADR-001](https://github.com/viramoon/fertile/blob/main/docs/adr/ADR-001-cloud-box-network-constraints.md)。
 - **健康**：finance、web 提供 `/healthz`，区分 `live`（进程存活）与 `ready`（关键依赖可用且数据新鲜）。web/frontend 故障不影响 finance 交易核心，finance 不依赖 Cloudflare Tunnel。
 
@@ -59,7 +59,7 @@ fertile 以 git submodule 引入 finance、web、frontend，agent 单独维护�
 - [期权流观察与历史核验](option-flow.md)
 - [StrategyBundle v1 配置与编译](strategy-bundle.md)
 - [实时决策进程与共享求值](decision-process.md)
-- [目标仓位模拟与 IBKR Paper 执行](target-execution.md)
+- [目标仓位模拟、IBKR Paper 与独立 Live 执行](target-execution.md)
 - [离线因子评价与研究登记](factor-research.md)
 - [临时 Colab、Google Drive 与研究续跑](colab-research.md)
 - [分布式研究与验收](distributed-research.md) · [独立复算和预算边界](adr/ADR-0198-distributed-research.md) · [中断工作的本地预留](adr/ADR-0218-local-reservations.md)
