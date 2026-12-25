@@ -9,11 +9,12 @@ use crate::read_store;
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use finance_collector::radar::{
-    bars::{OPEN, session_bar},
+    bars::{MIN_SPARSE_CONFIRMATIONS, OPEN, SettledSparse, session_bar},
     valid_root,
 };
 use finance_ib::market::{MarketError, RadarContract, option_market_time};
 use rusqlite::{Connection, OptionalExtension, params};
+use sha2::{Digest, Sha256};
 use std::{
     path::Path,
     sync::{
@@ -172,7 +173,15 @@ impl Store {
                 cause TEXT NOT NULL,PRIMARY KEY(day,symbol,con_id)) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS retired_pages(
                 day TEXT NOT NULL,symbol TEXT NOT NULL,expected INTEGER,actual INTEGER,
-                updated_ns INTEGER,con_id INTEGER,bars BLOB,cause TEXT NOT NULL);"
+                updated_ns INTEGER,con_id INTEGER,bars BLOB,cause TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS sparse_confirmations(
+                day TEXT NOT NULL,symbol TEXT NOT NULL,digest TEXT NOT NULL,
+                passes INTEGER NOT NULL,updated_ms INTEGER NOT NULL,
+                PRIMARY KEY(day,symbol)) WITHOUT ROWID;
+             CREATE INDEX IF NOT EXISTS ready_sparse_to_archive ON jobs(source,day,symbol)
+                WHERE state='sparse' AND archive IS NULL;
+             CREATE INDEX IF NOT EXISTS staged_sparse_minutes ON jobs(source,day,symbol)
+                WHERE state='sparse' AND bars IS NOT NULL;"
         )?;
         let latest = db
             .query_row(
@@ -369,6 +378,10 @@ impl Store {
                     params![date, actual_close - OPEN],
                 )?;
                 tx.execute(
+                    "DELETE FROM sparse_confirmations WHERE day=?1",
+                    params![date],
+                )?;
+                tx.execute(
                     "UPDATE jobs SET expected=?2 WHERE day=?1 AND source='ibkr'
                     AND actual=0 AND state!='blocked'",
                     params![date, actual_close - OPEN],
@@ -376,7 +389,8 @@ impl Store {
             }
             tx.execute(
                 "UPDATE jobs SET state='blocked',cause='calendar',due_ms=NULL
-                WHERE day=?1 AND source='ibkr' AND state NOT IN ('complete','blocked')
+                WHERE day=?1 AND source='ibkr'
+                AND (state NOT IN ('complete','sparse','blocked') OR (state='sparse' AND archive IS NULL))
                 AND expected+?2!=?3",
                 params![date, OPEN, actual_close],
             )?;
@@ -565,7 +579,7 @@ impl Store {
         let row = tx
             .query_row(
                 "SELECT venue,con_id FROM jobs WHERE day=?1 AND symbol=?2 AND source='ibkr'
-                AND (state NOT IN ('complete','blocked')
+                AND (state NOT IN ('complete','sparse','blocked')
                      OR (state='blocked' AND cause IN ('calendar','damaged','unselected')))",
                 params![date, symbol],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i32>>(1)?)),
@@ -574,6 +588,10 @@ impl Store {
         if let Some((venue, id)) = row
             && identity.matches(&venue, id)
         {
+            tx.execute(
+                "DELETE FROM sparse_confirmations WHERE day=?1 AND symbol=?2",
+                params![date, symbol],
+            )?;
             tx.execute("UPDATE jobs SET state='blocked',cause=?3,due_ms=NULL,con_id=?4 WHERE day=?1 AND symbol=?2",
                 params![date,symbol,cause,identity.con_id])?;
         }
@@ -610,8 +628,15 @@ impl Store {
         } else {
             retry_at(ms, job.closed_attempt)
         };
+        let date = job.day.to_string();
+        if !retry {
+            self.db.execute(
+                "DELETE FROM sparse_confirmations WHERE day=?1 AND symbol=?2",
+                params![date, job.symbol],
+            )?;
+        }
         self.db.execute("UPDATE jobs SET state=?4,cause=?5,due_ms=?6 WHERE day=?1 AND symbol=?2 AND tries=?3 AND state='running'",
-            params![job.day.to_string(),job.symbol,job.attempt,if retry{"retry"}else{"blocked"},reason,retry.then_some(next)])?;
+            params![date,job.symbol,job.attempt,if retry{"retry"}else{"blocked"},reason,retry.then_some(next)])?;
         Ok(())
     }
     fn save(
@@ -634,7 +659,7 @@ impl Store {
         let row = tx
             .query_row(
                 "SELECT venue,con_id,expected,tries,state,bars,updated_ns,actual FROM jobs
-            WHERE day=?1 AND symbol=?2 AND source='ibkr' AND state NOT IN ('complete','blocked')",
+            WHERE day=?1 AND symbol=?2 AND source='ibkr' AND state NOT IN ('complete','sparse','blocked')",
                 params![date, symbol],
                 |r| {
                     Ok((
@@ -677,6 +702,10 @@ impl Store {
             Ok(None) if actual == 0 => Minutes::new(),
             _ => {
                 tx.execute(
+                    "DELETE FROM sparse_confirmations WHERE day=?1 AND symbol=?2",
+                    params![date, symbol],
+                )?;
+                tx.execute(
                     "INSERT INTO retired_pages
                     SELECT day,symbol,expected,actual,updated_ns,con_id,bars,'damaged'
                     FROM jobs WHERE day=?1 AND symbol=?2",
@@ -709,23 +738,68 @@ impl Store {
             merged.clear();
         }
         merged.extend(minutes.iter().map(|(&m, &b)| (m, b)));
+        let merged_bytes = serde_json::to_vec(&merged)?;
         let daily = session_bar(&merged, end);
         let received_ms = received.timestamp_millis();
         let mut schedule = job.is_some() || daily.is_some();
+        let mut settled_sparse: Option<SettledSparse> = None;
         let (status, cause, due) = if daily.is_some() {
+            tx.execute(
+                "DELETE FROM sparse_confirmations WHERE day=?1 AND symbol=?2",
+                params![date, symbol],
+            )?;
             ("complete", None, None)
-        } else if let Some(j) = job.filter(|j| j.closed_attempt > 0) {
-            (
-                "retry",
-                Some(if empty {
-                    "empty"
-                } else if revised {
-                    "revision"
-                } else {
-                    "partial"
-                }),
-                Some(retry_at(received_ms, j.closed_attempt)),
-            )
+        } else if let Some(j) = job.filter(|j| j.closed_attempt > 0 && received_ms >= j.close_ms) {
+            let digest = format!("{:x}", Sha256::digest(&merged_bytes));
+            let prior = tx
+                .query_row(
+                    "SELECT digest,passes FROM sparse_confirmations WHERE day=?1 AND symbol=?2",
+                    params![date, symbol],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, u16>(1)?)),
+                )
+                .optional()?;
+            let consistent = !revised && minutes == &merged;
+            let passes = if consistent {
+                match prior {
+                    Some((ref prev, n)) if *prev == digest => n.saturating_add(1),
+                    _ => 1,
+                }
+            } else if revised {
+                1
+            } else {
+                prior
+                    .filter(|(prev, _)| *prev == digest)
+                    .map_or(0, |(_, n)| n)
+            };
+            if consistent && passes >= MIN_SPARSE_CONFIRMATIONS {
+                let settled = SettledSparse::from_session(&merged, end, passes)
+                    .context("invalid settled sparse session")?;
+                tx.execute(
+                    "DELETE FROM sparse_confirmations WHERE day=?1 AND symbol=?2",
+                    params![date, symbol],
+                )?;
+                let reason = settled.cause();
+                settled_sparse = Some(settled);
+                ("sparse", Some(reason), None)
+            } else {
+                if passes > 0 {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO sparse_confirmations VALUES(?1,?2,?3,?4,?5)",
+                        params![date, symbol, digest, passes, received_ms],
+                    )?;
+                }
+                (
+                    "retry",
+                    Some(if empty {
+                        "empty"
+                    } else if revised {
+                        "revision"
+                    } else {
+                        "partial"
+                    }),
+                    Some(retry_at(received_ms, j.closed_attempt)),
+                )
+            }
         } else if job.is_some() || (state == "waiting" && !empty) {
             // A live minute refresh also pays down this listing's work. Do
             // not request it twice. Intraday passes never consume close retries.
@@ -737,10 +811,22 @@ impl Store {
                 Some((received_ms + 900_000).min(close_ms)),
             )
         } else {
+            if !empty {
+                let digest = format!("{:x}", Sha256::digest(&merged_bytes));
+                tx.execute(
+                    "DELETE FROM sparse_confirmations WHERE day=?1 AND symbol=?2 AND digest!=?3",
+                    params![date, symbol, digest],
+                )?;
+            }
             (state.as_str(), None, None)
         };
+        let daily_json = match (&daily, &settled_sparse) {
+            (Some(bar), _) => Some(serde_json::to_string(bar)?),
+            (None, Some(meta)) => Some(serde_json::to_string(meta)?),
+            (None, None) => None,
+        };
         // A live partial snapshot must not revoke a background lease or reopen
-        // a permission refusal. A full day is immutable once committed.
+        // a permission refusal. A full or settled-sparse day is immutable once committed.
         tx.execute(
             "UPDATE jobs SET actual=?3,con_id=?4,bars=?5,updated_ns=?6,daily=?7,state=?8,
           cause=CASE WHEN ?11 THEN ?9 ELSE cause END,due_ms=CASE WHEN ?11 THEN ?10 ELSE due_ms END
@@ -750,8 +836,8 @@ impl Store {
                 symbol,
                 u16::try_from(merged.len())?,
                 identity.con_id,
-                serde_json::to_vec(&merged)?,
-                if empty && updated.is_some() {
+                merged_bytes,
+                if empty && updated.is_some() && settled_sparse.is_none() {
                     updated
                 } else {
                     Some(
@@ -760,7 +846,7 @@ impl Store {
                             .context("invalid receive time")?,
                     )
                 },
-                daily.map(|d| serde_json::to_string(&d)).transpose()?,
+                daily_json,
                 status,
                 cause,
                 due,
@@ -986,3 +1072,235 @@ impl Queue {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod sparse_settlement_tests {
+    use super::*;
+    use crate::radar::tests::cfg;
+    use finance_collector::radar::bars::Bar;
+    use tempfile::tempdir;
+
+    const SCHEMA: &str = include_str!("../../../../sql/market-minutes.sql");
+
+    fn clock(utc: &str) -> Clock {
+        Clock::at(utc.parse().unwrap(), &cfg())
+    }
+
+    fn setup_store() -> (tempfile::TempDir, Store) {
+        let dir = tempdir().unwrap();
+        let mut config = (*cfg()).clone();
+        config.ib.as_mut().unwrap().full_market = Some(Default::default());
+        config.validate().unwrap();
+        let config = Arc::new(config);
+        read_store::private_directory(dir.path(), Path::new("market-radar"), true).unwrap();
+        {
+            let db = Connection::open(dir.path().join(DB)).unwrap();
+            db.execute_batch(SCHEMA).unwrap();
+            db.execute(
+                "INSERT INTO handoff VALUES(1,1,NULL,'synthetic','hash','2025-11-26','2025-11-26','2025-11-26','roster',0,1,'{}')",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO listings(symbol,venue,asset,since,con_id) VALUES('ILLIQ','NASDAQ','stock','2025-11-26',42)",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO listings(symbol,venue,asset,since,con_id) VALUES('QUIET','NASDAQ','etf','2025-11-26',43)",
+                [],
+            )
+            .unwrap();
+        }
+        let store = Store::open(dir.path(), config).unwrap().unwrap();
+        (dir, store)
+    }
+
+    fn sparse_page(job: &Job, minutes: &[u16], price: &str) -> Page {
+        let bar = Bar::parse(price, price, price, price, "5").unwrap();
+        Page {
+            day: job.day,
+            symbol: job.symbol.clone(),
+            identity: Identity {
+                venue: "ISLAND".to_string(),
+                con_id: job.con_id.unwrap(),
+            },
+            minutes: minutes.iter().map(|&m| (m, bar)).collect(),
+        }
+    }
+
+    #[test]
+    fn sparse_illiquid_session_settles_only_after_consistent_post_close_reverification() {
+        let (_dir, mut db) = setup_store();
+        // Intraday pass on 2025-11-28 (half-day close 13:00 ET = 18:00 UTC, 210 minutes)
+        let intraday = clock("2025-11-28T15:00:05Z");
+        db.plan(intraday).unwrap();
+        let j0 = db.reserve(intraday).unwrap().unwrap();
+        assert_eq!(j0.symbol, "ILLIQ");
+        assert_eq!(j0.closed_attempt, 0);
+        db.save(
+            sparse_page(&j0, &[571, 590], "15.25"),
+            Some(&j0),
+            intraday.utc,
+        )
+        .unwrap();
+        let j0_quiet = db.reserve(clock("2025-11-28T15:00:10Z")).unwrap().unwrap();
+        db.save(
+            sparse_page(&j0_quiet, &[], "10"),
+            Some(&j0_quiet),
+            intraday.utc,
+        )
+        .unwrap();
+
+        // First post-close pass: must remain retry/partial (ILLIQ) and retry/empty (QUIET)
+        let close1 = clock("2025-11-28T18:00:05Z");
+        let j1 = db.reserve(close1).unwrap().unwrap();
+        assert_eq!(j1.symbol, "ILLIQ");
+        assert_eq!(j1.closed_attempt, 1);
+        db.save(
+            sparse_page(&j1, &[571, 590, 775], "15.25"),
+            Some(&j1),
+            close1.utc,
+        )
+        .unwrap();
+
+        let close1_q = clock("2025-11-28T18:00:10Z");
+        let jq1 = db.reserve(close1_q).unwrap().unwrap();
+        assert_eq!(jq1.symbol, "QUIET");
+        db.save(sparse_page(&jq1, &[], "10"), Some(&jq1), close1_q.utc)
+            .unwrap();
+
+        for (sym, expected_cause, expected_actual) in
+            [("ILLIQ", "partial", 3), ("QUIET", "empty", 0)]
+        {
+            let (st, cause, actual, due, daily): (
+                String,
+                Option<String>,
+                u16,
+                Option<i64>,
+                Option<String>,
+            ) = db
+                .db
+                .query_row(
+                    "SELECT state,cause,actual,due_ms,daily FROM jobs WHERE symbol=?1",
+                    [sym],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .unwrap();
+            assert_eq!(st, "retry");
+            assert_eq!(cause.as_deref(), Some(expected_cause));
+            assert_eq!(actual, expected_actual);
+            assert!(due.is_some());
+            assert!(daily.is_none());
+        }
+
+        // An anomalous empty page or transport error on ILLIQ must NOT confirm the sparse bars
+        let close2_err = clock("2025-11-28T18:01:15Z");
+        let j2 = db.reserve(close2_err).unwrap().unwrap();
+        assert_eq!(j2.symbol, "ILLIQ");
+        db.save(sparse_page(&j2, &[], "15.25"), Some(&j2), close2_err.utc)
+            .unwrap();
+        let st: String = db
+            .db
+            .query_row("SELECT state FROM jobs WHERE symbol='ILLIQ'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(st, "retry");
+
+        // Confirm QUIET on its second consistent post-close empty pass -> no_trade_confirmed
+        let jq2 = db.reserve(clock("2025-11-28T18:01:20Z")).unwrap().unwrap();
+        assert_eq!(jq2.symbol, "QUIET");
+        db.save(
+            sparse_page(&jq2, &[], "10"),
+            Some(&jq2),
+            clock("2025-11-28T18:01:20Z").utc,
+        )
+        .unwrap();
+        let (q_state, q_cause, q_due, q_actual, q_daily): (
+            String,
+            Option<String>,
+            Option<i64>,
+            u16,
+            String,
+        ) = db
+            .db
+            .query_row(
+                "SELECT state,cause,due_ms,actual,daily FROM jobs WHERE symbol='QUIET'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(q_state, "sparse");
+        assert_eq!(q_cause.as_deref(), Some("no_trade_confirmed"));
+        assert!(q_due.is_none());
+        assert_eq!(q_actual, 0);
+        let q_meta: SettledSparse = serde_json::from_str(&q_daily).unwrap();
+        assert!(q_meta.validate(210, 0));
+
+        // A price revision on ILLIQ resets confirmation count back to 1 (stays retry/revision)
+        let close3_rev = clock("2025-11-28T18:06:30Z");
+        let j3 = db.reserve(close3_rev).unwrap().unwrap();
+        assert_eq!(j3.symbol, "ILLIQ");
+        db.save(
+            sparse_page(&j3, &[571, 590, 775], "15.50"),
+            Some(&j3),
+            close3_rev.utc,
+        )
+        .unwrap();
+        let (rev_state, rev_cause): (String, Option<String>) = db
+            .db
+            .query_row(
+                "SELECT state,cause FROM jobs WHERE symbol='ILLIQ'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(rev_state, "retry");
+        assert_eq!(rev_cause.as_deref(), Some("revision"));
+
+        // Matching post-close re-verification pass settles ILLIQ without fabricating zero bars
+        let close4_ok = clock("2025-11-28T18:36:35Z");
+        let j4 = db.reserve(close4_ok).unwrap().unwrap();
+        db.save(
+            sparse_page(&j4, &[571, 590, 775], "15.50"),
+            Some(&j4),
+            close4_ok.utc,
+        )
+        .unwrap();
+        let (i_state, i_cause, i_due, i_actual, i_bars, i_daily): (
+            String,
+            Option<String>,
+            Option<i64>,
+            u16,
+            Vec<u8>,
+            String,
+        ) = db
+            .db
+            .query_row(
+                "SELECT state,cause,due_ms,actual,bars,daily FROM jobs WHERE symbol='ILLIQ'",
+                [],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(i_state, "sparse");
+        assert_eq!(i_cause.as_deref(), Some("settled_sparse"));
+        assert!(i_due.is_none());
+        assert_eq!(i_actual, 3);
+        let stored_bars: Minutes = serde_json::from_slice(&i_bars).unwrap();
+        assert_eq!(stored_bars.len(), 3);
+        let meta: SettledSparse = serde_json::from_str(&i_daily).unwrap();
+        assert!(meta.validate(210, 3));
+        assert!(meta.matches_bars(&stored_bars));
+        assert!(db.due().unwrap().is_none());
+    }
+}

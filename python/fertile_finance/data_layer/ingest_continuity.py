@@ -215,8 +215,14 @@ def _row(db, kind, fields, day, symbol, out, budget, captured) -> dict | None:
         if row[5] != "ibkr":
             raise ValueError("unlicensed minute source")
         if row[14] is not None and row[15] is None:
-            # Let the standard F1 publisher own complete equity partitions.
-            if row[8] == "complete" and row[3] in ("stock", "etf"):
+            # Let the standard F1 publisher own complete and settled-sparse equity partitions.
+            if (
+                row[8] == "complete"
+                or (
+                    row[8] == "sparse"
+                    and row[9] in ("settled_sparse", "no_trade_confirmed")
+                )
+            ) and row[3] in ("stock", "etf"):
                 return None
             emit("jobs", row.copy())
         row[14] = None
@@ -391,14 +397,24 @@ def checkpoint(base, index: Index, limit=128, *, release=False):
 
 def _release_references(db, index, cutoff, limit):
     """Keep partial pages writable. Release only immutable closed references."""
-    for day, symbol in db.execute(
-        """SELECT day,symbol FROM jobs INDEXED BY staged_minutes
-           WHERE source='ibkr' AND state='complete' AND bars IS NOT NULL
-           AND asset IN ('index','future') AND day<? AND archive IS NULL
-           AND NOT EXISTS (SELECT 1 FROM coverage_pending p
-             WHERE p.day=jobs.day AND p.symbol=jobs.symbol) LIMIT ?""",
-        (cutoff, limit),
-    ).fetchall():
+    rows = db.execute(
+        """SELECT day,symbol FROM (
+             SELECT day,symbol FROM jobs INDEXED BY staged_minutes
+             WHERE source='ibkr' AND state='complete' AND bars IS NOT NULL
+             AND asset IN ('index','future') AND day<? AND archive IS NULL
+             AND NOT EXISTS (SELECT 1 FROM coverage_pending p
+               WHERE p.day=jobs.day AND p.symbol=jobs.symbol)
+             UNION ALL
+             SELECT day,symbol FROM jobs
+             WHERE source='ibkr' AND state='sparse'
+             AND cause IN ('settled_sparse','no_trade_confirmed') AND bars IS NOT NULL
+             AND asset IN ('index','future') AND day<? AND archive IS NULL
+             AND NOT EXISTS (SELECT 1 FROM coverage_pending p
+               WHERE p.day=jobs.day AND p.symbol=jobs.symbol)
+           ) ORDER BY day,symbol LIMIT ?""",
+        (cutoff, cutoff, limit),
+    ).fetchall()
+    for day, symbol in rows:
         record = index.find(day, symbol)
         if not record or "shard" not in record:
             continue
@@ -408,7 +424,8 @@ def _release_references(db, index, cutoff, limit):
         with db:
             db.execute(
                 """UPDATE jobs SET archive=?,bars=NULL
-                 WHERE day=? AND symbol=? AND archive IS NULL AND state='complete'
+                 WHERE day=? AND symbol=? AND archive IS NULL
+                 AND (state='complete' OR (state='sparse' AND cause IN ('settled_sparse','no_trade_confirmed')))
                  AND NOT EXISTS (SELECT 1 FROM coverage_pending p
                     WHERE p.day=jobs.day AND p.symbol=jobs.symbol)""",
                 (marker, day, symbol),
@@ -457,7 +474,10 @@ def resume(base: Path, index: Index):
                 meta = record["meta"]
                 if kind == "minutes" and "shard" in record:
                     job = meta["jobs"][0]
-                    if job[8] == "complete":
+                    if job[8] == "complete" or (
+                        job[8] == "sparse"
+                        and job[9] in ("settled_sparse", "no_trade_confirmed")
+                    ):
                         job[15] = partition(index, record).key + ":" + record["digest"]
                     else:
                         # A partial page is still writable and must be merged,

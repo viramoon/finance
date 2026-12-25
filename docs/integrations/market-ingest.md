@@ -134,15 +134,32 @@ theta:
 2. 在订阅切换、选中标的的分钟刷新和旧 `backfill` 复盘之外，利用剩余历史请求容量。持续有 L1 价格更新也可以使用空闲历史通道。先唯一确认 USD、SMART、主交易所及已知的合约 ID，再按目标日期发出有限的 `TRADES / 1 min / 1 D / RTH` 请求。不会把全市场加入常驻候选或由补录触发实时交易信号。
 3. 09:31:03 起可补当天已闭合的分钟。同一标的盘中通常间隔 15 分钟，前台已抓到的匹配分页可直接复用。收盘约 3 秒后核对完整交易日。只按实际收到的分钟合并，不填零，不用未收盘的柱。停牌、无成交和权限限制可能造成长期缺口。
 4. 对最近一次收盘和最早到期的工作约按 3 比 1 分配机会，空队列可让出容量。夜间、周末、跨日和恢复运行后继续。旧 `ib.backfill` 的收盘后三分钟至 20 点限制只影响原有候选复盘。
-5. 所有历史请求共用节奏，同时在途最多 3 个。实时监控时后台最多占 2 个。后台 `interval_ms` 可取 400 至 60000，`max_in_flight` 可取 1 至 3。限速通知暂停至少 60 秒。进程丢失的租约 180 秒后可重试。收盘后的空页、局部页或超时依次退避 1 分钟、5 分钟、30 分钟、2 小时、1 天，之后逐次加倍，最长 256 天。拒权、身份不明或非法请求须复核，不能靠缩短间隔解决。
+5. 所有历史请求共用节奏，同时在途最多 3 个。实时监控时后台最多占 2 个。后台 `interval_ms` 可取 400 至 60000，`max_in_flight` 可取 1 至 3。限速通知暂停至少 60 秒。进程丢失的租约 180 秒后可重试。收盘后的单次空页、局部页或超时依次退避 1 分钟、5 分钟、30 分钟、2 小时、1 天，之后逐次加倍，最长 256 天。拒权、身份不明或非法请求须复核，不能靠缩短间隔解决。
+6. **收盘后稀疏无成交复核结算（严禁填零）**：IBKR `TRADES` 历史接口对无成交分钟省略记录而不返回显式零量行。盘中局部页、收盘后单次未复核缺口、传输/限速错误或非空后的异常空页一律保持 `waiting` / `retry`（`partial` / `empty`）。仅当常规收盘截止时刻之后，连续至少两轮无错误的后台全时段请求返回完全一致的分钟集合（且无跨纽约日或价量修订）时，队列才会将该会话沉淀为已结算稀疏终态 `state='sparse'`（有实测成交柱时 `cause='settled_sparse'`，全天确认零成交时 `cause='no_trade_confirmed'`，`due_ms=NULL`），并在 `daily` 字段持久化 `settled-sparse.v1` 分钟存在位图（`'b'` 为实测有效 OHLCV 柱、`'n'` 为确认无成交省略）与仅基于实测柱的精确 `Decimal` 汇总（全天零成交为 `null`），绝不伪造零量价格柱，也避免低流动性股票/ETF 陷入 256 天无效重试。
 
 按默认间隔，1 万次请求仅启动间隔就需要约 250 分钟。连接维护、合约确认、其它请求、重试和按账户实施的限制都会增加时间。以实际完成量评估能否当天补齐。
 
 节流按合约确认后的请求时刻计算。共用退避截止时间写入本机账本，重连后继续生效。前台从独立只读连接检查节流和拒权记录。拒权待写入时先拦截同日匹配合约，若尚未排到当天则在排程时再次比对合约。写队列过载时暂停派发新的历史请求，保留实时订阅处理能力。请求超时会按原请求编号取消，无法确认取消写入时重连。分数成交量保留原始十进制值，缺成交量的股票和 ETF 回报不能补成零。
 
-`TRADES` 按请求时点处理拆股。不同纽约采集日的局部页或同一时刻价格、成交量有修订的分页会以新页重新核对覆盖，`revision` 表示仍有缺口。空页不会改变旧数据的采集日。
+`TRADES` 按请求时点处理拆股。不同纽约采集日的局部页或同一时刻价格、成交量有修订的分页会以新页重新核对覆盖并重置稀疏复核计数，`revision` 表示仍有缺口。未达结算条件的空页不会改变旧数据的采集日。
 
-### ThetaData 成交和日快照
+### 统一显式缺口与会话终态分类
+
+跨 IBKR 底层与 ThetaData 期权的所有分钟掩码与日级/分片状态共享同一套零填零（Zero-Fill-Free）分类语义（Rust `finance_collector::radar::bars::GapClass` 与 Python `fertile_finance.data_layer.ingest_archive.classify_session_gap` / `classify_minute_code`）：
+
+| 统一分类 | 代表状态 / 分钟掩码 | 口径边界 |
+| --- | --- | --- |
+| `regular_bar` | `complete`、`archived`、`seed`、`done`；分钟 `b`、`p`、`a`、`s` | 观测到有效正价格 OHLCV 柱或已核验归档释放柱 |
+| `explicit_zero_trade` | 期权分钟 `z`、`q` | 源端明确回报 `volume=0, trades=0`，OHLC 保持 `NULL`，绝不伪造价格 |
+| `settled_sparse` | IBKR `settled_sparse` / `no_trade_confirmed`、期权 `checked` / `empty`；已结算会话中的 `n` | 收盘后经多轮一致性复核或完整切片查询确认的无成交省略，不生成假零柱 |
+| `market_closed` | `closed`（含节假日、周末及半日市提前收盘边界） | 交易所计划休市时段 |
+| `unlisted` / `outside_lifecycle` | `unlisted`、`outside` | 标的不在当日有效名录，或期权/早盘结算指数及 `VX` 期货已过最后交易窗口 |
+| `unreported` | `retry` + `unreported`（如 Theta HTTP 472） | 供应商尚未发布当日 OI/EOD 或晚到批次，按退避重试，绝不推断为零 |
+| `unauthorized` | `blocked` + `not_entitled` / `denied` | 缺少对应市场或档位订阅授权，须人工复核恢复后再重排 |
+| `unsupported` | `blocked` + `parameters` / `oversized` / `contract` / `invalid` | 合约未确认、最小分片仍超限或请求参数不受支持 |
+| `retryable_missing` / `isolated` | `pending`、`waiting`、`retry`（`partial`/`timeout`/`pacing` 等）与 `calendar`/`damaged`/`unselected`/`paused` | 盘中待采或待重试缺口，以及日历/损坏/范围变更隔离项 |
+
+### ThetaData 成交、日快照与起点自动回补
 
 [Options Pro 全市场成交流](https://thetadata.net/docs/Streaming/US-Options/Full-Trade-Stream.html) 需要本机已登录的 Theta Terminal。复用雷达的单条 WebSocket，在匹配订阅确认后记录。只要启用 `capture_trades`，小额、迟到、取消和更正也保留。行情权限失效、断线、队列写入异常均需检查。断线的成交无法由重新订阅自动恢复。
 
@@ -156,6 +173,8 @@ scripts/finance-ingest --data-root "$FERTILE_DATA_ROOT" snapshots \
 ```
 
 `--follow` 从最近可用日开始，后续从最早已有记录起检查漏日，处理未完成的 OI。异常目录单日退避 10 分钟，期间继续处理其他日期与待补 OI。合约已在目录日前过期或 OI 缺有效发布时间时保留待核查状态。按底层汇总不同挂牌根，例如 SPX 与 SPXW 同日归入同一分区，合约字段保留原根。归档 OI 时等同组各根都得到结果再发布。
+
+[期权历史与分钟研究写者](option-history.md#分钟行情和缺口) `finance-options sync --follow` 在配置 `history_start` 后会自动向起点渐进回补：首次启动先规划最近两个交易日，随后按有界批窗口 `backfill_batch_days`（默认每次 `2` 个有新增任务的历史交易日，可配 `1..30`）自动跳过已排期日期并向 `history_start` 递推建队；当盘中/近两日到期任务暂时排空时立即续补下一批历史交易日而不空等，当未完成历史分片（含退避中的 `retry`）达到 `50,000` 上限时暂停扩展，同时 `next_job` 保持每 5 轮优先分配 4 轮给盘中实时与最新交易日，重启后由 `schedules` 游标与 `work` 主键幂等续跑，无需手工停写执行 `plan`。
 
 旧版已按挂牌根分别发布的日链和 OI 保留原有分区。继续使用原系列版本，逐份核验双副本后可用 `--release` 释放暂存数据。读取这些日期需分别指定当时的挂牌根，例如同时读取 `SPX` 和 `SPXW`，只读 `SPX` 不能代表旧版整组。更换系列别名不会重写原回执。新归档按 SPX、VIX、NDX、RUT 底层分组，保留 SPXW、SPXPM、SPXQ、VIXW、NDXP、RUTW 等原根标识。单次补指定日期时替换为 `--day 2025-11-28`，按批次重复运行直到没有待处理项。不会增加 WebSocket 连接。策略分析或 AI 结论仍由本地消费方生成。
 
@@ -207,25 +226,26 @@ scripts/finance-ingest --data-root "$FERTILE_DATA_ROOT" archive \
 ```
 
 - 只列出配置且已启用的系列。每批每个系列最多发布 `--limit` 个分区。期权分钟新归档与缺失重建共用该额度。首次尝试写入远端前即占用名额，写入或后续记账失败也留到下一批重试。旧版同一标的下的独立挂牌根按批次轮换，单一损坏副本不会持续占用其他根的名额。额度用尽时保留逐笔，后续批次再做重建与释放。省略 `--follow` 执行单批。可用 `--start`、`--end` 限制日期。退出码 1 代表运行错误，2 代表有失败项。归档限速或存储异常时保留原数据，检查可用空间和失败数。连续运行遇到数据库短时锁冲突会退避，批次按上次处理位置轮转，失败分区在后续轮次重试。
-- 完整股票分区可在收盘后发布，期权逐笔到下一纽约日并且结束写入后才封存。期权分钟由实收非取消、更正成交按合约聚合，只含有成交的分钟，不追溯冲销原单。同一合约同毫秒的成交优先按连接起点与接收顺序确定开收价，缺少顺序信息的旧数据沿用序列号、场所和条件码。已按旧顺序发布的分钟只能按原回执摘要恢复。报告断线的日期仍可保存实收证据，不能据此宣称全量覆盖。
+- 完整股票分区与收盘后已通过两轮以上一致性复核的 IBKR 稀疏分区（`state='sparse'` 且 `cause` 为 `settled_sparse` 或 `no_trade_confirmed`）均可在收盘后发布；未复核的 Databento 稀疏种子日（`missing_minutes`）与待重试局部页（`retry`）不会进入 `bars.1m` 归档。封存已复核稀疏分区时，实测成交分钟写入 `bar_closed` 事件，确认无成交分钟写入显式 `gap`（`reason="no_trade_confirmed"`）事件，保持协议序号严格连续且零填零。`--release` 在双副本读回校验通过后仅清空 `jobs.bars`，保留 `daily` 中的 `settled-sparse.v1` 分钟存在位图，使 `/api/v1/market/radar/coverage` 仍可不读冷归档直接渲染精确的 `'a'` / `'n'` 分钟掩码。期权逐笔到下一纽约日并且结束写入后才封存。期权分钟由实收非取消、更正成交按合约聚合，只含有成交的分钟，不追溯冲销原单。同一合约同毫秒的成交优先按连接起点与接收顺序确定开收价，缺少顺序信息的旧数据沿用序列号、场所和条件码。已按旧顺序发布的分钟只能按原回执摘要恢复。报告断线的日期仍可保存实收证据，不能据此宣称全量覆盖。
 - 默认保留采集副本。显式 `--release` 且双副本内容与索引均已读回验证才释放对应本地负载。只发布期权分钟无法释放原逐笔。每个来源和通道一次只能选一个版本。同批指定分钟和逐笔时，还需核验选定分钟版本的两份远端回执及内容。若分钟生成或核验失败，逐笔仍可独立归档并保留本地原件。更换存储或丢失两份索引时，尚有暂存数据和原始标记的分区按原标记校验后才可重新上传。如果原始数据与旧标记不符，空白目的地也会拒收。两份期权分钟索引均确认缺失时，合并指定分钟和逐笔的 `--release` 可以用尚未释放的逐笔恢复与旧标记完全一致的分钟，再读回验证。单份副本损坏或目的地不可达时保留逐笔，先排查存储。归档期间若账本版本或标记已变更，本批不释放原件。SQLite 释放的页可复用，文件大小可能暂不下降。来源文件、缺口、冲突与覆盖记录不清理。历史仓库缓存另按热窗口及磁盘水位回收。
 
-长周期策略可按交易日分别读取两种来源。每次只加载一个完整会话，已归档的分区先检查本地缓存，未命中按需取回并校验。未归档的完整日从采集库读取。缺日、授权不匹配、不同版本、资产类别或已知合约身份变更、判断时刻尚不可知的数据都会中止读取。
+长周期策略可按交易日分别读取两种来源。`read_sessions` 默认只加载逐分钟完整的会话；传入 `allow_sparse=True` 时可同时读取并校验已复核的 IBKR 稀疏会话（用 `decode_session_frames` 还原实测分钟映射与 `'b'`/`'n'` 存在位图，不造零柱）。已归档的分区先检查本地缓存，未命中按需取回并校验。未归档的合格会话从采集库读取。缺日、授权不匹配、不同版本、资产类别或已知合约身份变更、判断时刻尚不可知的数据都会中止读取。
 
 ```python
 from datetime import date
 from pathlib import Path
 from fertile_finance.data_layer.history_archive import History
-from fertile_finance.data_layer.ingest_archive import read_sessions
+from fertile_finance.data_layer.ingest_archive import decode_session_frames, read_sessions
 from fertile_finance.data_layer.ingest_minutes import radar_root
 
 history = History(Path("/private/history.json"))
 for part, rows in read_sessions(
     radar_root(Path("/private/data")), history, "TEST.NASDAQ",
     date(2025, 11, 28), date(2025, 12, 1),
-    seed="seed", broker="broker",
+    seed="seed", broker="broker", allow_sparse=True,
 ):
-    print(part.session.day, part.series.source, part.series.basis, len(rows))
+    bars_by_minute, presence = decode_session_frames(rows)
+    print(part.session.day, part.series.source, len(bars_by_minute), len(presence))
 ```
 
-IBKR `TRADES` 按查询时的拆股调整，不含股息调整。每个交易日保留当时的版本和许可，跨拆股或跨数据源须先核对价格口径和公司行动。单源 SMA 的连续性检查仍然生效。期权使用 `history.read` 按配置的底层和日期提取。将 `as_of` 设为策略判断的 UTC 纳秒可限制实际可用时刻。
+IBKR `TRADES` 按查询时的拆股调整，不含股息调整。每个交易日保留当时的版本和许可，跨拆股或跨数据源须先核对价格口径和公司行动。单源 SMA 的连续性检查仍然生效（默认 `allow_sparse=False` 拒绝缺分钟会话）。期权使用 `history.read` 按配置的底层和日期提取。将 `as_of` 设为策略判断的 UTC 纳秒可限制实际可用时刻。

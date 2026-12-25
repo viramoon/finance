@@ -2,25 +2,42 @@
 
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from io import FileIO
 import json
 import sqlite3
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event as Stop
 from time import time_ns
-from typing import BinaryIO, Iterator, cast
+from typing import BinaryIO, Iterable, Iterator, cast
+
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from ..core.epoch import unix_nanos
-from ..core.market_protocol import Event
-from .history_archive import History, PublicationBudget, RevisionMismatch
+from ..core.market_protocol import AssetKind, BarClosed, Event, Gap
+from .history_archive import (
+    MAX_PARTITION,
+    History,
+    PublicationBudget,
+    Receipt,
+    RevisionMismatch,
+    _StagingFile,
+    _locked,
+)
 from .history_partitions import (
+    MAX_FRAME,
     MINUTE,
+    SCHEMA,
     Partition,
     Series,
     canonical,
+    document,
     frames,
     minute_sequence,
     sessions,
 )
+from .history_storage import digest
 from .ingest_minutes import (
     MINUTES,
     OPTIONS,
@@ -30,6 +47,82 @@ from .ingest_minutes import (
     seed_checked,
     session_for,
 )
+
+SETTLED_SPARSE_SCHEMA = "settled-sparse.v1"
+SETTLED_SPARSE_CAUSES = ("settled_sparse", "no_trade_confirmed")
+GAP_CLASSES = (
+    "regular_bar",
+    "explicit_zero_trade",
+    "settled_sparse",
+    "market_closed",
+    "unlisted",
+    "outside_lifecycle",
+    "unreported",
+    "unauthorized",
+    "unsupported",
+    "retryable_missing",
+    "isolated",
+)
+
+
+def classify_session_gap(
+    state: str, reason: str | None = None, *, is_option: bool = False
+) -> str:
+    """Classify a session or work state into the unified zero-fill-free gap taxonomy."""
+    if state in ("complete", "archived", "seed", "done"):
+        return "regular_bar"
+    if state == "closed":
+        return "market_closed"
+    if state == "unlisted":
+        return "unlisted"
+    if state == "outside":
+        return "outside_lifecycle"
+    if state == "settled_sparse" or (
+        state == "sparse" and reason in SETTLED_SPARSE_CAUSES
+    ):
+        return "settled_sparse"
+    if is_option and state in ("checked", "empty"):
+        return "settled_sparse"
+    if state == "paused":
+        return "isolated"
+    if state == "blocked":
+        if reason in ("not_entitled", "denied"):
+            return "unauthorized"
+        if reason in ("parameters", "oversized", "contract", "invalid"):
+            return "unsupported"
+        return "isolated"
+    if state == "retry":
+        if reason == "unreported":
+            return "unreported"
+        return "retryable_missing"
+    if state in ("pending", "waiting", "running", "partial", "unplanned"):
+        return "retryable_missing"
+    return "isolated"
+
+
+def classify_minute_code(
+    code: str, session_state: str, reason: str | None = None
+) -> str:
+    """Classify a single coverage minute code without inferring fake zero bars."""
+    if len(code) != 1:
+        raise ValueError("expected a single minute coverage code")
+    if code in ("b", "p", "a", "s"):
+        return "regular_bar"
+    if code in ("z", "q"):
+        return "explicit_zero_trade"
+    if code == "n":
+        if session_state == "settled_sparse" or reason in SETTLED_SPARSE_CAUSES:
+            return "settled_sparse"
+        return "retryable_missing"
+    if code in ("l", "w", "f"):
+        return "retryable_missing"
+    if code == "r":
+        return "unreported" if reason == "unreported" else "retryable_missing"
+    if code == "u":
+        return "unlisted" if session_state == "unlisted" else "retryable_missing"
+    if code == "x":
+        return classify_session_gap(session_state, reason)
+    raise ValueError(f"unknown minute coverage code: {code!r}")
 
 
 class SeedValidationRequired(ValueError):
@@ -61,6 +154,273 @@ def _check_bars(series: Series):
         raise ValueError("wrong provider or price basis for underlying minutes")
 
 
+def _settled_sparse_presence(row, expected: int) -> str | None:
+    if row["state"] == "complete":
+        return None
+    if (
+        row["source"] != "ibkr"
+        or row["state"] != "sparse"
+        or row["cause"] not in SETTLED_SPARSE_CAUSES
+    ):
+        raise ValueError("session is not settled for archival")
+    raw_daily = row["daily"]
+    if not isinstance(raw_daily, (str, bytes)) or not raw_daily:
+        raise ValueError("missing settled sparse presence metadata")
+    meta = document(raw_daily.encode() if isinstance(raw_daily, str) else raw_daily)
+    actual = row["actual"]
+    presence = meta.get("presence")
+    confirmations = meta.get("confirmations")
+    observed_bar = meta.get("observed_bar")
+    if (
+        meta.get("schema") != SETTLED_SPARSE_SCHEMA
+        or meta.get("expected") != expected
+        or meta.get("observed") != actual
+        or type(actual) is not int
+        or not 0 <= actual < expected
+        or type(confirmations) is not int
+        or confirmations < 2
+        or not isinstance(presence, str)
+        or len(presence) != expected
+        or not set(presence) <= {"b", "n"}
+        or presence.count("b") != actual
+        or (row["cause"] == "no_trade_confirmed") != (actual == 0)
+        or (observed_bar is None) != (actual == 0)
+    ):
+        raise ValueError("invalid settled sparse presence metadata")
+    if observed_bar is not None:
+        if (
+            not isinstance(observed_bar, dict)
+            or set(observed_bar) != {"open", "high", "low", "close", "volume"}
+            or not all(isinstance(v, str) for v in observed_bar.values())
+        ):
+            raise ValueError("invalid settled sparse summary bar")
+        o, h, low, c = (
+            Decimal(observed_bar[k]) for k in ("open", "high", "low", "close")
+        )
+        vol = Decimal(observed_bar["volume"])
+        if not (
+            Decimal(0) < low <= min(o, c) <= max(o, c) <= h <= Decimal(100_000_000)
+            and Decimal(0) <= vol <= Decimal(10_000_000_000_000)
+        ):
+            raise ValueError("out-of-range settled sparse summary bar")
+    return presence
+
+
+def _validate_session_records(
+    records: tuple[bytes, ...], part: Partition, presence: str | None
+) -> None:
+    session = part.session
+    expected = (session.closes - session.opens) // MINUTE
+    if len(records) != expected:
+        raise ValueError("unexpected session event count")
+    previous: Event | None = None
+    for idx, raw in enumerate(records):
+        event = Event.from_json(raw)
+        event.validate_successor(previous)
+        stamp = session.opens + (idx + 1) * MINUTE
+        if (
+            event.stream_key
+            != (
+                part.series.source,
+                part.series.product,
+                part.series.channel,
+                part.instrument,
+            )
+            or event.license != part.series.license
+            or event.asset_kind not in (AssetKind.STOCK, AssetKind.ETF)
+            or (previous is not None and previous.asset_kind != event.asset_kind)
+            or event.exchange_ts is None
+            or event.exchange_ts.integer != stamp
+        ):
+            raise ValueError("bar coverage or history identity mismatch")
+        if presence is None or presence[idx] == "b":
+            if (
+                not isinstance(event.payload, BarClosed)
+                or event.payload.open_ts.integer != stamp - MINUTE
+            ):
+                raise ValueError("expected closed bar at present minute")
+        else:
+            if (
+                not isinstance(event.payload, Gap)
+                or event.payload.from_ts.integer != stamp - MINUTE
+                or event.payload.to_ts.integer != stamp
+                or event.payload.reason != "no_trade_confirmed"
+            ):
+                raise ValueError("expected confirmed no-trade gap at omitted minute")
+        previous = event
+
+
+def decode_session_frames(
+    records: Iterable[bytes],
+) -> tuple[dict[int, dict[str, str]], str]:
+    """Decode archived session events into observed end-minute bars and presence mask.
+
+    Never fabricates OHLCV rows for confirmed no-trade omitted minutes.
+    """
+    observed: dict[int, dict[str, str]] = {}
+    mask: list[str] = []
+    previous: Event | None = None
+    for idx, raw in enumerate(records):
+        event = Event.from_json(raw)
+        event.validate_successor(previous)
+        minute = 571 + idx
+        if isinstance(event.payload, BarClosed):
+            mask.append("b")
+            observed[minute] = {
+                "open": str(event.payload.open),
+                "high": str(event.payload.high),
+                "low": str(event.payload.low),
+                "close": str(event.payload.close),
+                "volume": str(event.payload.volume),
+            }
+        elif (
+            isinstance(event.payload, Gap)
+            and event.payload.reason == "no_trade_confirmed"
+        ):
+            mask.append("n")
+        else:
+            raise ValueError("unexpected event payload in archived session")
+        previous = event
+    return observed, "".join(mask)
+
+
+def _pack_sparse_bars(
+    stream: BinaryIO, part: Partition, presence: str, output: FileIO, now: int
+) -> tuple[int, int]:
+    session, series = part.session, part.series
+    if session.closes > now:
+        raise ValueError("cannot archive an open session")
+    expected = (session.closes - session.opens) // MINUTE
+    if len(presence) != expected or "n" not in presence:
+        raise ValueError("invalid settled sparse presence mask")
+    previous: Event | None = None
+    last = session.opens
+    latest = count = size = 0
+    batch = []
+    with pq.ParquetWriter(output, SCHEMA, compression="zstd") as writer:
+        while raw := stream.readline(MAX_FRAME + 1):
+            if len(raw) > MAX_FRAME or not raw.endswith(b"\n") or count >= expected:
+                raise ValueError("invalid history frame boundary")
+            event = Event.from_json(raw)
+            event.validate_successor(previous)
+            if (
+                event.stream_key
+                != (series.source, series.product, series.channel, part.instrument)
+                or event.license != series.license
+                or event.asset_kind not in (AssetKind.STOCK, AssetKind.ETF)
+                or (previous is not None and previous.asset_kind != event.asset_kind)
+                or event.exchange_ts is None
+                or event.exchange_ts.integer != last + MINUTE
+            ):
+                raise ValueError("bar coverage or history identity mismatch")
+            if presence[count] == "b":
+                if (
+                    not isinstance(event.payload, BarClosed)
+                    or event.payload.open_ts.integer != last
+                ):
+                    raise ValueError("bar coverage or history identity mismatch")
+            else:
+                if (
+                    not isinstance(event.payload, Gap)
+                    or event.payload.from_ts.integer != last
+                    or event.payload.to_ts.integer != last + MINUTE
+                    or event.payload.reason != "no_trade_confirmed"
+                ):
+                    raise ValueError("sparse gap coverage mismatch")
+            previous = event
+            timestamp = unix_nanos(event.exchange_ts.integer)
+            available = unix_nanos(event.first_available_ts.integer)
+            if (
+                not last <= timestamp <= session.closes
+                or not timestamp <= available <= now
+            ):
+                raise ValueError("unordered, out-of-session or unavailable history")
+            last = timestamp
+            latest = max(latest, available)
+            count += 1
+            size += len(raw)
+            batch.append(
+                {
+                    "exchange_ts": timestamp,
+                    "first_available_ts": available,
+                    "frame": raw,
+                }
+            )
+            if size >= 4 * MAX_FRAME or len(batch) >= 4096:
+                writer.write_table(pa.Table.from_pylist(batch, schema=SCHEMA))
+                batch, size = [], 0
+        if batch:
+            writer.write_table(pa.Table.from_pylist(batch, schema=SCHEMA))
+    if count != expected or last != session.closes:
+        raise ValueError("empty or incomplete history session")
+    return count, latest
+
+
+def _publish_sparse_bars(
+    history: History,
+    part: Partition,
+    stream: BinaryIO,
+    presence: str,
+    *,
+    expected_marker: str | None = None,
+    budget: PublicationBudget | None = None,
+) -> Receipt:
+    history._authorize(part)
+    key = part.key
+    with _locked(history._lock(key)), TemporaryDirectory(dir=history.root) as temp:
+        body = Path(temp) / "body"
+        with _StagingFile(
+            body, min(MAX_PARTITION, history.budget), history.levels[3]
+        ) as output:
+            count, latest = _pack_sparse_bars(stream, part, presence, output, time_ns())
+        item = Receipt(key, digest(body), body.stat().st_size, count, latest)
+        if expected_marker is not None and expected_marker != f"{key}:{item.sha256}":
+            raise RevisionMismatch("staged data differs from committed history")
+        if item.size > min(MAX_PARTITION, history.budget):
+            raise ValueError("history partition too large")
+        index = Path(temp) / "receipt"
+        signed = item.encode(history.secret)
+        index.write_bytes(signed)
+        with history._index() as db:
+            prior = db.execute(
+                "SELECT receipt FROM cache WHERE key=?", (key,)
+            ).fetchone()
+        if prior and prior["receipt"] != signed:
+            raise RevisionMismatch("conflicting local history receipt")
+        index_hash = digest(index)
+
+        def check_receipts(conflict: type[ValueError] = ValueError):
+            for volume in history.volumes:
+                if (
+                    volume.exists(key + ".json")
+                    and volume.checksum(key + ".json") != index_hash
+                ):
+                    raise conflict("conflicting or damaged history archive")
+
+        check_receipts(RevisionMismatch)
+        if budget is not None:
+            budget.reserve()
+        for name, path, expected in (
+            (item.object, body, item.sha256),
+            (key + ".json", index, index_hash),
+        ):
+            if path == index:
+                check_receipts()
+            for volume in history.volumes:
+                volume.put(name, path)
+                if volume.checksum(name) != expected:
+                    raise ValueError("conflicting or damaged history archive")
+        with _locked(history.root / "admission.lock"):
+            with history._index() as db:
+                existing = db.execute(
+                    "SELECT size FROM cache WHERE key=?", (key,)
+                ).fetchone()
+            delta = item.size - (existing[0] if existing else 0)
+            history._make_room(key, max(0, delta), staged=True)
+            history._install(part, item, body, 0)
+    return item
+
+
 def read_sessions(
     base: Path,
     history: History,
@@ -71,15 +431,24 @@ def read_sessions(
     seed: str,
     broker: str,
     as_of: int | None = None,
+    allow_sparse: bool = False,
 ) -> Iterator[tuple[Partition, tuple[bytes, ...]]]:
     """Yield one labelled session at a time. Never splice unlike price bases.
 
     Prefer an authenticated archive receipt once published. Otherwise validate
     the local, complete staging page under the same explicit series grant.
+    When ``allow_sparse=True``, post-close re-verified IBKR sparse sessions are
+    also yielded with explicit ``gap`` (``no_trade_confirmed``) frames at omitted
+    minutes, never zero-filled bars.
     """
     cutoff = unix_nanos(time_ns() if as_of is None else as_of)
     symbol, _, venue = instrument.rpartition(".")
     asset = con_id = None
+    state_clause = (
+        "(state='complete' OR (source='ibkr' AND state='sparse' AND cause IN ('settled_sparse','no_trade_confirmed')))"
+        if allow_sparse
+        else "state='complete'"
+    )
     with ledger(base, MINUTES) as db:
         owner = db.execute(
             "SELECT through_day,seed_license,ib_license,imported_ns FROM handoff WHERE id=1"
@@ -103,9 +472,9 @@ def read_sessions(
             ):
                 raise ValueError("different history provider or license")
             row = db.execute(
-                """SELECT * FROM jobs WHERE day=? AND symbol=? AND venue=? AND source=?
+                f"""SELECT * FROM jobs WHERE day=? AND symbol=? AND venue=? AND source=?
                           AND asset IN ('stock','etf')
-                          AND state='complete' AND updated_ns<=?""",
+                          AND {state_clause} AND updated_ns<=?""",
                 (day, symbol, venue, source, cutoff),
             ).fetchone()
             if (
@@ -120,18 +489,21 @@ def read_sessions(
             ):
                 raise ValueError("listing identity changed across history sessions")
             asset, con_id = row["asset"], row["con_id"] or con_id
+            expected_count = (session.closes - session.opens) // MINUTE
+            presence = _settled_sparse_presence(row, expected_count)
             if row["archive"] is None:
                 records = _staged_bars(history, part, row, owner["imported_ns"], cutoff)
-                for raw in records:
-                    Event.from_json(raw)
+                _validate_session_records(records, part, presence)
             else:
                 with history.lease(part, as_of=cutoff) as (path, receipt):
                     if (
                         f"{receipt.key}:{receipt.sha256}" != row["archive"]
                         or receipt.rows != row["expected"]
+                        or row["expected"] != expected_count
                     ):
                         raise ValueError("staged history receipt mismatch")
                     records = tuple(frames(path, receipt.rows))
+                _validate_session_records(records, part, presence)
             yield part, records
 
 
@@ -148,9 +520,10 @@ def _staged_bars(history: History, part: Partition, row, imported_ns: int, cutof
     # Older radar cursors lack the confirmed conId or the new seed check.
     # Preserve exact bytes only for a verified pre-existing publication.
     if (
-        part.series.source == "databento" or row["con_id"] is not None
-    ) and verified == tuple(
-        _bars(row, part.series, part.instrument, imported_ns, legacy=True)
+        row["state"] == "complete"
+        and (part.series.source == "databento" or row["con_id"] is not None)
+        and verified
+        == tuple(_bars(row, part.series, part.instrument, imported_ns, legacy=True))
     ):
         return verified
     raise ValueError("staged version conflicts with published history")
@@ -160,9 +533,16 @@ def _bars(row, series, instrument: str, imported_ns: int, *, legacy: bool = Fals
     day = date.fromisoformat(row["day"])
     session = session_for(day)
     count = (session.closes - session.opens) // MINUTE
+    presence = _settled_sparse_presence(row, count)
     bars = bars_for(row)
-    if len(bars) != count or row["actual"] != count or row["expected"] != count:
-        raise ValueError("inconsistent minute coverage")
+    if presence is None:
+        if len(bars) != count or row["actual"] != count or row["expected"] != count:
+            raise ValueError("inconsistent minute coverage")
+    else:
+        if legacy:
+            raise RevisionMismatch("settled sparse sessions have no legacy format")
+        if len(bars) != row["actual"] or row["expected"] != count:
+            raise ValueError("inconsistent settled sparse coverage")
     start = minute_sequence(day)
     identity = ""
     if not legacy:
@@ -172,9 +552,24 @@ def _bars(row, series, instrument: str, imported_ns: int, *, legacy: bool = Fals
             identity = f"{row['con_id']}/"
     for i in range(count):
         stamp = session.opens + (i + 1) * MINUTE
-        values = bars[571 + i]
-        if set(values) != {"open", "high", "low", "close", "volume"}:
-            raise ValueError("invalid bar")
+        minute = 571 + i
+        if presence is None or presence[i] == "b":
+            if minute not in bars:
+                raise ValueError("inconsistent minute coverage")
+            values = bars[minute]
+            if set(values) != {"open", "high", "low", "close", "volume"}:
+                raise ValueError("invalid bar")
+            kind = "bar_closed"
+            payload: dict[str, str] = {"open_ts": str(stamp - MINUTE), **values}
+        else:
+            if minute in bars:
+                raise ValueError("unexpected bar in confirmed no-trade minute")
+            kind = "gap"
+            payload = {
+                "from_ts": str(stamp - MINUTE),
+                "to_ts": str(stamp),
+                "reason": "no_trade_confirmed",
+            }
         yield (
             canonical(
                 dict(
@@ -193,8 +588,8 @@ def _bars(row, series, instrument: str, imported_ns: int, *, legacy: bool = Fals
                     cursor=f"historical/{series.source}/{identity}{stamp}",
                     revision="0",
                     license=series.license,
-                    kind="bar_closed",
-                    payload={"open_ts": str(stamp - MINUTE), **values},
+                    kind=kind,
+                    payload=payload,
                 )
             )
             + b"\n"
@@ -481,7 +876,9 @@ def publish(
             ).fetchone()
             license_id = grants[0 if series.source == "ibkr" else 1]
             imported_ns = grants["imported_ns"]
-            query = """SELECT day,symbol FROM jobs WHERE state='complete' AND source=? AND day BETWEEN ? AND ?
+            query = """SELECT day,symbol FROM jobs
+                      WHERE (state='complete' OR (source='ibkr' AND state='sparse' AND cause IN ('settled_sparse','no_trade_confirmed')))
+                      AND source=? AND day BETWEEN ? AND ?
                       AND asset IN ('stock','etf')
                       AND bars IS NOT NULL"""
             parameters = (series.source, str(first), str(last))
@@ -510,6 +907,7 @@ def publish(
             day = date.fromisoformat(date_text)
             try:
                 can_release = release
+                sparse_presence: str | None = None
                 if bars:
                     row = db.execute(
                         "SELECT * FROM jobs WHERE day=? AND symbol=?",
@@ -521,6 +919,10 @@ def publish(
                         or row["source"] != series.source
                     ):
                         raise ValueError("minute staging changed")
+                    expected_count = (
+                        session_for(day).closes - session_for(day).opens
+                    ) // MINUTE
+                    sparse_presence = _settled_sparse_presence(row, expected_count)
                     instrument = f"{symbol}.{row['venue']}"
                     frames = _bars(row, series, instrument, imported_ns)
                 else:
@@ -557,6 +959,14 @@ def publish(
                     raise ValueError("different history version")
                 if not bars and not trades:
                     receipt = _publish_minutes(history, db, part, row, minute_budget)
+                elif sparse_presence is not None:
+                    receipt = _publish_sparse_bars(
+                        history,
+                        part,
+                        cast(BinaryIO, Lines(frames)),
+                        sparse_presence,
+                        expected_marker=row[marker],
+                    )
                 else:
                     try:
                         receipt = history.publish(
@@ -609,7 +1019,7 @@ def publish(
                     if bars:
                         updated = db.execute(
                             """UPDATE jobs SET archive=?,bars=CASE WHEN ? THEN NULL ELSE bars END
-                            WHERE day=? AND symbol=? AND updated_ns=? AND state='complete'
+                            WHERE day=? AND symbol=? AND updated_ns=? AND state=? AND cause IS ?
                             AND bars IS NOT NULL AND archive IS ?""",
                             (
                                 mark,
@@ -617,6 +1027,8 @@ def publish(
                                 date_text,
                                 symbol,
                                 row["updated_ns"],
+                                row["state"],
+                                row["cause"],
                                 row["archive"],
                             ),
                         )

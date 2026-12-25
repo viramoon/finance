@@ -21,7 +21,7 @@ use chrono::{NaiveDate, Utc};
 use finance_collector::{
     market_ingress::ProductPolicy,
     radar::{
-        bars::{Bar, OPEN},
+        bars::{Bar, GapClass, OPEN, SettledSparse, classify_minute_code, classify_session_gap},
         exact, morning_settlement, valid_root,
     },
 };
@@ -64,6 +64,17 @@ pub struct CoverageDay {
     minutes: String,
     state: String,
     reason: Option<String>,
+}
+
+impl CoverageDay {
+    pub fn gap_class(&self, is_option: bool) -> GapClass {
+        classify_session_gap(&self.state, self.reason.as_deref(), is_option)
+    }
+
+    pub fn minute_gap_class(&self, offset: usize) -> Option<GapClass> {
+        let code = *self.minutes.as_bytes().get(offset)?;
+        classify_minute_code(code, &self.state, self.reason.as_deref())
+    }
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -121,7 +132,12 @@ impl Day {
         }
         Ok(())
     }
-    fn finish(mut self, now: Clock, bars: &mut Vec<CoverageBar>) -> Result<CoverageDay> {
+    fn finish(
+        mut self,
+        now: Clock,
+        is_option: bool,
+        bars: &mut Vec<CoverageBar>,
+    ) -> Result<CoverageDay> {
         if self.date == now.day {
             let closed = ((now.ms.saturating_sub(2_000) / 60_000) as u16).max(self.start);
             for slot in self.mask.iter_mut().skip(usize::from(closed - self.start)) {
@@ -130,13 +146,19 @@ impl Day {
             self.bars.retain(|v| v.minute < closed);
         }
         bars.extend(self.bars);
-        Ok(CoverageDay {
+        let out = CoverageDay {
             session_date: self.date,
             start_minute: self.start,
             state: self.state.to_owned(),
             reason: self.reason,
             minutes: String::from_utf8(self.mask)?,
-        })
+        };
+        let _ = out.gap_class(is_option);
+        ensure!(
+            (0..out.minutes.len()).all(|i| out.minute_gap_class(i).is_some()),
+            "unclassified coverage minute code"
+        );
+        Ok(out)
     }
 }
 
@@ -223,7 +245,7 @@ impl CoverageQuery {
                     }
                 }
             }
-            days.push(day.finish(now, &mut bars)?);
+            days.push(day.finish(now, self.expiry.is_some(), &mut bars)?);
         }
         Ok(MinuteCoverage {
             access,
