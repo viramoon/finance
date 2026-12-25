@@ -10,6 +10,7 @@ from itertools import groupby
 import sqlite3
 from time import time_ns
 
+from ..ingest_archive import classify_session_gap
 from ..ingest_continuity import hydrate
 from ..ingest_minutes import NY, OPTIONS, ledger
 from ..ingest_snapshots import RequestError
@@ -44,6 +45,10 @@ from .terminal import request
 
 SECOND = 1_000_000_000
 JOB = "day=? AND root=? AND kind=? AND lo=? AND hi=?"
+
+
+def classify_work_gap(state: str, reason: str | None = None) -> str:
+    return classify_session_gap(state, reason, is_option=True)
 
 
 def enqueue(db, day, root, kind, lo=0, hi=DAY, due=0):

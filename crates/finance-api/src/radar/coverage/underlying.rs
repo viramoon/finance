@@ -20,6 +20,8 @@ fn cause(raw: &str) -> &'static str {
         "collecting" => "collecting",
         "in_flight" => "in_flight",
         "missing_minutes" => "missing_minutes",
+        "settled_sparse" => "settled_sparse",
+        "no_trade_confirmed" => "no_trade_confirmed",
         _ => "other",
     }
 }
@@ -28,7 +30,7 @@ pub(super) fn load(q: &CoverageQuery, db: &Connection, day: &mut Day, asset: &st
     let date = day.date.to_string();
     let mut stmt = db.prepare_cached(
         "SELECT source,asset,state,cause,expected,actual,
-        archive IS NOT NULL,CASE WHEN source='ibkr' AND length(bars)<=524288 THEN bars END
+        archive IS NOT NULL,CASE WHEN source='ibkr' AND length(bars)<=524288 THEN bars END,daily
         FROM jobs WHERE day=? AND symbol=?",
     )?;
     let mut rows = stmt.query(params![date, q.symbol])?;
@@ -54,8 +56,10 @@ pub(super) fn load(q: &CoverageQuery, db: &Connection, day: &mut Day, asset: &st
     let state: String = row.get(2)?;
     let reason: Option<String> = row.get(3)?;
     day.reason = reason.as_deref().map(|s| cause(s).to_string());
-    let expected = usize::from(row.get::<_, u16>(4)?);
-    let count = usize::from(row.get::<_, u16>(5)?);
+    let expected_u16 = row.get::<_, u16>(4)?;
+    let count_u16 = row.get::<_, u16>(5)?;
+    let expected = usize::from(expected_u16);
+    let count = usize::from(count_u16);
     if expected != day.mask.len() || reason.as_deref() == Some("damaged") {
         day.set("blocked", b'x');
         if expected != day.mask.len() {
@@ -63,8 +67,55 @@ pub(super) fn load(q: &CoverageQuery, db: &Connection, day: &mut Day, asset: &st
         }
         return Ok(());
     }
+    let archived = row.get::<_, bool>(6)?;
     let page: Option<Vec<u8>> = row.get(7)?;
-    if page.is_none() && row.get::<_, bool>(6)? && state == "complete" && count == expected {
+    let daily_raw: Option<String> = row.get(8)?;
+    if state == "sparse"
+        && matches!(
+            reason.as_deref(),
+            Some("settled_sparse" | "no_trade_confirmed")
+        )
+    {
+        let Some(meta) = daily_raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<SettledSparse>(s).ok())
+            .filter(|m| {
+                m.validate(expected_u16, count_u16) && Some(m.cause()) == reason.as_deref()
+            })
+        else {
+            day.set("blocked", b'x');
+            day.reason = Some("damaged".into());
+            return Ok(());
+        };
+        if page.is_none() && archived {
+            day.state = "settled_sparse";
+            for (slot, code) in day.mask.iter_mut().zip(meta.presence.bytes()) {
+                *slot = if code == b'b' { b'a' } else { b'n' };
+            }
+            return Ok(());
+        }
+        let Some(raw_page) = page.as_deref() else {
+            day.set("blocked", b'x');
+            day.reason = Some("damaged".into());
+            return Ok(());
+        };
+        let Ok(bars) = serde_json::from_slice::<Minutes>(raw_page) else {
+            day.set("blocked", b'x');
+            day.reason = Some("damaged".into());
+            return Ok(());
+        };
+        if !meta.matches_bars(&bars) {
+            day.set("blocked", b'x');
+            day.reason = Some("damaged".into());
+            return Ok(());
+        }
+        day.set("settled_sparse", b'n');
+        for (end, bar) in bars {
+            day.bar(end - 1, b'b', bar, asset != "index", None)?;
+        }
+        return Ok(());
+    }
+    if page.is_none() && archived && state == "complete" && count == expected {
         day.set("archived", b'a');
         return Ok(());
     }

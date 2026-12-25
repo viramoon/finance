@@ -121,34 +121,103 @@ def schedule(db, cfg, today, now):
     ]
 
 
-def backfill(db, cfg, today, now):
+MAX_BACKFILL_PENDING = 50_000
+MAX_BACKFILL_SCAN_DAYS = 64
+BACKFILL_INTERVAL_NS = 15 * SECOND
+
+
+def _latest_session_on_or_before(floor: date, cursor: date) -> date | None:
+    hi = cursor
+    while hi >= floor:
+        lo = max(floor, hi - timedelta(days=30))
+        days = sessions(lo, hi, allow_empty=True)
+        if days:
+            return days[-1].day
+        hi = lo - timedelta(days=1)
+    return None
+
+
+def backfill_progress(db, cfg, today: date) -> dict[str, object]:
+    pending = db.execute(
+        """SELECT count(*) FROM (
+             SELECT 1 FROM work INDEXED BY old_due
+             WHERE state IN ('waiting','retry') AND day<? LIMIT ?
+           )""",
+        (str(today), MAX_BACKFILL_PENDING + 1),
+    ).fetchone()[0]
+    if not cfg.history_start:
+        return {
+            "enabled": False,
+            "history_start": None,
+            "next_day": None,
+            "complete": True,
+            "pending_historical": pending,
+        }
+    floor = date.fromisoformat(cfg.history_start)
+    key = "before:" + sha256(cfg.scope()).hexdigest()
+    old = db.execute(
+        "SELECT through_day FROM schedules WHERE identity=?", (key,)
+    ).fetchone()
+    cursor = min(today, date.fromisoformat(old[0])) if old else today
+    next_day = _latest_session_on_or_before(floor, cursor) if cursor >= floor else None
+    return {
+        "enabled": True,
+        "history_start": cfg.history_start,
+        "next_day": str(next_day) if next_day is not None else None,
+        "complete": next_day is None,
+        "pending_historical": pending,
+    }
+
+
+def backfill(db, cfg, today, now, *, batch_days: int = 1):
     """Extend the same work queue backwards. Never enqueue decades in one pass."""
     if not cfg.history_start:
         return 0
+    if type(batch_days) is not int or batch_days < 1:
+        raise ValueError("invalid backfill batch window")
     key = "before:" + sha256(cfg.scope()).hexdigest()
     old = db.execute(
         "SELECT through_day FROM schedules WHERE identity=?", (key,)
     ).fetchone()
     floor = date.fromisoformat(cfg.history_start)
-    end = date.fromisoformat(old[0]) if old else today
-    if end < floor:
+    cursor = min(today, date.fromisoformat(old[0])) if old else today
+    if cursor < floor:
         return 0
     if db.execute(
-        """SELECT 1 FROM work INDEXED BY due WHERE state IN ('waiting','retry')
-                         AND next_ns<=? AND day<? LIMIT 1 OFFSET 50000""",
-        (now, str(today)),
+        """SELECT 1 FROM work INDEXED BY old_due WHERE state IN ('waiting','retry')
+                         AND day<? LIMIT 1 OFFSET ?""",
+        (str(today), MAX_BACKFILL_PENDING),
     ).fetchone():
         return 0
-    days = sessions(max(floor, end - timedelta(days=14)), end, allow_empty=True)
-    through = days[-1].day if days else floor
-    count = plan(db, cfg, through, through, now) if days else 0
-    # In a crash before this update, INSERT OR IGNORE will revisit the same day.
-    with db:
-        db.execute(
-            "INSERT OR REPLACE INTO schedules VALUES(?,?)",
-            (key, str(through - timedelta(days=1))),
-        )
-    return count
+    total = 0
+    planned_days = 0
+    scanned = 0
+    while (
+        cursor >= floor
+        and planned_days < batch_days
+        and scanned < MAX_BACKFILL_SCAN_DAYS
+    ):
+        through = _latest_session_on_or_before(floor, cursor)
+        if through is None:
+            with db:
+                db.execute(
+                    "INSERT OR REPLACE INTO schedules VALUES(?,?)",
+                    (key, str(floor - timedelta(days=1))),
+                )
+            break
+        added = plan(db, cfg, through, through, now)
+        cursor = through - timedelta(days=1)
+        # In a crash before this update, INSERT OR IGNORE will revisit the same day.
+        with db:
+            db.execute(
+                "INSERT OR REPLACE INTO schedules VALUES(?,?)",
+                (key, str(cursor)),
+            )
+        scanned += 1
+        if added > 0:
+            total += added
+            planned_days += 1
+    return total
 
 
 def drain(db, cfg, base, stop, *, limit, follow, emit):
@@ -175,8 +244,8 @@ def drain(db, cfg, base, stop, *, limit, follow, emit):
                 last_plan = today
                 last_live = 0
             if follow and cfg.history_start and monotonic_ns() >= next_backfill:
-                backfill(db, cfg, today, now)
-                next_backfill = monotonic_ns() + 60 * SECOND
+                backfill(db, cfg, today, now, batch_days=cfg.backfill_batch_days)
+                next_backfill = monotonic_ns() + BACKFILL_INTERVAL_NS
             if follow and monotonic_ns() >= last_live:
                 for d in active:
                     for root in cfg.focus:
@@ -195,6 +264,15 @@ def drain(db, cfg, base, stop, *, limit, follow, emit):
             if not job:
                 if not follow:
                     break
+                if (
+                    cfg.history_start
+                    and monotonic_ns() >= retry_after
+                    and backfill(
+                        db, cfg, today, now, batch_days=cfg.backfill_batch_days
+                    )
+                ):
+                    next_backfill = monotonic_ns() + BACKFILL_INTERVAL_NS
+                    continue
                 if publish(db, cfg, 64):
                     continue
                 if stop.wait(2):

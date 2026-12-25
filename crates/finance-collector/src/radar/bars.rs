@@ -226,6 +226,195 @@ pub fn session_bar(bars: &BTreeMap<u16, Bar>, end: u16) -> Option<Bar> {
     Some(bar)
 }
 
+pub const SETTLED_SPARSE_SCHEMA: &str = "settled-sparse.v1";
+pub const MIN_SPARSE_CONFIRMATIONS: u16 = 2;
+
+/// Unified explicit minute & session gap taxonomy across IBKR underlyings and
+/// ThetaData options. Missing or silent intervals are never zero-filled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GapClass {
+    /// Observed closed or provisional OHLCV bar (`b`, `p`, or released `a`/`s`).
+    RegularBar,
+    /// Source explicitly reported zero volume/trades (`z`, `q`) with OHLC kept `NULL`.
+    ExplicitZeroTrade,
+    /// Post-close multi-pass re-verified sparse omission (`settled_sparse` / `no_trade_confirmed`).
+    SettledSparse,
+    /// Full-day market holiday/weekend (`closed`) or outside scheduled half-day close.
+    MarketClosed,
+    /// Equity/ETF outside effective dated universe membership (`unlisted`).
+    Unlisted,
+    /// Option after expiry or morning-settled index/VX future on/after settlement (`outside`).
+    OutsideLifecycle,
+    /// Late / not-yet-published provider report (`unreported`, e.g. Theta HTTP 472).
+    Unreported,
+    /// Missing market data entitlement (`not_entitled` / `denied`).
+    Unauthorized,
+    /// Unsupported contract or request parameters (`parameters`, `oversized`, `contract`, `invalid`).
+    Unsupported,
+    /// Intraday unclosed/waiting or single-pass/transient gap awaiting retry (`pending`, `retry`).
+    RetryableMissing,
+    /// Quarantined for calendar, integrity, or scope review (`calendar`, `damaged`, `unselected`, `paused`).
+    Isolated,
+}
+
+pub fn classify_minute_code(
+    code: u8,
+    session_state: &str,
+    reason: Option<&str>,
+) -> Option<GapClass> {
+    match code {
+        b'b' | b'p' | b'a' | b's' => Some(GapClass::RegularBar),
+        b'z' | b'q' => Some(GapClass::ExplicitZeroTrade),
+        b'n' if session_state == "settled_sparse"
+            || matches!(reason, Some("settled_sparse" | "no_trade_confirmed")) =>
+        {
+            Some(GapClass::SettledSparse)
+        }
+        b'n' | b'l' | b'w' | b'f' => Some(GapClass::RetryableMissing),
+        b'r' => Some(match reason {
+            Some("unreported") => GapClass::Unreported,
+            _ => GapClass::RetryableMissing,
+        }),
+        b'u' => Some(if session_state == "unlisted" {
+            GapClass::Unlisted
+        } else {
+            GapClass::RetryableMissing
+        }),
+        b'x' => Some(classify_session_gap(session_state, reason, false)),
+        _ => None,
+    }
+}
+
+pub fn classify_session_gap(state: &str, reason: Option<&str>, is_option: bool) -> GapClass {
+    match state {
+        "complete" | "archived" | "seed" => GapClass::RegularBar,
+        "closed" => GapClass::MarketClosed,
+        "unlisted" => GapClass::Unlisted,
+        "outside" => GapClass::OutsideLifecycle,
+        "settled_sparse" => GapClass::SettledSparse,
+        "sparse" if matches!(reason, Some("settled_sparse" | "no_trade_confirmed")) => {
+            GapClass::SettledSparse
+        }
+        "checked" if is_option => GapClass::SettledSparse,
+        "paused" => GapClass::Isolated,
+        "blocked" => match reason {
+            Some("not_entitled" | "denied") => GapClass::Unauthorized,
+            Some("parameters" | "oversized" | "contract" | "invalid") => GapClass::Unsupported,
+            Some("calendar" | "damaged" | "unselected") => GapClass::Isolated,
+            _ => GapClass::Isolated,
+        },
+        "retry" => match reason {
+            Some("unreported") => GapClass::Unreported,
+            _ => GapClass::RetryableMissing,
+        },
+        "pending" | "waiting" | "running" | "partial" | "unplanned" => GapClass::RetryableMissing,
+        _ => GapClass::Isolated,
+    }
+}
+
+/// Durable metadata for an IBKR regular session whose sparse zero-trade omissions
+/// were confirmed across post-close re-verification passes without fabricating bars.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettledSparse {
+    pub schema: String,
+    pub expected: u16,
+    pub observed: u16,
+    pub confirmations: u16,
+    /// ASCII mask of length `expected` (`OPEN..OPEN+expected` start minutes):
+    /// `'b'` = observed validated OHLCV bar, `'n'` = confirmed no-trade omission.
+    pub presence: String,
+    /// Aggregate OHLCV across ONLY the observed traded bars (`None` when `observed == 0`).
+    pub observed_bar: Option<Bar>,
+}
+
+impl SettledSparse {
+    pub fn from_session(bars: &BTreeMap<u16, Bar>, end: u16, confirmations: u16) -> Option<Self> {
+        if !(OPEN + 1..=CLOSE).contains(&end) || confirmations < MIN_SPARSE_CONFIRMATIONS {
+            return None;
+        }
+        let expected = end - OPEN;
+        let observed = u16::try_from(bars.len()).ok()?;
+        if observed >= expected
+            || bars
+                .iter()
+                .any(|(&m, b)| !(OPEN + 1..=end).contains(&m) || !b.valid())
+        {
+            return None;
+        }
+        let mut presence = String::with_capacity(usize::from(expected));
+        let mut agg: Option<Bar> = None;
+        for m in OPEN + 1..=end {
+            if let Some(&bar) = bars.get(&m) {
+                presence.push('b');
+                if let Some(current) = &mut agg {
+                    current.join(bar);
+                } else {
+                    agg = Some(bar);
+                }
+            } else {
+                presence.push('n');
+            }
+        }
+        let out = Self {
+            schema: SETTLED_SPARSE_SCHEMA.to_owned(),
+            expected,
+            observed,
+            confirmations,
+            presence,
+            observed_bar: agg,
+        };
+        out.validate(expected, observed).then_some(out)
+    }
+
+    pub fn cause(&self) -> &'static str {
+        if self.observed == 0 {
+            "no_trade_confirmed"
+        } else {
+            "settled_sparse"
+        }
+    }
+
+    pub fn validate(&self, expected: u16, observed: u16) -> bool {
+        self.schema == SETTLED_SPARSE_SCHEMA
+            && (1..=CLOSE - OPEN).contains(&expected)
+            && self.expected == expected
+            && self.observed == observed
+            && observed < expected
+            && self.confirmations >= MIN_SPARSE_CONFIRMATIONS
+            && self.presence.len() == usize::from(expected)
+            && self.presence.bytes().all(|c| matches!(c, b'b' | b'n'))
+            && self.presence.bytes().filter(|&c| c == b'b').count() == usize::from(observed)
+            && match (observed, self.observed_bar) {
+                (0, None) => true,
+                (1.., Some(bar)) => bar.valid(),
+                _ => false,
+            }
+    }
+
+    pub fn matches_bars(&self, bars: &BTreeMap<u16, Bar>) -> bool {
+        if bars.len() != usize::from(self.observed) {
+            return false;
+        }
+        let mut agg: Option<Bar> = None;
+        for (idx, code) in self.presence.bytes().enumerate() {
+            let minute = OPEN + 1 + idx as u16;
+            match (code, bars.get(&minute)) {
+                (b'b', Some(&bar)) if bar.valid() => {
+                    if let Some(current) = &mut agg {
+                        current.join(bar);
+                    } else {
+                        agg = Some(bar);
+                    }
+                }
+                (b'n', None) => {}
+                _ => return false,
+            }
+        }
+        agg == self.observed_bar
+    }
+}
+
 /// Rebuild from at most one session so that historical revisions are honored.
 /// Gaps reset the rolling window. An incomplete day cannot produce a session VWAP.
 pub fn scan(bars: &BTreeMap<u16, Bar>, cutoff: u16) -> Scan {
@@ -335,4 +524,116 @@ pub fn scan_observing(
 
 fn cross_below(before: Option<D>, now: Option<D>) -> bool {
     before.is_some_and(|v| v > D::from(30)) && now.is_some_and(|v| v <= D::from(30))
+}
+
+#[cfg(test)]
+mod gap_taxonomy_tests {
+    use super::*;
+
+    #[test]
+    fn unified_taxonomy_distinguishes_zero_trade_sparse_closed_outside_and_refusals() {
+        assert_eq!(
+            classify_minute_code(b'b', "complete", None),
+            Some(GapClass::RegularBar)
+        );
+        assert_eq!(
+            classify_minute_code(b'p', "pending", None),
+            Some(GapClass::RegularBar)
+        );
+        assert_eq!(
+            classify_minute_code(b'z', "checked", None),
+            Some(GapClass::ExplicitZeroTrade)
+        );
+        assert_eq!(
+            classify_minute_code(b'q', "pending", None),
+            Some(GapClass::ExplicitZeroTrade)
+        );
+        assert_eq!(
+            classify_minute_code(b'n', "settled_sparse", Some("settled_sparse")),
+            Some(GapClass::SettledSparse)
+        );
+        assert_eq!(
+            classify_minute_code(b'n', "settled_sparse", Some("no_trade_confirmed")),
+            Some(GapClass::SettledSparse)
+        );
+        assert_eq!(
+            classify_minute_code(b'n', "retry", Some("partial")),
+            Some(GapClass::RetryableMissing)
+        );
+        assert_eq!(
+            classify_minute_code(b'r', "retry", Some("unreported")),
+            Some(GapClass::Unreported)
+        );
+        assert_eq!(
+            classify_session_gap("closed", None, false),
+            GapClass::MarketClosed
+        );
+        assert_eq!(
+            classify_session_gap("unlisted", None, false),
+            GapClass::Unlisted
+        );
+        assert_eq!(
+            classify_session_gap("outside", None, true),
+            GapClass::OutsideLifecycle
+        );
+        assert_eq!(
+            classify_session_gap("retry", Some("unreported"), true),
+            GapClass::Unreported
+        );
+        assert_eq!(
+            classify_session_gap("blocked", Some("not_entitled"), false),
+            GapClass::Unauthorized
+        );
+        assert_eq!(
+            classify_session_gap("blocked", Some("denied"), true),
+            GapClass::Unauthorized
+        );
+        for unsupported in ["parameters", "oversized", "contract", "invalid"] {
+            assert_eq!(
+                classify_session_gap("blocked", Some(unsupported), true),
+                GapClass::Unsupported
+            );
+        }
+        assert_eq!(
+            classify_session_gap("retry", Some("partial"), false),
+            GapClass::RetryableMissing
+        );
+        assert_eq!(
+            classify_session_gap("pending", Some("collecting"), false),
+            GapClass::RetryableMissing
+        );
+    }
+
+    #[test]
+    fn settled_sparse_bitmap_never_fabricates_bars_and_detects_tampering() {
+        let first = Bar::parse("10.25", "10.50", "10.00", "10.40", "12.5").unwrap();
+        let last = Bar::parse("10.45", "10.80", "10.10", "10.75", "7.5").unwrap();
+        let mut bars = BTreeMap::from([(571, first), (780, last)]);
+        assert!(session_bar(&bars, 780).is_none());
+        assert!(SettledSparse::from_session(&bars, 780, 1).is_none());
+
+        let settled = SettledSparse::from_session(&bars, 780, 2).unwrap();
+        assert_eq!(settled.cause(), "settled_sparse");
+        assert_eq!(settled.expected, 210);
+        assert_eq!(settled.observed, 2);
+        assert!(settled.presence.starts_with('b'));
+        assert!(settled.presence.ends_with('b'));
+        assert_eq!(settled.presence.bytes().filter(|&c| c == b'n').count(), 208);
+        let agg = settled.observed_bar.unwrap();
+        assert_eq!(exact(agg.open), "10.25");
+        assert_eq!(exact(agg.high), "10.8");
+        assert_eq!(exact(agg.low), "10");
+        assert_eq!(exact(agg.close), "10.75");
+        assert_eq!(exact(agg.volume), "20");
+        assert!(settled.matches_bars(&bars));
+
+        bars.insert(572, first);
+        assert!(!settled.matches_bars(&bars));
+
+        let empty = SettledSparse::from_session(&BTreeMap::new(), 780, 2).unwrap();
+        assert_eq!(empty.cause(), "no_trade_confirmed");
+        assert!(empty.observed_bar.is_none());
+        assert!(empty.presence.bytes().all(|c| c == b'n'));
+        assert!(empty.matches_bars(&BTreeMap::new()));
+    }
 }

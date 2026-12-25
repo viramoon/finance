@@ -165,3 +165,91 @@ fn partial_ib_page_uses_start_minutes_and_preserves_observed_bars_only() {
         .unwrap();
     assert!(read("TEST").is_err());
 }
+
+#[test]
+fn settled_sparse_ib_coverage_preserves_presence_bitmap_before_and_after_release() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!("../../../../../sql/market-minutes.sql"))
+        .unwrap();
+    let bar = Bar::parse("12.01", "12.2", "12", "12.02", "3.5").unwrap();
+    let sparse_bars = crate::radar::model::Minutes::from([(571, bar), (573, bar)]);
+    let sparse_meta = SettledSparse::from_session(&sparse_bars, 780, 2).unwrap();
+    let empty_meta = SettledSparse::from_session(&Default::default(), 960, 2).unwrap();
+    db.execute_batch(
+        "INSERT INTO handoff VALUES(1,1,NULL,'synthetic','h','2025-11-25','2025-12-01','2025-11-25','r',0,1,'{}');
+         INSERT INTO listings VALUES('TEST','NASDAQ','stock','2025-11-25',NULL,12);",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO jobs(day,symbol,asset,venue,source,state,cause,expected,actual,bars,daily,archive)
+         VALUES('2025-11-28','TEST','stock','NASDAQ','ibkr','sparse','settled_sparse',210,2,?1,?2,NULL)",
+        params![
+            serde_json::to_vec(&sparse_bars).unwrap(),
+            serde_json::to_string(&sparse_meta).unwrap()
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO jobs(day,symbol,asset,venue,source,state,cause,expected,actual,bars,daily,archive)
+         VALUES('2025-11-26','TEST','stock','NASDAQ','ibkr','sparse','no_trade_confirmed',390,0,?1,?2,NULL)",
+        params![b"{}".as_slice(), serde_json::to_string(&empty_meta).unwrap()],
+    )
+    .unwrap();
+
+    let load = |detail: Option<&str>| {
+        let mut q = query(false);
+        q.start = "2025-11-26".parse().unwrap();
+        q.end = "2025-11-28".parse().unwrap();
+        q.detail = detail.map(|d| d.parse().unwrap());
+        q.load(
+            &db,
+            &cfg(),
+            clock(),
+            cfg().ib.as_ref().unwrap().access.clone(),
+        )
+        .unwrap()
+    };
+
+    let staged = load(Some("2025-11-28"));
+    assert_eq!(staged.days[0].state, "settled_sparse");
+    assert_eq!(staged.days[0].reason.as_deref(), Some("no_trade_confirmed"));
+    assert_eq!(staged.days[0].gap_class(false), GapClass::SettledSparse);
+    assert_eq!(
+        staged.days[0].minute_gap_class(0),
+        Some(GapClass::SettledSparse)
+    );
+    assert!(staged.days[0].minutes.bytes().all(|c| c == b'n'));
+    assert_eq!(staged.days[1].gap_class(false), GapClass::MarketClosed);
+    assert_eq!(staged.days[2].state, "settled_sparse");
+    assert_eq!(staged.days[2].reason.as_deref(), Some("settled_sparse"));
+    assert_eq!(&staged.days[2].minutes[..4], "bnbn");
+    assert_eq!(
+        staged.days[2].minute_gap_class(0),
+        Some(GapClass::RegularBar)
+    );
+    assert_eq!(
+        staged.days[2].minute_gap_class(1),
+        Some(GapClass::SettledSparse)
+    );
+    assert_eq!(staged.bars.len(), 2);
+
+    // Release local bars after dual-replica archival: presence bitmap stays exact
+    db.execute_batch(
+        "UPDATE jobs SET bars=NULL,archive='key:sha256' WHERE day IN ('2025-11-26','2025-11-28')",
+    )
+    .unwrap();
+    let released = load(Some("2025-11-28"));
+    assert_eq!(released.days[0].state, "settled_sparse");
+    assert!(released.days[0].minutes.bytes().all(|c| c == b'n'));
+    assert_eq!(released.days[2].state, "settled_sparse");
+    assert_eq!(&released.days[2].minutes[..4], "anan");
+    assert!(released.bars.is_empty());
+
+    // Tampered bitmap metadata is immediately quarantined as damaged
+    db.execute_batch("UPDATE jobs SET daily='{}' WHERE day='2025-11-28'")
+        .unwrap();
+    let damaged = load(None);
+    assert_eq!(damaged.days[2].state, "blocked");
+    assert_eq!(damaged.days[2].reason.as_deref(), Some("damaged"));
+    assert_eq!(damaged.days[2].gap_class(false), GapClass::Isolated);
+}

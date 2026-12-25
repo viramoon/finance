@@ -100,6 +100,7 @@ class Settings:
     intraday_ohlc: tuple[str, ...] = ()
     # The Terminal subscription, not the cash market roster, determines coverage.
     history_start: str | None = None
+    backfill_batch_days: int = 2
     all_details: bool = False
     archive_config: str | None = None
 
@@ -147,6 +148,7 @@ class Settings:
         integer(cfg.start_minute, 0, 570)
         integer(cfg.slice_minutes, 1, 1440)
         integer(cfg.min_free_mb, 128, 10_000_000)
+        integer(cfg.backfill_batch_days, 1, 30)
         if any(
             type(b) is not bool
             for b in (cfg.all_roots, cfg.minutes, cfg.daily_greeks, cfg.trade_quotes)
