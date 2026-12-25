@@ -107,8 +107,6 @@ _CODE_PATH_MARKERS: tuple[str, ...] = (
     "os.system",
 )
 
-type HyperParamValue = int | bool | str | Decimal | tuple[int, ...]
-
 
 class ModelArtifactError(ObjectContractError):
     """Base violation for model-artifact.v1 safety, leakage, or schema bounds."""
@@ -321,7 +319,9 @@ def verify_safe_weights_bytes(
             raise UnsafeModelFormatError("safetensors payload contains zero tensors")
 
 
-def _serialize_hparam(val: HyperParamValue) -> dict[str, Any]:
+def _serialize_hparam(
+    val: int | bool | str | Decimal | tuple[int, ...],
+) -> dict[str, Any]:
     if type(val) is bool:
         return {"type": "bool", "value": val}
     if type(val) is int:
@@ -335,7 +335,9 @@ def _serialize_hparam(val: HyperParamValue) -> dict[str, Any]:
     raise PrecisionViolationError(f"Unsupported hyperparameter value {val!r}")
 
 
-def _deserialize_hparam(raw: Mapping[str, Any]) -> HyperParamValue:
+def _deserialize_hparam(
+    raw: Mapping[str, Any],
+) -> int | bool | str | Decimal | tuple[int, ...]:
     if not isinstance(raw, Mapping) or set(raw.keys()) != {"type", "value"}:
         raise ModelArtifactError("Invalid serialized hyperparameter")
     htype, val = raw["type"], raw["value"]
@@ -429,7 +431,9 @@ class PreprocessingStep:
     step_id: str
     op: str
     fit_scope: str = "train_only"
-    params: Mapping[str, HyperParamValue] = MappingProxyType({})
+    params: Mapping[str, int | bool | str | Decimal | tuple[int, ...]] = (
+        MappingProxyType({})
+    )
 
     def __post_init__(self) -> None:
         if not isinstance(self.step_id, str) or not _IDENT_RE.fullmatch(self.step_id):
@@ -447,7 +451,7 @@ class PreprocessingStep:
             )
         if not isinstance(self.params, Mapping):
             raise ModelArtifactError("Preprocessing params must be a mapping")
-        cleaned: dict[str, HyperParamValue] = {}
+        cleaned: dict[str, int | bool | str | Decimal | tuple[int, ...]] = {}
         for k, v in sorted(self.params.items()):
             if not isinstance(k, str) or not _IDENT_RE.fullmatch(k):
                 raise ModelArtifactError(f"Invalid preprocessing param key {k!r}")
@@ -672,15 +676,16 @@ class EvaluationSummary:
 
 
 def _validate_bounded_hyperparameters(
-    architecture_id: str, hyperparameters: Mapping[str, HyperParamValue]
-) -> Mapping[str, HyperParamValue]:
+    architecture_id: str,
+    hyperparameters: Mapping[str, int | bool | str | Decimal | tuple[int, ...]],
+) -> Mapping[str, int | bool | str | Decimal | tuple[int, ...]]:
     require_instance(
         hyperparameters,
         Mapping,
         ModelArtifactError,
         "hyperparameters must be a mapping",
     )
-    cleaned: dict[str, HyperParamValue] = {}
+    cleaned: dict[str, int | bool | str | Decimal | tuple[int, ...]] = {}
     for k, v in sorted(hyperparameters.items()):
         if not isinstance(k, str) or not _IDENT_RE.fullmatch(k):
             raise ModelArtifactError(f"Invalid hyperparameter key {k!r}")
@@ -779,7 +784,7 @@ class ModelArtifact:
     label_spec: LabelSpec
     preprocessing: tuple[PreprocessingStep, ...]
     architecture_id: str
-    hyperparameters: Mapping[str, HyperParamValue]
+    hyperparameters: Mapping[str, int | bool | str | Decimal | tuple[int, ...]]
     training_config: TrainingConfig
     weights_format: str
     weights_sha256: str

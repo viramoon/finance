@@ -27,6 +27,7 @@ from ..core.research_dataset import (
 )
 from ..core.research_decimal import RESEARCH_CONTEXT
 from ..core.research_plan import check_int, decode, encode
+from .research_factors import FactorParameter
 
 
 FACTOR_DAG_SCHEMA = "factor-dag.v1"
@@ -84,8 +85,6 @@ _IDENT_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _PARAM_REF_RE = re.compile(r"\$([a-z][a-z0-9_]{0,63})")
 _CALENDAR_RE = re.compile(r"[A-Z0-9]{2,16}")
 
-type ScalarParam = int | bool | str | Decimal
-
 
 class FactorDagError(ObjectContractError):
     """Base validation error for factor-dag.v1 definitions, instances, and snapshots."""
@@ -123,7 +122,7 @@ def _check_ident(value: str, *, field_name: str) -> str:
     return value
 
 
-def _serialize_param_value(value: ScalarParam) -> dict[str, Any]:
+def _serialize_param_value(value: FactorParameter) -> dict[str, Any]:
     if type(value) is bool:
         return {"type": "bool", "value": value}
     if type(value) is int:
@@ -135,7 +134,7 @@ def _serialize_param_value(value: ScalarParam) -> dict[str, Any]:
     raise PrecisionViolationError(f"Unsupported parameter value {value!r}")
 
 
-def _deserialize_param_value(raw: Mapping[str, Any]) -> ScalarParam:
+def _deserialize_param_value(raw: Mapping[str, Any]) -> FactorParameter:
     if not isinstance(raw, Mapping) or set(raw.keys()) != {"type", "value"}:
         raise FactorDagError("Invalid serialized parameter value")
     ptype = raw["type"]
@@ -165,7 +164,7 @@ class ParameterSpec:
 
     name: str
     param_type: str
-    default: ScalarParam | None = None
+    default: FactorParameter | None = None
     min_value: int | Decimal | None = None
     max_value: int | Decimal | None = None
 
@@ -220,7 +219,7 @@ class ParameterSpec:
             validated = self.validate_value(self.default)
             object.__setattr__(self, "default", validated)
 
-    def validate_value(self, value: object) -> ScalarParam:
+    def validate_value(self, value: object) -> FactorParameter:
         if isinstance(value, float):
             raise PrecisionViolationError(
                 f"Floating-point parameter value forbidden for {self.name!r}"
@@ -435,7 +434,7 @@ class DagNode:
     node_id: str
     op: str
     args: tuple[str, ...]
-    params: Mapping[str, ScalarParam] = MappingProxyType({})
+    params: Mapping[str, FactorParameter] = MappingProxyType({})
 
     def __post_init__(self) -> None:
         _check_ident(self.node_id, field_name="node_id")
@@ -460,7 +459,7 @@ class DagNode:
 
         if not isinstance(self.params, Mapping):
             raise FactorDagError("Node params must be a mapping")
-        cleaned_params: dict[str, ScalarParam] = {}
+        cleaned_params: dict[str, FactorParameter] = {}
         for k, v in sorted(self.params.items()):
             _check_ident(k, field_name="node param key")
             if isinstance(v, float):
@@ -511,7 +510,7 @@ class DagNode:
         )
 
 
-def _is_param_ref(val: ScalarParam) -> str | None:
+def _is_param_ref(val: FactorParameter) -> str | None:
     if isinstance(val, str):
         m = _PARAM_REF_RE.fullmatch(val)
         if m:
@@ -630,7 +629,7 @@ def _validate_node_arity_and_static_params(node: DagNode) -> None:
 
 
 def _node_warmup_contribution(
-    op: str, resolved_params: Mapping[str, ScalarParam]
+    op: str, resolved_params: Mapping[str, FactorParameter]
 ) -> int:
     if op == "lag":
         periods = resolved_params["periods"]
@@ -870,9 +869,9 @@ class FactorDefinitionVersion:
         return tuple(sorted(refs, key=ObjectRef.sort_key))
 
     def _resolve_node_params(
-        self, node: DagNode, bound_params: Mapping[str, ScalarParam]
-    ) -> dict[str, ScalarParam]:
-        resolved: dict[str, ScalarParam] = {}
+        self, node: DagNode, bound_params: Mapping[str, FactorParameter]
+    ) -> dict[str, FactorParameter]:
+        resolved: dict[str, FactorParameter] = {}
         for k, v in node.params.items():
             pname = _is_param_ref(v)
             if pname is not None:
@@ -881,7 +880,9 @@ class FactorDefinitionVersion:
                 resolved[k] = v
         return resolved
 
-    def _derive_warmup_for_params(self, bound_params: Mapping[str, ScalarParam]) -> int:
+    def _derive_warmup_for_params(
+        self, bound_params: Mapping[str, FactorParameter]
+    ) -> int:
         warmup_by_symbol: dict[str, int] = {
             inp.alias: inp.upstream_warmup_bars for inp in self.inputs
         }
@@ -894,7 +895,7 @@ class FactorDefinitionVersion:
 
     def instantiate(
         self,
-        parameter_values: Mapping[str, ScalarParam] | None = None,
+        parameter_values: Mapping[str, FactorParameter] | None = None,
     ) -> "FactorParameterInstance":
         """Bind concrete parameters to create a Tier-2 FactorParameterInstance with derived warmup_bars."""
         supplied = dict(parameter_values or {})
@@ -902,7 +903,7 @@ class FactorDefinitionVersion:
         unknown = set(supplied) - set(spec_by_name)
         if unknown:
             raise FactorDagError(f"Unknown parameter(s) {sorted(unknown)}")
-        bound: dict[str, ScalarParam] = {}
+        bound: dict[str, FactorParameter] = {}
         for name, spec in sorted(spec_by_name.items()):
             if name in supplied:
                 bound[name] = spec.validate_value(supplied[name])
@@ -1086,7 +1087,7 @@ class FactorParameterInstance:
     """Tier 2: Bound parameter instantiation of a FactorDefinitionVersion with exact warmup_bars."""
 
     definition: FactorDefinitionVersion
-    parameter_values: Mapping[str, ScalarParam]
+    parameter_values: Mapping[str, FactorParameter]
     derived_warmup_bars: int
     warmup_bars: int
 
@@ -1221,7 +1222,7 @@ class FactorObservationSnapshot:
     envelope: Envelope
     definition_ref: ObjectRef
     parameter_instance_digest: str
-    parameter_values: Mapping[str, ScalarParam]
+    parameter_values: Mapping[str, FactorParameter]
     warmup_bars: int
     dataset_snapshot_refs: tuple[ObjectRef, ...]
     window_start_ns: int
@@ -1413,7 +1414,7 @@ def _solve_linear_decimal(
 def _eval_dag_node(
     *,
     node: DagNode,
-    resolved_params: Mapping[str, ScalarParam],
+    resolved_params: Mapping[str, FactorParameter],
     tensors: Mapping[str, Mapping[str, Sequence[Decimal | None]]],
     asset_ids: tuple[str, ...],
     t_len: int,
