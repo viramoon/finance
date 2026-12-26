@@ -154,6 +154,7 @@ class Ledger:
         self.ex = ex
         self.grant = grant
         self.monitor = monitor
+        self.last_transfer: tuple[int, int] | None = None
         self.db = protected_db(ex.state.root / "charges.sqlite")
         self.db.executescript("""
           CREATE TABLE IF NOT EXISTS outbox (
@@ -316,6 +317,7 @@ class Ledger:
         )
 
     def load(self, m: Release, policy) -> bytes:
+        self.last_transfer = None
         m.checked_worker()
         row = None
         if m.request.compute == "data_local" and not self.input_cached(m):
@@ -337,6 +339,7 @@ class Ledger:
             raise
         if row is not None:
             self.input_received(row, len(data))
+        downloaded, reused = (len(data), 0) if row is not None else (0, len(data))
         if isinstance(m.plan, EvidencePlan):
             from ...data_layer.event_projection import check_split, filename, index
 
@@ -365,12 +368,14 @@ class Ledger:
                         if len(cached) != size:
                             raise Conflict("Unexpected event slice size")
                         self.ex.state.put(name, verify(cached, key))
+                        downloaded += size
                         with self.db:
                             self.db.execute(
                                 "INSERT OR REPLACE INTO development_cache VALUES(?,?,?)",
                                 (key, size, time.time_ns()),
                             )
                     else:
+                        reused += size
                         with self.db:
                             self.db.execute(
                                 "UPDATE development_cache SET touched=? WHERE sha256=?",
@@ -384,6 +389,7 @@ class Ledger:
                     m.request.train,
                     m.request.validation,
                 )
+        self.last_transfer = (downloaded, reused)
         return data
 
     def _reserve_time(self, attempt, check_id, key, started, device, seconds):

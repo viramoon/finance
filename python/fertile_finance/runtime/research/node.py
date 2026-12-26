@@ -27,6 +27,7 @@ from .exchange import (
     private_json,
     put,
 )
+from .execution_trace import Trace
 from .ledger import Ledger
 from .package import DAILY_ENTRY, EVENT_ENTRY, EngineChanged, checked_source
 from .publish import prepare, synthetic
@@ -214,6 +215,7 @@ class Node:
         self.grant = grant
         self.final_source = final_source
         self.ledger = Ledger(ex, grant, monitor)
+        self._claimed: tuple[str, Trace] | None = None
         self.proof = proof
         self.announced = {}
         self.skips: dict[str, str] = {}
@@ -372,6 +374,7 @@ class Node:
             raise PermissionError("Worker witness storage unavailable") from None
 
     def claim(self, view: View, job: Job, device: str) -> Event:
+        trace = Trace()
         m = view.manifest
         r = m.request
         if (self.only and r.key != self.only) or (
@@ -399,12 +402,15 @@ class Node:
                 raise YieldWork("Admission changed")
             self._check_claim_storage()
         # Check the input first. A missing or corrupt dependency costs no attempt.
+        trace.begin("local_prepare")
         study = self.ledger.load(m, self.monitor.policy)
+        trace.transfer = self.ledger.last_transfer
         if isinstance(m.plan, EvidencePlan) and job.phase == "candidate":
             self.ledger.stage_room(m.plan, study, self.monitor.policy, final=False)
         # Complete local preparation, including the potentially slow fsync,
         # before the last control read. Recheck all selected purposes on exit.
         self._check_claim_storage(probe=True)
+        trace.begin("data_check")
         with self.ex.authorized(r, self.grant, *purposes):
             if self.ex.directive(r, require_settled=True) != new.directive:
                 raise YieldWork("Admission changed during input transfer")
@@ -419,10 +425,13 @@ class Node:
         event = Event.claim(
             job, self.session, view.directive.revision, now, lease, device
         )
+        trace.begin("claim")
         self.ledger.event(r.key, event)
         if not self.ledger.flush(m, int(time.time())):
             raise YieldWork("Offline before claim confirmation")
         self.announce(m, device, "busy")
+        trace.begin(None)
+        self._claimed = (event.attempt, trace)
         return event
 
     def reveal(
@@ -495,10 +504,17 @@ class Node:
     def execute(self, m: Release, claim: Event) -> str:
         start = time.monotonic()
         cpu = _cpu_ms()
+        trace = (
+            self._claimed[1]
+            if self._claimed and self._claimed[0] == claim.attempt
+            else Trace(current=None)
+        )
+        self._claimed = None
         try:
             with self.ex.authorized(m.request, self.grant, "research"):
-                return self._execute(m, claim)
+                return self._execute(m, claim, trace)
         except PermissionError:
+            trace.reason = "permission"
             return "denied"
         finally:
             self.ledger.account(
@@ -507,7 +523,9 @@ class Node:
                 int(1000 * (time.monotonic() - start)) if claim.device == "gpu" else 0,
             )
 
-    def _execute(self, m: Release, claim: Event) -> str:
+            trace.save(self.ex.state, m, claim)
+
+    def _execute(self, m: Release, claim: Event, trace: Trace) -> str:
         r = m.request
         key = r.key
         job = claim.job
@@ -573,6 +591,7 @@ class Node:
                 step("renewed")
 
         try:
+            trace.begin("data_check")
             view = View.read(self.ex, m, int(time.time()))
             att = view.attempts.get(claim.attempt)
             if (
@@ -589,8 +608,10 @@ class Node:
             # reduces waste, correctness comes from content-based acceptance.
             others = sorted(a.first.attempt for a in view.active if a.first.job == job)
             if not others or others[0] != claim.attempt:
+                trace.reason = "concurrent"
                 raise YieldWork("Concurrent work observed")
             check(force=True)
+            trace.begin("local_prepare")
             study = m.load_input(self.ex, self.grant)
             holdout = (
                 self.reveal(view, study, check, attempt=claim.attempt)
@@ -606,6 +627,7 @@ class Node:
                 else self.final_source
             )
             m.checked_worker()
+            trace.begin("compute")
             cached_name = f"verified-{job.experiment}.json"
             cache = self.ex.state.get(cached_name)
             cached = False
@@ -628,6 +650,7 @@ class Node:
                     check,
                     event_source,
                 )
+                trace.released = True
             check(local_only=True)
             if experiment(m.plan, job.lag, frozen=view.frozen) != job.experiment:
                 raise Conflict("Stale dependency key")
@@ -650,6 +673,7 @@ class Node:
                 cpu = evaluate_trial(
                     m.plan, *panel(m.plan, study, holdout), job.lag, view.frozen
                 )
+            trace.begin("result")
             if encode(cpu) != encode(candidate):
                 raise Conflict("Independent CPU replay mismatch")
             check(local_only=True)
@@ -664,6 +688,7 @@ class Node:
                 raw,
                 purpose="holdout" if job.phase == "holdout" else "research",
             )
+            trace.begin("return")
             step("checkpoint", result=receipt, cached=cached)
             check(force=True)
             if encode(result_for(self.ex, m, job, receipt)) != encode(cpu):
@@ -678,6 +703,7 @@ class Node:
                 after.status in ("review", "cancelled")
                 or after.attempts[claim.attempt].state != "accepted"
             ):
+                trace.reason = "review"
                 return "review"
             self.announce(m, device, "ready")
             return "accepted"
@@ -696,6 +722,20 @@ class Node:
                 if isinstance(error, YieldWork)
                 else "failed"
             )
+            if trace.reason is None:
+                trace.reason = (
+                    "permission"
+                    if isinstance(error, PermissionError)
+                    else "timeout"
+                    if isinstance(error, TimeoutError)
+                    else "engine_changed"
+                    if isinstance(error, EngineChanged)
+                    else "yielded"
+                    if isinstance(error, YieldWork)
+                    else "io"
+                    if isinstance(error, OSError)
+                    else "failed"
+                )
             if event.kind not in ("accepted", "failed", "expired", "yielded"):
                 if event.kind == "completed" and kind == "yielded":
                     kind = "expired"
