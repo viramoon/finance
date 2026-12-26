@@ -8,6 +8,8 @@ import json
 import sys
 import time
 
+from ..core.source_events import observe, record, status_error
+
 _HOST = "api.hyperliquid.xyz"
 _COINS = ("BTC", "ETH", "SOL")
 _CHANNELS = ("l2Book", "trades", "activeAssetCtx")
@@ -21,13 +23,23 @@ class SessionLost(Exception):
 
 def _request_metadata(connection_factory=HTTPSConnection):
     conn = connection_factory(_HOST, timeout=_TIMEOUT)
+    with observe("hyperliquid") as facts:
+        return _read_metadata(conn, facts)
+
+
+def _read_metadata(conn, facts):
     try:
-        conn.request("POST", "/info", b'{"type":"meta"}', {"Content-Type": "application/json"})
+        conn.request(
+            "POST", "/info", b'{"type":"meta"}', {"Content-Type": "application/json"}
+        )
         with conn.getresponse() as response:
             if response.status != 200:
+                facts["outcome"] = status_error(response.status)
                 raise SessionLost(f"metadata HTTP {response.status}")
             body = response.read(_MAX_MESSAGE + 1)
+        facts["download_bytes"] = len(body)
         if len(body) > _MAX_MESSAGE:
+            facts["outcome"] = "data_anomaly"
             raise SessionLost("metadata response exceeded limit")
         return body.decode("utf-8")
     except (HTTPException, OSError, UnicodeError) as exc:
@@ -71,7 +83,11 @@ class _NautilusSession:
 
 
 async def _connect():
-    from nautilus_trader.core.nautilus_pyo3 import WebSocketClient, WebSocketClientError, WebSocketConfig
+    from nautilus_trader.core.nautilus_pyo3 import (
+        WebSocketClient,
+        WebSocketClientError,
+        WebSocketConfig,
+    )
 
     session = _NautilusSession(WebSocketClientError)
     config = WebSocketConfig(
@@ -85,7 +101,9 @@ async def _connect():
     )
     try:
         session._client = await asyncio.wait_for(
-            WebSocketClient.connect(asyncio.get_running_loop(), config, session._on_message),
+            WebSocketClient.connect(
+                asyncio.get_running_loop(), config, session._on_message
+            ),
             timeout=_TIMEOUT,
         )
     except (WebSocketClientError, RuntimeError, OSError, TimeoutError):
@@ -94,25 +112,34 @@ async def _connect():
 
 
 def _emit(event, timestamp, **fields):
-    print(json.dumps({"event": event, "receive_ts": str(timestamp), **fields}), flush=True)
+    print(
+        json.dumps({"event": event, "receive_ts": str(timestamp), **fields}), flush=True
+    )
 
 
 async def _stream_session(session, coins, emit):
     pending = {(coin, channel) for coin in coins for channel in _CHANNELS}
     for coin in coins:
         for channel in _CHANNELS:
-            request = {"method": "subscribe", "subscription": {"type": channel, "coin": coin}}
+            request = {
+                "method": "subscribe",
+                "subscription": {"type": channel, "coin": coin},
+            }
             await session.send(json.dumps(request).encode("utf-8"))
     deadline = asyncio.get_running_loop().time() + _TIMEOUT
     while True:
         try:
             if pending:
                 remaining = deadline - asyncio.get_running_loop().time()
-                timestamp, payload = await asyncio.wait_for(session.receive(), timeout=remaining)
+                timestamp, payload = await asyncio.wait_for(
+                    session.receive(), timeout=remaining
+                )
             else:
                 timestamp, payload = await session.receive()
         except TimeoutError:
-            raise SessionLost("WebSocket subscription acknowledgement timed out") from None
+            raise SessionLost(
+                "WebSocket subscription acknowledgement timed out"
+            ) from None
         try:
             frame = payload.decode("utf-8")
             envelope = json.loads(frame, parse_float=Decimal)
@@ -135,7 +162,14 @@ async def _stream_session(session, coins, emit):
             emit("frame", timestamp, data=frame)
 
 
-async def run(coins, *, connect=_connect, load_metadata=_request_metadata, emit=_emit, sleep=asyncio.sleep):
+async def run(
+    coins,
+    *,
+    connect=_connect,
+    load_metadata=_request_metadata,
+    emit=_emit,
+    sleep=asyncio.sleep,
+):
     delay = 1
     while True:
         try:
@@ -154,11 +188,13 @@ async def run(coins, *, connect=_connect, load_metadata=_request_metadata, emit=
         loop = asyncio.get_running_loop()
         started = loop.time()
         try:
-            session = await connect()
+            with observe("hyperliquid", retry=delay > 1):
+                session = await connect()
             emit("connected", time.time_ns())
             await _stream_session(session, coins, emit)
         except SessionLost as exc:
             if session is not None:
+                record("hyperliquid", "disconnect")
                 emit("disconnected", time.time_ns())
             print(f"Hyperliquid public WebSocket retry: {exc}", file=sys.stderr)
         finally:

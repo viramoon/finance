@@ -11,6 +11,7 @@ import stat
 import subprocess
 from typing import Protocol
 
+from ..core.source_events import observe
 from ..core.atomic_file import create_new
 from ..core.history_paths import validate_history_root
 
@@ -197,6 +198,7 @@ class Drive:
     remote: str
     timeout: int
 
+    @observe("google_drive")
     def _call(self, *args: str, output=None, stat_only: bool = False) -> bytes:
         try:
             result = subprocess.run(

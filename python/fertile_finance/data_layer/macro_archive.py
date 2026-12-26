@@ -13,6 +13,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from time import time_ns
 
 from ..core.atomic_file import rename_new
+from ..core.source_events import record
 from ..core.macro_event import SOURCE, nanos
 from ..core.research_plan import check_digest, digest, encode
 from .history_storage import (
@@ -163,7 +164,18 @@ class MacroArchive:
         self, source: str, archive: Path, *, archive_sha256: str | None = None
     ) -> dict:
         """Local, uncommitted staging only. No network calls."""
-        return self._open(source).stage(archive, archive_sha256)
+        repo = self._open(source)
+        result = repo.stage(archive, archive_sha256)
+        provider = (
+            repo.source
+            if repo.source in {"fred", "sec", "bea", "bls", "fed"}
+            else "macro"
+        )
+        added = result["rows"] if result["changed"] else 0
+        record(
+            provider, "persist", new_rows=added, reused_rows=result["eligible"] - added
+        )
+        return result
 
     def publish(self, source: str) -> dict:
         return self._open(source).publish()

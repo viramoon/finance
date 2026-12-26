@@ -14,6 +14,7 @@ import subprocess
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 import time
 
+from ...core.source_events import observe
 from ...core.history_paths import validate_history_root
 from ...core.research_plan import MAX_RECORD
 
@@ -204,6 +205,7 @@ class Drive(Folder):
         ):
             raise ValueError("Inputs and receipts require distinct folders")
 
+    @observe("google_drive")
     def _call(self, *args: str) -> bytes:
         self.check()
         output = command(

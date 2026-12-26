@@ -19,6 +19,8 @@ import sys
 import time
 from typing import TYPE_CHECKING
 
+from ..core.source_events import observe, record
+
 if TYPE_CHECKING:
     from nautilus_trader.core.nautilus_pyo3 import HttpClient
 
@@ -74,17 +76,21 @@ def retry_delay(value: str) -> int | None:
 
 
 async def rest(client: HttpClient, url: str, params: dict[str, str | int]) -> dict:
-    response = await client.get(url, params=params)
-    if response.status != 200:
-        delay = retry_delay(response.headers.get("retry-after", ""))
-        raise FetchFailure(response.status, delay)
-    body = response.body
-    if len(body) > MAX_BODY:
-        raise FetchFailure()
-    data = json.loads(body)
-    if not isinstance(data, dict):
-        raise FetchFailure()
-    return data
+    with observe("binance") as facts:
+        response = await client.get(url, params=params)
+        if response.status != 200:
+            delay = retry_delay(response.headers.get("retry-after", ""))
+            raise FetchFailure(response.status, delay)
+        body = response.body
+        facts["download_bytes"] = len(body)
+        if len(body) > MAX_BODY:
+            facts["outcome"] = "data_anomaly"
+            raise FetchFailure()
+        data = json.loads(body)
+        if not isinstance(data, dict):
+            facts["outcome"] = "format"
+            raise FetchFailure()
+        return data
 
 
 def emit(frame: dict) -> None:
@@ -124,17 +130,18 @@ async def watch_stream(
         idle_timeout_ms=20_000,
         backend=TransportBackend.TUNGSTENITE,
     )
-    try:
-        async with asyncio.timeout(10):
-            socket = await WebSocketClient.connect(
-                asyncio.get_running_loop(), config, enqueue
+    with observe("binance"):
+        try:
+            async with asyncio.timeout(10):
+                socket = await WebSocketClient.connect(
+                    asyncio.get_running_loop(), config, enqueue
+                )
+        except WebSocketClientError as error:
+            # Nautilus v1.231 exposes upgrade failures as a string from TransportError.
+            match = re.match(
+                r"^handshake failed: HTTP status ([0-9]{3})(?: |$)", str(error)
             )
-    except WebSocketClientError as error:
-        # Nautilus v1.231 exposes upgrade failures as a string from TransportError.
-        match = re.match(
-            r"^handshake failed: HTTP status ([0-9]{3})(?: |$)", str(error)
-        )
-        raise FetchFailure(int(match[1]) if match else None) from None
+            raise FetchFailure(int(match[1]) if match else None) from None
 
     async def fetch_snapshot(symbol: str) -> None:
         data = await rest(
@@ -175,6 +182,7 @@ async def watch_stream(
                 if data["e"] == "depthUpdate" and symbol not in requested:
                     requested.add(symbol)
                     snapshots.create_task(fetch_snapshot(symbol))
+            record("binance", "disconnect")
             raise FetchFailure()
     finally:
         with suppress(Exception):

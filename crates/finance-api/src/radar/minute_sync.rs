@@ -734,6 +734,7 @@ impl Store {
             }) || minutes
                 .iter()
                 .any(|(m, b)| merged.get(m).is_some_and(|old| old != b)));
+        let previous = merged.len();
         if revised {
             merged.clear();
         }
@@ -854,6 +855,25 @@ impl Store {
             ],
         )?;
         tx.commit()?;
+        // Never count before the commit. Front-office refreshes and repeated
+        // close confirmations can overlap previously stored minutes.
+        let overlap = if revised {
+            0
+        } else {
+            previous + minutes.len() - merged.len()
+        };
+        finance_ib::observations::emit(
+            finance_ib::observations::Source::IbkrHistory,
+            finance_ib::observations::Outcome::Persist,
+            None,
+            finance_ib::observations::Facts {
+                new_rows: Some(minutes.len() - overlap),
+                duplicate_downloads: Some(overlap),
+                reused_rows: Some(if revised { 0 } else { previous - overlap }),
+                revisions: Some(usize::from(revised)),
+                ..Default::default()
+            },
+        );
         Ok(())
     }
 }
@@ -879,6 +899,9 @@ pub(super) struct Request {
     pub attempt: Option<i64>,
 }
 impl Job {
+    pub fn is_retry(&self) -> bool {
+        self.closed_attempt > 1
+    }
     pub fn request(&self, identity: Identity) -> Request {
         Request {
             day: self.day,

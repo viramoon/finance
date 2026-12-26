@@ -3,6 +3,7 @@ pub mod depth;
 pub mod entitlements;
 pub mod historical;
 pub mod market;
+pub mod observations;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 use async_trait::async_trait;
@@ -420,12 +421,23 @@ impl<T: Transport> ConnectionManager<T> {
         }
     }
     async fn heartbeat(&self, session: &T::S) -> Result<i64> {
-        timeout(
+        let start = std::time::Instant::now();
+        let reply = timeout(
             Duration::from_millis(self.config.read_timeout_ms),
             session.server_time(),
         )
         .await
-        .map_err(|_| Error::Timeout("server_time"))?
+        .unwrap_or(Err(Error::Timeout("server_time")));
+        observations::emit(
+            observations::Source::IbkrGateway,
+            reply
+                .as_ref()
+                .err()
+                .map_or(observations::Outcome::Success, observations::Outcome::from),
+            Some(start),
+            Default::default(),
+        );
+        reply
     }
     /// Check account membership and server time. The returned IDs are masked.
     pub async fn probe(&self) -> Result<(i64, Vec<String>)> {
@@ -451,7 +463,21 @@ impl<T: Transport> ConnectionManager<T> {
         let mut outage = Instant::now();
         loop {
             self.phase(Phase::Connecting);
-            let failure = match self.open(self.config.collector_client_id).await {
+            let started = std::time::Instant::now();
+            let opened = self.open(self.config.collector_client_id).await;
+            observations::emit(
+                observations::Source::IbkrGateway,
+                opened
+                    .as_ref()
+                    .err()
+                    .map_or(observations::Outcome::Success, observations::Outcome::from),
+                Some(started),
+                observations::Facts {
+                    retry: Some(attempts > 0),
+                    ..Default::default()
+                },
+            );
+            let failure = match opened {
                 Err(e) => e,
                 Ok((session, _)) => {
                     let serving = async {
@@ -486,6 +512,12 @@ impl<T: Transport> ConnectionManager<T> {
                         e=session.disconnected()=>Err(e),
                         r=serving=>r,
                     };
+                    observations::emit(
+                        observations::Source::IbkrGateway,
+                        observations::Outcome::Disconnect,
+                        None,
+                        Default::default(),
+                    );
                     self.phase(Phase::Degraded);
                     outage = Instant::now();
                     self.status.send_modify(|s| s.disconnects += 1);

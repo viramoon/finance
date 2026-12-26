@@ -11,6 +11,7 @@ use finance_ib::{
         MarketDataType, MarketError, MarketEvent, MarketNotice, MarketSubscription, PaperMarket,
         QuoteField, RadarContract, option_market_time,
     },
+    observations::{self, Outcome, Source},
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -47,8 +48,11 @@ async fn listen(
     s: String,
     tx: Sender,
     mut cancel: oneshot::Receiver<()>,
+    started: std::time::Instant,
 ) -> Result<Release> {
     let send = |e| tx.send(Event::Line(day, s.clone(), e));
+    let mut pending = Some(started);
+    let mut silent = false;
     let mut real = false;
     let mut denied = false;
     let mut delayed = false;
@@ -62,6 +66,7 @@ async fn listen(
             _=tokio::time::sleep_until(stale_at)=>{
                 // An index may remain entirely silent until the opening bell.
                 if delayed||option_market_time(Utc::now()).is_ok_and(|t|silent_timeout(t.num_seconds_from_midnight())){
+                    silent=true;
                     denied=true;
                     break Ok(())
                 }
@@ -73,6 +78,14 @@ async fn listen(
         let action = match next {
             Ok(Some(MarketEvent::DataType(ty))) => {
                 real = ty == Some(MarketDataType::Realtime);
+                if real && let Some(start) = pending.take() {
+                    observations::emit(
+                        Source::IbkrSubscription,
+                        Outcome::Success,
+                        Some(start),
+                        Default::default(),
+                    );
+                }
                 delayed = !real;
                 if !real {
                     stale_at = stale_at.min(Instant::now() + Duration::from_secs(10));
@@ -131,6 +144,35 @@ async fn listen(
             break Ok(());
         }
     };
+    // A successful SDK write alone cannot establish entitlement. A cancelled
+    // pending subscription with no response remains unknown.
+    if let Some(start) = pending {
+        let outcome = if silent {
+            Some(Outcome::Timeout)
+        } else if denied {
+            Some(Outcome::Permission)
+        } else if release != Release::Closed {
+            Some(Outcome::RateLimit)
+        } else {
+            result.as_ref().err().map(Outcome::from)
+        };
+        if let Some(outcome) = outcome {
+            observations::emit(
+                Source::IbkrSubscription,
+                outcome,
+                Some(start),
+                Default::default(),
+            );
+        }
+    }
+    if matches!(result, Err(MarketError::Disconnected)) {
+        observations::emit(
+            Source::IbkrSubscription,
+            Outcome::Disconnect,
+            None,
+            Default::default(),
+        );
+    }
     let cancelled = line.cancel().await;
     let _ = send(if denied {
         LineEvent::Denied
@@ -151,10 +193,18 @@ impl Active {
         self.task.await.map_err(|_| MarketError::Transport)?
     }
 }
-async fn history(market: &PaperMarket, target: &RadarContract, now: Clock) -> Result<Minutes> {
-    let rows = market
+async fn history(
+    market: &PaperMarket,
+    target: &RadarContract,
+    now: Clock,
+    retry: bool,
+) -> Result<Minutes> {
+    let started = std::time::Instant::now();
+    let result = market
         .radar_minutes(target, now.utc - chrono::Duration::seconds(2))
-        .await?;
+        .await;
+    observations::request(Source::IbkrHistory, started, &result, Some(retry));
+    let rows = result?;
     let mut out = Minutes::new();
     for item in rows {
         let stamp = i64::try_from(item.close_ts.get()).map_err(|_| MarketError::Transport)?;
@@ -282,7 +332,7 @@ async fn fetch(
         {
             return Err(MarketError::Pacing);
         }
-        let minutes = history(&peer, &target, job.clock).await?;
+        let minutes = history(&peer, &target, job.clock, job.is_retry()).await?;
         Ok(minute_sync::Page {
             day: job.day,
             symbol: job.symbol.clone(),
@@ -533,9 +583,12 @@ async fn session(
                         if lines.values().any(|v|v.contract.con_id()==target.con_id()){
                             return Err(MarketError::UnconfirmedContract);
                         }
-                        let subscription=market.radar_subscribe(&target).await?;
+                        let started=std::time::Instant::now();
+                        let subscription=market.radar_subscribe(&target).await.inspect_err(|error|{
+                            observations::emit(Source::IbkrSubscription,Outcome::from(error),Some(started),Default::default());
+                        })?;
                         let (cancel,rx)=oneshot::channel();
-                        let task=tokio::spawn(listen(subscription,day,s.clone(),tx.clone(),rx));
+                        let task=tokio::spawn(listen(subscription,day,s.clone(),tx.clone(),rx,started));
                         Ok(Active{contract:target,cancel,task})
                     }.await;
                     match admission {
@@ -618,7 +671,7 @@ async fn session(
                     let actual=Clock::at(Utc::now(),&calendar);
                     if actual.day!=day {return Err(MarketError::Timeout)}
                     sent=Some(Instant::now());
-                    history(&peer,&contract,actual).await
+                    history(&peer,&contract,actual,false).await
                 }.await;
                 (name,backfill,identity,result,sent)
             });
@@ -657,6 +710,7 @@ pub(super) async fn run(
     let queue = &lane.queue;
     let (notices, _) = watch::channel(None);
     let mut attempted = Backfill::default();
+    let mut retry = false;
     let mut day = NaiveDate::default();
     loop {
         if *stop.borrow() || tx.is_closed() {
@@ -676,7 +730,10 @@ pub(super) async fn run(
             attempted = Backfill::default();
         }
         let _ = tx.send(Event::Broker(FeedState::Connecting)).await;
-        let result = match manager.open_market_with_pacing(&notices).await {
+        let start = std::time::Instant::now();
+        let opened = manager.open_market_with_pacing(&notices).await;
+        observations::request(Source::IbkrGateway, start, &opened, Some(retry));
+        let result = match opened {
             Err(e) => Err(e),
             Ok(m) => {
                 let peer = Arc::new(m);
@@ -691,6 +748,14 @@ pub(super) async fn run(
                     &lane,
                 )
                 .await;
+                if r.is_err() {
+                    observations::emit(
+                        Source::IbkrGateway,
+                        Outcome::Disconnect,
+                        None,
+                        Default::default(),
+                    );
+                }
                 let closed = peer.close_read_only().await;
                 if closed.as_ref().is_err_and(fatal) {
                     closed
@@ -702,6 +767,7 @@ pub(super) async fn run(
         if *stop.borrow() || tx.is_closed() {
             return;
         }
+        retry = result.is_err();
         if let Err(error) = result {
             if matches!(error, MarketError::Pacing)
                 || notices

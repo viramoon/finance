@@ -11,6 +11,7 @@ import sqlite3
 import sys
 from threading import Event
 
+from ..core.source_events import record
 from ..data_layer.history_archive import History, PublicationBudget
 from ..data_layer.ingest_archive import SeedValidationRequired, publish
 from ..data_layer.ingest_minutes import MINUTES, NY, initialize, ledger, radar_root
@@ -317,6 +318,11 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
+    if args.command == "init" and "minutes" in result:
+        if result.get("reused"):
+            record("databento", "persist", reused_rows=result["minutes"])
+        else:
+            record("databento", "persist", new_rows=result["minutes"])
     print(json.dumps(result, sort_keys=True))
     return 2 if result.get("errors") else 0
 

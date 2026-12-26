@@ -8,6 +8,7 @@ from tempfile import TemporaryFile
 from time import monotonic_ns, time_ns
 from urllib.parse import urlencode
 
+from ...core.source_events import observe
 from ..ingest_snapshots import RequestError
 from .store import VARIANTS, check_managed_grants, require_space
 
@@ -121,9 +122,14 @@ class Terminal:
             checkpoint = 0
             query = urlencode({**params, "format": "csv"})
             deadline = monotonic_ns() + 180 * 10**9
-            with closing(
-                http.client.HTTPConnection("127.0.0.1", self.cfg.http_port, timeout=45)
-            ) as conn:
+            with (
+                observe("thetadata") as facts,
+                closing(
+                    http.client.HTTPConnection(
+                        "127.0.0.1", self.cfg.http_port, timeout=45
+                    )
+                ) as conn,
+            ):
                 conn.request(
                     "GET",
                     "/v3/option/" + path + "?" + query,
@@ -131,6 +137,7 @@ class Terminal:
                 )
                 with conn.getresponse() as response:
                     if response.status == 472:
+                        facts["outcome"] = "not_found"
                         check_managed_grants()
                         yield (), time_ns()
                         return
@@ -151,6 +158,7 @@ class Terminal:
                             require_space(self.base, self.cfg, 8 * 1024**2)
                             checkpoint = size + 8 * 1024**2
                         temp.write(raw)
+                    facts["download_bytes"] = size
                     if expected is not None and int(expected) != size:
                         raise ValueError("truncated CSV")
             acquired = time_ns()

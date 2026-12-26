@@ -7,6 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from ..core.source_events import observe
 from .history_partitions import canonical
 from .ingest_minutes import MINUTES, NY, initialize, ledger
 from .ingest_universe import refresh, roster
@@ -24,8 +25,12 @@ def download(path: Path):
     if path.name not in ("nasdaqlisted.txt", "otherlisted.txt"):
         raise ValueError("unexpected symbol directory")
     request = Request(DIRECTORY + path.name, headers={"User-Agent": "Fertile listings"})
-    with build_opener(_Direct()).open(request, timeout=45) as response:
+    with (
+        observe("nasdaq") as facts,
+        build_opener(_Direct()).open(request, timeout=45) as response,
+    ):
         data = response.read(MAX_FILE + 1)
+        facts["download_bytes"] = len(data)
         if response.status != 200 or not 0 < len(data) <= MAX_FILE:
             raise ValueError("invalid symbol directory download")
         if response.length is not None and response.length != 0:
