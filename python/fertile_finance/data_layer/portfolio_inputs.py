@@ -2,7 +2,7 @@
 
 from bisect import bisect_left, bisect_right
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, timedelta
 from decimal import Decimal, localcontext
 from fractions import Fraction
@@ -26,8 +26,7 @@ with localcontext(RESEARCH_CONTEXT):
     from nautilus_trader.model.objects import FIXED_PRECISION, Price, Quantity
 
     from .collector_store import NS_PER_DAY, unix_nanos
-    from .historical_catalog import YahooHistory
-    from ..core.historical_types import DailyBar
+    from .replay_session import DailyQuote, FrozenSeries, ReplaySession
     from .research_catalog import (
         CENT,
         EPOCH,
@@ -51,59 +50,117 @@ class PortfolioAsset:
     instrument: Equity
     bars: Sequence[Bar]
     raw_split_free_reviewed: bool
+    _session: ReplaySession | None = field(
+        default=None, repr=False, compare=False, kw_only=True
+    )
 
     @classmethod
-    def from_yahoo(
-        cls, history: YahooHistory, *, raw_split_free_reviewed: bool
+    def from_session(
+        cls,
+        session: ReplaySession,
+        instrument_id: str,
+        *,
+        raw_split_free_reviewed: bool,
+        fixture_zero_volume: bool = False,
+        include_warmup: bool = False,
     ) -> "PortfolioAsset":
-        """Convert archived source bars after verifying prices are raw and split-free.
-
-        The caller must review supplier normalization as well as the selected span.
-        A bounded Yahoo read can omit later splits that affected stored prices.
-        """
-        if (
-            not isinstance(history, YahooHistory)
-            or not ID.fullmatch(history.series_id)
-            or (history.asset_type not in {"stock", "etf"} or history.currency != "USD")
-        ):
+        """Read only the asset role. The session verifies identity, basis and clocks."""
+        if raw_split_free_reviewed is not True:
             raise ResearchError(
-                "invalid_instrument", "Expected a Yahoo XNYS USD stock or ETF history"
+                "invalid_source", "Require raw price review before trading"
             )
-        if raw_split_free_reviewed is not True or history.splits:
+        series = session.daily("asset", instrument_id)
+        if fixture_zero_volume and series.license_id != "synthetic":
             raise ResearchError(
-                "invalid_source",
-                "Yahoo prices require raw price review and a split-free history",
+                "invalid_source", "Zero volume fixtures require synthetic inputs"
             )
         with localcontext(EXACT_RESEARCH_CONTEXT):
-            kind = bar_type(history.series_id)
-            schedule = nyse().schedule
-            bars = []
-            for row in history.bars:
-                if not isinstance(row, DailyBar):
-                    raise ResearchError(
-                        "invalid_source",
-                        "Expected Yahoo source bars with original OHLCV",
-                    )
-                when = _session_time(schedule, row.session, "close")
-                if (
-                    type(row.ts_event) is not int
-                    or row.ts_event != when
-                    or row.ts_init != when
-                ):
-                    raise ResearchError(
-                        "invalid_bar",
-                        f"{history.series_id} {row.session}: expected archived XNYS close",
-                    )
-                if not row.is_missing_quote:
-                    bars.append(_yahoo_quote_bar(kind, row, when))
+            kind = bar_type(instrument_id)
+            bars = tuple(
+                _native_quote(kind, row, row.close_ns)
+                for row in series.rows
+                if isinstance(row, DailyQuote)
+                and (include_warmup or row.session >= session.start)
+            )
             return cls(
-                cash_equity(history.series_id),
-                tuple(bars),
+                cash_equity(instrument_id),
+                bars,
                 raw_split_free_reviewed=True,
+                _session=session,
             )
 
 
-def _yahoo_quote_bar(kind, row, when):
+def native_session(inputs, assets, start, end, rate: FrozenSeries | None):
+    """Preserve reviewed bindings across native conversion. Pin plain injections once."""
+    clock = {}
+    series = []
+    for asset in assets:
+        key = str(asset.instrument.id)
+        prior = asset._session
+        if prior is not None:
+            options = dict(
+                visibility=prior.visibility,
+                frozen_ns=prior.frozen_ns,
+                history_start=prior.history_start,
+            )
+            if (prior.start, prior.end) != (start, end) or (clock and options != clock):
+                raise ResearchError(
+                    "binding_mismatch",
+                    "Portfolio assets require the same replay clock and interval",
+                )
+            clock = options
+            series.append(prior.binding("asset", key))
+            continue
+        quotes = tuple(
+            DailyQuote(
+                day,
+                bar.ts_event,
+                bar.ts_init,
+                None,
+                bar.open.as_decimal(),
+                bar.high.as_decimal(),
+                bar.low.as_decimal(),
+                bar.close.as_decimal(),
+                bar.volume.as_decimal(),
+            )
+            for day, by_asset in inputs.bars.items()
+            if (bar := by_asset.get(key)) is not None
+        )
+        series.append(
+            FrozenSeries("asset", key, "stock", "native_memory", 1, quotes, sparse=True)
+        )
+    if rate is not None:
+        series.append(rate)
+    session = ReplaySession(series, start, end, **clock)
+    session.require(inputs.assets, None, rate is not None, start, end)
+    if rate is not None and any(
+        row.available_ns > session.frozen_ns for row in rate.rows
+    ):
+        raise ResearchError(
+            "binding_mismatch", "Rate injection exceeds the frozen clock"
+        )
+    for asset in assets:
+        key = str(asset.instrument.id)
+        if asset._session is not None:
+            approved = PortfolioAsset.from_session(
+                session, key, raw_split_free_reviewed=True
+            )
+            if tuple(asset.bars) != approved.bars:
+                raise ResearchError(
+                    "binding_mismatch", "Native bars differ from their reviewed binding"
+                )
+        elif any(
+            bar.ts_init > session.frozen_ns
+            for daily in inputs.bars.values()
+            if (bar := daily.get(key)) is not None
+        ):
+            raise ResearchError(
+                "binding_mismatch", "Native injection exceeds the frozen clock"
+            )
+    return session
+
+
+def _native_quote(kind, row, when):
     prices = (row.open, row.high, row.low, row.close)
     volume = row.volume
     if any(
@@ -112,7 +169,7 @@ def _yahoo_quote_bar(kind, row, when):
     ):
         raise ResearchError(
             "invalid_bar",
-            f"{kind} {row.session}: expected a complete finite Yahoo quote",
+            f"{kind} {row.session}: expected a complete finite OHLCV quote",
         )
     try:
         cents = tuple(value.quantize(CENT) for value in prices)
@@ -127,7 +184,7 @@ def _yahoo_quote_bar(kind, row, when):
         ):
             raise ValueError("native quote conversion changed the input")
         return Bar(kind, *native_prices, native_volume, when, when)
-    except (ArithmeticError, ValueError) as exc:
+    except (ArithmeticError, ValueError, OverflowError) as exc:
         raise ResearchError(
             "invalid_bar",
             f"{kind} {row.session}: expected representable USD cents and whole shares",

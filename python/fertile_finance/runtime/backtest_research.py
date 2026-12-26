@@ -24,7 +24,8 @@ from .backtest_review import (
 )
 from ..core.epoch import require_bar_timestamps, unix_nanos
 from ..core.research_decimal import EXACT_RESEARCH_CONTEXT
-from ..data_layer.research_catalog import CENT, ResearchError, iso_date, load_interval
+from ..data_layer.research_catalog import CENT, ResearchError, iso_date
+from ..data_layer.replay_session import research_interval
 from ..domain.research_windows import (
     coverage_windows as daily_coverage_windows,
     metrics,
@@ -72,7 +73,14 @@ class DailySma(Strategy):
     def __init__(self, instrument, bars, days, plan, backend):
         super().__init__()
         self.instrument = instrument
-        self.data_by_close = {bar.ts_event: bar for bar in bars}
+        by_close = {bar.ts_event: bar for bar in bars}
+
+        def closed(when):
+            if when > self.clock.timestamp_ns():
+                raise ResearchError("future_bar", "Unclosed execution bar")
+            return by_close[when]
+
+        self.closed = closed
         self.days = days
         self.evaluator = open_evaluator(
             plan, backend=backend, capture_observations=True
@@ -131,7 +139,7 @@ class DailySma(Strategy):
             return
         side = OrderSide.BUY if quantity > 0 else OrderSide.SELL
         size = abs(quantity)
-        bar = self.data_by_close[tick.ts_event]
+        bar = self.closed(tick.ts_event)
         volume = int(bar.volume.as_decimal())
         if size > volume:
             self.block(
@@ -241,7 +249,7 @@ class DailySma(Strategy):
             "commission": format(fee, ".2f"),
         }
         self.recent_fills.append(recent)
-        close = self.data_by_close[event.ts_event].close.as_decimal()
+        close = self.closed(event.ts_event).close.as_decimal()
         with localcontext(EXACT_RESEARCH_CONTEXT, prec=80):
             slippage = quantity * abs(price - close)
         indicators = {
@@ -266,7 +274,7 @@ class DailySma(Strategy):
                 "decision": decision_snapshot(
                     signal_session=self.days[signal],
                     signal_ts=signal,
-                    signal_close=self.data_by_close[signal].close.as_decimal(),
+                    signal_close=self.closed(signal).close.as_decimal(),
                     close_price=close,
                     execution_price=price,
                     commission=fee,
@@ -360,7 +368,9 @@ def run_research(root, request, *, backend=None):
     def request_day(value):
         try:
             instant = datetime.fromisoformat(value)
-            if instant.tzinfo is not None and instant.utcoffset().total_seconds() == 0:
+            if (
+                offset := instant.utcoffset()
+            ) is not None and offset.total_seconds() == 0:
                 day = instant.date()
                 if instant == datetime.combine(day, datetime.min.time(), timezone.utc):
                     return iso_date(day.isoformat())
@@ -381,8 +391,13 @@ def run_research(root, request, *, backend=None):
         raise ResearchError(
             "invalid_parameters", "Require 2 <= fast < slow <= 250 and 1..1000 shares"
         )
-    metadata, instrument, bars, days = load_interval(
-        root, request["instrument"], start, end
+    metadata, instrument, bars, days, manifest = research_interval(
+        root,
+        request["instrument"],
+        start,
+        end,
+        binding=request.get("catalog_binding"),
+        warmup=slow,
     )
     if len(bars) < slow + 1:
         raise ResearchError(
@@ -400,6 +415,7 @@ def run_research(root, request, *, backend=None):
     }
     report = {
         "dataset": metadata,
+        "input_manifest": manifest,
         "requested_start": str(start),
         "requested_end": str(end),
         "actual_start": str(actual_start),

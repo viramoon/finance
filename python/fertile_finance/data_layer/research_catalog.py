@@ -4,7 +4,6 @@ import argparse
 import csv
 from datetime import date
 from decimal import Decimal, InvalidOperation
-from functools import lru_cache
 import hashlib
 import io
 import json
@@ -13,31 +12,46 @@ from pathlib import Path
 import re
 import tempfile
 
-import exchange_calendars
 import pandas as pd
 from nautilus_trader.model.currencies import USD
 from nautilus_trader.model.data import Bar, BarType
 from nautilus_trader.model.identifiers import InstrumentId, Symbol
 from nautilus_trader.model.instruments import Equity
-from nautilus_trader.model.objects import FIXED_PRECISION, Price, Quantity
+from nautilus_trader.model.objects import (
+    FIXED_PRECISION as FIXED_PRECISION,
+    Price,
+    Quantity,
+)
 from nautilus_trader.persistence.catalog.parquet import ParquetDataCatalog
 
 from .collector_store import DECIMAL
+from .session_calendar import (
+    ID as ID,
+    immutable_lineage,
+    LATEST as LATEST,
+    nyse as nyse,
+    sessions as sessions,
+)
+from ..core.object_ref import LicensePolicy
 from ..core.epoch import EPOCH, require_bar_timestamps, unix_nanos
 from ..core.research_errors import ResearchError as ResearchError
 
 
-ID = re.compile(r"[A-Z][A-Z0-9-]{0,15}\.XNYS")
 SOURCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._()/-]{0,119}")
-LATEST = date(2100, 12, 31)
 CENT = Decimal("0.01")
 FIELDS = ["date", "open", "high", "low", "close", "volume"]
 MANIFEST = "dataset.json"
 RAW_BASIS = "raw_unadjusted"
 RAW_ACTIONS = "cash_dividends_excluded_split_free_reviewed"
-YAHOO_SPLIT_BASIS = "yahoo_chart_split_normalized"
-YAHOO_SPLIT_ACTIONS = "cash_dividends_excluded_yahoo_split_normalized_reviewed"
-YAHOO_LINEAGE = "yahoo-lineage.json"
+BINDING_SCHEMA = "fertile.finance/catalog-binding/v1"
+
+
+def valid_source(source):
+    return (
+        isinstance(source, str)
+        and SOURCE.fullmatch(source) is not None
+        and immutable_lineage(source)
+    )
 
 
 def research_root():
@@ -59,18 +73,6 @@ def iso_date(value):
     raise ResearchError(
         "invalid_date", "Use a calendar date from 1970-01-01 through 2100-12-31"
     )
-
-
-@lru_cache(maxsize=1)
-def nyse():
-    return exchange_calendars.get_calendar("XNYS", start=str(EPOCH), end=str(LATEST))
-
-
-def sessions(start, end):
-    return {
-        label.date(): unix_nanos(close.value)
-        for label, close in nyse().schedule.loc[str(start) : str(end), "close"].items()
-    }
 
 
 def cash_equity(instrument):
@@ -108,7 +110,7 @@ def price(value, *, precision=2):
     raise ResearchError("invalid_bar", message)
 
 
-def parse_rows(raw, kind, *, fractional_before=None):
+def parse_rows(raw, kind):
     rows = csv.DictReader(io.StringIO(raw.decode("utf-8"), newline=""))
     if rows.fieldnames != FIELDS:
         raise ResearchError("invalid_bar", "Expected CSV columns " + ",".join(FIELDS))
@@ -129,20 +131,12 @@ def parse_rows(raw, kind, *, fractional_before=None):
             raise ResearchError(
                 "invalid_bar", "Volume must be a nonnegative whole share count"
             )
-        precision = (
-            FIXED_PRECISION
-            if fractional_before is not None and day < fractional_before
-            else 2
-        )
         prices = []
         for key in FIELDS[1:5]:
             try:
-                parsed = price(row[key], precision=precision)
+                parsed = price(row[key])
             except ResearchError as exc:
                 raise ResearchError(exc.code, f"{key} on {day}: {exc}") from exc
-            if fractional_before is not None and precision != FIXED_PRECISION:
-                # Keep a single storage precision for every bar in the adjusted dataset.
-                parsed = Price.from_raw(parsed.raw, FIXED_PRECISION)
             prices.append(parsed)
         o, h, low, close = (p.as_decimal() for p in prices)
         if not low <= min(o, close) <= max(o, close) <= h:
@@ -153,64 +147,33 @@ def parse_rows(raw, kind, *, fractional_before=None):
     return result
 
 
-def _reviewed_split_cutoff(lineage, instrument, asset_type, csv_sha256):
-    if (
-        not isinstance(lineage, dict)
-        or lineage.get("series_id") != instrument
-        or lineage.get("asset_type") != asset_type
-        or lineage.get("sha256") != csv_sha256
-        or lineage.get("price_basis") != "yahoo_chart_quote"
-        or lineage.get("output_price_basis") != YAHOO_SPLIT_BASIS
-        or lineage.get("corporate_actions") != YAHOO_SPLIT_ACTIONS
-    ):
-        raise ResearchError(
-            "invalid_source",
-            "Yahoo split lineage does not match the CSV, instrument, or price basis",
-        )
-    evidence = lineage.get("split_review_evidence")
-    snapshots = lineage.get("adjustment_as_of")
-    events = lineage.get("split_events")
-    if (
-        not isinstance(evidence, str)
-        or not evidence.strip()
-        or not isinstance(snapshots, list)
-        or len(snapshots) != 1
-        or not isinstance(events, list)
-        or not events
-    ):
-        raise ResearchError(
-            "invalid_source",
-            "Yahoo split lineage requires review evidence, one snapshot date and split events",
-        )
-    snapshot = iso_date(snapshots[0])
-    requested_start = iso_date(
-        lineage.get("requested_start") or lineage.get("first_session")
-    )
-    latest = requested_start
-    for event in events:
-        if (
-            not isinstance(event, dict)
-            or any(
-                type(event.get(leg)) is not int or event[leg] <= 0
-                for leg in ("numerator", "denominator")
-            )
-            or type(event.get("source_timestamp")) is not int
-            or event["source_timestamp"] < 0
-            or not (
-                event.get("source_id") is None or isinstance(event["source_id"], str)
-            )
-        ):
-            raise ResearchError(
-                "invalid_source", "Invalid event in Yahoo split lineage"
-            )
-        day = iso_date(event.get("session"))
-        if not latest <= day <= snapshot:
-            raise ResearchError(
-                "invalid_source",
-                f"Out-of-order or out-of-snapshot Yahoo split date {day}",
-            )
-        latest = day
-    return latest, snapshot
+def _partition_digest(path):
+    """Cover both the equity definition and all bar files, including file names."""
+    digest = hashlib.sha256()
+    count = 0
+    size = 0
+    entries = []
+    for part in path.rglob("*"):
+        entries.append(part)
+        if len(entries) > 512:
+            raise ResearchError("invalid_source", "Too many daily catalog entries")
+    for part in sorted(entries, key=lambda file: file.relative_to(path).as_posix()):
+        if part.is_symlink():
+            raise ResearchError("invalid_source", "Linked catalog partition")
+        if part.is_dir() or part.name == MANIFEST and part.parent == path:
+            continue
+        if not part.is_file() or part.suffix != ".parquet":
+            raise ResearchError("invalid_source", "Unexpected catalog file")
+        size += part.stat().st_size
+        count += 1
+        if size > 32 * 1024 * 1024 or count > 256:
+            raise ResearchError("invalid_source", "Daily catalog exceeds size limit")
+        digest.update(part.relative_to(path).as_posix().encode() + b"\0")
+        with part.open("rb") as handle:
+            digest.update(hashlib.file_digest(handle, "sha256").digest())
+    if not count:
+        raise ResearchError("no_data", "No catalog partitions")
+    return digest.hexdigest()
 
 
 def import_catalog(
@@ -221,7 +184,10 @@ def import_catalog(
     source,
     kind,
     asset_type,
-    yahoo_split_lineage=None,
+    license_id=None,
+    license_expires_ns=None,
+    available_at_close_reviewed=False,
+    raw_split_free_reviewed=False,
     review_bars_allowed=False,
 ):
     if not ID.fullmatch(instrument):
@@ -230,7 +196,7 @@ def import_catalog(
             "Choose an XNYS-listed USD stock or ETF, such as IBM.XNYS",
         )
     if (
-        not SOURCE.fullmatch(source)
+        not valid_source(source)
         or kind not in {"historical", "fixture"}
         or asset_type not in {"stock", "etf"}
     ):
@@ -240,6 +206,25 @@ def import_catalog(
         )
     if type(review_bars_allowed) is not bool:
         raise ResearchError("invalid_source", "Review bar permission must be a boolean")
+    if kind == "historical" and (
+        not license_id
+        or available_at_close_reviewed is not True
+        or raw_split_free_reviewed is not True
+    ):
+        raise ResearchError(
+            "invalid_source",
+            "Historical imports require a license, reviewed raw split-free bars and close availability",
+        )
+    policy = LicensePolicy(
+        "synthetic-local" if license_id is None else license_id,
+        cross_device=False,
+        hosted_colab=False,
+        display_allowed=review_bars_allowed,
+        derive_allowed=True,
+        expires_at_ns=license_expires_ns,
+    )
+    if not policy.allows_target("local", at_ns=pd.Timestamp.now(tz="UTC").value):
+        raise ResearchError("invalid_source", "Local research license expired")
     root.mkdir(parents=True, exist_ok=True)
     destination = root / instrument
     if destination.exists() or destination.is_symlink():
@@ -250,29 +235,8 @@ def import_catalog(
     if len(raw) > limit:
         raise ResearchError("invalid_source", "CSV must fit within 8 MiB")
     csv_sha256 = hashlib.sha256(raw).hexdigest()
-    lineage_raw = None
-    fractional_before = None
-    if yahoo_split_lineage is not None:
-        lineage_raw = yahoo_split_lineage.read_bytes()
-        lineage = json.loads(lineage_raw)
-        fractional_before, snapshot = _reviewed_split_cutoff(
-            lineage, instrument, asset_type, csv_sha256
-        )
-    rows = parse_rows(raw, kind, fractional_before=fractional_before)
+    rows = parse_rows(raw, kind)
     start, end = min(rows), max(rows)
-    if lineage_raw is not None and (
-        end > snapshot
-        or (
-            lineage.get("first_session"),
-            lineage.get("last_session"),
-            lineage.get("observations"),
-        )
-        != (str(start), str(end), len(rows))
-    ):
-        raise ResearchError(
-            "invalid_source",
-            "Yahoo split lineage session coverage does not match the CSV",
-        )
     calendar = sessions(start, end)
     now = pd.Timestamp.now(tz="UTC").value
     kind_of_bar = bar_type(instrument)
@@ -297,10 +261,10 @@ def import_catalog(
         "first_session": str(start),
         "last_session": str(end),
         "observations": len(bars),
-        "price_basis": RAW_BASIS if lineage_raw is None else YAHOO_SPLIT_BASIS,
-        "corporate_actions": RAW_ACTIONS
-        if lineage_raw is None
-        else YAHOO_SPLIT_ACTIONS,
+        "price_basis": RAW_BASIS,
+        "corporate_actions": RAW_ACTIONS,
+        "license": policy.to_dict(),
+        "availability": "reviewed_at_close",
     }
     if review_bars_allowed:
         metadata["review_bars_allowed"] = True
@@ -312,44 +276,89 @@ def import_catalog(
         catalog = ParquetDataCatalog(staging)
         catalog.write_data([cash_equity(instrument)])
         catalog.write_data(bars)
-        if lineage_raw is not None:
-            (staging / YAHOO_LINEAGE).write_bytes(lineage_raw)
+        metadata["recorded_ns"] = pd.Timestamp.now(tz="UTC").value
+        metadata["partition_sha256"] = _partition_digest(staging)
         (staging / MANIFEST).write_text(json.dumps(metadata, ensure_ascii=False) + "\n")
         staging.rename(destination)
     return metadata
 
 
-def load_interval(root, instrument, start, end):
+def _unique(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate manifest key")
+        result[key] = value
+    return result
+
+
+def _manifest(path, instrument, start, end, binding):
+    manifest = path / MANIFEST
+    if path.is_symlink() or manifest.is_symlink():
+        raise ValueError("Expected concrete local catalog")
+    if manifest.exists() and not manifest.is_file():
+        raise ValueError("Expected regular daily manifest")
+    with manifest.open("rb") as handle:
+        raw = handle.read(65537)
+    if len(raw) > 65536:
+        raise ValueError("Oversized daily manifest")
+    metadata = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
+    now = pd.Timestamp.now(tz="UTC").value
+    policy = LicensePolicy.from_dict(metadata["license"])
+    if (
+        metadata["instrument"] != instrument
+        or metadata["calendar"] != "XNYS"
+        or metadata["price_basis"] != RAW_BASIS
+        or metadata["corporate_actions"] != RAW_ACTIONS
+        or metadata["availability"] != "reviewed_at_close"
+        or not valid_source(metadata["source"])
+        or metadata["asset_type"] not in {"stock", "etf"}
+        or metadata["data_kind"] not in {"historical", "fixture"}
+        or not re.fullmatch("[a-f0-9]{64}", metadata["source_sha256"])
+        or not 0 < unix_nanos(metadata["recorded_ns"]) <= now
+        or "revoked" not in metadata["license"]
+        or not policy.allows_target("local", at_ns=now)
+        or metadata.get("review_bars_allowed", False) is not policy.display_allowed
+        or iso_date(metadata["first_session"]) > iso_date(metadata["last_session"])
+        or type(metadata["observations"]) is not int
+        or not 0 < metadata["observations"] <= 2**32 - 1
+        or _partition_digest(path) != metadata["partition_sha256"]
+    ):
+        raise ValueError("Invalid daily manifest or partition")
+    if binding is not None:
+        frozen = unix_nanos(binding["frozen_ns"])
+        if (
+            binding["schema"] != BINDING_SCHEMA
+            or binding["visibility"] != "public"
+            or binding["role"] != "asset"
+            or binding["channel"] != "bars"
+            or binding["timeframe"] != "1d"
+            or binding["start"] != str(start)
+            or binding["end"] != str(end)
+            or binding["dataset"] != metadata
+            or binding["manifest_sha256"] != hashlib.sha256(raw).hexdigest()
+            or not metadata["recorded_ns"] <= frozen <= now
+        ):
+            raise ValueError("Queue binding does not match local data")
+    return metadata
+
+
+def load_interval(root, instrument, start, end, *, binding=None):
     if not ID.fullmatch(instrument):
         raise ResearchError(
             "invalid_instrument", "Only configured XNYS stocks and ETFs are supported"
         )
     path = root / instrument
-    if path.is_symlink():
-        raise ResearchError(
-            "invalid_source", "Catalog must be a concrete dataset directory"
-        )
     try:
-        metadata = json.loads((path / MANIFEST).read_text())
+        metadata = _manifest(path, instrument, start, end, binding)
     except FileNotFoundError:
         raise ResearchError(
             "no_data", "No research catalog for that instrument"
         ) from None
-    if (
-        metadata["calendar"] != "XNYS"
-        or (metadata["price_basis"], metadata["corporate_actions"])
-        not in {
-            (RAW_BASIS, RAW_ACTIONS),
-            (YAHOO_SPLIT_BASIS, YAHOO_SPLIT_ACTIONS),
-        }
-        or metadata["instrument"] != instrument
-        or metadata["asset_type"] not in {"stock", "etf"}
-        or (metadata["data_kind"] not in {"historical", "fixture"})
-    ):
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
         raise ResearchError(
-            "invalid_source",
-            "Catalog provenance or instrument does not match the research profile",
-        )
+            "invalid_source", "Catalog identity, permission or digest mismatch"
+        ) from None
     catalog = ParquetDataCatalog(path)
     expected = sessions(start, end)
     if not expected:
@@ -377,6 +386,7 @@ def load_interval(root, instrument, start, end):
     (equity,) = catalog.instruments(instrument_ids=[instrument])
     if (
         not isinstance(equity, Equity)
+        or str(equity.id) != instrument
         or equity.quote_currency != USD
         or equity.price_increment.as_decimal() != CENT
     ):
@@ -384,11 +394,18 @@ def load_interval(root, instrument, start, end):
             "invalid_instrument",
             "Catalog instrument must be a cent-priced cash equity in USD",
         )
+    # Reject a concurrent replacement during the native Parquet read.
+    try:
+        unchanged = _manifest(path, instrument, start, end, binding) == metadata
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        unchanged = False
+    if not unchanged:
+        raise ResearchError("invalid_source", "Catalog changed during read")
     return metadata, equity, sorted(bars, key=lambda bar: bar.ts_event), dates
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("csv", type=Path)
     parser.add_argument("--instrument", required=True)
     parser.add_argument(
@@ -403,17 +420,22 @@ def main():
         action="store_true",
         help="Confirm local research and authenticated review display of these daily bars are licensed",
     )
-    review = parser.add_mutually_exclusive_group(required=True)
-    review.add_argument(
+    parser.add_argument(
         "--raw-split-free-reviewed",
         action="store_true",
-        help="Confirm raw (without dividend adjustments) OHLCV and no splits in the supplied span",
+        required=True,
+        help="Confirm raw OHLCV without dividend adjustments or splits",
     )
-    review.add_argument(
-        "--yahoo-split-normalized-lineage",
-        type=Path,
-        metavar="JSON",
-        help="Reviewed converter lineage for Yahoo OHLCV on one split-normalized share basis",
+    parser.add_argument(
+        "--license-id", help="Approved local research license identifier"
+    )
+    parser.add_argument(
+        "--license-expires-ns", type=int, help="Exclusive expiry in UTC nanoseconds"
+    )
+    parser.add_argument(
+        "--available-at-close-reviewed",
+        action="store_true",
+        help="Confirm each original bar was publicly available at its close",
     )
     args = parser.parse_args()
     try:
@@ -426,7 +448,10 @@ def main():
                     source=args.source,
                     kind=args.kind,
                     asset_type=args.asset_type,
-                    yahoo_split_lineage=args.yahoo_split_normalized_lineage,
+                    license_id=args.license_id,
+                    license_expires_ns=args.license_expires_ns,
+                    available_at_close_reviewed=args.available_at_close_reviewed,
+                    raw_split_free_reviewed=args.raw_split_free_reviewed,
                     review_bars_allowed=args.review_bars_allowed,
                 )
             )

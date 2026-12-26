@@ -377,7 +377,7 @@ FINANCE_STRATEGY_TEST_PYTHON=/path/to/source-built/venv/bin/python \
 
 ### 隔离验收官方历史作业
 
-从 finance 仓库根运行。先按 [IBM 2024 原始日线](docs/historical-backtest.md#ibm-2024-原始日线) 转换、复核并导入日线快照，再指定与部署分开的数据根、只读研究根和可用的本机端口。
+从 finance 仓库根运行。先按 [准备数据](docs/historical-backtest.md#准备数据) 转换、复核并导入日线快照，再指定与部署分开的数据根、只读研究根和可用的本机端口。
 
 ```sh
 cargo build --locked -p finance-api
@@ -395,30 +395,14 @@ mkdir -p "$FINANCE_ISOLATED_DATA"
 
 运行器在环回地址启动专用 API 和 worker，通过 HTTP 提交并轮询。省略 `--port` 时自动选用高位端口。队列位于所选数据根的 `finance-state/backtests/jobs.sqlite3`。标准输出为终态作业 JSON，运行结束后 API、worker 和端口均释放。核对 `summary.research.windows` 中依序返回的 `50y`、`10y`、`5y`、`longest_sample`，并记录每行实际首尾、覆盖状态和观测数。覆盖不足时 `metrics` 为 `null`，最长样本的 `requested_years` 为 `null`。更多进程和队列说明见 [作业手册](docs/backtest-jobs.md#隔离运行官方历史作业)。
 
-长样本验收使用不同于 2024 示例的研究根。先按 [跨拆股的 IBM 长历史](docs/historical-backtest.md#跨拆股的-ibm-长历史) 完成供应商归一化口径审核、转换和血缘导入，再以同一入口提交长区间。调整日期以实际已导入的首尾为准，并给最慢均线留出预热会话。
-
-```sh
-"$FINANCE_PYTHON" -m fertile_finance.isolated_historical_job \
-  --api-bin /absolute/path/to/target/debug/finance-api \
-  --data-root "$FINANCE_ISOLATED_DATA" --research-root "$FERTILE_RESEARCH_ROOT" \
-  --instrument IBM.XNYS --start 1975-11-25 --end 2026-11-25
-```
-
-先核对终态 JSON 的 `summary.research.dataset.price_basis` 为 `yahoo_chart_split_normalized`，再检查四窗口。目录内的 `yahoo-lineage.json` 随快照归档，以复核所用的拆股事件和价格口径。
-
-**官方作业不使用 FRED。** 四窗口验收无须 FRED series ID 或 Graph CSV 的 `cosd`、`coed`。本次已导入的 2024 年 `DGS10` 共 261 条，是公开历史归档示例，其区间不影响验收。Ken French 日频也无须提供，官方 Sharpe 固定使用 `rf_source="rf=0"`。本次 French 文件的观测截止日为 2026-09-30，实际写入 1970-01-02 至 2026-09-30，共 14,308 条，另丢弃 12,030 条早于 1970 年的记录。Yahoo 和 SPY 的截止日应从各自存档独立核对。
+核对终态摘要的 `dataset.price_basis` 为 `raw_unadjusted`，检查实际覆盖的四个窗口。分钟源、指数、跨拆股已复权存量不能填补该样本。SMA 的无风险利率固定为零，组合回测显式选择零或传入有版本和发布时间的内部序列。
 
 ## 手工保存公开历史数据
 
-先确认 Yahoo、Ken French Data Library、FRED 及底层提供商允许所需的下载、使用和本地归档，并确认有网络访问。以下是有许可的人工步骤。CI 使用仓库内构造的小样本。下载文件存放在仓库之外。若服务端拒绝请求，检查数据许可与端点要求。
+先确认 Ken French Data Library、FRED 及底层提供商允许所需的下载、使用和本地归档，并确认有网络访问。以下是有许可的人工步骤。CI 使用仓库内构造的小样本。下载文件存放在仓库之外。若服务端拒绝请求，检查数据许可与端点要求。
 
-从 finance 仓库根使用源码构建的 Python。示例下载 IBM 和 SPY 日线、French FF3、FF5 2x3 和动量日序列、以及 FRED 的 DGS10 日序列。若取得的是 FRED observations API JSON，可保存在本地后交给同一加载器读取。示例 Graph CSV 不需 API 密钥。
+从 finance 仓库根使用源码构建的 Python。示例下载 French FF3、FF5 2x3 和动量日序列、以及 FRED 的 DGS10 日序列。若取得的是 FRED observations API JSON，可保存在本地后交给同一加载器读取。示例 Graph CSV 不需 API 密钥。
 
-Yahoo 下载入口为 `python -m fertile_finance.download_yahoo_daily --help`。其 URL 使用 `yahoo_chart_url(symbol, start, end)` 的符号和日期约定，例如 `yahoo_chart_url("SPY", date(2024, 1, 1), date(2024, 12, 31))`。CLI 的 `--symbol` 是 Yahoo 代码，`--start` 和 `--end` 为含首尾的纽约当地日期。日线请求同时包含分红、拆股和调整收盘价。
-
-默认 User-Agent 为 `fertile-finance/0.0.0 (historical daily archive)`，可通过 `--user-agent` 指定实际客户端标识。先请求 `query1.finance.yahoo.com`，遇到 HTTP 429、408、5xx 或连接失败时，下一次尝试切到同一路径的 `query2.finance.yahoo.com`，之后在两者间交替。总计最多尝试 4 次，连接与读取的 socket 超时为 15 秒。重试前按 1、2、4 秒退避，合法的 `Retry-After` 秒数或 HTTP 日期要求更久时取较长等待。累计退避等待最多 30 秒，超过预算即退出。成功报告实际使用的 URL。请指定已存在的归档目录和新文件名。
-
-连续拒绝或超过预算时，命令退出非零。保留报错中的脱敏状态码、尝试端点和 `Retry-After`、`Date` 响应头，可按供应商要求稍后再试。归档和仓库均不应保存完整错误页。使用文档列出的端点和有失败检查的命令。供应商持续拒绝时，将对应数据和验收项保持为未验证。
 
 ```sh
 export FINANCE_PYTHON=/path/to/source-built/venv/bin/python
@@ -427,12 +411,7 @@ export FERTILE_DATA_ROOT=/path/to/new/data-root
 export PYTHONPATH=python
 mkdir -p "$FINANCE_HISTORY_ARCHIVE"
 
-"$FINANCE_PYTHON" -m fertile_finance.download_yahoo_daily \
-  --symbol IBM --start 2024-01-01 --end 2024-12-31 \
-  --output "$FINANCE_HISTORY_ARCHIVE/yahoo-IBM.json"
-"$FINANCE_PYTHON" -m fertile_finance.download_yahoo_daily \
-  --symbol SPY --start 2024-01-01 --end 2024-12-31 \
-  --output "$FINANCE_HISTORY_ARCHIVE/yahoo-SPY.json"
+
 
 curl --fail --location 'https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/ftp/F-F_Research_Data_Factors_daily_CSV.zip' \
   -o "$FINANCE_HISTORY_ARCHIVE/french-factors.zip"
@@ -444,38 +423,31 @@ curl --fail --location 'https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS10
   -o "$FINANCE_HISTORY_ARCHIVE/fred-DGS10.csv"
 ```
 
-记录各文件的获取日期、来源、实际首尾日期、观测数及缺口，核对 FRED 频率及单位。请求日期仅用于演示，是否达到 50 年满窗由官方作业按实际净值及会话覆盖判定。将下例的 `FINANCE_YAHOO_AS_OF` 改为 Yahoo 存档实际观测截止日。French 的完整存档通常含预 1970 记录，示例显式丢弃并报告。当前 `load_ken_french` 支持 FF3 和 Momentum，FF5 下载文件单独归档。重复导入已存在区间时，应先核对覆盖范围，再向 `write_*` 传入 `mode="replace"` 及确认过的 `start`、`end`。
+记录各文件来源、许可、捕获时间、观察期、频率、单位、缺口和摘要。French 文件如含预 1970 记录，显式丢弃并保留计数。下例使用 FF3 和动量，FF5 单独归档。
 
 ```sh
-export FINANCE_YAHOO_AS_OF=YYYY-MM-DD
 "$FINANCE_PYTHON" - <<'PY'
-from datetime import date
 import os
 from pathlib import Path
 
 from fertile_finance.historical_catalog import HistoricalCatalog
 from fertile_finance.research_factors import load_fred, load_ken_french
-from fertile_finance.yahoo_daily import load_yahoo_daily
 
 archive = Path(os.environ["FINANCE_HISTORY_ARCHIVE"])
 catalog = HistoricalCatalog()
-yahoo = load_yahoo_daily(
-    archive / "yahoo-IBM.json",
-    adjustment_as_of=date.fromisoformat(os.environ["FINANCE_YAHOO_AS_OF"]),
-)
+
 french = load_ken_french(
     archive / "french-factors.zip",
     momentum_path=archive / "french-momentum.zip",
     pre_epoch="drop",
 )
 fred = load_fred(archive / "fred-DGS10.csv", series_id="DGS10")
-print(catalog.write_yahoo(yahoo))
 print(catalog.write_french(french))
 print(catalog.write_fred(fred))
 PY
 ```
 
-核对报告里的实际写入首尾、记录数与预 1970 丢弃范围。导入 Yahoo 时，同时核对写入的缺失行情行数 `missing_quote_rows` 和跳过的全空非会话行数 `skipped_missing_non_sessions`。读取约定见 [Python 研究接口](python/README.md#历史数据接口)。
+核对写入首尾、记录数与预 1970 丢弃范围。读取约定见 [Python 研究接口](python/README.md#历史数据接口)。
 
 ### 可选扩展 FRED 归档以对齐 SPY 样本
 
@@ -511,16 +483,11 @@ print("Missing DGS10 values:", sum(row.value is None for row in series.rows))
 PY
 ```
 
-### 迁移旧 SPY 数据和准备官方输入
+### 迁移与重新准入
 
-旧 SPY 迁移先对停写的旧 catalog 或备份执行 `--dry-run`，将 Yahoo 请求日期改为旧数据实际区间。核对报告后去掉 `--dry-run`，在独立数据根重导。完整命令、标的和时间抽查约定见 [历史数据目录](catalog/README.md#既有-spy-固定-2100-utc-数据)。
-
-官方作业使用 `convert_research_csv` 从许可的 Yahoo 文件或 `HistoricalCatalog` 导出 CSV 和血缘。核对原始 OHLCV 与无拆股记录后，使用 `research_catalog --raw-split-free-reviewed` 导入。跨拆股时先核实 Yahoo 已统一 OHLCV 股份口径，再使用 `--yahoo-split-normalized-evidence` 转换，并用 `research_catalog --yahoo-split-normalized-lineage` 导入。两者均在独立研究根操作。价格容差、审核证据和复制命令见 [准备数据](docs/historical-backtest.md#准备数据)。
-
+旧包只在独立隔离区保全和核验，详情见 [回放决策与迁移边界](docs/adr/ADR-0254-frozen-replay.md)。未能证明许可、场所和拆股口径的存量只保留历史结果。新任务使用[审核导入流程](docs/historical-backtest.md#准备数据)。
 ```sh
-"$FINANCE_PYTHON" -m fertile_finance.download_yahoo_daily --help
 "$FINANCE_PYTHON" -m fertile_finance.isolated_historical_job --help
-"$FINANCE_PYTHON" -B -m fertile_finance.migrate_spy --help
 "$FINANCE_PYTHON" -m fertile_finance.convert_research_csv --help
 "$FINANCE_PYTHON" -m fertile_finance.research_catalog --help
 ```

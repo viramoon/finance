@@ -1,6 +1,6 @@
-"""Catalog-backed Python research entry point for the portfolio engine."""
+"""Portfolio research over a local, immutable replay session."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal, localcontext
@@ -12,11 +12,12 @@ from .portfolio_backtest import (
     PortfolioConfig,
     RebalanceAudit,
     _run_portfolio_backtest,
+    rate_binding,
 )
 from .fill_audit import AuditedFill
 from ..domain.backtest_account import MarginCarryAudit
 from ..domain.backtest_liquidity import VolumeAudit
-from ..data_layer.historical_catalog import HistoricalCatalog, YahooHistory
+from ..data_layer.replay_session import DailyQuote, RatePoint, ReplaySession
 from ..core.portfolio_contracts import (
     DataGap,
     TargetFunction,
@@ -26,7 +27,7 @@ from ..core.portfolio_contracts import (
 from ..data_layer.portfolio_inputs import PortfolioAsset
 from ..data_layer.research_catalog import ResearchError, iso_date, sessions
 from ..core.research_decimal import RESEARCH_CONTEXT
-from ..domain.research_metrics import RiskFreeSeries, daily_risk_free
+from ..domain.research_metrics import RiskFreeRate, RiskFreeSeries, daily_risk_free
 from ..domain.research_windows import coverage_windows
 
 
@@ -47,6 +48,7 @@ class BacktestMetadata:
     account: dict
     liquidity_model: str
     impact_model: str
+    input_manifest: dict
 
 
 @dataclass(frozen=True)
@@ -96,18 +98,17 @@ def run_backtest(
     *,
     benchmark: str | None = None,
     costs: Decimal | int | None = None,
-    rf: Literal["kenfrench"] | RiskFreeSeries | None = "kenfrench",
+    rf: Literal["bound"] | RiskFreeSeries | None = "bound",
     fill_timing: FillTiming = _DEFAULT_CONFIG.fill_timing,
-    catalog: HistoricalCatalog | None = None,
+    session: ReplaySession,
     universe: Sequence[UniverseSnapshot],
     raw_split_free_reviewed: bool = False,
-    rf_available_ts: Mapping[date, int] | None = None,
     fixture_zero_volume: bool = False,
     account_type: Any = "cash",
     margin: Any = None,
     enforce_volume: Any = False,
 ) -> BacktestResult:
-    """Run reviewed catalog data with point-in-time targets and execution.
+    """Run reviewed snapshots with point-in-time targets and execution.
 
     Enable fixture_zero_volume only for synthetic equity data in a research fixture.
     """
@@ -146,7 +147,7 @@ def run_backtest(
         ):
             raise ResearchError(
                 "invalid_instrument",
-                "Supply a sequence of distinct Yahoo catalog instrument IDs",
+                "Supply a sequence of distinct bound instrument IDs",
             )
         instruments = tuple(instruments)
         if raw_split_free_reviewed is not True:
@@ -156,7 +157,7 @@ def run_backtest(
             )
         if benchmark is not None and not isinstance(cast(object, benchmark), str):
             raise ResearchError(
-                "invalid_instrument", "Supply a Yahoo catalog ID for the benchmark"
+                "invalid_instrument", "Supply a bound instrument ID for the benchmark"
             )
         target_fn = strategy if callable(strategy) else None
         if target_fn is None and (
@@ -167,19 +168,29 @@ def run_backtest(
                 "Supply a target function or a sequence of TargetWeights",
             )
 
-        catalog = HistoricalCatalog() if catalog is None else catalog
-        risk_free = _risk_free(catalog, start, end, rf, rf_available_ts)
+        if not isinstance(cast(object, session), ReplaySession):
+            raise ResearchError("unbound_input", "Supply a frozen replay session")
+        if isinstance(rf, RiskFreeSeries):
+            session = session.with_rates(rate_binding(rf))
+        elif rf is not None and cast(object, rf) != "bound":
+            raise ResearchError(
+                "invalid_risk_free", "Use a bound series, RiskFreeSeries or None"
+            )
+        session.require(instruments, benchmark, rf is not None, start, end)
+        risk_free = _risk_free(session) if rf is not None else None
         assets = tuple(
-            PortfolioAsset.from_yahoo(
-                catalog.read_yahoo(key, start=start, end=end),
-                raw_split_free_reviewed=True,
+            PortfolioAsset.from_session(
+                session,
+                key,
+                raw_split_free_reviewed=raw_split_free_reviewed,
+                fixture_zero_volume=fixture_zero_volume,
             )
             for key in instruments
         )
-        reference = (
-            catalog.read_yahoo(benchmark, start=start, end=end)
+        benchmark_nav, benchmark_windows = (
+            _benchmark(session, benchmark, sessions(start, end), risk_free)
             if benchmark is not None
-            else None
+            else (None, None)
         )
         portfolio, weights, fills, cash = _run_portfolio_backtest(
             assets=assets,
@@ -191,12 +202,8 @@ def run_backtest(
             target_fn=target_fn,
             rf=risk_free,
             research_details=True,
+            session=session,
             fixture_zero_volume=fixture_zero_volume,
-        )
-        benchmark_nav, benchmark_windows = (
-            _benchmark(reference, sessions(start, end), risk_free)
-            if reference is not None
-            else (None, None)
         )
         return BacktestResult(
             metadata=BacktestMetadata(
@@ -212,6 +219,7 @@ def run_backtest(
                 portfolio.account,
                 portfolio.liquidity_model,
                 portfolio.impact_model,
+                portfolio.input_manifest,
             ),
             nav=portfolio.equity,
             weights=weights,
@@ -229,59 +237,39 @@ def run_backtest(
         )
 
 
-def _risk_free(catalog, start, end, rf, available_ts):
-    if rf is None or isinstance(rf, RiskFreeSeries):
-        if available_ts is not None:
-            raise ResearchError(
-                "invalid_risk_free", "rf_available_ts applies only to rf='kenfrench'"
-            )
-        return rf
-    if rf != "kenfrench":
+def _risk_free(session: ReplaySession):
+    series = session.rates()
+    rates = tuple(
+        RiskFreeRate(row.observation_date, row.available_ns, row.rate)
+        for row in series.rows
+        if isinstance(row, RatePoint)
+    )
+    if not rates:
         raise ResearchError(
-            "invalid_risk_free", "Use rf='kenfrench', a RiskFreeSeries or None"
+            "missing_risk_free", "No rate observations in the requested range"
         )
-    if (
-        not isinstance(available_ts, Mapping)
-        or not available_ts
-        or any(type(day) is not date for day in available_ts)
-    ):
-        raise ResearchError(
-            "missing_rf_availability",
-            "Ken French RF requires rf_available_ts keyed by observation date; use rf=None for explicit rf=0",
-        )
-    try:
-        batch = catalog.read_french(start=min(start, min(available_ts)), end=end)
-    except FileNotFoundError as exc:
-        raise ResearchError(
-            "missing_risk_free", "Ken French daily factors are missing from the catalog"
-        ) from exc
-    series = RiskFreeSeries.from_french(batch, available_ts=available_ts)
-    if not series.rates:
-        raise ResearchError(
-            "missing_risk_free", "No Ken French RF observations in the selected range"
-        )
-    return series
+    return RiskFreeSeries(
+        series.source, cast(Literal["daily", "annual"], series.price_basis), rates
+    )
 
 
 def _benchmark(
-    history: YahooHistory, closes: dict[date, int], rf: RiskFreeSeries | None
+    session: ReplaySession,
+    instrument_id: str,
+    closes: dict[date, int],
+    rf: RiskFreeSeries | None,
 ):
-    if history.is_reference:
-        if history.currency != "USD":
-            raise ResearchError(
-                "invalid_instrument", "Expected a USD reference index for the benchmark"
-            )
-        observed = {
-            row.session: row.close for row in history.bars if row.close is not None
-        }
-    else:
-        asset = PortfolioAsset.from_yahoo(history, raw_split_free_reviewed=True)
-        prices = {
-            bar.ts_event: bar.close.as_decimal()
-            for bar in asset.bars
-            if bar.volume.raw > 0
-        }
-        observed = {day: prices[when] for day, when in closes.items() if when in prices}
+    series = session.daily("benchmark", instrument_id)
+    observed = {
+        row.session: row.close
+        for row in series.rows
+        if isinstance(row, DailyQuote)
+        and row.session in closes
+        and row.close is not None
+        and (
+            series.asset_type == "index" or (row.volume is not None and row.volume > 0)
+        )
+    }
     nav = {day: observed.get(day) for day in closes}
     aligned_rf = daily_risk_free(closes, rf) if rf is not None else None
     windows = coverage_windows(

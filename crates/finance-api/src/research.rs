@@ -1,8 +1,14 @@
 use crate::{ApiError, AppState, ErrorBody, error};
 use axum::{Json, extract::State, http::StatusCode};
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
-use std::{fs, io, path::Path};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::{self, Read},
+    path::{Path, PathBuf},
+};
 use utoipa::ToSchema;
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -246,47 +252,184 @@ fn catalog_error(err: impl std::fmt::Display) -> ApiError {
     )
 }
 
-pub fn dataset(root: &Path, id: &str) -> Result<Option<Dataset>, ApiError> {
+// Keep the public Dataset representation for historical reports. New jobs
+// require private provenance, reviewed close availability and active rights.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalLicense {
+    license_id: String,
+    derive_allowed: bool,
+    display_allowed: bool,
+    hosted_colab: bool,
+    cross_device: bool,
+    revoked: bool,
+    revoked_reason: Option<String>,
+    expires_at_ns: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct Publication {
+    #[serde(flatten)]
+    dataset: Dataset,
+    recorded_ns: i64,
+    partition_sha256: String,
+    availability: String,
+    license: LocalLicense,
+    #[serde(default)]
+    review_bars_allowed: bool,
+}
+
+fn sha256_valid(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+pub(crate) fn immutable_lineage(label: &str) -> bool {
+    let label = label.to_ascii_lowercase();
+    !label.contains("yahoo")
+        && !label
+            .split(['@', '.', '/', '-', '_', ' ', '(', ')'])
+            .any(|token| matches!(token, "current" | "latest"))
+}
+
+fn valid_source(label: &str) -> bool {
+    (1..=120).contains(&label.len())
+        && label.as_bytes()[0].is_ascii_alphanumeric()
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b" ._()/-".contains(&b))
+        && immutable_lineage(label)
+}
+
+fn valid_license(policy: &LocalLicense, now: i64, review: bool) -> bool {
+    let name = &policy.license_id;
+    (1..=64).contains(&name.len())
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_.-".contains(&b))
+        && policy.derive_allowed
+        && !policy.revoked
+        && policy.revoked_reason.is_none()
+        && policy.display_allowed == review
+        && (!policy.hosted_colab || policy.cross_device)
+        && policy.expires_at_ns.is_none_or(|expires| now < expires)
+}
+
+fn publication(root: &Path, id: &str) -> Result<Option<(Publication, Vec<u8>)>, ApiError> {
     debug_assert!(instrument_valid(id));
-    let dir = root.join(id);
-    if dir.is_symlink() {
-        return Err(catalog_error("dataset paths must be concrete directories"));
-    }
-    let path = dir.join("dataset.json");
-    let value = match fs::read(path) {
-        Ok(value) => value,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(catalog_error(err)),
+    let path = Path::new(id).join("dataset.json");
+    let Some(file) = crate::read_store::open_file(root, &path).map_err(catalog_error)? else {
+        return Ok(None);
     };
-    let metadata: Dataset = serde_json::from_slice(&value).map_err(catalog_error)?;
+    let mut raw = Vec::new();
+    file.take(65537)
+        .read_to_end(&mut raw)
+        .map_err(catalog_error)?;
+    if raw.len() > 65536 {
+        return Err(catalog_error("daily manifest too large"));
+    }
+    let published: Publication = serde_json::from_slice(&raw).map_err(catalog_error)?;
+    let metadata = &published.dataset;
+    let now = chrono::Utc::now()
+        .timestamp_nanos_opt()
+        .ok_or_else(|| catalog_error("invalid clock"))?;
     if metadata.instrument != id
         || !matches!(metadata.asset_type.as_str(), "stock" | "etf")
         || !matches!(metadata.data_kind.as_str(), "historical" | "fixture")
         || metadata.calendar != "XNYS"
         || metadata.first_session > metadata.last_session
-        || !matches!(
-            (
-                metadata.price_basis.as_str(),
-                metadata.corporate_actions.as_str()
-            ),
-            (
-                "raw_unadjusted",
-                "cash_dividends_excluded_split_free_reviewed"
-            ) | (
-                "yahoo_chart_split_normalized",
-                "cash_dividends_excluded_yahoo_split_normalized_reviewed"
-            )
-        )
-        || metadata.source_sha256.len() != 64
-        || !metadata
-            .source_sha256
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit())
+        || metadata.first_session.year() < 1970
+        || metadata.last_session.year() > 2100
+        || metadata.price_basis != "raw_unadjusted"
+        || metadata.corporate_actions != "cash_dividends_excluded_split_free_reviewed"
+        || !sha256_valid(&metadata.source_sha256)
+        || !sha256_valid(&published.partition_sha256)
+        || !valid_source(&metadata.source)
+        || !valid_license(&published.license, now, published.review_bars_allowed)
+        || !(1..=now).contains(&published.recorded_ns)
+        || published.availability != "reviewed_at_close"
         || metadata.observations == 0
     {
         return Err(catalog_error("dataset metadata is invalid"));
     }
-    Ok(Some(metadata))
+    Ok(Some((published, raw)))
+}
+
+// Identical to research_catalog._partition_digest. Hash the relative names
+// and exact file bytes, so relabeling or replacing a partition cannot pass.
+fn partition_digest(root: &Path, id: &str) -> io::Result<String> {
+    let dataset = Path::new(id);
+    let mut dirs = vec![PathBuf::new()];
+    let mut files = Vec::new();
+    let mut count = 0;
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(root.join(dataset).join(&dir))? {
+            count += 1;
+            if count > 512 {
+                return Err(io::Error::other("too many catalog entries"));
+            }
+            let entry = entry?;
+            let relative = dir.join(entry.file_name());
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                dirs.push(relative);
+            } else if kind.is_file() && relative.extension().is_some_and(|ext| ext == "parquet") {
+                files.push(relative);
+            } else if !kind.is_file() || relative != Path::new("dataset.json") {
+                return Err(io::Error::other("unexpected catalog file"));
+            }
+        }
+    }
+    if files.is_empty() || files.len() > 256 {
+        return Err(io::Error::other("invalid daily partition count"));
+    }
+    files.sort_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
+    let mut digest = Sha256::new();
+    let mut remaining = 32 * 1024 * 1024usize;
+    for relative in files {
+        let file = crate::read_store::open_file(root, &dataset.join(&relative))?
+            .ok_or_else(|| io::Error::other("missing catalog file"))?;
+        let mut bytes = Vec::new();
+        file.take(remaining as u64 + 1).read_to_end(&mut bytes)?;
+        remaining = remaining
+            .checked_sub(bytes.len())
+            .ok_or_else(|| io::Error::other("daily catalog too large"))?;
+        digest.update(relative.as_os_str().as_encoded_bytes());
+        digest.update([0]);
+        digest.update(Sha256::digest(&bytes));
+    }
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+pub(super) fn pin(
+    root: &Path,
+    id: &str,
+    start: NaiveDate,
+    end: NaiveDate,
+    warmup: u16,
+) -> Result<Value, ApiError> {
+    let Some((published, raw)) = publication(root, id)?
+        .filter(|(p, _)| start <= p.dataset.last_session && end >= p.dataset.first_session)
+    else {
+        return Err(error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "no_data",
+            "No configured dataset overlaps the requested dates",
+        ));
+    };
+    if partition_digest(root, id).map_err(catalog_error)? != published.partition_sha256 {
+        return Err(catalog_error("changed catalog partition"));
+    }
+    let metadata: Value = serde_json::from_slice(&raw).map_err(catalog_error)?;
+    Ok(json!({
+        "schema":"fertile.finance/catalog-binding/v1", "role":"asset", "channel":"bars", "timeframe":"1d",
+        "visibility":"public", "start":start, "end":end, "warmup_sessions":warmup,
+        "manifest_sha256":format!("{:x}",Sha256::digest(&raw)), "dataset":metadata,
+        "frozen_ns":chrono::Utc::now().timestamp_nanos_opt().ok_or_else(||catalog_error("invalid clock"))?,
+    }))
 }
 
 #[utoipa::path(get, path = "/api/v1/backtests/datasets",
@@ -305,9 +448,9 @@ pub async fn datasets(State(state): State<AppState>) -> Result<Json<DatasetList>
             let entry = entry.map_err(catalog_error)?;
             let name = entry.file_name();
             if let Some(name) = name.to_str().filter(|name| instrument_valid(name))
-                && let Some(item) = dataset(&state.research_root, name)?
+                && let Some((item, _)) = publication(&state.research_root, name)?
             {
-                result.push(item);
+                result.push(item.dataset);
             }
         }
         result.sort_by(|a, b| a.instrument.cmp(&b.instrument));
