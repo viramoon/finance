@@ -72,6 +72,7 @@ class Official(unittest.TestCase):
         config.chmod(0o600)
         get = Mock()
         for hour, status in (
+            ("133000", "TENTATIVE"),
             ("133000", "CONFIRMED"),
             ("143000", "CONFIRMED"),
             ("143000", "CANCELLED"),
@@ -87,11 +88,23 @@ class Official(unittest.TestCase):
                 collect(fixture.archive, "demo", config, fetch=get)["status"],
                 "unchanged",
             )
-        history = fixture.archive.read(
-            "demo", cutoff_ns=str(2**63 - 1), visibility="recorded"
+        history = list(
+            fixture.archive.read(
+                "demo", cutoff_ns=str(2**63 - 1), visibility="recorded"
+            )
         )
         self.assertEqual(
-            [r["kind"] for r in history], ["capture", "schedule_moved", "withdrawn"]
+            [r["kind"] for r in history],
+            ["capture", "capture", "schedule_moved", "withdrawn"],
+        )
+        self.assertNotIn("previous_scheduled_ns", history[1]["details"])
+        self.assertEqual(
+            history[2]["details"]["previous_scheduled_ns"],
+            history[1]["details"]["scheduled_ns"],
+        )
+        self.assertNotEqual(
+            history[2]["details"]["previous_scheduled_ns"],
+            history[2]["details"]["scheduled_ns"],
         )
 
     def test_index_employment_and_income_never_infer_change_or_first_print(self):

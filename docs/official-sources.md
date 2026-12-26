@@ -33,6 +33,8 @@ scripts/finance-macro --config "$ARCHIVE" --series labor verify
 | `sec` | [EDGAR](https://www.sec.gov/search-filings/edgar-application-programming-interfaces)，`cik` 为十位文本，`contact` 为合规的机构名和联系邮箱 | 仅交叉匹配 Submissions.recent 的精确接收时刻与 Company Facts 的 10-K、10-Q 及对应 /A。分开基本与稀释 EPS，保留申报号、会计期间、申报日、表单、USD/shares 和更正记录。接收时刻不能替代企业最早公告时间。旧申报文件、其他准则与调整后 EPS 不在此范围。 |
 | `spf`、`nyfed`、`cleveland` | [费城联储](https://www.philadelphiafed.org/)、[纽约联储](https://www.newyorkfed.org/)、[克利夫兰联储](https://www.clevelandfed.org/)的获准 CSV。指定站内绝对 `path`、`series`、`unit` 以及 `columns` 字典，将 period、value、formed、published 映射到文件列名 | 仅支持带时区的形成或问卷截止时刻和公开时刻。按预测目标期保留调查或模型预测。只有日期、仅发布工作簿或缺少许可时保持关闭，等待复核。 |
 
+同一 UID 从暂定变为确认时保留两次日程证据。只有计划时刻变化才登记改期和原计划时刻。取消单独记录为撤回。
+
 BLS 和 BEA 返回的是查询时的表格。相同观测期发生变化时保留旧值，同次抓取的观测共用批次。初次捕获不推断为首报。若要得到公告表首报，另按原始新闻稿核对发布时间与口径，再走获准的受控收件。已错过的预期保持缺失，跨来源不直接相减。
 
 ## 验收与回退
