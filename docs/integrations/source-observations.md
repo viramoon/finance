@@ -32,7 +32,7 @@ PYTHONPATH=python python -B -m fertile_finance.runtime.source_observations \
 | `ibkr_subscription` | 雷达 L1 从发起到首次收到实时类型或确认拒权、节流、静默超时、断开。未确认即取消不计成功 |
 | `ibkr_history` | 雷达分钟页和独立只读分钟请求。分钟库提交后另计新增、重叠、复用和替换 |
 | `thetadata` | 雷达 HTTP、全市场流订阅确认与中断、Terminal 历史及日链/OI 下载、逐笔批次提交。HTTP 472 单列未找到，不能据此认定无交易 |
-| `google_drive`、`colab` | 已接入的 History、研究快照和研究交换的 rclone 调用，以及真实 Colab CLI 封装。按外层命令计，无法从 CLI 成功推断明细内容正确、每次内部重试或 VM 已可用 |
+| `google_drive`、`colab` | 已接入的 History、研究快照、研究交换和策略库交换的 rclone 调用，以及单会话和并行 Colab CLI 封装。按外层命令计，无法从 CLI 成功推断明细内容正确、每次内部重试或 VM 已可用 |
 | `binance`、`hyperliquid` | 公共 REST 或元数据、WebSocket 连接及断开，维持既有 Nautilus 传输和重连逻辑 |
 | `nasdaq`、`databento` | 名录 HTTP 下载和既有一次性本地种子交接。重放种子按复用记录，无 Databento 网络调用 |
 | `fred`、`sec`、`bls`、`bea`、`fed`、`macro` | 当前仅按获准的本地宏观暂存结果记新增与复用。非枚举来源收敛到 macro。在途官方 HTTP 采集器合入时可在实际传输边界使用 `with observe("fred")` 等，未接线前请求数保持未知 |

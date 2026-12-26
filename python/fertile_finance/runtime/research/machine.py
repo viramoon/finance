@@ -10,10 +10,12 @@ import sys
 import time
 
 from ...core.research_plan import MAX_RECORD, decode, digest, encode
+from ...core.source_events import observe
 from .publish import Study
 from .storage import Local, cli_env, command, read_file
 
 
+@observe("colab")
 def _colab(local: Local, *args: str, deadline=float("inf"), timeout=30) -> bytes:
     config = local.root / "sessions.json"
     if config.is_symlink():

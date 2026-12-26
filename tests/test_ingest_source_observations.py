@@ -26,6 +26,8 @@ from fertile_finance.data_layer.binance_transport import rest, FetchFailure
 from fertile_finance.data_layer.history_storage import Drive
 from fertile_finance.data_layer.source_coverage import state_for
 from fertile_finance.runtime.research.colab_reaper import SubprocessColabCli
+from fertile_finance.runtime.research.machine import _colab
+from fertile_finance.runtime.research.storage import Local
 from fertile_finance.runtime.source_observations import summarize
 
 START = HOUR * 500_000
@@ -190,9 +192,16 @@ class SourceTests(unittest.TestCase):
                 with self.assertRaises(OSError):
                     drive._call("private")
             self.assertEqual(colab._invoke("private"), b"private")
+            with patch(
+                "fertile_finance.runtime.research.machine.command",
+                return_value=b"private",
+            ):
+                self.assertEqual(
+                    _colab(Local(self.root / "single"), "whoami"), b"private"
+                )
         result = summarize(self.folder, now - 1, time.time_ns() // 1_000_000 + 1)
         sources = {s["source"]: s for s in result["sources"]}
-        self.assertEqual(sources["colab"]["successes"], 1)
+        self.assertEqual(sources["colab"]["successes"], 2)
         self.assertEqual(sources["binance"]["errors"], {"rate_limit": 1})
         self.assertEqual(sources["google_drive"]["errors"], {"timeout": 1})
         for path in self.folder.iterdir():

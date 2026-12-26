@@ -16,6 +16,7 @@ from tempfile import NamedTemporaryFile
 import time
 
 from ..core.atomic_file import rename_new
+from ..core.source_events import observe
 from ..domain.minute_strategy import MinutePlan
 from ..domain.strategy_evaluation import _unique_object
 
@@ -288,6 +289,7 @@ class Drive:
         )
         return "drive/" + folder
 
+    @observe("google_drive")
     def _run(self, *args, limit=SIZE):
         _require(self.identity == self._destination(), "strategy_remote_changed")
         env = {
