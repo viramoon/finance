@@ -23,6 +23,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if let [command, operation, root] = args.as_slice()
         && command == "research"
+        && operation == "list"
     {
         return finance_api::research_plans::cli(operation, Path::new(root)).map_err(Into::into);
     }
@@ -111,7 +112,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let evidence = matches!(args.as_slice(), [cmd, _, _] if cmd == "radar-evidence");
     if !args.is_empty() && !check_radar && !evidence && socket.is_none() {
         return Err(
-            "usage: finance-api [research preview|register|list|control RESEARCH_ROOT|check-market-radar|serve-radar SOCKET|radar-evidence FROM THROUGH|export-openapi|export-read-stream DIRECTORY|serve-isolated DATA_ROOT RESEARCH_ROOT PORT]"
+            "usage: finance-api [research list RESEARCH_ROOT|check-market-radar|serve-radar SOCKET|radar-evidence FROM THROUGH|export-openapi|export-read-stream DIRECTORY|serve-isolated DATA_ROOT RESEARCH_ROOT PORT]"
                 .into(),
         );
     }

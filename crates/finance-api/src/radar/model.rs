@@ -249,6 +249,7 @@ pub(super) type Minutes = BTreeMap<u16, Bar>;
 pub(super) type Expiring = HashSet<(String, NaiveDate)>;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Targets {
+    pub line_limited: bool,
     pub day: NaiveDate,
     pub lines: Vec<String>,
     pub scanner_ids: BTreeMap<String, i32>,

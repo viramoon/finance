@@ -2,51 +2,23 @@
 
 从 [模块地图](agent-map.md) 或 [部署协议](distributed-research.md) 进入。版本决策见 [ADR-0203](adr/ADR-0203-study-evidence.md)，统计边界见 [数学索引](math-index.md)。以下接口供离线研究，不接账户或下单端。默认不调度、不取私有数据。
 
-## 在新目录内复算一份事件报告
+## 复核既有事件报告
 
-仓库根使用锁定的 Python 3.12 和已构建的 `finance-api`。以下 Bash 例子使用本地合成传输，五个目录权限仅当前用户可见。只有这个例子允许相同 OS 身份模拟多个角色。
+本页保留 `research.v3` 的证据字典与原审批边界。生产新任务经 [Drive](colab-research.md) 投递。研究查询为只读。使用锁定环境和合成夹具运行旧协议的正反例，无需登录或生产数据。
 
 ```bash
-set -eu
-umask 077
-export PYTHONPATH="$PWD/python"
-run_study() { python -B -S -m fertile_finance.runtime.research.distributed "$@"; }
-area=$(mktemp -d)
-mkdir "$area/registry" "$area/vault"
-run_study example --template event-surprise-v1 > "$area/document"
-finance-api research preview "$area/registry" < "$area/document" > "$area/preview"
-finance-api research register "$area/registry" < "$area/document" > "$area/entry"
-digest=$(python -c 'import json,sys;print(json.load(sys.stdin)["plan"]["digest"])' < "$area/entry")
-fixture=(--fixture "$area/share" --request "$digest")
-run_study sync "${fixture[@]}" --registry "$area/registry" --root "$area/publisher"
-run_study worker "${fixture[@]}" --phase candidate --steps 4 --root "$area/compute"
-run_study worker "${fixture[@]}" --phase holdout --source "$area/vault" --root "$area/evaluator"
-run_study sync "${fixture[@]}" --registry "$area/registry" --root "$area/evaluator" \
-  --source "$area/vault" --verify --verify-existing
-finance-api research list "$area/registry" > "$area/index"
-python - "$area" <<'PY'
-from hashlib import sha256
-import json, pathlib, sys
-root = pathlib.Path(sys.argv[1])
-item, = json.loads((root / "index").read_text())["items"]
-p = item["progress"]
-assert (p["status"], p["verdict"]) == ("complete", "simulation")
-data = (root / "evaluator" / ("report-" + p["report"] + ".json")).read_bytes()
-assert sha256(data).hexdigest() == p["report"]
-report = json.loads(data)
-assert report["request"] == item["plan"]["digest"]
-assert report["plan"]["runner"] == p["event_finding"]["code_sha256"]
-assert report["schema"] == "event-evidence.v1"
-print(report["schema"], p["event_finding"]["evaluated"])
-PY
+cargo test --locked -p finance-api --lib research_plans
+PYTHONPATH=python python3 -B -m unittest discover -s tests -p 'test_*event*.py' -v
 ```
 
-`registry` 是收件箱的**父目录**。请保留整个临时目录直至复核。换模板时重新执行完整示例，使用全新目录。`example --template event-surprise-v1 --expires-at 4102444800` 的规范内文摘要为 `6be7a11f06a10a6b68b02c491955e67132c989d2d5d78a77f6ba2e3e1cca4f28`。改变一个纳秒应得到另一个摘要。盘中和到期合成示例只取 2023 年完整 XNYS 交易日，跳过休市和提前收盘，固定日历由锁定环境的测试核对。真实投影始终读取实际交易日历。重复键、未知参数、浮点、非规范纳秒和路径均须拒绝。过期的声明不能登记或领任务。
+只读核对时用 `finance-api research list "$REGISTRY"`，按请求摘要与修订定位原始 `event-evidence.v1` 报告，核对 `progress.report` 及 `event_finding.code_sha256` 与原报告字节和运行包摘要。
+
+`example --template event-surprise-v1 --expires-at 4102444800` 的规范内文摘要为 `6be7a11f06a10a6b68b02c491955e67132c989d2d5d78a77f6ba2e3e1cca4f28`。改变一个纳秒应得到另一个摘要。盘中和到期合成示例只取 2023 年完整 XNYS 交易日，跳过休市和提前收盘，固定日历由锁定环境的测试核对。真实投影始终读取实际交易日历。重复键、未知参数、浮点、非规范纳秒和路径均须拒绝。过期的声明不能登记或领任务。
 
 ## 从资料到实证
 
 1. 阅读服务保存版本化卡片、原文段落、表格区域和私有标识。登记前审核假设、反例、基线、许可、样本、冻结切分与缺失分区。保留有向关系 `(research_id, card_digest) → (version, request) → snapshot → study / holdout → selection → receipt → report`。回查时按摘要和修订定位，不能使用同名最新项代替旧证据。来源许可、阅读许可、派生授权、研究授权、发布许可、交易批准相互独立。
-2. `research.v2` 仍使用 `daily-ridge-v1`、原始字节和工作包。`research.v3` 复用 19 个已有声明字段，新增下表 11 项。`snapshot` 为 `synthetic` 或已编译计划的 SHA-256。`example` 输出含 `content` 的外层 JSON，`project` 和 `review-input` 要求**内层** ASCII 排序紧凑 JSON 文件，无换行。保留未经解析的编辑文本，先预览差异，再用本人确认的同一文本登记。浏览器不能授予本地读取权。
+2. `research.v2` 仍使用 `daily-ridge-v1`、原始字节和工作包。`research.v3` 复用 19 个已有声明字段，新增下表 11 项。`snapshot` 为 `synthetic` 或已编译计划的 SHA-256。`example` 输出含 `content` 的外层 JSON，`project` 和 `review-input` 要求**内层** ASCII 排序紧凑 JSON 文件，无换行。复核时保留原始声明文本和规范摘要。浏览器不能授予本地读取权。
 3. `template` 和 `category` 必须匹配。`method`、整数种子、成本、候选集合、试验数、批宽、切分和全部作用域参与设计摘要。`EvidencePlan` 额外绑定投影字节、许可、分片索引、源检查点、工作包和各段日期。`experiment` 再绑定选择与计算输入。`v3-release-` 单独发现，旧节点只接原日线任务。新节点仅执行本机版本白名单里的 CPU 代码，`data_local` 必须已有所有开发片。`exclusive` 缺少全局所有权证明时阻塞。
 4. 关联真实报告不改变阅读卡的历史状态。待数据的研究保留原结论、未结算和缺失原因。资料复述、等式核账、独立复算、反证和人工通过分别记录。实验替身永远显示 `simulation`。不从历史表导出可执行程序。
 
@@ -96,7 +68,7 @@ sequenceDiagram
     H-->>P: 复核已有最终回执，回写相同修订
 ```
 
-在获批的本机输入边界运行以下命令。`run_private_study` 使用有日历和 Parquet 的锁定环境。所有路径为私有绝对路径，目录 0700，文件 0600。`SPEC` 是已审核的内层声明，暂将 `snapshot` 填为 64 个零。只有投影完成后返回的内容才可提交。
+在获批的本机输入边界运行以下命令。`run_private_study` 使用有日历和 Parquet 的锁定环境。所有路径为私有绝对路径，目录 0700，文件 0600。`SPEC` 是已审核的内层声明，暂将 `snapshot` 填为 64 个零。投影仅用于本地证据比对。
 
 ```bash
 run_private_study() { python -B -m fertile_finance.runtime.research.distributed "$@"; }
@@ -107,7 +79,6 @@ run_private_study project --spec "$SPEC" --records "$RECORDS" --approval "$PROJE
   --source "$DEV_VAULT" --holdout-source "$FINAL_VAULT" > "$BOUND"
 python -c 'import json,sys;print(json.dumps({"content":json.load(sys.stdin)["content"]}))' \
   < "$BOUND" > "$DOCUMENT"
-finance-api research preview "$REGISTRY" < "$DOCUMENT"
 ```
 
 - 仅宏观、新闻、财报使用首行。先按 [宏观归档](macro-history.md) 审核和发布，分开种子校验和已提交检查点。交易带行含通用字段，去掉 `available_ns,recorded_ns`，增加 `series,measure,period,event_sha256`，并从 `observation` 去掉 `event` 或 `events`。工具从双副本核实该时点的公告与历史版本，输出到全新文件。`TAPE_HASH` 及 `INPUT_HASH` 必须分别与已复核的带和结果文件一致。新回填不能换入旧报告。同一决策纳秒的指标使用已审核的原始 `ref` 作为稳定次序，首报摘要与检查点保存在事件内，不能用新摘要重排样本。
@@ -116,7 +87,7 @@ finance-api research preview "$REGISTRY" < "$DOCUMENT"
 - `review-input` 只校验格式、文件身份和输入摘要并报告设计摘要、观察数、期限。它不会授予权利。人工复核内容和授权后，单独提供紧凑规范 `projection-grant.v1`，严格包含 `schema,design,input_sha256,license_digest,record_local,derive_non_display,cross_device,retain_outputs,redistribute,expires_at`。记录、派生、跨设备及保留为真，再分发为假。许可摘要绑定同一版获批条款，许可期限覆盖研究有效期。投影结束前再核对同份清单与声明。
 - 每段最多 192 片、每片至多 1 MiB、每段最多一百万行，`event-slices.v1` 固定阶段、设计、许可和有序的 `[sha256,字节数,行数]`。逐片核对哈希，索引最后提交。开发者只拿 `DEV_VAULT`，留出只在 `FINAL_VAULT`。编译由获准接触两段的离线身份进行。旧日线的 16 MiB 和 60,000 条限制不变。
 - 编译器在记录文件旁的私有临时目录校验两段逐条结构、时间、证据和边界，不累计或输出任何留出成绩。验证完毕才锁定两个目标目录，交付每片前后复查原始批准、声明和时限，最后提交计划。失败只撤回本次新增内容，保留过去已发布的相同片。断电可能留下无计划的片或编译暂存。核对授权后按同输入接续，按许可处理暂存。发布者重新检查开发段，不能读取留出。最终评价者只有在冻结、独立重算候选并登记揭示后才可打开留出。
-- 只在核对预览后用同一 `DOCUMENT` 登记。每种角色再独立匹配 `study-grant.v2` 与真实远端。一次性配置、传输、业务信号、发布与评价后回写的参数见 [角色限定](distributed-research.md#角色限定与独立回写)。移除发布者的留出权限，计算机不接触收件箱。`inspect --brief` 只读，`sync --observe-only` 仍需本机写权限。
+- 核对原有登记与 `DOCUMENT` 的摘要。每种角色再独立匹配 `study-grant.v2` 与真实远端。一次性配置、传输、业务信号、发布与评价后回写的参数见 [角色限定](distributed-research.md#角色限定与独立回写)。移除发布者的留出权限，计算机不接触收件箱。`inspect --brief` 只读，`sync --observe-only` 仍需本机写权限。
 
 ## 重启和复核
 

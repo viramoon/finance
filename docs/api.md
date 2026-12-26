@@ -400,17 +400,10 @@ v2 的校验和指定版本预览额外提供 `supported_index_roots`，列出�
 
 ## 私有研究计划
 
-同一收件箱支持日线 `research.v2` 和 [事件研究](study-evidence.md) 的 `research.v3`。两者通过相同 `content` 原文预览和登记。第三版要求全部作用域字段，禁止混搭和降级。精确字段保持十进制文本。回读 `StudyProgress` 时，仅通过复核的完成版本允许出现与模板相符的 `finding` 或 `event_finding`。后者提供开发、留出、原始输入、计算代码的 SHA-256，适用时附历史检查点，并提供共同失效、配对命中、滚动优势、概率损失、净收益和按原因排除的计数。未定义的比率不得转成零。完整原文、明细与授权仍在私有环境。
+`GET /api/v1/research/plans` 和 `finance-api research list RESEARCH_ROOT` 只读本机账本。HTTP 响应禁止缓存。研究管理员可以查看最多 64 条记录，先列最近更新的 Drive 任务，再列原有研究。根目录没有账本时列表为空，无法安全读取时返回 503。登记、预览、控制的 POST 和对应外部 CLI 已移除。新任务及取消只在 [Drive 输入区](colab-research.md) 投递。
 
-从日线报告反查已独立审批的因子时，对比 `report` 与因子迁移记录的 `evidence_ref`（`study:<报告摘要>`）。查询 [因子读快照](factor-research.md) 不开放审批写操作。事件报告不包含截面 IC，不绑定为可选因子。
+Drive 复用 `StudyIndex.items`。`plan.research_id` 为任务代号，`version`、`rounds`、`max_attempts` 和 `attempt_limit` 为 1，`revision` 为零，`actions` 为空数组。`plan.canonical` 是按键升序、无空白的 12 项投影，包含 `schema`、`task_id`、`manifest_sha256`、`symbol_count`、`option_count`、`start_date`、`end_date`、`frequency`、`allow_partial_symbols`、`hardware`、`timeout_seconds`、`expires_at`。`plan.digest` 为该投影的 SHA-256。以原始清单的 `manifest_sha256` 区分同名冲突。响应不包含代码、标的清单、文件 ID、路径、账号或自由文本日志。
 
-[受限研究请求](distributed-research.md)使用独立的本地登记库。只对研究管理员开放。所有响应禁止缓存。登记与控制在本地事务结束后返回，计算和对端同步另行执行。
+`state` 与 `progress.status` 同值。`coverage` 是以斜杠分隔的三个非负整数，依次为已核实云端分区数、仍需覆盖的全部分区数、排除代码数。`synced_at` 是最近进度更新的 UTC 秒。`reason` 是受限原因代码，`report` 为空或本地终态回执摘要。终态回执可能仍待上传，状态不证明实时在线。进入就绪、运行和完成三阶段时已验证数必须等于所需数并大于零。损坏投影单独隔离，不传出任意内容。任务进度不产生统计结论、审批或执行授权。
 
-|请求|契约|
-|---|---|
-|POST `/api/v1/research/plans/preview`|用 `StudyDocument.content` 传原始 JSON 字符串。返回 `StudyPreview` 规范内容、版本、摘要、尝试上限和轮数，无写入|
-|POST `/api/v1/research/plans`|相同输入登记不可变版本，返回 `StudyEntry`，同一版本内容不同为 409|
-|GET `/api/v1/research/plans`|返回 `StudyIndex.items` 的完整有界版本、控制历史和同修订进度。进度缺失表示待回读或需要复核|
-|POST `/api/v1/research/plans/control`|用 `StudyControl` 绑定摘要和预期修订。回读后才能确认变更。未知版本 404，控制冲突 409|
-
-无效或过期输入返回 422，登记存储不可核实时返回 503。回执丢失时先按版本摘要和修订查询，不盲目重交。报告字段为私有引用，指标使用精确字符串。会话为临时匿名标识，贡献按尝试展示，实验进度单独去重。权限状态仅指生成数据或报告读取范围。
+历史 `research.v2`、[事件研究](study-evidence.md) `research.v3` 和[矩阵研究](research-v4-protocol.md) `research.v4` 仍按原始规范字节、摘要、控制修订和同版报告验证。事件结果只返回受限统计和证据摘要，未定义比率不能转成零。从日线报告反查已独立审批的因子时，对比 `report` 与[迁移记录](factor-research.md)的 `evidence_ref`。事件报告不绑定为可选因子。

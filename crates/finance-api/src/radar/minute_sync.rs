@@ -2,6 +2,7 @@
 //! One row per instrument/session keeps 10,000 names out of the live L1 pool.
 use super::{
     Config,
+    config::BackfillHealth,
     model::Minutes,
     session::{self, Clock},
 };
@@ -53,6 +54,7 @@ pub(super) struct Store {
     planned: NaiveDate,
     latest: NaiveDate,
     turn: u32,
+    health: BackfillHealth,
 }
 
 #[derive(Debug)]
@@ -163,6 +165,8 @@ impl Store {
             .map_err(|_| anyhow::anyhow!("invalid IB history store"))?;
         let planned = check_db(&db, &cfg)?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
+        // Apply the same idempotent demand DDL to pre-existing handoffs.
+        db.execute_batch(include_str!("../../../../sql/market-minutes.sql"))?;
         // Existing handoffs may hold a pacing notice from an older writer.
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS history_gate(
@@ -200,7 +204,10 @@ impl Store {
             reader: Arc::new(std::sync::Mutex::new(reader)),
             cfg,
             planned,
-            latest,
+            // A single on-demand symbol beyond the cursor is not proof that
+            // the entire roster for that day has been planned. Re-seed on open.
+            latest: planned,
+            health: BackfillHealth::from_env(),
             turn: 0,
         }))
     }
@@ -277,8 +284,9 @@ impl Store {
 
     fn due(&self) -> Result<Option<i64>> {
         Ok(self.db.query_row(
-            "SELECT max(pause_until,(SELECT min(due_ms) FROM jobs WHERE due_ms IS NOT NULL))
-            FROM handoff WHERE id=1",
+            "SELECT max(pause_until,shared_ms,background_ms,
+                        (SELECT min(due_ms) FROM jobs WHERE due_ms IS NOT NULL))
+            FROM handoff JOIN history_gate USING(id) WHERE id=1",
             [],
             |r| r.get(0),
         )?)
@@ -286,7 +294,7 @@ impl Store {
 
     fn reserve(&mut self, now: Clock) -> Result<Option<Job>> {
         let ms = now.utc.timestamp_millis();
-        if self.due()?.is_none_or(|at| at > ms) {
+        if self.due()?.is_none_or(|at| at > ms) || !self.health.available(now.utc.timestamp()) {
             return Ok(None);
         }
         let options = self
@@ -303,41 +311,53 @@ impl Store {
         } else {
             session::prior(now.day, &self.cfg)
         };
-        // Three slots for the latest close, one for the oldest outstanding work.
-        self.turn = self.turn.wrapping_add(1);
-        let mut row = None;
-        for newest in [true, false] {
-            if newest && (latest.is_none() || self.turn.is_multiple_of(4)) {
-                continue;
+        let decode = |r: &rusqlite::Row<'_>| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<i32>>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, u16>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, String>(7)?,
+            ))
+        };
+        // Iterate the small demand index first. Multiple manifests share a
+        // single job and its existing due time, including a live worker lease.
+        let mut row = tx
+            .query_row(
+                "SELECT j.day,j.symbol,j.venue,j.con_id,j.tries,j.expected,j.closed_tries,j.asset
+             FROM task_demands d CROSS JOIN jobs j ON j.day=d.day AND j.symbol=d.symbol
+             WHERE j.due_ms<=?1 AND j.day<=?2 AND j.source='ibkr'
+               AND j.state IN ('waiting','retry','running')
+             ORDER BY d.priority DESC,d.created_ms ASC,j.due_ms ASC,j.day ASC,j.symbol ASC LIMIT 1",
+                params![ms, now.day.to_string()],
+                decode,
+            )
+            .optional()?;
+        // Promotions must not consume any of the regular 3:1 turns.
+        if row.is_none() {
+            self.turn = self.turn.wrapping_add(1);
+            if let Some(day) = latest.filter(|_| !self.turn.is_multiple_of(4)) {
+                row = tx
+                    .query_row(
+                        "SELECT day,symbol,venue,con_id,tries,expected,closed_tries,asset FROM jobs
+                     WHERE due_ms<=?1 AND day=?2 ORDER BY due_ms,symbol LIMIT 1",
+                        params![ms, day.to_string()],
+                        decode,
+                    )
+                    .optional()?;
             }
-            let sql = if newest {
-                "SELECT day,symbol,venue,con_id,tries,expected,closed_tries,asset FROM jobs
-                 WHERE due_ms<=?1 AND day=?2 ORDER BY due_ms,symbol LIMIT 1"
-            } else {
-                "SELECT day,symbol,venue,con_id,tries,expected,closed_tries,asset FROM jobs
-                 WHERE due_ms<=?1 AND day<=?2 ORDER BY due_ms,day,symbol LIMIT 1"
-            };
-            let end = if newest {
-                latest.unwrap_or(now.day)
-            } else {
-                now.day
-            };
-            row = tx
-                .query_row(sql, params![ms, end.to_string()], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, Option<i32>>(3)?,
-                        r.get::<_, i64>(4)?,
-                        r.get::<_, u16>(5)?,
-                        r.get::<_, i64>(6)?,
-                        r.get::<_, String>(7)?,
-                    ))
-                })
-                .optional()?;
-            if row.is_some() {
-                break;
+            if row.is_none() {
+                row = tx
+                    .query_row(
+                        "SELECT day,symbol,venue,con_id,tries,expected,closed_tries,asset FROM jobs
+                     WHERE due_ms<=?1 AND day<=?2 ORDER BY due_ms,day,symbol LIMIT 1",
+                        params![ms, now.day.to_string()],
+                        decode,
+                    )
+                    .optional()?;
             }
         }
         let Some((date, symbol, venue, con_id, tries, expected, closed, asset)) = row else {
@@ -560,9 +580,9 @@ impl Store {
                 "INSERT OR REPLACE INTO early_denials VALUES(?1,?2,?3,?4,?5)",
                 params![date, symbol, identity.venue, identity.con_id, cause],
             )?;
-        } else {
-            Self::block(&tx, &date, symbol, identity, cause)?;
         }
+        // A targeted job may already exist ahead of both cursors.
+        Self::block(&tx, &date, symbol, identity, cause)?;
         tx.commit()?;
         Ok(())
     }
@@ -916,6 +936,7 @@ pub(super) struct Queue {
     reader: Arc<std::sync::Mutex<Connection>>,
     denials: Arc<Mutex<Vec<PendingDenial>>>,
     pacing: Arc<AtomicBool>,
+    health: BackfillHealth,
     due: watch::Receiver<Option<i64>>,
 }
 
@@ -930,6 +951,21 @@ impl Queue {
         // still consult the read-only permission ledger independently.
         self.tx.is_closed() || self.tx.capacity() > 8
     }
+    pub fn background_ready(&self) -> bool {
+        self.can_dispatch()
+            && !self.tx.is_closed()
+            && self.tx.capacity() > 32
+            && !self.pacing.load(Ordering::Acquire)
+    }
+
+    pub async fn healthy(&self) -> bool {
+        let signal = self.health.clone();
+        signal.0.is_none()
+            || tokio::task::spawn_blocking(move || signal.available(Utc::now().timestamp()))
+                .await
+                .unwrap_or(false)
+    }
+
     pub async fn paced(&self) {
         if !self.pacing.swap(true, Ordering::AcqRel) {
             let _ = self.tx.send(Command::Paced).await;
@@ -998,6 +1034,7 @@ impl Queue {
         let (tx, mut rx) = mpsc::channel(64);
         let (ready, rx_ready) = watch::channel(None);
         let reader = store.reader.clone();
+        let health = store.health.clone();
         let denials = Arc::new(Mutex::new(Vec::<PendingDenial>::new()));
         let pending = denials.clone();
         let pacing = Arc::new(AtomicBool::new(false));
@@ -1061,6 +1098,7 @@ impl Queue {
             Self {
                 tx,
                 due: rx_ready,
+                health,
                 reader,
                 denials,
                 pacing,

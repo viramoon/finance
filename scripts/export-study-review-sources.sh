@@ -3,7 +3,9 @@
 set -eu
 root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 exec git -C "$root" archive --format=tar HEAD -- \
+    crates/finance-api/src/research_plans/fixtures/legacy.rs \
     crates/finance-api/tests/research_plans.rs \
+    tests/test_ingest_drive_colab.py \
     python/fertile_finance/core/study_request.py \
     python/fertile_finance/domain/research_coverage.py \
     python/fertile_finance/runtime/research/resources.py \

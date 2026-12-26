@@ -1,29 +1,26 @@
 use super::*;
 use crate::read_store;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, params};
+
+#[cfg(test)]
+#[path = "fixtures.rs"]
+mod fixtures;
 
 const DIR: &str = "research-v2";
 const DB: &str = "research-v2/requests.sqlite";
-const SCHEMA: &str = include_str!("../../../../sql/research-requests.sql");
 const CAPACITY: i64 = 64;
 const MAX_CHANGES: u32 = 128;
 
-fn open(root: &Path, create: bool) -> Result<Option<Connection>> {
+fn open(root: &Path) -> Result<Option<Connection>> {
     if !root.is_absolute() {
         return Err(Problem::Unavailable);
     }
-    let Some(_dir) = read_store::private_directory(root, Path::new(DIR), create)
+    let Some(_dir) = read_store::private_directory(root, Path::new(DIR), false)
         .map_err(|_| Problem::Unavailable)?
     else {
         return Ok(None);
     };
-    if create {
-        let db = read_store::open_queue(root, Path::new(DB)).map_err(|_| Problem::Unavailable)?;
-        db.execute_batch(SCHEMA)?;
-        Ok(Some(db))
-    } else {
-        read_store::open(root, Path::new(DB)).map_err(|_| Problem::Unavailable)
-    }
+    read_store::open(root, Path::new(DB)).map_err(|_| Problem::Unavailable)
 }
 
 impl StudyEntry {
@@ -350,7 +347,7 @@ fn load(db: &Connection, key: &str) -> Result<StudyEntry> {
 }
 
 pub(super) fn list(root: &Path) -> Result<StudyIndex> {
-    let Some(mut db) = open(root, false)? else {
+    let Some(mut db) = open(root)? else {
         return Ok(StudyIndex { items: vec![] });
     };
     let tx = db.transaction()?;
@@ -364,87 +361,4 @@ pub(super) fn list(root: &Path) -> Result<StudyIndex> {
         items.push(load(&tx, &key?)?);
     }
     Ok(StudyIndex { items })
-}
-
-pub(super) fn register(root: &Path, body: &str) -> Result<StudyEntry> {
-    let doc: StudyDocument = object_bounded(body, MAX_DOC_BYTES)?;
-    let (r, plan) = compile_any(&doc.content)?;
-    if r.expires_at() <= chrono::Utc::now().timestamp() {
-        // Allow reconciliation of a lost receipt, never create an expired inbox.
-        return match open(root, false)? {
-            Some(db) => match load(&db, &plan.digest) {
-                Err(Problem::Missing) => Err(Problem::Invalid),
-                other => other,
-            },
-            None => Err(Problem::Invalid),
-        };
-    }
-    let mut db = open(root, true)?.ok_or(Problem::Unavailable)?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let existing: Option<String> = tx
-        .query_row(
-            "SELECT digest FROM requests WHERE research_id=?1 AND version=?2",
-            params![plan.research_id, plan.version],
-            |row| row.get(0),
-        )
-        .optional()?;
-    match existing {
-        Some(key) if key != plan.digest => return Err(Problem::Conflict),
-        Some(_) => {}
-        None => {
-            let now = chrono::Utc::now().timestamp();
-            if r.expires_at() <= now {
-                return Err(Problem::Invalid);
-            }
-            if tx.query_row("SELECT count(*) FROM requests", [], |row| {
-                row.get::<_, i64>(0)
-            })? >= CAPACITY
-            {
-                return Err(Problem::Conflict);
-            }
-            tx.execute("INSERT INTO requests(digest,research_id,version,canonical,created) VALUES(?1,?2,?3,?4,?5)",params![plan.digest,plan.research_id,plan.version,plan.canonical,now])?;
-        }
-    }
-    let entry = load(&tx, &plan.digest)?;
-    tx.commit()?;
-    Ok(entry)
-}
-
-pub(super) fn control(root: &Path, c: StudyControl) -> Result<StudyEntry> {
-    if !hash_ok(&c.digest)
-        || c.expected_revision >= MAX_CHANGES
-        || !matches!(
-            c.action.as_str(),
-            "pause" | "resume" | "cancel" | "lower_budget" | "priority"
-        )
-    {
-        return Err(Problem::Invalid);
-    }
-    let mut db = open(root, true)?.ok_or(Problem::Unavailable)?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut entry = load(&tx, &c.digest)?;
-    if let Some(old) = entry.actions.get(c.expected_revision as usize) {
-        if (old.action.as_str(), old.value) == (c.action.as_str(), c.value) {
-            return Ok(entry);
-        }
-        return Err(Problem::Conflict);
-    }
-    let now = chrono::Utc::now().timestamp();
-    if now >= compile_any(&entry.plan.canonical)?.0.expires_at()
-        && !matches!(c.action.as_str(), "cancel" | "pause" | "lower_budget")
-    {
-        return Err(Problem::Conflict);
-    }
-    entry.apply(StudyAction {
-        revision: c.expected_revision + 1,
-        action: c.action.clone(),
-        value: c.value,
-        created: now,
-    })?;
-    tx.execute(
-        "INSERT INTO controls(digest,revision,action,value,created) VALUES(?1,?2,?3,?4,?5)",
-        params![c.digest, entry.revision, c.action, c.value, now],
-    )?;
-    tx.commit()?;
-    Ok(entry)
 }

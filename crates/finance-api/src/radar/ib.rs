@@ -13,8 +13,11 @@ use finance_ib::{
     },
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
-    sync::Arc,
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -185,7 +188,7 @@ type Page = (
     Result<Minutes>,
     Option<Instant>,
 );
-type Fetch = (Job, Result<minute_sync::Page>);
+type Fetch = (Job, Result<Option<minute_sync::Page>>);
 
 /// Contract lookups have variable latency. Pace the actual historical calls
 /// as well as dispatch, without sleeping under a lock in front of live work.
@@ -260,14 +263,26 @@ fn spare(monitor: bool, confirming: bool, live: usize, background: usize, limit:
     !confirming && live + background < 3 && background < limit.min(if monitor { 2 } else { 3 })
 }
 
+fn background_slots(monitor: bool, max_in_flight: usize) -> usize {
+    max_in_flight.min(if monitor { 1 } else { 3 })
+}
+
+fn pressure(plan: &Targets, lines: usize, available: usize, confirming: bool) -> bool {
+    plan.line_limited || lines > available || confirming
+}
+
 async fn fetch(
     peer: Arc<PaperMarket>,
     job: Job,
     gate: Gate,
     queue: Queue,
     period: Duration,
+    busy: Arc<AtomicBool>,
 ) -> Fetch {
     let result = async {
+        if busy.load(Ordering::Acquire) || !queue.background_ready() || !queue.healthy().await {
+            return Ok(None);
+        }
         let target = peer.radar_history_contract(&job.symbol, &job.venue).await?;
         let identity = Identity::confirmed(&target).ok_or(MarketError::UnconfirmedContract)?;
         if !identity.matches(&job.venue, job.con_id) {
@@ -275,6 +290,11 @@ async fn fetch(
         }
         gate.admit(Some(&queue), job.request(identity.clone()), Some(period))
             .await?;
+        // Confirmation or the wire gate may have taken seconds. Yield the
+        // lease without charging a failed attempt if pressure changed.
+        if !queue.healthy().await || busy.load(Ordering::Acquire) || !queue.background_ready() {
+            return Ok(None);
+        }
         if peer
             .pacing_notices()
             .borrow()
@@ -283,12 +303,12 @@ async fn fetch(
             return Err(MarketError::Pacing);
         }
         let minutes = history(&peer, &target, job.clock).await?;
-        Ok(minute_sync::Page {
+        Ok(Some(minute_sync::Page {
             day: job.day,
             symbol: job.symbol.clone(),
             identity,
             minutes,
-        })
+        }))
     }
     .await;
     (job, result)
@@ -299,7 +319,7 @@ async fn fetch(
 #[derive(Default)]
 struct Backfill {
     // Finite intraday requests outlive any one socket and its L1 handles.
-    requested: HashMap<String, Instant>,
+    requested: BTreeMap<String, Instant>,
     started: BTreeMap<String, (u8, Instant)>,
     finished: BTreeSet<String>,
 }
@@ -407,11 +427,13 @@ async fn session(
     let mut scanner_started = false;
     let (stop_scan, scan_stop) = watch::channel(false);
     let mut confirming = JoinSet::<(String, Result<RadarContract>)>::new();
-    let mut blocked = HashMap::<String, Instant>::new();
+    let mut blocked = BTreeMap::<String, Instant>::new();
 
     let mut pace = interval(Duration::from_millis(200));
     let mut page_at = Instant::now();
     let mut resume = Instant::now();
+    let mut limited_until = resume;
+    let busy = Arc::new(AtomicBool::new(true));
     let mut notices = market.pacing_notices();
     if notices
         .borrow_and_update()
@@ -473,7 +495,12 @@ async fn session(
                         gate.pause().await;
                         page_at=Instant::now()+Duration::from_secs(60);
                     }
-                    if let Some(q)=queue{q.finish(job,result).await;}
+                    if let Some(q)=queue{
+                        match result.transpose() {
+                            Some(outcome) => q.finish(job,outcome).await,
+                            None => {let _=q.tx.send(Command::Defer(job)).await;}
+                        }
+                    }
                     if let Some(e)=error && (fatal(&e)||matches!(e,MarketError::Disconnected)){
                         return Err(e)
                     }
@@ -497,6 +524,8 @@ async fn session(
                 if active.task.is_finished(){blocked.insert(s,Instant::now());}
                 match active.close().await?{
                     Release::Limit=>{
+                        busy.store(true,Ordering::Release);
+                        limited_until=Instant::now()+Duration::from_secs(60);
                         let _=tx.send(Event::Limit(day,lines.len())).await;
                         resume=Instant::now()+Duration::from_secs(2);
                     }
@@ -555,11 +584,14 @@ async fn session(
                 let peer=market.clone();
                 let venue=options.venues.get(s).cloned();
                 let symbol=s.clone();
+                busy.store(true,Ordering::Release);
                 confirming.spawn(async move{
                     let result=peer.radar_contract(&symbol,venue.as_deref()).await;
                     (symbol,result)
                 });
             }
+            let hold=Instant::now()<limited_until || pressure(&plan,lines.len(),cfg.budget.available(),!confirming.is_empty());
+            busy.store(hold,Ordering::Release);
             let now=Clock::at(Utc::now(),cfg);
             if now.day!=day||pages.len()+background.len()>=3||Instant::now()<page_at||queue.is_some_and(|q|!q.can_dispatch()){continue}
             let at=Instant::now();
@@ -577,7 +609,7 @@ async fn session(
             }else{
                 // No live bar refresh, subscription or legacy review is due.
                 let (Some(q),Some(opts))=(queue,options.full_market.as_ref()) else {continue};
-                if !spare(now.monitor(),!confirming.is_empty(),pages.len(),background.len(),opts.max_in_flight){continue}
+                if !q.background_ready() || !spare(now.monitor(),hold,pages.len(),background.len(),background_slots(now.monitor(),opts.max_in_flight)){continue}
                 if let Some(rx)=pending.as_mut(){
                     match rx.try_recv(){
                         Err(oneshot::error::TryRecvError::Empty)=>continue,
@@ -586,7 +618,7 @@ async fn session(
                                 let _=q.tx.send(Command::Defer(job)).await;
                             } else {
                                 page_at=Instant::now()+Duration::from_millis(400);
-                                background.spawn(fetch(market.clone(),job,gate.clone(),q.clone(),Duration::from_millis(opts.interval_ms as u64)));
+                                background.spawn(fetch(market.clone(),job,gate.clone(),q.clone(),Duration::from_millis(opts.interval_ms as u64),busy.clone()));
                             }
                         }
                         _=>{}
@@ -737,6 +769,15 @@ mod tests {
     use super::*;
     #[test]
     fn background_never_occupies_the_last_live_slot() {
+        let mut plan = Targets::default();
+        assert_eq!(background_slots(true, 3), 1);
+        assert_eq!(background_slots(false, 3), 3);
+        assert_eq!(background_slots(false, 2), 2);
+        assert!(!pressure(&plan, 90, 90, false));
+        assert!(pressure(&plan, 91, 90, false));
+        assert!(pressure(&plan, 0, 90, true));
+        plan.line_limited = true;
+        assert!(pressure(&plan, 0, 90, false));
         assert!(spare(false, false, 0, 2, 3));
         assert!(!spare(true, false, 0, 2, 3));
         assert!(spare(true, false, 1, 1, 3));

@@ -132,6 +132,9 @@ class Terminal:
                 with conn.getresponse() as response:
                     if response.status == 472:
                         check_managed_grants()
+                        # A missing report is not a successful zero-row CSV.
+                        if path == "history/ohlc":
+                            raise RequestError(472)
                         yield (), time_ns()
                         return
                     if response.status != 200:

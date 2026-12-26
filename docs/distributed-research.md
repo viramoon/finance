@@ -1,35 +1,25 @@
 # 分布式研究请求、续跑和复核
 
+新研究统一通过 [Drive 清单与自由载荷](colab-research.md) 投递。行情齐备后按次申请 Colab。宏观数据由独立 Drive 流程维护。新任务不继承旧模板或强制留出限制。`finance-api research list` 和 `GET /api/v1/research/plans` 仅查询状态和历史证据，详见[只读契约](api.md#私有研究计划)。
+
+以下为已有 v2、v3、v4 研究的复核、离线演练和恢复边界。原始审批、控制历史和留出揭示史始终绑定原任务。禁止用新任务入口改写这些记录。
+
 日线使用原 v2 契约。新增 v3 的七种单标的模板、按时间选择宏观版本、私有授权与端到端命令见 [研究输入及回执](study-evidence.md)。统计与算法边界见 [数学索引](math-index.md)。
 
 [设计依据](adr/ADR-0198-distributed-research.md) · [优化与反例](research-search.md) · [覆盖和对账](research-coverage.md) · [Paper 复盘](paper-replay.md) · [旧控制端](colab-research.md)
 
 ## 先跑一份可复算的合成报告
 
-在已安装项目工具的可信环境内执行。下面只用临时的本地交换区，不建立服务或定时任务。所有根目录都应位于代码仓库以外、仅归当前用户访问的本地实体盘。示例使用新目录，不要指向生产目录。命令输出可包含私有研究引用，留在获准环境内。
+在工作树外使用合成目录和内置演练。以下命令无登录、外部登记或对端写入。
 
 ```bash
-export PYTHONPATH=python
-study() { python -B -S -m fertile_finance.runtime.research.distributed "$@"; }
-study demo
-case_root=$(mktemp -d)
-mkdir -m 700 "$case_root/registry"
-study example > "$case_root/request"
-finance-api research preview "$case_root/registry" < "$case_root/request"
-finance-api research register "$case_root/registry" < "$case_root/request"
-study sync --fixture "$case_root/exchange" --registry "$case_root/registry" --root "$case_root/publisher"
-study worker --fixture "$case_root/exchange" --root "$case_root/first"
-study worker --fixture "$case_root/exchange" --root "$case_root/next" --steps 8
-study sync --fixture "$case_root/exchange" --registry "$case_root/registry" --root "$case_root/publisher" --verify
-study inspect --fixture "$case_root/exchange" --root "$case_root/reader" --brief
-finance-api research list "$case_root/registry"
+PYTHONPATH=python python3 -B -S -m fertile_finance.runtime.research.distributed demo
+cargo test --locked -p finance-api --lib research_plans
 ```
-
-`finance-api` 由现有 Rust 构建产生。用同一份请求预览与登记，勿重复生成带新到期时间的同版请求。第一台计算端退出后另一空缓存端继续。默认样例应有三个开发候选及一次独立分区计算，最后得到 `complete`、`simulation` 和报告摘要。用摘要核对发布者私有目录的 `report-<摘要>.json` 原始字节。后台服务、真实授权、实际 GPU 与历史收益均未由此验证。需要交易所日历、科学库或已批准加速后端时用项目环境，去掉示例中的 `-S`。
 
 ## 请求和控制
 
-Agent、浏览器和本地工具交给同一[编译器](../crates/finance-api/src/research_plans/mod.rs)。`study example` 生成含 `content` 的 JSON 外层，字段值是原始声明式 JSON 文本。编辑内层时保留原文到预览，禁止先转成会吞掉重复字段的对象。登记、重试与回读使用编译出的规范文本和 SHA-256。语言间按 ASCII 排序键、紧凑编码、整数和精确十进制字符串核对。不接收脚本、模型文件、模块路径、命令、策略代码、主机名或授权变更。
+原有[编译器](../crates/finance-api/src/research_plans/mod.rs)用于重读已登记规范内容并校验历史证据。构造旧登记和控制的入口仅编入单元测试。语言间按 ASCII 排序键、紧凑编码、整数和精确十进制字符串核对。
 
 |声明|用途|
 |---|---|
@@ -41,14 +31,14 @@ Agent、浏览器和本地工具交给同一[编译器](../crates/finance-api/sr
 
 [固定研究设计](../python/fertile_finance/runtime/research/exchange.py)随清单编译并由读取方重建。假设为独立窗口上的正向 Rank IC 和相对等权的费后超额，竞争解释包括市场漂移及费用。两个条件任一被否定即拒绝该假设，单窗口通过仍只给证据不足。点时成分、价格口径、实际可见时刻和有序交易会话由不可变输入绑定。开发集最大验证 Rank IC 胜出，同分取较短窗口。无有效分值时停止。报告列候选、边界、并列、留出结果、反例和限制。完整划分和估计方法见[原评价规则](colab-research.md)与[搜索审计](research-search.md)。
 
-- `GET /api/v1/research/plans` 读取本地版本、控制历史、最新同修订投影。未同步时不伪造进度。HTTP 登记为同路径 POST，预览与控制分别追加 `/preview` 和 `/control`。CLI 操作依次为 `list`、`register`、`preview`、`control`。变更使用标准输入。
-- 控制提交 `digest`、`expected_revision`、`action`、`value`。暂停、恢复和取消用 `pause`、`resume`、`cancel` 及零值。调整优先级用 `priority`。降低总尝试数用 `lower_budget`，已用额度不退回，零停止新增。取消不可逆。保留最后一个修订位给取消。重复命令按完整内容回读，版本冲突先查询。
+- 旧控制记录保留暂停、恢复、取消、优先级和降额的动作、修订、值及时间。它们只用于既有证据核对，不接受新写入。
 - CLI 和 HTTP 回读会将同修订进度与控制历史核对。暂停或将额度降至零后，不再显示排队或运行，已完成的终评经复核仍可显示，无法评分时的缺口、过期及复核诊断也可能保留。取消后仅显示取消、冲突复核或权限受阻的进度，可保留历史尝试、失败和会话，不再列出候选、报告、统计或缺口。
 - 进度与控制矛盾或摘要无法解码时，读取只省略该项的 `progress`，计划、控制、其他研究和原报告文件保持不变。下次授权同步可重建摘要。写回前会核对控制修订和旧摘要的原始字节，避免覆盖并发更新。数据库读取失败、计划或控制记录损坏时仍报告错误。
-- API 成功只证明本地登记。控制经下一次有权的 `sync` 送达，离线端在安全点或租约截止时退出。暂停后再恢复使用新修订，旧租约失效。同步先送达纯收紧指令，再检查计算版本、可选覆盖、周报与复核。把总额从 5 降至 1 时，已尝试一次的节点不能再领，已尝试两次仍记两次。若尚有余额，后续领取仍需逐项通过原有检查。即使另一计划发生版本冲突，也能按请求摘要独立撤回。普通页面与请求都不能恢复被降低的总额或提高节点本地硬限制。回退到旧设计需按其规范内容重新核实输入、许可和留出揭示史，必要时签发新版本，不能复活已取消版本。
-- 本地收件箱和历史有界。到达容量后拒绝新版本，不截断既有历史。旧版本与审批留在原账本。需要扩容时先评估归档和独立索引，不用新根绕开历史。
+- 本地读取不代表对端已经同步。原版本与审批保留在旧账本。恢复前核对已发布的控制与揭示记录，不以新根或新代号绕过原有约束。
 
 ## Drive 交换、授权与恢复
+
+以下双目录仅对应旧研究的复核环境。不要将旧凭据、角色和远端复用于新的三目录部署。
 
 不提供 `--fixture` 时默认使用专用 Drive 配置。由 `--drive-config` 或 `FINANCE_RESEARCH_DRIVE_CONFIG` 指定，沿用[原有两个隔离角色](colab-research.md)和受限 rclone 接口。没有配置就停止。发布方可写输入，计算方只读输入并可写结果，观察者只读。权限由服务端与节点私有配置共同限制。禁止用公共共享链接、整盘访问、同步挂载上的 SQLite 或交易数据目录。输入区增加 `v2-` 前缀的控制、清单和摘要，结果区增添不可变尝试链、回执、揭示记录与可过期会话。分区内容沿用已有寻址方式。不要将旧控制端曾完整发布的留出数据暴露给新调参者。
 
@@ -148,7 +138,7 @@ PYTHONPATH=python:tests python -B -m unittest -v \
 
 ### 合成来源复核
 
-`sh scripts/export-study-review-sources.sh` 从当前提交导出被表格检测命中的固定合成参数和测试源码。将标准输出保存在仓库外的临时目录，按 [来源清单](../.data-guard/sources.json) 核对七份源码原始字节的 SHA-256，包括用有理数复核费用与均值的 `tests/test_event_returns.py`，再运行上述隔离测试。没有使用实收行情、账户或运行配置。
+`sh scripts/export-study-review-sources.sh` 从当前提交导出被表格检测命中的固定合成参数和测试源码。将标准输出保存在仓库外的临时目录，按 [来源清单](../.data-guard/sources.json) 核对十份源码原始字节的 SHA-256，包括只读 API、Drive 双源核对与会话回收夹具，以及用有理数复核费用与均值的 `tests/test_event_returns.py`，再运行上述隔离测试。没有使用实收行情、账户或运行配置。
 
 ## 角色限定与独立回写
 

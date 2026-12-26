@@ -163,12 +163,15 @@ def command(args: list[str], timeout: float, **kwargs) -> bytes:
 class Drive(Folder):
     """Dedicated rclone Drive remote. Resolve unique names, then read by file ID."""
 
-    def __init__(self, local: Local, config: Path, role: str):
+    def __init__(self, local: Local, config: Path, role: str, *, task_mode=False):
         self.root = local.root
         self.config = external(config)
         parser = ConfigParser(interpolation=None)
         parser.read_string(read_file(self.config, MAX_RECORD, private=True).decode())
-        if role not in ("research-in", "research-out"):
+        roles = {"research-in", "research-out"}
+        if task_mode:
+            roles.add("research-data")
+        if role not in roles:
             raise ValueError("Unknown Drive role")
         self.check: Callable[[], None] = lambda: None
         self.expires_at = float("inf")
@@ -183,7 +186,8 @@ class Drive(Folder):
         }
         if (
             parser.defaults()
-            or set(parser.sections()) - {"research-in", "research-out"}
+            or set(parser.sections()) - roles
+            or (task_mode and set(parser.sections()) != roles)
             or any(set(parser[name]) - allowed for name in parser.sections())
         ):
             raise ValueError("Use only dedicated OAuth Drive remotes")
@@ -248,6 +252,9 @@ class Drive(Folder):
             or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]{9,159}", item["ID"])
         ):
             raise ValueError("Invalid Drive object metadata")
+        return self._download(item, limit)
+
+    def _download(self, item, limit):
         with TemporaryDirectory(dir=self.root) as temp:
             path = Path(temp) / "payload"
             self._call(

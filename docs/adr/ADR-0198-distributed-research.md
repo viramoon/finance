@@ -1,5 +1,7 @@
 # ADR-0198 可重建的研究交换与独立验证
 
+> 新任务入口、模板和控制端切分规则由 [ADR-0219](ADR-0219-drive-colab-tasks.md) 部分取代。下文保留原决策和旧研究复核边界。
+
 [需求 #198](https://github.com/viramoon/finance/issues/198) 的开发决策，适用于 Finance 研究入口、离线计算与诊断。2026-12-22，随本变更采纳。保留 [ADR-0154](ADR-0154-disposable-research.md) 的单控制端协议与 [ADR-0178](ADR-0178-paper-roles.md) 的执行边界。
 
 ## 背景

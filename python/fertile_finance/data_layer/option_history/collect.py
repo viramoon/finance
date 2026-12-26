@@ -14,6 +14,7 @@ from ..ingest_archive import classify_session_gap
 from ..ingest_continuity import hydrate
 from ..ingest_minutes import NY, OPTIONS, ledger
 from ..ingest_snapshots import RequestError
+from ..task_demands import Blocked, attach_mailbox, option_bounds
 from .analysis import dirty, rebuild
 from . import bars
 from .rows import (
@@ -434,6 +435,12 @@ def attempt(db, cfg, terminal, job, today):
                 f"UPDATE work SET state=?,reason=?,next_ns=?,attempts=attempts+1 WHERE {JOB}",
                 (state, reason, due, *job),
             )
+            if reason in ("throttled", "terminal"):
+                db.execute(
+                    """INSERT INTO terminal_pause VALUES(1,?)
+                    ON CONFLICT(id) DO UPDATE SET until_ns=max(until_ns,excluded.until_ns)""",
+                    (time_ns() + 60 * SECOND,),
+                )
             if kind == "ohlc_live" and reason == "denied":
                 db.execute(
                     """UPDATE work SET state='blocked',reason=? WHERE day=? AND root=?
@@ -445,7 +452,33 @@ def attempt(db, cfg, terminal, job, today):
         return reason
 
 
-def next_job(db, now, turn):
+def plan_demands(db, cfg, base, now):
+    """Materialize close batches without moving either continuous cursor."""
+    if not cfg.history_start or cfg.ohlc == "off" or not attach_mailbox(db, base):
+        return False
+    # The mailbox never contains provider credentials, contracts or responses.
+    # Recheck the current scope in the sole writer before inserting work.
+    with db:
+        candidates = db.execute("""SELECT day,symbol FROM demand.task_demands d
+             WHERE NOT EXISTS(SELECT 1 FROM work w
+               WHERE w.day=d.day AND w.root=d.symbol AND w.kind='ohlc')
+             ORDER BY priority DESC,created_ms,day,symbol LIMIT 64""").fetchall()
+        for stamp, symbol in candidates:
+            try:
+                day = date.fromisoformat(stamp)
+                _, _, due = option_bounds(cfg, day, symbol)
+            except (Blocked, ValueError):
+                continue
+            if now >= due:
+                settle_bars(db, cfg, day, symbol)
+    return True
+
+
+def next_job(db, now, turn, *, prioritize=False, background=True):
+    if db.execute(
+        "SELECT 1 FROM terminal_pause WHERE id=1 AND until_ns>?", (now,)
+    ).fetchone():
+        return None
     local = datetime.fromtimestamp(now // SECOND, NY)
     today = local.date()
     elapsed = ((local.hour * 60 + local.minute) * 60 + local.second) * 1000
@@ -487,7 +520,8 @@ def next_job(db, now, turn):
         (str(today), elapsed - 3000, now),
     ).fetchone()
     if hot and (
-        turn % 5 < 3
+        not background
+        or turn % 5 < 3
         or not db.execute(
             """SELECT 1 FROM work INDEXED BY due WHERE state IN ('waiting','retry')
         AND next_ns<=? AND kind!='ohlc_live' LIMIT 1""",
@@ -495,6 +529,29 @@ def next_job(db, now, turn):
         ).fetchone()
     ):
         return tuple(hot)
+    demand = None
+    if prioritize and background:
+        # A split parent is never fetched twice. Its still-due children
+        # inherit exactly the same priority and retain their own backoff.
+        demand = db.execute(
+            """SELECT w.day,w.root,w.kind,w.lo,w.hi
+            FROM demand.task_demands d CROSS JOIN work w
+              ON w.day=d.day AND w.root=d.symbol AND w.kind='ohlc'
+            WHERE w.state IN ('waiting','retry') AND w.next_ns<=? AND w.day<=?
+            ORDER BY d.priority DESC,d.created_ms,w.next_ns,w.day,w.root,w.lo,w.hi LIMIT 1""",
+            (now, str(today)),
+        ).fetchone()
+    if demand or not background:
+        # Keep today's non-replayable ordered evidence ahead of any
+        # replayable historical demand, including during load shedding.
+        ordered = db.execute(
+            """SELECT day,root,kind,lo,hi FROM work
+            WHERE day=? AND kind='ordered' AND state IN ('waiting','retry') AND next_ns<=?
+            ORDER BY next_ns,root,lo,hi LIMIT 1""",
+            (str(today), now),
+        ).fetchone()
+        selected = ordered or demand
+        return tuple(selected) if selected else None
     index = "old_due" if turn % 5 == 4 else "new_due"
     order = (
         "day ASC, next_ns"
@@ -504,7 +561,7 @@ def next_job(db, now, turn):
     row = db.execute(
         f"""SELECT day,root,kind,lo,hi FROM work INDEXED BY {index} WHERE state IN ('waiting','retry')
         AND next_ns<=? AND kind!='ohlc_live'
-        ORDER BY {order},root,lo LIMIT 1""",
+        ORDER BY {order},root,lo,kind,hi LIMIT 1""",
         (now,),
     ).fetchone()
     return tuple(row) if row else None

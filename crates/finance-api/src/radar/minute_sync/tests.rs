@@ -893,3 +893,138 @@ fn a_new_refusal_takes_precedence_over_a_calendar_or_damaged_stop() {
         assert!(db.due().unwrap().is_none());
     }
 }
+
+#[test]
+fn task_priority_is_deterministic_without_consuming_regular_turns_or_leases() {
+    let (dir, mut db) = make(7);
+    let at = clock("2025-11-28T18:01:00Z");
+    db.plan(at).unwrap();
+    // Simulate an existing pre-upgrade ledger.
+    db.db.execute_batch("DROP TABLE task_demands").unwrap();
+    let cfg = db.cfg.clone();
+    drop(db);
+    let mut db = Store::open(dir.path(), cfg).unwrap().unwrap();
+    for (symbol, hash, priority, created) in [
+        ("SYN00005", "a", 900, 2),
+        ("SYN00004", "a", 900, 2),
+        ("SYN00004", "b", 600, 1),
+        ("SYN00003", "c", 900, 2),
+        ("SYN00006", "d", 900, 1),
+        ("SYN00001", "e", 100, 1),
+        ("SYN00002", "f", 1000, 1),
+    ] {
+        db.db
+            .execute(
+                "INSERT INTO task_demands VALUES('2025-11-28',?,?,?,?)",
+                params![symbol, hash, priority, created],
+            )
+            .unwrap();
+    }
+    db.db
+        .execute(
+            "UPDATE jobs SET due_ms=due_ms+1 WHERE symbol='SYN00003'",
+            [],
+        )
+        .unwrap();
+    db.db
+        .execute(
+            "UPDATE jobs SET due_ms=? WHERE symbol='SYN00002'",
+            [at.utc.timestamp_millis() + 60_000],
+        )
+        .unwrap();
+    for (i, symbol) in [
+        "SYN00006", "SYN00004", "SYN00005", "SYN00003", "SYN00001", "SYN00000",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let now = Clock::at(at.utc + Duration::seconds(i as i64 * 2), &db.cfg);
+        let job = db.reserve(now).unwrap().unwrap();
+        assert_eq!(&job.symbol, symbol);
+        assert!(db.reserve(now).unwrap().is_none());
+        assert_eq!(db.turn, u32::from(i == 5));
+    }
+    db.pause(at.utc.timestamp_millis() + 11_000).unwrap();
+    assert!(db.reserve(clock("2025-11-28T18:02:10Z")).unwrap().is_none());
+    assert_eq!(
+        db.reserve(clock("2025-11-28T18:02:11Z"))
+            .unwrap()
+            .unwrap()
+            .symbol,
+        "SYN00002"
+    );
+}
+
+#[test]
+fn targeted_job_ahead_does_not_skip_the_roster_or_clear_a_denial() {
+    let (dir, db) = make(2);
+    let at = clock("2025-12-08T19:00:00Z");
+    db.db
+        .execute(
+            "INSERT INTO jobs(day,symbol,venue,asset,con_id,source,expected,state,due_ms)
+                VALUES('2025-12-08','SYN00001','NASDAQ','etf',2,'ibkr',390,'waiting',0)",
+            [],
+        )
+        .unwrap();
+    let cfg = db.cfg.clone();
+    drop(db);
+    let mut db = Store::open(dir.path(), cfg).unwrap().unwrap();
+    db.deny(
+        at.day,
+        "SYN00001",
+        &Identity {
+            venue: "ISLAND".into(),
+            con_id: 2,
+        },
+        MarketError::NotEntitled,
+    )
+    .unwrap();
+    db.plan(at).unwrap();
+    assert!(db.planned < at.day);
+    assert_eq!(db.db.query_row("SELECT group_concat(state) FROM (SELECT state FROM jobs WHERE day='2025-12-08' ORDER BY symbol)",[],|r|r.get::<_,String>(0)).unwrap(),"waiting,blocked");
+}
+
+#[test]
+fn bad_samples_suspend_only_background_and_recover_automatically() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, mut db) = make(1);
+    let at = clock("2025-11-28T18:01:00Z");
+    db.plan(at).unwrap();
+    let path = dir.path().join("sample");
+    db.health = BackfillHealth(Some(path.clone()));
+    let now = at.utc.timestamp();
+    let sample = serde_json::json!({
+        "schema":"production-backfill.v1","observed":now,"valid_until":now+30,
+        "cpu_bps":7500,"load_bps":8500,"memory":1_u64<<30,"swap":1_u64<<29,
+        "disk":1_u64<<31,"cache_disk":1_u64<<31,"io_ms":50,"clock_error":1,
+        "ibkr_ready":true,"theta_ready":false
+    });
+    let write = |v: &serde_json::Value| {
+        std::fs::write(&path, v.to_string()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    assert!(db.reserve(at).unwrap().is_none());
+    for (key, bad) in [
+        ("cpu_bps", 7501),
+        ("load_bps", 8501),
+        ("memory", 1),
+        ("swap", 1 << 30),
+        ("disk", 1),
+        ("cache_disk", 1),
+        ("io_ms", 51),
+        ("clock_error", 2),
+        ("extra", 1),
+        ("observed", now + 1),
+        ("valid_until", now + 31),
+        ("valid_until", now),
+        ("ibkr_ready", 1),
+    ] {
+        let mut v = sample.clone();
+        v[key] = bad.into();
+        write(&v);
+        assert!(db.reserve(at).unwrap().is_none(), "{key}");
+    }
+    write(&sample);
+    assert!(!db.health.available(now + 30));
+    assert_eq!(db.reserve(at).unwrap().unwrap().attempt, 1);
+}

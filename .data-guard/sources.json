@@ -272,7 +272,7 @@
       "source": "美股日历和提前收盘的固定规则表与公历复活节算法。源码内的月份、日期常数触发数值检测，无采集样本。用 sh scripts/export-radar-review-source.sh 导出，运行 cargo test --locked -p finance-api --lib eastern_clock 验证。"
     },
     "crates/finance-api/src/radar/ib.rs": {
-      "sha256": "e06537822bb102483e575353667a26de14945c6b5a0a24aed3cebc267f269d49",
+      "sha256": "ae77538a0855c8898eba06b8b0f5baf9af99a3fc7f72810adcf44a29a5ac83f1",
       "generator": "crates/finance-api/src/radar/tests.rs",
       "seed": "fixed",
       "source": "代码与只读采集测试在进程内构造空分钟页、虚构标的和固定递进时钟，验证回补重试、额度和开盘缓冲。运行 cargo test --workspace --locked radar，无真实账户或行情样本。"
@@ -308,13 +308,13 @@
       "source": "仅离线生成代码目录、固定分钟、模拟合约、逐笔和 OI。双目录和本机 HTTP 替身均使用临时目录或回环地址。运行 python -B -m unittest discover -s tests -p test_market_ingest.py。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
     },
     "crates/finance-api/src/radar/minute_sync/tests.rs": {
-      "sha256": "224be66e46c2f257b3a75e2fb50bd1e6d310ff3523b880b1c1d0b9c6fbedc332",
+      "sha256": "56fa935c4f1fa15ef4f62b844bae30f5c389c9b7f82939dc7c2bb130dae752fd",
       "generator": "scripts/export-ingest-review-sources.sh",
       "seed": "fixed",
       "source": "用 1 万个虚构标的、固定交易时钟和精确合成分钟验证队列。日历摘要由 history_partitions.sessions 在 2007 至 2035 年逐日输出日期和收盘分钟后计算。运行 cargo test --locked -p finance-api --lib radar::minute_sync。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
     },
     "docs/integrations/market-ingest.md": {
-      "sha256": "66edea9a7321034d7ac0bf54024cd9b4c7ba63a7abb31bf3345dd8139df65220",
+      "sha256": "262a6bb3de2d6a92ad74a564463d7f5247a8ff8f6b5f1422c123f02fdc4ac1de",
       "generator": "scripts/export-ingest-review-sources.sh",
       "seed": "fixed",
       "source": "说明文档只列出 OHLCV 文件的字段名、固定演示日期和虚构标的，不含行情样本。用 scripts/finance-ingest --help 核对参数。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
@@ -392,10 +392,10 @@
       "source": "固定种子的目标函数和候选整数，用于比较搜索顺序与同预算结果。用 sh scripts/export-study-review-sources.sh 导出并核对摘要。"
     },
     "crates/finance-api/tests/research_plans.rs": {
-      "sha256": "00a55d062777b08eb8813d3da9896b2ddebc4298ad58eb4b2a280c8d2f27ea6e",
+      "sha256": "397b2702e7796ec4222d61cdd6de9c88b8bc3b972c301f247bf50334addf1d9c",
       "generator": "scripts/export-study-review-sources.sh",
       "seed": "fixed",
-      "source": "用固定二元命中数和收益符号在临时收件箱合成事件摘要，核对三分之一的舍入、共同失效与反证结论。连续参数触发表格检查。用 sh scripts/export-study-review-sources.sh 导出源码，运行 cargo test --locked --offline -p finance-api --test research_plans 复验。用同一批日线与事件样例对照暂停、取消、零额度、冲突和权限诊断。在临时 SQLite 中改写摘要修订号或注入非法 UTF-8 字节，核对读回与停止边界。另以有理数复算的极小正负回报与打平值核对十进制原文及报告判定。"
+      "source": "固定虚构任务代号、清单摘要、分区计数和时间，在临时 SQLite 生成只读状态。用 sh scripts/export-study-review-sources.sh 导出，运行 cargo test --locked --offline -p finance-api --test research_plans 检查 GET、写方法拒绝和导出契约。"
     },
     "tests/test_event_returns.py": {
       "sha256": "98a2efee7afd43343fe2b0c86ddf5d0621fd000f7d4214c7612f74bfaad3b875",
@@ -408,6 +408,18 @@
       "generator": "scripts/export-study-review-sources.sh",
       "seed": "214",
       "source": "固定整数刻度和 Random(214) 生成二元预测与区间边界。百万条用例按四段常量构造，连续参数触发表格检查。按完整窗口的覆盖次数和有理数独立复算。用 sh scripts/export-study-review-sources.sh 导出源码，运行 PYTHONPATH=python python -B -S -m unittest discover -s tests -p test_event_predictions.py 复验。"
+    },
+    "crates/finance-api/src/research_plans/fixtures/legacy.rs": {
+      "sha256": "3a1e8ea93b258ed828c7c6d10a4afe7e6dfcf6e920bb27a73cf979f0eb6dee52",
+      "generator": "scripts/export-study-review-sources.sh",
+      "seed": "fixed",
+      "source": "用固定二元命中数和收益符号在临时收件箱合成事件摘要，核对三分之一的舍入、共同失效与反证结论。连续参数触发表格检查。用 sh scripts/export-study-review-sources.sh 导出源码，运行 cargo test --locked --offline -p finance-api --lib research_plans 复验。用同一批日线与事件样例对照暂停、取消、零额度、冲突和权限诊断。在临时 SQLite 中改写摘要修订号或注入非法 UTF-8 字节，核对读回与停止边界。另以有理数复算的极小正负回报与打平值核对十进制原文及报告判定。"
+    },
+    "tests/test_ingest_drive_colab.py": {
+      "sha256": "8679c0011b657a2998603d540aa895254726d6fca409551eda9fba6fa2b00c63",
+      "generator": "scripts/export-study-review-sources.sh",
+      "seed": "fixed",
+      "source": "固定虚构股票、期权根、行权价、精确分钟数据与半日市日期，私有临时目录模拟加密存储接口、Drive 和 CLI。运行 sh scripts/export-study-review-sources.sh 导出测试源码，运行 PYTHONPATH=python python3 -B -m unittest discover -s tests -p test_ingest_drive_colab.py 检查两路入队、空批次、补传、断线回执和回收。"
     }
   }
 }

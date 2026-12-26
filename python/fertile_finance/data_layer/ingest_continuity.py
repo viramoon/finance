@@ -17,7 +17,7 @@ from tempfile import TemporaryDirectory, TemporaryFile
 from time import time_ns
 
 from .history_partitions import canonical, document, frames, hot_since
-from .history_archive import History, MAX_PARTITION
+from .history_archive import History, MAX_PARTITION, _locked
 from .history_storage import external, flush
 from .ingest_index import Index
 from .history_partitions import MAX_FRAME
@@ -268,10 +268,11 @@ def partition(index, record):
     return part
 
 
-def read(index, day, symbol, *, hold=0):
+def read(index, day, symbol, *, hold=0, record=None):
     """Read the exact as-recorded study rows using one hot cache lease."""
-    record = index.find(day, symbol)
     if record is None:
+        record = index.find(day, symbol)
+    if record is None or record["day"] != str(day) or record["symbol"] != symbol:
         raise ValueError("missing coverage")
     if "shard" in record:
         part = partition(index, record)
@@ -288,7 +289,23 @@ def read(index, day, symbol, *, hold=0):
             yield dict(table=table, day=str(day), symbol=symbol, values=values)
 
 
-def checkpoint(base, index: Index, limit=128, *, release=False):
+def checkpoint(
+    base,
+    index: Index,
+    limit=128,
+    *,
+    release=False,
+    target: tuple[date, str] | None = None,
+):
+    # The normal publisher and an on-demand snapshot must not append the same
+    # revision out of order. Never hold the option writer's lock across Drive.
+    with _locked(index.path.with_suffix(".checkpoint.lock"), blocking=target is None):
+        return _checkpoint(base, index, limit, release, target)
+
+
+def _checkpoint(
+    base, index: Index, limit: int, release: bool, target: tuple[date, str] | None
+):
     """Release each SQLite read snapshot before a potentially slow Drive call."""
     if not 1 <= limit <= 10000:
         raise ValueError("invalid batch size")
@@ -310,11 +327,26 @@ def checkpoint(base, index: Index, limit=128, *, release=False):
         if old and kind == "study" and old["option_owner"] != owner["option_owner"]:
             raise ValueError("different study settings")
         _watch(db, kind)
-        pending = db.execute(
-            """SELECT seq,day,symbol,revision FROM coverage_pending
-                  WHERE day<? ORDER BY seq LIMIT ?""",
-            (str(datetime.now(NY).date()), limit),
-        ).fetchall()
+        if target is None:
+            pending = db.execute(
+                """SELECT seq,day,symbol,revision FROM coverage_pending
+                      WHERE day<? ORDER BY seq LIMIT ?""",
+                (str(datetime.now(NY).date()), limit),
+            ).fetchall()
+        else:
+            from .ingest_minutes import session_for
+
+            if (
+                release
+                or kind not in ("minutes", "study")
+                or session_for(target[0]).closes > time_ns()
+            ):
+                raise ValueError("expected retained, closed history")
+            pending = db.execute(
+                """SELECT seq,day,symbol,revision FROM coverage_pending
+                WHERE day=? AND symbol=?""",
+                (str(target[0]), target[1]),
+            ).fetchall()
         for seq, day, symbol, revision in pending:
             with TemporaryFile(dir=index.history.root) as out:
                 with db:
