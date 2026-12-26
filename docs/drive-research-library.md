@@ -2,6 +2,8 @@
 
 从 [模块地图](agent-map.md)、[研究对象与 PIT 数据契约](research-data-contracts.md) 或 [历史研究卡、时点输入与独立回执](study-evidence.md) 进入。数据脱敏与入仓规则遵循 [数据入仓防护](data-guard.md)。本文档定义生产归档到 Google Drive 研究目录的脱敏增量快照发布器、零缓存按需作用域拉取器，以及存量多批次 Drive 资料库的只读兼容适配器与隔离副本试迁移工具。
 
+[精确期权切片复读](option-slice-reuse.md) 说明另行授权的单任务内存视图及整日对照。原拉取器依然零缓存。
+
 ## 模块与分层边界
 
 两项实现均位于 `data_layer`（rank 1），严格遵守 `scripts/check_python_layers.py` 的单向分层约束（`core < data_layer < domain < runtime`），仅依赖 Python 3.12 标准库、`core/object_ref.py`、`core/research_dataset.py`、`core/research_plan.py` 与可选运行时扩展 `pyarrow.parquet`，不向上引用 `domain` 或 `runtime`：

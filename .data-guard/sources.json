@@ -313,6 +313,12 @@
       "seed": "fixed",
       "source": "手工设定的虚构合约、固定时钟和十进制成交，用临时 SQLite、双目录和回环 CSV 替身核验各配对及恢复。用 sh scripts/export-option-history-review-sources.sh 导出审查源码。"
     },
+    "tests/test_option_slice.py": {
+      "sha256": "27ece2970e3463441e05c119dd5d0d13310ae975ca3fc409cfea03417cebac9a",
+      "generator": "scripts/export-option-history-review-sources.sh",
+      "seed": "fixed",
+      "source": "用手工 SYN 合约、两日固定时间、人工报价序号及整张数量生成虚构跨日分区。脚本导出源码，PYTHONPATH=python:tests python -B -S -m test_option_slice 对照全读与两次复用，无外部数据。"
+    },
     "python/fertile_finance/data_layer/option_history/store.py": {
       "sha256": "253887e39e81953df071ff9553f37b1d1622e3b16ad5377a1a4e8a263a5576c4",
       "generator": "scripts/export-option-history-review-sources.sh",

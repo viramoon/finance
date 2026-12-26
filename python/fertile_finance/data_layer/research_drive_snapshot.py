@@ -2839,6 +2839,8 @@ class ScopedPullResult:
 def _resolve_pinned_manifest(
     transport: ResearchSnapshotTransport,
     pinned_ref: ObjectRef,
+    *,
+    on_metadata: Callable[[int], None] | None = None,
 ) -> PublishedSnapshotManifest:
     expected_relpath = _manifest_relpath_for_ref(
         pinned_ref.kind, pinned_ref.id, pinned_ref.version
@@ -2849,6 +2851,8 @@ def _resolve_pinned_manifest(
         raw_index_bytes = transport.get_bytes(
             _catalog_index_relpath(), max_bytes=16 * 1024 * 1024
         )
+        if on_metadata is not None:
+            on_metadata(len(raw_index_bytes))
         try:
             raw_index = decode(raw_index_bytes)
         except Exception as exc:
@@ -2890,6 +2894,8 @@ def _resolve_pinned_manifest(
             f"Pinned dataset manifest not found on target for {pinned_ref.canonical_uri}"
         )
 
+    if on_metadata is not None:
+        on_metadata(len(manifest_bytes))
     manifest = PublishedSnapshotManifest.decode_and_verify(manifest_bytes)
     if (
         expected_manifest_digest is not None
@@ -2907,6 +2913,40 @@ def _resolve_pinned_manifest(
             f"Pinned ObjectRef digest mismatch: expected {pinned_ref.digest}, got {manifest.envelope.ref.digest}"
         )
     return manifest
+
+
+def _read_verified_partition(
+    transport: ResearchSnapshotTransport,
+    manifest: PublishedSnapshotManifest,
+    part: PartitionDescriptor,
+    select_columns: Sequence[str],
+    *,
+    on_bytes: Callable[[int], None] | None = None,
+) -> list[dict[str, Any]]:
+    """Only after checking the manifest, dev scope and current license."""
+    # Pull blob and verify SHA-256 + byte length fail-closed against pinned manifest!
+    raw_blob = transport.get_bytes(part.relpath, max_bytes=part.size_bytes)
+    if on_bytes is not None:
+        on_bytes(len(raw_blob))
+    actual_sha = format_sha256_digest(raw_blob)
+    if len(raw_blob) != part.size_bytes or actual_sha != part.sha256:
+        raise RemoteSnapshotIntegrityError(
+            f"Partition {part.partition_id} SHA-256 verification failed: "
+            f"expected {part.sha256} ({part.size_bytes}B), got {actual_sha} ({len(raw_blob)}B)"
+        )
+
+    decoded_rows = decode_columnar_partition(
+        raw_blob,
+        manifest.columns,
+        partition_format=part.format,
+        select_columns=select_columns,
+    )
+    if len(decoded_rows) != part.row_count:
+        raise RemoteSnapshotIntegrityError(
+            f"Partition {part.partition_id} decoded row count {len(decoded_rows)} != manifest {part.row_count}"
+        )
+
+    return decoded_rows
 
 
 def pull_research_partitions(
@@ -3049,28 +3089,11 @@ def pull_research_partitions(
                 skipped_ids.append(part.partition_id)
                 continue
 
-        # Pull blob and verify SHA-256 + byte length fail-closed against pinned manifest!
-        raw_blob = transport.get_bytes(part.relpath, max_bytes=part.size_bytes)
-        bytes_transferred += len(raw_blob)
-        actual_sha = format_sha256_digest(raw_blob)
-        if len(raw_blob) != part.size_bytes or actual_sha != part.sha256:
-            raise RemoteSnapshotIntegrityError(
-                f"Partition {part.partition_id} SHA-256 verification failed: "
-                f"expected {part.sha256} ({part.size_bytes}B), got {actual_sha} ({len(raw_blob)}B)"
-            )
-
-        pulled_ids.append(part.partition_id)
-        decoded_rows = decode_columnar_partition(
-            raw_blob,
-            manifest.columns,
-            partition_format=part.format,
-            select_columns=decode_cols_list,
+        decoded_rows = _read_verified_partition(
+            transport, manifest, part, decode_cols_list
         )
-        if len(decoded_rows) != part.row_count:
-            raise RemoteSnapshotIntegrityError(
-                f"Partition {part.partition_id} decoded row count {len(decoded_rows)} != manifest {part.row_count}"
-            )
-
+        bytes_transferred += part.size_bytes
+        pulled_ids.append(part.partition_id)
         for row in decoded_rows:
             if start_ns is not None or end_ns is not None:
                 ev_ns = _extract_event_ts_ns(row)
