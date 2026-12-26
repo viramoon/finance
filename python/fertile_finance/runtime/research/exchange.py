@@ -934,6 +934,12 @@ def check_grant(
     ):
         raise PermissionError("Missing study approval")
     grant = private_json(path)
+    if grant.get("schema") == "study-policy-grant.v1":
+        from .policy_grant import verify_exchange_policy_grant
+
+        return verify_exchange_policy_grant(
+            ex.inputs, ex.outputs, ex.state.root, grant, r, purpose, now=now
+        )
     required = {
         "schema",
         "request",

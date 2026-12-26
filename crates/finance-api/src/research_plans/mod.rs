@@ -2,6 +2,7 @@
 //! trading dependency in the API. The CLI and HTTP accept exactly the same bytes.
 mod evidence;
 mod registry;
+pub mod v4;
 
 use crate::{ApiError, AppState, ErrorBody, error};
 use axum::{
@@ -18,6 +19,7 @@ use std::{collections::BTreeMap, io::Read, path::Path};
 use utoipa::ToSchema;
 
 const MAX_BYTES: usize = 16384;
+const MAX_DOC_BYTES: usize = v4::MAX_V4_BYTES + 4096;
 
 #[derive(Deserialize, Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -82,6 +84,14 @@ pub struct StudyPreview {
     pub canonical: String,
     pub max_attempts: u32,
     pub rounds: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle_stage: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -111,12 +121,14 @@ pub struct StudyFinding {
 #[derive(Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StudyProgress {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finding: Option<StudyFinding>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_finding: Option<evidence::EventFinding>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_gaps: Option<evidence::EventGaps>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matrix_finding: Option<v4::MatrixFinding>,
     pub revision: u32,
     pub synced_at: i64,
     pub status: String,
@@ -149,6 +161,8 @@ pub struct StudyEntry {
     pub plan: StudyPreview,
     pub revision: u32,
     pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle_stage: Option<String>,
     pub priority: u32,
     pub attempt_limit: u32,
     pub actions: Vec<StudyAction>,
@@ -202,11 +216,36 @@ fn hash_ok(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
-fn object<'a, T: Deserialize<'a>>(s: &'a str) -> Result<T> {
-    if s.len() > MAX_BYTES || !s.trim_start().starts_with('{') {
+fn object_bounded<'a, T: Deserialize<'a>>(s: &'a str, limit: usize) -> Result<T> {
+    if s.len() > limit || !s.trim_start().starts_with('{') {
         return Err(Problem::Invalid);
     }
     serde_json::from_str(s).map_err(|_| Problem::Invalid)
+}
+fn object<'a, T: Deserialize<'a>>(s: &'a str) -> Result<T> {
+    object_bounded(s, MAX_BYTES)
+}
+
+enum CompiledRequest {
+    Legacy(Box<Request>),
+    V4(Box<v4::V4Request>),
+}
+impl CompiledRequest {
+    fn expires_at(&self) -> i64 {
+        match self {
+            Self::Legacy(r) => r.expires_at,
+            Self::V4(r) => r.budget.expires_at,
+        }
+    }
+    fn priority(&self) -> u32 {
+        match self {
+            Self::Legacy(r) => r.priority,
+            Self::V4(r) => r.budget.priority,
+        }
+    }
+    fn is_v4(&self) -> bool {
+        matches!(self, Self::V4(_))
+    }
 }
 
 fn compile(s: &str) -> Result<(Request, StudyPreview)> {
@@ -270,14 +309,28 @@ fn compile(s: &str) -> Result<(Request, StudyPreview)> {
         canonical,
         max_attempts: r.trials + 1 + r.retries,
         rounds: r.trials.div_ceil(r.batch_size),
+        schema_version: None,
+        task_type: None,
+        request_id: None,
+        lifecycle_stage: None,
     };
     Ok((request, plan))
 }
 
+fn compile_any(s: &str) -> Result<(CompiledRequest, StudyPreview)> {
+    if v4::is_v4_candidate(s) {
+        let (r, p) = v4::compile(s)?;
+        Ok((CompiledRequest::V4(Box::new(r)), p))
+    } else {
+        let (r, p) = compile(s)?;
+        Ok((CompiledRequest::Legacy(Box::new(r)), p))
+    }
+}
+
 fn preview_inner(body: &str) -> Result<StudyPreview> {
-    let doc: StudyDocument = object(body)?;
-    let (r, p) = compile(&doc.content)?;
-    if r.expires_at <= chrono::Utc::now().timestamp() {
+    let doc: StudyDocument = object_bounded(body, MAX_DOC_BYTES)?;
+    let (r, p) = compile_any(&doc.content)?;
+    if r.expires_at() <= chrono::Utc::now().timestamp() {
         return Err(Problem::Invalid);
     }
     Ok(p)
@@ -334,7 +387,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/v1/research/plans", get(index).post(register))
         .route("/api/v1/research/plans/preview", post(preview))
         .route("/api/v1/research/plans/control", post(control))
-        .layer(DefaultBodyLimit::max(MAX_BYTES))
+        .layer(DefaultBodyLimit::max(MAX_DOC_BYTES))
 }
 
 /// The agent and local tool use the same parser, transactions and response types.
@@ -343,7 +396,7 @@ pub fn cli(operation: &str, root: &Path) -> std::result::Result<(), &'static str
         let mut body = String::new();
         if operation != "list" {
             std::io::stdin()
-                .take(MAX_BYTES as u64 + 1)
+                .take(MAX_DOC_BYTES as u64 + 1)
                 .read_to_string(&mut body)
                 .map_err(|_| Problem::Invalid)?;
         }
