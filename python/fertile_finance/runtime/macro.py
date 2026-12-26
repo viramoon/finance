@@ -1,4 +1,4 @@
-"""Audit, stage, publish and query licensed macro.v1 event history offline."""
+"""Collect authorized or import offline macro.v1 evidence for licensed history."""
 
 import argparse
 from collections.abc import Callable
@@ -60,6 +60,14 @@ def run(args, archive: MacroArchive | None = None) -> dict:
         raise ValueError("configured commands require a series")
     if archive is None:
         archive = MacroArchive(args.config, args.data_root)
+    if args.command == "collect-fred":
+        from ..data_layer.fred_collector import collect_fred
+
+        return collect_fred(archive, args.series, args.settings)
+    if args.command == "import-evidence":
+        from ..data_layer.macro_delivery import import_evidence
+
+        return import_evidence(archive, args.series, args.archive)
     if args.command == "audit-seed":
         return archive.audit(
             args.series, args.archive, archive_sha256=args.archive_sha256
@@ -140,6 +148,11 @@ def parser():
     )
     commands = root.add_subparsers(dest="command", required=True)
     for name, description in (
+        (
+            "collect-fred",
+            "one approved FRED/ALFRED pass with dual replica verification",
+        ),
+        ("import-evidence", "locally stage one reviewed macro-evidence.v1 snapshot"),
         ("audit-seed", "validate transport, optionally one source; no publication"),
         ("import-seed", "stage one source locally without publishing it"),
         ("publish", "verify both replicas and commit the staged batch"),
@@ -159,6 +172,12 @@ def parser():
             required=name in ("read", "evaluate"),
             help="new file in an owner-only directory; never overwritten",
         )
+        if name == "collect-fred":
+            action.add_argument(
+                "--settings", type=Path, required=True, help="private fred-collector.v1"
+            )
+        if name == "import-evidence":
+            action.add_argument("--archive", type=Path, required=True)
         if name in ("audit-seed", "import-seed"):
             action.add_argument("--archive", type=Path, required=True)
             action.add_argument(
