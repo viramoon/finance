@@ -31,3 +31,19 @@ F5 使用主网公共 HTTPS `POST /info` 的 `meta` 请求读取标的精度，�
 各流等待首条有效新事件。有已知盘口基线时，恢复快照的交易所时间必须严格晚于基线。同时间戳的原样重发和更早的快照均保留待恢复状态。若存在间隙，先发布 v1.0 `gap`，其 `reason` 为 `continuity_unknown`（连续性未知）。区间是自上次已见接收时钟之后至本次恢复接收时钟之前的 UTC 纳秒。F3 的 `disconnected` 质量报告记录待恢复观察，随后用 `history_unrecoverable` 与 `count: null` 描述未知历史覆盖。新快照同时单独产生 `book_restored_from_snapshot` 与 `count: "1"`，用于标记当前簿恢复的时刻。上游没有原生连续序号时，本地 epoch/seq 只证明适配器的消息次序。持续连接期间也无法据此推断逐笔完整性。
 
 Rust 侧消费 [F3 MarketIngress](../market-wal.md)。集成读者可从 `Hyperliquid::instruments()` 和 `capability()` 取得对应元数据，从同进程的 `ingress().display_events()` 消费获准展示的数据。获准落盘的读者通过 F3 WAL、质量报告和 Parquet 投影接入。F3 的格式、路径与保留规则适用。HTTP 状态与浏览器展示由下游集成。部署与本地检查见 [运行手册](../../RUNBOOK.md#hyperliquid-公共行情)。
+
+## Web3 交易槽位与 Agent Wallet
+
+公共行情和只读账户进程均不需要签名密钥。独立执行进程在专用环境安装 [可选依赖](../../scripts/requirements-web3.txt)，用 [`load_web3_credentials(path)`](../../python/fertile_finance/data_layer/web3_credentials.py) 读取每槽位一份 UTF-8 JSON 或 YAML 平面对象，最多 64 KiB。传入代码仓与 `FERTILE_DATA_ROOT` 之外的绝对路径，各级禁止符号链接和 `..`。文件必须由当前用户拥有，普通文件、单硬链接，模式严格为 `0600` 或 `0400`。不合格时报 `insecure_credential_file`。
+
+| 字段 | 约束 |
+| --- | --- |
+| `slot_id` | `AccountSlotId` 中性别名，禁止连字符、地址和账号片段 |
+| `venue_product` | `hyperliquid_perp` 或 `hyperliquid_spot` |
+| `environment` | 与组内槽位一致。只有 `testnet`、`live` 可装配网络客户端 |
+| `account_address` | 主账户公开地址，`0x` 后接 40 位十六进制字符 |
+| `agent_private_key` | 获该账户授权的独立 Agent Wallet 私钥，64 位十六进制字符，可带 `0x` 前缀 |
+
+加载器用 `eth-account` 从签名私钥衍生地址，忽略字母大小写与主地址比较。省略主地址、私钥无效或两个地址相同均报 `hyperliquid_agent_wallet_required`。缺少衍生库时拒绝装配。地址不同只证明没有填入该主钱包私钥，部署前还须核实代理的实际授权和有效期。不要把主私钥写入文件，日志只记槽位别名和错误码。执行配置强制 `include_builder_attribution=False`，禁止启用第三方 builder 归因。
+
+同节点多个 Agent Wallet 通过 `register_venue_routing` 注册逻辑场所，每个槽位使用不同的 `StrategyId`，指令显式传 `ClientId(slot_id)`。执行开关默认关闭。活跃报价用 `scheduleCancel` 续期，断流或续期失败时全组停发并撤挂单。F3 回测按 `first_available_ts` 回放盘口和 `perpetual_context`，按 UTC 每整点结算永续资金费。详见 [Nautilus 断线保护与资金费对账](../nautilus.md) 和 [内核跟踪 #247](https://github.com/viramoon/finance/issues/247)。
