@@ -1,0 +1,3 @@
+# Optional private execution inputs. Public F3 capture and replay do not use these.
+eth-account==0.13.7
+PyYAML==6.0.3

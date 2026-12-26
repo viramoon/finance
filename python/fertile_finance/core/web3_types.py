@@ -114,7 +114,13 @@ class CryptoInstrumentSpec:
             )
             or not re.fullmatch(r"[A-Z0-9]{1,16}", self.base_asset)
             or self.base_asset == self.quote_asset
-            or self.quote_asset != self.settlement_currency
+            or (
+                self.quote_asset != self.settlement_currency
+                and not (
+                    product == Web3VenueProduct.HYPERLIQUID_PERP
+                    and self.quote_asset == "USD"
+                )
+            )
             or self.settlement_currency != product.settlement_currency
         ):
             raise Web3RiskError("invalid_instrument")

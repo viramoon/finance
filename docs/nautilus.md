@@ -60,3 +60,33 @@ cat "$out/upstream.md" "$out/security.md"
 - 分发 Wheel 或组合制品时显著说明使用 NautilusTrader，随附 GPLv3、LGPLv3 和通知。提供与二进制精确对应的完整库源码、必要依赖、所有修改、构建及安装脚本和锁文件。网络分发应在下载处提供等价、无额外费用的对应源码获取方式并保持可用。不能只给最新分支、补丁或仓库首页。
 - 组合使用应允许用户修改库及为调试修改进行逆向工程。优先使用兼容的可替换共享库。若具体链接方式不满足条件，随附最小对应源码和可重链接的应用代码、材料及必要安装信息。对 Rust 静态链接进扩展的部分也要审查。官方安装核验仅用于鉴别官方产物，保留从源码构建、在独立环境替换兼容库和重打包的能力。
 - 同时复查 PyPI、Cargo、Node、Python 运行时及捆绑工具的许可证与再分发条件，保留软件清单。源代码、通知或重链接条件缺失时停止对外发布。
+
+## Web3 多账户执行与断流保护
+
+[槽位路由器和看门狗](../python/fertile_finance/runtime/web3_venues.py)以 v1.231.0 高精度源码构建为边界。原生多账号 NETTING 隔离、同簿回测和交易所续期回执跟踪 [#247](https://github.com/viramoon/finance/issues/247)。当前不改 vendor。公开行情采集仍使用原入口，执行凭据另见 [Hyperliquid](integrations/hyperliquid.md) 和 [Binance](integrations/binance.md)。
+
+- 每个执行账户独占中性槽位和一个独立的原生 StrategyId，避免同标的在原生 NETTING 缓存里抵消。组协调器在上层统一计算敞口。使用 `NautilusSlotRouter.for_nautilus` 注入专用空执行引擎、已校验凭据、每槽位策略、原生 InstrumentId 和引擎组件。调用方须核对 F3 标的和原生标的映射。实盘和测试网使用各自明确的环境，模拟和 Paper 禁止构造网络客户端。
+- 直接调用两家工厂，以完整槽位名生成 ClientId。借助 `register_venue_routing` 在 `SLOT_<大写槽位>` 逻辑场所键注册，不向物理场所或默认客户端挂路由。订单仍使用真实标的，指令显式传 ClientId。专用引擎只允许本路由器调用，禁止额外注册物理场所路由。原生订单与回报按槽位、策略及订单号分别核对。
+- 所有新增订单使用[持久化执行门禁](target-execution.md)。改单走撤后重挂，旧单撤销未确认时返回 False，等终态后按最新行情重算。撤单始终允许。发送超时保留尝试过的预留，冻结全组，只释放确定未发的腿。网络接口返回成功不等于已成交。只有离线传输可在同步确认撤销后直接返回 True，异步路径等回报。
+- 装配 `DeadMansSwitchSupervisor` 后先为每侧输入完成桥接的盘口，再从独立定时器调 `tick(now_ns)`，逐帧调 `on_frame`，连接断开立刻调 `disconnect`。首次挂单前和活跃期默认每 10 秒经注入的 `renew` 续期未来 60 秒。Hyperliquid 使用 `scheduleCancel`，Binance USD-M 使用 `/fapi/v1/countdownCancelAll`。后者按标的撤单，前者涉及账户全部订单，需隔离用途。签名、传输超时和交易所回执由部署方传输实现负责，只有明确确认才返回 True。Binance 现货只支持本地主动撤单，进程崩溃时不具备期货倒计时保护。
+- gap、reset、连接降级、超龄、续期失败或定时器错过有效窗口会触发停发和跨槽位撤单。停止时调用 `stop`。故障后须全部场所重新桥接、确认撤单及账户一致性，人工解除相应围栏后再调用 `resume(now_ns, reconciled=True)`。单个增量不能恢复盘口，自动恢复也不会替操作人解锁。
+
+## Web3 F3 回放与永续资金费
+
+[加载器](../python/fertile_finance/data_layer/f3_nautilus_loader.py)的 `load_f3_archive(data_root, products)` 按显式选择的 `(source, product)` 读取 [F3 已提交投影](market-wal.md)。只接受本地记录和非展示计算均获准、许可标签一致的产品。读取归档需要 PyArrow 和 APSW，直接向 `merge_f3_events(*streams)` 传入已授权的有序 [F1 Event](market-protocol.md) 时无需这些依赖。两者都按 UTC 纳秒 `first_available_ts` 归并，等时保留输入顺序。时钟回退或分区断序会中止回放。
+
+|来源与产品|回放内容|
+|---|---|
+|`hyperliquid/perp-public`|book 全量快照、trades 逐笔成交、perpetual_context 的费率、持仓量和 USD 标记价|
+|`binance/spot`、`binance/usdt-perp`|depth 从已桥接快照开始，增量为绝对数量，零量删除档位。trades 保留源端成交口径|
+|`binance/usdt-perp-context`|funding_rate 和 open_interest 分流。前者可带 `next_funding_ts`。这份归档**不含标记价**，须从另一个获准来源按可用时钟注入，禁止用盘口、成交价或事后观测倒填|
+
+[回测装配器](../python/fertile_finance/runtime/web3_backtest.py)只接收 `simulate` 策略组。每槽位绑定一个产品和原始 F1 标的，拥有独立现金、持仓和逻辑场所。重复订阅同一物理市场的槽位各自收到行情。现货不计资金费。
+
+- 离线调用 `replay = Web3Backtest(group)`，以 `replay.replay(frames, on_frame=handler)` 驱动策略。将真实可见的外部标记价经 `replay.update_mark(slot_id, mark_price, observed_ns)` 按序穿插到帧之间，已确认的模拟成交经 `replay.record_fill(slot_id, side, qty, price, observed_ns=ts, maker=False, fee=None)` 入账。一次成交只写入一次。回放器不从公共成交推断己方成交，也不会开启执行门禁。用 `replay.advance_to(end_ns)` 结算到指定截止时刻。
+- 可用时钟先结算严格早于当前批次的各期，再应用本批上下文、结算到当前纳秒，最后按序回调策略。到期成交先结算旧持仓。Hyperliquid 每 UTC 整点结算。Binance 优先用已公布的下一结算时间，未获下一期时间时回到 UTC 00、08、16 时网格。迟到的过期公告不改写历史。沿用最近可见费率及标记价，资金上下文发生 gap 或 reset 后清除旧值。到期有仓而缺少有效观测时以 `missing_funding_context` 停止。
+- `CryptoFundingSimulationModule` 按 `-持仓数量 × 标记价 × 合约乘数 × 资金费率` 计算，使用槽位内唯一结算时刻去重。多头在正费率时支付，空头收取。结算现金与 `AccountSlotLedger.record_funding_settlement` 同步，账本保留毫秒时间和独立 `funding_pnl`。平仓且汇率不变时，净值变化等于双边已实现价差减手续费、加返佣及资金费净额。不同结算币先按组估值政策折算。
+- 原生路径使用锁定的高精度 Wheel 和全新账本。调用 `instruments = replay.add_venues(engine)` 后，每槽位有独立 `Venue(slot_id)`、NETTING 账户和 L2 撮合簿。按产品及原标的匹配槽位，向 `to_nautilus(frame, instruments[slot_id].id)` 传入对应逻辑标的，按标的和类型分别 `engine.add_data`。每个交易标的须提供 L2 数据。Hyperliquid 的 USD 报价按线性合约的 USDC 单位结算，原始报价币保存在标的 `info`。Binance 另传 `MarkPriceUpdate`，其 `ts_init` 是可用时间。
+- `SimulationModule` 适配器在消息总线上接收标记价、费率和该逻辑标的的成交，使用模拟时钟和 `SimulatedExchange.adjust_account` 记账。超出原生定点能力的金额拒绝写入。运行 `engine.run(end=end_ns)` 时由引擎独占时钟和成交，禁止同时驱动离线回放。原始 `F3Frame` 仍须在可见时刻交给策略或看门狗处理持仓量及 gap、reset 等控制消息，不能只保存原生价量数据。
+
+[合成回归](../tests/test_web3_funding.py)覆盖双边价差、返佣、手续费、跨期结算与净值对账。各逻辑场所独立消耗流动性，不能评估多个账户竞争同一盘口的冲击。同簿多账户撮合和原生永续资金费统计由 [#247](https://github.com/viramoon/finance/issues/247) 跟踪。
