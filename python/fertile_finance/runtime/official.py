@@ -209,7 +209,12 @@ def collect(archive, alias, path, *, fetch=_fetch, stage_only=False):
             continue
         if prior and row["source"] in ("bls", "bea") and row["value"] is not None:
             row.update(kind="value_changed", previous=prior["value"])
-        if prior and row["kind"] != "withdrawn" and row["measure"] == "schedule":
+        if (
+            prior
+            and row["kind"] != "withdrawn"
+            and row["measure"] == "schedule"
+            and row["details"]["scheduled_ns"] != prior["details"]["scheduled_ns"]
+        ):
             row.update(kind="schedule_moved")
             row["details"]["previous_scheduled_ns"] = prior["details"]["scheduled_ns"]
         row["details"]["response_sha256"] = ",".join(hashes)
