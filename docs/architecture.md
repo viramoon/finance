@@ -8,7 +8,8 @@ F1 事件生产者（finance-collector / finance-binance / finance-hyperliquid /
   ├─ 仅展示事件（如场所深度）→ 短时内存
   └─ 允许落盘事件 → 本地 WAL → finance-projector → 事件 Parquet + SQLite 索引与游标
 美股分钟补录 / 期权链与逐笔 / 宏观消息财报 → finance-ingest / finance-options / finance-macro → 本机 SQLite 账本 + 双副本归档（finance-history）
-Yahoo / Ken French / FRED 存档 → 历史适配器 → catalog/historical → Python 研究
+获准快照 → replay_session → 组合、配置策略与单标的回测
+Ken French / FRED 存档 → 历史适配器 → catalog/historical → Python 研究
 经审核的 NYSE CSV → 独立研究 catalog → finance-backtest-worker → 共享策略求值 → 历史模拟
 F1 闭合 bar 回放 / 配置策略会话快照 / 分钟策略输入 → finance-decision → 共享策略求值 → decisions.sqlite3
 decisions.sqlite3 → 默认关闭的独立执行入口（finance-execute 模拟或 4003 Paper / finance-execute-live 显式临时授权 4004 Live）→ simulate*.sqlite3 / paper-*.sqlite3 / live-*.sqlite3

@@ -14,8 +14,14 @@ from typing import Protocol
 
 from .collector_store import NS_PER_DAY, atomic_json, open_store
 from ..core.epoch import EPOCH, unix_nanos
-from .historical_crypto import CRYPTO_INTERVAL_MS, CRYPTO_SYMBOLS, CryptoBars, import_binance_trades
-from .historical_equity import EQUITY_INSTRUMENTS, YahooDailySource, equity_daily_closes, equity_sessions
+from .historical_crypto import (
+    CRYPTO_INTERVAL_MS,
+    CRYPTO_SYMBOLS,
+    CryptoBars,
+    import_binance_trades,
+)
+from .historical_equity import EQUITY_INSTRUMENTS, equity_sessions
+from .research_catalog import valid_source
 from ..core.history_paths import history_path, validate_history_root
 
 
@@ -45,24 +51,6 @@ class HistoricalBarSource(Protocol):
     def backfill(self, symbol: str, start: int, end: int) -> list[dict]: ...
 
 
-class EquityDaily:
-    name = "yahoo-daily"
-    spec = "1-DAY-LAST"
-    window_ns = 31 * NS_PER_DAY
-
-    def __init__(self, source):
-        self.source = source
-
-    def instrument(self, symbol):
-        return EQUITY_INSTRUMENTS[symbol]
-
-    def expected(self, start, end):
-        return equity_daily_closes(start, end).values()
-
-    def backfill(self, symbol, start, end):
-        return self.source.fetch(symbol, start, end)
-
-
 class IbkrMinute:
     name = "ibkr-minute"
     spec = "1-MINUTE-LAST"
@@ -85,15 +73,34 @@ class IbkrMinute:
             yield from range(first_close, min(end, closes) + 1, NS_PER_MINUTE)
 
     def backfill(self, symbol, start, end):
-        command = [self.binary, "historical-minute", "--allow-download", symbol,
-                   str((start - NS_PER_MINUTE) // NS_PER_SECOND), str(end // NS_PER_SECOND)]
+        command = [
+            self.binary,
+            "historical-minute",
+            "--allow-download",
+            symbol,
+            str((start - NS_PER_MINUTE) // NS_PER_SECOND),
+            str(end // NS_PER_SECOND),
+        ]
         env = {**os.environ, "FERTILE_DATA_ROOT": str(self.root)}
-        result = self.run(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True)
+        result = self.run(
+            command,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            check=True,
+        )
         payload = json.loads(result.stdout)
-        if not isinstance(payload, dict) or payload.get("precision") != IBKR_MINUTE_PRECISION:
-            raise ValueError("finance-ib historical-minute precision policy does not match this puller")
+        if (
+            not isinstance(payload, dict)
+            or payload.get("precision") != IBKR_MINUTE_PRECISION
+        ):
+            raise ValueError(
+                "finance-ib historical-minute precision policy does not match this puller"
+            )
         if not isinstance(payload.get("bars"), list):
-            raise ValueError("finance-ib historical-minute response must contain a bar array")
+            raise ValueError(
+                "finance-ib historical-minute response must contain a bar array"
+            )
         return payload["bars"]
 
 
@@ -119,8 +126,13 @@ class CryptoHistory:
 
     def backfill(self, symbol, start, end):
         # Providers take [opening time, end) in milliseconds. Storage keys on close.
-        return self.source.fetch(symbol, self.interval, (start - self.step) // NS_PER_MILLISECOND,
-                                 end // NS_PER_MILLISECOND, now_ms=self.now_ms)
+        return self.source.fetch(
+            symbol,
+            self.interval,
+            (start - self.step) // NS_PER_MILLISECOND,
+            end // NS_PER_MILLISECOND,
+            now_ms=self.now_ms,
+        )
 
 
 @dataclass(frozen=True)
@@ -131,7 +143,7 @@ class Gap:
 
 
 def gap_runs(expected, present):
-    first = last = None
+    first = last = 0
     count = 0
     for ts in expected:
         if ts in present:
@@ -153,13 +165,24 @@ def _read_cursor(cursor, start, end):
         saved = json.loads(cursor.read_text())
         if not isinstance(saved, dict):
             raise ValueError("invalid historical scan cursor")
-        through, pending = saved.get("scanned_through_ns"), saved.get("windows_with_gaps")
+        through, pending = (
+            saved.get("scanned_through_ns"),
+            saved.get("windows_with_gaps"),
+        )
         previous_end = start - 1
-        if type(through) is not int or not previous_end <= through <= end or not isinstance(pending, list):
+        if (
+            type(through) is not int
+            or not previous_end <= through <= end
+            or not isinstance(pending, list)
+        ):
             raise ValueError("invalid historical scan cursor")
         for window in pending:
-            if (not isinstance(window, list) or len(window) != 2 or any(type(ts) is not int for ts in window)
-                    or not previous_end < window[0] <= window[1] <= through):
+            if (
+                not isinstance(window, list)
+                or len(window) != 2
+                or any(type(ts) is not int for ts in window)
+                or not previous_end < window[0] <= window[1] <= through
+            ):
                 raise ValueError("invalid window in historical scan cursor")
             previous_end = window[1]
     return through, pending
@@ -175,19 +198,27 @@ def _scan_window(store, source, symbol, instrument, start, end):
         return []
     rows = source.backfill(symbol, missing[0], missing[-1])
     allowed = set(expected)
-    if not isinstance(rows, list) or any(row["instrument"] != instrument
-                                           or unix_nanos(row["ts_ns"]) not in allowed
-                                           or not missing[0] <= row["ts_ns"] <= missing[-1]
-                                           for row in rows):
-        raise ValueError("historical BarSource returned a bar outside its requested intervals")
+    if not isinstance(rows, list) or any(
+        row["instrument"] != instrument
+        or unix_nanos(row["ts_ns"]) not in allowed
+        or not missing[0] <= row["ts_ns"] <= missing[-1]
+        for row in rows
+    ):
+        raise ValueError(
+            "historical BarSource returned a bar outside its requested intervals"
+        )
     new_rows = [row for row in rows if row["ts_ns"] not in present]
     store.merge_history(new_rows)
     present.update(row["ts_ns"] for row in new_rows)
     return list(gap_runs(expected, present))
 
 
-def pull_bars(data_root, source: HistoricalBarSource, symbols, start, end, *, now_ns, rescan=False):
+def pull_bars(
+    data_root, source: HistoricalBarSource, symbols, start, end, *, now_ns, rescan=False
+):
     """Resume per instrument and request range. Commit the scan cursor after Parquet."""
+    if not valid_source(source.name):
+        raise ValueError("Unsupported historical source")
     root = validate_history_root(data_root)
     if unix_nanos(end) < unix_nanos(start):
         raise ValueError("historical start must be before or equal to end")
@@ -198,12 +229,20 @@ def pull_bars(data_root, source: HistoricalBarSource, symbols, start, end, *, no
     catalog = history_path(root, "catalog", "historical", source.name, source.spec)
     state = history_path(root, "finance-state", "historical", source.name, source.spec)
     instruments = {}
-    with open_store(catalog, state, source.spec, source.name, historical=True,
-                    source_metadata=getattr(source, "catalog_metadata", None)) as store:
+    with open_store(
+        catalog,
+        state,
+        source.spec,
+        source.name,
+        historical=True,
+        source_metadata=getattr(source, "catalog_metadata", None),
+    ) as store:
         for symbol in symbols:
             instrument = source.instrument(symbol)
             cursor = history_path(state, f"{instrument}-{start}-{end}.json")
-            through, pending = (start - 1, []) if rescan else _read_cursor(cursor, start, end)
+            through, pending = (
+                (start - 1, []) if rescan else _read_cursor(cursor, start, end)
+            )
             if through > limit:
                 raise ValueError("historical cutoff precedes the saved scan cursor")
             windows_with_gaps = dict(pending)
@@ -218,8 +257,13 @@ def pull_bars(data_root, source: HistoricalBarSource, symbols, start, end, *, no
                     windows_with_gaps.pop(lower, None)
 
             def checkpoint():
-                atomic_json(cursor, {"scanned_through_ns": through,
-                                     "windows_with_gaps": sorted(windows_with_gaps.items())})
+                atomic_json(
+                    cursor,
+                    {
+                        "scanned_through_ns": through,
+                        "windows_with_gaps": sorted(windows_with_gaps.items()),
+                    },
+                )
 
             for lower, upper in pending:
                 scan(lower, upper)
@@ -230,25 +274,64 @@ def pull_bars(data_root, source: HistoricalBarSource, symbols, start, end, *, no
                 through = upper
                 checkpoint()
 
-            instruments[instrument] = {"scanned_through_ns": through,
-                                       "watermark_ns": store.marks.get(instrument),
-                                       "gaps": [asdict(gap) for gap in gaps]}
-    status = "gaps_remaining" if any(report["gaps"] for report in instruments.values()) else "complete"
+            instruments[instrument] = {
+                "scanned_through_ns": through,
+                "watermark_ns": store.marks.get(instrument),
+                "gaps": [asdict(gap) for gap in gaps],
+            }
+    status = (
+        "gaps_remaining"
+        if any(report["gaps"] for report in instruments.values())
+        else "complete"
+    )
     return {"source": source.name, "status": status, "instruments": instruments}
 
 
 def _parser():
-    parser = argparse.ArgumentParser(description="Import permitted closed bars or Binance Spot trade archives")
-    parser.add_argument("source", choices=("yahoo-daily", "ibkr-minute", "hyperliquid", "binance", "binance-trades"))
-    parser.add_argument("--start", required=True, type=date.fromisoformat, help="first UTC date, inclusive")
-    parser.add_argument("--end", required=True, type=date.fromisoformat, help="last UTC date, inclusive")
-    parser.add_argument("--symbol", action="append", help="select a symbol (repeatable); default: all for this source")
-    parser.add_argument("--interval", choices=("1m", "1d"), help="crypto bar interval (default: 1m)")
-    parser.add_argument("--data-root", type=Path, help="absolute output root, or set FERTILE_DATA_ROOT")
-    parser.add_argument("--ib-binary", default="finance-ib", help="path to the finance-ib executable")
-    parser.add_argument("--allow-download", action="store_true", help="confirm deployment and local recording authorization")
-    parser.add_argument("--enable-binance", action="store_true", help="explicitly enable Binance in this deployment")
-    parser.add_argument("--rescan", action="store_true", help="recheck bar coverage against Parquet from the requested start")
+    parser = argparse.ArgumentParser(
+        description="Import permitted closed bars or Binance Spot trade archives"
+    )
+    parser.add_argument(
+        "source", choices=("ibkr-minute", "hyperliquid", "binance", "binance-trades")
+    )
+    parser.add_argument(
+        "--start",
+        required=True,
+        type=date.fromisoformat,
+        help="first UTC date, inclusive",
+    )
+    parser.add_argument(
+        "--end", required=True, type=date.fromisoformat, help="last UTC date, inclusive"
+    )
+    parser.add_argument(
+        "--symbol",
+        action="append",
+        help="select a symbol (repeatable); default: all for this source",
+    )
+    parser.add_argument(
+        "--interval", choices=("1m", "1d"), help="crypto bar interval (default: 1m)"
+    )
+    parser.add_argument(
+        "--data-root", type=Path, help="absolute output root, or set FERTILE_DATA_ROOT"
+    )
+    parser.add_argument(
+        "--ib-binary", default="finance-ib", help="path to the finance-ib executable"
+    )
+    parser.add_argument(
+        "--allow-download",
+        action="store_true",
+        help="confirm deployment and local recording authorization",
+    )
+    parser.add_argument(
+        "--enable-binance",
+        action="store_true",
+        help="explicitly enable Binance in this deployment",
+    )
+    parser.add_argument(
+        "--rescan",
+        action="store_true",
+        help="recheck bar coverage against Parquet from the requested start",
+    )
     return parser
 
 
@@ -261,7 +344,7 @@ def main(argv=None):
         return 0
     if not args.allow_download:
         parser.error("--allow-download is required on an authorized deployment")
-    available = EQUITY_INSTRUMENTS if source in {"ibkr-minute", "yahoo-daily"} else CRYPTO_SYMBOLS
+    available = EQUITY_INSTRUMENTS if source == "ibkr-minute" else CRYPTO_SYMBOLS
     symbols = list(dict.fromkeys(args.symbol or available))
     if any(symbol not in available for symbol in symbols):
         parser.error(f"supported symbols for {source}: {', '.join(available)}")
@@ -279,20 +362,35 @@ def main(argv=None):
         root = validate_history_root(root)
         now = time.time_ns()
         if source == "binance-trades":
-            reports = {symbol: asdict(import_binance_trades(root, symbol, args.start, args.end,
-                                                           binance_enabled=True)) for symbol in symbols}
-            status = "gaps_remaining" if any(report["missing_days"] for report in reports.values()) else "complete"
+            reports = {
+                symbol: asdict(
+                    import_binance_trades(
+                        root, symbol, args.start, args.end, binance_enabled=True
+                    )
+                )
+                for symbol in symbols
+            }
+            status = (
+                "gaps_remaining"
+                if any(report["missing_days"] for report in reports.values())
+                else "complete"
+            )
             report = {"source": source, "status": status, "instruments": reports}
         else:
-            if source == "yahoo-daily":
-                provider = EquityDaily(YahooDailySource())
-            elif source == "ibkr-minute":
+            if source == "ibkr-minute":
                 provider = IbkrMinute(args.ib_binary, root)
             else:
-                provider = CryptoHistory(source, args.interval or "1m", CryptoBars(source, binance_enabled=args.enable_binance), now)
+                provider = CryptoHistory(
+                    source,
+                    args.interval or "1m",
+                    CryptoBars(source, binance_enabled=args.enable_binance),
+                    now,
+                )
             first = (args.start - EPOCH).days * NS_PER_DAY
             last = (args.end - EPOCH).days * NS_PER_DAY + NS_PER_DAY - 1
-            report = pull_bars(root, provider, symbols, first, last, now_ns=now, rescan=args.rescan)
+            report = pull_bars(
+                root, provider, symbols, first, last, now_ns=now, rescan=args.rescan
+            )
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
         print(f"historical pull: {exc}", file=sys.stderr)
         return 1

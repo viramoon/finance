@@ -355,8 +355,25 @@ def launch_engine(scratch, claim, timeout, memory_mb):
         limit = memory_mb * 1024 * 1024
         resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
 
+    # Do not let a service supervisor's broker or vendor configuration
+    # reach the replay process or the indicator helper it launches.
+    allowed = (
+        "PATH",
+        "LANG",
+        "LC_ALL",
+        "TZ",
+        "TMPDIR",
+        "LD_LIBRARY_PATH",
+        "PYTHONPATH",
+        "PYTHONDONTWRITEBYTECODE",
+        "PYTHONNOUSERSITE",
+        "FERTILE_RESEARCH_ROOT",
+        "FERTILE_DATA_ROOT",
+        "FINANCE_STRATEGY_BIN",
+        "FINANCE_TEST_INDICATOR_SOURCE",
+    )
     env = dict(
-        os.environ,
+        {name: os.environ[name] for name in allowed if name in os.environ},
         FINANCE_WORKER_PID=str(worker_pid),
         FINANCE_JOB_GUARD_FD=str(guard_fd),
         OPENBLAS_NUM_THREADS="1",
@@ -696,6 +713,7 @@ def job_result(job, code):
         strategy_error = result.get("strategy_error")
         if research_error is not None and research_error not in {
             "invalid_instrument",
+            "license_denied",
             "no_data",
             "invalid_date",
             "invalid_source",

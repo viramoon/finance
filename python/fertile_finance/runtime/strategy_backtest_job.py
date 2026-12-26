@@ -52,6 +52,16 @@ def _pinned_bytes(digest, snapshot, queue):
     if not isinstance(digest, str) or not SHA256.fullmatch(digest):
         raise ResearchError("strategy_snapshot_invalid", "Invalid stored replay digest")
     try:
+        if queue is not None:
+            marker = Path(queue).parent / "revoked" / digest
+            if marker.parent.is_symlink():
+                raise ResearchError("license_denied", "Invalid revocation directory")
+            try:
+                marker.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                raise ResearchError("license_denied", "Local replay permission revoked")
         if isinstance(snapshot, bytes):
             return snapshot
         if snapshot is not None:

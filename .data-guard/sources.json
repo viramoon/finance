@@ -8,10 +8,10 @@
       "source": "手工设计的三根闭合 bar，覆盖十进制精度和循环回放。"
     },
     "crates/finance-api/tests/jobs.rs": {
-      "sha256": "8d1c47d21972347371ad47f2e93978d561953fdd095dbc91edf8bbac2ba44fd4",
+      "sha256": "87af155ca24bfba7136e48982bd2ee43727421e1f2c515114396190ac4894bb4",
       "generator": "crates/finance-api/tests/support/backtest_list_fixture.rs",
       "seed": "fixed",
-      "source": "运行 cargo test --locked --offline -p finance-api --test jobs legacy_visibility，以固定请求、时间和连续整数 ID 在临时 SQLite 队列中写入合成作业。覆盖旧库升级、10,000 条私有作业、int64 边界及分页。 追加的 queue_ 测试沿用固定请求和临时 SQLite，模拟缺列升级与并发写入。"
+      "source": "运行 cargo test --locked --offline -p finance-api --test jobs legacy_visibility，以固定请求、时间和连续整数 ID 在临时 SQLite 队列中写入合成作业。覆盖旧库升级、10,000 条私有作业、int64 边界及分页。 追加的 queue_ 测试沿用固定请求和临时 SQLite，模拟缺列升级与并发写入。完整的 jobs 测试还使用固定合成清单和占位字节校验分区摘要、退役来源、许可及冻结请求。"
     },
     "crates/finance-api/tests/market_read.rs": {
       "sha256": "a2866f5e8de9db298114379ba3f7b7b6fd0fc13ceb67692810af845628fae789",
@@ -174,18 +174,6 @@
       "generator": "scripts/generate_synthetic_fixtures.py",
       "seed": "fixed",
       "source": "按供应商文件结构手工设计，覆盖缺失值和不共享日期。"
-    },
-    "tests/fixtures/historical/yahoo_gspc.json": {
-      "sha256": "0c34beaad67adf8ac92fe04cfe1b0a366465ffc09b88712b09884d1b4107b31a",
-      "generator": "scripts/generate_synthetic_fixtures.py",
-      "seed": "fixed",
-      "source": "按 Yahoo chart 响应结构手工设计，覆盖预 epoch 日期、空值和零值。"
-    },
-    "tests/fixtures/historical/yahoo_ibm.json": {
-      "sha256": "803f8bf93adcb0c227c4b268d57faf2c6997ee39a770e85543f176079aeb4544",
-      "generator": "scripts/generate_synthetic_fixtures.py",
-      "seed": "fixed",
-      "source": "按 Yahoo chart 响应结构手工设计，覆盖高精度日线、拆股和分红。"
     },
     "tests/fixtures/hyperliquid/meta.json": {
       "sha256": "e561a98220d315cf1c19acbfd04a5b4c52226adc7dab866965f35bed41801929",
@@ -408,6 +396,36 @@
       "generator": "scripts/export-study-review-sources.sh",
       "seed": "214",
       "source": "固定整数刻度和 Random(214) 生成二元预测与区间边界。百万条用例按四段常量构造，连续参数触发表格检查。按完整窗口的覆盖次数和有理数独立复算。用 sh scripts/export-study-review-sources.sh 导出源码，运行 PYTHONPATH=python python -B -S -m unittest discover -s tests -p test_event_predictions.py 复验。"
+    },
+    "scripts/generate_synthetic_fixtures.py": {
+      "sha256": "af0340d4e7dc84dcb89c5c04a5fea59543ccc322e22fbb42f27703b2c64ebcc2",
+      "generator": "scripts/export-history-review-sources.sh",
+      "seed": "fixed",
+      "source": "固定日期和常量构造行情、因子及观察值样例。运行 python3 -B scripts/generate_synthetic_fixtures.py OUTPUT 复建已登记的合成文件。 运行 sh scripts/export-history-review-sources.sh 导出提交的源码。"
+    },
+    "tests/test_convert_research_csv.py": {
+      "sha256": "1c70f54e35dd591c31431decf9b22d9b45d785d9f8fc8b78de223e93df325311",
+      "generator": "scripts/export-history-review-sources.sh",
+      "seed": "fixed",
+      "source": "使用临时目录和手写日线，校验精度、会话收盘、空值及授权确认。 运行 sh scripts/export-history-review-sources.sh 导出提交的源码。"
+    },
+    "tests/test_historical_catalog.py": {
+      "sha256": "97392f1ab1581fc3ba31c46f3ea6d0ff47f7b6718ba4a06a09906801539531a0",
+      "generator": "scripts/export-history-review-sources.sh",
+      "seed": "fixed",
+      "source": "用固定日期、价格和成交量构造本机历史分区，复验目录写入、缺口与重跑。 运行 sh scripts/export-history-review-sources.sh 导出提交的源码。"
+    },
+    "tests/test_portfolio_replay.py": {
+      "sha256": "1a370191aaaf73f96bcb1155c182d02f51ae790e2623064bd60634021844b6f2",
+      "generator": "scripts/export-history-review-sources.sh",
+      "seed": "fixed",
+      "source": "以固定合成报价、日期及权重复验组合回放和精度。 运行 sh scripts/export-history-review-sources.sh 导出提交的源码。"
+    },
+    "tests/test_run_backtest.py": {
+      "sha256": "e35beb936d1115389cbb54c3ddf035944f23db4cbec4299c3ee0e50418e7ef77",
+      "generator": "scripts/export-history-review-sources.sh",
+      "seed": "fixed",
+      "source": "以手工构造的交易日、行情和订单输入在本机回测，检查组合计算和费用精度。 运行 sh scripts/export-history-review-sources.sh 导出提交的源码。"
     }
   }
 }

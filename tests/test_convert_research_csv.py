@@ -1,8 +1,11 @@
+"""Only synthetic exact text enters the offline review and native backtest."""
+
 import csv
-from dataclasses import replace
-from datetime import date, datetime, timezone
-from decimal import Decimal
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import date
+from decimal import Decimal, localcontext
 import hashlib
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -14,236 +17,293 @@ from unittest.mock import patch
 
 from nautilus_trader.persistence.catalog.parquet import ParquetDataCatalog
 
-from fertile_finance.backtest_job import execute
-from fertile_finance.historical_catalog import HistoricalCatalog
+from fertile_finance.runtime.backtest_job import execute
+from fertile_finance.data_layer.convert_research_csv import main
 from fertile_finance.research_catalog import sessions
-from fertile_finance.yahoo_daily import load_yahoo_daily
-
 
 REPO = Path(__file__).resolve().parents[1]
-FIXTURE = REPO / "tests" / "fixtures" / "historical" / "yahoo_ibm.json"
-AS_OF = date(2024, 12, 3)
-IBM_2024_START = date(2024, 1, 2)
-IBM_2024_END = date(2024, 12, 31)
-
-
-def ibm_2024_archive(path, *, first_open="162.8300018310547"):
-    """Construct a complete fixture with the issue's first open as an exact JSON token."""
-    chart = json.loads(FIXTURE.read_bytes())
-    source = chart["chart"]["result"][0]
-    calendar = sessions(IBM_2024_START, IBM_2024_END)
-    source["timestamp"] = [close // 10**9 for close in calendar.values()]
-    source["events"] = {}
-    # Vary prices so the official SMA and performance code see a changing NAV.
-    cyclic_closes = [200 - abs(index % 80 - 40) for index in range(1, len(calendar))]
-    source["indicators"] = {
-        "quote": [{
-            "open": ["first-open", *cyclic_closes],
-            "high": ["first-high", *(close + 2 for close in cyclic_closes)],
-            "low": [160, *(close - 2 for close in cyclic_closes)],
-            "close": [163, *cyclic_closes],
-            "volume": [1000] * len(calendar),
-        }],
-        "adjclose": [{"adjclose": [150] * len(calendar)}],
-    }
-    # An error of exactly 0.00002 USD is inside the inclusive tolerance.
-    payload = json.dumps(chart).replace('"first-open"', first_open).replace('"first-high"', "165.00998")
-    path.write_text(payload, encoding="utf-8")
+FIELDS = ("date", "open", "high", "low", "close", "volume")
+START = date(2024, 1, 2)
+END = date(2024, 12, 31)
+SOURCE = "Constructed USD daily fixture"
 
 
 class ConvertResearchCSV(unittest.TestCase):
     def setUp(self):
-        directory = TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.source = self.root / "source.csv"
         self.csv = self.root / "candidate.csv"
-        self.historical_root = self.root / "history"
-        self.research_root = self.root / "research"
-        self.env = dict(os.environ, PYTHONPATH=str(REPO / "python"),
-                        FERTILE_DATA_ROOT=str(self.root / "unused-data"),
-                        FERTILE_RESEARCH_ROOT=str(self.root / "unused-research"))
+        self.research = self.root / "research"
+        self.env = {
+            "PYTHONPATH": str(REPO / "python"),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "FERTILE_RESEARCH_ROOT": str(self.research),
+            "FERTILE_DATA_ROOT": str(self.root / "unused"),
+        }
+        self.review = [
+            "--instrument",
+            "IBM.XNYS",
+            "--asset-type",
+            "stock",
+            "--source",
+            SOURCE,
+            "--raw-split-free-reviewed",
+        ]
 
-    def run_module(self, name, *args, env=None):
-        return subprocess.run([sys.executable, "-m", f"fertile_finance.{name}", *map(str, args)],
-                              capture_output=True, text=True, env=self.env if env is None else env,
-                              timeout=30, check=False)
+    def write(self, rows):
+        with self.source.open("w", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(FIELDS)
+            writer.writerows(rows)
 
-    def archive_args(self):
-        return ("--yahoo-json", FIXTURE, "--adjustment-as-of", AS_OF)
+    def convert(self, *args, review=None):
+        output = StringIO()
+        stderr = StringIO()
+        with redirect_stdout(output), redirect_stderr(stderr):
+            code = 0
+            try:
+                main(
+                    [
+                        str(self.source),
+                        *(self.review if review is None else review),
+                        *args,
+                        "--output",
+                        str(self.csv),
+                    ]
+                )
+            except SystemExit as exc:
+                code = exc.code
+        return code, output.getvalue(), stderr.getvalue()
 
-    def catalog_args(self):
-        return ("--historical-data-root", self.historical_root, "--series-id", "IBM.XNYS")
-
-    def convert(self, *args):
-        return self.run_module("convert_research_csv", *args, "--output", self.csv)
-
-    def test_yahoo_subrange_exports_source_quote_and_imports_official_csv(self):
-        result = self.convert(*self.archive_args(), "--start", "2024-07-01", "--end", "2024-07-02")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        lineage = json.loads(result.stdout)
-        self.assertEqual(lineage["source_kind"], "yahoo_archive")
-        self.assertEqual(lineage["source_path"], str(FIXTURE))
-        self.assertEqual(lineage["price_basis"], "yahoo_chart_quote")
-        self.assertEqual(lineage["adjustment_as_of"], [str(AS_OF)])
-        self.assertEqual((lineage["first_session"], lineage["last_session"], lineage["observations"]),
-                         ("2024-07-02", "2024-07-02", 1))
-        self.assertEqual(lineage["sha256"], hashlib.sha256(self.csv.read_bytes()).hexdigest())
-        self.assertFalse((self.root / "unused-data").exists())
-        self.assertFalse((self.root / "unused-research").exists())
-        with self.csv.open(encoding="utf-8", newline="") as stream:
-            self.assertEqual(list(csv.reader(stream)), [
-                ["date", "open", "high", "low", "close", "volume"],
-                ["2024-07-02", "149.00", "151.00", "147.00", "150.00", "23456789"],
-            ])
-
-        imported = self.run_module(
-            "research_catalog", self.csv, "--instrument", lineage["series_id"], "--asset-type", lineage["asset_type"],
-            "--kind", "fixture", "--source", lineage["source"], "--raw-split-free-reviewed",
-            env={**self.env, "FERTILE_RESEARCH_ROOT": str(self.research_root)},
+    def export(self, *args):
+        code, result, stderr = self.convert(*args)
+        self.assertEqual(code, 0, stderr)
+        audit = json.loads(result)
+        self.assertEqual(
+            audit["input_sha256"], hashlib.sha256(self.source.read_bytes()).hexdigest()
         )
-        self.assertEqual(imported.returncode, 0, imported.stderr)
-        self.assertEqual(json.loads(imported.stdout)["source_sha256"], lineage["sha256"])
-        (bar,) = ParquetDataCatalog(self.research_root / "IBM.XNYS").bars()
+        self.assertEqual(
+            audit["sha256"], hashlib.sha256(self.csv.read_bytes()).hexdigest()
+        )
+        self.assertEqual(
+            (audit["series_id"], audit["source"], audit["price_basis"]),
+            ("IBM.XNYS", SOURCE, "raw_unadjusted"),
+        )
+        return audit
+
+    def publish(self, audit):
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "fertile_finance.research_catalog",
+                str(self.csv),
+                *self.review,
+                "--kind",
+                "fixture",
+            ],
+            capture_output=True,
+            text=True,
+            env=self.env,
+            timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        dataset = json.loads(result.stdout)
+        self.assertEqual(dataset["source_sha256"], audit["sha256"])
+        self.assertEqual(dataset["corporate_actions"], audit["corporate_actions"])
+        return dataset
+
+    def test_subrange_exports_unadjusted_prices_and_imports_official_csv(self):
+        self.write(
+            [
+                ("2024-01-03", "148.1234567890123456", 153, 140, 149, 12345678),
+                ("2024-07-02", 149, 151, 147, 150, 23456789),
+            ]
+        )
+        audit = self.export("--start", "2024-07-01", "--end", "2024-07-02")
+        self.assertEqual(
+            (audit["first_session"], audit["last_session"], audit["observations"]),
+            ("2024-07-02", "2024-07-02", 1),
+        )
+        self.assertFalse((self.root / "unused").exists())
+        self.assertFalse(self.research.exists())
+        with self.csv.open(newline="") as stream:
+            self.assertEqual(
+                list(csv.reader(stream)),
+                [
+                    list(FIELDS),
+                    ["2024-07-02", "149.00", "151.00", "147.00", "150.00", "23456789"],
+                ],
+            )
+        self.publish(audit)
+        (bar,) = ParquetDataCatalog(self.research / "IBM.XNYS").bars()
         self.assertEqual(bar.close.as_decimal(), Decimal("150"))
 
-    def test_catalog_subrange_preserves_mixed_snapshot_lineage(self):
-        catalog = HistoricalCatalog(self.historical_root)
-        batch = load_yahoo_daily(FIXTURE, adjustment_as_of=AS_OF)
-        catalog.write_yahoo(batch)
-        updated_as_of = date(2024, 12, 4)
-        updated = replace(batch.bars[0], open=Decimal("148.12"), close=Decimal("150.12"),
-                          adjustment_as_of=updated_as_of)
-        catalog.write_yahoo(replace(batch, bars=(updated,), dividends=(), splits=(), adjustment_as_of=updated_as_of),
-                            mode="replace")
-
-        result = self.convert(*self.catalog_args(), "--start", "2024-01-03", "--end", "2024-07-02")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        lineage = json.loads(result.stdout)
-        self.assertEqual(lineage["source_kind"], "historical_catalog")
-        self.assertEqual(Path(lineage["source_path"]), catalog.root / "historical/yahoo/IBM.XNYS")
-        self.assertEqual(lineage["adjustment_as_of"], [str(AS_OF), str(updated_as_of)])
-        self.assertEqual((lineage["first_session"], lineage["last_session"], lineage["observations"]),
-                         ("2024-01-03", "2024-07-02", 2))
-        self.assertGreater(lineage["missing_sessions"], 0)
-        with self.csv.open(encoding="utf-8", newline="") as stream:
-            rows = list(csv.DictReader(stream))
-        self.assertEqual([row["close"] for row in rows], ["150.12", "150.00"])
-        self.assertEqual([row["open"] for row in rows], ["148.12", "149.00"])
-
-    def test_both_inputs_reject_selected_splits_even_without_a_quote_on_the_split_date(self):
-        batch = load_yahoo_daily(FIXTURE, adjustment_as_of=AS_OF)
-        split_day = batch.splits[0].session
-        HistoricalCatalog(self.historical_root).write_yahoo(
-            replace(batch, bars=tuple(row for row in batch.bars if row.session != split_day)),
+    def test_missing_sessions_are_counted_without_substitution_and_zero_volume_is_preserved(
+        self,
+    ):
+        self.write(
+            [
+                ("2024-07-01", 100, 100, 100, 100, 500),
+                ("2024-07-02", None, None, None, None, None),
+                ("2024-07-03", 110, 110, 110, 110, 100),
+                ("2024-07-04", None, None, None, None, None),
+                ("2024-07-05", 120, 120, 120, 120, 0),
+            ]
         )
-        for source in (self.archive_args(), self.catalog_args()):
-            with self.subTest(source=source[0]):
-                for interval in ((), ("--start", "2024-07-02", "--end", str(split_day))):
-                    result = self.convert(*source, *interval)
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertIn(f"Yahoo splits on {split_day}", result.stderr)
-                    self.assertFalse(self.csv.exists())
+        audit = self.export()
+        self.assertEqual(
+            (
+                audit["observations"],
+                audit["missing_sessions"],
+                audit["missing_quote_rows"],
+                audit["skipped_missing_non_sessions"],
+            ),
+            (3, 1, 1, 1),
+        )
+        with self.csv.open(newline="") as stream:
+            self.assertEqual(
+                [(r["date"], r["close"], r["volume"]) for r in csv.DictReader(stream)],
+                [
+                    ("2024-07-01", "100.00", "500"),
+                    ("2024-07-03", "110.00", "100"),
+                    ("2024-07-05", "120.00", "0"),
+                ],
+            )
 
-    def test_missing_session_quotes_are_counted_without_substituting_adjusted_close(self):
-        chart = json.loads(FIXTURE.read_bytes())
-        source = chart["chart"]["result"][0]
-        source["timestamp"] = [int(datetime(2024, 7, day, 14, tzinfo=timezone.utc).timestamp()) for day in range(1, 6)]
-        source["events"] = {}
-        source["indicators"] = {
-            "quote": [{field: [100, None, 110, None, 120] for field in ("open", "high", "low", "close")}
-                      | {"volume": [500, None, 100, None, 0]}],
-            "adjclose": [{"adjclose": [90, 95, 99, None, 108]}],
-        }
-        archive = self.root / "sparse.json"
-        archive.write_text(json.dumps(chart), encoding="utf-8")
+    def test_reject_ambiguous_prices_partial_rows_non_sessions_and_fractional_volume(
+        self,
+    ):
+        for row in [
+            ("2024-07-02", "150.1234567890123456", 151, 140, 150, 1000),
+            ("2024-07-02", "150.00002000000001", 151, 140, 150, 1000),
+            ("2024-07-02", "150.00001", 150, 140, 150, 1000),
+            ("2024-07-02", 150, 151, 140, None, 1000),
+            ("2024-07-02", 150, 151, 140, 150, "1.5"),
+            ("2024-07-02", 150, 151, 140, 150, 10**12),
+            ("2024-07-04", 150, 151, 140, 150, 1000),
+            ("2024-07-04", None, None, None, None, None),
+            ("1969-12-31", 150, 151, 140, 150, 1000),
+            ("2100-12-30", 150, 151, 140, 150, 1000),
+        ]:
+            with self.subTest(row=row):
+                self.write([row])
+                code, output, stderr = self.convert()
+                self.assertEqual((code, output), (1, ""), stderr)
+                self.assertFalse(self.csv.exists())
 
-        result = self.convert("--yahoo-json", archive, "--adjustment-as-of", AS_OF)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        lineage = json.loads(result.stdout)
-        self.assertEqual((lineage["observations"], lineage["missing_sessions"], lineage["missing_quote_rows"],
-                          lineage["skipped_missing_non_sessions"]), (3, 1, 1, 1))
-        with self.csv.open(encoding="utf-8", newline="") as stream:
-            rows = list(csv.DictReader(stream))
-        self.assertEqual([(row["date"], row["close"], row["volume"]) for row in rows], [
-            ("2024-07-01", "100.00", "500"), ("2024-07-03", "110.00", "100"), ("2024-07-05", "120.00", "0"),
-        ])
-
-    def test_fractional_cent_source_is_rejected_and_existing_output_is_preserved(self):
-        subrange = ("--start", "2024-01-03", "--end", "2024-01-03")
-        result = self.convert(*self.archive_args(), *subrange)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Source quote open on 2024-01-03 cannot be represented exactly in cents", result.stderr)
-        self.assertFalse(self.csv.exists())
-
+    def test_unclosed_session_rejected_and_existing_output_preserved(self):
+        self.write([("2024-07-03", "150.00002", 151, 140, 150, 1000)])
+        close = sessions(date(2024, 7, 3), date(2024, 7, 3))[date(2024, 7, 3)]
+        with patch(
+            "fertile_finance.convert_research_csv.time_ns", return_value=close - 1
+        ):
+            self.assertIn("has not closed", self.convert()[2])
+            self.assertFalse(self.csv.exists())
         self.csv.write_bytes(b"existing content")
-        result = self.convert(*self.archive_args(), "--start", "2024-07-02", "--end", "2024-07-02")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Output already exists", result.stderr)
+        self.assertIn("Output already exists", self.convert()[2])
         self.assertEqual(self.csv.read_bytes(), b"existing content")
         self.assertEqual(list(self.root.glob(".research-csv-*")), [])
 
-    def test_ibm_2024_documented_example_converts_imports_and_runs_official_job(self):
-        archive = self.root / "ibm-2024.json"
-        ibm_2024_archive(archive)
-        batch = load_yahoo_daily(archive, adjustment_as_of=IBM_2024_END)
-        HistoricalCatalog(self.historical_root).write_yahoo(batch)
-        interval = ("--start", IBM_2024_START, "--end", IBM_2024_END)
-        from_archive = self.convert("--yahoo-json", archive, "--adjustment-as-of", IBM_2024_END, *interval)
-        self.assertEqual(from_archive.returncode, 0, from_archive.stderr)
-        archive_csv = self.csv.read_bytes()
-        archive_lineage = json.loads(from_archive.stdout)
-        self.csv.unlink()
+    def test_old_formats_unattested_splits_and_unsupported_venues_are_not_accepted(
+        self,
+    ):
+        self.write([("2024-07-03", 150, 151, 140, 150, 1000)])
+        for review in (
+            self.review[:-1],
+            [*self.review, "--yahoo-json", "legacy"],
+            [*self.review, "--historical-data-root", "legacy"],
+            [*self.review, "--yahoo-split-normalized-evidence", "legacy"],
+            [*self.review, "--source", "Yahoo Finance"],
+            [*self.review, "--instrument", "SPY.ARCA"],
+            [*self.review, "--instrument", "GSPC.INDEX"],
+        ):
+            with self.subTest(review=review):
+                code, output, stderr = self.convert(review=review)
+                self.assertEqual((code, output), (2, ""), stderr)
+                self.assertFalse(self.csv.exists())
 
-        from_catalog = self.convert(*self.catalog_args(), *interval)
-        self.assertEqual(from_catalog.returncode, 0, from_catalog.stderr)
-        lineage = json.loads(from_catalog.stdout)
-        self.assertEqual(self.csv.read_bytes(), archive_csv)
-        self.assertEqual(lineage["sha256"], archive_lineage["sha256"])
-        self.assertEqual(lineage["sha256"], hashlib.sha256(archive_csv).hexdigest())
-        self.assertEqual((archive_lineage["normalized_price_count"], lineage["normalized_price_count"]), (2, 2))
-        self.assertEqual((lineage["first_session"], lineage["last_session"], lineage["observations"],
-                          lineage["missing_sessions"]), ("2024-01-02", "2024-12-31", 252, 0))
-        self.assertEqual(archive_csv.decode().splitlines()[1], "2024-01-02,162.83,165.01,160.00,163.00,1000")
-
-        imported = self.run_module(
-            "research_catalog", self.csv, "--instrument", "IBM.XNYS", "--asset-type", "stock",
-            "--kind", "fixture", "--source", "Yahoo Finance chart IBM fixture", "--raw-split-free-reviewed",
-            env={**self.env, "FERTILE_RESEARCH_ROOT": str(self.research_root)},
-        )
-        self.assertEqual(imported.returncode, 0, imported.stderr)
-        manifest = json.loads(imported.stdout)
-        self.assertEqual((manifest["source_sha256"], manifest["observations"]), (lineage["sha256"], 252))
-
-        request = {
-            "strategy": "SmaCrossover", "instrument": "IBM.XNYS",
-            "start": "2024-01-02T00:00:00Z", "end": "2024-12-31T00:00:00Z",
-            "params": {"fast_period": 10, "slow_period": 30, "shares": 1},
-        }
+    def run_job(self, start, end, dataset):
         target = self.root / "result.json"
-        with patch.dict(os.environ, {"FERTILE_RESEARCH_ROOT": str(self.research_root),
-                                    "FERTILE_DATA_ROOT": str(self.root / "unused-data")}):
-            execute(request, target)
+        with patch.dict(os.environ, self.env):
+            execute(
+                {
+                    "strategy": "SmaCrossover",
+                    "instrument": "IBM.XNYS",
+                    "start": f"{start}T00:00:00Z",
+                    "end": f"{end}T00:00:00Z",
+                    "params": {"fast_period": 10, "slow_period": 30, "shares": 1},
+                },
+                target,
+            )
         summary = json.loads(target.read_text())["research"]
-        self.assertEqual(summary["dataset"], manifest)
-        self.assertEqual((summary["actual_start"], summary["actual_end"], summary["observations"]),
-                         ("2024-01-02", "2024-12-31", 252))
+        self.assertEqual(summary["dataset"], dataset)
+        self.assertGreater(summary["audit"]["fills"], 0)
+        self.assertEqual(
+            (summary["actual_start"], summary["actual_end"], summary["observations"]),
+            (str(start), str(end), dataset["observations"]),
+        )
         self.assertEqual(summary["risk_free_rate"], "0")
+        self.assertFalse((self.root / "unused").exists())
         windows = summary["windows"]
-        self.assertEqual([row["window"] for row in windows], ["50y", "10y", "5y", "longest_sample"])
+        self.assertEqual(
+            [row["window"] for row in windows], ["50y", "10y", "5y", "longest_sample"]
+        )
+        return windows
+
+    def test_annual_cent_tolerance_example_and_official_job(self):
+        calendar = sessions(START, END)
+        rows: list[tuple] = [(START, "162.8300018310547", "165.00998", 160, 163, 1000)]
+        for index, day in enumerate(list(calendar)[1:], 1):
+            close = 200 - abs(index % 80 - 40)
+            rows.append((day, close, close + 2, close - 2, close, 1000))
+        self.write(rows)
+        with localcontext() as context:
+            context.prec = 4
+            audit = self.export()
+        self.assertEqual(
+            (
+                audit["normalized_price_count"],
+                audit["observations"],
+                audit["missing_sessions"],
+            ),
+            (2, 252, 0),
+        )
+        self.assertEqual(
+            self.csv.read_text().splitlines()[1],
+            "2024-01-02,162.83,165.01,160.00,163.00,1000",
+        )
+        windows = self.run_job(START, END, self.publish(audit))
         for window in windows[:3]:
             self.assertEqual(window["coverage"], "insufficient")
             self.assertIsNone(window["metrics"])
         longest = windows[-1]
-        self.assertEqual((longest["coverage"], longest["rf_source"], longest["observations"]), ("full", "rf=0", 223))
+        self.assertEqual(
+            (longest["coverage"], longest["rf_source"], longest["observations"]),
+            ("full", "rf=0", 223),
+        )
         self.assertTrue(Decimal(longest["metrics"]["sharpe"]).is_finite())
-        self.assertFalse((self.root / "unused-data").exists())
 
-    def test_ibm_2024_quote_outside_cent_tolerance_fails_without_csv(self):
-        archive = self.root / "ibm-2024-off-tick.json"
-        ibm_2024_archive(archive, first_open="162.83002000000001")
-        result = self.convert("--yahoo-json", archive, "--adjustment-as-of", IBM_2024_END,
-                              "--start", IBM_2024_START, "--end", IBM_2024_END)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Source quote open on 2024-01-02", result.stderr)
-        self.assertEqual(result.stdout, "")
-        self.assertFalse(self.csv.exists())
+    def test_split_free_precise_prices_run_all_four_official_windows(self):
+        start, end = date(1975, 11, 25), date(2025, 12, 31)
+        calendar = sessions(start, end)
+        rows = []
+        for index, day in enumerate(calendar):
+            cents = 4200 - abs(index % 80 - 40) * 5
+            price = f"{cents // 100}.{cents % 100:02d}"
+            rows.append((day, price, price, price, price, 1000))
+        self.write(rows)
+        audit = self.export()
+        self.assertEqual(
+            (audit["observations"], audit["normalized_price_count"]), (len(calendar), 0)
+        )
+        self.assertEqual(
+            self.csv.read_text().splitlines()[1],
+            ",".join((str(start), *(["40.00"] * 4), "1000")),
+        )
+        for window in self.run_job(start, end, self.publish(audit)):
+            self.assertEqual(
+                (window["coverage"], window["actual_end"], window["rf_source"]),
+                ("full", str(end), "rf=0"),
+            )
+            self.assertTrue(Decimal(window["metrics"]["sharpe"]).is_finite())
