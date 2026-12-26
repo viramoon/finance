@@ -222,10 +222,34 @@ pub fn router_with_bars_source(state: AppState, source: Arc<dyn bars::BarsSource
     router_with_read_sources(state, source, market_options::MarketReadSources::default())
 }
 
+pub fn router_with_accounts(state: AppState, enable_accounts: bool) -> Router {
+    let source = Arc::new(bars::LocalBarsSource::new(state.data_root.clone()));
+    router_with_read_sources_and_accounts(
+        state,
+        source,
+        market_options::MarketReadSources::default(),
+        enable_accounts,
+    )
+}
+
 fn router_with_read_sources(
     state: AppState,
     bars_source: Arc<dyn bars::BarsSource>,
     sources: market_options::MarketReadSources,
+) -> Router {
+    router_with_read_sources_and_accounts(
+        state,
+        bars_source,
+        sources,
+        std::env::var("FERTILE_ENABLE_ACCOUNTS").as_deref() == Ok("1"),
+    )
+}
+
+fn router_with_read_sources_and_accounts(
+    state: AppState,
+    bars_source: Arc<dyn bars::BarsSource>,
+    sources: market_options::MarketReadSources,
+    enable_accounts: bool,
 ) -> Router {
     let restricted_reads = market_read::routes()
         .merge(backtest_review::routes())
@@ -236,9 +260,7 @@ fn router_with_read_sources(
         .merge(paper_strategies::routes())
         .merge(research_plans::routes())
         .merge(decision_read::routes())
-        .merge(accounts::routes(
-            std::env::var("FERTILE_ENABLE_ACCOUNTS").as_deref() == Ok("1"),
-        ))
+        .merge(accounts::routes(enable_accounts))
         .merge(jobs::contract_routes())
         .merge(market_options::routes(sources))
         .layer(middleware::from_fn(private_read));
@@ -322,7 +344,15 @@ fn router_with_read_sources(
         option_flow_stream::sse,
         option_flow_stream::snapshot,
         accounts::overview,
-        accounts::activity
+        accounts::activity,
+        accounts::subaccounts::subaccount_overview,
+        accounts::subaccounts::subaccount_entity_detail,
+        accounts::subaccounts::subaccount_upsert_entity,
+        accounts::subaccounts::subaccount_allocate,
+        accounts::subaccounts::subaccount_bind_profile_or_strategy,
+        accounts::subaccounts::subaccount_set_execution_mode,
+        accounts::subaccounts::subaccount_strategy_switch,
+        accounts::subaccounts::execution_stop_new_orders
     ),
     components(schemas(
         radar::RadarScope,
@@ -360,7 +390,38 @@ fn router_with_read_sources(
         research::Coverage,
         research::ExecutionAudit,
         research::Fill,
-        research::BlockedOrder
+        research::BlockedOrder,
+        accounts::subaccounts::SubAccountOverview,
+        accounts::subaccounts::EntityConnectionView,
+        accounts::subaccounts::RiskProfileSpec,
+        accounts::subaccounts::BoundRiskProfileView,
+        accounts::subaccounts::RiskUtilizationView,
+        accounts::subaccounts::StopFenceView,
+        accounts::subaccounts::SubAccountSignalView,
+        accounts::subaccounts::SubAccountHoldingView,
+        accounts::subaccounts::VirtualSubAccountView,
+        accounts::subaccounts::EntityReconciliationView,
+        accounts::subaccounts::EntityAccountView,
+        accounts::subaccounts::CoordinatedChildLegView,
+        accounts::subaccounts::CoordinatedOrderView,
+        accounts::subaccounts::OpenReservationView,
+        accounts::subaccounts::FillChildAllocationView,
+        accounts::subaccounts::ApportionedFillView,
+        accounts::subaccounts::RiskBlockHistoryEntry,
+        accounts::subaccounts::AttributionBucketView,
+        accounts::subaccounts::AttributionBreakdownView,
+        accounts::subaccounts::EntityAccountDetail,
+        accounts::subaccounts::UpsertEntityAccountRequest,
+        accounts::subaccounts::SubAccountAllocationRequest,
+        accounts::subaccounts::StrategyBindingSpec,
+        accounts::subaccounts::SubAccountBindingRequest,
+        accounts::subaccounts::SubAccountBindingResponse,
+        accounts::subaccounts::LiveGrantSpec,
+        accounts::subaccounts::SetExecutionModeRequest,
+        accounts::subaccounts::StrategySwitchRequest,
+        accounts::subaccounts::StrategySwitchView,
+        accounts::subaccounts::StopNewOrdersRequest,
+        accounts::subaccounts::StopNewOrdersResponse
     ))
 )]
 pub struct ApiDoc;
