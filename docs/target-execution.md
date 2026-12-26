@@ -215,3 +215,13 @@ IBKR 的 [Paper 说明](https://www.interactivebrokers.com/campus/glossary-terms
 - **版本化父子双层风控档案与严格支配规则**：实体（父）与虚拟子账户（子）分别绑定带规范 JSON SHA-256 `digest` 的不可变 `RiskProfile`（支持上线前无副作用预览、绑定与版本切换），包含 `max_order_notional`、`max_symbol_notional` / `max_symbol_weight`、`max_gross_exposure`、`max_daily_buy_notional`、`max_daily_orders`、`max_daily_loss`、`max_drawdown_bps`、`max_quote_age_ns`、`max_signal_age_ns` 及 `emergency_disabled`。其中 `max_drawdown_bps` 基于实体与子账户各自的**实际已实现损益加实时盯市（MTM）权益峰值**计算，不以模型 K 线收盘曲线代替。绑定或调整子风控档案时，任何放宽父实体上限或超过子账户 `allocated_capital` 的阈值一律按 `parent_child_dominance_violation` 拒绝。
 - **SQLite 原子并发预检、预留与审计**：本机 SQLite（`WAL` + `synchronous=FULL`、`BEGIN IMMEDIATE`）持久化实体与子账户分配、绑定关系（默认 `execution_enabled = False`，进程重启或网关重连绝不自动开启执行，Live 仍需显式短期内存授权）、发送前落盘的在途订单预留 `tracking_id` 以及不可变 `risk_audit_log`（完整记录输入快照、父子规则 `version + digest`、`allowed/blocked` 与机器可读原因码）。并发信号在子层与父层同时汇总“当前持仓 + 未结挂单 + 在途预留 + 本笔候选单”做原子校验，防止多子账户并发委托之和击穿父实体总上限。
 - **持久化三级 `stop_new_orders` 围栏与故障作用域隔离**：支持 `sub_account`、`entity`、`global` 三级“停发新单”围栏，落盘记录 `operator`、`reason` 与 `triggered_at_ns`。触发后立即阻断对应作用域的新委托预留，不静默撤单或强平既有仓位，并显式返回当前未结挂单与剩余持仓快照供人工核查。当某一作用域缺少授权、报价/持仓估值陈旧、出现对账不一致或存在未确认的 `external_unassigned` 外部手工成交时，仅冻结该受影响作用域（如 Live 未授权时委托数为 `0`），其余合规账户与 Paper/模拟通道继续独立运行。离线合成验收运行 `PYTHONPATH=python python3 -B -m unittest discover -s tests -p "test_subaccount_ledger_and_risk.py" -v`。
+
+## Web3 跨账号执行门禁
+
+[Web3ExecutionGate](../python/fertile_finance/runtime/web3_execution_gate.py) 供独立的本地执行进程调用。它与 IBKR 的 CLI 授权、受管行情和只读账户进程分离，未接入 HTTP 下单。账本、汇率与两档保证金规则见[账户说明](accounts.md)。实际接入按以下顺序处理。
+
+1. 在本机私有目录创建门禁，单进程独占该执行账本。SQLite 使用 0600 常规文件、WAL、FULL 同步与立即写事务。一个槽位固定绑定一个组和一份产品规格，拒绝热换环境、成员或风控档案。组内全部槽位必须同环境。不同组的同市场委托在一个门禁中统一做自成交检查。
+2. 调用 `register_group` 登记组和成员。simulate、testnet、paper、live 首次登记及每次冷启动均为 `execution_enabled = False`。重启保留未决预留、成交去重记录、权益峰值和三级围栏。内存持仓须从成交、资金费与账户快照重建并对账，不能只凭预留推断成交。状态未明时保持关闭，不自动重发。确认后逐一调用 `set_slot_execution_enabled` 和 `set_group_execution_enabled`，传入操作人、原因与 UTC 纳秒。任一成员未开，整组返回 `execution_disabled`。
+3. 报价或定时事件调用 `preflight` 更新组级美元盯市峰值。下单前按类型调用 `reserve_maker_quotes`、`reserve_hedge_leg` 或 `reserve_paired_legs`。每次校验在途剩余量、单向成交的可能敞口、双腿基币配平、报价年龄、保证金、回撤、汇率和同市场交叉挂单。任一腿失败时整批无新增预留，结果和风控摘要追加到 `web3_risk_audit_log`。本地预留原子性只覆盖 SQLite，场所成交可能异步且不完整。
+4. 出现 `reduce_only_warning` 后拒绝扩大任一槽位的指令。触及减仓线时使用等基币数量的双边减仓意图，分别核对成交，不跨账户提币或划转。按订单与成交标识调用 `record_fill`，部分成交只扣实成量，乱序或矛盾回报须停机核查。只在已确认取消、拒绝或确定未发送时用 `release` 解除余量。
+5. 调用 `stop_new_orders(scope, target_id, operator, reason, now_ns)` 持久化停发。scope 为 `slot`、`group` 或 `global`，全局目标用 `*`。返回该范围所有相关组需撤的未决指令，调用方仍需发撤单并等回执。停发不强平，撤单无需开单授权。排除故障并核对余额、挂单与持仓后才人工调用 `clear_stop_new_orders`，解除一个范围不会清除其他围栏，也不会开启执行。
