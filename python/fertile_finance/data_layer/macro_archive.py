@@ -143,6 +143,10 @@ class MacroArchive:
         self.authorize(nanos(grant["expires_ns"]))
         return grant["source"]
 
+    def license_id(self, name: str) -> str:
+        self.source(name)
+        return _series(self.settings["series"], name)["license"]
+
     def audit(
         self, name: str, archive: Path, *, archive_sha256: str | None = None
     ) -> dict:

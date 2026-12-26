@@ -1,6 +1,6 @@
 # 宏观、消息和财报的时点归档
 
-[finance-macro](../scripts/finance-macro) 是离线研究工具。按来源核对 `macro-seed.v1`，将获准的 `macro.v1` 原行发布到两份历史存储，并按决策时点和可信检查点复算。不会启动数据抓取、日历请求、委托或自动审批。旧 FRED 日表仍要求单一可见版本。设计见 [ADR-0202](adr/ADR-0202-macro-history.md)。
+[finance-macro](../scripts/finance-macro) 支持离线研究及[获权单次采集与预期交接](macro-collection.md)。按来源核对 `macro-seed.v1`，将获准的 `macro.v1` 原行发布到两份历史存储，并按决策时点和可信检查点复算。仅显式启用的独立采集命令可请求官方接口。读取、手工导入和回测不会启动采集、委托或自动审批。旧 FRED 日表仍要求单一可见版本。设计见 [ADR-0202](adr/ADR-0202-macro-history.md)。
 
 在已批准的来源上运行 `scripts/finance-macro --config "$CONFIG" --series "$ALIAS" resume`，可继续未完成的本地发布，或按序核对两端签名批次并恢复缺失索引。未发现批次返回 `empty`。缺副本、链不连续、许可过期和密钥不匹配都不会启动新链。已知检查点的人工恢复和后续审计仍使用下文命令。生产机可将这一步和已获权的消息、事件及宏观数据包导入放入异步循环。
 

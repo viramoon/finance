@@ -1412,8 +1412,13 @@ def extract_options_ledger_rows(
 
 def extract_macro_archive_records(
     events: Iterable[Mapping[str, Any] | MacroEarningsRecord],
+    *,
+    audit: list[dict] | None = None,
 ) -> list[MacroEarningsRecord]:
-    """Normalize MacroArchive.read() dictionaries or MacroEarningsRecord items, dropping quarantined rows."""
+    """Normalize committed archive history or explicit dataset rows, excluding quarantine."""
+    from .macro_dataset import project_archive
+
+    archived: list[Mapping[str, Any]] = []
     out: list[MacroEarningsRecord] = []
     for item in events:
         if isinstance(item, MacroEarningsRecord):
@@ -1426,6 +1431,11 @@ def extract_macro_archive_records(
             )
         if bool(item.get("quarantined", False)):
             continue
+        if item.get("schema") == "macro.v1":
+            archived.append(item)
+            continue
+        if "revision_seq" not in item:
+            raise DatasetContractError("Explicit macro revision sequence required")
         raw_val = item.get("numeric_value", item.get("value"))
         dec_val = (
             None
@@ -1450,7 +1460,7 @@ def extract_macro_archive_records(
                 if item.get("instrument_id") is None
                 else str(item["instrument_id"])
             ),
-            revision_seq=int(item.get("revision_seq", 1)),
+            revision_seq=int(item["revision_seq"]),
             value=dec_val,
             unit=str(item.get("unit", "index")),
             release_ts_ns=release_ns,
@@ -1459,6 +1469,12 @@ def extract_macro_archive_records(
             quarantined=False,
         )
         out.append(rec)
+    if archived:
+        if out:
+            raise DatasetContractError(
+                "Project raw archive and dataset rows separately"
+            )
+        return project_archive(archived, audit=audit)
     return out
 
 
