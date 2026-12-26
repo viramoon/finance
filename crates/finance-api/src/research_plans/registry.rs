@@ -55,6 +55,9 @@ impl StudyEntry {
         self.revision = c.revision;
         self.actions.push(c);
         self.progress = None;
+        if self.lifecycle_stage.is_some() {
+            self.lifecycle_stage = Some("registered".to_owned());
+        }
         Ok(())
     }
 
@@ -147,6 +150,9 @@ pub(super) fn bounds(value: &str) -> Option<(bool, bool)> {
 }
 
 fn valid_summary(p: &StudyProgress, r: &Request) -> bool {
+    if p.matrix_finding.is_some() {
+        return false;
+    }
     let mut lags = std::collections::BTreeSet::new();
     let completed = p.status == "complete";
     if p.event_gaps.is_some()
@@ -284,7 +290,7 @@ fn load(db: &Connection, key: &str) -> Result<StudyEntry> {
         )
         .optional()?
         .ok_or(Problem::Missing)?;
-    let (r, plan) = compile(&body).map_err(|_| Problem::Unavailable)?;
+    let (r, plan) = compile_any(&body).map_err(|_| Problem::Unavailable)?;
     if plan.digest != key
         || plan.canonical != body
         || id != plan.research_id
@@ -292,10 +298,12 @@ fn load(db: &Connection, key: &str) -> Result<StudyEntry> {
     {
         return Err(Problem::Unavailable);
     }
+    let is_v4 = r.is_v4();
     let mut view = StudyEntry {
         revision: 0,
         state: "active".to_owned(),
-        priority: r.priority,
+        lifecycle_stage: is_v4.then(|| "registered".to_owned()),
+        priority: r.priority(),
         attempt_limit: plan.max_attempts,
         plan,
         actions: Vec::new(),
@@ -314,20 +322,28 @@ fn load(db: &Connection, key: &str) -> Result<StudyEntry> {
     })? {
         view.apply(action?).map_err(|_| Problem::Unavailable)?;
     }
+    let max_summary = if is_v4 { v4::MAX_V4_BYTES } else { MAX_BYTES };
     // A broken projection cannot block a cancellation. Never forward its bytes.
     if let Some(data) = db
         .query_row(
             "SELECT CAST(snapshot AS BLOB) FROM summaries
-             WHERE digest=?1 AND revision=?2 AND length(CAST(snapshot AS BLOB))<=16384",
-            params![key, view.revision],
+             WHERE digest=?1 AND revision=?2 AND length(CAST(snapshot AS BLOB))<=?3",
+            params![key, view.revision, max_summary as i64],
             |row| row.get::<_, Vec<u8>>(0),
         )
         .optional()?
         && let Ok(text) = std::str::from_utf8(&data)
-        && let Ok(p) = object::<StudyProgress>(text)
+        && let Ok(p) = object_bounded::<StudyProgress>(text, max_summary)
         && view.accepts_progress(&p)
-        && valid_summary(&p, &r)
+        && match &r {
+            CompiledRequest::Legacy(req) => valid_summary(&p, req),
+            CompiledRequest::V4(req) => v4::valid_summary(&p, req, &view.plan.digest),
+        }
     {
+        if is_v4 {
+            view.lifecycle_stage =
+                Some(v4::derive_lifecycle_stage(&view.state, Some(&p)).to_owned());
+        }
         view.progress = Some(p);
     }
     Ok(view)
@@ -351,9 +367,9 @@ pub(super) fn list(root: &Path) -> Result<StudyIndex> {
 }
 
 pub(super) fn register(root: &Path, body: &str) -> Result<StudyEntry> {
-    let doc: StudyDocument = object(body)?;
-    let (r, plan) = compile(&doc.content)?;
-    if r.expires_at <= chrono::Utc::now().timestamp() {
+    let doc: StudyDocument = object_bounded(body, MAX_DOC_BYTES)?;
+    let (r, plan) = compile_any(&doc.content)?;
+    if r.expires_at() <= chrono::Utc::now().timestamp() {
         // Allow reconciliation of a lost receipt, never create an expired inbox.
         return match open(root, false)? {
             Some(db) => match load(&db, &plan.digest) {
@@ -377,7 +393,7 @@ pub(super) fn register(root: &Path, body: &str) -> Result<StudyEntry> {
         Some(_) => {}
         None => {
             let now = chrono::Utc::now().timestamp();
-            if r.expires_at <= now {
+            if r.expires_at() <= now {
                 return Err(Problem::Invalid);
             }
             if tx.query_row("SELECT count(*) FROM requests", [], |row| {
@@ -414,7 +430,7 @@ pub(super) fn control(root: &Path, c: StudyControl) -> Result<StudyEntry> {
         return Err(Problem::Conflict);
     }
     let now = chrono::Utc::now().timestamp();
-    if now >= compile(&entry.plan.canonical)?.0.expires_at
+    if now >= compile_any(&entry.plan.canonical)?.0.expires_at()
         && !matches!(c.action.as_str(), "cancel" | "pause" | "lower_budget")
     {
         return Err(Problem::Conflict);

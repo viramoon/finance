@@ -11,8 +11,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 const DAY: u64 = 86_400_000_000_000;
-fn nanos(value: &Option<String>) -> Option<u64> {
-    let text = value.as_deref()?;
+pub(super) fn parse_nanos(text: &str) -> Option<u64> {
     if text.is_empty()
         || (text.len() > 1 && text.starts_with('0'))
         || !text.bytes().all(|b| b.is_ascii_digit())
@@ -20,6 +19,10 @@ fn nanos(value: &Option<String>) -> Option<u64> {
         return None;
     }
     text.parse::<u64>().ok().filter(|n| *n <= i64::MAX as u64)
+}
+
+fn nanos(value: &Option<String>) -> Option<u64> {
+    parse_nanos(value.as_deref()?)
 }
 
 fn alias(value: &str, instrument: bool) -> bool {
