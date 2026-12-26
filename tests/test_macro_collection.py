@@ -328,6 +328,123 @@ class FredCollection(Fixture):
             self.collect()
         self.assertEqual(self.history(), original)
 
+    def test_zero_delta_vintage_is_immutable_even_after_legacy_cursor_upgrade(self):
+        self.snapshots[V2] = self.snapshots[V1].copy()
+        self.assertEqual(self.collect()["rows"], 5)
+        original = self.history()
+        self.assertEqual(self.progress()["verified_vintage"], V2)
+        repo = self.archive._open("demo")
+        state = self.progress()
+        for key in ("verified_receipts", "pending_levels_sha256"):
+            state.pop(key, None)
+        next(repo.root.rglob("progress")).write_bytes(
+            repo.sign("fred-progress.v1", state)
+        )
+        # The changed observation is on page 2 and never had a delta row in V2.
+        self.snapshots[V2][2] = "123"
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            self.collect()
+        self.assertEqual(self.history(), original)
+        self.assertEqual(self.progress()["pending_vintage"], V2)
+        self.snapshots[V2][2] = "."
+        self.assertEqual(self.collect()["rows"], 0)
+        self.assertEqual(self.history(), original)
+        self.assertEqual(set(self.progress()["verified_receipts"]), {V1, V2})
+
+    def test_zero_delta_but_late_predecessor_replays_original_stock(self):
+        middle = self.snapshots.pop(V2)
+        self.snapshots[V3] = self.snapshots[V1].copy()
+        self.collect()
+        self.snapshots[V2] = middle
+        self.collect()
+        restored = [r for r in self.history() if r["release_id"].endswith(V3)]
+        self.assertEqual(
+            {r["period"]: r["value"] for r in restored if r["measure"] == "level"},
+            {"2024-01": "102.0", "2024-02": None},
+        )
+        self.assertEqual(self.collect()["rows"], 0)
+
+    def test_empty_discovery_empty_observations_and_missing_verified_date(self):
+        original = self.snapshots
+        self.snapshots = {}
+        self.assertEqual(self.collect()["status"], "unchanged")
+        self.assertFalse(list(self.root.rglob("progress")))
+        self.snapshots = {V1: []}
+        with self.assertRaisesRegex(ValueError, "no observations"):
+            self.collect()
+        self.assertIsNone(self.progress()["verified_vintage"])
+        self.snapshots = original
+        self.collect()
+        checkpoint = self.progress()["checkpoint"]
+        self.snapshots.pop(V1)
+        with self.assertRaisesRegex(ValueError, "missing previously verified"):
+            self.collect()
+        self.assertEqual(self.progress()["checkpoint"], checkpoint)
+
+    def test_new_york_midnight_and_inclusive_lookback_recheck(self):
+        tomorrow = "2024-03-11"
+        self.snapshots[tomorrow] = self.snapshots.pop(V2)
+        boundary = instant("2024-03-11T04:00:00Z")
+        private_file(self.options, {**self.settings, "lookback_days": 0})
+        with patch.object(fred_collector, "time_ns", return_value=boundary - 1):
+            self.assertEqual(self.collect()["verified_vintage"], V1)
+        self.calls.clear()
+        with patch.object(fred_collector, "time_ns", return_value=boundary):
+            self.assertEqual(self.collect()["verified_vintage"], tomorrow)
+            self.assertEqual(self.calls[0][1:3], (V1, tomorrow))
+            self.calls.clear()
+            self.assertEqual(self.collect()["rows"], 0)
+            self.assertEqual(self.calls[0][1:3], (tomorrow, tomorrow))
+        private_file(self.options, {**self.settings, "lookback_days": 1})
+        self.snapshots[V1][0] = "123"
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            self.collect()
+
+    def test_maximum_lookback_keeps_day_366_but_does_not_requery_day_367(self):
+        private_file(self.options, {**self.settings, "lookback_days": 366})
+        self.snapshots["2025-03-11"] = self.snapshots[V2].copy()
+        self.collect()
+        self.assertIn(V1, self.progress()["verified_receipts"])
+        self.snapshots["2025-03-12"] = self.snapshots[V2].copy()
+        self.calls.clear()
+        self.collect()
+        self.assertEqual(self.calls[0][1], V1)
+        self.assertNotIn(V1, self.progress()["verified_receipts"])
+        self.calls.clear()
+        self.assertEqual(self.collect()["rows"], 0)
+        self.assertEqual(self.calls[0][1], "2024-03-11")
+        private_file(self.options, {**self.settings, "lookback_days": 367})
+        self.calls.clear()
+        with self.assertRaises(ValueError):
+            self.collect()
+        self.assertEqual(self.calls, [])
+
+    def test_full_snapshot_pinned_before_interrupted_publication(self):
+        with (
+            patch.object(MacroArchive, "publish", side_effect=OSError("interrupted")),
+            self.assertRaises(OSError),
+        ):
+            self.collect()
+        before = self.progress()
+        self.assertEqual(before["pending_vintage"], V1)
+        self.snapshots[V1].append("110")
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            self.collect()
+        self.assertEqual(
+            self.progress()["pending_levels_sha256"], before["pending_levels_sha256"]
+        )
+        self.assertFalse(any(row["period"] == "2024-03" for row in self.history()))
+
+    def test_signed_full_snapshot_receipt_must_be_available_and_consistent(self):
+        self.collect()
+        ref = self.progress()["verified_receipts"][V1]
+        path = next(self.root.rglob(ref))
+        path.write_bytes(b"damaged")
+        self.calls.clear()
+        with self.assertRaises(ValueError):
+            self.collect()
+        self.assertEqual(self.calls, [])
+
     def test_disabled_keyless_unauthorized_and_revoked_never_call(self):
         self.secret.unlink()
         with self.assertRaises(OSError):
@@ -430,6 +547,36 @@ class ReviewedEvidence(Fixture):
         )
         with self.assertRaisesRegex(ValueError, "conflicting snapshot"):
             self.stage(captured_ns=str(T - 5))
+
+    def test_reviewed_forecast_withdrawal_does_not_remove_an_actual(self):
+        from fertile_finance.data_layer.research_drive_snapshot import (
+            extract_macro_archive_records,
+        )
+
+        self.stage(captured_ns=str(T - 5), published_ns=str(T - 6))
+        self.archive.publish("demo")
+        self.fixture.publish([event()])
+        self.stage(
+            kind="withdrawn",
+            value=None,
+            snapshot_id="retraction",
+            captured_ns=str(T + 1),
+            published_ns=str(T),
+        )
+        self.archive.publish("demo")
+        rows = self.fixture.read(T + 2)
+        audit = []
+        (actual,) = extract_macro_archive_records(rows, audit=audit)
+        self.assertEqual(str(actual.value), "2.00")
+        self.assertEqual(actual.revision_seq, 1)
+        self.assertEqual(
+            {item["kind"]: item["reason"] for item in audit},
+            {
+                "forecast": "unsupported_kind",
+                "first": None,
+                "withdrawn": "unsupported_kind",
+            },
+        )
 
     def test_unreviewed_late_unlicensed_and_changed_packets_are_rejected(self):
         for changes in (
