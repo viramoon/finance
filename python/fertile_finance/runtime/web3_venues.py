@@ -172,6 +172,7 @@ class NautilusSlotRouter:
         self.group = group
         self.gate = gate
         self.transport = transport
+        self.order_sequence = 0
         self.supervisor: DeadMansSwitchSupervisor | None = None
         identifiers = {}
         wallets = set()
