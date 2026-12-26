@@ -8,6 +8,20 @@
 
 源码从 gitlink 指向的 commit 用 git archive 解出。每次未命中时使用独立的源码树与 Cargo 目标目录，完成后清理两者。不得编辑 vendor，补丁流程见 [nautilus.md](nautilus.md)。
 
+## 自维护源码的首次拉取
+
+在 Finance 根目录执行以下命令。已有工作树先同步子模块地址，以免继续从旧地址拉取。Cargo 将 [ibapi 补丁](adr/ADR-0038-ibapi-market-data.md) 缓存在当前 `CARGO_HOME` 的 Git 目录中。首次拉取需能访问两个公开仓库，离线构建时保留 Git 和注册表缓存。
+
+```bash
+git submodule sync --recursive
+git submodule update --init --recursive
+cargo fetch --locked
+cargo tree --locked --offline -p finance-ib -i ibapi
+cargo test --locked --offline -p finance-ib
+```
+
+Nautilus 源码构建使用独立的 Cargo.lock 和 crates.io 版 ibapi，须按[源码构建流程](nautilus.md)另行准备。
+
 ## 精简研究工具链
 
 Ubuntu 24.04 x86_64 上可以使用 [bootstrap-research.sh](../scripts/bootstrap-research.sh)。它使用 `toolchain.env` 中锁定的 Rust、rustup、uv、Python 和 LLVM 版本，通过 apt 准备系统编译与下载依赖，并复用源码构建的 LLVM 安装脚本。精简入口跳过 PostgreSQL、Node.js 和 pnpm。

@@ -1,6 +1,6 @@
 # NautilusTrader 源码维护
 
-当前来源：[上游 v1.231.0](https://github.com/nautechsystems/nautilus_trader/releases/tag/v1.231.0)，commit 27a8e54e7ac3c57d6cbf8891f0283dfbaee97317，submodule 路径 vendor/nautilus_trader。GitHub 将该 release 标为 Latest 且 prerelease=false，名称仍含 Beta。gitlink 锁 commit，不能用 master / develop 的移动头代替版本。
+Finance 从[自维护的公开镜像 viramoon/nautilus_trader](https://github.com/viramoon/nautilus_trader) 拉取 `vendor/nautilus_trader`。gitlink 锁定 `27a8e54e7ac3c57d6cbf8891f0283dfbaee97317`，与[官方 v1.231.0](https://github.com/nautechsystems/nautilus_trader/releases/tag/v1.231.0) 指向同一提交。补丁修订为 0，源码未改动。镜像默认分支和官方开发分支的变化不会升级 Finance。
 
 ```sh
 git clone --recurse-submodules https://github.com/viramoon/finance.git
@@ -9,7 +9,18 @@ bash scripts/build.sh
 bash scripts/smoke.sh
 ```
 
-源码构建、缓存与持久路径见 [build.md](build.md)。Nautilus 提供 Strategy / Actor、TradingNode、Backtest、风险 / 执行、IB adapter、Parquet catalog 和 Python API；当前 [API](api.md) 已提供只读示例回测查询，包装此处同一上游示例生成 JSON；本次验收只用离线合成数据。Nautilus 源码没有修改。
+已有独立克隆在切换来源后执行下列命令。使用多个 Git worktree 时，先检查共享的子模块配置，避免将仍依赖旧地址的工作树一起切换。
+
+```sh
+git submodule sync -- vendor/nautilus_trader
+git submodule update --init --recursive -- vendor/nautilus_trader
+git -C vendor/nautilus_trader remote get-url origin
+git -C vendor/nautilus_trader rev-parse HEAD
+```
+
+构建前校验 `.gitmodules` 声明的路径和公开 URL、gitlink、源码 HEAD 及补丁清单。发布环境可复用没有 origin 的本地 Git 对象缓存。Wheel 构建身份包含 `source_url` 和 `.gitmodules` 的 SHA-256。切换来源时要重新构建、验收并核准新清单，旧缓存不能用于新配方。详见 [build.md](build.md)。
+
+Nautilus 提供 Strategy / Actor、TradingNode、Backtest、风险 / 执行、IB adapter、Parquet catalog 和 Python API。当前 [API](api.md) 提供只读示例回测查询，包装同一上游示例生成 JSON。验收只用离线合成数据。
 
 ## 日线时间戳下界
 
@@ -33,9 +44,13 @@ cat "$out/upstream.md" "$out/security.md"
 
 每次都使用新的空报告目录和独立临时 `CARGO_HOME`。脚本只对当前两份 `Cargo.lock` 执行 `cargo fetch --locked`，填充 crates.io 索引再调用固定的扫描器，退出时清理临时缓存。所用 Linux 目标为 `x86_64-unknown-linux-gnu`。这一步需要联网，另留约 1 GiB 临时空间，本次实测注册表缓存约 771 MiB。索引缺失时，即使扫描器退出码与漏洞数相符，仍然可能漏报撤回版本。JSON 模式存在错误输出、命中数不符、公告库为空、忽略公告、来源未覆盖或锁文件条数不符均中止。修复网络或工具后换空目录重跑，不能拿旧报告补缺项。
 
-`security.json` 的 `registry` 逐仓列出锁中 crates.io 包版本总数和已撤回的精确版本。撤回、停止维护和 unsound 警告与漏洞分列，均需要人工复核。2026-12-21 用 RustSec `068bac9e95e91bee1954a626d600301380d8cbe2` 从空索引复核，Nautilus 的 862 个包版本中有 5 个撤回，分别为 `chacha20 0.10.1`、`pin-project-lite 0.2.17` 和 `serde`、`serde_core`、`serde_derive` 的 `1.0.229`。Finance 的 195 个包版本中无撤回，另有两条未维护警告。发现撤回需核对上游原因、构建链路、历史归档及替换版本，不得自动改锁。
+`security.json` 的 `registry` 逐仓列出锁中 crates.io 包版本总数和已撤回的精确版本。Finance 的 `ibapi` 由自维护的 Git 仓库提供，按 `Cargo.toml` 和 `Cargo.lock` 核对 URL、版本和完整提交，在 `registry.finance.git_packages` 单列。Nautilus 的独立锁文件没有该例外。撤回、停止维护和 unsound 警告与漏洞分列，均需要人工复核。
 
-核对 `/releases/latest` 的正式标记、标签剥离后的 commit、上游 URL、本地 gitlink、补丁版本和构建元数据。若原标签移动，检查直接失败。预发布只作观察。临时裸库只读本地对象、抓取差异，绝不检出或执行候选。保留 JSON 的依赖、profile、构建文件摘要、变更路径数与 Markdown 对比链接。构建树审计在 finance 工作目录独立执行，不继承上游忽略项。扫描异常和命中公告分别处理。维护人必须分析每条命中、可达性、缓解措施、修复版本及复查时间。检查任务无写权限，不改依赖、不自动开升级 PR、不部署。
+2026-12-21 用 RustSec `068bac9e95e91bee1954a626d600301380d8cbe2` 从空索引复核，Nautilus 的 862 个包版本中有 5 个撤回，分别为 `chacha20 0.10.1`、`pin-project-lite 0.2.17` 和 `serde`、`serde_core`、`serde_derive` 的 `1.0.229`。当时 Finance 的 195 个包版本中无撤回，另有两条未维护警告。发现撤回需核对上游原因、构建链路、历史归档及替换版本，不得自动改锁。
+
+发布监测始终查询官方 `nautechsystems/nautilus_trader` 的 `/releases/latest`、近期发布和标签。核对正式标记、标签剥离后的 commit、镜像声明、本地 gitlink、补丁版本和构建元数据。若官方锁定标签移动，检查直接失败。预发布只作观察。评估脚本在临时裸库中从官方仓库抓取基线和候选对象，绝不检出或执行候选。`upstream.json` 用 `source_url` 和 `upstream_url` 分别记录构建镜像和官方仓库，另保留依赖、profile、构建文件摘要、变更路径数与 Markdown 对比链接。
+
+构建树审计在 finance 工作目录独立执行，不继承上游忽略项。扫描异常和命中公告分别处理。维护人必须分析每条命中、可达性、缓解措施、修复版本及复查时间。检查任务无写权限，不改依赖、不自动开升级 PR、不部署。
 
 2026-12-21 核查时 GitHub Latest 仍是上述锁定提交，差异为 0。观察到的 v2.0.0rc11 有 6,897 个变更路径（不折叠重命名），项目元数据迁到 python/，构建后端改为 maturin，Python 要求变为 >=3.13,<3.16，Rust 为 1.100.1，许可声明变为 LGPL-3.0-only。须重新评估 API、构建、许可、持久格式和适配器，不能直接切换。当前 finance 的 Rust 工作区没有直接引入其 crate，Python 层通过原生模块使用模型、引擎、目录与适配器。现有边界校验继续留在 finance。
 
@@ -45,12 +60,12 @@ cat "$out/upstream.md" "$out/security.md"
 
 ## 镜像与补丁
 
-[ADR-0003](adr/ADR-0003-nautilus-source-submodule.md) 保留上游公开 submodule。当前没有必须修改核心的需求。建立长期分叉会增加同步、安全修复、发布及许可审查负担，私有 URL 还会阻断匿名 clone。用对应源码归档、已验收 Wheel 和只读镜像应对可用性风险。只读备份可以独立维护，不能把访问凭据写入 URL。
+[ADR-0003](adr/ADR-0003-nautilus-source-submodule.md) 采用自维护的公开镜像。保持公开对象可获取，留存对应源码归档和已验收 Wheel。维护人需跟踪官方安全修复、发布和许可变化。
 
-1. 先用配置、插件、现有扩展接口或向上游提交修复。只有阻断性缺陷、监管要求或上游不可用时才评估建立公开的 viramoon/nautilus_trader。公开前确认再分发权，不把私有补丁或凭据带入镜像。
+1. 先用配置、插件、现有扩展接口或向上游提交修复。确需修改核心时，先确认再分发权，不把私有补丁或凭据带入镜像。
 2. 保留 upstream remote，按原对象同步标签及只读上游引用。独立分支 `fertile/patch/<issue>` 从精确基线创建，PR 评审后进入 `fertile/main`。禁止改写已发布的基线或补丁历史。对新基线用新集成分支重放仍有必要的补丁。
 3. [补丁登记](../patches/nautilus.json) 当前为修订 0、空列表。首次补丁必须同时提交登记格式校验与测试。每项包含独立编号、基线、分支和已推送的 commit、责任人、原因与备选方案、上游 issue 或 PR、回归用例、性能数据、许可影响、移除条件和复查日期。每次改变补丁集增加修订号，重新构建并验收。当前入口拒绝任何未支持的补丁集。
-4. 匿名从新目录递归 clone 并验证镜像对象可达后，才允许在 finance PR 同步 URL、gitlink、审计逻辑及派生版本。上游合入修复后按移除条件复测，删除多余补丁。最后一个补丁移除时切回公开上游。禁止依赖 vendor 工作目录、未推送对象、私有凭据或移动分支。
+4. 匿名从新目录递归 clone 并验证镜像对象可达后，才允许在 finance PR 同步 gitlink、审计逻辑及派生版本。上游合入修复后按移除条件复测，删除多余补丁。补丁全部移除后，仍从公开镜像获取与官方基线相同的提交。禁止依赖 vendor 工作目录、未推送对象、私有凭据或移动分支。
 
 ## 分发检查
 

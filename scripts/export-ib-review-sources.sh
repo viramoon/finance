@@ -6,4 +6,4 @@ root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 exec git -C "$root" archive --format=tar HEAD -- \
     crates/finance-ib/src/market/replay_tests.rs \
     crates/finance-ib/tests/entitlements.rs \
-    third_party/ibapi/src/messages.rs
+    crates/finance-ib/tests/private_session.rs

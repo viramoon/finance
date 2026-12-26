@@ -4,6 +4,7 @@ import argparse
 from datetime import UTC, datetime
 import json
 from pathlib import Path
+import re
 import subprocess
 import tomllib
 
@@ -43,7 +44,21 @@ def audit(program, path):
     return report
 
 
-def registry_check(lock, report):
+def finance_ibapi_source(manifest: Path) -> str:
+    """The Finance workspace uses a patched SDK. Nautilus has its own lock."""
+    data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+    pin = data["workspace"]["dependencies"]["ibapi"]
+    url = "https://github.com/viramoon/rust-ibapi.git"
+    rev = pin.get("rev", "")
+    require(
+        pin == {"git": url, "rev": rev, "version": "=3.2.0"}
+        and re.fullmatch(r"[0-9a-f]{40}", rev) is not None,
+        "unexpected Finance ibapi source or revision",
+    )
+    return f"git+{url}?rev={rev}#{rev}"
+
+
+def registry_check(lock, report, *, ibapi_source=None):
     packages = tomllib.loads(lock.read_text(encoding="utf-8"))["package"]
     require(
         len(packages) == report["lockfile"]["dependency-count"]
@@ -52,7 +67,15 @@ def registry_check(lock, report):
         "incomplete Rust lock coverage",
     )
     registry = set()
+    sdk = []
     for package in packages:
+        if ibapi_source is not None and package["name"] == "ibapi":
+            require(
+                package["version"] == "3.2.0" and package.get("source") == ibapi_source,
+                "Finance ibapi does not match the reviewed Git pin",
+            )
+            sdk.append({"name": "ibapi", "version": "3.2.0", "source": ibapi_source})
+            continue
         if "source" not in package:
             continue
         require(
@@ -61,6 +84,8 @@ def registry_check(lock, report):
             "new source requires separate audit coverage",
         )
         registry.add((package["name"], package["version"]))
+    if ibapi_source is not None:
+        require(len(sdk) == 1, "expected exactly one Finance ibapi package")
     yanked = [
         (row["package"]["name"], row["package"]["version"])
         for row in report["warnings"].get("yanked", [])
@@ -71,6 +96,7 @@ def registry_check(lock, report):
     )
     return {
         "registry_packages": len(registry),
+        **({"git_packages": sdk} if sdk else {}),
         "yanked": [
             {"name": name, "version": version} for name, version in sorted(yanked)
         ],
@@ -172,7 +198,11 @@ def main():
         finance_warnings={k: len(rows) for k, rows in finance["warnings"].items()},
         registry={
             "nautilus": registry_check(SOURCE / "Cargo.lock", nt),
-            "finance": registry_check(ROOT / "Cargo.lock", finance),
+            "finance": registry_check(
+                ROOT / "Cargo.lock",
+                finance,
+                ibapi_source=finance_ibapi_source(ROOT / "Cargo.toml"),
+            ),
         },
         locks={
             str(p.relative_to(ROOT)): sha256(p)
@@ -208,6 +238,11 @@ def main():
             f"- {project} 锁有 {check['registry_packages']} 个 crates.io 包版本，"
             f"撤回 {len(check['yanked'])} 个。"
         )
+        for package in check.get("git_packages", []):
+            lines.append(
+                f"  - Git 源码 `{package['name']} {package['version']}` 锁定为 "
+                f"`{package['source']}`，单独核对来源与提交，不计入 crates.io 撤回统计。"
+            )
         for row in check["yanked"]:
             lines.append(f"  - {row['name']} {row['version']}")
     lines.append(f"- Finance Rust 警告为 {summary['finance_warnings']}。")

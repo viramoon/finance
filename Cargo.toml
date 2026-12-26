@@ -5,8 +5,7 @@ members = [
     "crates/finance-collector",
     "crates/finance-market-protocol",
 ]
-exclude = ["third_party/ibapi"]
 resolver = "2"
 
-[patch.crates-io]
-ibapi = { path = "third_party/ibapi" }
+[workspace.dependencies]
+ibapi = { version = "=3.2.0", git = "https://github.com/viramoon/rust-ibapi.git", rev = "8b2c8b45269cbd52ea2ab9eec7b551e0f85f8d59" }
