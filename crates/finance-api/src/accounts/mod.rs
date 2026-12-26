@@ -1,5 +1,6 @@
 //! Opt-in projection of the local account worker. No broker SDK, order route,
 //! credential parsing or account selection by raw venue identity in this server.
+pub(crate) mod subaccounts;
 mod types;
 mod validate;
 
@@ -379,6 +380,7 @@ pub(crate) fn routes(enabled: bool) -> Router<AppState> {
     Router::new()
         .route("/api/v1/accounts", get(overview))
         .route("/api/v1/accounts/activity", get(activity))
+        .merge(subaccounts::routes())
         .layer(Extension(Enabled(enabled)))
 }
 

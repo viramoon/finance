@@ -29,10 +29,11 @@ def _read(path):
     return db
 
 
-def load(root, account):
+def load(root, account, *, mode="paper"):
+    ensure(mode in ("paper", "live"), "invalid_execution_mode")
     folder = root / "finance-state/decisions"
     name = sha256(account.encode()).hexdigest()[:24]
-    ledger = folder / f"paper-{name}.sqlite3"
+    ledger = folder / f"{mode}-{name}.sqlite3"
     result = {}
     with (
         closing(_read(ledger)) as db,
@@ -75,7 +76,8 @@ def load(root, account):
     return result
 
 
-def reconcile(fills, orders, positions, warnings):
+def reconcile(fills, orders, positions, warnings, *, prefix="paper"):
+    ensure(prefix in ("paper", "live"), "invalid_execution_mode")
     linked = defaultdict(list)
     matched = {}
     for fill in fills:
@@ -125,13 +127,13 @@ def reconcile(fills, orders, positions, warnings):
         if valid:
             matched[key] = order
         if not complete:
-            warnings.add("paper_pending")
+            warnings.add(f"{prefix}_pending")
             verdict = "pending"
         elif not valid:
-            warnings.add("paper_fill_mismatch")
+            warnings.add(f"{prefix}_fill_mismatch")
             verdict = "mismatch"
         elif any(f.cost is None for f in records):
-            warnings.add("paper_fee_missing")
+            warnings.add(f"{prefix}_fee_missing")
             verdict = "fee_missing"
         else:
             good += 1
@@ -184,9 +186,9 @@ def reconcile(fills, orders, positions, warnings):
     held = {int(p.instrument.symbol.rsplit(":", 1)[1]): p.quantity for p in positions}
     different = sum(v != held.get(cid, ZERO) for cid, v in expected.items())
     if different:
-        warnings.add("paper_holdings")
+        warnings.add(f"{prefix}_holdings")
     if not orders:
-        warnings.add("paper_no_orders")
+        warnings.add(f"{prefix}_no_orders")
     return (
         amended,
         rows,
