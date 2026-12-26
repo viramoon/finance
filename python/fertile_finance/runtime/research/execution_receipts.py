@@ -545,7 +545,29 @@ def session_records(local, db, kind, since, until):
             ):
                 if m[key] is not None:
                     row[field] = check_digest(m[key].removeprefix("sha256:"))
-            if row["environment"] and item["allocated_tier"] != "CPU":
+            purpose = m.get("purpose", "legacy")
+            engine = m.get("engine")
+            if purpose not in ("legacy", "validation", "column_sum") or engine not in (
+                None,
+                "remote_cpu",
+                "remote_gpu",
+            ):
+                raise ValueError("unknown compute evidence")
+            row["compute_type"] = purpose
+            row["engine"] = engine
+            row["simulated"] = m.get("simulated", False)
+            row["program_sha256"] = (
+                check_digest(m["program"]) if m.get("program") else None
+            )
+            row["computation_verified"] = bool(
+                purpose == "column_sum"
+                and not row["simulated"]
+                and engine
+                and row["output_sha256"]
+                and row["program_sha256"]
+                and status == "succeeded"
+            )
+            if row["computation_verified"] and engine == "remote_gpu":
                 row["gpu_type"] = item["allocated_tier"]
             for stage in STAGES:
                 row["stages_ms"][stage] = number(m["stages"].get(stage))
@@ -586,9 +608,18 @@ def shard_record(path: Path, kind):
     )
     row.update(
         node_id=digest(rec.claimant_id.encode()),
-        compute_type="matrix_shard",
+        compute_type=rec.purpose,
+        engine=rec.computation.engine if rec.computation else None,
+        simulated=vram.get("simulated", False),
+        computation_verified=bool(rec.computation and not vram.get("simulated", False)),
+        program_sha256=rec.computation.program if rec.computation else None,
+        input_sha256=rec.computation.input_sha256 if rec.computation else None,
         output_sha256=check_digest(rec.output_digest.removeprefix("sha256:")),
-        gpu_type=tier if tier != "CPU" else None,
+        gpu_type=tier
+        if rec.computation
+        and rec.computation.engine == "remote_gpu"
+        and not vram.get("simulated")
+        else None,
         finished_at=utc(end),
         downloaded_bytes=number(rec.bytes_pulled),
         resumed_from_step=number(rec.resumed_from_step),

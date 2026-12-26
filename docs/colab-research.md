@@ -234,7 +234,7 @@ job run --grant "$CONTROL_GRANT" --validation-only --allow-colab --colab-account
 3. **`colab new` 前的短租约仲裁与多会话 SQLite WAL 配额账本（`colab_sessions.sqlite`）**：
    - 计划按 `1..max_parallel_shards` 确定性切分为并行矩阵/试验分片。**在执行 `colab new` 产生 GPU 计费前**，先在 `research-out` 执行读-写-读回校验短租约仲裁：若在线 24h 研究节点已持有有效短租约则跳过 `colab new` 并监控租约到期；仅当 24h 节点离线超时未提交分片回执时才无缝接管。
    - 以 WAL 模式的 `colab_sessions.sqlite` 替代单会话 `active.json`，原子追踪 `session_name`、`endpoint`、`account_digest`、`plan_digest`、`shard_id`、`allocated_tier`、`estimated_vram_mb`、`reserved_cu` / `actual_cu`、`lease_expires_at`、`pre_existing_endpoints` 与生命周期状态，严格受 `max_concurrent_sessions` 和计算单元（CU）预算上限约束。
-   - 联动 `vram_scheduler.py` 按成本递增尝试候选 GPU 档位（`T4`、`L4`、`A100`、`H100`）：遇缺货顺延下一候选档位，遇运行期 CUDA OOM 在 `finally` 释放旧会话后自动对半缩减 `block_shape` / `batch_size`，仅当 `compute == "prefer_gpu"` 且 `cpu_fallback == True` 时受控回退 CPU；中途被抢占时仅在新建会话上从 `checkpoints/<plan_digest>/<shard_id>/` 已持久化的检查点续跑剩余未提交步数。
+   - 联动 `vram_scheduler.py` 按成本递增尝试候选 GPU 档位（`T4`、`L4`、`A100`、`H100`）：遇缺货顺延下一候选档位，遇运行期 CUDA OOM 在 `finally` 释放旧会话后自动对半缩减 `block_shape` / `batch_size`，仅当 `compute == "prefer_gpu"` 且 `cpu_fallback == True` 时受控回退 CPU；校验步骤可在抢占后从独立校验目录续跑。实际列计算按未提交分片重试。
 4. **受限 Drive `dev` 分区直拉与 Holdout 零上传保证**：
    - **严禁**调用 `google.colab.drive.mount`、严禁挂载 `/content/drive`、严禁注入 `history-drive` 主 `rclone crypt` 密钥、严禁上传或拉取任何 `holdout` 分区（`Machine` / `Colab` 在 `forbid_remote_holdout=True` 或 `research.v4` 下同样硬拦截 `holdout.bin` 上传）。
    - 每个临时会话仅获注目录严格锁定到 `dev` 研究快照根目录（`root_folder_id`）、短期有效且只读的 `ScopedDevPullContext`，直接调用 `pull_research_partitions` 按需拉取目标列与时间窗分区并逐文件校验 SHA-256。
@@ -248,3 +248,21 @@ job run --grant "$CONTROL_GRANT" --validation-only --allow-colab --colab-account
 ```bash
 PYTHONPATH=python python3 -B -S -m unittest discover -s tests -p "test_colab_parallel_dispatcher_and_leases.py" -v
 ```
+
+### 区分会话校验、列计算和策略研究（#275）
+
+`ParallelColabDispatcher` 接到未绑定程序的正式请求，返回 `program_required`，先于预算派生、认领和开机。控制端须在审查程序、用途和数据许可后显式配置。原 `daily-ridge-v1` 和自带程序的 Drive 任务包有各自入口，不从分片校验结果生成因子。
+
+| 类型 | 运行和证据 | 可以使用的结论 |
+| --- | --- | --- |
+| `validation_only=True` | `validation/v1` 的独立租约、步骤、回执和报告，只写校验进度，计量独立保留 | 连接和环境校验，研究观测数为零 |
+| 模拟主机探测 | 所有输出另加 `simulation/`。兼容旧调用方的 `verified_complete` 仅表示 `route=validation_only` 校验步骤完成，模拟计算返回 `simulation_complete` | 仅联调，不能复用作正式计算 |
+| `program=ColumnProgram(...)` | `computations/<program-digest>/`，须有绑定分片、尝试和输入的规范化计算产物，完整时返回 `computation_verified` | 仅获批的定点列合计、有效条数和排除条数，不生成策略排名或收益 |
+
+分片报告使用 `dispatch-report.v1`。移除默认合成样本和从分片数值猜测的 IC、收益、换手、误差及模型对象。不会写入 `results/<plan>/research-v4-result.v1.json`。旧回执、历史结果和最新报告要分开审阅，原有 v1 文件不能据此追认为真实研究。对旧版本保存原文件和分区依赖，隔离缺乏计算产物的派生物，核对输入并用实算程序另发版本。通过冒烟自检不证明模型已拟合、目标达标或可以晋级。
+
+**最小计算契约**。向受信控制器提供 `ColumnProgram(request.key, bars_ref, "close_px", approved_worker_sha256)`。摘要由独立评审固定到 `runtime/research/shard_worker.py` 的完整字节。程序只允许行情收盘价、独立指定的期权价列或因子值列，禁止来自计划的任意程序文本。输出为精确的百万分之一单位合计和条数，单分片最多 25 万个有效值，超精度或超过整数上界拒绝。只按输入行序取互斥分片，汇总求和与计数，不平均分片均值。空输入、缺列、无有效行、不是有限 Decimal 的值分别拒绝，缺口或空单元格计为排除。此统计不使用报价作为成交依据，也不替代未绑定的矩阵任务程序。
+
+- 本机调用 `shard_compute.bind` 和 `local`，读已核验的受限切片并标记 `local_cpu`。托管路径保留各输入的 dev 授权与校验，只上传选定的定点列到一次性会话。由 CLI 运行冻结程序并下载新文件，不能仅凭退出码或脚本元数据接受。CPU 和执行了 CUDA 整数归约的分片分别报告 `remote_cpu` 与 `remote_gpu`，后者需同步并给出显存测量。分配的机器型号不能证明算子执行位置。
+- 结果必须与完整输入和尝试摘要、运行状态、计数、精确 CPU 参考值一致。错误或空结果、旧尝试、重复冲突、无依据的设备标签都拒绝。重复相同结果只记一次。开机、自举、执行和回收失败仍由 [#267 的执行回执](execution-receipts.md)按尝试记录。计费估值和实际账单分开。
+- 本地自检运行 `PYTHONPATH=python python -B -S -m unittest discover -s tests -p test_shard_computation.py`。隔离子进程取 101 和 203，另以 32 个合成值核对发布、读取、下载、归并与回收。没有真实 Colab 或 GPU 实测。
