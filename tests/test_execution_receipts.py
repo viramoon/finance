@@ -1,6 +1,7 @@
 """Generate isolated worker, Colab and task-journal evidence. No network or accounts."""
 
 from contextlib import closing, redirect_stderr, redirect_stdout
+from dataclasses import asdict, replace
 from io import StringIO
 from pathlib import Path
 import sqlite3
@@ -12,7 +13,7 @@ from unittest.mock import patch
 from fertile_finance.core.research_plan import decode, digest, encode
 from fertile_finance.core.study_request import example
 from fertile_finance.runtime.research import execution_receipts as receipts
-from fertile_finance.runtime.research.exchange import Exchange
+from fertile_finance.runtime.research.exchange import Exchange, put
 from fertile_finance.runtime.research.node import Node, YieldWork
 from fertile_finance.runtime.research.resources import Monitor
 from fertile_finance.runtime.research.storage import Local
@@ -123,6 +124,32 @@ class ExecutionEvidence(unittest.TestCase):
         self.assertIsNone(row["stages_ms"]["queue"])
         self.assertIsNone(row["gpu_type"])
         self.assertIsNone(row["release_confirmed"])
+
+    def test_competing_claim_is_kept_as_a_duplicate(self):
+        shared = self.root / "exchange"
+        source = Exchange.connect(Local(self.root / "source"), None, shared)
+        manifest = source.publish(example(int(time.time()) + 3600))
+        state = Local(self.root / "worker")
+        worker = Exchange.connect(state, None, shared)
+        with closing(Node(worker, Monitor(state, None, None, isolated=True))) as peer:
+            choice = peer.select()
+            assert choice is not None
+            with patch(
+                "fertile_finance.runtime.research.events.secrets.token_hex",
+                return_value="f" * 32,
+            ):
+                ours = peer.claim(*choice)
+            rival = replace(ours, attempt="0" * 32, session="1" * 32)
+            put(
+                source.outputs,
+                f"v2-event-{manifest.request.key}-{rival.key}.json",
+                encode(asdict(rival)),
+            )
+            self.assertEqual(peer.execute(manifest, ours), "yielded")
+        (row,) = receipts.records(state.root / "charges.sqlite", "synthetic")
+        self.assertEqual(row["status"], "duplicate")
+        self.assertEqual(row["reason"], "concurrent")
+        self.assertIsNone(row["stages_ms"]["compute"])
 
     def drive(self, states):
         # The subset read from the frozen controller schema. Never execute a payload.
@@ -245,22 +272,24 @@ class ExecutionEvidence(unittest.TestCase):
             cost_usd="1234.56000000000001",
             colab_cu="0.021",
             uploaded_bytes=30,
+            busy_ms=500,
+            capacity_ms=1000,
             stages_ms={"backfill": 13, "queue": 3, "drive_sync": 7},
         )
-        for i, changes in enumerate(
-            [
-                {},
-                {"cost_usd": 1},
-                {"cost_usd": "3e-4"},
-                {"reason": "private-error"},
-                {"attempt_id": "1" * 64},
-                {"manifest_sha256": "a" * 64},
-                {"stages_ms": {"compute": -1}},
-                {"stages_ms": {"private-title": 1}},
-                {"started_at": receipts.utc(4000)},
-            ]
-        ):
-            target = Local(self.root / f"evidence-{i}")
+        for changes in [
+            {},
+            {"busy_ms": 1001},
+            {"capacity_ms": 0},
+            {"cost_usd": 1},
+            {"cost_usd": "3e-4"},
+            {"reason": "private-error"},
+            {"attempt_id": "1" * 64},
+            {"manifest_sha256": "a" * 64},
+            {"stages_ms": {"compute": -1}},
+            {"stages_ms": {"private-title": 1}},
+            {"started_at": receipts.utc(4000)},
+        ]:
+            target = Local(Path(self.enterContext(TemporaryDirectory())).resolve())
             target.put(row["attempt_id"] + ".json", encode(proof | changes))
             code, out, err = self.run_cli(
                 "--ledger",
@@ -283,6 +312,18 @@ class ExecutionEvidence(unittest.TestCase):
     def test_ledger_requires_private_nonlinked_path_and_kind(self):
         path = self.drive([("CANCELLED", "cancelled")])
         self.assertEqual(self.run_cli("--ledger", str(path))[0], 2)
+        nested = Local(self.root / "nested")
+        self.assertEqual(
+            self.run_cli(
+                "--ledger",
+                str(path),
+                "--kind",
+                "debug",
+                "--measurements",
+                str(nested.root),
+            )[0],
+            2,
+        )
         path.chmod(0o644)
         with self.assertRaises(ValueError):
             list(receipts.records(path, "debug"))
@@ -309,6 +350,15 @@ class ParallelSessions(unittest.TestCase):
         path = fixture.root / "preempt_state" / "colab_sessions.sqlite"
         rows = list(receipts.records(path, "synthetic"))
         self.assertEqual(len(rows), 3)
+        timestamps = [receipts.instant(r["updated_at"]) for r in rows]
+        self.assertEqual(
+            list(
+                receipts.records(
+                    path, "synthetic", min(timestamps), max(timestamps) + 1
+                )
+            ),
+            rows,
+        )
         (interrupted,) = [r for r in rows if r["status"] == "failed"]
         (retry,) = [r for r in rows if r["retry_count"] == 1]
         self.assertEqual(interrupted["reason"], "runtime_preempted")

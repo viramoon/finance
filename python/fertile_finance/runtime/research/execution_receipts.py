@@ -163,6 +163,8 @@ def base(task, manifest, attempt, kind, status, node, reason, updated) -> dict:
         previous_attempt_id=None,
         cpu_ms=None,
         gpu_ms=None,
+        busy_ms=None,
+        capacity_ms=None,
         colab_cu=None,
         cost_usd=None,
         uploaded_bytes=None,
@@ -486,8 +488,8 @@ def session_records(local, db, kind, since, until):
         ] not in ("CPU", *GPU_TIERS):
             raise ValueError("invalid session state")
         updated = number(item["updated_at"]) * 1000
-        if updated >= until or updated < since - 86400000:
-            continue
+        # Dispatch time can predate execution by more than a day on delayed
+        # queues. The committed measurement determines the effective window.
         raw = local.get(f"execution-{attempt}.json", 4096)
         m = decode(raw) if raw is not None else None
         if m is not None:
@@ -621,6 +623,8 @@ def supplement(row, directory: Local):
         elif name in (
             "cpu_ms",
             "gpu_ms",
+            "busy_ms",
+            "capacity_ms",
             "uploaded_bytes",
             "downloaded_bytes",
             "reused_bytes",
@@ -630,6 +634,11 @@ def supplement(row, directory: Local):
             row[name] = utc(instant(value))
         else:
             raise ValueError("unknown measurement")
+    busy, capacity = row["busy_ms"], row["capacity_ms"]
+    if (busy is None) != (capacity is None) or (
+        busy is not None and (not capacity or busy > capacity)
+    ):
+        raise ValueError("invalid utilization evidence")
     timeline = [
         instant(row[k])
         for k in ("submitted_at", "discovered_at", "started_at", "finished_at")
@@ -716,8 +725,12 @@ def main(argv=None):
         directory = (
             Local(args.measurements, create=False) if args.measurements else None
         )
-        if directory and directory.root == (args.ledger or args.shard).parent:
-            raise ValueError("use a separate evidence directory")
+        if directory:
+            origin = (args.ledger or args.shard).parent
+            if directory.root.is_relative_to(origin) or origin.is_relative_to(
+                directory.root
+            ):
+                raise ValueError("use a separate evidence directory")
         rows = (
             demo()
             if args.demo
