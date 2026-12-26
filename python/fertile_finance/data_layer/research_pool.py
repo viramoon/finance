@@ -16,6 +16,7 @@ from ..core.market_protocol import DecimalText
 from .history_partitions import canonical, document
 from .ingest_minutes import _row, future_spec, reference_session
 from .research_bars import Evidence, Need, Sources
+from .research_validity import Partition
 from .task_demands import Blocked
 
 MAX_FILE = 256 * 1024**2
@@ -212,6 +213,15 @@ class Pool:
         if obj is None:
             return None
         return self._verified(need, obj, entry)
+
+    def validity_partition(self, need: Need) -> Partition | None:
+        """Bind cleaning to the currently authorized and rechecked bytes."""
+        current = self.lookup(need)
+        if current is None:
+            return None
+        return Partition(
+            need.source, need.symbol, str(need.day), need.frequency, current["sha256"]
+        )
 
     @staticmethod
     def _verified(need, obj, entry):
