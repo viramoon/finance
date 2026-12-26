@@ -1,0 +1,295 @@
+# 确定性小模型 `safetensors` 训练转因子、带约束多因子组合优化与统一 Research Agent SDK
+
+从 [模块地图](agent-map.md)、[数学工具索引](math-index.md)、[矩阵化研究任务内核](matrix-research-tasks.md)、[`research.v4` 协议](research-v4-protocol.md) 或 [物理隔离 Holdout 的 Drive 研究快照](drive-research-library.md) 进入。数据脱敏与合成样本规则遵循 [数据入仓防护](data-guard.md)，底层对象信封与安全模型契约见 [研究对象与 PIT 数据契约](research-data-contracts.md)。
+
+本文档定义矩阵化研究 Task 3（小模型 `safetensors` 确定性训练、断点恢复与冻结推理转候选因子）、Task 4（精确 `Decimal` 带约束多因子组合与多参数联合优化及隔离留出审计），以及串联七类研究目录与四类 `research.v4` 任务的统一 `ResearchAgentSDK` 与 CLI。所有核心功能均可在纯 Python 3.12 标准库环境（`python3 -B -S`）与安装 `numpy` / `pyarrow` / `torch` 的加速环境中确定性运行，且**全程保持零实盘/委托权限（`trading_authority = "none"`）**。
+
+---
+
+## 模块职责与分层边界
+
+三个模块严格遵守 `scripts/check_python_layers.py` 的单向依赖顺序（`core < data_layer < domain < runtime`）：
+
+| 模块路径 | 所属层 | 契约 / Schema | 核心职责 |
+| --- | --- | --- | --- |
+| [`domain/matrix_deep_learning.py`](../python/fertile_finance/domain/matrix_deep_learning.py) | `domain` (`rank 2`) | `model-artifact.v1` / `matrix-deep-learning-report.v1` | Task 3：`mlp-v1` / `tcn-v1` / `gru-v1` 确定性训练循环、纯标准库二进制 `safetensors` 检查点断点续训、跨窗 `purge`/`embargo` 与 `train_only` 预处理隔离、冻结推理转候选因子面板及 `PointInTimeFactor` |
+| [`domain/matrix_factor_combination.py`](../python/fertile_finance/domain/matrix_factor_combination.py) | `domain` (`rank 2`) | `factor-combination-manifest.v1` / `evaluator-holdout-reveal.v1` | Task 4：精确 `Decimal` 扣费五目标与六硬约束多因子权重/参数联合搜索、完整试验集与基线对比、Holm / CSCV / Deflated Sharpe 多重检验审计、范围免责声明与独立 `sole_evaluator` 追加式留出揭盲账本 |
+| [`runtime/research/agent_sdk.py`](../python/fertile_finance/runtime/research/agent_sdk.py) | `runtime` (`rank 3`) | `research-agent-response.v1` / `research-agent-queue.v1` | 统一 `ResearchAgentSDK` 类与 CLI（9 类零副作用只读探索校验命令 + 受控收件箱/发布/跟踪/四任务执行/临时目录清理确认入目录/跨 Study `ObjectRef` 二次复用） |
+
+---
+
+## 1. Task 3：确定性小模型 `safetensors` 训练、断点恢复与推理转候选因子（`domain/matrix_deep_learning.py`）
+
+### 1.1 封闭声明式小架构与多后端确定性训练
+
+- **封闭架构注册表**：仅允许三类声明式小模型架构（支持短别名与 `model-artifact.v1` 规范名双向归一化），拒绝任何动态模块路径或任意代码对象：
+  - `mlp-v1`（`mlp_tabular_v1`）：多层感知机截面回归头（`1..4` 层隐藏层，$\tanh$ 激活 + 线性标量读出）；
+  - `tcn-v1`（`tcn_sequence_v1`）：严格因果左填充膨胀一维时序卷积（仅读取 $[t - S + 1 \dots t]$，膨胀系数 $2^l$，残差投影 + 末步线性读出）；
+  - `gru-v1`（`gru_sequence_v1`）：门控循环序列网络（因果状态递推 $z_s, r_s, n_s, h_s$ + 末步线性读出）。
+- **双轨真实梯度训练后端**：
+  - `resolve_dl_backend("auto")` 按 `torch_cuda -> torch_cpu -> numpy -> stdlib_neural` 自动选择可用后端；
+  - 在纯标准库 `python3 -B -S` 下，`stdlib_neural` 提供完整前向传播、解析反向传播（Huber Loss + 全局 L2 梯度范数裁剪）与解耦权重衰减 AdamW 更新循环（经有限差分梯度核验误差 $< 10^{-5}$），支持按验证集 Huber Loss 早停（`early_stopping_patience`）。
+
+### 1.2 时点可见性对齐、`purge` / `embargo` 与 `train_only` 预处理
+
+1. **因果可见时点核验**：`DeepLearningPanelInput` 按固定 `feature_refs` 顺序对齐特征面板，逐格核验 `first_available_ts_ns <= timestamps_ns[t] <= as_of_ns`，越界立即抛出 `PitLookaheadError`；任何携带 `"holdout"` 标识或越过 `holdout_boundary_ns` 的输入立即抛出 `HoldoutContaminationError`。
+2. **跨窗标签成熟期防泄漏**：强制 `purge_bars >= horizon_bars + entry_latency_bars` 且 `val_window.start_ns - train_window.end_ns >= (purge_bars + embargo_bars) * bar_duration_ns`，同时剔除标签成熟时刻 `t_mat + embargo` 落入验证窗的尾部训练样本（违规抛出 `LabelLeakageError`）。
+3. **仅训练集拟合归一化器**：中位数/零值填补、`zscore`（`ts_standardize_train`）与 `clip_range` 统计量（`FittedFeatureStats`）严格仅在训练窗口样本上拟合（`fit_scope == "train_only"`），验证窗口与全样本推理统一复用冻结训练集统计量。
+
+### 1.3 纯二进制 `safetensors` 检查点、抢占续训逐位一致与反序列化安全
+
+- **零 `pickle` 纯标准库 `safetensors` 读写器**：
+  - `serialize_safetensors` 与 `deserialize_safetensors` 严格编码 8 字节小端无符号头部长度（`<Q`）+ 8 字节对齐的 UTF-8 JSON 张量表 `{dtype, shape, data_offsets}` + 原始小端 IEEE-754（`F64`/`F32`）与整型（`I64`/`I32`）字节流；
+  - 读取前首先调用 `verify_safe_weights_bytes` 扫描二进制魔数，**无条件拒绝 Python Pickle 协议头（`0x80 0x02..0x05`）、ASCII Pickle 流、ZIP/PyTorch 归档头（`PK\x03\x04`）、`.pkl`/`.pt`/`.ckpt` 路径及可调用代码标记**（抛出 `UnsafeModelFormatError`）。
+- **抢占断点续训逐位一致**：每个检查点同时保存当前模型张量、历史最优验证权重、AdamW 一二阶动量 `optm_*`/`optv_*`、步数计数器与损失历史，配合按 `(seed, epoch)` 纯函数派生的批次排列，中途抢占（`stop_after_epoch`）后从最近 `.safetensors` 检查点恢复续训，最终产出的 `weights_sha256`、`epoch_history` 与候选因子 `ObjectRef.digest` 与不中断运行**100% 逐字节一致**。
+- **冻结推理转候选因子与 CPU 抽检**：训练完成后恢复最优验证轮权重，以固定种子抽取推理网格在纯标准库参考前向器上逐格核验 `max_abs_error <= spotcheck_abs_tol`，产出 `kind="factor_panel"`、`review_state="candidate"`、`trading_enabled=False` 的候选因子信封、`PointInTimeFactor`、`ModelArtifact`（`model-artifact.v1`）及英文短 Markdown 模型卡。
+
+---
+
+## 2. Task 4：带约束多因子组合优化与隔离 Evaluator 留出审计（`domain/matrix_factor_combination.py`）
+
+### 2.1 联合搜索空间、精确 `Decimal` 扣费五目标与六硬约束
+
+- **确定性搜索与单纯形/盒式投影**：直接复用 `domain/research_search.py` 的可重放轮次冻结器 `freeze_round`（`grid`、`random`、`sobol`、Kriging-believer `bayes`）以及精确 `Decimal` 盒式和超平面二分投影坐标优化器（`project_weights_to_box_sum` + `coordinate_descent`），在有序 `factor_refs` 与策略参数（`rebalance_horizon`、`turnover_penalty`、`shrinkage`、`threshold`）上联合搜索。
+- **精确 `Decimal` 扣费组合评估**：全程在 34 位 `RESEARCH_CONTEXT` `Decimal` 下计算仓位价格漂移、调仓阻尼、换手率、佣金+滑点+融券成本与净值回撤（传入任何 `float` 立即抛出 `PrecisionViolationError`），支持五类目标：
+  - `net_sharpe`（扣费年化夏普比，最大化）
+  - `net_return`（扣费累计净收益，最大化）
+  - `min_risk`（扣费年化波动率，最小化）
+  - `calmar_drawdown`（扣费 Calmar 收益回撤比，最大化）
+  - `min_turnover`（平均每期换手率，最小化）
+- **六项逐试验硬约束核验**：对每个候选试验逐项核验 `long_only`、`sum_weights`、`min_weight`、`max_weight`、`max_turnover` 以及基于 `factor-corr-matrix.v1` 最小相交分块读取的活跃因子对相关性上限 `max_pairwise_corr`，在 `CombinationTrialResult` 中完整记录 `constraints_satisfied` 与 `constraint_violations` 明细。
+
+### 2.2 完整试验集、多重检验统计审计、范围声明与隔离留出揭盲
+
+1. **完整试验集与双基线**：`FactorCombinationSearchManifest`（`factor-combination-manifest.v1`）完整保留全部评估过的合规与违约 `trials`（绝不只留单一胜出者），并同步按同一精确 `Decimal` 引擎输出等权组合 `equal_weight` 与最优单因子 `best_single_factor` 基线及 `selection_rationale`。
+2. **多重检验统计审计（`multiple_testing_audit`）**：调用 `domain/research_search_statistics.py` 计算分块自助法超额收益检验与 `holm` 步进校正 p 值、偶数等长验证折 `cscv` 过拟合概率 `pbo`，以及跨试验夏普离散度下的 `deflated_sharpe` 门槛审计数。
+3. **显式最优范围免责声明（`optimality_scope`）**：将任何“已选组合”严格限定于已声明的候选因子集、搜索方法、成本模型、约束边界与 `dev` 分区试验预算内，明确声明不代表全局最优且不赋予任何实盘交易放行权限。
+4. **物理与角色隔离的留出期揭盲（`evaluate_frozen_selection_on_holdout`）**：普通 worker、托管 Colab 与 `study-policy-grant.v1`（`sole_evaluator=False`）调用立即触发 `HoldoutAccessDeniedError`；仅持有 `role="sole_evaluator"`、`sole_evaluator=True`、`purpose="holdout"` 专属授权的独立评估器可在冻结已选权重与参数（零重拟合）的前提下对 `holdout` 分区求值，并向 `0o600` 追加式哈希链账本写入不可篡改的 `evaluator-holdout-reveal.v1` 揭盲序号与前置哈希。
+
+---
+
+## 3. 统一面向 Agent 的 Python SDK 与从零到一 CLI 工作流（`runtime/research/agent_sdk.py`）
+
+`ResearchAgentSDK` 与 `python3 -m fertile_finance.runtime.research.agent_sdk` 屏蔽底层 Drive 文件夹 ID 与物理分区路径，所有命令统一返回无浮点、有界、游标分页的英文结构化 JSON（`research-agent-response.v1`），所有只读命令在返回前通过工作区状态 SHA-256 指纹断言**零任务/队列/目录副作用**。
+
+### 3.1 最短可复制 CLI 命令速查（从零探索到跨 Study 复用）
+
+```bash
+# 1. 查询七大逻辑类别目录（支持 --category / --kind / --instrument / --cursor 分页）
+PYTHONPATH=python python3 -B -S -m fertile_finance.runtime.research.agent_sdk \
+  --workspace /tmp/research_ws --role read_only catalog --limit 10
+
+# 2. 查看数据集覆盖时间窗、PIT 水位、Colab/跨设备许可与缺口计数
+PYTHONPATH=python python3 -B -S -m fertile_finance.runtime.research.agent_sdk \
+  --workspace /tmp/research_ws --role read_only coverage --category bars
+
+# 3. 将 (kind, id, version) 解析并固定为不可变 ObjectRef（严禁 latest）
+PYTHONPATH=python python3 -B -S -m fertile_finance.runtime.research.agent_sdk \
+  --workspace /tmp/research_ws --role read_only resolve \
+  --kind dataset_bars --id synthetic/equities_1d --version 1.0.0
+
+# 4. 在 dev 分区按列、标的与 first_available_ts_ns <= as_of_ns 有界采样（拒绝 holdout）
+PYTHONPATH=python python3 -B -S -m fertile_finance.runtime.research.agent_sdk \
+  --workspace /tmp/research_ws --role read_only sample \
+  --kind dataset_bars --id synthetic/equities_1d --version 1.0.0 \
+  --as-of-ns 1706054400000000000 --columns instrument_id,exchange_ts_ns,close_px \
+  --symbols AAPL --limit 5
+
+# 5. 查看 Colab 配额、成本递增候选 GPU 档位（T4/L4/A100/H100）与 24h 研究节点能力
+PYTHONPATH=python python3 -B -S -m fertile_finance.runtime.research.agent_sdk \
+  --workspace /tmp/research_ws --role read_only capacity
+
+# 6. 生成合规 research.v4 计划模板、估算峰值 VRAM / CU 成本并执行契约与许可校验
+PYTHONPATH=python python3 -B -S -m fertile_finance.runtime.research.agent_sdk \
+  --workspace /tmp/research_ws --role read_only template \
+  --task-type deep_learning_factor --research-id study-1-dl --request-id req-s1-dl
+
+PYTHONPATH=python python3 -B -S -m fertile_finance.runtime.research.agent_sdk \
+  --workspace /tmp/research_ws --role read_only estimate --plan-file /tmp/plan_s1.json
+
+PYTHONPATH=python python3 -B -S -m fertile_finance.runtime.research.agent_sdk \
+  --workspace /tmp/research_ws --role read_only validate --plan-file /tmp/plan_s1.json
+
+# 7. Drive-only Agent 投递版本化草稿至收件箱；可信接收端校验发布并执行、查看结果与血缘
+PYTHONPATH=python python3 -B -S -m fertile_finance.runtime.research.agent_sdk \
+  --workspace /tmp/research_ws --role drive_inbox_only submit \
+  --plan-file /tmp/plan_s1.json --mode draft
+
+PYTHONPATH=python python3 -B -S -m fertile_finance.runtime.research.agent_sdk \
+  --workspace /tmp/research_ws --role controller submit \
+  --draft-id req-s1-dl --mode publish
+
+PYTHONPATH=python python3 -B -S -m fertile_finance.runtime.research.agent_sdk \
+  --workspace /tmp/research_ws --role controller execute --plan req-s1-dl
+
+PYTHONPATH=python python3 -B -S -m fertile_finance.runtime.research.agent_sdk \
+  --workspace /tmp/research_ws --role read_only results --plan req-s1-dl --limit 20
+
+PYTHONPATH=python python3 -B -S -m fertile_finance.runtime.research.agent_sdk \
+  --workspace /tmp/research_ws --role read_only factors --kind model_artifact
+
+# 8. Study 2 直接复用 Study 1 已核验产出的因子、相关性矩阵与模型 ObjectRef 构造组合优化计划
+PYTHONPATH=python python3 -B -S -m fertile_finance.runtime.research.agent_sdk \
+  --workspace /tmp/research_ws --role read_only reuse \
+  --upstream study-1-pipeline --next-task factor_combination_search \
+  --research-id study-2-combo --request-id req-s2-combo \
+  --output-file /tmp/plan_s2_combo.json
+```
+
+### 3.2 统一英文结构化 JSON 响应示例
+
+#### `resolve` 精确返回示例
+
+```json
+{
+  "command": "resolve",
+  "data": {
+    "as_of_ns": "1706054400000000000",
+    "canonical_uri": "fertile://dataset_bars/synthetic/equities_1d@1.0.0#sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "category": "bars",
+    "license": {
+      "cross_device": true,
+      "derive_allowed": true,
+      "display_allowed": true,
+      "expires_at_ns": 4102444800000000000,
+      "hosted_colab": true,
+      "license_id": "synthetic-research-v1",
+      "revoked": false,
+      "revoked_reason": null
+    },
+    "quality_status": "verified",
+    "ref": {
+      "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "id": "synthetic/equities_1d",
+      "kind": "dataset_bars",
+      "version": "1.0.0"
+    },
+    "review_state": "approved"
+  },
+  "gaps": [],
+  "next_actions": [
+    "Pass fertile://dataset_bars/synthetic/equities_1d@1.0.0#sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef into sample(), lineage(), or a research.v4 plan."
+  ],
+  "ok": true,
+  "pagination": {
+    "cursor": null,
+    "limit": 1,
+    "next_cursor": null,
+    "returned": 1,
+    "total": 1
+  },
+  "read_only": true,
+  "schema": "research-agent-response.v1",
+  "status": "ok",
+  "trading_authority": "none"
+}
+```
+
+#### `sample` 拒绝 `holdout` 分区采样返回示例
+
+```json
+{
+  "command": "sample",
+  "data": {
+    "error": "Agent sample() strictly forbids Holdout partitions and evaluator_holdout venue"
+  },
+  "gaps": [],
+  "next_actions": [
+    "Ensure visibility_partition='dev' and window bounds <= as_of_ns."
+  ],
+  "ok": false,
+  "pagination": {
+    "cursor": null,
+    "limit": 1,
+    "next_cursor": null,
+    "returned": 0,
+    "total": 0
+  },
+  "read_only": true,
+  "schema": "research-agent-response.v1",
+  "status": "holdout_forbidden",
+  "trading_authority": "none"
+}
+```
+
+#### `reuse` 跨 Study 绑定上游 `ObjectRef` 生成 `factor_combination_search` 计划返回示例
+
+```json
+{
+  "command": "reuse",
+  "data": {
+    "digest": "8f4c2e19a0b341c7d8e51203f9a64b77c2019d8e7f6a5b4c3d2e1f0a9b8c7d6e",
+    "next_task_type": "factor_combination_search",
+    "reused_corr_matrix_refs": [
+      {
+        "digest": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+        "id": "corr/study-1-pipeline",
+        "kind": "factor_corr_matrix",
+        "version": 2
+      }
+    ],
+    "reused_factor_refs": [
+      {
+        "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        "id": "panels/study-1-pipeline/cs_rank_pct_change_3b",
+        "kind": "factor_panel",
+        "version": 1
+      },
+      {
+        "digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+        "id": "panels/study-1-pipeline/winsorized_ema_spread_3b",
+        "kind": "factor_panel",
+        "version": 1
+      },
+      {
+        "digest": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+        "id": "factors/study-1-pipeline/tcn_sequence_v1_pred",
+        "kind": "factor_panel",
+        "version": 1
+      }
+    ],
+    "reused_model_refs": [
+      {
+        "digest": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+        "id": "models/study-1-pipeline/tcn_sequence_v1",
+        "kind": "model_artifact",
+        "version": 1
+      }
+    ],
+    "upstream_digests": [
+      "9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b"
+    ]
+  },
+  "gaps": [],
+  "next_actions": [
+    "Call validate(plan) and submit(plan, mode='publish') to execute the follow-up study."
+  ],
+  "ok": true,
+  "pagination": {
+    "cursor": null,
+    "limit": 1,
+    "next_cursor": null,
+    "returned": 1,
+    "total": 1
+  },
+  "read_only": true,
+  "schema": "research-agent-response.v1",
+  "status": "ok",
+  "trading_authority": "none"
+}
+```
+
+---
+
+## 4. 本地离线验证命令
+
+单测与端到端四任务跨 Study 二次复用测试位于 [`tests/test_dl_combo_and_agent_sdk.py`](../tests/test_dl_combo_and_agent_sdk.py)，在无第三方依赖的纯标准库环境（`python3 -B -S`）与安装 `numpy` / `pyarrow` 的环境中均可直接执行：
+
+```bash
+PYTHONPATH=python python3 -B -S -m unittest discover -s tests -p "test_dl_combo_and_agent_sdk.py" -v
+python3 -B scripts/check_python_layers.py
+ruff check --no-cache
+python3 -B scripts/check_python_static.py format
+python3 -B scripts/data_guard.py staged
+git diff --check
+```
