@@ -745,3 +745,24 @@ async fn strategy_preview_refuses_an_input_catalog_below_a_linked_parent() {
     assert_eq!(status, 500);
     assert_eq!(body["error"]["code"], "strategy_input_error");
 }
+
+#[tokio::test]
+async fn configured_replay_revocation_prevents_another_queue_binding() {
+    use sha2::{Digest, Sha256};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let replay = publish(root, BARS_REF, UNIVERSE_REF, 1);
+    let digest = format!("{:x}", Sha256::digest(fs::read(replay).unwrap()));
+    let revoked = root.join("finance-state/backtests/revoked");
+    fs::create_dir_all(&revoked).unwrap();
+    fs::write(revoked.join(digest), b"").unwrap();
+    let result = request(root, "POST", BACKTESTS, "denied", inline(ENTRY_EXIT)).await;
+    assert_eq!(result.0, 422);
+    assert_eq!(result.1["error"]["code"], "license_denied");
+    assert_eq!(
+        queue(root)
+            .query_row("SELECT count(*) FROM jobs", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}

@@ -27,7 +27,7 @@ curl 'http://127.0.0.1:8081/api/v1/backtests?limit=20'
 
 API 首先读取已提交的幂等键。已有作业的请求、绑定版本和 ID 保持不变，重试可直接核对，无须取得 SQLite 写锁或再次固定回放文件。若没有找到记录，API 在取得写锁后再次查询同一个键，避免并发提交重复入队。容量检查、版本绑定、回放快照与新作业在同一事务内提交。数据库被独占时，读操作仍可能等待。
 
-查询可加 `visibility=legacy`，仅分页读取公开的 `DemoStrategy` 和 `SmaCrossover` 作业。API 首次打开队列或 worker 启动时，现有建表脚本自动从旧记录的 `request.strategy` 建立 `jobs_legacy_id` 部分索引。后续查询在索引上按 ID 范围读取至多 `limit + 1` 条。升级保留作业表和请求格式，旧版 API 与 worker 可继续读写同一队列。[查询参数](api.md#回测列表分页)
+查询可加 `visibility=legacy`，仅分页读取公开的 `DemoStrategy` 和 `SmaCrossover` 作业。API 首次打开队列或 worker 启动时，现有建表脚本自动从旧记录的 `request.strategy` 建立 `jobs_legacy_id` 部分索引。后续查询在索引上按 ID 范围读取至多 `limit + 1` 条。升级保留作业表和公开请求格式。单标的新增内部绑定字段，旧版 API 与 worker 不可与新版混跑。[查询参数](api.md#回测列表分页)
 
 ## 配置策略作业
 
@@ -91,6 +91,10 @@ API 首先读取已提交的幂等键。已有作业的请求、绑定版本和 
 成交量裁剪后，执行器按实际可成交的卖出量重新核算买入资金。若买入仍有成交量余量，但子账现金已不足，最终归因记为 `sleeve_cash`。复盘同时保留买入下一股的现金缺口 `cash_shortfall` 和当日成交量上限 `available_volume`。只有成交量限制成交时才记为 `insufficient_volume`。
 
 ### 快照固定与恢复
+
+`SmaCrossover` 的内部队列记录另存 `catalog_binding`，包含请求首尾、预热会话数、冻结时刻、公开可见性与完整本地发布清单。客户端不能提交这个字段。幂等请求只返回原 ID，不重新固定数据。执行恢复时，每次尝试都从已固定的授权快照读取，核对输入清单和分区字节。缺绑定的旧任务以 `invalid_source` 结束，已保存结果继续按原血缘展示。准备与回退见[单标的历史回测](historical-backtest.md#准备数据)。
+
+配置作业对 `bars_ref` 与 `universe_ref` 要求不可变引用。在 `finance-state/backtests/revoked/<snapshot_sha256>` 创建撤权标志后，该摘要对应的配置快照在入队和执行前均被拒绝，错误为 `license_denied`。撤权后同时取消已开跑的相关作业，备份和恢复须保留标志。回测引擎子进程仅继承运行路径、区域设置、数据根和指标程序等必要配置，不继承券商、行情或模型密钥。
 
 入队事务按 SHA-256 固定快照原始字节，并按哈希复用同一份数据。`jobs.sqlite3` 中新增的 `strategy_backtest_versions` 保存版本绑定和编译输入元数据，`strategy_backtest_snapshots` 保存经过固定的快照字节。worker 只从队列关联读取快照，校验哈希后运行；同一作业的恢复尝试使用首次入队的数据。运维备份队列时须包含这些表。修改发布文件后，新提交按当前文件固定快照。
 

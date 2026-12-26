@@ -9,6 +9,7 @@ import re
 
 from ..core.portfolio_contracts import UniverseSnapshot
 from ..data_layer.portfolio_inputs import PortfolioAsset
+from ..data_layer.replay_session import DailyQuote, FrozenSeries, ReplaySession
 from ..data_layer.research_catalog import (
     ResearchError,
     ID,
@@ -20,8 +21,8 @@ from ..data_layer.research_catalog import (
 )
 from .strategy_plan import SHA256, canonical_sha256
 
+from nautilus_trader.model.objects import Quantity, Price
 from nautilus_trader.model.data import Bar
-from nautilus_trader.model.objects import Quantity
 
 from ..core.epoch import unix_nanos
 
@@ -95,7 +96,7 @@ def _membership(rows, instruments, schedule):
 
 
 def _bars(rows, instruments, schedule, first, last, replay_end):
-    bars = defaultdict(list)
+    quotes: defaultdict[str, list[DailyQuote]] = defaultdict(list)
     digest_rows = defaultdict(list)
     seen = set()
     late = 0
@@ -121,13 +122,20 @@ def _bars(rows, instruments, schedule, first, last, replay_end):
             raise ValueError("Closed bar cannot be available before its session close")
         digest_rows[key].append(row)
         if day <= replay_end:
-            if available == when:
-                bars[key].append(Bar(instruments[key], *prices, quantity, when, when))
-            else:
+            quotes[key].append(
+                DailyQuote(
+                    day,
+                    when,
+                    available,
+                    None,
+                    *(v.as_decimal() for v in (*prices, quantity)),
+                )
+            )
+            if available != when:
                 # The v1 replay consumes the exact row available at the decision close.
                 # A late release cannot create a retroactive signal or execution quote.
                 late += 1
-    return bars, digest_rows, late
+    return quotes, digest_rows, late
 
 
 def _decode(raw, digest, plan, start, end):
@@ -154,6 +162,12 @@ def _decode(raw, digest, plan, start, end):
         plan["inputs"]["universe"]["id"] != metadata["universe_ref"]
     ):
         raise ValueError("Replay references differ from the compiled plan")
+    if metadata["price_basis"] != "raw_split_free_reviewed" or any(
+        "yahoo" in ref.casefold()
+        or re.search(r"(?:^|[.@/_-])(current|latest)(?:$|[.@/_-])", ref, re.I)
+        for ref in (metadata["bars_ref"], metadata["universe_ref"])
+    ):
+        raise ValueError("Expected reviewed raw prices and immutable replay references")
     doc = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
     review_bars_allowed = (
         doc.pop("review_bars_allowed", False) if isinstance(doc, dict) else False
@@ -204,13 +218,49 @@ def _decode(raw, digest, plan, start, end):
     snapshots = _membership(doc["membership"], instruments, schedule)
     if not snapshots or snapshots[0].date > first or snapshots[-1].date > last:
         raise ValueError("Membership must cover the replay range")
-    bars, digest_rows, late = _bars(
+    quotes, digest_rows, late = _bars(
         doc["bars"], instruments, schedule, first, last, replay_end
+    )
+    # v1 supplies first availability but no receipt clock. Never synthesize one.
+    parts = {
+        key: canonical_sha256(sorted(digest_rows[key], key=lambda row: row["date"]))
+        for key in instruments
+    }
+    session = ReplaySession(
+        [
+            FrozenSeries(
+                "asset",
+                key,
+                "stock",
+                metadata["bars_ref"],
+                metadata["bars_ref"].rsplit("@", 1)[-1],
+                tuple(sorted(quotes[key], key=lambda row: row.session)),
+                license_id="approved-local-replay",
+                sparse=True,
+                partition_sha256=parts[key],
+            )
+            for key in instruments
+        ],
+        replay_start,
+        replay_end,
+        history_start=first,
     )
     assets = tuple(
         PortfolioAsset(
             cash_equity(key),
-            tuple(sorted(bars[key], key=lambda bar: bar.ts_event)),
+            tuple(
+                Bar(
+                    instruments[key],
+                    *(
+                        Price.from_decimal(v)
+                        for v in (row.open, row.high, row.low, row.close)
+                    ),
+                    Quantity.from_decimal(row.volume),
+                    row.close_ns,
+                    row.close_ns,
+                )
+                for row in session.daily("asset", key).rows
+            ),
             True,
         )
         for key in instruments
@@ -225,15 +275,14 @@ def _decode(raw, digest, plan, start, end):
     data = {
         **metadata,
         "snapshot_sha256": digest,
+        "input_manifest": session.manifest,
         "first_session": str(first),
         "last_session": str(last),
         "partitions": [
             {
                 "instrument_id": key,
                 "rows": len(digest_rows[key]),
-                "sha256": canonical_sha256(
-                    sorted(digest_rows[key], key=lambda row: row["date"])
-                ),
+                "sha256": parts[key],
             }
             for key in instruments
         ],

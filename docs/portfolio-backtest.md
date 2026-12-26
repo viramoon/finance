@@ -11,7 +11,7 @@
 - `FactorValue(date, available_ts, instrument_id, value)` 必须在所标会话的收盘前或同时可得。对当次合格标的按因子值从高到低排序，同值按完整标的 ID 排序，最多取 `top_n` 个等权持有。因子计算和数据的发布日期由调用方提供。
 - `PortfolioConfig` 默认用 `initial_cash=Decimal("100000.00")`、`rebalance_every=1` 和 `weight_drift_threshold=Decimal("0")`。再平衡从第一个交易会话开始，每隔配置的会话数生成信号。每个标的只在当前权重与目标权重的绝对差超过阈值时调整。`Decimal("0.05")` 表示差值须大于 5 个百分点。漂移判断与股数换算使用精确分数，最后向下取整股。横截面等权在计算中为精确的 `1 / 入选标的数`，循环小数仅在 `rebalances[].targets` 审计中以 28 位有效数字的 `Decimal` 向下舍入展示。
 
-组合运行、Yahoo 原生对象转换及 RF 和窗口计算使用独立的 34 位 Decimal 上下文。持仓估值、现金与名义金额要求精确运算，净值超出可精确表示范围会报 `valuation_precision`。收益率和波动等统计计算使用固定的四舍六入五成双规则。调用结束后，调用方的精度、舍入方式和状态标志均保持原值。
+组合运行、原生对象转换及 RF 和窗口计算使用独立的 34 位 Decimal 上下文。持仓估值、现金与名义金额要求精确运算，净值超出可精确表示范围会报 `valuation_precision`。收益率和波动等统计计算使用固定的四舍六入五成双规则。调用结束后，调用方的精度、舍入方式和状态标志均保持原值。
 
 ## 账户与保证金
 
@@ -29,9 +29,11 @@
 
 ## 历史数据与组合输入
 
-研究脚本可用 `HistoricalCatalog(data_root)` 从 `data_root/catalog/historical` 读取当前发布版本。Yahoo 自定义 Parquet 记录与 `dataset.json` 由 `read_yahoo` 读取并解码为 `YahooHistory`。经审核后用 `PortfolioAsset.from_yahoo(history, raw_split_free_reviewed=True)` 转成组合所用的原生 `Equity` 与日线。准入范围为 XNYS 上市、美元计价的股票或 ETF。价格必须能精确表示到分，成交量必须为整股，收盘时间须匹配 XNYS 会话。全空行情保留为组合缺口，零成交量仍记录为零。参考指数及其他上市场所的记录留在历史 catalog。见 [目录与原始字段](../catalog/README.md#公开历史数据)。
+[组合研究入口](../python/README.md#只读回放入口)接收由数据层绑定的 `ReplaySession`。股票和 ETF 使用 `asset` 角色，要求原始美元价格、无拆股审核、XNYS 会话、精确美分与整股。不要变更上市场所或将指数标为股票。历史记录已复权、未来拆股可能影响早期报价、价格口径缺证据时停止准入。现金分红不计入价格收益。`benchmark` 可选择独立的美元指数、股票或 ETF，缺日只影响基准本身。`risk_free` 指向已冻结的日简单收益率或有效年利率，显式零利率无需该角色。
 
-`yahoo_chart_quote` 表示适配器读取的源报价。调用方须核实其在研究区间内确为未复权、无拆股归一化的原始 OHLCV。显式审核仍须覆盖供应商可能将后续拆股反映到早期价格的情况，按区间读取时也适用。传入记录含拆股事件时适配器拒绝转换。调整收盘价和复权因子只供来源分析，组合使用源 OHLCV 计算价格收益，现金分红排除在收益之外。官方 `SmaCrossover` 继续读取其独立的不可变研究快照及专用清单。组合宇宙由调用方提供带可得时间的 `UniverseSnapshot`。
+对于已审核的本机研究目录，由数据准备方调用 `fertile_finance.data_layer.replay_session.catalog_session(root, instruments, start, end, benchmark=benchmark, rates=rates, history_start=warmup_start, visibility="public")`。股票与 ETF 使用各自目录，独立指数和利率传入相应角色的 `FrozenSeries`。首次运行保存 `session.manifest`，恢复时将它作为 `expected` 传回原入口。历史 CSV 的首次收录时间来自实际导入，若模拟时刻早于收录则不能用于 recorded 回放。目录缺口、摘要变化、撤权或身份不符先返回数据准备方，策略不接收目录或补数权限。
+
+`PortfolioAsset.from_session(session, instrument_id, raw_split_free_reviewed=True)` 读取每个官方收盘时刻已闭合且可见的版本，构造 Nautilus 原生 `Equity` 与日线。晚到更正不改写早期信号。`recorded` 还要求本机首次接收时间不晚于模拟时钟。经核准的稀疏快照保留缺口，零量保留为零，次开盘价只进入执行序列。原生内存合成输入通过相同的价格、时点及清单核验。已转换的资产保留原始绑定，直接传给 `run_portfolio_backtest` 时逐项复核原生柱和冻结时钟，拒绝更换价格或混用不同区间。`run_portfolio_backtest` 返回的 `input_manifest` 和 `run_backtest` 的 `metadata.input_manifest` 可供复核。复跑前用原清单作为 `ReplaySession(..., expected=原清单)` 的参数。
 
 `RiskFreeSeries.from_french(batch, available_ts=release_ns_by_date)` 接收 `load_ken_french_rf(...)` 的返回值或 `HistoricalCatalog.read_french(...)` 的因子记录，直接使用已转换为日收益率小数的 `rf`。值缺失的记录会被略过。每个保留的观测日都必须由调用方提供该版本可得的 UTC 纳秒，缺少时间证据时报错。French 的 `session` 和 catalog 的午夜时间戳表示观察日，归档 `available_on` 为空。单独用这些字段无法确定当时可得的 RF。
 

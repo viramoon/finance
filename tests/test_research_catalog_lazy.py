@@ -41,6 +41,10 @@ class ResearchCatalogLazyImportTests(unittest.TestCase):
             check=False,
         )
 
+    def test_retired_source_is_not_exported_without_dependencies(self):
+        names = [name for name in dir(research_catalog) if "yahoo" in name.lower()]
+        self.assertEqual(names, [])
+
     def test_stdlib_import_blocks_heavy_packages_and_resolves_domain_exports(self):
         proc = self._run_stdlib_subprocess(
             """
@@ -201,11 +205,11 @@ class ResearchCatalogLazyImportTests(unittest.TestCase):
                         "FIELDS", "FIXED_PRECISION", "ID", "InstrumentId",
                         "InvalidOperation", "LATEST", "MANIFEST", "ParquetDataCatalog",
                         "Path", "Price", "Quantity", "RAW_ACTIONS", "RAW_BASIS",
-                        "SOURCE", "Symbol", "USD", "YAHOO_LINEAGE",
-                        "YAHOO_SPLIT_ACTIONS", "YAHOO_SPLIT_BASIS", "argparse",
-                        "bar_type", "cash_equity", "csv", "date", "exchange_calendars",
+                        "SOURCE", "Symbol", "USD", "BINDING_SCHEMA",
+                        "LicensePolicy", "valid_source", "argparse",
+                        "bar_type", "cash_equity", "csv", "date",
                         "hashlib", "import_catalog", "io", "iso_date", "json",
-                        "load_interval", "lru_cache", "nyse", "os", "parse_rows",
+                        "load_interval", "nyse", "os", "parse_rows",
                         "pd", "price", "re", "research_root", "sessions", "tempfile",
                     ):
                         setattr(module, export_name, f"stub:{export_name}")

@@ -15,6 +15,7 @@ STRATEGY_JOB_ERRORS = frozenset(
         "strategy_plan_invalid",
         "strategy_snapshot_invalid",
         "strategy_snapshot_missing",
+        "license_denied",
         "strategy_snapshot_range",
         "strategy_runtime_invalid",
         "invalid_date",
@@ -59,6 +60,16 @@ def execute(request: dict, target: Path, *, snapshot=None, queue=None) -> None:
         from ..data_layer.research_catalog import ResearchError, research_root
 
         try:
+            binding = request.get("catalog_binding")
+            if queue is not None and not isinstance(binding, dict):
+                raise ResearchError(
+                    "invalid_source", "Queued job has no immutable catalog binding"
+                )
+            if binding is not None and (
+                not isinstance(binding, dict)
+                or binding.get("warmup_sessions") != request["params"]["slow_period"]
+            ):
+                raise ResearchError("invalid_source", "Wrong catalog warmup binding")
             summary = run_research(research_root(), request)
         except ResearchError as exc:
             print(f"{exc.code}: {exc}", flush=True)

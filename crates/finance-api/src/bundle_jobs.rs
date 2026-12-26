@@ -414,7 +414,13 @@ fn pin_replay(tx: &Connection, root: &Path, inputs: &str) -> Result<String, ApiE
         })?;
     let header = serde_json::from_slice::<ReplayHeader>(&bytes)
         .map_err(|_| input_error("invalid replay header"))?;
-    if header.schema != "fertile.finance/strategy-replay/v1"
+    if [&header.bars_ref, &header.universe_ref].iter().any(|id| {
+        let id = id.to_ascii_lowercase();
+        id.contains("yahoo")
+            || id
+                .split(['@', '.', '/', '-', '_'])
+                .any(|token| matches!(token, "current" | "latest"))
+    }) || header.schema != "fertile.finance/strategy-replay/v1"
         || header.bars_ref != inputs.bars.id
         || header.universe_ref != inputs.universe.id
         || header.calendar != inputs.bars.calendar
@@ -429,6 +435,17 @@ fn pin_replay(tx: &Connection, root: &Path, inputs: &str) -> Result<String, ApiE
         ));
     }
     let digest = format!("{:x}", Sha256::digest(&bytes));
+    let revoked = Path::new("finance-state/backtests/revoked").join(&digest);
+    if read_store::open_file(root, &revoked)
+        .map_err(input_error)?
+        .is_some()
+    {
+        return Err(error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "license_denied",
+            "Local replay permission revoked",
+        ));
+    }
     tx.execute(
         "INSERT INTO strategy_backtest_snapshots(snapshot_sha256,content) VALUES (?1,?2)
          ON CONFLICT(snapshot_sha256) DO NOTHING",
