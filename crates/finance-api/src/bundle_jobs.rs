@@ -127,6 +127,10 @@ pub(super) struct QueuedBundle {
     pub end: DateTime<Utc>,
     pub plan: Value,
     pub snapshot_sha256: String,
+    // The worker validates the stored clock before execution. A legacy or
+    // malformed clock must not hide that job or the rest of the history.
+    #[serde(default)]
+    frozen_ns: Value,
 }
 
 impl QueuedBundle {
@@ -507,12 +511,17 @@ pub(super) fn admit(
     check_capacity(tx)?;
     prepared.bind(tx)?;
     let snapshot_sha256 = pin_replay(tx, root, &prepared.inputs)?;
+    let frozen_ns = Utc::now()
+        .timestamp_nanos_opt()
+        .filter(|&ns| ns > 0)
+        .ok_or_else(|| storage_error("invalid replay clock"))?;
     Ok(QueuedBundle {
         strategy: submission.strategy,
         start: submission.start,
         end: submission.end,
         plan: prepared.plan,
         snapshot_sha256,
+        frozen_ns: frozen_ns.into(),
     })
 }
 

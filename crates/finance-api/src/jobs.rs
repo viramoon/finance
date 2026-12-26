@@ -363,8 +363,14 @@ pub async fn submit(
         }
         let request = match request {
             SubmitRequest::Legacy(req) => {
+                // Older jobs may have used a reference index as an equity.
+                // Apply today's admission rules only after both retry lookups.
+                let daily = req.strategy == "SmaCrossover";
+                if daily && !research::tradable_instrument(&req.instrument) {
+                    return Err(invalid("Choose a catalog XNYS stock or ETF"));
+                }
                 check_capacity(&tx)?;
-                if req.strategy == "SmaCrossover" {
+                if daily {
                     let catalog_binding = research::pin(
                         &research_root,
                         &req.instrument,
@@ -465,6 +471,17 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
         summary.review_schema = (r.get::<_, Option<String>>(7)?.as_deref()
             == Some(REVIEW_SCHEMA_VERSION))
         .then_some(ReviewSchema::V1);
+        // Keep the stored input manifest intact. API clocks are decimal text
+        // because a JSON number cannot round-trip UTC nanoseconds in browsers.
+        if let Some(clock) = summary
+            .run_manifest
+            .as_mut()
+            .and_then(|manifest| manifest.get_mut("data"))
+            .and_then(|data| data.pointer_mut("/input_manifest/frozen_ns"))
+            && let Some(ns) = clock.as_i64()
+        {
+            *clock = serde_json::Value::String(ns.to_string());
+        }
     }
     Ok(Job {
         id: r.get(0)?,

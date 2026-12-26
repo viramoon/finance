@@ -26,7 +26,13 @@ with localcontext(RESEARCH_CONTEXT):
     from nautilus_trader.model.objects import FIXED_PRECISION, Price, Quantity
 
     from .collector_store import NS_PER_DAY, unix_nanos
-    from .replay_session import DailyQuote, FrozenSeries, ReplaySession
+    from .session_calendar import valid_catalog_reference
+    from .replay_session import (
+        DailyQuote,
+        FrozenSeries,
+        MembershipBinding,
+        ReplaySession,
+    )
     from .research_catalog import (
         CENT,
         EPOCH,
@@ -54,6 +60,10 @@ class PortfolioAsset:
         default=None, repr=False, compare=False, kw_only=True
     )
 
+    def __post_init__(self):
+        # Admission and the binding check must inspect the same native sequence.
+        object.__setattr__(self, "bars", tuple(self.bars))
+
     @classmethod
     def from_session(
         cls,
@@ -70,7 +80,7 @@ class PortfolioAsset:
                 "invalid_source", "Require raw price review before trading"
             )
         series = session.daily("asset", instrument_id)
-        if fixture_zero_volume and series.license_id != "synthetic":
+        if fixture_zero_volume and series.data_kind != "fixture":
             raise ResearchError(
                 "invalid_source", "Zero volume fixtures require synthetic inputs"
             )
@@ -90,26 +100,60 @@ class PortfolioAsset:
             )
 
 
-def native_session(inputs, assets, start, end, rate: FrozenSeries | None):
+def native_session(
+    inputs,
+    assets,
+    start,
+    end,
+    rate: FrozenSeries | None,
+    *,
+    history_start=None,
+    bars_ref=None,
+    universe=(),
+    universe_ref=None,
+):
     """Preserve reviewed bindings across native conversion. Pin plain injections once."""
+    if any(
+        ref is not None and not valid_catalog_reference(ref)
+        for ref in (bars_ref, universe_ref)
+    ):
+        raise ResearchError("invalid_source", "Expected immutable catalog references")
+    checked_calendars = set()
     clock = {}
     series = []
+    expected = None
     for asset in assets:
         key = str(asset.instrument.id)
         prior = asset._session
         if prior is not None:
+            if id(prior) not in checked_calendars:
+                prior.check_calendar()
+                checked_calendars.add(id(prior))
             options = dict(
                 visibility=prior.visibility,
                 frozen_ns=prior.frozen_ns,
                 history_start=prior.history_start,
             )
-            if (prior.start, prior.end) != (start, end) or (clock and options != clock):
+            if (
+                (prior.start, prior.end) != (start, end)
+                or (history_start is not None and prior.history_start != history_start)
+                or (clock and options != clock)
+            ):
                 raise ResearchError(
                     "binding_mismatch",
                     "Portfolio assets require the same replay clock and interval",
                 )
             clock = options
-            series.append(prior.binding("asset", key))
+            bound = prior.binding("asset", key)
+            if history_start is not None and bound.data_kind == "strategy_snapshot":
+                # The bundle was approved as a single snapshot, including warmup.
+                if bars_ref is not None and bound.source != bars_ref:
+                    raise ResearchError(
+                        "binding_mismatch", "Strategy plan requires another snapshot"
+                    )
+                if expected is None:
+                    expected = prior.manifest
+            series.append(bound)
             continue
         quotes = tuple(
             DailyQuote(
@@ -131,7 +175,18 @@ def native_session(inputs, assets, start, end, rate: FrozenSeries | None):
         )
     if rate is not None:
         series.append(rate)
-    session = ReplaySession(series, start, end, **clock)
+    if not clock:
+        clock["history_start"] = history_start
+    if history_start is not None:
+        # Direct configured runs also depend on membership throughout warmup.
+        if universe_ref is None:
+            universe_ref = (
+                expected.get("universe_ref")
+                if expected is not None
+                else "native_memory"
+            )
+        clock["membership"] = MembershipBinding.from_snapshots(universe_ref, universe)
+    session = ReplaySession(series, start, end, expected=expected, **clock)
     session.require(inputs.assets, None, rate is not None, start, end)
     if rate is not None and any(
         row.available_ns > session.frozen_ns for row in rate.rows
@@ -143,9 +198,12 @@ def native_session(inputs, assets, start, end, rate: FrozenSeries | None):
         key = str(asset.instrument.id)
         if asset._session is not None:
             approved = PortfolioAsset.from_session(
-                session, key, raw_split_free_reviewed=True
+                session,
+                key,
+                raw_split_free_reviewed=True,
+                include_warmup=history_start is not None,
             )
-            if tuple(asset.bars) != approved.bars:
+            if asset.bars != approved.bars:
                 raise ResearchError(
                     "binding_mismatch", "Native bars differ from their reviewed binding"
                 )

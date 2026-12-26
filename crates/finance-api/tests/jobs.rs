@@ -377,6 +377,44 @@ fn synthetic_catalog(path: &std::path::Path) -> Value {
 }
 
 #[tokio::test]
+async fn historical_index_retry_returns_the_original_job_without_readmitting_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = "/api/v1/backtests";
+    assert_eq!(request(&temp, "GET", path, "", "").await.0, 200);
+    let db = rusqlite::Connection::open(temp.path().join("finance-state/backtests/jobs.sqlite3"))
+        .unwrap();
+    let body = DAILY.replace("IBM.XNYS", "SPX.XNYS");
+    insert_list_fixture(&db, 7, &body);
+
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert_eq!(
+        request(&temp, "POST", path, "synthetic-7", &body).await,
+        (202, json!({"id": 7}))
+    );
+    let changed = body.replace("SPX.XNYS", "VIX.XNYS");
+    let conflict = request(&temp, "POST", path, "synthetic-7", &changed).await;
+    assert_eq!(conflict.0, 409);
+    assert_eq!(conflict.1["error"]["code"], "key_conflict");
+    db.execute_batch("ROLLBACK").unwrap();
+
+    assert_eq!(request(&temp, "POST", path, "fresh", &body).await.0, 422);
+    let page = request(&temp, "GET", path, "", "").await;
+    assert_eq!(page.1["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page.1["items"][0]["status"], "failed");
+}
+
+#[tokio::test]
+async fn reference_indices_cannot_be_submitted_under_an_equity_venue() {
+    let temp = tempfile::tempdir().unwrap();
+    for symbol in finance_ib::market::REFERENCE_INDEX_ROOTS {
+        let body = DAILY.replace("IBM.XNYS", &format!("{symbol}.XNYS"));
+        let (status, data) = request(&temp, "POST", "/api/v1/backtests", "index", &body).await;
+        assert_eq!(status, 422, "{symbol}");
+        assert_eq!(data["error"]["code"], "invalid_request", "{symbol}");
+    }
+}
+
+#[tokio::test]
 async fn retired_source_stale_rights_and_changed_partitions_cannot_enter_new_jobs() {
     let temp = tempfile::tempdir().unwrap();
     let dataset = temp.path().join("research/IBM.XNYS");

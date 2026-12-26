@@ -28,7 +28,7 @@ from .portfolio_backtest import (
     _simulate,
     audit_logical_fills,
 )
-from ..data_layer.portfolio_inputs import prepare_cash_equity_inputs
+from ..data_layer.portfolio_inputs import native_session, prepare_cash_equity_inputs
 from ..data_layer.research_catalog import CENT
 from ..core.research_decimal import EXACT_RESEARCH_CONTEXT, RESEARCH_CONTEXT
 from ..domain.backtest_account import MarginCarryAudit, account_metadata, margin_status
@@ -71,6 +71,7 @@ class ConfigStrategyResult:
     margin_carry: tuple[MarginCarryAudit, ...]
     liquidity_model: str
     review_observations: tuple[dict, ...] = ()
+    input_manifest: dict = field(default_factory=dict, kw_only=True)
 
 
 @dataclass
@@ -1278,12 +1279,25 @@ def run_config_strategy_backtest(
             margin=margin,
             enforce_volume=enforce_volume,
         )
+        universe = tuple(universe)
         if history_start is None:
             history_start = min(
                 start, min((row.date for row in universe), default=start)
             )
+        assets = tuple(assets)
         inputs = prepare_cash_equity_inputs(
             assets, start=history_start, end=end, universe=universe, min_assets=1
+        )
+        session = native_session(
+            inputs,
+            assets,
+            start,
+            end,
+            rate=None,
+            history_start=history_start,
+            bars_ref=spec.get("data", {}).get("bars"),
+            universe=universe,
+            universe_ref=spec.get("universe", {}).get("ref"),
         )
         closes = {day: ts for day, ts in inputs.closes.items() if day >= start}
         if len(closes) < 2:
@@ -1378,4 +1392,5 @@ def run_config_strategy_backtest(
             tuple(row for row in strategy.margin_carry if row.session >= start),
             "bar_volume" if enforce_volume else "unlimited",
             tuple(strategy.review_observations),
+            input_manifest=session.manifest,
         )

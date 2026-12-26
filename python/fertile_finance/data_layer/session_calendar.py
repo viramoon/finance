@@ -7,8 +7,11 @@ import re
 import exchange_calendars
 
 from ..core.epoch import EPOCH, unix_nanos
+from ..core.historical_types import REFERENCE_INDEX_ROOTS
 
-ID = re.compile(r"[A-Z][A-Z0-9-]{0,15}\.XNYS")
+# A venue suffix cannot turn a known reference index into a tradable equity.
+_INDEX_ROOTS = "|".join(map(re.escape, sorted(REFERENCE_INDEX_ROOTS)))
+ID = re.compile(rf"(?!(?:{_INDEX_ROOTS})\.)[A-Z][A-Z0-9-]{{0,15}}\.XNYS")
 LATEST = date(2100, 12, 31)
 
 
@@ -25,6 +28,20 @@ def sessions(start, end):
 
 
 def immutable_lineage(label: str) -> bool:
-    return "yahoo" not in label.casefold() and not re.search(
-        r"(?:^|[ .@/()_-])(current|latest)(?:$|[ .@/()_-])", label, re.I
+    folded = label.casefold()
+    return (
+        "yahoo" not in folded
+        and "yfinance" not in folded
+        and not any(
+            word.lower() in {"current", "latest"}
+            for word in re.split("[^a-zA-Z0-9]+", label)
+        )
+    )
+
+
+def valid_catalog_reference(reference: object) -> bool:
+    return (
+        isinstance(reference, str)
+        and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._@-]{0,255}", reference) is not None
+        and immutable_lineage(reference)
     )

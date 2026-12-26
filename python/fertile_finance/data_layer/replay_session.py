@@ -14,7 +14,7 @@ from ..core.epoch import EPOCH, unix_nanos
 from ..core.object_ref import LicensePolicy, ObjectRef
 from ..core.research_dataset import RESEARCH_DATASET_SCHEMA, visible_ts_ns
 from ..core.research_errors import ResearchError
-from .session_calendar import ID, LATEST, immutable_lineage, sessions
+from .session_calendar import ID, LATEST, immutable_lineage, nyse
 
 RAW = "raw_unadjusted"
 REVIEWED = "cash_dividends_excluded_split_free_reviewed"
@@ -58,6 +58,9 @@ class FrozenSeries:
     sparse: bool = False
     license_policy: LicensePolicy | None = None
     partition_sha256: str | None = None
+    data_kind: str = "fixture"
+    source_sha256: str | None = None
+    manifest_sha256: str | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "rows", tuple(self.rows))
@@ -88,10 +91,11 @@ def _license(item):
 def _identity(item):
     if (
         not isinstance(item.source, str)
-        or not item.source.strip()
-        or len(item.source) > 160
-        or any(c in item.source for c in "\n\r?=&")
+        or item.data_kind not in {"fixture", "historical", "strategy_snapshot"}
+        or len(item.source) > (256 if item.data_kind == "strategy_snapshot" else 160)
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._()@/-]*", item.source)
         or not immutable_lineage(item.source)
+        or (isinstance(item.version, str) and not immutable_lineage(item.version))
         or type(item.sparse) is not bool
         or item.currency != "USD"
     ):
@@ -127,10 +131,9 @@ def _identity(item):
             raise ResearchError(
                 "invalid_source", "Require reviewed raw, split-free observations"
             )
-    if item.partition_sha256 is not None and not re.fullmatch(
-        "[a-f0-9]{64}", item.partition_sha256
-    ):
-        raise ResearchError("invalid_source", "Invalid archive partition digest")
+    for digest in (item.partition_sha256, item.source_sha256, item.manifest_sha256):
+        if digest is not None and not re.fullmatch("[a-f0-9]{64}", digest):
+            raise ResearchError("invalid_source", "Invalid input digest")
 
 
 def _day(row):
@@ -243,6 +246,7 @@ def _binding(item):
         "frequency": "1d",
         "currency": item.currency,
         "source": item.source,
+        "data_kind": item.data_kind,
         "price_basis": item.price_basis,
         "corporate_actions": item.corporate_actions,
         "license": _license(item).to_dict(),
@@ -251,6 +255,10 @@ def _binding(item):
         "observations_sha256": content,
         "rows": len(item.rows),
     }
+    if item.source_sha256 is not None:
+        binding["source_sha256"] = item.source_sha256
+    if item.manifest_sha256 is not None:
+        binding["manifest_sha256"] = item.manifest_sha256
     ref = ObjectRef(
         "dataset_macro" if rate else "dataset_bars",
         f"replay/{item.role}/{item.instrument_id.lower()}/{_digest(item.source)[:16]}/{binding['partition_sha256']}",
@@ -258,6 +266,39 @@ def _binding(item):
         "sha256:" + _digest(binding),
     )
     return {**binding, "ref": ref.to_dict()}
+
+
+def _session_calendar(first, last):
+    schedule = nyse().schedule.loc[str(first) : str(last)]
+    closes = {}
+    clocks = []
+    for label, opening, closing in zip(
+        schedule.index, schedule["open"], schedule["close"], strict=True
+    ):
+        day = label.date()
+        closes[day] = unix_nanos(closing.value)
+        clocks.append((str(day), str(unix_nanos(opening.value)), str(closes[day])))
+    return closes, _digest(clocks)
+
+
+@dataclass(frozen=True)
+class MembershipBinding:
+    """Pin the effective members of a configured snapshot, including warmup."""
+
+    reference: str
+    sha256: str
+
+    @classmethod
+    def from_snapshots(cls, reference, snapshots):
+        return cls(
+            reference,
+            _digest(
+                sorted(
+                    (str(row.date), str(row.available_ts), sorted(row.members))
+                    for row in snapshots
+                )
+            ),
+        )
 
 
 @dataclass(frozen=True, init=False)
@@ -273,6 +314,8 @@ class ReplaySession:
     _rows: MappingProxyType
     _closes: MappingProxyType
     _manifest: str
+    _sessions_sha256: str
+    membership: MembershipBinding | None
 
     def __init__(
         self,
@@ -284,7 +327,9 @@ class ReplaySession:
         frozen_ns=None,
         history_start=None,
         expected=None,
+        membership: MembershipBinding | None = None,
     ):
+        now = time_ns()
         history_start = start if history_start is None else history_start
         if (
             any(type(d) is not date for d in (history_start, start, end))
@@ -295,7 +340,7 @@ class ReplaySession:
             raise ResearchError(
                 "unbound_input", "Select an explicit clock and bind the required inputs"
             )
-        closes = sessions(history_start, end)
+        closes, calendar_digest = _session_calendar(history_start, end)
         if not closes or max(closes) < start:
             raise ResearchError("no_data", "No XNYS sessions in requested interval")
         inputs = {}
@@ -312,8 +357,12 @@ class ReplaySession:
                         "invalid_source", "Duplicate role and instrument"
                     )
                 inputs[key] = item
+            if expected is not None and frozen_ns is None:
+                frozen_ns = unix_nanos(expected.get("frozen_ns"))
             if frozen_ns is None:
-                frozen_ns = max(
+                # Synthetic injections retain a reproducible evidence cutoff.
+                # Future rows can never advance the clock past the start of this call.
+                last_evidence = max(
                     (
                         max(r.available_ns, r.recorded_ns or 0)
                         for item in series
@@ -321,12 +370,16 @@ class ReplaySession:
                     ),
                     default=0,
                 )
-            unix_nanos(frozen_ns)
+                frozen_ns = min(now, last_evidence)
+            if unix_nanos(frozen_ns) > now:
+                raise ResearchError(
+                    "binding_mismatch", "Replay freeze is in the future"
+                )
             manifest = {
                 "schema": "backtest-inputs.v1",
                 "dataset_schema": RESEARCH_DATASET_SCHEMA,
                 "calendar": "XNYS",
-                "sessions_sha256": _digest([(str(k), v) for k, v in closes.items()]),
+                "sessions_sha256": calendar_digest,
                 "start": str(start),
                 "end": str(end),
                 "history_start": str(history_start),
@@ -334,6 +387,9 @@ class ReplaySession:
                 "frozen_ns": frozen_ns,
                 "inputs": [_binding(inputs[key]) for key in sorted(inputs)],
             }
+            if membership is not None:
+                manifest["universe_ref"] = membership.reference
+                manifest["membership_sha256"] = membership.sha256
             encoded = json.dumps(manifest, sort_keys=True, separators=(",", ":"))
             if expected is not None and encoded != json.dumps(
                 expected, sort_keys=True, separators=(",", ":")
@@ -359,6 +415,8 @@ class ReplaySession:
             ("visibility", visibility),
             ("frozen_ns", frozen_ns),
             ("_manifest", encoded),
+            ("_sessions_sha256", calendar_digest),
+            ("membership", membership),
             ("_inputs", MappingProxyType(inputs)),
             ("_rows", MappingProxyType(indexes)),
             ("_closes", MappingProxyType(closes)),
@@ -380,7 +438,15 @@ class ReplaySession:
     def manifest(self):
         return json.loads(self._manifest)
 
+    def check_calendar(self):
+        _, current = _session_calendar(self.history_start, self.end)
+        if current != self._sessions_sha256:
+            raise ResearchError(
+                "binding_mismatch", "Replay calendar changed after binding"
+            )
+
     def require(self, instruments, benchmark, use_rates, start, end):
+        self.check_calendar()
         required = {("asset", instrument) for instrument in instruments}
         if benchmark is not None:
             required.add(("benchmark", benchmark))
@@ -459,6 +525,7 @@ class ReplaySession:
         )
 
     def with_rates(self, series):
+        self.check_calendar()
         if series.role != "risk_free":
             raise ResearchError("invalid_risk_free", "Expected a rate binding")
         return ReplaySession(
@@ -468,14 +535,15 @@ class ReplaySession:
             history_start=self.history_start,
             visibility=self.visibility,
             frozen_ns=self.frozen_ns,
+            membership=self.membership,
         )
 
 
 def _partition(root, instrument_id, start, end, role, binding=None):
     from .research_catalog import load_interval
 
-    metadata, equity, bars, days = load_interval(
-        root, instrument_id, start, end, binding=binding
+    metadata, equity, bars, days, manifest_sha256 = load_interval(
+        root, instrument_id, start, end, binding=binding, with_manifest_sha256=True
     )
     if str(equity.id) != instrument_id:
         raise ResearchError("invalid_instrument", "Unexpected catalog identity")
@@ -505,6 +573,9 @@ def _partition(root, instrument_id, start, end, role, binding=None):
         price_basis=metadata["price_basis"],
         corporate_actions=metadata["corporate_actions"],
         partition_sha256=metadata["partition_sha256"],
+        data_kind=metadata["data_kind"],
+        source_sha256=metadata["source_sha256"],
+        manifest_sha256=manifest_sha256,
     )
     return item, metadata, equity, bars, days
 

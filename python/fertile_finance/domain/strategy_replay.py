@@ -7,14 +7,17 @@ from decimal import localcontext
 import hashlib
 import json
 import re
+from time import time_ns
 
+from ..core.object_ref import LicensePolicy
 from ..core.portfolio_contracts import UniverseSnapshot
 from ..core.research_decimal import EXACT_RESEARCH_CONTEXT
 from ..data_layer.portfolio_inputs import PortfolioAsset
-from ..data_layer.session_calendar import immutable_lineage
+from ..data_layer.session_calendar import valid_catalog_reference
 from ..data_layer.replay_session import (
     DailyQuote,
     FrozenSeries,
+    MembershipBinding,
     ReplaySession,
 )
 from ..data_layer.research_catalog import (
@@ -144,7 +147,7 @@ def _bars(rows, instruments, schedule, first, last, replay_end):
     return quotes, digest_rows, late
 
 
-def _decode(raw, digest, plan, start, end):
+def _decode(raw, digest, plan, start, end, frozen_ns):
     if (
         not isinstance(digest, str)
         or not SHA256.fullmatch(digest)
@@ -168,9 +171,15 @@ def _decode(raw, digest, plan, start, end):
         plan["inputs"]["universe"]["id"] != metadata["universe_ref"]
     ):
         raise ValueError("Replay references differ from the compiled plan")
-    if metadata["price_basis"] != "raw_split_free_reviewed" or any(
-        not immutable_lineage(ref)
-        for ref in (metadata["bars_ref"], metadata["universe_ref"])
+    if (
+        metadata["price_basis"] != "raw_split_free_reviewed"
+        or metadata["calendar"] != "XNYS"
+        or metadata["currency"] != "USD"
+        or metadata["timeframe"] != "1d"
+        or any(
+            not valid_catalog_reference(ref)
+            for ref in (metadata["bars_ref"], metadata["universe_ref"])
+        )
     ):
         raise ValueError("Expected reviewed raw prices and immutable replay references")
     doc = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
@@ -206,6 +215,8 @@ def _decode(raw, digest, plan, start, end):
             "no_data", "Require at least two sessions in the requested interval"
         )
     replay_start, replay_end = requested.index[0].date(), requested.index[-1].date()
+    if _session_time(schedule, replay_end, "close") > frozen_ns:
+        raise ValueError("Requested replay includes an unclosed session at freeze")
     if not first <= replay_start <= replay_end <= last:
         raise ResearchError(
             "strategy_snapshot_range",
@@ -223,6 +234,9 @@ def _decode(raw, digest, plan, start, end):
     snapshots = _membership(doc["membership"], instruments, schedule)
     if not snapshots or snapshots[0].date > first or snapshots[-1].date > last:
         raise ValueError("Membership must cover the replay range")
+    membership = tuple(
+        snapshot for snapshot in snapshots if snapshot.date <= replay_end
+    )
     quotes, digest_rows, late = _bars(
         doc["bars"], instruments, schedule, first, last, replay_end
     )
@@ -231,6 +245,13 @@ def _decode(raw, digest, plan, start, end):
         key: canonical_sha256(sorted(digest_rows[key], key=lambda row: row["date"]))
         for key in instruments
     }
+    policy = LicensePolicy(
+        "approved-local-replay",
+        cross_device=False,
+        hosted_colab=False,
+        display_allowed=review_bars_allowed,
+        derive_allowed=True,
+    )
     session = ReplaySession(
         [
             FrozenSeries(
@@ -238,9 +259,14 @@ def _decode(raw, digest, plan, start, end):
                 key,
                 "stock",
                 metadata["bars_ref"],
-                metadata["bars_ref"].rsplit("@", 1)[-1],
+                # F2 catalog references are opaque. The v1 snapshot bytes and
+                # each partition digest pin the version, not an optional suffix.
+                1,
                 tuple(quotes[key]),
-                license_id="approved-local-replay",
+                data_kind="strategy_snapshot",
+                source_sha256=digest,
+                license_id=policy.license_id,
+                license_policy=policy,
                 sparse=True,
                 partition_sha256=parts[key],
             )
@@ -249,6 +275,10 @@ def _decode(raw, digest, plan, start, end):
         replay_start,
         replay_end,
         history_start=first,
+        frozen_ns=frozen_ns,
+        membership=MembershipBinding.from_snapshots(
+            metadata["universe_ref"], membership
+        ),
     )
     assets = tuple(
         PortfolioAsset.from_session(
@@ -256,13 +286,6 @@ def _decode(raw, digest, plan, start, end):
         )
         for key in instruments
     )
-    history = schedule.loc[str(first) : str(replay_end)]
-    session_clocks = [
-        (label.date().isoformat(), str(opening.value), str(closing.value))
-        for label, opening, closing in zip(
-            history.index, history["open"], history["close"], strict=True
-        )
-    ]
     data = {
         **metadata,
         "snapshot_sha256": digest,
@@ -289,14 +312,14 @@ def _decode(raw, digest, plan, start, end):
             "lot_size": "1",
         },
     }
-    if review_bars_allowed:
+    if policy.display_allowed:
         data["review_bars_allowed"] = True
     calendar_manifest = {
         "id": calendar.name,
         "timezone": str(calendar.tz),
-        "sessions_sha256": canonical_sha256(session_clocks),
-        "first_session": session_clocks[0][0],
-        "last_session": session_clocks[-1][0],
+        "sessions_sha256": data["input_manifest"]["sessions_sha256"],
+        "first_session": str(first),
+        "last_session": str(replay_end),
     }
     availability = {
         "timestamp_unit": "utc_unix_nanoseconds",
@@ -306,7 +329,7 @@ def _decode(raw, digest, plan, start, end):
     }
     return StrategyReplay(
         assets,
-        tuple(snapshot for snapshot in snapshots if snapshot.date <= replay_end),
+        membership,
         first,
         replay_start,
         replay_end,
@@ -316,10 +339,15 @@ def _decode(raw, digest, plan, start, end):
     )
 
 
-def load_strategy_replay(raw, digest, plan, start, end):
+def load_strategy_replay(raw, digest, plan, start, end, *, frozen_ns=None):
     try:
+        now = time_ns()
+        if frozen_ns is None:
+            frozen_ns = now
+        if not 0 < unix_nanos(frozen_ns) <= now:
+            raise ValueError("Invalid snapshot freeze clock")
         with localcontext(EXACT_RESEARCH_CONTEXT):
-            return _decode(raw, digest, plan, start, end)
+            return _decode(raw, digest, plan, start, end, frozen_ns)
     except ResearchError as exc:
         if exc.code in {"no_data", "strategy_snapshot_range"}:
             raise

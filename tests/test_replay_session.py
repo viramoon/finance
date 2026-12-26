@@ -2,8 +2,10 @@
 
 import unittest
 from dataclasses import replace
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
+import hashlib
+import json
 from unittest.mock import patch
 
 from fertile_finance.core.research_errors import ResearchError
@@ -14,7 +16,7 @@ from fertile_finance.data_layer.replay_session import (
     ReplaySession,
     research_interval,
 )
-from fertile_finance.data_layer.session_calendar import sessions
+from fertile_finance.data_layer.session_calendar import nyse, sessions
 
 
 class SessionTests(unittest.TestCase):
@@ -82,6 +84,54 @@ class SessionTests(unittest.TestCase):
         with self.assertRaises(ResearchError):
             self.bind(replace(self.base, rows=self.rows[:-1]))
 
+    def test_calendar_pins_open_as_well_as_close_on_restore_and_reuse(self):
+        bound = self.bind()
+        schedule = nyse().schedule
+        day = self.rows[1].session.isoformat()
+        opening = schedule.at[day, "open"]
+        try:
+            schedule.at[day, "open"] = opening + timedelta(minutes=30)
+            with self.assertRaises(ResearchError):
+                self.bind(expected=bound.manifest)
+            with self.assertRaises(ResearchError):
+                bound.require(["TEST.XNYS"], None, False, self.start, self.end)
+        finally:
+            schedule.at[day, "open"] = opening
+
+    def test_observations_cannot_advance_freeze_beyond_the_call_clock(self):
+        first, _, last = self.rows
+        with patch(
+            "fertile_finance.data_layer.replay_session.time_ns",
+            return_value=last.close_ns - 1,
+        ):
+            with self.assertRaises(ResearchError):
+                self.bind()
+            with self.assertRaises(ResearchError):
+                self.bind(frozen_ns=last.close_ns)
+            sparse = self.bind(replace(self.base, sparse=True))
+            self.assertIsNone(
+                sparse.at("asset", "TEST.XNYS", last.session, last.close_ns)
+            )
+            self.assertEqual(
+                sparse.at("asset", "TEST.XNYS", first.session, first.close_ns), first
+            )
+
+    def test_restore_preserves_an_explicitly_earlier_freeze(self):
+        first, _, last = self.rows
+        delayed = replace(
+            first,
+            high=Decimal(11),
+            available_ns=last.close_ns + 1,
+            recorded_ns=last.close_ns + 2,
+        )
+        data = replace(self.base, rows=(*self.rows, delayed))
+        bound = self.bind(data, frozen_ns=last.close_ns)
+        reopened = self.bind(data, expected=bound.manifest)
+        self.assertEqual(reopened.manifest, bound.manifest)
+        self.assertEqual(
+            reopened.at("asset", "TEST.XNYS", first.session, last.close_ns + 2), first
+        )
+
     def test_direct_call_rejects_mismatched_warmup_before_read(self):
         for binding in ({"warmup_sessions": 2, "frozen_ns": 10}, {}, "current"):
             with self.subTest(binding=binding), self.assertRaises(ResearchError):
@@ -90,9 +140,21 @@ class SessionTests(unittest.TestCase):
                 )
 
     def test_mutable_lineage_and_retired_inputs_refused_without_restore(self):
-        for source in ("current", "bars@latest", "archive/CURRENT/v1", "yahoo daily"):
+        for source in (
+            "current",
+            "bars@latest",
+            "archive/CURRENT/v1",
+            "yahoo daily",
+            "YFiNaNcE Daily",
+            "https://example.invalid/bars",
+            "/local/data",
+            "archive\tname",
+        ):
             with self.subTest(source=source), self.assertRaises(ResearchError):
                 self.bind(replace(self.base, source=source))
+        with self.assertRaises(ResearchError):
+            self.bind(replace(self.base, version="1.2.3-current"))
+        self.bind(replace(self.base, version="1.2.3-reviewed"))
 
     def test_invalid_decimal_and_price_precision(self):
         for price in ("1E-100000000", "10.0001", "NaN", "1E+100000000"):
@@ -145,6 +207,26 @@ class SessionTests(unittest.TestCase):
             with self.assertRaises(ResearchError):
                 reopen(visibility="recorded")
             path = root / "catalog/FUND.XNYS/dataset.json"
+            original = path.read_bytes()
+            metadata = json.loads(original)
+            benchmark = next(
+                part
+                for part in session.manifest["inputs"]
+                if part["role"] == "benchmark"
+            )
+            self.assertEqual(
+                benchmark["manifest_sha256"], hashlib.sha256(original).hexdigest()
+            )
+            self.assertEqual(benchmark["source_sha256"], metadata["source_sha256"])
+            self.assertEqual(benchmark["data_kind"], "fixture")
+            for updated in (
+                original + b"\n",
+                json.dumps(metadata | {"source_sha256": "a" * 64}).encode(),
+                json.dumps(metadata | {"data_kind": "historical"}).encode(),
+            ):
+                path.write_bytes(updated)
+                with self.assertRaises(ResearchError):
+                    reopen(expected=session.manifest)
             path.write_bytes(b"{}")
             with self.assertRaises(ResearchError):
                 reopen(expected=session.manifest)

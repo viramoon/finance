@@ -9,6 +9,8 @@ from .epoch import EPOCH, MAX_UNIX_NS, filter_pre_epoch
 
 
 EpochPolicy = Literal["reject", "drop"]
+# Keep the cash-equity roster and replay admission aligned with finance_ib::market.
+REFERENCE_INDEX_ROOTS = frozenset({"SPX", "VIX", "VVIX", "XSP", "NDX", "RUT"})
 
 
 @dataclass(frozen=True)

@@ -67,6 +67,22 @@ class PortfolioReplayTests(unittest.TestCase):
             session, history.instrument_id, raw_split_free_reviewed=reviewed
         )
 
+    def test_zero_volume_fixture_uses_dataset_kind_instead_of_license_name(self):
+        source = self.archive("TEST", [("100.00", "100.00", "0")] * len(self.closes))
+
+        def enable(series):
+            return PortfolioAsset.from_session(
+                ReplaySession([series], self.start, self.end),
+                series.instrument_id,
+                raw_split_free_reviewed=True,
+                fixture_zero_volume=True,
+            )
+
+        fixture = enable(replace(source, license_id="synthetic-local"))
+        self.assertEqual(fixture.bars[0].volume.as_decimal(), Decimal(0))
+        with self.assertRaisesRegex(ResearchError, "require synthetic inputs"):
+            enable(replace(source, data_kind="historical", license_id="synthetic"))
+
     def test_catalog_source_bars_run_with_raw_prices_and_quote_gaps(self):
         alpha = self.archive(
             "ALPHA",

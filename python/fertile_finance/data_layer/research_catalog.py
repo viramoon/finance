@@ -27,7 +27,7 @@ from nautilus_trader.persistence.catalog.parquet import ParquetDataCatalog
 from .collector_store import DECIMAL
 from .session_calendar import (
     ID as ID,
-    immutable_lineage,
+    immutable_lineage as _immutable_lineage,
     LATEST as LATEST,
     nyse as nyse,
     sessions as sessions,
@@ -39,6 +39,8 @@ from ..core.research_errors import ResearchError as ResearchError
 
 SOURCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._()/-]{0,119}")
 CENT = Decimal("0.01")
+_RAW_SHARE = 10**FIXED_PRECISION
+_RAW_CENT = _RAW_SHARE // 100
 FIELDS = ["date", "open", "high", "low", "close", "volume"]
 MANIFEST = "dataset.json"
 RAW_BASIS = "raw_unadjusted"
@@ -50,7 +52,7 @@ def valid_source(source):
     return (
         isinstance(source, str)
         and SOURCE.fullmatch(source) is not None
-        and immutable_lineage(source)
+        and _immutable_lineage(source)
     )
 
 
@@ -325,6 +327,7 @@ def _manifest(path, instrument, start, end, binding):
         or _partition_digest(path) != metadata["partition_sha256"]
     ):
         raise ValueError("Invalid daily manifest or partition")
+    digest = hashlib.sha256(raw).hexdigest()
     if binding is not None:
         frozen = unix_nanos(binding["frozen_ns"])
         if (
@@ -336,21 +339,43 @@ def _manifest(path, instrument, start, end, binding):
             or binding["start"] != str(start)
             or binding["end"] != str(end)
             or binding["dataset"] != metadata
-            or binding["manifest_sha256"] != hashlib.sha256(raw).hexdigest()
+            or binding["manifest_sha256"] != digest
             or not metadata["recorded_ns"] <= frozen <= now
         ):
             raise ValueError("Queue binding does not match local data")
-    return metadata
+    return metadata, digest
 
 
-def load_interval(root, instrument, start, end, *, binding=None):
+def _check_coverage(metadata, observed_days):
+    first, last = metadata["first_session"], metadata["last_session"]
+    declared = nyse().schedule.loc[first:last].index
+    left, right = str(min(observed_days)), str(max(observed_days))
+    # Each endpoint outside the read window accounts for another distinct bar.
+    # Interior gaps outside the window are allowed. A full read fixes both bounds.
+    minimum = len(observed_days) + int(first < left) + int(last > right)
+    if (
+        not first <= left <= right <= last
+        or declared.empty
+        or str(declared[0].date()) != first
+        or str(declared[-1].date()) != last
+        or not minimum <= metadata["observations"] <= len(declared)
+    ):
+        raise ResearchError(
+            "invalid_source", "Catalog bars disagree with the declared coverage"
+        )
+
+
+def load_interval(
+    root, instrument, start, end, *, binding=None, with_manifest_sha256=False
+) -> tuple:
+    """Optionally include the verified digest of the original dataset.json bytes."""
     if not ID.fullmatch(instrument):
         raise ResearchError(
             "invalid_instrument", "Only configured XNYS stocks and ETFs are supported"
         )
     path = root / instrument
     try:
-        metadata = _manifest(path, instrument, start, end, binding)
+        metadata, digest = _manifest(path, instrument, start, end, binding)
     except FileNotFoundError:
         raise ResearchError(
             "no_data", "No research catalog for that instrument"
@@ -364,13 +389,30 @@ def load_interval(root, instrument, start, end, *, binding=None):
     if not expected:
         raise ResearchError("no_data", "The requested range contains no XNYS session")
     dates = {when: day for day, when in expected.items()}
+    expected_type = bar_type(instrument)
     bars = catalog.bars(
-        bar_types=[str(bar_type(instrument))], start=min(dates), end=max(dates)
+        bar_types=[str(expected_type)], start=min(dates), end=max(dates)
     )
     if not bars:
         raise ResearchError("no_data", "No catalog bars in the requested range")
     observed = set()
     for bar in bars:
+        if not isinstance(bar, Bar) or bar.bar_type != expected_type or bar.is_revision:
+            raise ResearchError(
+                "invalid_bar",
+                "Expected an original daily LAST bar for the bound instrument",
+            )
+        prices = (bar.open, bar.high, bar.low, bar.close)
+        opening, high, low, close = (price.raw for price in prices)
+        if (
+            any(p.precision != 2 or p.raw % _RAW_CENT for p in prices)
+            or not 0 < low <= min(opening, close) <= max(opening, close) <= high
+            or bar.volume.precision != 0
+            or bar.volume.raw % _RAW_SHARE
+        ):
+            raise ResearchError(
+                "invalid_bar", "Expected valid cent USD OHLC and whole shares"
+            )
         when = unix_nanos(bar.ts_event)
         if when not in dates or when != bar.ts_init or when in observed:
             raise ResearchError(
@@ -383,25 +425,38 @@ def load_interval(root, instrument, start, end, *, binding=None):
             "missing_sessions",
             f"{len(missing)} missing XNYS sessions from {missing[0]} to {missing[-1]}",
         )
-    (equity,) = catalog.instruments(instrument_ids=[instrument])
+    _check_coverage(metadata, expected.keys())
+    equities = catalog.instruments(instrument_ids=[instrument])
+    if len(equities) != 1:
+        raise ResearchError("invalid_instrument", "Expected one catalog instrument")
+    equity = equities[0]
     if (
         not isinstance(equity, Equity)
         or str(equity.id) != instrument
+        or str(equity.raw_symbol) != instrument.split(".")[0]
         or equity.quote_currency != USD
-        or equity.price_increment.as_decimal() != CENT
+        or equity.price_precision != 2
+        or equity.price_increment.raw != _RAW_CENT
+        or equity.size_precision != 0
+        or equity.lot_size is None
+        or equity.lot_size.raw != _RAW_SHARE
     ):
         raise ResearchError(
             "invalid_instrument",
-            "Catalog instrument must be a cent-priced cash equity in USD",
+            "Catalog instrument must be a cent-priced cash equity in USD with one-share lots",
         )
     # Reject a concurrent replacement during the native Parquet read.
     try:
-        unchanged = _manifest(path, instrument, start, end, binding) == metadata
+        unchanged = _manifest(path, instrument, start, end, binding) == (
+            metadata,
+            digest,
+        )
     except (OSError, ValueError, TypeError, KeyError, RecursionError):
         unchanged = False
     if not unchanged:
         raise ResearchError("invalid_source", "Catalog changed during read")
-    return metadata, equity, sorted(bars, key=lambda bar: bar.ts_event), dates
+    result = metadata, equity, sorted(bars, key=lambda bar: bar.ts_event), dates
+    return (*result, digest) if with_manifest_sha256 else result
 
 
 def main():

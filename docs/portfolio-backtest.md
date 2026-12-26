@@ -33,6 +33,10 @@
 
 对于已审核的本机研究目录，由数据准备方调用 `fertile_finance.data_layer.replay_session.catalog_session(root, instruments, start, end, benchmark=benchmark, rates=rates, history_start=warmup_start, visibility="public")`。股票与 ETF 使用各自目录，独立指数和利率传入相应角色的 `FrozenSeries`。首次运行保存 `session.manifest`，恢复时将它作为 `expected` 传回原入口。历史 CSV 的首次收录时间来自实际导入，若模拟时刻早于收录则不能用于 recorded 回放。目录缺口、摘要变化、撤权或身份不符先返回数据准备方，策略不接收目录或补数权限。
 
+清单分别记录输入类别、原始 CSV 摘要、完整 `dataset.json` 的字节摘要和 Parquet 分区摘要。即使行情一样，只要换了来源证据或目录清单，原绑定就不能复用。日历摘要覆盖每个交易日的开盘和收盘，包括预热期。只有 `data_kind=fixture` 的合成样本可启用 `fixture_zero_volume`，许可名称不能授予这个特例。
+
+配置快照交给 `run_config_strategy_backtest` 时，传入解码得到的资产、成分、预热起点与回放区间。入口在撮合前复核原生柱、成分与可得时刻、日历和授权，禁止拼接其他快照。结果的 `input_manifest` 可与解码时保存的清单比对。异步任务参见[配置策略作业](backtest-jobs.md#配置策略作业)。
+
 `PortfolioAsset.from_session(session, instrument_id, raw_split_free_reviewed=True)` 读取每个官方收盘时刻已闭合且可见的版本，构造 Nautilus 原生 `Equity` 与日线。晚到更正不改写早期信号。`recorded` 还要求本机首次接收时间不晚于模拟时钟。经核准的稀疏快照保留缺口，零量保留为零，次开盘价只进入执行序列。原生内存合成输入通过相同的价格、时点及清单核验。已转换的资产保留原始绑定，直接传给 `run_portfolio_backtest` 时逐项复核原生柱和冻结时钟，拒绝更换价格或混用不同区间。`run_portfolio_backtest` 返回的 `input_manifest` 和 `run_backtest` 的 `metadata.input_manifest` 可供复核。复跑前用原清单作为 `ReplaySession(..., expected=原清单)` 的参数。
 
 `RiskFreeSeries.from_french(batch, available_ts=release_ns_by_date)` 接收 `load_ken_french_rf(...)` 的返回值或 `HistoricalCatalog.read_french(...)` 的因子记录，直接使用已转换为日收益率小数的 `rf`。值缺失的记录会被略过。每个保留的观测日都必须由调用方提供该版本可得的 UTC 纳秒，缺少时间证据时报错。French 的 `session` 和 catalog 的午夜时间戳表示观察日，归档 `available_on` 为空。单独用这些字段无法确定当时可得的 RF。

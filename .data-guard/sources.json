@@ -8,7 +8,7 @@
       "source": "手工设计的三根闭合 bar，覆盖十进制精度和循环回放。"
     },
     "crates/finance-api/tests/jobs.rs": {
-      "sha256": "45accb790e7cc8d952619cc3bb30cc182071ece885e641680d36f3603d69c860",
+      "sha256": "ce9c2bb05028e9667f9585e0817b0214e6df8cbd5e7247654dad080c3ece5ebd",
       "generator": "crates/finance-api/tests/support/backtest_list_fixture.rs",
       "seed": "fixed",
       "source": "运行 cargo test --locked --offline -p finance-api --test jobs legacy_visibility，以固定请求、时间和连续整数 ID 在临时 SQLite 队列中写入合成作业。覆盖旧库升级、10,000 条私有作业、int64 边界及分页。 追加的 queue_ 测试沿用固定请求和临时 SQLite，模拟缺列升级与并发写入。完整的 jobs 测试还使用固定合成清单和占位字节校验分区摘要、退役来源、许可及冻结请求。"
@@ -428,7 +428,7 @@
       "source": "用固定日期、价格和成交量构造本机历史分区，复验目录写入、缺口与重跑。 运行 sh scripts/export-history-review-sources.sh 导出提交的源码。"
     },
     "tests/test_portfolio_replay.py": {
-      "sha256": "1a370191aaaf73f96bcb1155c182d02f51ae790e2623064bd60634021844b6f2",
+      "sha256": "223a232f11b272456f345a35e3c2cc006b13cfdd960f6beece56ebe8dcd0217b",
       "generator": "scripts/export-history-review-sources.sh",
       "seed": "fixed",
       "source": "以固定合成报价、日期及权重复验组合回放和精度。 运行 sh scripts/export-history-review-sources.sh 导出提交的源码。"
@@ -438,6 +438,12 @@
       "generator": "scripts/export-history-review-sources.sh",
       "seed": "fixed",
       "source": "以手工构造的交易日、行情和订单输入在本机回测，检查组合计算和费用精度。 运行 sh scripts/export-history-review-sources.sh 导出提交的源码。"
+    },
+    "tests/test_catalog_binding.py": {
+      "sha256": "2d2f0de3fc448c0729de71fb9b6e9277ff21b76f66caa7b22dde35a4de24cc82",
+      "generator": "scripts/export-history-review-sources.sh",
+      "seed": "fixed",
+      "source": "固定合成日线在独立临时目录导入 Parquet，核对清单原件、整股、标的身份和队列冻结时刻。运行 sh scripts/export-history-review-sources.sh 导出测试源码。"
     }
   }
 }

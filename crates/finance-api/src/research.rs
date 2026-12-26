@@ -92,8 +92,36 @@ pub struct Window {
 
 #[cfg(test)]
 mod tests {
-    use super::Window;
+    use super::{Window, immutable_lineage, instrument_valid, tradable_instrument};
     use serde_json::{Value, from_value, json, to_value};
+
+    #[test]
+    fn lineage_and_equity_checks_match_whole_tokens() {
+        for label in [
+            "feed:latest",
+            "series#Current",
+            "bars@LATEST",
+            "x/current/v1",
+            "data+LATEST%2F",
+            "YFiNaNcE Daily",
+        ] {
+            assert!(!immutable_lineage(label), "{label}");
+        }
+        for label in [
+            "CurrentCapital",
+            "archive2024/Latest2",
+            "Recurrent V2",
+            "XSPX",
+        ] {
+            assert!(immutable_lineage(label), "{label}");
+        }
+        for symbol in crate::radar::REFERENCE_INDEX_ROOTS {
+            let id = format!("{symbol}.XNYS");
+            assert!(instrument_valid(&id)); // Archived review still accepts the old identifier.
+            assert!(!tradable_instrument(&id));
+            assert!(tradable_instrument(&format!("{symbol}A.XNYS")));
+        }
+    }
 
     #[test]
     fn window_json_supports_existing_jobs_and_new_decimal_metrics() {
@@ -243,6 +271,12 @@ pub fn instrument_valid(id: &str) -> bool {
         && bytes.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
 }
 
+// Historical reviews validate identifier syntax only. A new job must also
+// reject known reference indices mislabeled as XNYS equities.
+pub(crate) fn tradable_instrument(id: &str) -> bool {
+    instrument_valid(id) && !crate::radar::is_reference_index(id.trim_end_matches(".XNYS"))
+}
+
 fn catalog_error(err: impl std::fmt::Display) -> ApiError {
     eprintln!("research catalog: {err}");
     error(
@@ -289,8 +323,9 @@ fn sha256_valid(digest: &str) -> bool {
 pub(crate) fn immutable_lineage(label: &str) -> bool {
     let label = label.to_ascii_lowercase();
     !label.contains("yahoo")
+        && !label.contains("yfinance")
         && !label
-            .split(['@', '.', '/', '-', '_', ' ', '(', ')'])
+            .split(|c: char| !c.is_ascii_alphanumeric())
             .any(|token| matches!(token, "current" | "latest"))
 }
 
@@ -319,7 +354,7 @@ fn valid_license(policy: &LocalLicense, now: i64, review: bool) -> bool {
 }
 
 fn publication(root: &Path, id: &str) -> Result<Option<(Publication, Vec<u8>)>, ApiError> {
-    debug_assert!(instrument_valid(id));
+    debug_assert!(tradable_instrument(id));
     let path = Path::new(id).join("dataset.json");
     let Some(file) = crate::read_store::open_file(root, &path).map_err(catalog_error)? else {
         return Ok(None);
@@ -447,7 +482,7 @@ pub async fn datasets(State(state): State<AppState>) -> Result<Json<DatasetList>
         for entry in dirs {
             let entry = entry.map_err(catalog_error)?;
             let name = entry.file_name();
-            if let Some(name) = name.to_str().filter(|name| instrument_valid(name))
+            if let Some(name) = name.to_str().filter(|name| tradable_instrument(name))
                 && let Some((item, _)) = publication(&state.research_root, name)?
             {
                 result.push(item.dataset);
