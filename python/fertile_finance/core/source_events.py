@@ -121,7 +121,7 @@ def record(
 
 
 def status_error(status: int) -> str:
-    if status in {401, 403, 451}:
+    if status in {401, 402, 403, 451, 471}:
         return "permission"
     if status in {404, 410, 472}:
         return "not_found"
@@ -138,7 +138,7 @@ def classify(error: BaseException) -> str:
     # Wrappers hide provider messages. Inspect only types and structured statuses.
     for _ in range(4):
         status = getattr(error, "status", None) or getattr(error, "code", None)
-        if type(status) is int and 400 <= status < 600:
+        if isinstance(status, int) and 400 <= status < 600:
             return status_error(status)
         if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
             return "timeout"

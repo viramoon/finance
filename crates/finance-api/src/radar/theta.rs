@@ -54,7 +54,7 @@ pub(super) async fn csv(port: u16, uri: &str, max: usize) -> Result<Bytes> {
     .await;
     let outcome = match (&result, status) {
         (Err(_), _) => Outcome::Timeout,
-        (_, Some(401 | 403)) => Outcome::Permission,
+        (_, Some(401 | 402 | 403 | 471)) => Outcome::Permission,
         (_, Some(404 | 472)) => Outcome::NotFound,
         (_, Some(429)) => Outcome::RateLimit,
         (_, Some(500..)) => Outcome::Service,
