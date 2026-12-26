@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 
 from ..core.atomic_file import create_new
 from ..core.macro_event import FIELDS, SECOND, day, decimal_value, eastern_next_day
-from ..core.research_plan import digest, encode
+from ..core.research_plan import check_digest, digest, encode
 from .history_storage import directory, file_version, flush, private
 from .macro_archive import MacroArchive, _commit
 from .macro_delivery import stage_events
@@ -336,6 +336,46 @@ def _known(archive, alias, checkpoint, series):
     )
 
 
+def _lookback_floor(verified: str) -> str:
+    return str(day(verified) - timedelta(days=_LIMITS["lookback_days"][1]))
+
+
+def _prior_levels(repo, root, series, state):
+    """Authenticate complete snapshots, including vintages that produced no rows."""
+    verified = state.get("verified_vintage")
+    refs = state.get("verified_receipts")
+    folder = root / "verified"
+    if refs is None:
+        # Upgrade legacy cursors once. Subsequent passes read at most one proof
+        # per date within the largest supported lookback, not all prior polls.
+        names = [entry.name for entry in folder.iterdir()] if folder.exists() else []
+    else:
+        names = refs.values()
+    levels, receipts = {}, {}
+    floor = _lookback_floor(verified) if verified else None
+    for name in names:
+        raw = private(folder / check_digest(name))
+        item = repo.decode(raw, "fred-vintage.v1")
+        vintage = item["vintage_date"]
+        day(vintage)
+        if (
+            digest(raw) != name
+            or item["series_id"] != series
+            or refs is not None
+            and refs.get(vintage) != name
+        ):
+            raise ValueError("unexpected FRED vintage receipt")
+        if floor and vintage < floor:
+            continue
+        checksum = check_digest(item["levels_sha256"])
+        if levels.setdefault(vintage, checksum) != checksum:
+            raise ValueError("ambiguous FRED vintage receipts")
+        receipts[vintage] = name
+    if verified and verified not in levels:
+        raise ValueError("missing verified FRED receipt")
+    return levels, receipts
+
+
 def collect_fred(archive: MacroArchive, alias: str, settings_path: Path) -> dict:
     version = file_version(settings_path.lstat())
     settings = document(private(settings_path, expected_version=version))
@@ -376,6 +416,7 @@ def collect_fred(archive: MacroArchive, alias: str, settings_path: Path) -> dict
         state = repo.decode(private(cursor), _SCHEMA) if cursor.exists() else {}
         if state and state["identity"] != identity:
             raise ValueError("unexpected FRED progress")
+        accepted, receipts = _prior_levels(repo, root, series, state)
         checkpoint = archive.resume(alias).get("checkpoint")
         if state.get("checkpoint"):
             archive.verify(alias, checkpoint=state["checkpoint"])
@@ -400,11 +441,19 @@ def collect_fred(archive: MacroArchive, alias: str, settings_path: Path) -> dict
             not day(start) <= day(d) <= day(end) for d in dates
         ):
             raise ValueError("invalid FRED vintage dates")
+        if any(start <= v <= end for v in accepted.keys() - set(dates)):
+            raise ValueError("missing previously verified FRED vintage")
         discovery = digest(encode(pages.page_receipts))
         pending = state.get("pending_vintage")
         if pending:
             if not day(settings["vintage_start"]) <= day(pending) <= day(end):
                 raise ValueError("invalid pending vintage")
+            if pending_hash := state.get("pending_levels_sha256"):
+                if (
+                    accepted.setdefault(pending, check_digest(pending_hash))
+                    != pending_hash
+                ):
+                    raise ValueError("ambiguous pending FRED vintage")
             dates = [pending, *(date for date in dates if date != pending)]
         added = 0
 
@@ -417,6 +466,8 @@ def collect_fred(archive: MacroArchive, alias: str, settings_path: Path) -> dict
                     {
                         "identity": identity,
                         "verified_vintage": verified,
+                        "verified_receipts": receipts,
+                        "pending_levels_sha256": accepted.get(pending_date),
                         "checkpoint": checkpoint,
                         "pending_vintage": pending_date,
                         "fetched_vintage": fetched_date,
@@ -429,8 +480,9 @@ def collect_fred(archive: MacroArchive, alias: str, settings_path: Path) -> dict
             save(vintage, fetched)
             items = pages.read("observations", vintage, vintage)
             levels = _levels(settings, vintage, items)
-            fetched = vintage
-            save(vintage, fetched)
+            checksum = digest(encode(levels))
+            if vintage in accepted and accepted[vintage] != checksum:
+                raise ValueError("ambiguous FRED vintage; quarantine the response")
             previous = {}
             existing = {}
             for row in sorted(known, key=lambda r: int(r["available_ns"])):
@@ -470,6 +522,11 @@ def collect_fred(archive: MacroArchive, alias: str, settings_path: Path) -> dict
                     if k not in {"kind", "previous"}
                 ):
                     raise ValueError("ambiguous FRED evidence; quarantine the response")
+            # Pin the complete accepted page set before staging. A subsequent
+            # retry must match even if publication stopped between replicas.
+            fetched = vintage
+            accepted[vintage] = checksum
+            save(vintage, fetched)
             authorize()
             if novel:
                 staged = stage_events(archive, alias, novel)
@@ -488,11 +545,15 @@ def collect_fred(archive: MacroArchive, alias: str, settings_path: Path) -> dict
                     "checkpoint": checkpoint,
                     "discovery_sha256": discovery,
                     "page_receipts_sha256": digest(encode(pages.page_receipts)),
-                    "levels_sha256": digest(encode(levels)),
+                    "levels_sha256": checksum,
                 },
             )
-            _commit(directory(root / "verified") / digest(evidence), evidence)
+            receipt = digest(evidence)
+            _commit(directory(root / "verified") / receipt, evidence)
+            receipts[vintage] = receipt
             verified = max(vintage, verified or vintage)
+            floor = _lookback_floor(verified)
+            receipts = {v: ref for v, ref in receipts.items() if v >= floor}
             save(None, fetched)
         authorize()
         return {

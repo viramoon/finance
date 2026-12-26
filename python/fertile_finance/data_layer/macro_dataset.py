@@ -3,7 +3,7 @@
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-from ..core.macro_event import check_event, decimal_value, nanos
+from ..core.macro_event import check_event, decimal_value, lane, nanos
 from ..core.research_dataset import DatasetContractError, MacroEarningsRecord
 from ..core.research_plan import check_digest, digest, encode
 
@@ -62,19 +62,25 @@ def project_archive(
             release = nanos(details["published_ns"])
         elif row["evidence"] != "published":
             reason = "unknown_release_time"
-        if row["kind"] not in {
-            "first",
-            "revision",
-            "restatement",
-            "new_period",
-            "archive_baseline",
-            "omitted",
-            "withdrawn",
-            "resumed",
-            "decision",
-            "inputs_only",
-            "display_change",
-        } or category not in {"macro", "earnings"}:
+        # A reviewed withdrawal interrupts forecasts, never actual observations.
+        if (
+            lane(row) != "observation"
+            or row["kind"]
+            not in {
+                "first",
+                "revision",
+                "restatement",
+                "new_period",
+                "archive_baseline",
+                "omitted",
+                "withdrawn",
+                "resumed",
+                "decision",
+                "inputs_only",
+                "display_change",
+            }
+            or category not in {"macro", "earnings"}
+        ):
             reason = "unsupported_kind"
         elif category == "earnings" and not instrument:
             reason = "missing_instrument"
