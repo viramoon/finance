@@ -63,6 +63,7 @@ fertile 以 git submodule 引入 finance、web、frontend，agent 单独维护�
 - [离线因子评价与研究登记](factor-research.md)
 - [临时 Colab、Google Drive 与研究续跑](colab-research.md)
 - [分布式研究与验收](distributed-research.md) · [独立复算和预算边界](adr/ADR-0198-distributed-research.md) · [中断工作的本地预留](adr/ADR-0218-local-reservations.md)
+- [逐次执行与资源回执](execution-receipts.md) · [ADR-0267](adr/ADR-0267-execution-receipts.md)
 - [同预算搜索与反例](research-search.md)
 - [全市场覆盖核对与席位预演](research-coverage.md)
 - [Paper 故障回放与证据比较](paper-replay.md)
