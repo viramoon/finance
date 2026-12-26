@@ -40,8 +40,10 @@ def state_for(state, reason, present, archived):
         return "permission"
     if state == "sparse" and reason == "no_trade_confirmed" and not present:
         return "no_trade"
-    if state == "empty" and reason is None:
-        return "no_trade"
+    # An empty work shard can also represent HTTP 472, absent Greeks or
+    # unpublished OI. Only count an explicitly confirmed omission.
+    if state == "empty":
+        return "no_trade" if reason == "no_trade_confirmed" else "unknown"
     if state in ("complete", "done", "ready") or (
         state == "sparse" and reason == "settled_sparse"
     ):

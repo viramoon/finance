@@ -14,7 +14,14 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from fertile_finance.core.source_events import ERRORS, HOUR, SOURCES, observe, record
+from fertile_finance.core.source_events import (
+    ERRORS,
+    HOUR,
+    SOURCES,
+    observe,
+    record,
+    status_error,
+)
 from fertile_finance.data_layer.binance_transport import rest, FetchFailure
 from fertile_finance.data_layer.history_storage import Drive
 from fertile_finance.data_layer.source_coverage import state_for
@@ -255,6 +262,16 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(state_for("retry", "empty", False, False), "failed")
         self.assertEqual(state_for("retry", "unreported", False, False), "failed")
 
+    def test_unreported_theta_snapshot_is_not_evidence_of_a_trade_free_day(self):
+        for status in (401, 402, 403, 471):
+            self.assertEqual(status_error(status), "permission")
+        self.assertEqual(status_error(472), "not_found")
+        self.assertEqual(state_for("empty", None, False, False), "unknown")
+        self.assertEqual(state_for("empty", "unreported", False, False), "unknown")
+        self.assertEqual(
+            state_for("empty", "no_trade_confirmed", False, False), "no_trade"
+        )
+
     def test_dev_watermark_without_holdout_or_fabricated_archive(self):
         with closing(sqlite3.connect(self.base / "options-v1.sqlite")) as db:
             db.executescript((FIXTURE / "option-research.sql").read_text())
@@ -265,10 +282,10 @@ class SourceTests(unittest.TestCase):
             db.commit()
         with closing(sqlite3.connect(self.root / "publish_watermarks.sqlite3")) as db:
             db.execute(
-                "CREATE TABLE publish_watermarks(kind,visibility_partition,updated_at_ns,max_first_available_ts_ns)"
+                "CREATE TABLE publish_watermarks(kind,object_id,visibility_partition,updated_at_ns,max_first_available_ts_ns)"
             )
             db.executemany(
-                "INSERT INTO publish_watermarks VALUES('dataset_options',?,?,NULL)",
+                "INSERT INTO publish_watermarks VALUES('dataset_options','us/options',?,?,NULL)",
                 [("dev", START * 1_000_000), ("holdout", (START + 1) * 1_000_000)],
             )
             db.commit()

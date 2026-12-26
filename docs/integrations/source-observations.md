@@ -50,7 +50,7 @@ PYTHONPATH=python python -B -m fertile_finance.runtime.source_observations \
 `collection` 是读取时的本地账本快照，跨小时不得累加。仅 `completed_in_window` 按本窗计算仍在账本上的终态完成数，可除以实际窗长得补数速度。历史补跑不能恢复已被覆盖的旧状态。单库 SQL 限时，无法完成时保留其他来源并增加异常数。
 
 - `ib` 按已规划 IBKR 标的日，`options` 优先按期权工作分片，没有分片库时按日链与 OI 根日。`expected` 是账本计划数，不推断名录之外的应有量。`actual` 仅计有实收数据的分区，部分覆盖也已实收。`tape` 按实际逐笔标的日，`events` 按宏观事件，两者没有可靠的预期分母。无证据时不推断更多分区。
-- `states` 将尚未采集、失败、确认无交易、明确休市、拒权、部分覆盖、未核验、已有归档回执及未知分开。`causes` 只投影固定原因。休市仅在账本明确标注时出现，日历未排程不算缺口。单次空页、缺少分区和停牌不能推断为零交易。所有行的 `statistical_validity` 保持 `not_evaluated`，后续清洗与统计验证由外部角色负责。
+- `states` 将尚未采集、失败、确认无交易、明确休市、拒权、部分覆盖、未核验、已有归档回执及未知分开。`causes` 只投影固定原因。休市仅在账本明确标注时出现，日历未排程不算缺口。单次空页、缺少分区和停牌不能推断为零交易。期权工作分片的空结果也可能来自未发布的 OI 或缺少 Greeks，仅在明确确认后才算无交易。所有行的 `statistical_validity` 保持 `not_evaluated`，后续清洗与统计验证由外部角色负责。
 - `first_day`、`last_day` 是账本可见范围，`latest_data_ms` 与 `freshness_ms` 反映已记录的采集、完成或持久化时刻及其距窗末的间隔，不能代替逐笔交易所延迟。`archived` 为有本机回执标记的数量，`verified_archive_ms` 只投影 History 缓存回执的可用时刻，`research_snapshot_ms` 仅来自开发快照元数据。三层互不替代，本工具不会访问远端重新验签。
 
 ## 离线复现
