@@ -73,7 +73,7 @@ cat "$out/upstream.md" "$out/security.md"
 
 ## Web3 F3 回放与永续资金费
 
-[加载器](../python/fertile_finance/data_layer/f3_nautilus_loader.py)的 `load_f3_archive(data_root, products)` 按显式选择的 `(source, product)` 读取 [F3 已提交投影](market-wal.md)。只接受本地记录和非展示计算均获准、许可标签一致的产品。读取归档需要 PyArrow 和 APSW，直接向 `merge_f3_events(*streams)` 传入已授权的有序 [F1 Event](market-protocol.md) 时无需这些依赖。两者都按 UTC 纳秒 `first_available_ts` 归并，等时保留输入顺序。时钟回退或分区断序会中止回放。
+[加载器](../python/fertile_finance/data_layer/f3_nautilus_loader.py)的 `load_f3_archive(data_root, products)` 按显式选择的 `(source, product)` 读取 [F3 已提交投影](market-wal.md)。只接受本地记录和非展示计算均获准、许可标签一致的产品。投影与采集共用[原子水位写入](../python/fertile_finance/data_layer/watermark_io.py)，投影的读写和故障恢复无需加载 Nautilus。读取归档需要 PyArrow 和 APSW，直接向 `merge_f3_events(*streams)` 传入已授权的有序 [F1 Event](market-protocol.md) 时无需这些依赖。两者都按 UTC 纳秒 `first_available_ts` 归并，等时保留输入顺序。时钟回退或分区断序会中止回放。
 
 |来源与产品|回放内容|
 |---|---|

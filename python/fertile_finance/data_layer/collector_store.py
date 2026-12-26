@@ -7,7 +7,6 @@ from pathlib import Path
 import re
 import shutil
 import sys
-import tempfile
 from uuid import uuid4
 from collections import defaultdict, deque
 from contextlib import contextmanager
@@ -25,6 +24,7 @@ from nautilus_trader.persistence.catalog.parquet import (
 from nautilus_trader.persistence.wranglers_v2 import BarDataWranglerV2
 from nautilus_trader.serialization.arrow.schema import NAUTILUS_ARROW_SCHEMA
 
+from .watermark_io import atomic_json, fsync_dir
 from ..core.epoch import EPOCH, unix_nanos
 from ..core.history_paths import history_path
 
@@ -32,14 +32,6 @@ from ..core.history_paths import history_path
 NS_PER_DAY = 86_400_000_000_000
 DECIMAL = re.compile(r"-?[0-9]+(?:\.[0-9]+)?")
 INSTRUMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.[A-Za-z0-9_]+")
-
-
-def fsync_dir(path):
-    fd = os.open(path, os.O_DIRECTORY | os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 def ensure_dir(path):
@@ -56,23 +48,6 @@ def atomic_publish(src, dest):
         os.fsync(file.fileno())
     os.replace(src, dest)
     fsync_dir(dest.parent)
-
-
-def atomic_json(target, value):
-    state = target.parent
-    with tempfile.NamedTemporaryFile(
-        "w", dir=state, prefix=".watermarks-", delete=False
-    ) as output:
-        temp = Path(output.name)
-        try:
-            json.dump(value, output, sort_keys=True)
-            output.write("\n")
-            output.flush()
-            os.fsync(output.fileno())
-            os.replace(temp, target)
-            fsync_dir(state)
-        finally:
-            temp.unlink(missing_ok=True)
 
 
 def checkpoint(state, marks):
