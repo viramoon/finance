@@ -160,8 +160,10 @@ class MacroArchive:
             authorize=lambda: self.authorize(expires),
         )
 
-    def _open(self, source: str):
-        return _Archive(self, _series(self.settings["series"], source))
+    def _open(self, source: str, *, local_reader: bool = False):
+        return _Archive(
+            self, _series(self.settings["series"], source), local_reader=local_reader
+        )
 
     def import_seed(
         self, source: str, archive: Path, *, archive_sha256: str | None = None
@@ -228,9 +230,10 @@ class MacroArchive:
         release_id: str | None = None,
         checkpoint: str | None = None,
         latest: bool = False,
+        local_reader: bool = False,
     ) -> Iterator[dict]:
         """Historical prefix of the committed chain, never the pending proposal."""
-        return self._open(source).read(
+        return self._open(source, local_reader=local_reader).read(
             checkpoint,
             cutoff=nanos(cutoff_ns),
             visibility=visibility,
@@ -245,7 +248,9 @@ class MacroArchive:
 class _Archive:
     """One license and source. Recheck authority throughout long operations."""
 
-    def __init__(self, config: MacroArchive, grant: dict):
+    def __init__(
+        self, config: MacroArchive, grant: dict, *, local_reader: bool = False
+    ):
         # The transport-only audit can run on a standard-library installation.
         from . import macro_partitions
 
@@ -259,6 +264,20 @@ class _Archive:
         self.allow_body = grant.get("retain_news_text", False)
         self.budget = config.settings["max_bytes"]
         self.identity = digest(encode(["macro.v1", self.source, self.license]))
+        self.local_reader = local_reader
+        if local_reader:
+            # Offline audits may run on a read-only cache without replica credentials.
+            self.root = external(config.cache / "macro-v1" / self.identity)
+            for path in (config.cache, self.root.parent, self.root):
+                info = path.lstat()
+                if (
+                    not stat.S_ISDIR(info.st_mode)
+                    or info.st_mode & 0o077
+                    or info.st_uid != os.getuid()
+                ):
+                    raise ValueError("private macro cache required")
+            self.head = self.root / "head.json"
+            return
         base = directory(directory(config.cache) / "macro-v1")
         self.root = directory(base / self.identity)
         self.pending = self.root / "pending"
@@ -277,7 +296,10 @@ class _Archive:
 
     @contextmanager
     def lock(self, *, reader: bool = False):
-        fd = os.open(self.root / "lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        if self.local_reader and not reader:
+            raise ValueError("offline macro reader")
+        flags = os.O_RDONLY if self.local_reader else os.O_CREAT | os.O_RDWR
+        fd = os.open(self.root / "lock", flags | os.O_NOFOLLOW, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_SH if reader else fcntl.LOCK_EX)
             self.authorize()
