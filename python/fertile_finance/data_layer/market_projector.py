@@ -25,7 +25,6 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from . import projection_sqlite as sqlite3
-from .collector_store import atomic_json
 from ..core.market_protocol import (
     BarClosed,
     ContextKind,
@@ -753,6 +752,8 @@ class ProductProjection:
         return _index_u64(through), _index_u64(pending) if pending is not None else None
 
     def publish_watermark(self) -> None:
+        from .collector_store import atomic_json
+
         self._check_writer()
         through, _ = self._positions()
         watermarks = {"projected_through": str(through)}
