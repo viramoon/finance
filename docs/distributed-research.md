@@ -176,3 +176,31 @@ PYTHONPATH=python:tests python -B -m unittest -v \
 并发写者的报告许可或观察时点不同，可能为同一动作写出两份不同的见证。即使本地留存控制原件时中断，或目录先为空、再只列出另一写者的版本，重启和重试仍须核对原始待发记录与真实见证。出现分叉时停止该请求的派工，保留各控制原件、本机见证和计费账本，由获准控制方对账。不得合并、删改见证或覆盖远端记录。无法确认唯一历史时保持阻断。
 
 评价结束后在同一批准边界运行 `sync --verify --verify-existing --request "$DIGEST"`，沿用原 `--registry` 父目录和独立 `--root`、`--source`、`--drive-config`、`--grant`、`--policy`、`--health`。它只复核已存在的结果及相同控制修订，不发布请求或控制。只有与已完成结果匹配的摘要可写入输入区，另需发布许可。加 `--observe-only` 禁止全部远端写入，但仍写本地汇总。后续普通同步会核对同版控制、发布、冻结、回执和重建报告摘要。完全匹配时可保留本地已验结论，但不能以此代替独立评价者对远端发布。缺最终回执时不会生成通过报告。参阅 [ADR-0203](adr/ADR-0203-study-evidence.md)。
+
+---
+
+## `research.v4` 双通道短租约协同（24h 研究节点与按需多会话 Colab）
+
+对于 [`research.v4` 矩阵与深度学习研究计划](research-v4-protocol.md)，常驻 24h 研究节点与生产侧按需多会话 [Colab 并行派单器](colab-research.md#researchv4-多会话-colab-gpu-并行派单两阶段锁定自举与孤儿会话清道夫)共享同一对 `research-in` / `research-out` 交换区与只读 `dev` [Drive 研究快照目录](drive-research-library.md)，不维护两套队列或两套计划格式：
+
+1. **许可路由与本地专享回退**：
+   - 当计划引用的任一数据集或因子 `Envelope` 为 `hosted_colab == False`（但具备本地/跨设备研究授权）时，Colab 派单器在 `colab new` 之前自动阻断云端派发并在 `research-out` 登记 `routes/<plan_digest>.json`（`"route": "route_to_local_node_only"`），仅由在线 `data_local` / 24h 研究节点认领执行。
+2. **零双计费的读-验-写短租约仲裁（`ShardLeaseArbitrator`）**：
+   - 计划按 `1..max_parallel_shards` 切分为确定性分片（`shard-00` .. `shard-{K-1:02d}`），每个分片绑定唯一 `experiment_id`。
+   - **在启动任何付费 `colab new` 会话前**，派单器先扫描 `research-out` 上的活跃短租约 `leases/<plan_digest>/<shard_id>/`：
+     - 若在线 24h 研究节点（`claimant_kind == "research_node_24h"`）已持有未过期短租约，Colab 派单器立即让路（零会话开启、零 CU 消耗），仅监控该短租约到期时间；
+     - 即使双方在同一时间窗并发写入短租约，写后读回（SHA-256 与字节核验）后的确定性决胜序 `(kind_rank, claimed_at, claimant_id, lease_id)` 固定赋予 24h 研究节点更高优先级（`0 < 1`），Colab 侧在 `colab new` 前主动放弃；
+     - 若 24h 研究节点中途离线且短租约到期仍未提交分片回执，Colab 派单器在下一轮自动写入带 `failover_from` 审计链的新短租约并无缝接管剩余未提交分片。
+3. **极端竞态幂等去重与零双揭盲保证**：
+   - 若极端网络分区或租约边界竞态导致 24h 研究节点与 Colab 同时提交同一 `(experiment_id, shard_id)` 的分片回执，`deduplicate_and_merge_shard_receipts` 在合并时对重复回执做确定性校验：
+     - `exact_decimal` 模式下要求 `output_digest` 与全部 `Decimal` 指标完全一致；
+     - `seeded_cpu_spotcheck` 浮点/GPU 模式下按计划声明的 `abs_tol` / `rel_tol` 精确 `Decimal` 容差核验一致后按确定性决胜序保留唯一胜出回执（超出容差立即抛出 `ShardDivergenceConflictError` 阻断复核）；
+     - 同一分片绝不重复计入 `completed_shards` 或验收计数，且开发与合并全程零接触 `holdout` 分区、绝不触发二次揭盲。
+4. **24h 研究节点上线自检套件（[`node_selfcheck.py`](../python/fertile_finance/runtime/research/node_selfcheck.py)）**：
+   - 24h 研究节点接入交换区前可执行自检套件，一次性完成七项核验：(1) `dev` 只读列举与 `research-out` 作用域写后读回 SHA-256 核验（硬拦截任何 `holdout` 路径），(2) `pull_research_partitions` 快照清单与分区 SHA-256 校验，(3) GPU 张量算子（无物理 CUDA 时显式打标 `"simulated_verification"`，严禁伪造 `"hardware_verified"`），(4) 两层神经网络前向 + 反向传播与单步梯度下降损失下降校验，(5) `matrix_factor_mining` 因子 DAG 内核求值，(6) `research_search.freeze_round` 与带约束精确 `Decimal` 组合权重优化步，以及 (7) 小样本 CPU 精确 `Decimal` 对齐复核（`max_abs_error <= 0.000001`）。
+   - 全部通过后产出经往返校验的 `gpu-capability-manifest.v1` JSON，并同步至 `nodes/<node_id>/gpu-capability-manifest.v1.json` 供算力容量视图与孤儿清道夫发现：
+
+```bash
+PYTHONPATH=python python3 -B -S -m fertile_finance.runtime.research.node_selfcheck \
+  --root "$(mktemp -d)" --node-id local-research-node --emit-manifest-only
+```

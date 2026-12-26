@@ -116,12 +116,19 @@ def release(local: Local, *, confirm_inactive=False) -> None:
 class Machine:
     """Run the signed-off package in an isolated process, one attempt at a time."""
 
-    def __init__(self, scratch: Path, study: Study):
+    def __init__(
+        self,
+        scratch: Path,
+        study: Study,
+        *,
+        forbid_remote_holdout: bool = False,
+    ):
         self.scratch = scratch
         self.study = study
         self.plan = study.plan
         self.deadline = float("inf")
         self.environment = None
+        self.forbid_remote_holdout = forbid_remote_holdout
 
     def launch(self):
         pass
@@ -150,6 +157,11 @@ class Machine:
         return read_file(self.scratch / filename, MAX_RECORD)
 
     def submit(self, task: dict) -> bytes:
+        if task["frozen"] is not None and (
+            self.forbid_remote_holdout
+            or getattr(self.plan, "schema", "") == "research.v4"
+        ):
+            raise PermissionError("Uploading holdout.bin to remote worker is forbidden")
         if self.environment is None:
             self.launch()
             self.send("runner.pyz", self.study.runner)
@@ -172,8 +184,14 @@ class Colab(Machine):
         local: Local,
         account: str,
         check: Callable[[], None],
+        *,
+        forbid_remote_holdout: bool = False,
     ):
-        super().__init__(scratch, study)
+        super().__init__(
+            scratch,
+            study,
+            forbid_remote_holdout=forbid_remote_holdout,
+        )
         self.local = local
         self.name = "research-" + secrets.token_hex(8)
         self.account = digest(account.lower().encode())
@@ -236,6 +254,11 @@ class Colab(Machine):
             release(self.local)
 
     def send(self, name: str, data: bytes):
+        if (
+            self.forbid_remote_holdout
+            or getattr(self.plan, "schema", "") == "research.v4"
+        ) and "holdout" in name.lower():
+            raise PermissionError("Uploading holdout partition to Colab is forbidden")
         super().send(name, data)
         if name.endswith(".bin"):
             self._identity()

@@ -151,3 +151,33 @@ job run --grant "$CONTROL_GRANT" --validation-only --allow-colab --colab-account
 真实计划的每条数据操作都要提供对应的 `--grant`。控制端终端默认只输出状态，私有成果根里的 `run-<计划摘要>-validation.json` 和 `run-<计划摘要>-summary.json` 分别供验证和最终复核。只交付获准的部分，禁止将原始输入、权重、账号、令牌或完整结果区共享给 Agent、Git 或 CI。审批撤销时立即停止控制进程并核对释放。先按受信摘要取得计划描述文件，再核对用途和目的地。随后逐项复核权限并限制传输时长，已在执行的外部调用不能提供实时撤销保证。
 
 [决策记录](adr/ADR-0154-disposable-research.md) · [重新验收](../RUNBOOK.md#临时研究机验收)
+
+---
+
+## `research.v4` 多会话 Colab GPU 并行派单、两阶段锁定自举与孤儿会话清道夫
+
+除上文面向 `daily-ridge-v1` 的单会话 `research_runner` 控制端外，`research.v4` 矩阵与深度学习研究计划通过 [`colab_dispatcher.py`](../python/fertile_finance/runtime/research/colab_dispatcher.py)、[`colab_bootstrap.py`](../python/fertile_finance/runtime/research/colab_bootstrap.py) 与 [`colab_reaper.py`](../python/fertile_finance/runtime/research/colab_reaper.py) 在同一对 `research-in` / `research-out` Drive 交换目录上与 24h 研究节点协同执行（协议与策略账本见 [`research.v4` 协议](research-v4-protocol.md)，分区快照格式见 [Drive 研究快照发布与按需拉取](drive-research-library.md)）：
+
+1. **角色隔离与生产健康护栏（`ProductionHealthSignal`）**：
+   - Colab 派单器零接触 IBKR / ThetaData 凭据、交易数据库 / WAL 或委托网关（`assert_dispatcher_role_isolation` 对任何夹带生产密钥或 `history-drive` `crypt` 配置的输入直接拒绝）。
+   - 派单前核查只读 `ProductionHealthSignal`：当实时行情采集积压（`ingest_backlog_tripped`）或交易健康告警触发时，立即暂停新开 Colab 会话（零 `colab new` 调用），但**绝不中断已在途的 `finally` 收尾销毁与清道夫对账**。
+2. **策略自动授权与 `hosted_colab` 许可门禁**：
+   - 派单器优先使用 `PolicyGrantLedger`（`study-policy-grant.v1`）自动派生请求绑定授权并扣减滚动日额度，同时保留逐任务手工 `study-grant.v2` 回退。
+   - 派往 Colab 前逐一核验计划引用的全部数据集与上游因子 `Envelope` 必须处于 `visibility_partition == "dev"` 且同时具备 `hosted_colab == True` 与 `cross_device == True`。若任一对象 `hosted_colab == False`，立即阻断 Colab 派发（零会话分配），在 `research-out` 写入 `routes/<plan_digest>.json` 标记 `"route_to_local_node_only"` 及明确限制原因，交由在线 `data_local` / 24h 研究节点认领。
+3. **`colab new` 前的短租约仲裁与多会话 SQLite WAL 配额账本（`colab_sessions.sqlite`）**：
+   - 计划按 `1..max_parallel_shards` 确定性切分为并行矩阵/试验分片。**在执行 `colab new` 产生 GPU 计费前**，先在 `research-out` 执行读-写-读回校验短租约仲裁：若在线 24h 研究节点已持有有效短租约则跳过 `colab new` 并监控租约到期；仅当 24h 节点离线超时未提交分片回执时才无缝接管。
+   - 以 WAL 模式的 `colab_sessions.sqlite` 替代单会话 `active.json`，原子追踪 `session_name`、`endpoint`、`account_digest`、`plan_digest`、`shard_id`、`allocated_tier`、`estimated_vram_mb`、`reserved_cu` / `actual_cu`、`lease_expires_at`、`pre_existing_endpoints` 与生命周期状态，严格受 `max_concurrent_sessions` 和计算单元（CU）预算上限约束。
+   - 联动 `vram_scheduler.py` 按成本递增尝试候选 GPU 档位（`T4`、`L4`、`A100`、`H100`）：遇缺货顺延下一候选档位，遇运行期 CUDA OOM 在 `finally` 释放旧会话后自动对半缩减 `block_shape` / `batch_size`，仅当 `compute == "prefer_gpu"` 且 `cpu_fallback == True` 时受控回退 CPU；中途被抢占时仅在新建会话上从 `checkpoints/<plan_digest>/<shard_id>/` 已持久化的检查点续跑剩余未提交步数。
+4. **受限 Drive `dev` 分区直拉与 Holdout 零上传保证**：
+   - **严禁**调用 `google.colab.drive.mount`、严禁挂载 `/content/drive`、严禁注入 `history-drive` 主 `rclone crypt` 密钥、严禁上传或拉取任何 `holdout` 分区（`Machine` / `Colab` 在 `forbid_remote_holdout=True` 或 `research.v4` 下同样硬拦截 `holdout.bin` 上传）。
+   - 每个临时会话仅获注目录严格锁定到 `dev` 研究快照根目录（`root_folder_id`）、短期有效且只读的 `ScopedDevPullContext`，直接调用 `pull_research_partitions` 按需拉取目标列与时间窗分区并逐文件校验 SHA-256。
+5. **两阶段环境探测与哈希锁定 Wheelhouse 自举（`colab_bootstrap.py`）**：
+   - **阶段一（`probe_host`）**：用纯标准库快速探测 Python 版本、`nvidia-smi` 驱动与 CUDA 版本、可用显存/磁盘，以及预装大包（`torch`、`cupy`、`numpy`、`scipy`、`pyarrow`）版本；版本兼容时直接原地复用，避免重装数 GB 轮子。
+   - **阶段二（`bootstrap_missing_wheels` + `smoke_selfcheck`）**：对缺失或版本不匹配的依赖（如 `polars`、`exchange_calendars`、`optuna`、`safetensors`），仅从只读 Drive wheel 缓存目录按 `colab-wheel-manifest.v1` 拉取并逐文件核验字节长度与 SHA-256，随后以 `--no-index --no-deps --require-hashes` 离线安装（严禁任意未审查安装命令或外部包源 URL），再运行导入与矩阵算子冒烟自检，将环境与 wheel 摘要记入分片回执；**任一初始化步骤失败立即中止并调用 `colab stop` 销毁实例**。
+6. **`finally` 强制销毁与孤儿会话清道夫（`colab_reaper.py`）**：
+   - 所有正常完成、超时、运行异常、策略撤权与取消路径均在 `finally` 中擦除临时拉取令牌与本地暂存文件，执行 `colab stop` 并同时交叉核对 `colab sessions` 与 `colab usage`（`Active assignments`）。
+   - 周期性 `OrphanSessionReaper` 对账服务端 `colab sessions` + `colab usage` 与本地 `colab_sessions.sqlite`，立即停止控制端崩溃、断网或服务端延迟分配遗留的 `research-*` 孤儿实例（绝不误停 `pre_existing_endpoints` 中的外部会话），在剩余 CU 低于阈值时发出告警，并原子写出 `research_dispatcher.json`（含 `status`、`active_colab_sessions`、`max_colab_sessions`、`available_tiers`、`remaining_daily_cu`、`low_cu_alert`、`last_orphan_reap_at`、`reaped_orphans` 与 `online_research_nodes`）。
+
+```bash
+PYTHONPATH=python python3 -B -S -m unittest discover -s tests -p "test_colab_parallel_dispatcher_and_leases.py" -v
+```
