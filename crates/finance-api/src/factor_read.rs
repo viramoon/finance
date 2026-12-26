@@ -657,6 +657,10 @@ pub(crate) async fn evaluation(
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/factors", get(list))
+        .route(
+            "/api/v1/factors/screener",
+            get(crate::research_index::factor_screener),
+        )
         .route("/api/v1/factors/{id}/evaluations", get(evaluations))
         .route(
             "/api/v1/factors/{id}/evaluations/{evaluation_id}",

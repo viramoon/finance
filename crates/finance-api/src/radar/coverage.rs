@@ -15,7 +15,7 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json,
-    extract::{Query, rejection::QueryRejection},
+    extract::{Query, State, rejection::QueryRejection},
 };
 use chrono::{NaiveDate, Utc};
 use finance_collector::{
@@ -55,6 +55,8 @@ pub struct MinuteCoverage {
     days: Vec<CoverageDay>,
     detail: Option<NaiveDate>,
     bars: Vec<CoverageBar>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    watermarks: Option<super::watermarks::RadarSourceWatermark>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -64,6 +66,8 @@ pub struct CoverageDay {
     minutes: String,
     state: String,
     reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receipt: Option<super::watermarks::DayPartitionReceipt>,
 }
 
 impl CoverageDay {
@@ -152,6 +156,7 @@ impl Day {
             state: self.state.to_owned(),
             reason: self.reason,
             minutes: String::from_utf8(self.mask)?,
+            receipt: None,
         };
         let _ = out.gap_class(is_option);
         ensure!(
@@ -258,6 +263,7 @@ impl CoverageQuery {
             days,
             detail: self.detail,
             bars,
+            watermarks: None,
         })
     }
 }
@@ -265,6 +271,7 @@ impl CoverageQuery {
 #[utoipa::path(get,path="/api/v1/market/radar/coverage",params(CoverageQuery),
     responses((status=200,body=MinuteCoverage),(status=400,body=ErrorBody),(status=503,body=ErrorBody)))]
 pub(crate) async fn minute_coverage(
+    State(app): State<crate::AppState>,
     sources: ReadSources,
     query: Result<Query<CoverageQuery>, QueryRejection>,
 ) -> Result<Json<MinuteCoverage>, ApiError> {
@@ -282,16 +289,51 @@ pub(crate) async fn minute_coverage(
         .try_acquire_owned()
         .map_err(|_| unavailable())?;
     let dir = handle.options.root.clone();
+    let research_root = app.research_root.clone();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let (db, access) = if q.expiry.is_some() {
+        let is_opt = q.expiry.is_some();
+        let (db, access) = if is_opt {
             let policy = &cfg.theta.as_ref().context("options disabled")?.access;
             (options::open(&dir, policy.license.as_str())?, policy)
         } else {
             let policy = &cfg.ib.as_ref().context("underlying disabled")?.access;
             (options::open_ledger(&dir, "minutes-v1.sqlite")?, policy)
         };
-        q.load(&db, &cfg, now, access.clone())
+        let mut out = q.load(&db, &cfg, now, access.clone())?;
+        let wm_src = if is_opt {
+            super::watermarks::WatermarkSource::Options
+        } else {
+            super::watermarks::WatermarkSource::Ib
+        };
+        let (wm_summary, snap_covered) = super::watermarks::summarize_single_source_for_coverage(
+            &dir,
+            &research_root,
+            &cfg,
+            wm_src,
+            now,
+        )
+        .map_or((None, false), |(wm, cov)| (Some(wm), cov));
+        out.watermarks = wm_summary;
+        for day_item in &mut out.days {
+            day_item.receipt = if is_opt {
+                super::watermarks::load_option_day_receipt(
+                    &db,
+                    &out.symbol,
+                    day_item.session_date,
+                    snap_covered,
+                )
+            } else {
+                super::watermarks::load_ib_day_receipt(
+                    &db,
+                    &cfg,
+                    &out.symbol,
+                    day_item.session_date,
+                    snap_covered,
+                )
+            };
+        }
+        Ok::<_, anyhow::Error>(out)
     })
     .await
     .map_err(|_| unavailable())?

@@ -350,7 +350,7 @@
       "source": "使用本地临时目录、模拟双副本、固定时刻和虚构合约，检查读回、不可变索引、空间保护、策略预热及恢复。使用 sh scripts/export-history-review-sources.sh 导出审查源码。"
     },
     "crates/finance-api/src/radar/coverage.rs": {
-      "sha256": "3d9848f1a83edbb03b3c4b7252a249ebd07db85659f9a6ea8da79c2ff757ea0b",
+      "sha256": "5fe688dfa1bea02af2cafb42b1e9758c766f6129b9345ffec07f0cf7318f0ccf",
       "generator": "scripts/export-ingest-review-sources.sh",
       "seed": "fixed",
       "source": "分钟覆盖 DTO 和本地查询源码，只含时段边界与固定状态，无行情样本。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"

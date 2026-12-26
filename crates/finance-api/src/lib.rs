@@ -19,6 +19,7 @@ pub mod radar;
 mod read_store;
 pub mod read_stream;
 pub mod research;
+pub mod research_index;
 pub mod research_plans;
 pub mod strategy_bundle;
 use axum::{
@@ -204,7 +205,10 @@ pub fn router(state: AppState) -> Router {
 /// Same private local projections as the core API, without any account,
 /// job, subscription-demand, research control or execution endpoints.
 pub fn radar_router(state: AppState, sources: market_options::MarketReadSources) -> Router {
+    let reader = sources.radar.as_ref().map(|h| h.reader_context());
     market_options::radar_routes()
+        .merge(radar::watermarks::routes())
+        .layer(axum::Extension(reader))
         .layer(axum::Extension(Arc::new(sources)))
         .layer(middleware::from_fn(private_read))
         .with_state(state)
@@ -251,10 +255,12 @@ fn router_with_read_sources_and_accounts(
     sources: market_options::MarketReadSources,
     enable_accounts: bool,
 ) -> Router {
+    let radar_reader = sources.radar.as_ref().map(|h| h.reader_context());
     let restricted_reads = market_read::routes()
         .merge(backtest_review::routes())
         .merge(market_analytics::routes())
         .merge(factor_read::routes())
+        .merge(research_index::routes())
         .merge(market_context_metrics::routes())
         .merge(bundle_jobs::routes())
         .merge(paper_strategies::routes())
@@ -263,6 +269,7 @@ fn router_with_read_sources_and_accounts(
         .merge(accounts::routes(enable_accounts))
         .merge(jobs::contract_routes())
         .merge(market_options::routes(sources))
+        .merge(radar::watermarks::routes().layer(axum::Extension(radar_reader)))
         .layer(middleware::from_fn(private_read));
     Router::new()
         .route("/healthz/live", get(live))
@@ -299,6 +306,9 @@ fn router_with_read_sources_and_accounts(
         research_plans::register,
         research_plans::control,
         research_plans::index,
+        research_index::research_catalog,
+        research_index::research_lineage,
+        research_index::research_capacity,
         paper_strategies::validate,
         paper_strategies::register,
         paper_strategies::versions,
@@ -319,6 +329,7 @@ fn router_with_read_sources_and_accounts(
         factor_read::list,
         factor_read::evaluations,
         factor_read::evaluation,
+        research_index::factor_screener,
         market_context_metrics::calculate,
         decision_read::signals,
         binance_read::binance_status,
@@ -336,6 +347,8 @@ fn router_with_read_sources_and_accounts(
         radar::options::option_prints,
         radar::options::option_reconciliation,
         radar::coverage::minute_coverage,
+        radar::watermarks::radar_watermarks,
+        radar::watermarks::radar_option_overlay,
         market_options::analytics::exposure,
         market_options::analytics::history,
         market_options::flow::observations,
@@ -357,6 +370,53 @@ fn router_with_read_sources_and_accounts(
     components(schemas(
         radar::RadarScope,
         radar::RadarFocus,
+        radar::watermarks::RadarDecimalText,
+        radar::watermarks::WatermarkSource,
+        radar::watermarks::PendingBackfillWindow,
+        radar::watermarks::SettledSparseDrilldown,
+        radar::watermarks::DayPartitionReceipt,
+        radar::watermarks::PartitionReceiptDrilldown,
+        radar::watermarks::RadarSourceWatermark,
+        radar::watermarks::RadarWatermarksResponse,
+        radar::watermarks::UnderlyingOverlayBar,
+        radar::watermarks::OptionOverlayActivitySummary,
+        radar::watermarks::OptionOverlaySkewSummary,
+        radar::watermarks::OptionOverlayContractRow,
+        radar::watermarks::OptionOverlayResponse,
+        research_index::ResearchDecimalText,
+        research_index::ResearchLogicalCategory,
+        research_index::ResearchObjectRef,
+        research_index::ResearchLicenseSummary,
+        research_index::ResearchReviewState,
+        research_index::ScreenerFreshness,
+        research_index::ScreenerDatasetWindow,
+        research_index::ScreenerApplicabilityBounds,
+        research_index::FactorInstrumentRankRow,
+        research_index::FactorUniverseScreener,
+        research_index::FactorScreenerItem,
+        research_index::FactorScreenerResponse,
+        research_index::FormulaDagSummary,
+        research_index::OriginalSourceReference,
+        research_index::SampleIntervalSummary,
+        research_index::DataGapSummary,
+        research_index::ValidationHoldoutSummary,
+        research_index::CorrelationMatrixSummary,
+        research_index::ResearchArtifactMetadata,
+        research_index::ResearchEnvelopeView,
+        research_index::ResearchCatalogItem,
+        research_index::ResearchCatalogPage,
+        research_index::ResearchLineageNeighbor,
+        research_index::ResearchLineageEdge,
+        research_index::ResearchLineageIntegrity,
+        research_index::ResearchLineageResponse,
+        research_index::CapacitySnapshotState,
+        research_index::DispatcherStatus,
+        research_index::GpuTierName,
+        research_index::ResearchNodeState,
+        research_index::NodeVerificationMode,
+        research_index::ColabDispatcherCapacityView,
+        research_index::ResearchNodeCapacityView,
+        research_index::ResearchCapacityResponse,
         BacktestSummary,
         ErrorBody,
         ErrorDetail,
