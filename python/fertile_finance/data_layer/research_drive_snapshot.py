@@ -25,6 +25,7 @@ from time import time_ns
 from typing import Any, Protocol, runtime_checkable
 import zlib
 
+from ..core.source_events import observe
 from ..core.epoch import unix_nanos
 from ..core.object_ref import (
     OBJECT_CATEGORY_BY_KIND,
@@ -495,6 +496,7 @@ class RcloneScopedDriveTransport:
             cmd.extend(["--config", str(self._rclone_config)])
         return cmd
 
+    @observe("google_drive")
     def _invoke(
         self,
         *args: str,

@@ -17,6 +17,7 @@ from threading import Event
 from urllib.parse import urlencode
 import zlib
 
+from ..core.source_events import observe
 from ..core.market_protocol import DecimalText, U64Text
 from .history_archive import History, PublicationBudget
 from .history_partitions import canonical, sessions
@@ -103,12 +104,16 @@ def ledger_path(path: Path):
 
 def _records(port: int, endpoint: str, params: dict):
     query = urlencode({**params, "format": "csv"})
-    with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=90)) as client:
+    with (
+        observe("thetadata") as facts,
+        closing(http.client.HTTPConnection("127.0.0.1", port, timeout=90)) as client,
+    ):
         client.request(
             "GET", f"/v3/option/{endpoint}?{query}", headers={"Connection": "close"}
         )
         with client.getresponse() as res:
             if res.status == 472 and endpoint == "history/open_interest":
+                facts["outcome"] = "not_found"
                 return
             if res.status != 200:
                 raise RequestError(res.status)
@@ -137,6 +142,7 @@ def _records(port: int, endpoint: str, params: dict):
                 if None in row or None in row.values():
                     raise ValueError("partial contract row")
                 yield row
+            facts["download_bytes"] = count
             if expected and int(expected) != count:
                 raise ValueError("truncated contract response")
 
