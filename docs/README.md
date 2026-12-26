@@ -50,6 +50,7 @@ fertile 以 git submodule 引入 finance、web、frontend，agent 单独维护�
 - [历史价量补拉与逐笔归档](historical-pull.md)
 - [策略历史分区归档、预取和按需读取](history-archive.md)
 - [FRED 版本采集、预期交接与研究投影](macro-collection.md) · [ADR-0256](adr/ADR-0256-macro-collection.md)
+- [官方日程、经济数据与法定财报](official-sources.md) · [ADR-0257](adr/ADR-0257-official-feeds.md)
 - [宏观、消息和财报的时点归档与事件窗复算](macro-history.md)
 - [美股分钟补录和期权长期采集](integrations/market-ingest.md)
 - [期权链、逐笔证据与实收对账](integrations/option-history.md)
