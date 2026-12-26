@@ -314,7 +314,7 @@
       "source": "用 1 万个虚构标的、固定交易时钟和精确合成分钟验证队列。日历摘要由 history_partitions.sessions 在 2007 至 2035 年逐日输出日期和收盘分钟后计算。运行 cargo test --locked -p finance-api --lib radar::minute_sync。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
     },
     "docs/integrations/market-ingest.md": {
-      "sha256": "66edea9a7321034d7ac0bf54024cd9b4c7ba63a7abb31bf3345dd8139df65220",
+      "sha256": "d7efb05f940bedafc520126aae006a56772f9e59784bccb0686900a7218f3cda",
       "generator": "scripts/export-ingest-review-sources.sh",
       "seed": "fixed",
       "source": "说明文档只列出 OHLCV 文件的字段名、固定演示日期和虚构标的，不含行情样本。用 scripts/finance-ingest --help 核对参数。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"

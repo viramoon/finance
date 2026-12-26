@@ -542,7 +542,7 @@ fn load_research_snapshot_state(data_root: &Path, research_root: &Path) -> Resea
             && let Ok(mut stmt) = db.prepare(
                 "SELECT kind, visibility_partition, max(updated_at_ns), max(max_first_available_ts_ns)
                  FROM publish_watermarks
-                 WHERE visibility_partition = 'dev'
+                 WHERE visibility_partition = 'dev' AND object_id NOT LIKE 'feeds/%'
                  GROUP BY kind, visibility_partition",
             )
             && let Ok(mut rows) = stmt.query([])
@@ -585,6 +585,13 @@ fn load_research_snapshot_state(data_root: &Path, research_root: &Path) -> Resea
                 .unwrap_or_default();
             for entry in entries {
                 let env = entry.get("envelope").unwrap_or(entry);
+                if env
+                    .pointer("/ref/id")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|id| id.starts_with("feeds/"))
+                {
+                    continue;
+                }
                 let kind = env
                     .pointer("/ref/kind")
                     .or_else(|| entry.get("kind"))
@@ -635,17 +642,30 @@ fn load_archive_cache_watermarks(data_root: &Path) -> BTreeMap<WatermarkSource, 
         while let Ok(Some(r)) = rows.next() {
             let key = r.get::<_, String>(0).unwrap_or_default();
             let series = r.get::<_, String>(1).unwrap_or_default();
-            let token = format!("{series} {key}").to_ascii_lowercase();
-            let source = if token.contains("trade_quote") || token.contains("tape") {
-                WatermarkSource::Tape
-            } else if token.contains("option") || token.contains("theta") {
-                WatermarkSource::Options
-            } else if token.contains("bars.1m")
-                || token.contains("underlying")
-                || token.contains("ibkr")
-            {
-                WatermarkSource::Ib
-            } else {
+            let Some(source) = [series, key].iter().find_map(|value| {
+                let token = value.to_ascii_lowercase().replace('/', ".");
+                if [
+                    "thetadata.option.",
+                    "theta.option.",
+                    "thetadata.options.",
+                    "option.",
+                ]
+                .iter()
+                .any(|prefix| token.starts_with(prefix))
+                {
+                    Some(if token.contains(".trade_quote") {
+                        WatermarkSource::Tape
+                    } else {
+                        WatermarkSource::Options
+                    })
+                } else if token.starts_with("tape.") {
+                    Some(WatermarkSource::Tape)
+                } else if token.starts_with("ibkr.") {
+                    Some(WatermarkSource::Ib)
+                } else {
+                    None
+                }
+            }) else {
                 continue;
             };
             let receipt_ns = r

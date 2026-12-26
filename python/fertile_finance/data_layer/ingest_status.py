@@ -224,13 +224,16 @@ def _read_safe_json_file(path: Path) -> Any | None:
 
 
 def _classify_history_series_to_source(series: str, key: str) -> str | None:
-    token = f"{series} {key}".lower()
-    if "trade_quote" in token or "tape" in token:
-        return "tape"
-    if "option" in token or "theta" in token:
-        return "options"
-    if "bars.1m" in token or "underlying" in token or "ibkr" in token:
-        return "ib"
+    for value in (series, key):
+        token = value.lower().replace("/", ".")
+        if token.startswith(
+            ("thetadata.option.", "theta.option.", "thetadata.options.", "option.")
+        ):
+            return "tape" if ".trade_quote" in token else "options"
+        if token.startswith("tape."):
+            return "tape"
+        if token.startswith("ibkr."):
+            return "ib"
     return None
 
 
@@ -324,7 +327,7 @@ def _read_research_snapshot_watermarks(
                                       max(updated_at_ns) AS updated_ns,
                                       max(max_first_available_ts_ns) AS max_avail_ns
                                FROM publish_watermarks
-                               WHERE visibility_partition = 'dev'
+                               WHERE visibility_partition = 'dev' AND object_id NOT LIKE 'feeds/%'
                                GROUP BY kind, visibility_partition"""
                         ):
                             ts = (
@@ -370,6 +373,10 @@ def _read_research_snapshot_watermarks(
                 if not isinstance(env, Mapping):
                     continue
                 ref = env.get("ref", entry.get("ref", {}))
+                if isinstance(ref, Mapping) and str(ref.get("id", "")).startswith(
+                    "feeds/"
+                ):
+                    continue
                 kind = (
                     str(ref.get("kind", entry.get("kind", "")))
                     if isinstance(ref, Mapping)
@@ -402,6 +409,11 @@ def _read_research_snapshot_watermarks(
                         continue
                     env = doc.get("envelope")
                     if not isinstance(env, Mapping):
+                        continue
+                    ref = env.get("ref", {})
+                    if isinstance(ref, Mapping) and str(ref.get("id", "")).startswith(
+                        "feeds/"
+                    ):
                         continue
                     vis = str(env.get("visibility_partition", ""))
                     raw_ts = env.get("created_at_ns", env.get("as_of_ns"))

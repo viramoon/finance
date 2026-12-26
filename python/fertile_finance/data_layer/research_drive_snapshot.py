@@ -10,7 +10,8 @@ from configparser import ConfigParser, Error as ConfigError
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time
-from decimal import Decimal
+from decimal import Context, Decimal, Inexact, localcontext
+from zoneinfo import ZoneInfo
 from hashlib import sha256
 from importlib import import_module
 import json
@@ -1130,10 +1131,22 @@ def build_factor_panel_columns(
 
 
 def _session_open_utc_ns(day_iso: str) -> int:
-    """Compute standard 14:30 UTC session open nanosecond baseline for synthetic/ledger days."""
-    d = date.fromisoformat(day_iso)
-    dt = datetime.combine(d, time(14, 30), tzinfo=UTC)
-    return int(dt.timestamp()) * 1_000_000_000
+    """The v1 minute index is relative to the New York 09:30 open."""
+    dt = datetime.combine(
+        date.fromisoformat(day_iso), time(9, 30), tzinfo=ZoneInfo("America/New_York")
+    )
+    elapsed = dt.astimezone(UTC) - datetime(1970, 1, 1, tzinfo=UTC)
+    return (elapsed.days * 86_400 + elapsed.seconds) * 1_000_000_000
+
+
+def minute_notional(close: Decimal, volume: Decimal) -> Decimal:
+    """Reject loss at the research Decimal128 scale, even under hostile caller contexts."""
+    with localcontext(Context(prec=76)) as context:
+        context.traps[Inexact] = True
+        try:
+            return (close * volume).quantize(Decimal("0.0000000001"))
+        except ArithmeticError as exc:
+            raise DatasetContractError("inexact minute notional") from exc
 
 
 def extract_minutes_ledger_bars(
@@ -1141,10 +1154,23 @@ def extract_minutes_ledger_bars(
     *,
     timezone: str = "America/New_York",
     calendar: str = "XNYS",
-    adjustment_basis: str = "point_in_time_split",
-    corporate_action_revision: str = "rev-1",
+    adjustment_basis: str | None = None,
+    corporate_action_revision: str = "unverified",
 ) -> list[EquityBarRecord]:
-    """Bridge verified complete and settled-sparse sessions from minutes-v1.sqlite without catalog_key."""
+    """Inspect one supplier's local rows. Publication requires a verified partition plan."""
+    if (
+        calendar != "XNYS"
+        or timezone != "America/New_York"
+        or corporate_action_revision != "unverified"
+    ):
+        raise DatasetContractError(
+            "minutes-v1 has no alternative calendar or corporate action evidence"
+        )
+    if adjustment_basis not in (None, "raw_unadjusted", "split_adjusted"):
+        raise DatasetContractError(
+            "minutes-v1 cannot establish point-in-time adjustments"
+        )
+    supplier = None
     if not sqlite_path.is_file() or sqlite_path.is_symlink():
         raise TransportUnavailableError(f"Invalid minutes ledger path: {sqlite_path}")
     records: list[EquityBarRecord] = []
@@ -1168,6 +1194,17 @@ def extract_minutes_ledger_bars(
                ORDER BY day, symbol, venue"""
         )
         for row in cursor:
+            source = row["source"]
+            basis = {"ibkr": "split_adjusted", "databento": "raw_unadjusted"}.get(
+                source
+            )
+            if basis is None or adjustment_basis not in (None, basis):
+                raise DatasetContractError("source or price basis mismatch")
+            if supplier is not None and supplier != source:
+                raise DatasetContractError(
+                    "use a segmented minute plan across suppliers"
+                )
+            supplier = source
             day_str = str(row["day"])
             symbol = str(row["symbol"]).upper()
             venue = str(row["venue"]).upper()
@@ -1188,7 +1225,7 @@ def extract_minutes_ledger_bars(
                         frequency="1m",
                         timezone=timezone,
                         calendar=calendar,
-                        adjustment_basis=adjustment_basis,
+                        adjustment_basis=basis,
                         corporate_action_revision=corporate_action_revision,
                         exchange_ts_ns=ts_ns,
                         first_available_ts_ns=avail_ns,
@@ -1200,7 +1237,9 @@ def extract_minutes_ledger_bars(
 
             raw_bars = row["bars"]
             if raw_bars is None:
-                continue
+                raise DatasetContractError(
+                    "restore released minute data before projection"
+                )
             if isinstance(raw_bars, (bytes, bytearray)) and bytes(raw_bars).startswith(
                 b"Z1"
             ):
@@ -1238,6 +1277,26 @@ def extract_minutes_ledger_bars(
                     else str(daily_raw)
                 )
                 presence = str(daily_obj["presence"])
+                if (
+                    daily_obj.get("schema") != "settled-sparse.v1"
+                    or daily_obj.get("expected") != expected
+                    or daily_obj.get("observed") != row["actual"]
+                    or daily_obj.get("confirmations", 0) < 2
+                    or len(presence) != expected
+                    or set(presence) - {"b", "n"}
+                    or presence.count("b") != row["actual"]
+                ):
+                    raise DatasetContractError("invalid settled sparse evidence")
+            if (
+                set(bars_by_min)
+                != {
+                    571 + i
+                    for i in range(expected)
+                    if presence is None or presence[i] == "b"
+                }
+                or len(bars_by_min) != row["actual"]
+            ):
+                raise DatasetContractError("minute presence differs from the ledger")
 
             for idx in range(expected):
                 minute_key = 571 + idx
@@ -1252,7 +1311,7 @@ def extract_minutes_ledger_bars(
                             frequency="1m",
                             timezone=timezone,
                             calendar=calendar,
-                            adjustment_basis=adjustment_basis,
+                            adjustment_basis=basis,
                             corporate_action_revision=corporate_action_revision,
                             exchange_ts_ns=ts_ns,
                             first_available_ts_ns=avail_ns,
@@ -1268,7 +1327,7 @@ def extract_minutes_ledger_bars(
                     vol_dec = parse_exact_decimal(
                         bar_vals["volume"], field_name="volume_qty", allow_zero=True
                     )
-                    notional = (close_dec * vol_dec).quantize(Decimal("0.0000000001"))
+                    notional = minute_notional(close_dec, vol_dec)
                     records.append(
                         EquityBarRecord(
                             instrument_id=instrument_id,
@@ -1276,7 +1335,7 @@ def extract_minutes_ledger_bars(
                             frequency="1m",
                             timezone=timezone,
                             calendar=calendar,
-                            adjustment_basis=adjustment_basis,
+                            adjustment_basis=basis,
                             corporate_action_revision=corporate_action_revision,
                             exchange_ts_ns=ts_ns,
                             first_available_ts_ns=avail_ns,
@@ -2012,6 +2071,14 @@ class DriveResearchSnapshotPublisher:
         if dev_cutoff_ns > now_ns:
             raise PitLookaheadError("dev_cutoff_ns cannot exceed created_at_ns")
 
+        if (
+            kind == "dataset_bars"
+            and source.lower().startswith(("databento", "theta", "glbx"))
+            and not object_id.startswith("feeds/")
+        ):
+            raise DatasetContractError(
+                "non-IBKR bars require the isolated feeds/ object namespace"
+            )
         # Resolve canonical schema if omitted.
         resolved_cols, resolved_pk, resolved_freq = self._resolve_schema_spec(
             kind=kind,

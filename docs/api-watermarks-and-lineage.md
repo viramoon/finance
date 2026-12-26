@@ -14,6 +14,8 @@
 | [`crates/finance-api/src/radar/watermarks.rs`](../crates/finance-api/src/radar/watermarks.rs) | Rust (`finance-api::radar`) | `GET /api/v1/market/radar/watermarks`<br>`GET /api/v1/market/radar/option-overlay`<br>（及 `/api/v1/market/radar/coverage` 增量字段） | 三层水位汇总、单日缺口直达分区与处理回执下钻、受许可门禁保护且严格防 T+1 持仓量前视的时点 K 线+期权截面叠加 |
 | [`crates/finance-api/src/research_index.rs`](../crates/finance-api/src/research_index.rs) | Rust (`finance-api`) | `GET /api/v1/factors/screener`<br>`GET /api/v1/research/catalog`<br>`GET /api/v1/research/lineage`<br>`GET /api/v1/research/capacity` | 已核验发布的横截面因子排行、`ObjectRef` / `CatalogIndex` / `lineage-index.v1` 目录与正反向复用血缘遍历、托管 Colab 与 24h 研究节点算力容量只读汇总 |
 
+[按流发布的分钟分区](integrations/minute-source-plan.md)使用 `feeds/` 对象 ID 前缀，单独记录三层进度。Python 与 Rust 的旧四源水位均排除此命名空间，未识别的股票流与期货流不归入 IB 或期权。
+
 ### 三条常设红线
 
 1. **零浮点契约（`RadarDecimalText` / `ResearchDecimalText`）**：OpenAPI 导出的所有价格、行权价、成交量、成交额、持仓量（OI）、隐含波动率（IV）、偏度（Skew）、Greeks、Rank-IC、ICIR、净/毛收益率、换手率、相关性、组合权重与剩余计算单元（CU）一律使用带正则约束的精确十进制字符串（`type: "string"`）或精确整数，**严禁 `f64` / `f32` / JSON `number` 浮点泄漏**。快照文件出现裸 JSON 浮点数时直接按损坏快照拒绝（HTTP `500`）。

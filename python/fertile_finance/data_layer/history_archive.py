@@ -409,8 +409,34 @@ class History:
                 return item
         raise ValueError(f"missing or unverified history session {part.session.day}")
 
+    def cached_receipt(self, part: Partition) -> Receipt | None:
+        """Check local content without warming, fetching or touching the cache."""
+        self._authorize(part)
+        if self.db.is_symlink():
+            raise ValueError("invalid history cache index")
+        with closing(sqlite3.connect(f"{self.db.as_uri()}?mode=ro", uri=True)) as db:
+            row = db.execute(
+                "SELECT receipt FROM cache WHERE key=?", (part.key,)
+            ).fetchone()
+        if row is None:
+            return None
+        receipt = Receipt.decode(row[0], self.secret, part.key)
+        path = self._object(part.key)
+        if path.is_symlink() or not path.is_file():
+            return None
+        if path.stat().st_size != receipt.size or digest(path) != receipt.sha256:
+            raise ValueError("local archive differs from authenticated receipt")
+        return receipt
+
     @contextmanager
-    def lease(self, part: Partition, *, as_of: int | None = None, hold: int = 0):
+    def lease(
+        self,
+        part: Partition,
+        *,
+        as_of: int | None = None,
+        hold: int = 0,
+        local_only: bool = False,
+    ):
         """Pin one partition, including across processes and concurrent cleanup."""
         self._authorize(part)
         key = part.key
@@ -440,6 +466,8 @@ class History:
                 or path.stat().st_size != item.size
                 or digest(path) != item.sha256
             ):
+                if local_only:
+                    raise ValueError("restore archived partition before local replay")
                 with _locked(self.root / "admission.lock"):
                     item = self._fetch(
                         part, cutoff, hold, item, row["size"] if row else 0
