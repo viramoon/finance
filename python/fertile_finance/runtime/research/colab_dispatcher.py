@@ -75,6 +75,7 @@ from ...data_layer.research_drive_snapshot import (
     ScopedPullResult,
     ensure_sanitized_publisher_config,
 )
+from .execution_trace import SessionTrace
 from .colab_bootstrap import (
     ColabBootstrapReceipt,
     HostProbeReport,
@@ -1556,6 +1557,7 @@ class ParallelColabDispatcher:
             ctx_scratch_file.write_bytes(encode(pull_ctx.to_redacted_dict()))
             os.chmod(ctx_scratch_file, 0o600)
 
+            trace = SessionTrace(current="node_start")
             terminal_state = "stopped"
             stop_reason = "normal_completion"
             settled_cu: str | None = None
@@ -1566,6 +1568,7 @@ class ParallelColabDispatcher:
                 if not teardown_done:
                     terminal_state = "aborted_init"
                     stop_reason = "bootstrap_init_failed"
+                    trace.begin("release")
                     teardown_colab_session(
                         cli=self.colab_cli,
                         ledger=self.session_ledger,
@@ -1620,6 +1623,9 @@ class ParallelColabDispatcher:
                     now_ts=now_ts,
                 )
 
+                trace.environment = bootstrap_rec.environment_digest
+                trace.wheels = bootstrap_rec.wheel_manifest_digest
+                trace.begin("drive_sync")
                 # Pull ONLY scoped `dev` partitions directly from Drive (zero Holdout, zero mount!).
                 train_start_ns = parse_utc_nanos_str(
                     request.windows.train.start_ns, field_name="train.start_ns"
@@ -1644,9 +1650,12 @@ class ParallelColabDispatcher:
                     pulled_by_slot[ref.identity_slot] = pull_res
                     pulled_part_ids.extend(pull_res.pulled_partition_ids)
                     bytes_pulled += pull_res.bytes_transferred
+                    trace.downloaded = bytes_pulled
 
                 pull_audit = pull_ctx.to_redacted_dict()
 
+                trace.inputs = digest(encode(sorted(set(pulled_part_ids))))
+                trace.begin("cloud_verify")
                 # Load latest persisted shard checkpoint if resuming after preemption!
                 prior_ckpt = self.arbitrator.load_latest_checkpoint(
                     request.key, shard.experiment_id, shard.shard_id
@@ -1661,6 +1670,8 @@ class ParallelColabDispatcher:
                     0 if prior_ckpt is None else prior_ckpt.partial_observation_count
                 )
 
+                trace.resumed_step = start_step
+                trace.begin("compute")
                 # Execute remote verification script via Colab CLI (`exec`) with zero secrets/Holdout.
                 worker_script = session_scratch / f"run_{shard.shard_id}.py"
                 worker_script.write_text(
@@ -1726,6 +1737,7 @@ class ParallelColabDispatcher:
                         )
                     )
 
+                trace.begin("result")
                 wall_sec = max(1, min(30, request.budget.max_wall_seconds))
                 peak_vram = (
                     0
@@ -1788,7 +1800,9 @@ class ParallelColabDispatcher:
                     pull_context_audit=pull_audit,
                     completed_at=now_ts,
                 )
+                trace.begin("return")
                 self.arbitrator.commit_shard_receipt(receipt)
+                trace.output = receipt.output_digest
                 return receipt
 
             except ColabTierStockoutError as exc:
@@ -1827,6 +1841,7 @@ class ParallelColabDispatcher:
 
             finally:
                 if not teardown_done:
+                    trace.begin("release")
                     teardown_colab_session(
                         cli=self.colab_cli,
                         ledger=self.session_ledger,
@@ -1838,6 +1853,12 @@ class ParallelColabDispatcher:
                         wipe_callbacks=(pull_ctx.wipe,),
                         now_ts=now_ts,
                     )
+                trace.save_session(
+                    self.session_ledger.db_path,
+                    request.key,
+                    shard.shard_id,
+                    session_name,
+                )
 
         raise GpuAllocationError(
             f"Exhausted {max_attempts} Colab retry attempts for {shard.shard_id}: {last_err}"
