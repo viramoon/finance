@@ -490,6 +490,59 @@ class Web3ExecutionGate:
                 )
             return bool(updated.rowcount)
 
+    def lookup_order(self, group, order_id):
+        """Keep terminal tickets addressable for duplicates and late executions."""
+        with self._lock:
+            if self._groups.get(group.group_id) is not group:
+                raise Web3RiskError("unknown_group")
+            row = self._db.execute(
+                "SELECT ticket,terminal FROM reservations WHERE group_id=? AND order_id=?",
+                (group.group_id, order_id),
+            ).fetchone()
+            if row is None:
+                raise Web3RiskError("unknown_order")
+            return Web3Order(**json.loads(row[0])), row[1]
+
+    def record_funding(
+        self,
+        group,
+        slot_id,
+        settlement_id,
+        at_ms,
+        position_qty,
+        mark_price,
+        funding_rate,
+        now_ns,
+    ):
+        _ns(now_ns)
+        with self._transaction():
+            if (
+                self._groups.get(group.group_id) is not group
+                or slot_id not in group.slots
+            ):
+                raise Web3RiskError("unknown_slot")
+            slot = group.slots[slot_id]
+            replay = settlement_id in slot.funding_settlements
+            amount = slot.record_funding_settlement(
+                settlement_id,
+                at_ms,
+                slot.spec.instrument_id,
+                position_qty,
+                mark_price,
+                funding_rate,
+            )
+            if not replay:
+                self._audit(
+                    group.group_id,
+                    now_ns,
+                    "funding",
+                    "ok",
+                    slot_id=slot_id,
+                    settlement_id=settlement_id,
+                    settlement=asdict(slot.funding_settlements[settlement_id]),
+                )
+            return amount
+
     def record_fill(self, group, order_id, fill_id, qty, price, now_ns, fee=None):
         """Apply once, even when fills are replayed after cancel or a restart."""
         qty, price = (
