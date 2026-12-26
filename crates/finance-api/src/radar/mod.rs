@@ -16,6 +16,7 @@ mod state;
 mod store;
 mod tape;
 mod theta;
+pub(crate) mod watermarks;
 pub use config::Config;
 pub(crate) use model::{RadarFocus, RadarScope};
 pub use state::trial::evidence;
@@ -53,6 +54,16 @@ pub struct Handle {
     interest: interest::Interest,
     alerts: Option<Arc<std::sync::Mutex<Journal>>>,
     tx: Sender,
+}
+
+impl Handle {
+    pub(crate) fn reader_context(&self) -> watermarks::RadarReaderContext {
+        watermarks::RadarReaderContext {
+            root: self.options.root.clone(),
+            limit: self.options.limit.clone(),
+            config: self.config.clone(),
+        }
+    }
 }
 
 /// Called only from the blocking SQLite owners. Retain the same command
