@@ -79,6 +79,19 @@ IBKR 可设置 `options.flex_xml` 为私有 Activity Flex XML 文件路径。使
 - 严格拒绝 `sum(sub.allocated_capital) > entity.verified_capital` 的超额分配，也拒绝将任一子账户的分配额缩减至其当前 `reserved_cash + 持仓占用成本` 以下或超过其当前 `available_cash`。
 - 外部券商手工成交与未归因资金调整单独记入 `external_unassigned`，不混入任何策略虚拟子账户。账本始终保持逐分守恒恒等式 `sum(sub.available_cash + sub.reserved_cash + sub.cost_basis) + unallocated_cash + external_unassigned.cash + external_unassigned.cost_basis == entity_cash + entity_cost_basis`。与券商回报对账时逐项核对总现金、总成本与汇总持仓，显式返回现金差额、成本差额、持仓差额与 `external_unassigned` 活动标记，不静默吞并或掩盖差异。
 
+## Web3 跨账号策略组
+
+[合约规格](../python/fertile_finance/core/web3_types.py)与[策略组账本](../python/fertile_finance/domain/cross_account_group.py)用于隔离的离线核算和下单前风控。它们不复用只读账户进程的连接或凭据。每个 `AccountSlotLedger` 对应一个中性槽位别名、一个环境、一个场所产品和一份线性合约规格。别名只含小写字母、数字及下划线，以字母开头，最长 32 个字符，禁用连字符、钱包前缀和连续四位以上数字。槽位保留真实的 `testnet` 环境标签，底层 `EntityLedger` 对该环境按模拟本金记账。
+
+- 每个槽位独占一份实体本金账本，复用其 FIFO 持仓簿核算成交。持仓数量带方向，乘合约乘数得基币数量。现货按成本扣减现金，杠杆固定为 1，禁止卖空。永续只计已实现损益、手续费、返佣和资金费，开空不增加名义现金。初始保证金为盯市名义金额除以配置杠杆，可用保证金为盯市权益扣除初始保证金。下单额度在[执行门禁](target-execution.md)核验，成交回报即使低于最小整单金额也要入账。
+- 永续资金费按 `-持仓数量 × 标记价 × 乘数 × 资金费率` 入账。按槽位去重结算编号，重复相同事实返回零，冲突报错。`funding_pnl`、毛已实现损益 `realized_pnl`、正手续费 `trading_fees_paid` 与返佣 `maker_rebates_earned` 分列。首次显式标记前以成交价估值，之后仅 `update_mark` 更新标记。
+- `StrategyAccountGroup` 只接受同环境槽位。做市至少一个，资金费率或价差套利至少两个。`net_base_delta` 按基币分别相加持仓和各槽位带符号的在途预留。按同基币各槽位标记价及订单参考价中最高的美元价格计算绝对敞口，跨基币相加。跨币价差不会改变基币 Delta。套利稳态要求逐币为零，在途受金额和时长双限制，做市受净库存上限限制。
+- Hyperliquid 以 USDC、Binance 以 USDT 结算。未注入参考价的币种按 1 美元作合成估值。使用外部报价时由调用方提供两币的 `observed_ns` 和汇率。未来或过期报价报 `stale_fx_quote`，脱锚超限报 `stablecoin_depeg_breach`，已过期的报价不会退回平价。即使组合净敞口为零，仍检查每个结算币。
+- 有仓位时，保证金缓冲基点为 `(盯市权益 − 维持保证金) × 10000 / 盯市名义金额`。任一永续槽位到达预警线，全组只允许减仓。触及更低的减仓线时，`derisk_intents()` 按标记价和 Taker 费率估算恢复至预警线上方所需的减仓量，按两侧基币步长最小公倍数向上对齐，生成等量的多空减仓意图。缺少可配对数量时报告 `unpairable_derisk`。实际成交后须重新盯市，整个过程不发起提币或跨账户划转。
+- `CrossAccountRiskProfile.digest` 绑定版本与规范化十进制阈值。四种环境 `simulate`、`testnet`、`paper` 和 `live` 的槽位与组初始均为 `execution_enabled = False`。重启后按持久化门禁规则重新确认，先从已核对的事实重建内存持仓与资金费流水。
+
+纯合成验收运行 `PYTHONPATH=python python3 -B -m unittest discover -s tests -p 'test_web3_*.py' -v`。
+
 ## 离线验证
 
 在锁定的 SDK 环境运行 `PYTHONPATH=python python -B -m unittest discover -s tests -p 'test_accounts*.py' -v` 与 `PYTHONPATH=python python3 -B -m unittest discover -s tests -p 'test_subaccount_ledger_and_risk.py' -v`，另运行 `cargo test --locked -p finance-api --lib accounts::`。使用 `sh scripts/export-account-review-sources.sh` 可导出合成测试和 SDK 特殊值对应的当前源码。
