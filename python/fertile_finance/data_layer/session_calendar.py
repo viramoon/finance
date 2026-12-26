@@ -1,4 +1,4 @@
-"""One XNYS session clock for admission and point-in-time replay."""
+"""Shared daily identity and XNYS clock for admission and point-in-time replay."""
 
 from datetime import date
 from functools import lru_cache
@@ -22,3 +22,9 @@ def sessions(start, end):
         label.date(): unix_nanos(close.value)
         for label, close in nyse().schedule.loc[str(start) : str(end), "close"].items()
     }
+
+
+def immutable_lineage(label: str) -> bool:
+    return "yahoo" not in label.casefold() and not re.search(
+        r"(?:^|[ .@/()_-])(current|latest)(?:$|[ .@/()_-])", label, re.I
+    )

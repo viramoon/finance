@@ -286,17 +286,21 @@ fn sha256_valid(digest: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
+pub(crate) fn immutable_lineage(label: &str) -> bool {
+    let label = label.to_ascii_lowercase();
+    !label.contains("yahoo")
+        && !label
+            .split(['@', '.', '/', '-', '_', ' ', '(', ')'])
+            .any(|token| matches!(token, "current" | "latest"))
+}
+
 fn valid_source(label: &str) -> bool {
     (1..=120).contains(&label.len())
         && label.as_bytes()[0].is_ascii_alphanumeric()
         && label
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b" ._()/-".contains(&b))
-        && !label.to_ascii_lowercase().contains("yahoo")
-        && !matches!(
-            label.trim().to_ascii_lowercase().as_str(),
-            "latest" | "current"
-        )
+        && immutable_lineage(label)
 }
 
 fn valid_license(policy: &LocalLicense, now: i64, review: bool) -> bool {

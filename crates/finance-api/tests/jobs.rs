@@ -391,6 +391,8 @@ async fn retired_source_stale_rights_and_changed_partitions_cannot_enter_new_job
         ),
         ("price_basis", json!("split_adjusted")),
         ("source", json!("Yahoo Finance")),
+        ("source", json!("Reviewed (LATEST)")),
+        ("source", json!("archive/current/v1")),
         ("asset_type", json!("index")),
         ("source_sha256", json!("invalid")),
         ("availability", json!("unknown")),

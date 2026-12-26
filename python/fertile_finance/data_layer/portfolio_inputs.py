@@ -62,6 +62,7 @@ class PortfolioAsset:
         *,
         raw_split_free_reviewed: bool,
         fixture_zero_volume: bool = False,
+        include_warmup: bool = False,
     ) -> "PortfolioAsset":
         """Read only the asset role. The session verifies identity, basis and clocks."""
         if raw_split_free_reviewed is not True:
@@ -78,7 +79,8 @@ class PortfolioAsset:
             bars = tuple(
                 _native_quote(kind, row, row.close_ns)
                 for row in series.rows
-                if isinstance(row, DailyQuote) and row.session >= session.start
+                if isinstance(row, DailyQuote)
+                and (include_warmup or row.session >= session.start)
             )
             return cls(
                 cash_equity(instrument_id),

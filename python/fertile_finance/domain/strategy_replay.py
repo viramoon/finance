@@ -3,26 +3,30 @@
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, timedelta
+from decimal import localcontext
 import hashlib
 import json
 import re
 
 from ..core.portfolio_contracts import UniverseSnapshot
+from ..core.research_decimal import EXACT_RESEARCH_CONTEXT
 from ..data_layer.portfolio_inputs import PortfolioAsset
-from ..data_layer.replay_session import DailyQuote, FrozenSeries, ReplaySession
+from ..data_layer.session_calendar import immutable_lineage
+from ..data_layer.replay_session import (
+    DailyQuote,
+    FrozenSeries,
+    ReplaySession,
+)
 from ..data_layer.research_catalog import (
     ResearchError,
     ID,
-    bar_type,
-    cash_equity,
     iso_date,
     nyse,
     price,
 )
 from .strategy_plan import SHA256, canonical_sha256
 
-from nautilus_trader.model.objects import Quantity, Price
-from nautilus_trader.model.data import Bar
+from nautilus_trader.model.objects import Quantity
 
 from ..core.epoch import unix_nanos
 
@@ -135,6 +139,8 @@ def _bars(rows, instruments, schedule, first, last, replay_end):
                 # The v1 replay consumes the exact row available at the decision close.
                 # A late release cannot create a retroactive signal or execution quote.
                 late += 1
+    for rows_for_asset in quotes.values():
+        rows_for_asset.sort(key=lambda quote: quote.session)
     return quotes, digest_rows, late
 
 
@@ -163,8 +169,7 @@ def _decode(raw, digest, plan, start, end):
     ):
         raise ValueError("Replay references differ from the compiled plan")
     if metadata["price_basis"] != "raw_split_free_reviewed" or any(
-        "yahoo" in ref.casefold()
-        or re.search(r"(?:^|[.@/_-])(current|latest)(?:$|[.@/_-])", ref, re.I)
+        not immutable_lineage(ref)
         for ref in (metadata["bars_ref"], metadata["universe_ref"])
     ):
         raise ValueError("Expected reviewed raw prices and immutable replay references")
@@ -214,7 +219,7 @@ def _decode(raw, digest, plan, start, end):
         or len(set(keys)) != len(keys)
     ):
         raise ValueError("Expected unique USD XNYS cash-equity IDs")
-    instruments = {key: bar_type(key) for key in sorted(keys)}
+    instruments = dict.fromkeys(sorted(keys))
     snapshots = _membership(doc["membership"], instruments, schedule)
     if not snapshots or snapshots[0].date > first or snapshots[-1].date > last:
         raise ValueError("Membership must cover the replay range")
@@ -234,7 +239,7 @@ def _decode(raw, digest, plan, start, end):
                 "stock",
                 metadata["bars_ref"],
                 metadata["bars_ref"].rsplit("@", 1)[-1],
-                tuple(sorted(quotes[key], key=lambda row: row.session)),
+                tuple(quotes[key]),
                 license_id="approved-local-replay",
                 sparse=True,
                 partition_sha256=parts[key],
@@ -246,22 +251,8 @@ def _decode(raw, digest, plan, start, end):
         history_start=first,
     )
     assets = tuple(
-        PortfolioAsset(
-            cash_equity(key),
-            tuple(
-                Bar(
-                    instruments[key],
-                    *(
-                        Price.from_decimal(v)
-                        for v in (row.open, row.high, row.low, row.close)
-                    ),
-                    Quantity.from_decimal(row.volume),
-                    row.close_ns,
-                    row.close_ns,
-                )
-                for row in session.daily("asset", key).rows
-            ),
-            True,
+        PortfolioAsset.from_session(
+            session, key, raw_split_free_reviewed=True, include_warmup=True
         )
         for key in instruments
     )
@@ -327,7 +318,8 @@ def _decode(raw, digest, plan, start, end):
 
 def load_strategy_replay(raw, digest, plan, start, end):
     try:
-        return _decode(raw, digest, plan, start, end)
+        with localcontext(EXACT_RESEARCH_CONTEXT):
+            return _decode(raw, digest, plan, start, end)
     except ResearchError as exc:
         if exc.code in {"no_data", "strategy_snapshot_range"}:
             raise

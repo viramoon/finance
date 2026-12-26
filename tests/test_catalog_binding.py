@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
+from typing import Any
 import unittest
 from unittest.mock import patch
 
@@ -36,7 +37,7 @@ class CatalogBindingTests(unittest.TestCase):
         self.catalog = self.root / "catalog"
         self.manifest = self.catalog / self.key / "dataset.json"
         self.queue = self.root / "jobs.sqlite3"
-        self.params = dict(
+        self.params: dict[str, Any] = dict(
             instrument=self.key,
             asset_type="stock",
             source="Reviewed data",
@@ -85,6 +86,8 @@ class CatalogBindingTests(unittest.TestCase):
             },
             {"license_expires_ns": 1},
             {"source": "current"},
+            {"source": "Reviewed (LATEST)"},
+            {"source": "archive/current/v1"},
         ):
             with self.subTest(changes=changes), self.assertRaises(ResearchError):
                 import_catalog(self.catalog, self.source, **(self.params | changes))

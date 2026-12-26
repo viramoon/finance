@@ -89,6 +89,11 @@ class SessionTests(unittest.TestCase):
                     None, "TEST.XNYS", self.start, self.end, binding=binding, warmup=3
                 )
 
+    def test_mutable_lineage_and_retired_inputs_refused_without_restore(self):
+        for source in ("current", "bars@latest", "archive/CURRENT/v1", "yahoo daily"):
+            with self.subTest(source=source), self.assertRaises(ResearchError):
+                self.bind(replace(self.base, source=source))
+
     def test_invalid_decimal_and_price_precision(self):
         for price in ("1E-100000000", "10.0001", "NaN", "1E+100000000"):
             rows = (replace(self.rows[0], low=Decimal(price)), *self.rows[1:])
@@ -144,6 +149,42 @@ class SessionTests(unittest.TestCase):
             with self.assertRaises(ResearchError):
                 reopen(expected=session.manifest)
             connect.assert_not_called()
+
+    def test_configured_strategy_only_receives_closed_history_offline(self):
+        from fertile_finance.runtime.strategy_backtest import (
+            run_config_strategy_backtest,
+        )
+        from test_strategy_backtest import _plan
+        from test_strategy_replay import fixture, load
+
+        first_signal = date(2024, 1, 3)
+        seen = []
+
+        def observe(bars, component, parameters):
+            seen.append(bars[-1].ts_event)
+            return Decimal(1)
+
+        with patch("socket.socket.connect", side_effect=AssertionError) as network:
+            replay = load(fixture(), start=first_signal)
+            first_close = sessions(first_signal, first_signal)[first_signal]
+            warmup = replay.assets[0].bars[0]
+            self.assertLess(warmup.ts_event, first_close)
+            self.assertEqual(warmup.close.precision, 2)
+            self.assertEqual(warmup.volume.precision, 0)
+            result = run_config_strategy_backtest(
+                plan=_plan(("Sleeve",)),
+                assets=replay.assets,
+                universe=replay.membership,
+                start=replay.start,
+                end=replay.end,
+                history_start=replay.history_start,
+                indicator_evaluator=observe,
+            )
+            self.assertIn(first_close, seen)
+            self.assertEqual(result.fills[0]["signal_date"], first_signal)
+            self.assertEqual(result.fills[0]["fill_date"], replay.end)
+            self.assertEqual(replay.data["input_manifest"]["visibility"], "public")
+            network.assert_not_called()
 
     def test_rate_clock_index_gaps_and_freeze_cutoff(self):
         first, half, last = self.rows
