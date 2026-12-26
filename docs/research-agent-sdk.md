@@ -293,3 +293,13 @@ python3 -B scripts/check_python_static.py format
 python3 -B scripts/data_guard.py staged
 git diff --check
 ```
+
+### 逐决策冻结与重算（#270）
+
+`template(..., clock="public")` 默认按公开可见时间回放。`clock="recorded"` 同时要求原始数据已实收。CLI 的 `template`、`sample` 对应 `--clock`。计划在 `search_space.param_grid.pit_clock` 固定唯一时钟，参与摘要。`reuse` 继承它，混用或覆盖时拒绝。只按列取样仍读取两个时间字段作过滤，响应只返回请求的列。
+
+对齐后的每根已闭合柱以 `exchange_ts_ns` 作决策时刻。按[逐格契约](research-data-contracts.md#逐格可见性)先排除迟到及冲突值，再交给 DAG、标签、训练和组合。缺成分仍占原时间槽，截面只对有效成分排名，EMA 按缺失策略重置。09:41 的柱若 09:45 才公开，09:42 连同其他标的的排名都不使用该值。09:45 可查原始记录，本策略不回填历史，需另立研究版本才能改变决策规则。若历史批次只有整日入库时间，严格回放可能无可用样本。应补充有据可查的可见时间，禁止把下载时间倒推成历史到达时间。
+
+区分回放决策与物化查询。按实收时钟挖掘的因子已经按原始实收时刻筛选，同一时钟的下游模拟复用该决策面板。对物化结果按 `sample(clock="recorded")` 查询时还须等到面板自身的记录时间。模型早停、相关矩阵与组合选优使用验证期，故在研究冻结前不发布为当时可见的结果。
+
+旧版 SDK 未带 `decision-close.v2` 的面板停止采样及复用。对旧队列用 `results` 查看 `pit_recompute_required`，先用 `lineage(direction="reverse")` 盘点下游，再从原始不可变引用用新研究 ID、请求 ID 和版本逐层重跑。保留旧回执和原始证据。复验运行 `PYTHONPATH=python python -B -m unittest discover -s tests -p test_sdk_decision_clock.py`。

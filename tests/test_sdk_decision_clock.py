@@ -1,0 +1,252 @@
+"""Single-source PIT regression across raw samples, mining and downstream reuse."""
+
+from dataclasses import replace
+from datetime import datetime
+from decimal import Decimal
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from zoneinfo import ZoneInfo
+
+from fertile_finance.core.object_ref import LicensePolicy, ObjectRef
+from fertile_finance.core.research_dataset import EquityBarRecord, PitLookaheadError
+from fertile_finance.data_layer.research_drive_snapshot import (
+    DriveResearchSnapshotPublisher,
+    LocalDirectoryTransport,
+)
+from fertile_finance.runtime.research.agent_sdk import ResearchAgentSDK
+
+START = (
+    int(datetime(2025, 1, 6, 9, 31, tzinfo=ZoneInfo("America/New_York")).timestamp())
+    * 10**9
+)
+MINUTE = 60 * 10**9
+EVENT = START + 10 * MINUTE
+EARLY = EVENT + MINUTE
+RECEIPT = EVENT + 4 * MINUTE
+CUTOFF = START + 23 * MINUTE
+NOW = 1_737_000_000
+
+
+def seed(workspace: Path, price: str, *, public=RECEIPT, revision=False):
+    publisher = DriveResearchSnapshotPublisher(
+        dev_transport=LocalDirectoryTransport(workspace / "dev_snapshots", create=True),
+        holdout_transport=LocalDirectoryTransport(
+            workspace.parent / "holdout", create=True
+        ),
+        state_dir=workspace / "publisher",
+    )
+    rows = []
+    for i, symbol in enumerate(("AAA", "BBB", "CCC", "DDD")):
+        for j in range(24):
+            ts = START + j * MINUTE
+            px = Decimal("100") + Decimal((i * 3 + j * (i + 1)) % 11) / 100
+            row = EquityBarRecord(
+                instrument_id=f"{symbol}.XNAS",
+                listing_root=symbol,
+                timezone="America/New_York",
+                calendar="XNYS",
+                frequency="1m",
+                adjustment_basis="raw_unadjusted",
+                corporate_action_revision="r0",
+                gap_status="bar",
+                exchange_ts_ns=ts,
+                first_available_ts_ns=ts,
+                recorded_ts_ns=ts,
+                open_px=px,
+                high_px=Decimal("103"),
+                low_px=Decimal("97"),
+                close_px=px,
+                volume_qty=Decimal(10),
+                amount_notional=px * 10,
+            )
+            if ts == EVENT and i == 0:
+                if revision:
+                    rows.append(row)
+                row = replace(
+                    row,
+                    first_available_ts_ns=public,
+                    recorded_ts_ns=RECEIPT,
+                    corporate_action_revision="r1",
+                    close_px=Decimal(price),
+                )
+            rows.append(row)
+    result = publisher.publish_dataset(
+        kind="dataset_bars",
+        object_id="synthetic/minute",
+        version=1,
+        source="synthetic",
+        frequency="1m",
+        license_policy=LicensePolicy(
+            license_id="synthetic",
+            cross_device=True,
+            hosted_colab=True,
+            display_allowed=True,
+            derive_allowed=True,
+        ),
+        dev_cutoff_ns=CUTOFF,
+        created_at_ns=CUTOFF,
+        rows=rows,
+    )
+    assert result.dev_manifest is not None
+    return ResearchAgentSDK(workspace), result.dev_manifest.envelope.ref
+
+
+def mine(sdk: ResearchAgentSDK, clock="public"):
+    plan = sdk.template("factor_mining", clock=clock)["data"]["plan"]
+    sdk.submit(plan, mode="publish", now_ts=NOW)
+    result = sdk.execute_plan(plan["request_id"], now_ts=NOW)
+    return [
+        ObjectRef.from_dict(ref)
+        for ref in result["data"]["emitted_refs"]
+        if ref["kind"] == "factor_panel"
+    ]
+
+
+def observed(sdk, panels, end=EARLY):
+    return {
+        ref.id: sdk.sample(ref, as_of_ns=end, start_ns=EVENT, limit=100)["data"]["rows"]
+        for ref in panels
+    }
+
+
+class DecisionClockTests(unittest.TestCase):
+    def test_delayed_input_is_immutable_across_prices_and_cache_hits(self):
+        observations = []
+        for price in ("99.20", "101.20"):
+            with TemporaryDirectory() as tmp:
+                sdk, bars = seed(Path(tmp) / "ws", price)
+                refs = mine(sdk)
+                self.assertEqual(len(refs), 4)
+                early = sdk.sample(
+                    bars, as_of_ns=EARLY, start_ns=EVENT, end_ns=EVENT, symbols=["AAA"]
+                )
+                self.assertEqual(early["data"]["rows"], [])
+                seen = observed(sdk, refs)
+                cached = ResearchAgentSDK(sdk.workspace_root)
+                self.assertEqual(
+                    cached.execute_plan("req-factor-mining-v1", now_ts=NOW)["status"],
+                    "already_complete",
+                )
+                self.assertEqual(observed(cached, refs), seen)
+                self.assertTrue(all(seen.values()))
+                observations.append(seen)
+                late = sdk.sample(
+                    bars,
+                    as_of_ns=RECEIPT,
+                    start_ns=EVENT,
+                    end_ns=EVENT,
+                    symbols=["AAA"],
+                )
+                self.assertEqual(len(late["data"]["rows"]), 1)
+        self.assertEqual(observations[0], observations[1])
+        self.assertFalse(
+            any(
+                row["instrument_id"] == "AAA" and row["exchange_ts_ns"] == EVENT
+                for rows in observations[0].values()
+                for row in rows
+            )
+        )
+
+    def test_recorded_clock_is_pinned_through_reuse_and_narrow_projection(self):
+        for clock in ("public", "recorded"):
+            with self.subTest(clock=clock), TemporaryDirectory() as tmp:
+                sdk, bars = seed(Path(tmp) / "ws", "101.20", public=EVENT)
+                raw = sdk.sample(
+                    bars,
+                    clock=clock,
+                    as_of_ns=EARLY,
+                    start_ns=EVENT,
+                    end_ns=EVENT,
+                    symbols=["AAA"],
+                    columns=["close_px"],
+                )
+                self.assertEqual(len(raw["data"]["rows"]), int(clock == "public"))
+                refs = mine(sdk, clock)
+                self.assertEqual(len(refs), 4)
+                for rows in observed(sdk, refs).values():
+                    self.assertEqual(
+                        any(
+                            r["exchange_ts_ns"] == EVENT and r["instrument_id"] == "AAA"
+                            for r in rows
+                        ),
+                        clock == "public",
+                    )
+                # The derived object itself was only materialized at freeze.
+                self.assertFalse(
+                    sdk.sample(
+                        refs[0],
+                        as_of_ns=EARLY,
+                        clock="recorded",
+                        columns=["factor_value"],
+                    )["data"]["rows"]
+                )
+                plan = sdk.reuse(
+                    "req-factor-mining-v1", next_task_type="factor_correlation"
+                )["data"]["plan"]
+                self.assertEqual(
+                    plan["search_space"]["param_grid"]["pit_clock"], [clock]
+                )
+                self.assertTrue(sdk.validate(plan, now_ts=NOW)["ok"])
+                plan["search_space"]["param_grid"]["pit_clock"] = [
+                    "recorded" if clock == "public" else "public"
+                ]
+                self.assertFalse(sdk.validate(plan, now_ts=NOW)["ok"])
+
+    def test_late_revision_cannot_rewrite_on_time_observation_or_model(self):
+        histories = []
+        for price in ("99.20", "101.20"):
+            with TemporaryDirectory() as tmp:
+                sdk, _ = seed(Path(tmp) / "ws", price, revision=True)
+                refs = mine(sdk)
+                seen = observed(sdk, refs, CUTOFF)
+                self.assertTrue(
+                    all(
+                        any(
+                            r["exchange_ts_ns"] == EVENT and r["instrument_id"] == "AAA"
+                            for r in rows
+                        )
+                        for rows in seen.values()
+                    )
+                )
+                plan = sdk.reuse(
+                    "req-factor-mining-v1",
+                    next_task_type="deep_learning_factor",
+                    request_id="req-causal-model",
+                )["data"]["plan"]
+                plan["search_space"]["param_grid"]["epochs"] = ["2"]
+                sdk.submit(plan, mode="publish", now_ts=NOW)
+                trained = sdk.execute_plan("req-causal-model", now_ts=NOW)
+                panel = next(
+                    ObjectRef.from_dict(ref)
+                    for ref in trained["data"]["emitted_refs"]
+                    if ref["kind"] == "factor_panel"
+                )
+                self.assertEqual(sdk.sample(panel, as_of_ns=EARLY)["data"]["rows"], [])
+                predicted = sdk.sample(panel, as_of_ns=CUTOFF, limit=100)["data"][
+                    "rows"
+                ]
+                self.assertTrue(predicted)
+                self.assertTrue(
+                    all(int(r["first_available_ts_ns"]) == CUTOFF for r in predicted)
+                )
+                histories.append((seen, predicted))
+        self.assertEqual(histories[0], histories[1])
+
+    def test_unmarked_cache_remains_auditable_but_cannot_be_chained(self):
+        with TemporaryDirectory() as tmp:
+            sdk, _ = seed(Path(tmp) / "ws", "99.20")
+            mine(sdk)
+            queue = sdk._load_queue()
+            rec = next(iter(queue.values()))
+            del rec["pit_policy"]
+            sdk._save_queue(queue)
+            self.assertTrue(
+                sdk.results(rec["request_id"])["data"]["pit_recompute_required"]
+            )
+            self.assertEqual(
+                sdk.execute_plan(rec["request_id"], now_ts=NOW)["status"],
+                "pit_recompute_required",
+            )
+            with self.assertRaises(PitLookaheadError):
+                sdk.reuse(rec["request_id"], next_task_type="factor_correlation")
