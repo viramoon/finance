@@ -1,18 +1,14 @@
+use super::{fixture, router};
+use crate::{
+    AppState,
+    research_plans::v4::{TASK_TYPES, synthetic_v4_pair},
+};
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
 };
-use finance_api::{
-    AppState,
-    research_plans::v4::{TASK_TYPES, synthetic_v4_pair},
-    router,
-};
 use serde_json::{Value, json};
-use std::{
-    io::Write,
-    path::Path,
-    process::{Command, Stdio},
-};
+use std::path::Path;
 use tower::ServiceExt;
 
 const API: &str = "/api/v1/research/plans";
@@ -49,25 +45,6 @@ async fn http_call(
     parsed
 }
 
-fn cli_call(root: &Path, op: &str, bytes: &str) -> Value {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_finance-api"))
-        .args(["research", op])
-        .arg(root)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(bytes.as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "CLI failed for {op}");
-    serde_json::from_slice(&out.stdout).unwrap()
-}
-
 #[tokio::test]
 async fn v4_four_task_types_match_python_digests_and_preserve_uri_canonicalization() {
     let dir = tempfile::tempdir().unwrap();
@@ -99,7 +76,7 @@ async fn v4_four_task_types_match_python_digests_and_preserve_uri_canonicalizati
         let doc = wrap_doc(&req_val);
 
         let http_preview = http_call(root, "/preview", Some(doc.clone()), StatusCode::OK).await;
-        let cli_preview = cli_call(root, "preview", &doc);
+        let cli_preview = fixture(root, "preview", &doc);
         assert_eq!(http_preview, cli_preview);
         assert_eq!(http_preview["digest"], pinned_digest);
         assert_eq!(http_preview["schema_version"], "research.v4");
@@ -183,7 +160,7 @@ async fn v4_lifecycle_transitions_controls_and_coexistence_with_v2() {
     let preview = http_call(root, "/preview", Some(wrap_doc(&v4_val)), ok).await;
     assert_eq!(preview["lifecycle_stage"], "draft");
 
-    let registered = cli_call(root, "register", &wrap_doc(&v4_val));
+    let registered = fixture(root, "register", &wrap_doc(&v4_val));
     assert_eq!(registered["plan"], preview);
     assert_eq!(registered["state"], "active");
     assert_eq!(registered["lifecycle_stage"], "registered");
@@ -267,7 +244,7 @@ async fn v4_lifecycle_transitions_controls_and_coexistence_with_v2() {
         [digest, &claimed_summary.to_string()],
     )
     .unwrap();
-    let v4_claimed = cli_call(root, "list", "")["items"]
+    let v4_claimed = fixture(root, "list", "")["items"]
         .as_array()
         .unwrap()
         .iter()
@@ -353,7 +330,7 @@ async fn v4_lifecycle_transitions_controls_and_coexistence_with_v2() {
     };
     let paused = http_call(root, "/control", ctrl(0, "pause", 0), ok).await;
     assert_eq!(paused["state"], "paused");
-    let resumed = cli_call(root, "control", &ctrl(1, "resume", 0).unwrap());
+    let resumed = fixture(root, "control", &ctrl(1, "resume", 0).unwrap());
     assert_eq!(resumed["state"], "active");
     let lowered = http_call(root, "/control", ctrl(2, "lower_budget", 3), ok).await;
     assert_eq!(lowered["attempt_limit"], 3);

@@ -105,3 +105,7 @@ WHEN NEW.root!='*' AND NEW.kind NOT IN ('ohlc','ohlc_live')
 BEGIN
  INSERT OR IGNORE INTO dirty VALUES(NEW.day,NEW.root);
 END;
+
+-- Provider cooldown survives an option writer restart.
+CREATE TABLE IF NOT EXISTS terminal_pause(
+ id INTEGER PRIMARY KEY CHECK(id=1), until_ns INTEGER NOT NULL);

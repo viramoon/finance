@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     future::{Future, pending},
     time::Duration,
 };
@@ -241,7 +241,7 @@ struct Online<'a> {
     defer_stock_retry: bool,
     stocks: Vec<ConfirmedContract>,
     stock_confirmation_failed: bool,
-    active: HashMap<RequestKey, Worker>,
+    active: BTreeMap<RequestKey, Worker>,
     suppressed: HashSet<RequestKey>,
     swept: HashSet<i32>,
     zero_dte_turns: HashMap<i32, Instant>,
@@ -574,7 +574,7 @@ impl<'a> Online<'a> {
                     has_unseen |= !swept;
                     (!self.active.contains_key(&key)).then_some((swept, rank, contract))
                 })
-                .min_by_key(|(swept, rank, _)| (*swept, *rank));
+                .min_by_key(|(swept, rank, row)| (*swept, *rank, row.con_id));
             if let Some((new_sweep, _, contract)) = best
                 && (!new_sweep || !has_unseen)
             {

@@ -834,6 +834,7 @@ def publish(
     stop: Stop | None = None,
     start: date | None = None,
     end: date | None = None,
+    only_symbol: str | None = None,
 ) -> dict:
     """A successful publish includes independent readback of both signed copies."""
     series = history.series[alias]
@@ -900,7 +901,17 @@ def publish(
             raise ValueError("archive license does not match the local owner")
         if not release:
             query += f" AND {marker} IS NULL"
-        keys = batch_keys(db, series, query, parameters, "symbol", limit)
+        if only_symbol is None:
+            keys = batch_keys(db, series, query, parameters, "symbol", limit)
+        else:
+            # One request must not consume or move the continuous batch cursor.
+            if not bars or not start or start != end or release:
+                raise ValueError(
+                    "targeted publication requires a single retained session"
+                )
+            keys = db.execute(
+                query + " AND symbol=?", (*parameters, only_symbol)
+            ).fetchall()
         for date_text, symbol in keys:
             if stop is not None and stop.is_set():
                 break

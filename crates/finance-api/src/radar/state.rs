@@ -820,6 +820,7 @@ impl State {
         let backfill =
             now.after() && now.minute() >= now.close + 3 && now.minute() < 1200 && count > 0;
         let mut target = Targets {
+            line_limited: self.limit.is_some(),
             day: self.day,
             run: now.monitor() || backfill,
             scan: now.regular() && self.cfg.scanner().is_some(),

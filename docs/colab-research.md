@@ -1,6 +1,72 @@
-# 用临时 Colab 跑离线因子研究
+# Drive 研究任务与按次 Colab
 
-本文描述原有单控制端。另见[分布式研究请求与续跑](distributed-research.md)。新协议只复用已验证的模板与获准的开发输入，保留旧批准、额度、留出记录与报告的原有作用域。
+新任务只投递到 Google Drive 的 `research-in`。生产机核对行情和云端文件，在参与实验的每个标的、每个 XNYS 交易日都已有可读分区后申请 Colab。研究者自行选择特征、因子组合、训练和验证方法。设计见 [ADR-0219](adr/ADR-0219-drive-colab-tasks.md)，进度见[只读 API](api.md#私有研究计划)。
+
+## 投递一个任务
+
+1. 在获准的上游环境打包脚本或 Notebook。ZIP 大小至多 8 MiB，展开至多 32 MiB、1024 项，仅普通文件和目录，使用相对路径。拒绝重复路径、软链接、加密条目和越界路径。不得附带凭据或行情文件。
+2. 先上传 `<payload_sha256>.zip`。将下表字段作为 `manifest.json` 的 JSON 对象，按原始 UTF-8 字节计算小写 SHA-256，最后上传 `manifest-<manifest_sha256>.json`。清单上限 64 KiB，禁止浮点、重复键及未知字段。上传者拥有在研究账号执行任意研究代码的能力，写入权限仅授予可信发布者。
+3. 重试只重用完全相同的字节。新任务使用新代号。需撤回时在输入目录投递 `cancel-<manifest_sha256>.json`，内容仅含 `schema` 值 `colab-cancel.v1` 和 `manifest_sha256`。删除清单不代表取消。
+
+|字段|约定|
+|---|---|
+|`schema`、`task_id`、`payload_sha256`|固定 `colab-task.v1`。代号为 1 至 64 个 ASCII 字母、数字、下划线或连字符，首字符为字母或数字，不用账号样式或个人信息。载荷摘要为 64 位小写十六进制|
+|`symbols`|1 至 500 个不重复的大写代码。默认是 IBKR 股票、ETF、已批准指数或指定到期日的 VX|
+|`asset_type`、`option_roots`|可选。仅期权时设 `asset_type` 为 `option`，`symbols` 全部解释为 ThetaData 精确期权根。混合任务保留默认 `underlying`，另在 `option_roots` 中列出至多 500 个不重复期权根。两种写法互斥。SPX 和 SPXW 各自核对，不合并系列|
+|`start_date`、`end_date`、`frequency`|含首尾的 `YYYY-MM-DD`，2007 至 2100 年，频率 `1m` 或 `1d`。去除休市日后须有 1 至 100000 个来源、代码、交易日组合。未来会话等待闭合或任务到期|
+|`colab`|仅含 `hardware`、`timeout_seconds` 和 `entrypoint`。硬件为 CPU、T4、L4、A100 或 H100。超时为 60 至 86400 整秒。入口为包内已存在的相对 `.py` 或 `.ipynb` 路径|
+|`expires_at`、`priority`、`allow_partial_symbols`|UTC Unix 秒到期时间必填。可选优先级为 0 至 1000 的整数，默认 100。默认严格齐备。显式布尔真才允许在终态拒绝后排除对应来源的整个代码，至少保留一个完整代码|
+
+例子使用合成代码，不联网。在仓外的私有空目录执行，即可得到待上传的两个文件。实际使用时替换为获批的代码、交易窗口和载荷。
+
+```python
+from hashlib import sha256
+import json
+from pathlib import Path
+import time
+from zipfile import ZipFile
+
+with ZipFile("study.zip", "x") as archive:
+    archive.writestr("run.py", "from pathlib import Path\n"
+                     "Path('/content/outputs/count.txt').write_text("
+                     "str(len(list(Path('/content/data').rglob('*.parquet')))))\n")
+payload = sha256(Path("study.zip").read_bytes()).hexdigest()
+Path("study.zip").rename(payload + ".zip")
+manifest = dict(schema="colab-task.v1", task_id="example-mixed", payload_sha256=payload,
+                symbols=["SYN"], option_roots=["SYN"], frequency="1m",
+                start_date="2025-11-26", end_date="2025-11-28",
+                colab=dict(hardware="CPU", timeout_seconds=600, entrypoint="run.py"),
+                expires_at=int(time.time()) + 86400, priority=200)
+data = json.dumps(manifest, separators=(",", ":"), sort_keys=True).encode()
+Path("manifest-" + sha256(data).hexdigest() + ".json").write_bytes(data)
+```
+
+## 权限与部署
+
+- 生产机需要 History 对相应来源的加密双副本授权，以及明文研究存放和托管执行的单独批准。`research-in`、`research-data`、`research-out` 是三个独立的普通 Drive remote，和 `history-drive`、`history-backup-drive` 使用五个不同的根。目录之间不得嵌套，不用快捷方式。宏观数据在独立 Drive 流程维护。IBKR 的 OPRA 仅供引擎内复查，不作为历史期权来源。
+- 专用 Colab 账号只能读研究数据、读写专用结果区。远端须已有可用的 Google 应用默认凭据，具备这两处 Drive API 访问权限。CLI 登录本身不保证 VM 具备 Drive 权限。控制端不传本地 OAuth、生产配置、账号、环境变量、交易或 crypt 密钥。研究包可读取该专用账号获准的全部资源，不能与生产或个人账号混用。
+- 总仓以独立用户环境调用 `fertile_finance.runtime.research.drive_colab.main(argv)`。参数为 `--root`、`--data-root`、`--drive-config`、`--history-config`、`--health`、`--colab-account-sha256`、`--approved-research-data` 和 `--follow`。期权另传 `--options-config`。账号摘要取 CLI 身份邮箱小写 UTF-8 的 SHA-256，不含换行。采集进程通过 `FINANCE_BACKFILL_HEALTH` 读取同一份私有信号。
+- `--root` 为查询服务的研究根。`drive-colab` 子目录必须为本机持久盘、权限 0700、位于 Git 工作树外，禁止复制至网络挂载盘。运行中对该目录持有非阻塞独占锁。`colab-tasks-v1.sqlite` 的写入使用 `BEGIN IMMEDIATE`。仅允许单台生产机消费该输入目录，换机前须停旧机、核对账本和专用会话，不可在两台机器上同时启动。
+
+## 数据与运行约定
+
+分区路径为 `<series>/<symbol>/<YYYY-MM-DD>.parquet`。系列名为 `ibkr.underlying.1m`、`ibkr.underlying.1d`、`thetadata.options.1m`、`thetadata.options.1d`。分区及同名附加 `.json` 的摘要清单按唯一 ID 回读。摘要绑定系列授权版本、路径、字节数和 SHA-256，使用主机侧认证。目录同名冲突或损坏时停止使用该分区。无副本的证明不足时不会直接请求行情源。
+
+- `research-bars.v1` 的 `minute` 为纽约时间从午夜起算的起始分钟，日线为空。`available_ns` 为首次可见的 UTC 纳秒。OHLCV、执行价和成交笔数用精确文本，按日汇总时每个到期日、执行价和权利类型分别计算。确认全天无实测柱时保留零行 Parquet 及采集证据。现金指数不提供股票成交量，分钟和日线的该列均为空。正股实测零量保留为精确的零。ThetaData 明确返回的零成交记录保留零量和空价格。元数据 `coverage` 记录实收状态，`validity_flags` 预留为空对象。下游清洗和有效性标记另见 [#245](https://github.com/viramoon/finance/issues/245)。
+- 先核对研究池，再核对[双副本归档](history-archive.md)和本地原始证据。两路按小批次交替核对，单独补传未同步分区。采集端离线时仍可使用获准的现有分区和冷归档。正股本地账本尚未恢复时，只依据已认证的交接水位和当日名录定位存档，不猜测交易场所。仅为剩余缺口登记[IBKR](integrations/market-ingest.md)或[ThetaData](integrations/option-history.md)需求。拒权、无效合约或重试耗尽会阻断严格任务。暂时离线、缺授权信号、限流、未闭合或仍待重试均不能据此部分放行。
+- `DISCOVERED` 和 `CHECKING_DATA` 后按实际缺口显示 `PULLING_IBKR`、`PULLING_THETADATA` 或 `PULLING_BOTH`。每批完成就归档和补传。`SYNCING_CLOUD` 后进入 `READY_FOR_COLAB`，排队时定期复查外部补传。派发前再查全部文件摘要。此时丢失的文件只允许从已授权存档或本地副本补传，仍须匹配原摘要。本地先记 `active_session`，核对 `research-out/claim-<manifest_sha256>.json` 后才允许申请。重复任务不重开，代号冲突另写 `CONFLICT`。
+- `google-colab-cli 0.8.1` 仅上传 `payload.zip` 和解析后的 `manifest.json`，固定加载器在 VM 内按摘要取 `inputs.json` 与明文 Parquet，目录为 `/content/data`。解析清单包含实际 `symbols`、`option_roots`、明确的 `excluded` 列表与截止时间。脚本的第一个参数为该清单路径，工作目录为 `/content/study`。Notebook 在 VM 中通过 Jupyter 执行。结果写入 `/content/outputs`，远端打包为 `outputs-<摘要>.zip`，写入绑定认领摘要的 `result-<摘要>.json`。
+- `RUNNING_COLAB` 期间允许继续核对其他任务。执行返回后在剩余时限内核对结果和产出 ID，随后强制回收。异常、超时或重启都先回收，再从回执对账。控制端回执为 `receipt-<manifest_sha256>.json`，含终态、缺失明细、排除代码和结果摘要。终态清理属于自己的需求，保留共享作业和来源拒绝。回执断线重试只写相同字节。
+
+## 回收与排错
+
+启动前和释放后同时检查 `sessions` 与 `usage` 的 `Active assignments`。只停止可证明属于本轮的端点。归属不明、身份不符、计数矛盾或停机未确认时保留本地占用，禁止再开实例。重启先执行回收和回执对账。恢复原专用身份并核对服务端，禁止删库强行解锁。若控制端只留下认领而没有有效结果，按失败处理，复跑须用新任务代号。
+
+离线验证使用 `PYTHONPATH=python python3 -B -m unittest discover -s tests -p test_ingest_drive_colab.py -v`，测试不接入真实 Google 或行情服务。
+
+## 原有受限研究协议
+
+以下章节只适用于原有受限账本、合成演练和已有授权的复核。其模板、留出、分片和多会话策略不应用于新任务，不能把旧远端与上述三目录混用。
 
 云端研究者（例如 Codex）给出候选窗口、时间划分、成本、设备和预算。获授权的发布端把参数和数据冻结成计划。控制端在申请机器前验证输入，Colab 从空目录启动，只接收本轮运行包和输入。一次运行完成后，控制端检查结果并释放运行时。下一轮由研究者根据审核通过的摘要决定。
 
@@ -43,7 +109,7 @@ research verify --root "$ROOT" --plan "$PLAN"
 - 验证集 1 会话平均秩 IC 最大者胜出，同分取较短窗口。全部不可计算时停止。只向候选进程交付训练和验证分片。控制端事前核验两份输入，独立 CPU 复算每份结果，再锁定胜出权重和结果哈希，最后交付留出分片并应用原模型。新一轮调参只分析验证摘要。已揭示的留出期不再用作后续独立检验。
 - 独立 zipapp 允许 Python 3.12 或 3.13，控制端和整个 finance 项目仍锁定 Python 3.12。允许列表随代码哈希冻结，回执记录实际补丁版本。版本选择参考 [Colab 公布的运行环境清单](https://github.com/googlecolab/backend-info)，按实机探测验收。CPU 路径只有标准库。GPU 计划须显式选择 `--device T4`、`L4`、`A100` 或 `H100`，并用 `--torch-version` 固定目标环境已安装的 PyTorch 2.x.y 版本（不含 CUDA 后缀）。GPU 计算拟合所需的五个 int64 乘积和，特征、系数求解、F8 指标和留出评价在 CPU 上完成。核对 Python、CLI 机型、CUDA 设备和内存，记录实际版本，缺失时停止。没有静默降级或自动安装。小样本一般直接用 CPU，当前 CPU 复核也有计算成本。
 
-## 通过 Google Drive 交接
+## 旧协议通过 Google Drive 交接
 
 两端安装支持 Drive `backend copyid` 的 rclone。专用研究账号的私有配置文件只放 `research-in` 和 `research-out` 两个 Drive remote，发布者只需前者。用 rclone 的交互式配置在授权主机登录。每个 remote 的 `type` 必须是 `drive`，`root_folder_id` 指向各自独立的文件夹。其他允许字段是 `scope`、`token`、`team_drive`、`client_id` 和 `client_secret`。用 Drive 的真实 ACL 分开读写权限。目录 ID 本身无法证明账号、隔离权限或禁止上层共享。
 
@@ -69,7 +135,7 @@ job inspect
 
 `inspect` 校验分片和运行包，不申请机器。可在新的 CPU 计划上执行 `job run` 试验控制机本地计算、Drive 接收的组合。不要把控制端凭据、研究目录和 CLI 历史带入云端对话。
 
-## 官方 CLI 按次启动和释放
+## 旧控制端的 CLI 启动和释放
 
 只在已获授权的控制端使用 [google-colab-cli](https://github.com/googlecolab/google-colab-cli) 0.8.1。单独虚拟环境安装 `python3 -m pip install google-colab-cli==0.8.1`，将其 `colab` 加入 PATH。用专用 OS 账号在本机完成交互授权，核对 `colab version`、`colab whoami`、`colab sessions`、`colab usage` 和实际额度。不要在 CI 登录。CLI 版本和托管环境会变，先做[合成验收](../RUNBOOK.md#临时研究机验收)。
 

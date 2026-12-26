@@ -43,3 +43,16 @@ CREATE INDEX IF NOT EXISTS recent_completions ON jobs(updated_ns)
     WHERE state='complete' AND source='ibkr';
 CREATE INDEX IF NOT EXISTS staged_minutes ON jobs(source,day,symbol)
     WHERE state='complete' AND bars IS NOT NULL;
+
+-- A demand changes order only. The shared job owns the lease and all evidence.
+CREATE TABLE IF NOT EXISTS task_demands (
+    day TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    task_sha256 TEXT NOT NULL,
+    priority INTEGER NOT NULL DEFAULT 100,
+    created_ms INTEGER NOT NULL,
+    PRIMARY KEY (day, symbol, task_sha256)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS active_task_demands
+    ON task_demands(priority DESC, created_ms ASC, day ASC, symbol ASC);
+CREATE INDEX IF NOT EXISTS demands_by_task ON task_demands(task_sha256);

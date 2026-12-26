@@ -19,7 +19,7 @@ pub use ib::{
 /// This describes supported contract types, never subscriptions or entitlements.
 pub const REFERENCE_INDEX_ROOTS: &[&str] = &["SPX", "VIX", "VVIX", "XSP", "NDX", "RUT"];
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Product {
     EquityL1,
@@ -112,14 +112,14 @@ impl ConfirmedContract {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct RequestParameters {
     /// Request generic tick 101 on a streaming option line.
     pub option_open_interest: bool,
 }
 
 /// Key for sharing compatible market data lines within one active session.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct RequestKey {
     pub con_id: i32,
     pub product: Product,

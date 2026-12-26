@@ -6,13 +6,15 @@
 
 ---
 
+新任务唯一入口见 [Drive 任务协议](colab-research.md)。以下为原有 v4 契约的本地编译、复算与历史回读规则。
+
 ## 1. 模块职责与分层边界
 
 Python 实现严格遵守 `scripts/check_python_layers.py` 的单向依赖层级（`core < data_layer < domain < runtime`），Rust 实现位于 `finance-api::research_plans`：
 
 | 模块路径 | 语言 / 层级 | 契约 Schema | 核心职责 |
 | --- | --- | --- | --- |
-| [`crates/finance-api/src/research_plans/v4.rs`](../crates/finance-api/src/research_plans/v4.rs) | Rust (`finance-api`) | `research.v4` / `research-v4-result.v1` | HTTP 与 CLI 统一的严格无浮点/无重复键解析、递归字典序规范化、SHA-256 摘要、五阶段生命周期与结果回执校验 |
+| [`crates/finance-api/src/research_plans/v4.rs`](../crates/finance-api/src/research_plans/v4.rs) | Rust (`finance-api`) | `research.v4` / `research-v4-result.v1` | 历史记录回读的严格无浮点/无重复键解析、递归字典序规范化、SHA-256 摘要、五阶段生命周期与结果回执校验 |
 | [`python/fertile_finance/core/study_v4.py`](../python/fertile_finance/core/study_v4.py) | Python `core` | `research.v4` / `research-v4-result.v1` | 与 Rust 逐字节一致的 `StudyRequestV4` 编译器、`ObjectRef` URI/对象归一化、跨窗防泄漏检查、四类任务正向样例与五类负向拒绝样例 |
 | [`python/fertile_finance/runtime/research/policy_grant.py`](../python/fertile_finance/runtime/research/policy_grant.py) | Python `runtime` | `study-policy-grant.v1` | 一次性可撤销策略授权、SQLite WAL 账本 `PolicyGrantLedger`（`derived_grants.sqlite`）、滚动 24 小时 GPU 秒数与精确 `Decimal` CU 记账、兼容 `study-grant.v2` 回执派生 |
 | [`python/fertile_finance/runtime/research/vram_scheduler.py`](../python/fertile_finance/runtime/research/vram_scheduler.py) | Python `runtime` | — | 确定性峰值 VRAM 估算器、按 CU 单价递增的四档 GPU（`T4 < L4 < A100 < H100`）选型与防大卡浪费守卫、缺货/OOM 分块减半与受控 `cpu_fallback` 状态机 |
@@ -54,9 +56,9 @@ Python 实现严格遵守 `scripts/check_python_layers.py` 的单向依赖层级
      - `"seeded_cpu_spotcheck"`：用于 `"float64"` / `"float32"` 矩阵/GPU 内核，要求固定 `deterministic_seed` 且 CPU 抽检最大误差满足 `max_abs_error <= abs_tol <= 0.01`、`max_rel_error <= rel_tol <= 0.05`。
 4. **受控 `cpu_fallback` 与五阶段生命周期**：
    - `cpu_fallback: true` 仅在 `compute == "prefer_gpu"` 时合法；`"gpu_only"`、`"cpu"`、`"data_local"` 必须显式声明 `cpu_fallback: false`。
-   - `finance-api` 通过 `/api/v1/research/plans{/preview,,/control}` 与 CLI `finance-api research preview|register|list|control` 区分五个明确阶段：
-     - `draft`：`preview` 编译校验通过但未落库；
-     - `registered`：`register` 写入本地 `requests.sqlite`；
+   - `GET /api/v1/research/plans` 和 `finance-api research list` 只读已登记版本，原协议五个阶段的含义如下。
+     - `draft`：历史草稿，仅离线编译校验；
+     - `registered`：已在旧版 `requests.sqlite` 中登记；
      - `published`：远端交换区已发布清单（`queued`）；
      - `claimed`：工作节点已认领分片或会话运行中（`running`）；
      - `verified_complete`：全部分片完成且 `MatrixFinding`（`research-v4-result.v1`）通过容差与预算校验。
@@ -467,10 +469,10 @@ Python 实现严格遵守 `scripts/check_python_layers.py` 的单向依赖层级
 
 ### 3.2 五类显式负向拒绝样例（`build_negative_v4_cases`）
 
-1. **策略越权 / 请求自授权（`unauthorized_policy`）**：请求 JSON 夹带 `"grant": {"self_authorized": true, "allow_holdout": true}`，在协议解析与 `ensure_no_self_authorization` 双重拦截（HTTP `422` / `StudyV4Error` / `PolicyGrantError`）。
+1. **策略越权 / 请求自授权（`unauthorized_policy`）**：请求 JSON 夹带 `"grant": {"self_authorized": true, "allow_holdout": true}`，在协议解析与 `ensure_no_self_authorization` 双重拦截（`StudyV4Error` / `PolicyGrantError`）。
 2. **`hosted_colab: false` 数据集投向托管 Colab（`hosted_colab_unlicensed`）**：`execution_venue: "hosted_colab"` 引用了 `LicensePolicy.hosted_colab == false` 的对象信封，被 `validate_v4_submission_context` 与 `PolicyGrantLedger` 拦截（`DatasetLicenseError` / `hosted_colab_license_missing:<id>`）。
-3. **计划已过期（`expired_plan`）**：`budget.expires_at <= now_ts`，`preview`、`register` 与 `PolicyGrantLedger` 均拒绝创建过期任务（`ExpiredStudyPlanError` / HTTP `422`）。
-4. **`ObjectRef` 版本/摘要冲突与可变别名（`object_ref_version_conflict`）**：同一 `(kind, id, version)` 携带不同 `sha256:...` 摘要，或 `version: "latest"`，立即抛出 `VersionConflictError` / `MutableVersionError`（HTTP `422`）。
+3. **计划已过期（`expired_plan`）**：`budget.expires_at <= now_ts`，`PolicyGrantLedger` 拒绝过期授权（`ExpiredStudyPlanError`）。
+4. **`ObjectRef` 版本/摘要冲突与可变别名（`object_ref_version_conflict`）**：同一 `(kind, id, version)` 携带不同 `sha256:...` 摘要，或 `version: "latest"`，立即抛出 `VersionConflictError` / `MutableVersionError`。
 5. **缺失输入或试图访问留出集（`missing_input_or_holdout_leak`）**：`ObjectRef.id` 含 `"holdout"`（如 `"synthetic/holdout/rev_5d"`）、目录中缺失目标对象，或 `windows.purge_bars < windows.label_horizon_bars` 造成跨窗标签泄漏，立即抛出 `HoldoutContaminationError` / `MissingStudyInputError` / `PitLookaheadError`。
 
 ---
@@ -590,7 +592,8 @@ Python 实现严格遵守 `scripts/check_python_layers.py` 的单向依赖层级
 ## 6. 本地验证命令
 
 ```bash
-CARGO_TARGET_DIR=/tmp/fertile-cargo-cache/finance cargo test -j 2 --locked -p finance-api --test research_plans --test research_plans_v4
+cargo test --locked -p finance-api --lib research_plans
+cargo test --locked -p finance-api --test research_plans
 PYTHONPATH=python python3 -B -S -m unittest discover -s tests -p "test_research_v4_policy_and_vram.py" -v
 python3 -B scripts/check_python_layers.py
 python3 -B scripts/data_guard.py staged
