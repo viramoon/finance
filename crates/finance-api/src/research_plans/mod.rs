@@ -1,33 +1,18 @@
-//! A private, local outbox of immutable requests. No executor, Drive credential or
-//! trading dependency in the API. The CLI and HTTP accept exactly the same bytes.
+//! Read-only projection of the Drive coordinator and historical study evidence.
+mod drive;
 mod evidence;
 mod registry;
 pub mod v4;
 
 use crate::{ApiError, AppState, ErrorBody, error};
-use axum::{
-    Json, Router,
-    extract::{DefaultBodyLimit, State, rejection::JsonRejection},
-    http::StatusCode,
-    routing::{get, post},
-};
+use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, io::Read, path::Path};
+use std::{collections::BTreeMap, path::Path};
 use utoipa::ToSchema;
 
 const MAX_BYTES: usize = 16384;
-const MAX_DOC_BYTES: usize = v4::MAX_V4_BYTES + 4096;
-
-#[derive(Deserialize, Serialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct StudyDocument {
-    /// Strict JSON, never a program or an executable archive.
-    pub content: String,
-}
-
 // Keep this contract flat. Neither nested positional structs nor externally
 // tagged enums are accepted as alternatives to named JSON fields.
 #[derive(Deserialize, Serialize)]
@@ -63,17 +48,6 @@ struct Request {
     latency_ns: Option<String>,
     timezone: Option<String>,
     baseline: Option<String>,
-}
-
-#[derive(Deserialize, Serialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct StudyControl {
-    pub digest: String,
-    pub expected_revision: u32,
-    /// pause, resume, cancel, priority or lower_budget
-    pub action: String,
-    /// Zero for state changes. A budget change can only reduce total attempts.
-    pub value: u32,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -231,6 +205,7 @@ enum CompiledRequest {
     V4(Box<v4::V4Request>),
 }
 impl CompiledRequest {
+    #[cfg(test)]
     fn expires_at(&self) -> i64 {
         match self {
             Self::Legacy(r) => r.expires_at,
@@ -327,20 +302,6 @@ fn compile_any(s: &str) -> Result<(CompiledRequest, StudyPreview)> {
     }
 }
 
-fn preview_inner(body: &str) -> Result<StudyPreview> {
-    let doc: StudyDocument = object_bounded(body, MAX_DOC_BYTES)?;
-    let (r, p) = compile_any(&doc.content)?;
-    if r.expires_at() <= chrono::Utc::now().timestamp() {
-        return Err(Problem::Invalid);
-    }
-    Ok(p)
-}
-
-type Body = std::result::Result<Json<Box<RawValue>>, JsonRejection>;
-fn raw(body: Body) -> std::result::Result<String, ApiError> {
-    body.map(|Json(b)| b.get().to_owned())
-        .map_err(|_| Problem::Invalid.api())
-}
 async fn blocking<T: Send + 'static>(
     op: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> std::result::Result<Json<T>, ApiError> {
@@ -351,70 +312,33 @@ async fn blocking<T: Send + 'static>(
         .map_err(Problem::api)
 }
 
-#[utoipa::path(post,path="/api/v1/research/plans/preview",operation_id="preview_study",
- request_body=StudyDocument,responses((status=200,body=StudyPreview),(status=422,body=ErrorBody)))]
-pub(crate) async fn preview(body: Body) -> std::result::Result<Json<StudyPreview>, ApiError> {
-    preview_inner(&raw(body)?).map(Json).map_err(Problem::api)
-}
-#[utoipa::path(post,path="/api/v1/research/plans",operation_id="register_study",
- request_body=StudyDocument,responses((status=200,body=StudyEntry),(status=409,body=ErrorBody),(status=422,body=ErrorBody),(status=503,body=ErrorBody)))]
-pub(crate) async fn register(
-    State(s): State<AppState>,
-    body: Body,
-) -> std::result::Result<Json<StudyEntry>, ApiError> {
-    let data = raw(body)?;
-    blocking(move || registry::register(&s.research_root, &data)).await
-}
 #[utoipa::path(get,path="/api/v1/research/plans",operation_id="list_studies",
  responses((status=200,body=StudyIndex),(status=503,body=ErrorBody)))]
 pub(crate) async fn index(
     State(s): State<AppState>,
 ) -> std::result::Result<Json<StudyIndex>, ApiError> {
-    blocking(move || registry::list(&s.research_root)).await
+    blocking(move || list(&s.research_root)).await
 }
-#[utoipa::path(post,path="/api/v1/research/plans/control",operation_id="control_study",
- request_body=StudyControl,responses((status=200,body=StudyEntry),(status=404,body=ErrorBody),(status=409,body=ErrorBody),(status=422,body=ErrorBody),(status=503,body=ErrorBody)))]
-pub(crate) async fn control(
-    State(s): State<AppState>,
-    body: Body,
-) -> std::result::Result<Json<StudyEntry>, ApiError> {
-    let data = raw(body)?;
-    blocking(move || registry::control(&s.research_root, object(&data)?)).await
-}
-
 pub(crate) fn routes() -> Router<AppState> {
-    Router::new()
-        .route("/api/v1/research/plans", get(index).post(register))
-        .route("/api/v1/research/plans/preview", post(preview))
-        .route("/api/v1/research/plans/control", post(control))
-        .layer(DefaultBodyLimit::max(MAX_DOC_BYTES))
+    Router::new().route("/api/v1/research/plans", get(index))
 }
 
-/// The agent and local tool use the same parser, transactions and response types.
+fn list(root: &Path) -> Result<StudyIndex> {
+    let mut items = drive::read(root)?;
+    items.extend(registry::list(root)?.items);
+    items.truncate(64);
+    Ok(StudyIndex { items })
+}
+
+/// The external research CLI only lists existing evidence and Drive progress.
 pub fn cli(operation: &str, root: &Path) -> std::result::Result<(), &'static str> {
-    let run = || -> Result<serde_json::Value> {
-        let mut body = String::new();
-        if operation != "list" {
-            std::io::stdin()
-                .take(MAX_DOC_BYTES as u64 + 1)
-                .read_to_string(&mut body)
-                .map_err(|_| Problem::Invalid)?;
-        }
-        let value = match operation {
-            "preview" => serde_json::to_value(preview_inner(&body)?),
-            "register" => serde_json::to_value(registry::register(root, &body)?),
-            "list" => serde_json::to_value(registry::list(root)?),
-            "control" => serde_json::to_value(registry::control(root, object(&body)?)?),
-            _ => return Err(Problem::Invalid),
-        };
-        value.map_err(|_| Problem::Unavailable)
-    };
-    let result = run().map_err(|e| match e {
-        Problem::Invalid => "invalid_study",
-        Problem::Conflict => "study_conflict",
-        Problem::Missing => "study_missing",
-        Problem::Unavailable => "study_unavailable",
-    })?;
-    println!("{result}");
+    if operation != "list" {
+        return Err("invalid_study");
+    }
+    let entries = list(root).map_err(|_| "study_unavailable")?;
+    println!(
+        "{}",
+        serde_json::to_value(entries).map_err(|_| "study_unavailable")?
+    );
     Ok(())
 }

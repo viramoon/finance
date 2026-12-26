@@ -212,3 +212,80 @@ impl Config {
         Ok(())
     }
 }
+
+/// Sampled by the supervisor out of the market-data process. An unset
+/// variable preserves the standalone collector's existing local policy.
+#[derive(Clone, Debug)]
+pub(super) struct BackfillHealth(pub Option<std::path::PathBuf>);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Sample {
+    schema: String,
+    observed: i64,
+    valid_until: i64,
+    cpu_bps: u64,
+    load_bps: u64,
+    memory: u64,
+    swap: u64,
+    disk: u64,
+    cache_disk: u64,
+    io_ms: u64,
+    clock_error: u64,
+    ibkr_ready: bool,
+    #[serde(rename = "theta_ready")]
+    _theta_ready: bool,
+}
+
+impl BackfillHealth {
+    pub fn from_env() -> Self {
+        Self(
+            std::env::var_os("FINANCE_BACKFILL_HEALTH")
+                .filter(|p| !p.is_empty())
+                .map(Into::into),
+        )
+    }
+
+    /// Run on the blocking lane. Bad, missing or expired observations only
+    /// suspend background work. They must never suppress live subscriptions.
+    pub fn available(&self, now: i64) -> bool {
+        let Some(path) = self.0.as_ref() else {
+            return true;
+        };
+        Self::read(path).is_ok_and(|s| {
+            const GIB: u64 = 1 << 30;
+            s.schema == "production-backfill.v1"
+                && s.observed > 0
+                && s.observed <= now
+                && now < s.valid_until
+                && s.valid_until - s.observed <= 30
+                && s.cpu_bps <= 7500
+                && s.load_bps <= 8500
+                && s.memory >= GIB
+                && s.swap <= GIB / 2
+                && s.disk >= 2 * GIB
+                && s.cache_disk >= 2 * GIB
+                && s.io_ms <= 50
+                && s.clock_error <= 1
+                && s.ibkr_ready
+        })
+    }
+
+    fn read(path: &std::path::Path) -> Result<Sample> {
+        use std::{io::Read, os::unix::fs::MetadataExt, path::Path};
+        let file = crate::read_store::open_file(Path::new("/"), path.strip_prefix("/")?)?
+            .ok_or_else(|| anyhow::anyhow!("absent health signal"))?;
+        let meta = file.metadata()?;
+        ensure!(
+            meta.uid() == rustix::process::geteuid().as_raw()
+                && meta.mode() & 0o777 == 0o600
+                && meta.nlink() == 1
+                && meta.len() <= 4096,
+            "invalid health signal"
+        );
+        let mut bytes = Vec::new();
+        file.take(4097).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= 4096, "oversized health signal");
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+}

@@ -364,6 +364,34 @@ class History:
                     raise ValueError("unverified dependent archive")
                 prior = item
 
+    def ensure_copies(self, part: Partition, marker: str | None = None) -> str:
+        """Repair an absent replica from authenticated bytes, never replace a revision."""
+        with (
+            self.lease(part) as (body, item),
+            TemporaryDirectory(dir=self.root) as temp,
+        ):
+            actual = f"{part.key}:{item.sha256}"
+            if marker is not None and actual != marker:
+                raise RevisionMismatch("different archive revision")
+            index = Path(temp) / "receipt"
+            index.write_bytes(item.encode(self.secret))
+            name = part.key + ".json"
+            signed = digest(index)
+            # Do not publish even a body under a conflicting receipt.
+            for volume in self.volumes:
+                if volume.exists(name) and volume.checksum(name) != signed:
+                    raise RevisionMismatch("conflicting history receipt")
+            for key, path, expected in (
+                (item.object, body, item.sha256),
+                (name, index, signed),
+            ):
+                for volume in self.volumes:
+                    if not volume.exists(key):
+                        volume.put(key, path)
+                    if volume.checksum(key) != expected:
+                        raise ValueError("unverified history copy")
+            return actual
+
     def _fetch(
         self,
         part: Partition,

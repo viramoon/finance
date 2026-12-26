@@ -5,12 +5,14 @@ from datetime import date, datetime, timedelta
 from hashlib import sha256
 import json
 import os
+from pathlib import Path
 from time import monotonic_ns, time_ns
 
 from ..history_partitions import sessions
 from ..ingest_minutes import NY
 from .analysis import merge_audit
-from .collect import SECOND, attempt, next_job, plan, read_live
+from ..task_demands import healthy
+from .collect import SECOND, attempt, next_job, plan, plan_demands, read_live
 from .project import publish
 from .restore import reconcile
 from .terminal import Terminal
@@ -221,6 +223,7 @@ def backfill(db, cfg, today, now, *, batch_days: int = 1):
 
 
 def drain(db, cfg, base, stop, *, limit, follow, emit):
+    signal = os.environ.get("FINANCE_BACKFILL_HEALTH")
     terminal = Terminal(base, cfg, stop)
     turn = 0
     failures = Counter()
@@ -243,7 +246,13 @@ def drain(db, cfg, base, stop, *, limit, follow, emit):
                 active = schedule(db, cfg, today, now)
                 last_plan = today
                 last_live = 0
-            if follow and cfg.history_start and monotonic_ns() >= next_backfill:
+            available = not signal or healthy(Path(signal), "thetadata", now // SECOND)
+            if (
+                available
+                and follow
+                and cfg.history_start
+                and monotonic_ns() >= next_backfill
+            ):
                 backfill(db, cfg, today, now, batch_days=cfg.backfill_batch_days)
                 next_backfill = monotonic_ns() + BACKFILL_INTERVAL_NS
             if follow and monotonic_ns() >= last_live:
@@ -258,14 +267,23 @@ def drain(db, cfg, base, stop, *, limit, follow, emit):
                 last_publish = monotonic_ns() + 15 * SECOND
             if not follow and turn >= limit:
                 break
-            job = (
-                next_job(db, time_ns(), turn) if monotonic_ns() >= retry_after else None
-            )
+            job = None
+            if monotonic_ns() >= retry_after:
+                dispatch = time_ns()
+                if signal:
+                    available = healthy(Path(signal), "thetadata", dispatch // SECOND)
+                prioritized = bool(
+                    available and signal and plan_demands(db, cfg, base, dispatch)
+                )
+                job = next_job(
+                    db, dispatch, turn, prioritize=prioritized, background=available
+                )
             if not job:
                 if not follow:
                     break
                 if (
-                    cfg.history_start
+                    available
+                    and cfg.history_start
                     and monotonic_ns() >= retry_after
                     and backfill(
                         db, cfg, today, now, batch_days=cfg.backfill_batch_days

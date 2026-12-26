@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import re
 import secrets
+import subprocess
+from tempfile import TemporaryDirectory
 import sys
 import time
 
@@ -27,10 +29,10 @@ def _colab(local: Local, *args: str, deadline=float("inf"), timeout=30) -> bytes
 
 def _account(local: Local, deadline=float("inf")) -> str:
     text = _colab(local, "whoami", deadline=deadline).decode()
-    match = re.search(r"^Email:\s+(\S+@\S+)$", text, re.MULTILINE)
-    if not match:
+    accounts = re.findall(r"^Email:[ \t]+(\S+@\S+)$", text, re.MULTILINE)
+    if len(accounts) != 1:
         raise RuntimeError("Unable to verify Colab identity")
-    return digest(match[1].lower().encode())
+    return digest(accounts[0].lower().encode())
 
 
 def _sessions(local: Local, deadline=float("inf")) -> dict[str, tuple[str, str]]:
@@ -71,8 +73,8 @@ def _checked_sessions(
     sessions = _sessions(local, deadline)
     # CLI 0.8.1 can return an empty list when authentication fails with no local state.
     usage = _colab(local, "usage", deadline=deadline).decode()
-    count = re.search(r"^Active assignments: (\d+)$", usage, re.MULTILINE)
-    if count is None or int(count[1]) != len(sessions):
+    counts = re.findall(r"^Active assignments: ([0-9]+)$", usage, re.MULTILINE)
+    if len(counts) != 1 or int(counts[0]) != len(sessions):
         raise RuntimeError("Conflicting Colab assignment counts")
     return sessions
 
@@ -102,7 +104,8 @@ def release(local: Local, *, confirm_inactive=False) -> None:
         _colab(local, "stop", "-s", name if alias == name else known, timeout=45)
     after = _checked_sessions(local)
     if (
-        (known is None and not confirm_inactive)
+        (state.get("exclusive") and after)
+        or (known is None and not confirm_inactive)
         or known in after
         or any(row[0] == name for row in after.values())
         or (known is None and after.keys() - set(state["before"]))
@@ -291,3 +294,144 @@ class Colab(Machine):
         path = self.scratch / filename
         self._cli("download", "/content/" + filename, str(path))
         return read_file(path, MAX_RECORD)
+
+
+def idle(local: Local, account: str, deadline=float("inf")):
+    if _colab(local, "version", deadline=deadline).strip() != b"Version: 0.8.1":
+        raise RuntimeError("expected google-colab-cli 0.8.1")
+    if _account(local, deadline) != account or _checked_sessions(local, deadline):
+        raise RuntimeError("dedicated research account is not idle")
+
+
+class DriveColab:
+    """One attempt per immutable claim. No allocation retry after ambiguity."""
+
+    def __init__(self, local: Local, account: str):
+        self.local = local
+        self.account = account
+
+    def recover(self):
+        # This is deliberately independent of current data rights, Drive
+        # availability, account configuration changes and the job deadline.
+        release(self.local, confirm_inactive=True)
+        idle(self.local, self.account)
+
+    def run(self, task, name, manifest: bytes, payload: bytes, stop, verify_result):
+        seconds = min(
+            task.colab["timeout_seconds"],
+            min(task.expires, decode(manifest)["deadline"]) - int(time.time()),
+        )
+        if seconds <= 0 or stop.is_set():
+            raise TimeoutError("expired task")
+        deadline = time.monotonic() + seconds
+        idle(self.local, self.account, deadline)
+        hardware = task.colab["hardware"]
+        self.local.put(
+            "active.json",
+            encode(
+                dict(
+                    account=self.account,
+                    before=[],
+                    name=name,
+                    plan=task.sha,
+                    exclusive=True,
+                )
+            ),
+        )
+        try:
+            if stop.is_set():
+                raise InterruptedError
+            _colab(
+                self.local,
+                "new",
+                "-s",
+                name,
+                *(["--gpu", hardware] if hardware != "CPU" else []),
+                deadline=deadline,
+                timeout=min(180, seconds),
+            )
+            current = _sessions(self.local, deadline)
+            matches = [key for key, row in current.items() if row[0] == name]
+            if len(matches) != 1:
+                raise RuntimeError("unconfirmed allocation")
+            self.local.put(name + ".endpoint", matches[0].encode())
+            if (
+                current[matches[0]][1] != hardware
+                or len(current) != 1
+                or _checked_sessions(self.local, deadline) != current
+                or _account(self.local, deadline) != self.account
+            ):
+                raise RuntimeError("unexpected Colab assignment")
+            with TemporaryDirectory(dir=self.local.root) as tmp:
+                for filename, data in (
+                    ("payload.zip", payload),
+                    ("manifest.json", manifest),
+                ):
+                    if stop.is_set():
+                        raise InterruptedError
+                    path = Path(tmp) / filename
+                    path.write_bytes(data)
+                    _colab(
+                        self.local,
+                        "upload",
+                        "-s",
+                        name,
+                        str(path),
+                        "/content/" + filename,
+                        deadline=deadline,
+                        timeout=90,
+                    )
+                program = Path(tmp) / "bootstrap.py"
+                # CLI source history contains only a fixed loader and digests.
+                source = Path(__file__).with_name("hosted_task.py").read_text()
+                program.write_text(
+                    source + f"\nexecute({digest(manifest)!r}, {digest(payload)!r})\n"
+                )
+                self._exec(name, program, deadline, stop)
+                verify_result(deadline)
+        finally:
+            release(self.local, confirm_inactive=True)
+
+    def _exec(self, name, program, deadline, stop):
+        remaining = int(deadline - time.monotonic())
+        if remaining <= 0:
+            raise TimeoutError("expired task")
+        if stop.is_set():
+            raise InterruptedError
+        config = self.local.root / "sessions.json"
+        if config.is_symlink():
+            raise RuntimeError("unsafe session store")
+        args = [
+            "colab",
+            "--config",
+            str(config),
+            "exec",
+            "-s",
+            name,
+            "--timeout",
+            str(remaining),
+            "-f",
+            str(program),
+        ]
+        # Never retain output from a free research payload. Only the bounded
+        # claim-bound Drive receipt can signify success.
+        with subprocess.Popen(
+            args,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=cli_env(),
+        ) as process:
+            try:
+                while process.poll() is None:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        raise TimeoutError("Colab deadline")
+                    if stop.wait(min(1, left)):
+                        raise InterruptedError
+                if process.returncode:
+                    raise RuntimeError("Colab task failed")
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
