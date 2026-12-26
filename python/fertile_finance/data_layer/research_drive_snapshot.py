@@ -44,6 +44,8 @@ from ..core.object_ref import (
 from ..core.option_contract import OptionContract, tape_time_ns
 from ..core.research_dataset import (
     BAR_GAP_STATUSES,
+    OPTION_EVIDENCE_SCHEMA,
+    QUOTE_EXTRA_FIELDS,
     DATASET_KINDS,
     EXPORT_TARGETS,
     PARTITION_FORMATS,
@@ -1043,6 +1045,9 @@ def option_record_to_row(
         f"Unsupported option record type {type(record).__name__}",
     )
     base: dict[str, Any] = {
+        "evidence_schema": OPTION_EVIDENCE_SCHEMA,
+        "record_type": "chain",
+        **dict.fromkeys(QUOTE_EXTRA_FIELDS),
         "contract_id": record.contract_id,
         "listing_root": record.listing_root,
         "underlying_id": record.underlying_id,
@@ -1061,20 +1066,58 @@ def option_record_to_row(
         "open_interest": None,
     }
     if isinstance(record, OptionQuoteRecord):
+        base["record_type"] = "quote"
+        base.update({field: getattr(record, field) for field in QUOTE_EXTRA_FIELDS})
         base["quote_ts_ns"] = record.quote_ts_ns
         base["bid_px"] = record.bid_px
         base["ask_px"] = record.ask_px
         return base
     if isinstance(record, OptionTradeRecord):
+        base["record_type"] = "trade"
         base["quote_ts_ns"] = record.quote_ts_ns
         base["trade_px"] = record.price
         base["trade_qty"] = record.size
         return base
     if isinstance(record, OptionOpenInterestRecord):
+        base["record_type"] = "open_interest"
         base["quote_ts_ns"] = record.quote_ts_ns
         base["open_interest"] = record.open_interest
         return base
     return base
+
+
+def option_quote_from_row(row: Mapping[str, Any]) -> OptionQuoteRecord:
+    """Read v2 quotes. Missing v1 evidence is unknown and never executable."""
+    fields = (
+        "contract_id",
+        "listing_root",
+        "underlying_id",
+        "expiry_date",
+        "strike",
+        "right",
+        "multiplier",
+        "bid_px",
+        "ask_px",
+        "exchange_ts_ns",
+        "quote_ts_ns",
+        "first_available_ts_ns",
+        "recorded_ts_ns",
+    )
+    if any(row.get(name) is None for name in fields):
+        raise DatasetContractError("incomplete option quote columns")
+    attrs = {name: row[name] for name in fields}
+    schema = row.get("evidence_schema")
+    if schema is None:
+        return OptionQuoteRecord(**attrs, bid_size=None, ask_size=None)
+    if schema != OPTION_EVIDENCE_SCHEMA or row.get("record_type") not in (
+        "quote",
+        "trade_quote",
+    ):
+        raise DatasetContractError("unsupported option quote evidence")
+    attrs.update({name: row.get(name) for name in QUOTE_EXTRA_FIELDS})
+    if row["record_type"] == "trade_quote":
+        attrs["quote_kind"] = "trade_quote"
+    return OptionQuoteRecord(**attrs)
 
 
 def macro_record_to_row(record: MacroEarningsRecord) -> dict[str, Any]:
@@ -1382,16 +1425,29 @@ def extract_options_ledger_rows(
         )
     ) as db:
         db.row_factory = sqlite3.Row
+        # Legacy ledgers did not record seal status or per-minute revisions.
+        tables = {
+            r["name"]
+            for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        seal = (
+            "t.sealed"
+            if any(
+                r["name"] == "sealed"
+                for r in db.execute("PRAGMA table_info(tape_days)")
+            )
+            else "NULL"
+        )
+        print_fields = {r["name"] for r in db.execute("PRAGMA table_info(prints)")}
+        exchange = "p.exchange" if "exchange" in print_fields else "NULL"
+        condition = "p.condition" if "condition" in print_fields else "NULL"
         cursor = db.execute(
-            """SELECT p.day, p.symbol, p.contract, p.ms, p.seq, p.received_ns, p.payload
-               FROM prints p
-               JOIN tape_days t ON t.day = p.day
-               WHERE t.active = 0
-                 AND NOT EXISTS (
-                     SELECT 1 FROM print_conflicts c
-                     WHERE c.day = p.day AND c.symbol = p.symbol
-                 )
-               ORDER BY p.day, p.ms, p.contract, p.seq"""
+            f"""SELECT p.day, p.symbol, p.contract, p.ms, p.seq, p.received_ns, p.payload,
+                      {seal} AS sealed, {exchange} AS venue, {condition} AS condition,
+                      EXISTS(SELECT 1 FROM print_conflicts c WHERE c.day=p.day AND c.symbol=p.symbol) AS conflicted
+               FROM prints p JOIN tape_days t ON t.day=p.day
+               WHERE t.active=0
+               ORDER BY p.day, p.ms, p.contract, p.seq, venue, condition"""
         )
         for row in cursor:
             day_str = str(row["day"])
@@ -1412,6 +1468,32 @@ def extract_options_ledger_rows(
                     f"invalid tape identity at {day_str} ms={row['ms']} seq={row['seq']}"
                 ) from exc
             received_ns = max(int(row["received_ns"]), exchange_ts_ns)
+            for payload_key, sql_key in (
+                ("ms_of_day", "ms"),
+                ("sequence", "seq"),
+                ("condition", "condition"),
+                ("exchange", "venue"),
+            ):
+                if (
+                    payload_key in info
+                    and row[sql_key] is not None
+                    and (
+                        type(info[payload_key]) is not int
+                        or info[payload_key] != row[sql_key]
+                    )
+                ):
+                    raise DatasetContractError(
+                        f"tape {payload_key} disagrees with ledger"
+                    )
+            condition_code = info.get("condition", row["condition"])
+            revision = None
+            if "tape_minutes" in tables:
+                event = db.execute(
+                    "SELECT revision FROM tape_minutes WHERE day=? AND root=? AND minute=?",
+                    (day_str, root, row["ms"] // 60_000),
+                ).fetchone()
+                if event is not None:
+                    revision = event[0]
             quote = info.get("quote")
             quote_ts_ns: int | None = None
             bid_px: Decimal | None = None
@@ -1428,8 +1510,48 @@ def extract_options_ledger_rows(
                         quote["ask"], field_name="ask_px", allow_zero=True
                     )
 
+            book = quote if isinstance(quote, Mapping) else {}
+            if quote_ts_ns is not None and quote_ts_ns > exchange_ts_ns:
+                raise DatasetContractError("future paired quote")
+            for side in ("bid_size", "ask_size"):
+                if book.get(side) is not None and (
+                    type(book[side]) is not int or book[side] < 0
+                ):
+                    raise DatasetContractError("invalid tape quantity")
             rows.append(
                 {
+                    "evidence_schema": OPTION_EVIDENCE_SCHEMA,
+                    "record_type": "trade_quote" if book else "trade",
+                    "quote_kind": "trade_quote" if book else None,
+                    "bid_size": None
+                    if book.get("bid_size") is None
+                    else Decimal(book["bid_size"]),
+                    "ask_size": None
+                    if book.get("ask_size") is None
+                    else Decimal(book["ask_size"]),
+                    **{
+                        key: book.get(key)
+                        for key in (
+                            "bid_exchange",
+                            "ask_exchange",
+                            "bid_condition",
+                            "ask_condition",
+                            "quote_order",
+                        )
+                    },
+                    "stream_start_ns": info.get("stream_start_ns"),
+                    "source_sequence": None,
+                    "sequence_domain": None,
+                    "trade_order": info.get("trade_order"),
+                    "trade_sequence": row["seq"],
+                    "trade_condition": condition_code,
+                    "trade_exchange": info.get("exchange", row["venue"]),
+                    "sealed": None if row["sealed"] is None else row["sealed"] == 1,
+                    "conflict": bool(row["conflicted"]),
+                    "correction": None
+                    if condition_code is None
+                    else condition_code in (40, 41, 42, 43, 44, 117),
+                    "revision": revision,
                     "contract_id": contract,
                     "listing_root": root,
                     "underlying_id": symbol,
@@ -2297,6 +2419,9 @@ class DriveResearchSnapshotPublisher:
                 _extract_event_ts_ns(r),
                 int(r["first_available_ts_ns"]),
                 *(str(r.get(pk, "")) for pk in primary_key),
+                tuple((name, str(r[name])) for name in sorted(r))
+                if "contract_id" in r
+                else (),
             )
 
         sorted_rows = sorted(rows, key=sort_key)
