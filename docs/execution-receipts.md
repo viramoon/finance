@@ -53,7 +53,7 @@ PYTHONPATH=python python -B -m fertile_finance.runtime.research.execution_receip
 
 ## 可选的补充计量
 
-提供 `--measurements /absolute/private/evidence` 可读取独立受控目录中的 `<attempt_id>.json`。每个文件限 4096 字节、0600、单链接，使用 [encode](../python/fertile_finance/core/research_plan.py) 的排序紧凑 JSON，无尾随换行。目录由可信计量端管理，禁止将研究载荷或外部消息直接写入。摘要用于追溯，不能证明来源授权。
+提供 `--measurements /absolute/private/evidence` 可读取与来源目录互不嵌套的独立受控目录中的 `<attempt_id>.json`。每个文件限 4096 字节、0600、单链接，使用 [encode](../python/fertile_finance/core/research_plan.py) 的排序紧凑 JSON，无尾随换行。目录由可信计量端管理，禁止将研究载荷或外部消息直接写入。摘要用于追溯，不能证明来源授权。
 
 ```python
 from fertile_finance.core.research_plan import encode
@@ -67,7 +67,7 @@ def attach(directory, row, verified_sha, measured_cu, measured_usd):
     Local(directory, create=False).put(row["attempt_id"] + ".json", encode(proof))
 ```
 
-四个身份字段必填，其他只允许上述两个账单字段、`submitted_at`、`started_at`、`cpu_ms`、`gpu_ms`、三类传输字节和已定义的 `stages_ms` 子项。只能填未知字段，禁止改写已测值、状态或输出。补账后重新导出原窗口。若原始计量不可得，保持未知。
+四个身份字段必填，其他只允许上述两个账单字段、`submitted_at`、`started_at`、`cpu_ms`、`gpu_ms`、三类传输字节、同一资源同一时段的占用与容量毫秒对（`0 ≤ busy_ms ≤ capacity_ms` 且容量大于零），以及已定义的 `stages_ms` 子项。只能填未知字段，禁止改写已测值、状态或输出。补账后重新导出原窗口。若原始计量不可得，保持未知。
 
 ## 运维与回退
 
