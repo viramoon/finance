@@ -34,6 +34,7 @@ BAR_GAP_STATUSES: tuple[str, ...] = (
 )
 ADJUSTMENT_BASES: tuple[str, ...] = (
     "raw_unadjusted",
+    "split_adjusted",
     "point_in_time_split",
     "point_in_time_total_return",
 )
@@ -797,6 +798,10 @@ def validate_pit_equity_slice(
         ):
             raise SurvivorshipBackfillError(
                 f"Instrument {bar.instrument_id} was not a visible universe member at bar={bar.exchange_ts_ns}, cutoff={cutoff_ns}"
+            )
+        if bar.adjustment_basis == "split_adjusted":
+            raise PitLookaheadError(
+                "Supplier-adjusted history requires independent PIT reconstruction"
             )
         if bar.adjustment_basis != "raw_unadjusted" and revisions:
             rev = revision_map.get((bar.instrument_id, bar.corporate_action_revision))

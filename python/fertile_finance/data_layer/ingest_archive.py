@@ -3,6 +3,7 @@
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from io import FileIO
+from hashlib import sha256
 import json
 import sqlite3
 from pathlib import Path
@@ -15,6 +16,20 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from ..core.epoch import unix_nanos
+from ..core.object_ref import ObjectRef
+from .source_plan import (
+    SEED,
+    TRADES,
+    Access,
+    Candidate,
+    Plan,
+    Request,
+    Window,
+    resolve,
+    verify,
+    grants_by_id,
+    EQUITIES,
+)
 from ..core.market_protocol import AssetKind, BarClosed, Event, Gap
 from .history_archive import (
     MAX_PARTITION,
@@ -421,6 +436,144 @@ def _publish_sparse_bars(
     return item
 
 
+def _handoff(owner, session, instrument, seed, broker, history, *, bound=None):
+    """The v1 day boundary selects a whole series, never individual minutes."""
+    is_seed = str(session.day) <= owner["through_day"]
+    feed = SEED if is_seed else TRADES
+    series = (
+        bound.series
+        if bound is not None
+        else history.series[seed if is_seed else broker]
+    )
+    _check_bars(series)
+    part = Partition(series, instrument, session)
+    if (
+        feed.source != series.source
+        or series.license != owner["seed_license" if is_seed else "ib_license"]
+    ):
+        raise ValueError("different history provider or license")
+    return part, feed
+
+
+def _candidate(history, part, feed, owner, row):
+    day = part.session
+    available = max(owner["imported_ns"], row["updated_ns"])
+    expected = (day.closes - day.opens) // MINUTE
+    presence = _settled_sparse_presence(row, expected)
+    marker = row["archive"]
+    cached = history.cached_receipt(part)
+    if cached:
+        actual = f"{cached.key}:{cached.sha256}"
+        if (
+            marker not in (None, actual)
+            or cached.rows != expected
+            or row["expected"] != expected
+        ):
+            raise ValueError("staged history receipt mismatch")
+        if marker is None:
+            # Publication may have stopped before updating the ledger. Resolving
+            # never repairs this marker or mutates lease/access timestamps.
+            raise ValueError("reconcile unmarked cached history before binding")
+        marker = actual
+        available = max(available, cached.available)
+    if marker is not None:
+        key, _, content = marker.partition(":")
+        if key != part.key:
+            raise ValueError("staged history receipt mismatch")
+        local = cached is not None
+    else:
+        records = tuple(_bars(row, part.series, part.instrument, owner["imported_ns"]))
+        _validate_session_records(records, part, presence)
+        content = sha256(b"".join(records)).hexdigest()
+        local = True
+    # The v1 series version is opaque. Preserve it in Series; the pre-existing
+    # partition key covers version, license and basis, and the ref pins its bytes.
+    seconds, nanos = divmod(row["updated_ns"], 1_000_000_000)
+    encoding = "parquet" if marker else "frames"
+    ref = ObjectRef(
+        "dataset_bars",
+        f"minutes/{part.key}/{encoding}",
+        f"r{seconds}.{nanos}",
+        "sha256:" + content,
+    )
+    return Candidate(
+        part.series,
+        feed.stream,
+        part.instrument,
+        row["symbol"],
+        AssetKind(row["asset"]),
+        Window(day.day, "xnys-history-v1", ((day.opens, day.closes),)),
+        ref,
+        available,
+        row["updated_ns"],
+        receipt=marker,
+        local=local,
+        state="settled_sparse" if presence else "regular_bar",
+        listing_id=row["con_id"],
+    )
+
+
+def plan_minutes(
+    base: Path,
+    history: History,
+    request: Request,
+    *,
+    seed: str,
+    broker: str,
+    access: Iterable[Access],
+    checked_ns: int,
+) -> Plan:
+    """Snapshot the v1 ledger locally. Never contact an archive replica or supplier."""
+    if (
+        request.asset not in EQUITIES
+        or request.mode != "history"
+        or request.channel != "bars.1m"
+    ):
+        raise ValueError("unsupported by minutes-v1 reader")
+    symbol, _, venue = request.key.rpartition(".")
+    items = []
+    gaps = {}
+    rights = grants_by_id(access)
+    with ledger(base, MINUTES) as db:
+        db.execute("BEGIN")
+        owner = db.execute("SELECT * FROM handoff WHERE id=1").fetchone()
+        for day in sessions(request.start, request.end):
+            if str(day.day) <= owner["through_day"] and owner["seed_license"] is None:
+                continue
+            part, feed = _handoff(owner, day, request.key, seed, broker, history)
+            if request.feed is not None and request.feed != feed:
+                gaps[day.day] = "different_feed"
+                continue
+            if request.basis not in ("segmented", part.series.basis):
+                gaps[day.day] = "incompatible_basis"
+                continue
+            grant = rights.get((feed, part.series.license))
+            if not grant or not grant.permits(request, checked_ns):
+                gaps[day.day] = "unauthorized"
+                continue
+            if grant.configured is not True:
+                gaps[day.day] = "disabled"
+                continue
+            if feed == SEED and not seed_checked(db):
+                raise SeedValidationRequired(
+                    "revalidate original Databento export with init"
+                )
+            row = db.execute(
+                "SELECT * FROM jobs WHERE day=? AND symbol=? AND venue=? AND source=?",
+                (str(day.day), symbol, venue, feed.source),
+            ).fetchone()
+            if row is None:
+                continue
+            if row["asset"] != request.asset:
+                raise ValueError("different instrument kind")
+            state = classify_session_gap(row["state"], row["cause"])
+            if state not in ("regular_bar", "settled_sparse"):
+                gaps[day.day] = state
+                continue
+            items.append(_candidate(history, part, feed, owner, row))
+    return resolve(request, items, rights.values(), checked_ns=checked_ns, missing=gaps)
+
+
 def read_sessions(
     base: Path,
     history: History,
@@ -432,6 +585,8 @@ def read_sessions(
     broker: str,
     as_of: int | None = None,
     allow_sparse: bool = False,
+    plan: Plan | None = None,
+    access: Iterable[Access] = (),
 ) -> Iterator[tuple[Partition, tuple[bytes, ...]]]:
     """Yield one labelled session at a time. Never splice unlike price bases.
 
@@ -441,6 +596,25 @@ def read_sessions(
     also yielded with explicit ``gap`` (``no_trade_confirmed``) frames at omitted
     minutes, never zero-filled bars.
     """
+    pinned = {}
+    rights = {}
+    if plan is not None:
+        req = plan.request
+        if (instrument, start, end) != (req.key, req.start, req.end) or (
+            as_of is not None and as_of != req.cutoff_ns
+        ):
+            raise ValueError("different bound instrument, dates or cutoff")
+        access = tuple(access)
+        rights = grants_by_id(access)
+        pinned = {
+            item.window.day: item for item in verify(plan, access, checked_ns=time_ns())
+        }
+        for item in pinned.values():
+            item.require_legacy_writer()
+            if item.synthetic or req.mode != "history":
+                raise ValueError("unsupported v1 reader")
+        as_of = req.cutoff_ns
+        allow_sparse = req.allow_sparse
     cutoff = unix_nanos(time_ns() if as_of is None else as_of)
     symbol, _, venue = instrument.rpartition(".")
     asset = con_id = None
@@ -460,17 +634,11 @@ def read_sessions(
             )
         for session in days:
             day = str(session.day)
-            is_seed = day <= owner["through_day"]
-            source = "databento" if is_seed else "ibkr"
-            alias = seed if is_seed else broker
-            series = history.series[alias]
-            _check_bars(series)
-            part = Partition(series, instrument, session)
-            if (
-                source != series.source
-                or series.license != owner["seed_license" if is_seed else "ib_license"]
-            ):
-                raise ValueError("different history provider or license")
+            bound = pinned[session.day] if plan is not None else None
+            part, feed = _handoff(
+                owner, session, instrument, seed, broker, history, bound=bound
+            )
+            source = feed.source
             row = db.execute(
                 f"""SELECT * FROM jobs WHERE day=? AND symbol=? AND venue=? AND source=?
                           AND asset IN ('stock','etf')
@@ -491,19 +659,37 @@ def read_sessions(
             asset, con_id = row["asset"], row["con_id"] or con_id
             expected_count = (session.closes - session.opens) // MINUTE
             presence = _settled_sparse_presence(row, expected_count)
-            if row["archive"] is None:
-                records = _staged_bars(history, part, row, owner["imported_ns"], cutoff)
+            marker = row["archive"]
+            if bound is not None:
+                if bound != _candidate(history, part, feed, owner, row):
+                    raise ValueError("minute partition changed after binding")
+                marker = bound.receipt
+            if marker is None:
+                records = (
+                    _staged_bars(history, part, row, owner["imported_ns"], cutoff)
+                    if bound is None
+                    else tuple(
+                        _bars(row, part.series, part.instrument, owner["imported_ns"])
+                    )
+                )
                 _validate_session_records(records, part, presence)
             else:
-                with history.lease(part, as_of=cutoff) as (path, receipt):
+                with history.lease(
+                    part, as_of=cutoff, local_only=bound is not None
+                ) as (path, receipt):
                     if (
-                        f"{receipt.key}:{receipt.sha256}" != row["archive"]
+                        f"{receipt.key}:{receipt.sha256}" != marker
                         or receipt.rows != row["expected"]
                         or row["expected"] != expected_count
                     ):
                         raise ValueError("staged history receipt mismatch")
                     records = tuple(frames(path, receipt.rows))
                 _validate_session_records(records, part, presence)
+            if plan is not None and bound is not None:
+                if not rights[bound.feed, bound.series.license].permits(
+                    plan.request, time_ns()
+                ):
+                    raise ValueError("expired or revoked minute permission")
             yield part, records
 
 
