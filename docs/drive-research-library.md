@@ -19,7 +19,7 @@
 
 1. **凭据零泄漏边界**：`ensure_sanitized_publisher_config` 与传输层显式拦截任何携带 `catalog_key`、`password` / `password2`、`history-drive`、`history-backup`、`rclone crypt` 远端或 `drive.mount` / `/content/drive` 的配置（抛出 `CredentialBoundaryViolationError`）。研究目录仅存放脱敏且获批导出的时点分区与清单。
 2. **多源生产账本桥接与分片扩展**：
-   - `extract_minutes_ledger_bars`：以只读模式桥接 `minutes-v1.sqlite` 已完成（`complete`）及收盘后多轮复核确认的稀疏会话（`settled-sparse.v1` -> `gap_status="settled_sparse"`，以及 `market_closed` / `unlisted`），绝不伪造零成交柱线；
+   - `extract_minutes_ledger_bars`：仅供本地单源核对，以只读模式桥接 `minutes-v1.sqlite` 已完成（`complete`）及收盘后多轮复核确认的稀疏会话（`settled-sparse.v1` -> `gap_status="settled_sparse"`，以及 `market_closed` / `unlisted`），绝不伪造零成交柱线。向研究库发布使用[分区计划](integrations/minute-source-plan.md)的 `ingest_projection.project_minutes` 与 `publish_minutes` 逐日核验双副本回执，分别保留种子的 `raw_unadjusted` 和 IBKR TRADES 的 `split_adjusted`；
    - `extract_options_ledger_rows`：以只读模式桥接已封存无冲突的 `options-v1.sqlite` / `tape-v1.sqlite` 成交与配对盘口记录，并与 `OptionChainEntry`、`OptionQuoteRecord`、`OptionTradeRecord`、`OptionOpenInterestRecord` 统一对齐，阻断 T+1 持仓量（OI）混入 T 日开发切分；
    - `extract_macro_archive_records`：对接宏观与财报事件流，自动剔除 `quarantined=True` 隔离记录；
    - `DriveResearchSnapshotPublisher` 按 `max_rows_per_partition` 确定性切分多分区文件，彻底解除旧版 `research_snapshot.py` 单 JSON `<=16 MiB` / `60,000` 行上限。
