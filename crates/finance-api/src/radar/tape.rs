@@ -175,6 +175,19 @@ impl Store {
             ],
         )?;
         tx.commit()?;
+        if !block.rows.is_empty() {
+            finance_ib::observations::emit(
+                finance_ib::observations::Source::Thetadata,
+                finance_ib::observations::Outcome::Persist,
+                None,
+                finance_ib::observations::Facts {
+                    new_rows: Some(block.rows.len() - (duplicates + conflicts) as usize),
+                    duplicate_writes: Some(duplicates as usize),
+                    conflicts: Some(conflicts as usize),
+                    ..Default::default()
+                },
+            );
+        }
         Ok(())
     }
 }

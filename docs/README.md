@@ -51,6 +51,7 @@ fertile 以 git submodule 引入 finance、web、frontend，agent 单独维护�
 - [策略历史分区归档、预取和按需读取](history-archive.md)
 - [宏观、消息和财报的时点归档与事件窗复算](macro-history.md)
 - [美股分钟补录和期权长期采集](integrations/market-ingest.md)
+- [分来源请求及行情账本观测](integrations/source-observations.md)
 - [期权链、逐笔证据与实收对账](integrations/option-history.md)
 - [本地行情 WAL、投影与封段接口](market-wal.md)
 - [成交与盘口指标](market-analytics.md)

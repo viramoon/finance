@@ -23,6 +23,7 @@ import threading
 import time
 from typing import Any, Protocol, runtime_checkable
 
+from ...core.source_events import observe
 from ...core.research_dataset import HoldoutContaminationError, PrecisionViolationError
 from ...core.research_plan import check_digest, check_int, decode, digest, encode
 from ...core.study_v4 import GPU_TIERS, check_decimal_str
@@ -326,6 +327,7 @@ class SubprocessColabCli:
         self._runner = runner
         self._config_lock = threading.RLock()
 
+    @observe("colab")
     def _invoke(
         self,
         *args: str,
