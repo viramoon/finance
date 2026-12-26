@@ -256,6 +256,37 @@ else:
         child.stdout.close.assert_called_once()
         self.assertIsNone(evaluator.process)
 
+    def test_replay_process_inherits_local_bindings_without_vendor_secrets(self):
+        self.insert_jobs(1)
+        self.prepare_engine(
+            """import os
+for name in ("OPENAI_API_KEY", "DATABENTO_API_KEY", "AWS_ACCESS_KEY_ID", "DATABASE_URL", "HTTP_PROXY"):
+    if name in os.environ:
+        raise SystemExit(2)
+if os.environ.get("FERTILE_RESEARCH_ROOT") != "/synthetic/local-catalog":
+    raise SystemExit(3)
+"""
+        )
+        claim = worker.claim(self.db, self.directory, 30)
+        assert claim is not None
+        self.addCleanup(claim.guard.close)
+        env = {
+            "OPENAI_API_KEY": "synthetic",
+            "DATABENTO_API_KEY": "synthetic",
+            "AWS_ACCESS_KEY_ID": "synthetic",
+            "DATABASE_URL": "synthetic",
+            "HTTP_PROXY": "synthetic",
+            "FERTILE_RESEARCH_ROOT": "/synthetic/local-catalog",
+        }
+        with (
+            patch.object(worker, "REPO", self.engine_root),
+            patch.dict(os.environ, env),
+        ):
+            engine = worker.launch(self.directory, claim, timeout=15, memory_mb=8192)
+        self.addCleanup(engine.scratch.cleanup)
+        self.addCleanup(worker.kill_job, engine.process)
+        self.assertEqual(engine.process.wait(timeout=15), 0)
+
     def test_expired_lease_waits_for_indicator_helper_after_engine_kill(self):
         self.insert_jobs(1)
         self.prepare_engine(INDICATOR_ENGINE)

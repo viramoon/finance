@@ -414,13 +414,9 @@ fn pin_replay(tx: &Connection, root: &Path, inputs: &str) -> Result<String, ApiE
         })?;
     let header = serde_json::from_slice::<ReplayHeader>(&bytes)
         .map_err(|_| input_error("invalid replay header"))?;
-    if [&header.bars_ref, &header.universe_ref].iter().any(|id| {
-        let id = id.to_ascii_lowercase();
-        id.contains("yahoo")
-            || id
-                .split(['@', '.', '/', '-', '_'])
-                .any(|token| matches!(token, "current" | "latest"))
-    }) || header.schema != "fertile.finance/strategy-replay/v1"
+    if !crate::research::immutable_lineage(&header.bars_ref)
+        || !crate::research::immutable_lineage(&header.universe_ref)
+        || header.schema != "fertile.finance/strategy-replay/v1"
         || header.bars_ref != inputs.bars.id
         || header.universe_ref != inputs.universe.id
         || header.calendar != inputs.bars.calendar

@@ -8,7 +8,7 @@
       "source": "手工设计的三根闭合 bar，覆盖十进制精度和循环回放。"
     },
     "crates/finance-api/tests/jobs.rs": {
-      "sha256": "87af155ca24bfba7136e48982bd2ee43727421e1f2c515114396190ac4894bb4",
+      "sha256": "45accb790e7cc8d952619cc3bb30cc182071ece885e641680d36f3603d69c860",
       "generator": "crates/finance-api/tests/support/backtest_list_fixture.rs",
       "seed": "fixed",
       "source": "运行 cargo test --locked --offline -p finance-api --test jobs legacy_visibility，以固定请求、时间和连续整数 ID 在临时 SQLite 队列中写入合成作业。覆盖旧库升级、10,000 条私有作业、int64 边界及分页。 追加的 queue_ 测试沿用固定请求和临时 SQLite，模拟缺列升级与并发写入。完整的 jobs 测试还使用固定合成清单和占位字节校验分区摘要、退役来源、许可及冻结请求。"

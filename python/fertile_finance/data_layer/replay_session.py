@@ -14,7 +14,7 @@ from ..core.epoch import EPOCH, unix_nanos
 from ..core.object_ref import LicensePolicy, ObjectRef
 from ..core.research_dataset import RESEARCH_DATASET_SCHEMA, visible_ts_ns
 from ..core.research_errors import ResearchError
-from .session_calendar import ID, LATEST, sessions
+from .session_calendar import ID, LATEST, immutable_lineage, sessions
 
 RAW = "raw_unadjusted"
 REVIEWED = "cash_dividends_excluded_split_free_reviewed"
@@ -91,7 +91,7 @@ def _identity(item):
         or not item.source.strip()
         or len(item.source) > 160
         or any(c in item.source for c in "\n\r?=&")
-        or "yahoo" in item.source.casefold()
+        or not immutable_lineage(item.source)
         or type(item.sparse) is not bool
         or item.currency != "USD"
     ):

@@ -27,6 +27,7 @@ from nautilus_trader.persistence.catalog.parquet import ParquetDataCatalog
 from .collector_store import DECIMAL
 from .session_calendar import (
     ID as ID,
+    immutable_lineage,
     LATEST as LATEST,
     nyse as nyse,
     sessions as sessions,
@@ -49,8 +50,7 @@ def valid_source(source):
     return (
         isinstance(source, str)
         and SOURCE.fullmatch(source) is not None
-        and "yahoo" not in source.casefold()
-        and source.strip().casefold() not in {"latest", "current"}
+        and immutable_lineage(source)
     )
 
 
