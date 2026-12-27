@@ -236,6 +236,23 @@ class VenueTests(unittest.TestCase):
         self.assertEqual(len(self.channel.heartbeats), 2)
         self.assertFalse(self.gate.pending(self.group))
 
+    def test_disconnect_during_renewal_invalidates_inflight_ack(self):
+        watch = self.watch()
+        now = NOW + 10_000_000_000
+
+        def interrupt(sid, endpoint, payload):
+            watch.disconnect(sid, now)
+            return True
+
+        with patch.object(self.channel, "renew", side_effect=interrupt) as renew:
+            with self.assertRaisesRegex(Web3RiskError, "stop_new_orders"):
+                watch.tick(now)
+        renew.assert_called_once()
+        self.assertFalse(watch.renewed)
+        self.assertFalse(watch.books)
+        self.assertTrue(watch.paused)
+        self.assertTrue(self.gate.is_fenced(self.group))
+
     def test_gap_cancels_both_sides_before_next_event_and_needs_new_snapshots(self):
         watch = self.watch()
         t = NOW + 1_000_000
@@ -274,6 +291,44 @@ class VenueTests(unittest.TestCase):
         self.assertEqual(len(self.gate.pending(self.group)), 2)
         self.assertEqual(len(self.channel.cancelled_all), 2)
 
+    def test_paused_burst_limits_cancel_retries_until_ack(self):
+        watch = self.watch()
+        self.channel.ack = False
+        watch.disconnect("left", NOW)
+        for dt in range(200):
+            self.assertFalse(watch.tick(NOW + dt))
+        self.assertEqual(len(self.channel.cancelled_all), 2)
+        self.assertEqual(self.gate.pending(self.group), (self.bid, self.ask))
+        self.gate.release(self.group, "b", NOW + 201)
+        self.channel.ack = True
+        self.assertFalse(watch.tick(NOW + 1_000_000_000))
+        self.assertEqual(
+            list(map(str, self.channel.cancelled_all)), ["left", "right", "right"]
+        )
+        self.assertFalse(self.gate.pending(self.group))
+        self.assertTrue(self.gate.is_fenced(self.group))
+
+    def test_stop_requires_new_books_and_next_pause_cancels_immediately(self):
+        watch = self.watch()
+        watch.stop(NOW + 10)
+        for sid in self.group.slots:
+            self.gate.clear_stop_new_orders(
+                "slot", sid, "operator", "checked", NOW + 11
+            )
+            watch.on_book(sid, NOW + 9)
+        with self.assertRaisesRegex(Web3RiskError, "reconciliation_required"):
+            watch.resume(NOW + 11, reconciled=True)
+        for sid in self.group.slots:
+            watch.on_book(sid, NOW + 12)
+        watch.resume(NOW + 12, reconciled=True)
+        fresh = replace(self.bid, order_id="fresh", observed_ns=NOW + 12)
+        self.router.submit_order_for_slot("left", fresh, NOW + 12)
+        watch.disconnect("right", NOW + 13)
+        self.assertEqual(
+            list(map(str, self.channel.cancelled_all)), ["left", "right", "left"]
+        )
+        self.assertFalse(self.gate.pending(self.group))
+
     def test_unknown_send_blocks_retries_and_releases_only_unsent_legs(self):
         r = self.start()
         enable(self.gate, self.group)
@@ -282,6 +337,92 @@ class VenueTests(unittest.TestCase):
             with self.assertRaisesRegex(Web3RiskError, "send_unknown"):
                 r.submit_batch((self.bid, self.ask), NOW)
         self.assertEqual(self.gate.pending(self.group), (self.bid,))
+        self.assertTrue(self.gate.is_fenced(self.group))
+
+    def test_disconnect_inside_submit_stops_remaining_legs(self):
+        for ack in (True, False):
+            with self.subTest(ack=ack), TemporaryDirectory() as root:
+                gate = Web3ExecutionGate(Path(root) / "gate.db")
+                self.addCleanup(gate.close)
+                group = group_of(slot("left"), slot("right", BN))
+                channel = OfflineTransport()
+                channel.ack = ack
+                router = offline_router(group, gate, channel)
+                watch = DeadMansSwitchSupervisor(router, channel, max_book_age_ns=100)
+                for sid in group.slots:
+                    watch.on_book(sid, NOW)
+                enable(gate, group)
+                send = channel.submit
+
+                def interrupt(order, *, client_id):
+                    send(order, client_id=client_id)
+                    if order == self.bid:
+                        watch.disconnect("left", NOW + 1)
+
+                with patch.object(channel, "submit", side_effect=interrupt):
+                    with self.assertRaisesRegex(Web3RiskError, "stop_new_orders"):
+                        router.submit_batch((self.bid, self.ask), NOW)
+                self.assertEqual([o for _, o in channel.sent], [self.bid])
+                self.assertEqual(gate.pending(group), () if ack else (self.bid,))
+                self.assertTrue(gate.is_fenced(group))
+
+    def test_reentrant_release_without_pause_cannot_send_released_leg(self):
+        router = self.start()
+        enable(self.gate, self.group)
+        send = self.channel.submit
+
+        def interrupt(order, *, client_id):
+            send(order, client_id=client_id)
+            self.gate.release(self.group, self.ask.order_id, NOW + 1)
+
+        with patch.object(self.channel, "submit", side_effect=interrupt):
+            with self.assertRaisesRegex(Web3RiskError, "reservation_changed"):
+                router.submit_batch((self.bid, self.ask), NOW)
+        self.assertEqual([o for _, o in self.channel.sent], [self.bid])
+        self.assertTrue(self.gate.is_fenced(self.group))
+
+    def test_slow_renewal_cannot_dispatch_after_book_expiry(self):
+        group = group_of(slot("left"))
+        now = NOW
+        router = NautilusSlotRouter(
+            group,
+            self.gate,
+            [synthetic_credentials(group.slots["left"])],
+            self.channel,
+            clock=SimpleNamespace(timestamp_ns=lambda: now),
+        )
+        watch = DeadMansSwitchSupervisor(router, self.channel, max_book_age_ns=100)
+        watch.on_book("left", NOW)
+        enable(self.gate, group)
+
+        def delayed_ack(*args):
+            nonlocal now
+            now = NOW + 101
+            return True
+
+        with patch.object(self.channel, "renew", side_effect=delayed_ack):
+            with self.assertRaisesRegex(Web3RiskError, "stale_book"):
+                router.submit_batch((self.bid,), NOW)
+        self.assertFalse(self.channel.sent)
+        self.assertFalse(self.gate.pending(group))
+        self.assertEqual(self.gate.lookup_order(group, "b")[1], "not_sent")
+        self.assertTrue(self.gate.is_fenced(group))
+
+    def test_stale_second_ioc_leg_keeps_first_reservation_until_confirmation(self):
+        router = self.start()
+        timestamps = iter((NOW, NOW + 101))
+        router.clock = SimpleNamespace(timestamp_ns=lambda: next(timestamps))
+        watch = DeadMansSwitchSupervisor(router, self.channel, max_book_age_ns=100)
+        for sid in self.group.slots:
+            watch.on_book(sid, NOW)
+        enable(self.gate, self.group)
+        bid = replace(self.bid, post_only=False)
+        ask = replace(self.ask, post_only=False)
+        with self.assertRaisesRegex(Web3RiskError, "stale_book"):
+            router.submit_batch((bid, ask), NOW, paired=True)
+        self.assertEqual([o for _, o in self.channel.sent], [bid])
+        self.assertEqual(self.gate.pending(self.group), (bid,))
+        self.assertEqual(self.gate.lookup_order(self.group, "s")[1], "not_sent")
         self.assertTrue(self.gate.is_fenced(self.group))
 
     def test_futures_countdown_is_not_sent_to_spot(self):
