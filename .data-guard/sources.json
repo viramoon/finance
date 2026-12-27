@@ -361,6 +361,12 @@
       "seed": "fixed",
       "source": "受限模板的固定合成请求参数和字段边界，无真实研究计划。用 sh scripts/export-study-review-sources.sh 导出并核对摘要。"
     },
+    "python/fertile_finance/domain/option_factors.py": {
+      "sha256": "303be410157536841c4543d10a563d05356b5c8ce514aa104e27060f30aa0295",
+      "generator": "scripts/export-option-history-review-sources.sh",
+      "seed": "fixed",
+      "source": "仅因子 DAG 的报价字段映射触发表头检查，无外部数据。用 scripts/export-option-history-review-sources.sh 导出人工定义和虚构 SYN 样例源码，PYTHONPATH=python:tests python -B -S -m unittest test_option_factors 复核。"
+    },
     "python/fertile_finance/domain/research_coverage.py": {
       "sha256": "68456444993f93c09ded590b2178858ca07c59eba286678858ed2b3a64a9fd82",
       "generator": "scripts/export-study-review-sources.sh",

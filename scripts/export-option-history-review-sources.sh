@@ -14,6 +14,12 @@ exec git -C "$root" archive --format=tar HEAD -- \
     python/fertile_finance/core/option_timeline.py \
     python/fertile_finance/core/research_dataset.py \
     python/fertile_finance/domain/option_replay.py \
+    python/fertile_finance/domain/option_factors.py \
+    python/fertile_finance/domain/option_volatility.py \
+    python/fertile_finance/domain/option_evaluation.py \
+    python/fertile_finance/runtime/research/option_panels.py \
+    tests/test_option_factors.py \
+    tests/test_option_volatility.py \
     tests/test_option_replay.py \
     tests/test_option_snapshot_identity.py \
     tests/test_option_history.py
