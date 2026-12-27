@@ -11,5 +11,9 @@ exec git -C "$root" archive --format=tar HEAD -- \
     python/fertile_finance/core/option_contract.py \
     python/fertile_finance/data_layer/research_drive_snapshot.py \
     sql/market-options.sql \
+    python/fertile_finance/core/option_timeline.py \
+    python/fertile_finance/core/research_dataset.py \
+    python/fertile_finance/domain/option_replay.py \
+    tests/test_option_replay.py \
     tests/test_option_snapshot_identity.py \
     tests/test_option_history.py

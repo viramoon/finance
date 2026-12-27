@@ -2,6 +2,8 @@
 
 `fertile_finance.portfolio_backtest` 用 Nautilus 的多标的能力运行目标权重和横截面组合。一个 `BacktestEngine` 接收全部标的和日线，按 XNYS 的会话时钟模拟 USD 权益交易。接口供 Python 研究脚本和 notebook 调用，HTTP 作业由 [注册策略](backtest-jobs.md) 提供。
 
+单腿期权按独立报价限制容量、跨会话保留未决持仓的离线示例见[按可见一档回放长仓期权](option-quote-replay.md)。
+
 ## 输入与再平衡
 
 - `run_portfolio_backtest(*, assets, universe, start, end, config=PortfolioConfig(), targets=None, factors=None, top_n=None, rf=None)` 返回 `PortfolioResult`。起止为包含边界的 `date`，至少覆盖两个 XNYS 交易会话，支持 1970 年起的日线。输入价格、数量、净值和权重使用 Nautilus 精确类型或 `Decimal`。标的 ID 使用完整字符串，例如 `IBM.XNYS`。
