@@ -3,6 +3,8 @@
 [归因账本](../python/fertile_finance/domain/attribution_ledger.py) 和 [窗口统计](../python/fertile_finance/domain/window_attribution.py)
 只做固定计划的事后敏感性分析。先冻结开发快照、日历和全部计划。屏蔽入场的结果不得用于选择开仓日、筛选盲测结果或承诺未来表现。
 
+按同一组决策分开检查行情与执行假设，参见[配对回放与差额核对](paired-replay-attribution.md)。
+
 ## 输入和账户规则
 
 - `Study` 绑定已获准的快照摘要、有序交易所会话、逐日计划、初始可用美元和可选的最大美元回撤停算阈值。
