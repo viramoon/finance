@@ -118,6 +118,25 @@ S, T, U = weekdays(3)
 
 
 class PairedReplayTest(unittest.TestCase):
+    def test_signal_rejects_supplier_adjustment_even_with_as_traded_selection(self):
+        d = choice(S)
+        for basis in ("split_adjusted", "total_return", "unknown"):
+            point = replace(d.signal, source=replace(d.signal.source, adjustment=basis))
+            with (
+                self.subTest(basis=basis),
+                self.assertRaisesRegex(ValueError, "signal"),
+            ):
+                replace(d, signal=point)
+        for basis in (
+            "unadjusted",
+            "point_in_time_split",
+            "point_in_time_total_return",
+        ):
+            point = replace(d.signal, source=replace(d.signal.source, adjustment=basis))
+            valid = replace(d, signal=point)
+            self.assertEqual(valid.selection, d.selection)
+            self.assertEqual(valid.signal.source.adjustment, basis)
+
     def test_strike_switch_and_locked_plan_are_distinct(self):
         d = choice(S)
         a = simulate(strategy(d, etf=True))

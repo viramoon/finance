@@ -23,7 +23,7 @@ from .attribution_ledger import (
 )
 from .option_replay import Assumptions, ReplaySession, _money, _wire
 
-SCHEMA = "paired-replay.v2"
+SCHEMA = "paired-replay.v3"
 
 
 class NotVisible(ValueError):
@@ -185,6 +185,12 @@ class Decision:
                 or p.source.time_basis != "bar_close"
             ):
                 raise ValueError("expected stamped completed underlying bar")
+        if self.signal.source.adjustment not in (
+            "unadjusted",
+            "point_in_time_split",
+            "point_in_time_total_return",
+        ):
+            raise ValueError("signal requires an as-traded or point-in-time price")
         if self.selection.source.adjustment != "unadjusted":
             raise ValueError("strike selection needs an as-traded underlying")
         if self.signal.instrument != self.selection.instrument:

@@ -404,13 +404,13 @@
       "source": "五个与九十六个虚构会话中的 ETF 和标准期权均为人工固定值，源自 #281 的盈亏算例。sh scripts/export-attribution-review-sources.sh 导出源码，PYTHONPATH=python:tests python -B -S -m unittest test_window_attribution 复算。"
     },
     "tests/test_paired_replay.py": {
-      "sha256": "f7ecd540f669662ed8434e5e22c7400a4da0b4bc84b0fcfc8c60768922177a23",
+      "sha256": "39f239a4c6019ba3d0c6e12a9e5699d0b103825c9176da8cfeac8f473f2f25fe",
       "generator": "scripts/export-attribution-review-sources.sh",
       "seed": "fixed",
       "source": "人工固定的虚构时间、两份报价、选档参考、现金和佣金。不含行情原件或账户。由 scripts/export-attribution-review-sources.sh 导出并用 PYTHONPATH=python:tests python -B -S -m unittest test_paired_replay 比较逐步差异和净额。"
     },
     "docs/paired-replay-attribution.md": {
-      "sha256": "e4777b9b30b1b40d6fa86d7baa6ae69d0c03aad0943db1bd743ac4b6d835cffa",
+      "sha256": "0237c04c846ee1972446e707b55177cb53be40e27e9713c805e8a30e991f1e39",
       "generator": "scripts/export-attribution-review-sources.sh",
       "seed": "fixed",
       "source": "正文内含对称净额的固定算例及仿真合约价格。与 tests/test_paired_replay.py 配套复算，无行情或实盘数据。"
