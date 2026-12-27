@@ -75,7 +75,7 @@ CI 使用 GitHub 托管 ubuntu-24.04 runner，checkout submodules，缓存 LLVM�
 
 `nautilus-source.yml` 的「系统编译依赖」步骤仅为 apt 的 `update` 和 `install` 指定 runner 的 `/etc/apt/sources.list.d/ubuntu.sources`，沿用其中的 Ubuntu 镜像、更新套件与签名配置。两条命令均排除其它源文件，包括可能返回 HTTP 403 的 `packages.microsoft.com`，并配置 `Acquire::Retries=5`。源文件缺失或为空、官方索引更新有错误、依赖安装失败都会使该步骤失败。apt 继续校验仓库签名和软件包，runner 的全局源配置无需修改。
 
-文档 CI 使用既有的 PyYAML 解析工作流，并用合成替身离线执行 apt 步骤，核对两条命令的源选项、重试上限、软件包清单和失败传播。在已有 PyYAML 的环境中可运行 `python3 -B -m unittest discover -s .github/tests -v`。
+文档 CI 使用既有的 PyYAML 解析工作流，并用合成替身离线执行 apt 步骤，核对两条命令的源选项、重试上限、软件包清单和失败传播。在已有 PyYAML 和 jq 的环境中可运行 `python3 -B -m unittest discover -s .github/tests -v`。
 
 ## 故障与恢复
 
@@ -85,7 +85,7 @@ CI 使用 GitHub 托管 ubuntu-24.04 runner，checkout submodules，缓存 LLVM�
 
 ## 独立 Wheel 与验收
 
-本地与普通 PR 使用 `BUILD_MODE=ci-pr`。显式 `BUILD_MODE=release` 选择上游优化配置，两者都要求 `HIGH_PRECISION=true`。拒绝空值、未知模式、关闭精度或覆盖 RUSTFLAGS、CFLAGS 和 Cargo profile。上游脚本直接运行的默认模式是 release，其他未知值会落入非优化分支，必须经本仓入口。入口仅为上游 Cargo 命令补上 `--locked`，在独立树记录 PyO3 的 rustc 及 model/objects.c 的 clang 与链接实参。校验工具使用 [nautilus_wheel.py](../scripts/nautilus_wheel.py)。两类扩展均验证 16 位小数及 16 字节定点存储。
+本地源码构建默认使用 `BUILD_MODE=ci-pr`。普通 PR 和 main 推送只跑[日常检查](ci.md)，完整构建与双模式验收由版本准备人手动启动。显式 `BUILD_MODE=release` 选择上游优化配置，两者都要求 `HIGH_PRECISION=true`。拒绝空值、未知模式、关闭精度或覆盖 RUSTFLAGS、CFLAGS 和 Cargo profile。上游脚本直接运行的默认模式是 release，其他未知值会落入非优化分支，必须经本仓入口。入口仅为上游 Cargo 命令补上 `--locked`，在独立树记录 PyO3 的 rustc 及 model/objects.c 的 clang 与链接实参。校验工具使用 [nautilus_wheel.py](../scripts/nautilus_wheel.py)。两类扩展均验证 16 位小数及 16 字节定点存储。
 
 | 选项 | ci-pr | release |
 |---|---|---|
