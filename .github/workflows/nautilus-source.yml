@@ -83,7 +83,7 @@ jobs:
             ${{ runner.temp }}/finance-build/wheels
             ~/.cargo/registry
             ~/.cargo/git
-          key: nautilus-ci-pr-hp-ubuntu24-${{ runner.os }}-${{ runner.arch }}-${{ steps.versions.outputs.source }}-${{ hashFiles('toolchain.env', 'uv.lock', 'pyproject.toml', 'rust-toolchain.toml', 'scripts/build.sh', 'scripts/native-build.sh', 'scripts/nautilus_inputs.py', 'patches/nautilus.json') }}
+          key: nautilus-ci-pr-hp-ubuntu24-${{ runner.os }}-${{ runner.arch }}-${{ steps.versions.outputs.source }}-${{ hashFiles('.gitmodules', 'toolchain.env', 'uv.lock', 'pyproject.toml', 'rust-toolchain.toml', 'scripts/build.sh', 'scripts/native-build.sh', 'scripts/nautilus_inputs.py', 'patches/nautilus.json') }}
       - name: 准备合成回测样本
         run: |
           sample_repo=$(mktemp -d "$RUNNER_TEMP/finance-sample.XXXXXX")

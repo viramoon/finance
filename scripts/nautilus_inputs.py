@@ -10,8 +10,11 @@ import sysconfig
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / "vendor/nautilus_trader"
+SOURCE_PATH = "vendor/nautilus_trader"
+SOURCE = ROOT / SOURCE_PATH
+SOURCE_URL = "https://github.com/viramoon/nautilus_trader.git"
 LOCKS = (
+    ".gitmodules",
     "toolchain.env",
     "uv.lock",
     "pyproject.toml",
@@ -48,6 +51,32 @@ def require(valid: bool, message: str) -> None:
 
 def command(*args: str) -> str:
     return subprocess.check_output(args, text=True, cwd=ROOT).strip()
+
+
+def check_source(commit: str) -> dict:
+    # Release builds can reuse a checkout with no origin. Check the declared
+    # public source and the actual Git objects, independent of local remotes.
+    for key, value in (("path", SOURCE_PATH), ("url", SOURCE_URL)):
+        field = f"submodule.{SOURCE_PATH}.{key}"
+        values = subprocess.check_output(
+            ["git", "config", "-f", ".gitmodules", "-z", "--get-all", field],
+            cwd=ROOT,
+            text=True,
+        )
+        require(values == value + "\0", f"unexpected Nautilus submodule {key}")
+    require(
+        command("git", "rev-parse", "HEAD:" + SOURCE_PATH)
+        == commit
+        == command("git", "-C", str(SOURCE), "rev-parse", "HEAD"),
+        "gitlink or source checkout does not match pin",
+    )
+    patches = json.loads((ROOT / "patches/nautilus.json").read_text())
+    # A new series needs a reviewed build recipe, public source and tests.
+    require(
+        patches == {"base": commit, "revision": 0, "patches": []},
+        "unreviewed patch series or upstream pin",
+    )
+    return patches
 
 
 def check_env(env) -> None:
@@ -96,17 +125,12 @@ def check_env(env) -> None:
 
 def inputs() -> dict:
     check_env(os.environ)
-    tag = os.environ["NAUTILUS_COMMIT"]
+    commit = os.environ["NAUTILUS_COMMIT"]
+    patches = check_source(commit)
     mode = os.environ["BUILD_MODE"]
     version = tomllib.loads((SOURCE / "pyproject.toml").read_text())["project"][
         "version"
     ]
-    patches = json.loads((ROOT / "patches/nautilus.json").read_text())
-    # A new series needs a reviewed build recipe, public source and tests.
-    require(
-        patches == {"base": tag, "revision": 0, "patches": []},
-        "unreviewed patch series or upstream pin",
-    )
     profiles = tomllib.loads((SOURCE / "Cargo.toml").read_text())["profile"]
     profile = "release" if mode == "release" else "ci-pr-wheel"
     settings = {
@@ -116,7 +140,8 @@ def inputs() -> dict:
     system = platform.freedesktop_os_release()
     return {
         "schema": 1,
-        "source": tag,
+        "source": commit,
+        "source_url": SOURCE_URL,
         "version": version,
         "patch_revision": patches["revision"],
         "mode": mode,

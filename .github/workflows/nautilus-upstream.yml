@@ -6,12 +6,15 @@ on:
   pull_request:
     paths:
       - .github/workflows/nautilus-upstream.yml
+      - .gitmodules
+      - scripts/nautilus_inputs.py
       - scripts/nautilus_upstream.py
       - scripts/nautilus_security.py
       - scripts/nautilus-audit.sh
       - vendor/nautilus_trader
       - toolchain.env
       - uv.lock
+      - Cargo.toml
       - Cargo.lock
       - patches/**
 

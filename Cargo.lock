@@ -702,6 +702,7 @@ dependencies = [
 [[package]]
 name = "ibapi"
 version = "3.2.0"
+source = "git+https://github.com/viramoon/rust-ibapi.git?rev=8b2c8b45269cbd52ea2ab9eec7b551e0f85f8d59#8b2c8b45269cbd52ea2ab9eec7b551e0f85f8d59"
 dependencies = [
  "async-trait",
  "byteorder",

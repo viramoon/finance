@@ -15,7 +15,15 @@ from tempfile import TemporaryDirectory
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from nautilus_inputs import ROOT, command, fingerprint, require, sha256
+from nautilus_inputs import (
+    ROOT,
+    SOURCE_PATH,
+    SOURCE_URL,
+    command,
+    fingerprint,
+    require,
+    sha256,
+)
 from nautilus_wheel import validate_trace
 
 SCRIPTS = ROOT / "scripts"
@@ -216,9 +224,21 @@ def restart(reference):
         return restored
 
 
+def check_source_receipt(recipe):
+    # The comparison job has the parent checkout but no submodule worktree.
+    require(
+        recipe.get("source_url") == SOURCE_URL
+        and recipe.get("sha256", {}).get(".gitmodules") == sha256(ROOT / ".gitmodules")
+        and recipe["source"] == command("git", "rev-parse", "HEAD:" + SOURCE_PATH)
+        and recipe["patch_revision"] == 0,
+        "unexpected Nautilus source receipt",
+    )
+
+
 def check_proof(path):
     proof = json.loads(path.read_bytes())
     recipe = proof["inputs"]
+    check_source_receipt(recipe)
     require(
         fingerprint(recipe) == proof["build_id"]
         and recipe["high_precision"] is True
@@ -358,6 +378,7 @@ def compare(left, right):
     for doc, mode in [(left, "ci-pr"), (right, "release")]:
         proof = doc["build"]
         recipe = proof["inputs"]
+        check_source_receipt(recipe)
         require(
             recipe["mode"] == mode
             and recipe["high_precision"] is True

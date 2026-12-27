@@ -11,7 +11,7 @@ test-support = ["ibapi/test-support"]
 async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 finance-market-protocol = { path = "../finance-market-protocol" }
-ibapi = "=3.2.0"
+ibapi.workspace = true
 rand = "0.9"
 rust_decimal = "1"
 rustix = { version = "1", features = ["fs", "time", "process"] }
@@ -29,5 +29,5 @@ utoipa = { version = "5", features = ["chrono"] }
 xml-rs = "0.8"
 
 [dev-dependencies]
-ibapi = { version = "=3.2.0", features = ["test-support"] }
+ibapi = { workspace = true, features = ["test-support"] }
 tokio = { version = "1", features = ["test-util"] }

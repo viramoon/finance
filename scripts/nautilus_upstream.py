@@ -12,8 +12,9 @@ from tempfile import TemporaryDirectory
 import tomllib
 from urllib.request import Request, urlopen
 
-from nautilus_inputs import ROOT, SOURCE, require
+from nautilus_inputs import ROOT, SOURCE_URL, check_source, require
 
+# The public build mirror does not determine releases or the official tag pin.
 REPO = "nautechsystems/nautilus_trader"
 URL = f"https://github.com/{REPO}"
 STABLE = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
@@ -153,24 +154,7 @@ def report() -> dict:
         if line and not line.startswith("#")
     )
     tag, commit = config["NAUTILUS_TAG"], config["NAUTILUS_COMMIT"]
-    require(
-        git(
-            ROOT,
-            "config",
-            "-f",
-            ".gitmodules",
-            "--get",
-            "submodule.vendor/nautilus_trader.url",
-        )
-        == URL + ".git",
-        "unexpected upstream URL",
-    )
-    require(
-        git(ROOT, "rev-parse", "HEAD:vendor/nautilus_trader")
-        == commit
-        == git(SOURCE, "rev-parse", "HEAD"),
-        "gitlink does not match pin",
-    )
+    patches = check_source(commit)
     latest, preview = select(releases("/latest"), releases("?per_page=30"))
     targets = {"stable": latest}
     if preview:
@@ -197,8 +181,10 @@ def report() -> dict:
         result = {
             "checked_at": datetime.now(UTC).isoformat(),
             "auto_upgrade": False,
+            "source_url": SOURCE_URL,
+            "upstream_url": URL + ".git",
             "pinned": {"tag": tag, **pinned},
-            "patches": json.loads((ROOT / "patches/nautilus.json").read_bytes()),
+            "patches": patches,
         }
         for kind, release in targets.items():
             name = release["tag_name"]
@@ -221,6 +207,8 @@ def markdown(value: dict) -> str:
         "# NautilusTrader 上游评估",
         "",
         f"核查时间 {value['checked_at']}。本报告仅供评审，不写入版本或依赖。",
+        "",
+        f"构建镜像 `{value['source_url']}`，官方上游 `{value['upstream_url']}`。",
         "",
         "当前锁定提交与上游最新非预发布版相同。"
         if current

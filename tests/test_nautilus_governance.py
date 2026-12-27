@@ -16,6 +16,8 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from scripts import nautilus_acceptance as acceptance
+from scripts import nautilus_inputs as build
+from scripts import nautilus_upstream as upstream
 from scripts.nautilus_inputs import check_env, fingerprint, sha256
 from scripts.nautilus_security import audit, registry_check, review
 from scripts.nautilus_upstream import select, resolve
@@ -57,6 +59,87 @@ def trace(mode):
 
 
 class Governance(unittest.TestCase):
+    def test_build_uses_the_public_mirror_and_an_unpatched_pin(self):
+        self.assertEqual(
+            build.SOURCE_URL, "https://github.com/viramoon/nautilus_trader.git"
+        )
+        self.assertIn(".gitmodules", build.LOCKS)
+        patchset = json.loads((ROOT / "patches/nautilus.json").read_bytes())
+        commit = patchset["base"]
+        with patch.object(build, "command", return_value=commit):
+            self.assertEqual(build.check_source(commit), patchset)
+        for revisions in ([commit, "a" * 40], ["a" * 40, commit]):
+            with (
+                self.subTest(revisions=revisions),
+                patch.object(build, "command", side_effect=revisions),
+                self.assertRaisesRegex(ValueError, "does not match pin"),
+            ):
+                build.check_source(commit)
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch.object(build, "ROOT", Path(temp)),
+            patch.object(build, "command", return_value=commit),
+        ):
+            modules = Path(temp, ".gitmodules")
+            correct = (ROOT / ".gitmodules").read_text()
+            for drift in (
+                correct.replace(build.SOURCE_URL, upstream.URL + ".git"),
+                correct + f"\nurl = {build.SOURCE_URL}\n",
+                correct.replace("path = vendor", "path = other"),
+            ):
+                modules.write_text(drift)
+                with self.assertRaisesRegex(ValueError, "submodule"):
+                    build.check_source(commit)
+            modules.write_text(correct)
+            manifest = Path(temp, "patches/nautilus.json")
+            manifest.parent.mkdir()
+            for drift in ({"revision": 1}, {"patches": ["extra"]}, {"base": "b" * 40}):
+                manifest.write_text(json.dumps(patchset | drift))
+                with self.assertRaisesRegex(ValueError, "patch series"):
+                    build.check_source(commit)
+
+    def test_official_tags_remain_authoritative_for_the_build_mirror(self):
+        commit = json.loads((ROOT / "patches/nautilus.json").read_bytes())["base"]
+        tag = "v1.231.0"
+        release = {
+            "draft": False,
+            "prerelease": False,
+            "tag_name": tag,
+            "published_at": "2026-01-01T00:00:00Z",
+        }
+        with (
+            patch.object(
+                upstream, "check_source", return_value={"revision": 0}
+            ) as checked,
+            patch.object(upstream, "releases", side_effect=[release, [], release, []]),
+            patch.object(
+                upstream, "resolve", side_effect=[{tag: commit}, {tag: "f" * 40}]
+            ),
+            patch.object(upstream, "git", return_value="") as git,
+            patch.object(
+                upstream,
+                "snapshot",
+                return_value={
+                    "version": tag[1:],
+                    "commit": commit,
+                    "sha256": {},
+                },
+            ),
+        ):
+            report = upstream.report()
+            checked.assert_called_once_with(commit)
+            self.assertEqual(report["source_url"], build.SOURCE_URL)
+            self.assertEqual(
+                report["upstream_url"],
+                "https://github.com/nautechsystems/nautilus_trader.git",
+            )
+            (fetch,) = [
+                call.args for call in git.call_args_list if call.args[1] == "fetch"
+            ]
+            self.assertIn(report["upstream_url"], fetch)
+            with self.assertRaisesRegex(ValueError, "tag was moved upstream"):
+                upstream.report()
+
     def test_release_and_preview_are_distinct(self):
         stable = {"draft": False, "prerelease": False, "tag_name": "v1.231.0"}
         preview = {"draft": False, "prerelease": True, "tag_name": "v2.0.0rc11"}
@@ -78,8 +161,12 @@ class Governance(unittest.TestCase):
             + " refs/tags/v1.2.3\n"
             + "b" * 40
             + " refs/tags/v1.2.3^{}",
-        ):
+        ) as git:
             self.assertEqual(resolve({"v1.2.3"}), {"v1.2.3": "b" * 40})
+            self.assertIn(
+                "https://github.com/nautechsystems/nautilus_trader.git",
+                git.call_args.args,
+            )
         with self.assertRaises(ValueError):
             resolve({"--upload-pack=invalid"})
 
@@ -288,6 +375,9 @@ class Governance(unittest.TestCase):
                 "schema": 1,
                 "version": "1.231.0",
                 "source": "a" * 40,
+                "source_url": build.SOURCE_URL,
+                "patch_revision": 0,
+                "sha256": {".gitmodules": sha256(ROOT / ".gitmodules")},
                 "mode": "release",
                 "high_precision": True,
                 "target": {
@@ -312,6 +402,19 @@ class Governance(unittest.TestCase):
             (root / "SHA256SUMS").write_text(f"{sha256(wheel)}  {wheel.name}\n")
             (root / "source-commit").write_text("a" * 40 + "\n")
             self.assertEqual(verify(root, key, recipe, trusted), wheel)
+            with patch.object(acceptance, "command", return_value=recipe["source"]):
+                acceptance.check_source_receipt(recipe)
+                stale = recipe.copy()
+                del stale["source_url"]
+                for other in (
+                    stale,
+                    recipe | {"source_url": upstream.URL + ".git"},
+                    recipe | {"sha256": {".gitmodules": "1" * 64}},
+                    recipe | {"source": "b" * 40},
+                    recipe | {"patch_revision": 1},
+                ):
+                    with self.assertRaisesRegex(ValueError, "source receipt"):
+                        acceptance.check_source_receipt(other)
             with self.assertRaisesRegex(ValueError, "ABI or target"):
                 check_tag(
                     wheel,
@@ -321,6 +424,7 @@ class Governance(unittest.TestCase):
                 {"mode": "ci-pr"},
                 {"high_precision": False},
                 {"source": "b" * 40},
+                {"source_url": upstream.URL + ".git"},
                 {"target": {"abi": "cp313"}},
                 {"patch_revision": 1},
                 {"sha256": {"uv.lock": "1"}},
