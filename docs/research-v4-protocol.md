@@ -1,5 +1,7 @@
 # `research.v4` 矩阵与 GPU 研究计划协议、`study-policy-grant.v1` 自动派生账本与 GPU 能力探测
 
+新研究草稿可声明[逐标的行情需求](integrations/research-market-requirements.md)。在数据持有机核验覆盖和口径，齐备后按原有 v4 协议冻结引用。
+
 从 [模块地图](agent-map.md)、[分布式与本机研究](distributed-research.md) 或 [研究对象与 PIT 数据契约](research-data-contracts.md) 进入。数据入仓与脱敏规则遵循 [数据入仓防护](data-guard.md)。
 
 本文档定义 `research.v4` 矩阵化与 GPU 研究计划协议、一次性可撤销策略授权 `study-policy-grant.v1`（及 SQLite WAL 自动派生账本）、确定性峰值显存（VRAM）调度降级状态机与硬件/CUDA 能力探测清单。所有核心协议校验均可在纯 Python 3.12 标准库环境（`python3 -B -S`）与 Rust `finance-api` 回环接口中独立复算，**100% 逐字节保留既有 `research.v2` 与 `research.v3` 契约**。
