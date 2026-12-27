@@ -1,5 +1,7 @@
 # Finance 模块地图与故障入口
 
+新研究草稿可声明[逐标的行情需求](integrations/research-market-requirements.md)。在数据持有机核验覆盖和口径，齐备后按原有 v4 协议冻结引用。
+
 当前行情分工见 [ADR-0298](adr/ADR-0298-three-source-l1.md)。Theta 独占期权，IB 仅参考，Databento 独占股票和 ETF。生产机沿用总仓安装脚本。
 
 [四仓与部署](https://github.com/viramoon/fertile/blob/main/docs/agent-map.md) · [操作手册](../RUNBOOK.md) · [数学索引](math-index.md) · [研究样例和数据字典](study-evidence.md) · [许可](data-guard.md) · [架构](architecture.md)
