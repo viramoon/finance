@@ -70,9 +70,24 @@
 
 ## 3. 统一面向 Agent 的 Python SDK 与从零到一 CLI 工作流（`runtime/research/agent_sdk.py`）
 
-`ResearchAgentSDK` 与 `python3 -m fertile_finance.runtime.research.agent_sdk` 屏蔽底层 Drive 文件夹 ID 与物理分区路径，所有命令统一返回无浮点、有界、游标分页的英文结构化 JSON（`research-agent-response.v1`），所有只读命令在返回前通过工作区状态 SHA-256 指纹断言**零任务/队列/目录副作用**。
+`ResearchAgentSDK` 与 `python3 -m fertile_finance.runtime.research.agent_sdk` 屏蔽底层 Drive 文件夹 ID 与物理分区路径，所有命令统一返回无浮点、有界、游标分页的结构化 JSON（`research-agent-response.v1`）。字段名与状态码保持英文，`next_actions` 提供操作提示。所有只读命令在返回前通过工作区状态 SHA-256 指纹断言**零任务/队列/目录副作用**。
+
+### 本地队列与执行凭证
+
+先按[总仓研究流程](https://github.com/viramoon/fertile/blob/main/docs/research-workflow.md)核对安装版本、任务来源与执行者。同一计划的 `submit --mode publish` 和 `resume` 返回 `published`，仅表示**已登记到本地队列**。默认 `local_worker` 和显式 `--venue hosted_colab` 均如此。草稿角色名 `drive_inbox_only` 也不能证明文件已上传。
+
+| 核对环节 | 所需证据 |
+| --- | --- |
+| 本地登记 | 按 `data.digest` 对照同一工作区的 `inbox/drafts/`、`catalog/object_catalog.v1.json` 内的 `study_plan` 和 `queue/plans_queue.v1.json`。用 `track` 读回状态、尝试数和完成片数。首次登记两项计数均为零 |
+| 托管投递与认领 | 分别核对获准收件箱中同一计划的摘要与读回、有效认领及尝试编号。SDK 不写入调度器的 `research-in/plans/`。只有本地登记或统一账本时，投递与认领都未确认 |
+| 计算与结果核验 | 远端校验通过只能证明该校验。逐片核对输入、程序、实际执行位置、观测、输出和独立核验回执。缺少计算或核验凭证时分别标记未计算或未核验。旧版 SDK 的 `verified_complete` 单独不能证明托管执行 |
+| 会话释放 | 单独核对本次会话的释放和计量记录。清理本机临时目录不能证明托管会话已经释放 |
+
+`execute` 在当前进程计算。托管计划在本机认领和计入新尝试前返回 `blocked_execution_venue`，按原计划摘要查询和核对托管回执，勿改场地重投。原有研究节点许可、调度器及设备回退规则维持不变。
 
 ### 3.1 最短可复制 CLI 命令速查（从零探索到跨 Study 复用）
+
+以下片段在专用的合成工作区运行，示例目录和研究 ID 要替换为本次创建的值。第 6 步的小模型任务需要已登记的开发数据和因子面板，第 8 步还需完整的上游研究。首次从柱数据开始可先用 `factor_mining`。纯标准库示例使用 `-S`，若快照采用 Parquet，需改用装有对应 PyArrow 的研究解释器并去掉 `-S`。
 
 ```bash
 # 1. 查询七大逻辑类别目录（支持 --category / --kind / --instrument / --cursor 分页）
@@ -95,30 +110,36 @@ PYTHONPATH=python python3 -B -S -m fertile_finance.runtime.research.agent_sdk \
   --as-of-ns 1706054400000000000 --columns instrument_id,exchange_ts_ns,close_px \
   --symbols AAPL --limit 5
 
-# 5. 查看 Colab 配额、成本递增候选 GPU 档位（T4/L4/A100/H100）与 24h 研究节点能力
+# 5. 查看策略允许申请的档位和节点快照，实时库存需另行确认
 PYTHONPATH=python python3 -B -S -m fertile_finance.runtime.research.agent_sdk \
   --workspace /tmp/research_ws --role read_only capacity
 
 # 6. 生成合规 research.v4 计划模板、估算峰值 VRAM / CU 成本并执行契约与许可校验
+PLAN_DIR=$(mktemp -d)
 PYTHONPATH=python python3 -B -S -m fertile_finance.runtime.research.agent_sdk \
   --workspace /tmp/research_ws --role read_only template \
-  --task-type deep_learning_factor --research-id study-1-dl --request-id req-s1-dl
+  --task-type deep_learning_factor --research-id study-1-dl --request-id req-s1-dl \
+  | python3 -c 'import json, sys; print(json.dumps(json.load(sys.stdin)["data"]["plan"]))' > "$PLAN_DIR/plan_s1.json"
 
 PYTHONPATH=python python3 -B -S -m fertile_finance.runtime.research.agent_sdk \
-  --workspace /tmp/research_ws --role read_only estimate --plan-file /tmp/plan_s1.json
+  --workspace /tmp/research_ws --role read_only estimate --plan-file "$PLAN_DIR/plan_s1.json"
 
 PYTHONPATH=python python3 -B -S -m fertile_finance.runtime.research.agent_sdk \
-  --workspace /tmp/research_ws --role read_only validate --plan-file /tmp/plan_s1.json
+  --workspace /tmp/research_ws --role read_only validate --plan-file "$PLAN_DIR/plan_s1.json"
 
-# 7. Drive-only Agent 投递版本化草稿至收件箱；可信接收端校验发布并执行、查看结果与血缘
+# 7. 在同一合成工作区暂存草稿，由可信接收端核验后登记到本地队列
 PYTHONPATH=python python3 -B -S -m fertile_finance.runtime.research.agent_sdk \
   --workspace /tmp/research_ws --role drive_inbox_only submit \
-  --plan-file /tmp/plan_s1.json --mode draft
+  --plan-file "$PLAN_DIR/plan_s1.json" --mode draft
 
 PYTHONPATH=python python3 -B -S -m fertile_finance.runtime.research.agent_sdk \
   --workspace /tmp/research_ws --role controller submit \
   --draft-id req-s1-dl --mode publish
 
+PYTHONPATH=python python3 -B -S -m fertile_finance.runtime.research.agent_sdk \
+  --workspace /tmp/research_ws --role read_only track --plan req-s1-dl
+
+# 本例采用默认 local_worker。仅对已获准的本机计划继续执行
 PYTHONPATH=python python3 -B -S -m fertile_finance.runtime.research.agent_sdk \
   --workspace /tmp/research_ws --role controller execute --plan req-s1-dl
 
@@ -136,7 +157,7 @@ PYTHONPATH=python python3 -B -S -m fertile_finance.runtime.research.agent_sdk \
   --output-file /tmp/plan_s2_combo.json
 ```
 
-### 3.2 统一英文结构化 JSON 响应示例
+### 3.2 结构化 JSON 响应示例
 
 #### `resolve` 精确返回示例
 
@@ -262,7 +283,7 @@ PYTHONPATH=python python3 -B -S -m fertile_finance.runtime.research.agent_sdk \
   },
   "gaps": [],
   "next_actions": [
-    "Call validate(plan) and submit(plan, mode='publish') to execute the follow-up study."
+    "Call validate(plan) and submit(plan, mode='publish') to queue the follow-up study locally."
   ],
   "ok": true,
   "pagination": {

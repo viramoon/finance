@@ -1004,6 +1004,110 @@ class TestResearchAgentSDKAndFourTaskTwoStudyReuse(unittest.TestCase):
             self.assertTrue(cli_json["ok"])
             self.assertEqual(cli_json["data"]["ref"]["digest"], bars_ref.digest)
 
+    def test_cli_published_and_resumed_are_local_queue_receipts(self) -> None:
+        for venue in ("local_worker", "hosted_colab"):
+            with self.subTest(venue=venue), TemporaryDirectory() as temp:
+                base = Path(temp)
+                ws = base / "workspace"
+                self._seed_workspace_dev_and_holdout(ws, base / "isolated_holdout")
+                inbox = base / "research-in" / "plans"
+                inbox.mkdir(parents=True)
+
+                def cli(*args: str, role: str = "controller", code: int = 0) -> dict:
+                    # Match the seed process so a Parquet fixture can be read back.
+                    run = subprocess.run(
+                        [
+                            sys.executable,
+                            "-B",
+                            *(["-S"] if sys.flags.no_site else []),
+                            "-m",
+                            "fertile_finance.runtime.research.agent_sdk",
+                            "--workspace",
+                            str(ws),
+                            "--role",
+                            role,
+                            *args,
+                        ],
+                        cwd=base,
+                        env={
+                            "PYTHONPATH": str(
+                                Path(__file__).resolve().parents[1] / "python"
+                            )
+                        },
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(run.returncode, code, run.stderr or run.stdout)
+                    response = json.loads(run.stdout)
+                    self.assertEqual(response["trading_authority"], "none")
+                    self.assertEqual(response["ok"], code == 0)
+                    if response["status"] == "published":
+                        self.assertIn("已登记到本地队列", run.stdout)
+                    return response
+
+                options = [] if venue == "local_worker" else ["--venue", venue]
+                plan = cli(
+                    "template",
+                    "--task-type",
+                    "factor_mining",
+                    *options,
+                    role="read_only",
+                )["data"]["plan"]
+                self.assertEqual(plan["schema"], "research.v4")
+                self.assertEqual(plan["execution_venue"], venue)
+                plan_path = base / "request.json"
+                plan_path.write_bytes(encode(plan))
+                receipt = cli(
+                    "submit", "--mode", "publish", "--plan-file", str(plan_path)
+                )
+                digest = receipt["data"]["digest"]
+                queue = ws / "queue/plans_queue.v1.json"
+                catalog = ws / "catalog/object_catalog.v1.json"
+                item = json.loads(queue.read_bytes())["plans"][digest]
+                self.assertEqual(item["canonical_plan"], plan)
+                (draft,) = (ws / "inbox/drafts").glob("*.json")
+                self.assertEqual(json.loads(draft.read_bytes()), plan)
+                ref = ObjectRef.from_dict(receipt["data"]["plan_object_ref"])
+                self.assertEqual(ref.kind, "study_plan")
+                self.assertEqual(item["plan_object_ref"], ref.to_dict())
+                index = CatalogIndex.from_manifest_dict(
+                    json.loads(catalog.read_bytes())
+                )
+                self.assertIsNotNone(index.get(ref))
+                self.assertIsNone(item["result_manifest"])
+                self.assertEqual(cli("pause", "--plan", digest)["status"], "paused")
+                resumed = cli("resume", "--plan", digest)
+                for response in (receipt, resumed):
+                    self.assertEqual(response["status"], "published")
+                    note = " ".join(response["next_actions"])
+                    self.assertIn("已登记到本地队列", note)
+                    self.assertIn("track", note)
+                    self.assertEqual("execute_plan" in note, venue == "local_worker")
+                before = queue.read_bytes(), catalog.read_bytes()
+                if venue == "hosted_colab":
+                    for key in (digest, plan["request_id"]):
+                        refused = cli("execute", "--plan", key, code=1)
+                        self.assertEqual(refused["status"], "blocked_execution_venue")
+                    self.assertFalse((ws / "ephemeral").exists())
+                    self.assertFalse((ws / "objects").exists())
+                    self.assertFalse(
+                        (ws / "private_state/derived_grants.sqlite").exists()
+                    )
+                single = cli("track", "--plan", digest, role="read_only")
+                page = cli("track", role="read_only")
+                for response in (single, page):
+                    self.assertIn(
+                        "已登记到本地队列", " ".join(response["next_actions"])
+                    )
+                tracked = single["data"]["plan"]
+                self.assertEqual(page["data"]["plans"], [tracked])
+                self.assertEqual(tracked["lifecycle_stage"], "published")
+                self.assertEqual(tracked["attempts_used"], 0)
+                self.assertEqual(tracked["completed_shards"], 0)
+                self.assertEqual(tracked["emitted_refs"], [])
+                self.assertEqual((queue.read_bytes(), catalog.read_bytes()), before)
+                self.assertEqual(list(inbox.iterdir()), [])
+
     def test_end_to_end_four_task_chain_and_two_study_object_ref_reuse(self) -> None:
         """Study 1 mines DAG factors -> computes chunked corr matrix -> trains DL safetensors factor -> appends corr -> Study 2 resolves & reuses Study 1 ObjectRefs in factor_combination_search."""
         with TemporaryDirectory() as tmpdir:

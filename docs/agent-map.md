@@ -20,7 +20,7 @@ cargo test --locked -p finance-api --test research_plans --test factor_read
 cargo test --locked -p finance-collector --test wal_license
 ```
 
-例子用现有本机环境运行。需要源码环境和专用解释器的测试见 [构建说明](build.md)。若要保留可核对的文件、追踪两个独立状态根并找回报告，按 [完整示例](study-evidence.md#在新目录内复算一份事件报告) 直接运行。生产交易日保护依赖锁定交易日历。轻节点缺日历时相关策略应拒绝工作，不能据此把保护开关关掉。
+例子用现有本机环境运行。需要源码环境和专用解释器的测试见 [构建说明](build.md)。核对 `research.v4` 的本地登记与投递证据见 [Agent SDK](research-agent-sdk.md#本地队列与执行凭证)。查找历史 `research.v3` 报告时按原请求摘要和修订[只读复核既有事件报告](study-evidence.md#复核既有事件报告)。生产交易日保护依赖锁定交易日历。轻节点缺日历时相关策略应拒绝工作，不能据此把保护开关关掉。
 
 ## 根目录、时钟和生产进程
 
