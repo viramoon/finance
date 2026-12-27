@@ -52,6 +52,10 @@ class Book:
     verify: Callable[[], None]
     check_fresh: Callable[[], None] | None = None
 
+    bid_size: Decimal | None = None
+    ask_size: Decimal | None = None
+    diagnostic_only: bool = False
+
     def side(self, delta: int):
         require(delta and 0 < self.bid <= self.ask, "invalid_quote")
         return self.ask if delta > 0 else self.bid
@@ -67,6 +71,8 @@ class Book:
         abort: Callable[[], None] | None = None,
     ):
         """Verify the book and decision, then hand off the final time checks."""
+
+        require(not self.diagnostic_only, "option_execution_disabled")
 
         def verify():
             require(limit == self.side(delta), "quote_changed")

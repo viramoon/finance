@@ -33,6 +33,11 @@ pub struct Config {
 #[derive(Clone, Debug, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Theta {
+    /// Separate opt-in for local, non-display quote diagnostics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) quotes: Option<super::quote_stream::Plan>,
+    #[serde(skip)]
+    pub(super) quote_dir: Option<std::path::PathBuf>,
     pub access: ProductPolicy,
     /// An independent, opt-in long-lived record, including sub-threshold trades.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -212,6 +217,9 @@ impl Config {
             ensure!(
                 permitted(&t.access, "thetadata", "options")
                     && !(t.history_only && t.capture_trades)
+                    && t.quotes
+                        .as_ref()
+                        .is_none_or(|plan| !t.history_only && plan.valid())
                     && t.http_port != 0
                     && t.stream_port != 0
                     && t.http_port != t.stream_port

@@ -27,7 +27,7 @@ import sys
 import time
 
 from ..domain.strategy_evaluation import _unique_object
-from . import diagnostics, trial
+from . import diagnostics, trial, pretrade_quotes
 from .targets import BUNDLE_LIMITS_VERSION, digest_row
 from .execution_checks import (
     BUY_BLOCKS,
@@ -615,6 +615,7 @@ class PaperVenue:
 
     def execute(self, intent: Intent, book: Book):
         t = self.target
+        require(not book.diagnostic_only, "option_execution_disabled")
         require(
             intent.venue == "ibkr"
             and intent.symbol == t.symbol
@@ -866,7 +867,11 @@ def preflight(root, policy, symbol, market=None, *, minute_plan=None, live=None)
     if live is None:
         account, name, limits = _paper_setup(policy, strict=True)
     else:
-        require(minute_plan is not None and market is None, "live_minute_required")
+        require(
+            minute_plan is not None
+            and (market is None or isinstance(market, pretrade_quotes.Equity)),
+            "live_minute_required",
+        )
         account, name, limits = live.identity
         Gateway, IBQuotes, endpoint = live.gateway, live.quotes, live.endpoint
     directory = root / "finance-state/decisions"
@@ -1000,12 +1005,19 @@ def _follow_paper(
 
     if live is not None:
         require(
-            follow and intraday and approved is not None and market is None,
+            follow
+            and intraday
+            and approved is not None
+            and (market is None or isinstance(market, pretrade_quotes.Equity)),
             "live_minute_required",
         )
         Gateway, IBQuotes = live.gateway, live.quotes
         endpoint, clients = live.endpoint, live.clients
-    quote = market.source if isinstance(market, Snapshot) else None
+    quote = (
+        market.source
+        if isinstance(market, (Snapshot, pretrade_quotes.Equity))
+        else None
+    )
     policy = hashlib.sha256(
         json.dumps(
             [
@@ -1373,10 +1385,13 @@ def main():
     )
     parser.add_argument("--venue", help="simulation venue name, or ibkr for paper")
     parser.add_argument(
-        "--quote-file", type=Path, help="absolute path to an external BBO snapshot"
+        "--quote-file",
+        type=Path,
+        help="absolute private EQUS.MINI grant or external BBO snapshot",
     )
     parser.add_argument(
-        "--quote-source", help="expected publisher of the external snapshot"
+        "--quote-source",
+        help="equs-mini (Paper default), ibkr-frozen (rollback), or simulation snapshot publisher",
     )
     parser.add_argument("--follow", action="store_true")
     action = parser.add_mutually_exclusive_group()
@@ -1431,14 +1446,22 @@ def main():
         parser.error("session options and --verify-every require --mode paper --follow")
     if (args.mode == "paper") != (args.policy is not None):
         parser.error("--policy is required only in paper mode")
-    if (args.quote_file is None) != (args.quote_source is None):
+    if args.mode == "simulate" and (args.quote_file is None) != (
+        args.quote_source is None
+    ):
         parser.error("--quote-file and --quote-source must be provided together")
     try:
         os.umask(0o077)
         root = Path(os.environ.get("FERTILE_DATA_ROOT", ""))
         require(root.is_absolute() and root.is_dir(), "invalid_data_root")
         market = (
-            Snapshot(args.quote_file, args.quote_source)
+            pretrade_quotes.select(
+                args.quote_source,
+                args.quote_file,
+                offline=args.check or args.reconcile_only,
+            )
+            if args.mode == "paper"
+            else Snapshot(args.quote_file, args.quote_source)
             if args.quote_file is not None
             else None
         )

@@ -1,3 +1,7 @@
 # Same optional IB dependencies as the locked Nautilus source.
 nautilus-ibapi==10.45.1
 protobuf==5.29.6
+
+# Local EQUS.MINI reader and exchange calendar (finance uv.lock).
+exchange-calendars==4.13.3
+pyarrow==26.0.1

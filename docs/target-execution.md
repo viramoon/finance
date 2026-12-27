@@ -18,7 +18,7 @@ v2 的 `plan_sha256` 必须是已核验模板的本机绑定摘要。只在授�
 | --- | --- | --- |
 | 只看目标 | 仅运行 `scripts/finance-decision` | 回放输入 |
 | 内部模拟 | `scripts/finance-execute` 或显式加 `--mode simulate` | 独立模拟账本，从零仓位开始 |
-| IBKR 模拟账户成交 | 配好专用 Gateway 后运行 `scripts/finance-execute --mode paper --policy "$HOME/paper-policy.json"` | 该模拟账户当前的整股净持仓 |
+| IBKR 模拟账户成交 | 配好专用 Gateway 后运行 `scripts/finance-execute --mode paper --policy "$HOME/paper-policy.json" --quote-file "$HOME/equity-grant.json"` | 该模拟账户当前的整股净持仓 |
 
 两个执行模式都默认单次运行。`--follow` 每秒检查一次新断点。成功时输出模式、断点字节位置和本次委托数。错误会打印简短代码并停止。默认遇到休市退出。Paper 跟随可为收盘策略选择 `--wait-for-open`，或为 IB 分钟策略选择 `--intraday`，两者互斥。首次部署先做下文零委托检查。
 
@@ -45,17 +45,17 @@ v2 的 `plan_sha256` 必须是已核验模板的本机绑定摘要。只在授�
 | 执行场所 | 默认取价 | 指定外部行情文件 |
 | --- | --- | --- |
 | 本地或命名模拟场所 | 逐帧按模型收盘价成交 | 仅最新断点，按买一卖一模拟全额成交 |
-| IBKR Paper | 独立行情客户端，`IB_QUOTE_CLIENT_ID` 默认 94 | 只启动交易客户端，无需 IBKR 顶档订阅 |
+| IBKR Paper | 本机 EQUS.MINI 的 mbp-1 | 指定本机非展示许可文件，未获准则停止 |
 
 ```sh
 scripts/finance-execute --venue venue_a --quote-source feed_a --quote-file "$HOME/feed-a.json"
 scripts/finance-execute --venue venue_b --quote-source feed_b --quote-file "$HOME/feed-b.json"
-scripts/finance-execute --mode paper --venue ibkr --policy "$HOME/paper-policy.json" --quote-source feed_a --quote-file "$HOME/feed-a.json"
+scripts/finance-execute --mode paper --policy "$HOME/paper-policy.json" --quote-source equs-mini --quote-file "$HOME/equity-grant.json" --probe SYN.XNYS
 ```
 
 `--venue` 为小写字母开头、最多 32 位的小写字母、数字和下划线。默认模拟场所为 `local`。命名场所各自使用 `simulate-venue-<名称>.sqlite3`，外部行情模拟再加 `-book` 后缀。同名场所切换外部报价源时延续原有持仓。Paper 始终按账户分账，切换行情源不会重复发单。多场所分别运行，各自维护委托和持仓。跨场所配对交易、部分成交对冲与原子提交尚未实现。
 
-外部行情由获准的数据提供方写入本机私有目录。两个报价参数必须同时指定。生产方以原子替换方式发布不超过 1 MiB 的常规 JSON 文件。下方仅示意字段，`observed_ns` 需填写行情真实观测时间的 UTC 纳秒字符串。
+仅模拟场所可指定独立快照。外部行情由获准的数据提供方写入本机私有目录。两个报价参数必须同时指定。生产方以原子替换方式发布不超过 1 MiB 的常规 JSON 文件。下方仅示意字段，`observed_ns` 需填写行情真实观测时间的 UTC 纳秒字符串。
 
 ```json
 {
@@ -73,9 +73,19 @@ scripts/finance-execute --mode paper --venue ibkr --policy "$HOME/paper-policy.j
 
 文件名使用绝对路径，禁止符号链接。价格及数量为正十进制字符串。发布方标识必须与命令行匹配。仅信任已审核的本地行情生产方，执行器无法通过文件独立验证上游权限。时间超前、超过 3 秒、延迟行情、盘口倒挂或提交前观测发生变化都会停止，禁止自动切换来源。模拟全额成交只校验两侧有量，不推算冲击成本。
 
+## 本机报价许可
+
+生产机持有者须先核验 EQUS.MINI 自动决策的非展示使用许可，未确认时保持关闭。两个执行命令的 `--quote-source` 默认为 `equs-mini`。探测或执行时通过 `--quote-file` 传入私有 0600 许可文件的绝对路径。以下是格式示例，只有核验后才可将授权设为真。
+
+```json
+{"directory":"/private/market-radar","schema":"mbp-1","license":"synthetic","version":"v1","non_display_execution":false}
+```
+
+目录指向同用户的 `databento-l1.sock` 所在目录，许可标识与版本须匹配发布者。传入 `tbbo`、错配、授权变更、无连接或陈旧报价均停止。缺文件为 `quote_not_authorized`，无可用值为 `local_quote_unavailable`。用 `--check` 验证离线设置后按上例做只读探测。仅对账不需要行情。冻结的旧通道保留供显式回滚，须主动指定 `--quote-source ibkr-frozen` 并省略许可文件，Paper 客户端默认为 94，Live 只读连接为 4001 客户端 96。不得自动回滚。兼容旧程序的内部 Python 调用若直接传入 `market=None` 仍表示旧通道，服务请使用上述命令入口。详见 [ADR-0300](adr/ADR-0300-private-pretrade-quotes.md)。
+
 ## 配置 IBKR Paper
 
-1. 使用隔离的本机 IB Gateway，登录专用的单一 Paper 账户，确认其允许 Paper API 下单。使用默认 IBKR 行情时还需要实时顶档权限。既有 [finance-ib 采集 Gateway](integrations/ib.md) 保持只读。同机使用独立的可写 Paper 实例时，仅在执行进程设置 `IB_PAPER_GATEWAY_ADDRESS=127.0.0.1:4003`。未设置时沿用 `127.0.0.1:4002`，与同端口只读网关需分开网络命名空间。只接受这两个回环端点，失败不会切换。通用 `IB_GATEWAY_ADDRESS` 必须未设置或是 `127.0.0.1:4002`。
+1. 使用隔离的本机 IB Gateway，登录专用的单一 Paper 账户，确认其允许 Paper API 下单。股票报价须单独核对本地非展示用途。既有 [finance-ib 采集 Gateway](integrations/ib.md) 保持只读。同机使用独立的可写 Paper 实例时，仅在执行进程设置 `IB_PAPER_GATEWAY_ADDRESS=127.0.0.1:4003`。未设置时沿用 `127.0.0.1:4002`，与同端口只读网关需分开网络命名空间。只接受这两个回环端点，失败不会切换。通用 `IB_GATEWAY_ADDRESS` 必须未设置或是 `127.0.0.1:4002`。
 2. 在仓库根目录用独立环境安装锁定的 SDK。由私有环境注入 `IB_ALLOWED_ACCOUNT`，仅接受 DU 后跟数字的模拟账号。凭据只在 Gateway 使用，账号及登录信息均勿写入仓库或聊天。保持单进程独占此账户，勿并行手工交易或从其它数据根下单。
 3. 核对计划、合约、行情许可和风险限额，保存私有策略文件，权限设为 0600。每次启动都需显式指定 Paper 和策略文件。
 
@@ -106,7 +116,7 @@ scripts/finance-execute --mode paper --policy "$HOME/paper-policy.json" --check
 - 仅支持 USD、`STK` 股票和 ETF，使用 SMART 路由。必须核对合约号、代码、币种、类型及主上市地。`XNYS` / `NYSE` 对应 NYSE，`XNAS` / `NASDAQ` 对应 NASDAQ，`ARCX` / `ARCA` 对应 ARCA。计划、授权表和输入保持同一个后缀，不自动改名。白名单最多 100 项，标的与合约号一一对应。账户清单须与指定账户完全一致，发现未结订单时暂停。
 - 按目标减当前持仓计算差额，先卖后买。只做多，当前股数、目标股数及单笔股数都须符合 `max_shares`。每笔限价金额不超过 `max_order_usd`，该项使用十进制字符串。上限按单笔计算，未设置组合总额限制。
 - 买入取卖一，卖出取买一。仅接受实时、双边有量、最近 3 秒内收到的报价。限价须符合市场最小变动单位。相对信号收盘价的限价偏差与买卖价差均受 `max_deviation_bps` 限制，最多 1000 基点。仅在合约常规交易时段发送 IOC 限价单，未成交部分即时取消。
-- 使用 IBKR 行情时，买卖两侧的价格和数量分别记录接收时刻。提交前四项都须在有效期内，且与取价时的观测一致。只更新价格不能延长数量的有效期。出现 `quote_changed` 时停止，核对下文所述账本状态后再运行。行情订阅保留至该笔复核完成，在下一次取价或断开前取消。
+- 显式回退到冻结的 IBKR 行情时，买卖两侧的价格和数量分别记录接收时刻。提交前四项都须在有效期内，且与取价时的观测一致。只更新价格不能延长数量的有效期。出现 `quote_changed` 时停止，核对下文所述账本状态后再运行。行情订阅保留至该笔复核完成，在下一次取价或断开前取消。
 
 ## 成交分析与追踪
 
@@ -153,7 +163,7 @@ Paper 重启时先核对所有 `pending`，再检查最新帧。对该帧已处�
 
 只有返回 `minute_plan=verified` 才核对了本次指定的文件。为兼容 SMA 和组合，省略参数时保留原探测入口。此时 `cache_only` 表示仅按策略摘要核验了缓存，`not_checked` 表示没有核验分钟计划。两种结果都不得作为所选分钟文件的通过凭据。`approved` 仅为执行白名单中的合约数量。跟随时会独立核对决策与账本。
 
-先核对 `IB_ALLOWED_ACCOUNT`、`FERTILE_DATA_ROOT`、计划摘要和一一对应的合约号。以下三条命令都不调用提交接口。每次只选一条，线上探测将占用独立客户端和临时行情线。
+先核对 `IB_ALLOWED_ACCOUNT`、`FERTILE_DATA_ROOT`、计划摘要和一一对应的合约号。以下三条命令都不调用提交接口。每次只选一条，线上探测将占用交易客户端并读取指定行情。
 
 | 参数 | 实际检查 | 不能证明 |
 | --- | --- | --- |
@@ -161,7 +171,7 @@ Paper 重启时先核对所有 `pending`，再检查最新帧。对该帧已处�
 | `--probe SPY.ARCA` | 盘中只读核对唯一受管账户、未结委托、白名单持仓、该合约、时段、最小变动、双边价量和价差 | API 可以发单、足额成交或信号对应策略计划 |
 | `--reconcile-only` | 仅在停掉跟随进程后使用。独占原账本，只核对未决引用，必要时更新本地终态 | 未返回记录已撤销、最新目标已执行 |
 
-`--probe` 需要标的已在策略文件内。使用外部报价时附带和正式执行一样的报价参数。探测结果中的 `order_permission` 始终为 `unverified`。只读会话也可能通过。请在专用 Paper 登录里确认 API 写权限。未决结果无法唯一确认时保持停机，核对券商成交和取消记录。IB 的已完成订单查询窗口有限，不保证跨日返回。不要删除账本、换数据根或改订单引用绕过保护。
+`--probe` 需要标的已在策略文件内。附带和正式执行一样的本机报价授权参数。探测结果中的 `order_permission` 始终为 `unverified`。只读会话也可能通过。请在专用 Paper 登录里确认 API 写权限。未决结果无法唯一确认时保持停机，核对券商成交和取消记录。IB 的已完成订单查询窗口有限，不保证跨日返回。不要删除账本、换数据根或改订单引用绕过保护。
 
 ### 两种跟随方式
 
@@ -175,7 +185,7 @@ Paper 重启时先核对所有 `pending`，再检查最新帧。对该帧已处�
 
 ```sh
 scripts/finance-execute --mode paper --policy "$HOME/session-policy.json" \
-  --follow --wait-for-open --verify-every 300
+  --quote-file "$HOME/equity-grant.json" --follow --wait-for-open --verify-every 300
 ```
 
 `--wait-for-open` 适合日线策略。单独准备日线策略文件，例如将 `max_signal_age_seconds` 设为 `86400`，需覆盖下一个开盘时段。IB 明确标注当天休市或当前在已知有效时段之外，且本轮尚未写入账本时，约每 60 秒重新核对当前最新目标。跨周末和节假日需要独立评估有效期，上限 96 小时。超过即停止。临时断线、日程缺失、减仓未完成或结果不明不能按休市处理。
@@ -196,11 +206,11 @@ IBKR 的 [Paper 说明](https://www.interactivebrokers.com/campus/glossary-terms
 | --- | --- | --- |
 | 行情及账户采集 | 受管回环端口 4001 或 4002 | 保持只读 |
 | `finance-execute` | 本地或独立 Paper | 内部模拟或模拟委托，拒绝 Live |
-| `finance-execute-live` | Live 单账户，报价只读 4001 客户端 96，委托 4004 客户端 95 | 日内美股与 ETF 整股 IOC 限价单 |
+| `finance-execute-live` | Live 单账户，报价用本机顶档，委托 4004 客户端 95 | 日内美股与 ETF 整股 IOC 限价单 |
 
-- 要求 `FERTILE_MARKET_SOURCE=ib`、`IB_ACCOUNT_MODE=live`、专用 `IB_ALLOWED_ACCOUNT`（U 加数字）和 `IB_LIVE_GATEWAY_ADDRESS=127.0.0.1:4004`。拒绝 Paper 地址变量。两个连接分别检查券商回传的唯一账户。不要在其他主机、数据根或客户端并行操作同一账户。
+- 要求 `FERTILE_MARKET_SOURCE=ib`、`IB_ACCOUNT_MODE=live`、专用 `IB_ALLOWED_ACCOUNT`（U 加数字）和 `IB_LIVE_GATEWAY_ADDRESS=127.0.0.1:4004`。拒绝 Paper 地址变量。交易连接检查券商回传的唯一账户。不要在其他主机、数据根或客户端并行操作同一账户。
 - 使用固定、经过本机缓存核验且匹配历史回测的 v2 分钟绑定。拒绝合成和未匹配记录。该标记来自策略证据，不能代替交易审查。要求唯一目标、合约号、最大股数、单笔金额、报价偏差、不超过 180 秒的信号有效期、日内买入次数和金额上限。必须先核对价格、时段、行情权限、持仓和挂单，确保同一目录的决策心跳新鲜。
-- 在专用环境用 `scripts/finance-execute-live --policy "$POLICY" --minute-plan "$PLAN" --check` 做离线检查。把 `--check` 改成 `--probe` 会连接两套会话，只读核查，不能证明下单权限。两者都不会发单。
+- 在专用环境用 `scripts/finance-execute-live --policy "$POLICY" --minute-plan "$PLAN" --check` 做离线检查。把 `--check` 改成 `--probe` 并提供本机报价授权文件会连接交易会话，只读核查，不能证明下单权限。两者都不会发单。
 - 只有独立的 `--follow` 消费主机管理员授权。父进程在私有管道发送一条新鲜的账户、计划和限额摘要确认，保持写端打开。授权最长 8 小时，检查墙钟和单调时钟。授权前的目标不执行。读端检测到关闭、额外输入、过期或会话错误时停止，持久化预留后在发送前再次检查。管道管理同一服务用户下的进程生命周期，服务用户及本机私有目录必须可信。
 - 单账户账本为 `finance-state/decisions/live-<摘要>.sqlite3`。保留账本、决策与原始批准文件。未决、失联或意外重启时停止并在券商端核对。经人工确认后可使用同一环境的 `scripts/finance-execute-live --policy "$POLICY" --reconcile-only` 对账，禁止自动重发。撤销授权不能收回已送达订单，也不负责撤单或平仓。回退先停止写入并复核券商记录，再回到只读运行。
 
