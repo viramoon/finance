@@ -7,4 +7,9 @@ exec git -C "$root" archive --format=tar HEAD -- \
     docs/integrations/option-history.md \
     python/fertile_finance/data_layer/option_history \
     sql/option-research.sql \
+    crates/finance-collector/tests/option_snapshot_identity.rs \
+    python/fertile_finance/core/option_contract.py \
+    python/fertile_finance/data_layer/research_drive_snapshot.py \
+    sql/market-options.sql \
+    tests/test_option_snapshot_identity.py \
     tests/test_option_history.py

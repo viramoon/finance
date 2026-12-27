@@ -10,12 +10,12 @@ from functools import lru_cache
 import fcntl
 import os
 from pathlib import Path
-import re
 import sqlite3
 import shutil
 import stat
 
 from ...core.market_protocol import DecimalText
+from ...core.option_contract import ALIASES as ALIASES, ROOT
 from ..history_partitions import TOKEN, canonical, document, sessions
 from ..history_storage import directory, external, file_version, private
 from ..ingest_minutes import OPTIONS, ledger, session_for
@@ -23,16 +23,7 @@ from ..ingest_minutes import OPTIONS, ledger, session_for
 NAME = "options-v1.sqlite"
 LEASE = "options-writer"
 SCHEMA = Path(__file__).resolve().parents[4] / "sql/option-research.sql"
-ROOT = re.compile(r"(?!DU[0-9]+$)(?!U[0-9]+$)(?!.*\.\.)[A-Z][A-Z0-9.\-]{0,23}")
 MORNING = {"SPX", "VIX", "VIXW", "NDX", "RUT"}
-ALIASES = {
-    "SPXW": "SPX",
-    "SPXPM": "SPX",
-    "SPXQ": "SPX",
-    "NDXP": "NDX",
-    "VIXW": "VIX",
-    "RUTW": "RUT",
-}
 VARIANTS = ("live", "ordered", "strict", "inclusive")
 MS = 1_000_000
 DAY = 86_400_000

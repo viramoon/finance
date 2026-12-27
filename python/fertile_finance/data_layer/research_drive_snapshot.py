@@ -41,6 +41,7 @@ from ..core.object_ref import (
     format_sha256_digest,
     require_instance,
 )
+from ..core.option_contract import OptionContract, tape_time_ns
 from ..core.research_dataset import (
     BAR_GAP_STATUSES,
     DATASET_KINDS,
@@ -117,9 +118,6 @@ _FORBIDDEN_REMOTE_TOKENS: tuple[str, ...] = (
 _DRIVE_FOLDER_ID_RE = re.compile(r"[A-Za-z0-9_-]{10,160}")
 _REMOTE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}")
 _CLEAN_RELPATH_RE = re.compile(r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+){0,15}")
-_OPTION_OCC_RE = re.compile(
-    r"([A-Z0-9._-]{1,12}?)[ _-]?(\d{6}|\d{8})([CP])(\d+(?:\.\d+)?)"
-)
 
 
 class ResearchSnapshotError(DatasetContractError):
@@ -1355,27 +1353,14 @@ def extract_minutes_ledger_bars(
 
 
 def _parse_contract_metadata(
-    contract: str, fallback_symbol: str
+    contract: str,
+    symbol: str,
+    payload: Mapping[str, Any] | None = None,
 ) -> tuple[str, str, Decimal, str]:
-    match = _OPTION_OCC_RE.fullmatch(contract.strip().upper())
-    if match is None:
-        return (fallback_symbol.upper(), "2026-12-18", Decimal("100"), "C")
-    root, raw_exp, right, raw_strike = match.groups()
-    if len(raw_exp) == 6:
-        expiry_iso = f"20{raw_exp[:2]}-{raw_exp[2:4]}-{raw_exp[4:6]}"
-    else:
-        expiry_iso = f"{raw_exp[:4]}-{raw_exp[4:6]}-{raw_exp[6:8]}"
-    if "." in raw_strike:
-        strike_dec = parse_exact_decimal(
-            raw_strike, field_name="strike", allow_zero=False
-        )
-    elif len(raw_strike) == 8:
-        strike_dec = (Decimal(int(raw_strike)) / Decimal(1000)).quantize(
-            Decimal("0.001")
-        )
-    else:
-        strike_dec = Decimal(int(raw_strike))
-    return (root, expiry_iso, strike_dec, right)
+    identity = OptionContract.parse(contract, symbol)
+    if payload is not None:
+        identity.verify_payload(payload, require_identity=":" in contract)
+    return (identity.root, str(identity.expiry), identity.strike, identity.right)
 
 
 def extract_options_ledger_rows(
@@ -1390,7 +1375,6 @@ def extract_options_ledger_rows(
         multiplier, field_name="multiplier", allow_zero=False
     )
     rows: list[dict[str, Any]] = []
-    minute_ns = 60 * 1_000_000_000
 
     with closing(
         sqlite3.connect(
@@ -1399,7 +1383,7 @@ def extract_options_ledger_rows(
     ) as db:
         db.row_factory = sqlite3.Row
         cursor = db.execute(
-            """SELECT p.day, p.symbol, p.contract, p.ms, p.received_ns, p.payload
+            """SELECT p.day, p.symbol, p.contract, p.ms, p.seq, p.received_ns, p.payload
                FROM prints p
                JOIN tape_days t ON t.day = p.day
                WHERE t.active = 0
@@ -1413,20 +1397,28 @@ def extract_options_ledger_rows(
             day_str = str(row["day"])
             symbol = str(row["symbol"]).upper()
             contract = str(row["contract"])
-            midnight_ns = _session_open_utc_ns(day_str) - 570 * minute_ns
-            exchange_ts_ns = midnight_ns + int(row["ms"]) * 1_000_000
+            try:
+                exchange_ts_ns = tape_time_ns(day_str, row["ms"])
+                info = json.loads(row["payload"], parse_float=Decimal)
+                if not isinstance(info, dict):
+                    raise DatasetContractError("invalid option payload")
+                root, expiry_iso, strike_dec, right = _parse_contract_metadata(
+                    contract, symbol, info
+                )
+                if expiry_iso < day_str:
+                    raise DatasetContractError("expired contract")
+            except (ValueError, TypeError, DatasetContractError) as exc:
+                raise DatasetContractError(
+                    f"invalid tape identity at {day_str} ms={row['ms']} seq={row['seq']}"
+                ) from exc
             received_ns = max(int(row["received_ns"]), exchange_ts_ns)
-            info = json.loads(str(row["payload"]))
-            root, expiry_iso, strike_dec, right = _parse_contract_metadata(
-                contract, symbol
-            )
             quote = info.get("quote")
             quote_ts_ns: int | None = None
             bid_px: Decimal | None = None
             ask_px: Decimal | None = None
             if isinstance(quote, Mapping):
                 if quote.get("ms_of_day") is not None:
-                    quote_ts_ns = midnight_ns + int(quote["ms_of_day"]) * 1_000_000
+                    quote_ts_ns = tape_time_ns(day_str, quote["ms_of_day"])
                 if quote.get("bid") is not None:
                     bid_px = parse_exact_decimal(
                         quote["bid"], field_name="bid_px", allow_zero=True
