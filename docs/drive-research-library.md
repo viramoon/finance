@@ -223,3 +223,13 @@ PYTHONPATH=python /tmp/fertile-venv-b3/bin/python -B -m unittest discover -s tes
 python3 -B scripts/check_python_layers.py
 python3 -B scripts/data_guard.py --show-paths staged
 ```
+
+### 采集器合约身份和发行前核对（#271）
+
+从只读的 `tape-v1.sqlite` 读取 `prints.contract`。采集器的 `QQQ:2026-06-10:722000:P` 对应根 QQQ、到期日 2026-06-10、722 美元、看跌。第三段为整数千分之一美元。`QQQ260610P00722000` 也表示这组字段，保留各自的原始 ID。保留调整根及 SPXW 等挂牌根，底层映射沿用采集器白名单，不能按去数字或去尾字母合并。乘数沿用调用者声明，特殊交割条款须另行核验，不由行权价推断。
+
+冒号格式还必须与载荷的 `root/expiry/strike_millis/right` 一致。紧凑旧记录允许载荷缺少身份字段，存在则须逐项一致。非法日期、过期、非正行权价、精度损失、方向或身份冲突会拒绝整批，错误给出日期、日内毫秒和序列号。交易和配对报价以纽约自然日的当地毫秒换算 UTC，半日市不套用全天收盘。入库时间保留为可见下界。
+
+1. 发行前运行 `cargo test --locked -p finance-collector --test option_snapshot_identity` 核对 Rust 序列化与 Python 解析，再运行 `PYTHONPATH=python python -B -m unittest discover -s tests -p test_option_snapshot_identity.py` 覆盖原始 SQL、夏冬令时、半日市、标准列块和安装 PyArrow 时的 Parquet。
+2. 在有许可的本机只读打开原账本，按报错的 `day/ms/seq` 定位并核对完整主键和结构化字段。排查已发布对象时用 `pull_research_partitions` 按固定版本、根和时间窗读取 `contract_id,underlying_id,listing_root,expiry_date,strike,right`，用 `OptionContract.parse(contract_id, underlying_id)` 重算后逐列比对。分别记录不匹配、不可解析的计数和受影响的分区摘要。不能只搜索原先的默认合约，它可能本来就存在。
+3. 隔离可疑版本，沿目录的 `reverse_consumers` 逐层列出依赖。修复来源后从原始证据以新版本重发，独立读回再重算依赖的切片、因子和模拟。原账本、旧清单、回执和审核记录均保留。禁止在外部报告附原始载荷。
