@@ -361,6 +361,12 @@
       "seed": "fixed",
       "source": "本地准入规则及只用于隔离测试的固定虚构观测值，无机器实测。用 sh scripts/export-study-review-sources.sh 导出并核对摘要。"
     },
+    "python/fertile_finance/runtime/research/matrix_benchmark.py": {
+      "sha256": "ad3864212a146a385b5c0a3233499f352091ce4936748c8fe41a5758ca8c49d7",
+      "generator": "scripts/export-study-review-sources.sh",
+      "seed": "fixed",
+      "source": "合成矩阵算子阶梯。NumPy seed 278 生成无量纲整数网格、缺失、目标和独立 FP32 面板。可用 PYTHONPATH=python python -B -m fertile_finance.runtime.research.matrix_benchmark --suite smoke 复算签名与数值，计时和尝试编号随运行改变，无市场或账户数据。"
+    },
     "tests/test_paper_replay.py": {
       "sha256": "43dcdca410c141439624149b63e06aa06f431a5a4d9150c392f9f8428abc3f1f",
       "generator": "scripts/export-study-review-sources.sh",

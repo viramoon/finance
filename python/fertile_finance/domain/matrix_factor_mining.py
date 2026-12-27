@@ -49,6 +49,7 @@ from .factor_dag import (
     FactorObservationSnapshot,
     FactorParameterInstance,
 )
+from .matrix_operators import Operators, combine, TORCH_DAG_OPS, tensor_node
 from .research_factors import FactorParameter
 from .research_stats import TRADING_DAYS, rank_correlation
 
@@ -245,6 +246,8 @@ class BackendExecutionReceipt:
     max_abs_diff: Decimal
     abs_tol: Decimal
     spotcheck_passed: bool
+    operator_routes: tuple[tuple[str, str], ...] = ()
+    fallback_reasons: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.requested_backend not in REQUESTED_BACKENDS:
@@ -300,6 +303,8 @@ class BackendExecutionReceipt:
             "max_abs_diff": _wire_str(self.max_abs_diff),
             "abs_tol": _wire_str(self.abs_tol),
             "spotcheck_passed": self.spotcheck_passed,
+            "operator_routes": [list(route) for route in self.operator_routes],
+            "fallback_reasons": list(self.fallback_reasons),
         }
 
 
@@ -1430,121 +1435,118 @@ def _evaluate_instance_vectorized(
     actual_backend: str,
     compute_dtype: str,
     block_shape: tuple[int, int],
+    operators: Operators | None = None,
 ) -> tuple[dict[str, tuple[Decimal | None, ...]], int]:
-    """Execute FactorParameterInstance via vectorized numpy or torch CPU/CUDA backend."""
-    extra_device_bytes = 0
-    if actual_backend == "numpy":
-        np_mod = _try_import_optional("numpy")
+    """Run a complete supported DAG on-device or identify the actual host fallback."""
+    log = operators if operators is not None else Operators()
+    nodes = instance.definition.nodes
+    want_tensor = actual_backend in ("torch_cpu", "torch_cuda")
+    supported = all(node.op in TORCH_DAG_OPS for node in nodes)
+    device_path = want_tensor and supported
+    np_mod = None if device_path else _try_import_optional("numpy")
+    if want_tensor and not supported:
+        log.fallbacks.add("unsupported_tensor_dag")
         if np_mod is None:
-            raise MatrixFactorMiningError("numpy backend unavailable")
-        np_dtype = np_mod.float32 if compute_dtype == "float32" else np_mod.float64
-        tensors: dict[str, Any] = {
-            alias: np_mod.asarray(
-                _panel_to_2d_floats(panel_map, asset_ids, t_len), dtype=np_dtype
-            )
-            for alias, panel_map in inputs_by_alias.items()
+            log.fallbacks.add("numpy_unavailable")
+            with log.stage("dag_decimal"):
+                raw = instance.evaluate_panel(
+                    inputs_by_alias, timestamps_ns=tuple(range(1, t_len + 1))
+                )
+            for node in nodes:
+                log.record("decimal_exact", node.op)
+            return {
+                aid: tuple(_quantize_wire(v) for v in raw[aid]) for aid in asset_ids
+            }, 0
+    if not device_path and (
+        np_mod is None or not (want_tensor or actual_backend == "numpy")
+    ):
+        raise MatrixFactorMiningError("unavailable vectorized backend")
+    with log.stage("feature_prepare"):
+        host = {
+            alias: _panel_to_2d_floats(values, asset_ids, t_len)
+            for alias, values in inputs_by_alias.items()
         }
-        for node in instance.definition.nodes:
-            resolved = instance.definition._resolve_node_params(
-                node, instance.parameter_values
-            )
-            tensors[node.node_id] = _eval_node_numpy(
-                np_mod,
-                node=node,
-                resolved_params=resolved,
-                tensors=tensors,
-                t_len=t_len,
-                n_assets=len(asset_ids),
-                block_shape=block_shape,
-                missing_policy=instance.definition.missing_policy,
-                min_valid_obs=instance.definition.min_valid_obs,
-                np_dtype=np_dtype,
-            )
-        extra_device_bytes = sum(int(arr.nbytes) for arr in tensors.values())
-        raw_2d = tensors[instance.definition.output_node]
-        warmup = min(instance.warmup_bars, t_len)
-        if warmup > 0:
-            raw_2d = raw_2d.copy()
-            raw_2d[:warmup, :] = np_mod.nan
-        rows_list: list[list[float]] = raw_2d.tolist()
-    elif actual_backend in ("torch_cpu", "torch_cuda"):
+    tensors: dict[str, Any]
+    cuda = None
+    torch_mod: Any = None
+    if device_path:
         torch_mod = _try_import_optional("torch")
         if torch_mod is None:
             raise MatrixFactorMiningError("torch backend unavailable")
         device = torch_mod.device("cuda" if actual_backend == "torch_cuda" else "cpu")
-        t_dtype = torch_mod.float32 if compute_dtype == "float32" else torch_mod.float64
         if actual_backend == "torch_cuda":
-            torch_mod.cuda.reset_peak_memory_stats(device)
-        # Materialize tensors on target torch device (CPU or CUDA); leverage numpy/torch
-        # interoperability for exact 23-op kernel while accounting device tensor allocations.
-        torch_tensors: dict[str, Any] = {
-            alias: torch_mod.tensor(
-                _panel_to_2d_floats(panel_map, asset_ids, t_len),
-                dtype=t_dtype,
-                device=device,
-            )
-            for alias, panel_map in inputs_by_alias.items()
-        }
-        np_mod = _try_import_optional("numpy")
-        if np_mod is not None:
-            np_dtype = np_mod.float32 if compute_dtype == "float32" else np_mod.float64
-            host_tensors: dict[str, Any] = {
-                alias: t.detach().cpu().numpy().astype(np_dtype, copy=False)
-                for alias, t in torch_tensors.items()
+            cuda = torch_mod.cuda
+            cuda.reset_peak_memory_stats(device)
+        dtype = torch_mod.float32 if compute_dtype == "float32" else torch_mod.float64
+        with log.stage("tensor_prepare"):
+            tensors = {
+                alias: torch_mod.tensor(v, dtype=dtype, device="cpu")
+                for alias, v in host.items()
             }
-            for node in instance.definition.nodes:
-                resolved = instance.definition._resolve_node_params(
-                    node, instance.parameter_values
+        if cuda is not None:
+            with log.stage("host_to_device", cuda=cuda):
+                tensors = {k: v.to(device) for k, v in tensors.items()}
+    else:
+        assert np_mod is not None
+        dtype = np_mod.float32 if compute_dtype == "float32" else np_mod.float64
+        with log.stage("array_prepare"):
+            tensors = {
+                alias: np_mod.asarray(v, dtype=dtype) for alias, v in host.items()
+            }
+
+    for node in nodes:
+        resolved = instance.definition._resolve_node_params(
+            node, instance.parameter_values
+        )
+        with log.stage("dag_" + node.op, cuda=cuda):
+            if device_path:
+                result = tensor_node(
+                    torch_mod,
+                    tensors[node.args[0]],
+                    node.op,
+                    resolved,
+                    block_shape,
+                    instance.definition.missing_policy,
+                    instance.definition.min_valid_obs,
                 )
-                node_np = _eval_node_numpy(
+                if result.device.type != device.type:
+                    raise MatrixFactorMiningError("unexpected tensor device")
+            else:
+                result = _eval_node_numpy(
                     np_mod,
                     node=node,
                     resolved_params=resolved,
-                    tensors=host_tensors,
+                    tensors=tensors,
                     t_len=t_len,
                     n_assets=len(asset_ids),
                     block_shape=block_shape,
                     missing_policy=instance.definition.missing_policy,
                     min_valid_obs=instance.definition.min_valid_obs,
-                    np_dtype=np_dtype,
+                    np_dtype=dtype,
                 )
-                host_tensors[node.node_id] = node_np
-                torch_tensors[node.node_id] = torch_mod.as_tensor(
-                    node_np, dtype=t_dtype, device=device
-                )
-            out_tensor = torch_tensors[instance.definition.output_node].clone()
-        else:
-            # Pure torch fallback without numpy installed: run exact Decimal -> device tensor verification
-            dec_panel = instance.evaluate_panel(
-                inputs_by_alias, timestamps_ns=tuple(range(1, t_len + 1))
-            )
-            out_tensor = torch_mod.tensor(
-                _panel_to_2d_floats(dec_panel, asset_ids, t_len),
-                dtype=t_dtype,
-                device=device,
-            )
-            torch_tensors[instance.definition.output_node] = out_tensor
+            tensors[node.node_id] = result
+        log.record(actual_backend if device_path else "numpy", node.op)
 
-        warmup = min(instance.warmup_bars, t_len)
-        if warmup > 0:
-            out_tensor[:warmup, :] = float("nan")
-        if actual_backend == "torch_cuda":
-            extra_device_bytes = int(torch_mod.cuda.max_memory_allocated(device))
-        else:
-            extra_device_bytes = sum(
-                int(t.numel() * t.element_size()) for t in torch_tensors.values()
-            )
-        rows_list = out_tensor.detach().cpu().tolist()
+    output = tensors[instance.definition.output_node]
+    if cuda is not None:
+        with log.stage("device_to_host", cuda=cuda):
+            output = output.detach().cpu()
+        device_bytes = int(cuda.max_memory_allocated())
+    elif device_path:
+        device_bytes = sum(int(t.numel() * t.element_size()) for t in tensors.values())
     else:
-        raise MatrixFactorMiningError(
-            f"Unexpected vectorized backend {actual_backend!r}"
-        )
-
-    panel_out: dict[str, tuple[Decimal | None, ...]] = {}
-    for a_idx, aid in enumerate(asset_ids):
-        col = tuple(_float_to_decimal(rows_list[t][a_idx]) for t in range(t_len))
-        panel_out[aid] = col
-    return (panel_out, extra_device_bytes)
+        device_bytes = sum(int(t.nbytes) for t in tensors.values())
+    with log.stage("dag_result"):
+        rows = output.tolist()
+        warmup = min(instance.warmup_bars, t_len)
+        values = {
+            aid: tuple(
+                None if t < warmup else _float_to_decimal(rows[t][i])
+                for t in range(t_len)
+            )
+            for i, aid in enumerate(asset_ids)
+        }
+    return values, device_bytes
 
 
 def _spotcheck_candidate_panel(
@@ -2070,6 +2072,7 @@ def _evaluate_single_candidate(
     as_of_ns: int,
     created_at_ns: int,
     default_license: LicensePolicy,
+    operators: Operators,
 ) -> tuple[FactorCandidateEvaluation | None, FactorCandidateFailure | None, int]:
     """Evaluate one candidate with full per-candidate fault isolation; returns (eval, failure, device_bytes)."""
     def_ref: ObjectRef | None = None
@@ -2198,6 +2201,8 @@ def _evaluate_single_candidate(
             aid: tuple(_quantize_wire(v) for v in raw_panel[aid])
             for aid in panel.asset_ids
         }
+        for node in instance.definition.nodes:
+            operators.record("decimal_exact", node.op)
         spot_diff = _ZERO
         spot_cells = (t_len - instance.warmup_bars) * n_assets
     else:
@@ -2209,6 +2214,7 @@ def _evaluate_single_candidate(
             actual_backend=actual_backend,
             compute_dtype=effective_dtype,
             block_shape=config.block_shape,
+            operators=operators,
         )
         try:
             spot_diff, spot_cells = _spotcheck_candidate_panel(
@@ -2710,6 +2716,7 @@ def execute_factor_mining_shard(
     max_diff = _ZERO
     total_spot_cells = 0
     max_extra_bytes = 0
+    operators = Operators()
 
     try:
         for batch in shard_plan.candidate_batches:
@@ -2724,6 +2731,7 @@ def execute_factor_mining_shard(
                     as_of_ns=as_of_ns,
                     created_at_ns=created_at_ns,
                     default_license=default_license,
+                    operators=operators,
                 )
                 if extra_b > max_extra_bytes:
                     max_extra_bytes = extra_b
@@ -2747,7 +2755,7 @@ def execute_factor_mining_shard(
     assert isinstance(tol_dec, Decimal)
     receipt = BackendExecutionReceipt(
         requested_backend=cfg.requested_backend,
-        actual_backend=actual_backend,
+        actual_backend=operators.backend(actual_backend),
         compute_dtype=eff_dtype,
         peak_memory_bytes=peak_mem,
         runtime_ns=elapsed_ns,
@@ -2757,6 +2765,7 @@ def execute_factor_mining_shard(
         max_abs_diff=max_diff,
         abs_tol=tol_dec,
         spotcheck_passed=(max_diff <= tol_dec),
+        **operators.fields(),
     )
     return FactorMiningShardResult(
         shard_index=shard_plan.shard_index,
@@ -2827,6 +2836,7 @@ def merge_factor_mining_shards(
         max_abs_diff=max_diff,
         abs_tol=first.abs_tol,
         spotcheck_passed=all(r.spotcheck_passed for r in receipts),
+        **combine(receipts),
     )
     return BatchFactorMiningReport(
         universe_ref=panel.universe_ref,

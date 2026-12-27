@@ -569,6 +569,10 @@ def _check_factor_kernel() -> tuple[dict[str, Any], tuple[Decimal, ...]]:
     return (
         {
             "actual_backend": report.aggregate_receipt.actual_backend,
+            "operator_routes": [
+                list(route) for route in report.aggregate_receipt.operator_routes
+            ],
+            "fallback_reasons": list(report.aggregate_receipt.fallback_reasons),
             "candidate_id": ev.candidate_id,
             "coverage_ratio": _fmt_dec(ev.coverage_ratio),
             "mean_rank_ic": _fmt_dec(rank_ic),

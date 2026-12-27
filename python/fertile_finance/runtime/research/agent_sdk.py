@@ -2850,6 +2850,8 @@ class ResearchAgentSDK:
                 f"# Factor Mining Study Report: `{req.research_id}`\n\n"
                 f"- **Evaluated Candidates**: `{len(report.evaluations)}` valid, `{len(report.failures)}` isolated failures\n"
                 f"- **Backend**: `{report.aggregate_receipt.actual_backend}` (`max_abs_diff={format_exact_decimal(report.aggregate_receipt.max_abs_diff)}`)\n"
+                f"- **Executed operators** {report.aggregate_receipt.operator_routes or 'none'}\n"
+                f"- **Fallbacks** {report.aggregate_receipt.fallback_reasons or 'none'}\n"
                 f"- **Emitted Candidate Panels**: "
                 + ", ".join(f"`{e.ref.canonical_uri}`" for e in emitted_panels)
                 + "\n- **Trading Authority**: `none` (`review_state=candidate`)\n"
