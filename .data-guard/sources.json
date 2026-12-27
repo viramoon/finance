@@ -229,14 +229,20 @@
       "seed": "fixed",
       "source": "使用 protocol/v1/examples.json 的固定合成事件与手写序号、修订及价格，在临时根生成并替换合成 Parquet 行，校验最新查询、目录代际切换、挂起批次重试和旧索引回填。执行 sh scripts/export-projection-review-source.sh 可导出当前提交的测试源码和输入。"
     },
+    "python/fertile_finance/runtime/execution.py": {
+      "sha256": "244c422c5f8078c290d5453734a6216b12ee3e0bc0024d1157d8fa5d21f3009e",
+      "generator": "scripts/export-execution-review-source.sh",
+      "seed": "fixed",
+      "source": "连续注册两个 SQLite 回调的参数个数触发数值表检查。仅含执行器代码，无行情或账户记录。用 sh scripts/export-execution-review-source.sh 导出当前提交的执行器与合成账本回归。"
+    },
     "tests/test_live_execution.py": {
-      "sha256": "3ba5384c13e42db87f2851b0d369ee0b9575740081f63451141ab58491c4d2e0",
+      "sha256": "fd66f96d6a0a4337b6b0320268efc2959f077c019b4576678694b5c933a62e1a",
       "generator": "scripts/export-execution-review-source.sh",
       "seed": "fixed",
       "source": "基于现有离线 SDK 替身、虚构账户及合成报价，使用匿名管道验证独立 Live 通道的临时授权、拒绝和撤销，不接入券商。用 sh scripts/export-execution-review-source.sh 导出测试源码。"
     },
     "tests/test_target_execution.py": {
-      "sha256": "7bfa3af5893985bfdb7047c66c019be6b0f59f76c75bdcc9d5bbdd3808f3289d",
+      "sha256": "5c15279eb3d7f6449dad82e18a4ce683701190990710dceab7def8c54859bc4b",
       "generator": "scripts/export-execution-review-source.sh",
       "seed": "fixed",
       "source": "手写合成的闭合行情、股数、报价及临界值，在临时 SQLite 中验证目标执行和 SDK 回报。用 sh scripts/export-execution-review-source.sh 导出提交的测试源码。 预约完成后的边界测试以固定纳秒、断点、临时报价文件及本地 SDK 回调构造，不连接网关。 多标的恢复测试以固定合成目标和离线回报验证减仓取消、部分成交及重启，未接入外部账户。"

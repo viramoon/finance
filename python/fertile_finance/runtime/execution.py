@@ -28,6 +28,7 @@ import time
 
 from ..domain.strategy_evaluation import _unique_object
 from . import diagnostics, trial
+from .replay_wait import file_waiter
 from .targets import BUNDLE_LIMITS_VERSION, digest_row
 from .execution_checks import (
     BUY_BLOCKS,
@@ -196,6 +197,8 @@ def checkpoint(source):
 
 
 _PAGE_SIZE = 256
+_FOLLOW_POLL_SECONDS = 0.05
+_HEARTBEAT_SECONDS = 45
 
 
 def _target_rows(source, after, end):
@@ -408,16 +411,60 @@ def settle(db, ref, status, filled):
     require(filled == qty, "incomplete_fill")
 
 
-def _active_decision(source, plan):
+def _has_heartbeat(source):
+    return (
+        source.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='trial_heartbeat'"
+        ).fetchone()
+        is not None
+    )
+
+
+def _decision_snapshot(source):
+    # A decision can commit while the follower is checking freshness. Read
+    # both records in one SQLite snapshot, without pinning it during an order.
     row = source.execute(
-        "SELECT state,plan_sha256,following,at_ns FROM trial_heartbeat WHERE id=1"
+        """SELECT c.replay_offset,h.state,h.plan_sha256,h.following,h.at_ns,h.replay_offset
+           FROM decision_checkpoint c LEFT JOIN trial_heartbeat h ON h.id=c.id
+           WHERE c.id=1"""
     ).fetchone()
+    require(row is not None, "no_checkpoint")
+    return row
+
+
+def _check_heartbeat(row, plan, state):
     require(
-        row is not None
-        and row[:3] == ("following", plan, 1)
-        and 0 <= time.time_ns() - row[3] <= 45_000_000_000,
+        row[1:4] == (state, plan, 1)
+        and row[5] == row[0]
+        and 0 <= time.time_ns() - row[4] <= _HEARTBEAT_SECONDS * 10**9,
         "inactive_decision",
     )
+
+
+def _check_paper_heartbeat(row, plan):
+    # A failed replay can leave a committed intermediate checkpoint behind.
+    # Restarting Paper must not make it executable.
+    if row[3] == 1:
+        _check_heartbeat(row, plan, "following")
+    else:
+        require(
+            row[1:4] == ("finished", plan, 0) and row[5] == row[0],
+            "inactive_decision",
+        )
+
+
+def _paper_checkpoint(source, plan):
+    if not _has_heartbeat(source):
+        return checkpoint(source)
+    row = _decision_snapshot(source)
+    _check_paper_heartbeat(row, plan)
+    return row[0]
+
+
+def _active_decision(source, plan, *, offset=None):
+    row = _decision_snapshot(source)
+    require(offset is None or row[0] == offset, "superseded")
+    _check_heartbeat(row, plan, "following")
 
 
 def _approved_minute(root, limits, source):
@@ -549,26 +596,77 @@ def _minute_limit(source, observed, targets, offset, limits, intraday, approved)
     return money(row[5])
 
 
-def _buy_gate(db, limits, intent, price, position_limit):
-    # A cancelled/partial submission still consumed an attempt and its full
-    # reserved notional. Read the account ledger across plan changes/restarts.
-    if intent.delta <= 0:
-        return None
-    if position_limit is not None and price * intent.target > position_limit:
-        return "position_value_limit"
-    if limits.max_session_buys is None:
-        return None
-    now = time.time_ns()
-    midnight = datetime.fromtimestamp(
-        now // 10**9, ZoneInfo("America/New_York")
-    ).replace(hour=0, minute=0, second=0, microsecond=0)
-    since = timegm(midnight.utctimetuple()) * 10**9
-    spent, count = Decimal(0), 0
+class _BuyHistory:
+    """One verified prefix per exclusively owned execution connection."""
+
+    def __init__(self, db: sqlite3.Connection):
+        self.db = db
+        self.prefix = None
+        # data_version detects other connections only. Invalidate on local
+        # edits to the checked prefix, including rowid changes and REPLACE.
+        # Pending -> terminal updates above the watermark are normal appends.
+        db.create_function("invalidate_buy_history", 1, self._changed)
+        db.create_function("buy_history_owner", 0, lambda: id(self))
+        for action, body in (
+            ("INSERT", "SELECT invalidate_buy_history(NEW.rowid)"),
+            ("UPDATE", "SELECT invalidate_buy_history(min(OLD.rowid,NEW.rowid))"),
+            ("DELETE", "SELECT invalidate_buy_history(OLD.rowid)"),
+        ):
+            db.execute(f"""CREATE TEMP TRIGGER IF NOT EXISTS buy_history_{action}
+                AFTER {action} ON main.executions BEGIN {body}; END""")
+        # REPLACE can implicitly delete a conflicting row without firing its
+        # DELETE trigger. Check the old key before both forms of REPLACE.
+        for name, action in (("insert", "INSERT"), ("update", "UPDATE OF ref")):
+            db.execute(f"""CREATE TEMP TRIGGER IF NOT EXISTS buy_history_replace_{name}
+                BEFORE {action} ON main.executions BEGIN
+                SELECT invalidate_buy_history(rowid) FROM executions WHERE ref=NEW.ref;
+                END""")
+
+    def _changed(self, rowid):
+        if (
+            self.prefix is not None
+            and self.prefix[0] is not None
+            and rowid <= self.prefix[0]
+        ):
+            self.prefix = None
+
+    def totals(self, now, since):
+        db = self.db
+        if db.in_transaction or db.execute("SELECT buy_history_owner()").fetchone() != (
+            id(self),
+        ):
+            # Uncommitted rows can roll back. A second follower on a reused
+            # connection takes over its callbacks. Neither prefix is reusable.
+            return _read_buys(db, now, since)[1:]
+        version = db.execute("PRAGMA main.data_version").fetchone()
+        if (
+            self.prefix is None
+            or self.version != version
+            or self.since != since
+            or self.now > now
+        ):
+            prefix = _read_buys(db, now, since)
+        else:
+            prefix = _read_buys(db, now, since, *self.prefix)
+        require(
+            db.execute("PRAGMA main.data_version").fetchone() == version,
+            "inconsistent_ledger",
+        )
+        self.version, self.since, self.now = version, since, now
+        self.prefix = prefix
+        return prefix[1:]
+
+
+def _read_buys(db, now, since, through=None, spent=Decimal(0), count=0):
     # Validate before filtering. SQLite CAST would silently turn corrupted
     # text into zero, or omit a buy with a damaged delta from the budget.
-    for target, previous, delta, limit, status, filled, stamp, signal in db.execute(
-        "SELECT target,previous,delta,price,status,filled,created_ns,signal_ns FROM executions"
-    ):
+    query = """SELECT rowid,target,previous,delta,price,status,filled,created_ns,signal_ns
+               FROM executions"""
+    if through is None:
+        rows = db.execute(query + " ORDER BY rowid")
+    else:
+        rows = db.execute(query + " WHERE rowid>? ORDER BY rowid", (through,))
+    for through, target, previous, delta, limit, status, filled, stamp, signal in rows:
         require(
             isinstance(stamp, str)
             and re.fullmatch("[1-9][0-9]{0,18}", stamp)
@@ -585,6 +683,28 @@ def _buy_gate(db, limits, intent, price, position_limit):
         if delta > 0 and int(stamp) >= since:
             count += 1
             spent += delta * money(limit)
+    return through, spent, count
+
+
+def _buy_gate(db, limits, intent, price, position_limit, *, history=None):
+    # A cancelled/partial submission still consumed an attempt and its full
+    # reserved notional. Read the account ledger across plan changes/restarts.
+    if intent.delta <= 0:
+        return None
+    if position_limit is not None and price * intent.target > position_limit:
+        return "position_value_limit"
+    if limits.max_session_buys is None:
+        return None
+    now = time.time_ns()
+    midnight = datetime.fromtimestamp(
+        now // 10**9, ZoneInfo("America/New_York")
+    ).replace(hour=0, minute=0, second=0, microsecond=0)
+    since = timegm(midnight.utctimetuple()) * 10**9
+    if history is None:
+        _, spent, count = _read_buys(db, now, since)
+    else:
+        require(history.db is db, "inconsistent_ledger")
+        spent, count = history.totals(now, since)
     if count >= limits.max_session_buys:
         return "session_buy_count"
     if spent + price * intent.delta > money(limits.max_session_buy_usd):
@@ -606,7 +726,9 @@ class PaperVenue:
         *,
         intraday=False,
         position_limit=None,
+        history=None,
     ):
+        self.history = history
         self.intraday = intraday
         self.position_limit = position_limit
         self.blocked = False
@@ -628,12 +750,22 @@ class PaperVenue:
             self.limits.validate(t)
 
         def validate():
-            require(checkpoint(self.source) == t.offset, "superseded")
             if self.intraday:
-                _active_decision(self.source, self.limits.plan_sha256)
+                _active_decision(self.source, self.limits.plan_sha256, offset=t.offset)
+            else:
+                require(
+                    _paper_checkpoint(self.source, t.plan) == t.offset, "superseded"
+                )
             check_signal()
 
-        reason = _buy_gate(self.db, self.limits, intent, price, self.position_limit)
+        reason = _buy_gate(
+            self.db,
+            self.limits,
+            intent,
+            price,
+            self.position_limit,
+            history=self.history,
+        )
         if reason:
             # Record a terminal no-submit result with the same deduplication
             # key. Keep following the feed so later reductions still execute.
@@ -696,10 +828,12 @@ def paper(
     inspect_idle=False,
     intraday=False,
     approved=None,
+    history=None,
 ):
     _check_window(db, limits, approved)
     reconcile_pending(db, broker)
-    offset = checkpoint(source)
+    snapshot = _decision_snapshot(source) if _has_heartbeat(source) else None
+    offset = snapshot[0] if snapshot else checkpoint(source)
     require(_ledger_offset(db) <= offset, "checkpoint_regressed")
     require(expected_offset is None or offset == expected_offset, "superseded")
     targets = batch(source, offset)
@@ -714,6 +848,8 @@ def paper(
         if observed is not None:
             require(observed[0] == limits.plan_sha256, "unapproved_target")
             require(observed[1] == len(targets), "inconsistent_target_count")
+    if snapshot and not intraday:
+        _check_paper_heartbeat(snapshot, limits.plan_sha256)
     position_limit = _minute_limit(
         source, observed, targets, offset, limits, intraday, approved
     )
@@ -776,11 +912,11 @@ def paper(
             require(not incomplete_reduction, "incomplete_reduction")
         if not delta:
             with db:
-                require(checkpoint(source) == t.offset, "superseded")
+                require(_paper_checkpoint(source, t.plan) == t.offset, "superseded")
                 journal(db, t, previous, None, "unchanged", 0, cid)
             continue
         if intraday:
-            _active_decision(source, limits.plan_sha256)
+            _active_decision(source, limits.plan_sha256, offset=t.offset)
         intent = Intent("ibkr", t.symbol, previous, t.shares)
         broker.prepare(t.symbol, cid)
         venue = PaperVenue(
@@ -792,6 +928,7 @@ def paper(
             cid,
             intraday=intraday,
             position_limit=position_limit,
+            history=history,
         )
         route(intent, market, venue)
         count += int(not venue.blocked)
@@ -947,7 +1084,7 @@ def preflight(root, policy, symbol, market=None, *, minute_plan=None, live=None)
                         gw.confirmed
                         and not gw.failure
                         and not gw.open
-                        and gw.client.isConnected(),
+                        and gw._current(),
                         "session_changed",
                     )
     return {
@@ -995,6 +1132,7 @@ def _follow_paper(
     approved,
     *,
     live=None,
+    wait_for_input=None,
 ):
     from .paper_gateway import Gateway, IBQuotes, endpoint, clients
 
@@ -1022,11 +1160,15 @@ def _follow_paper(
     ).hexdigest()
     _check_window(db, limits, approved, pin=True)
     trial.setup(db, decisions=False, policy=policy)
+    history = (
+        _BuyHistory(db) if follow and limits.max_session_buys is not None else None
+    )
     progress = trial.Progress(
         db, limits.plan_sha256, follow, source=source if approved is not None else None
     )
     seen, waiting = None, None
     retry_probe = False
+    catchup_since = None
     retry_at = 0
     verify_at = 0
     offset = 0
@@ -1038,18 +1180,49 @@ def _follow_paper(
     target_count = None
     check_started = None
     probe_offset = None
+    watch_heartbeat = follow and (intraday or _has_heartbeat(source))
     try:
         while True:
             if live is not None:
                 live.guard()
-                _active_decision(source, limits.plan_sha256)
             probe_offset = None
             check_started = time.monotonic_ns()
-            current = checkpoint(source)
+            snapshot = _decision_snapshot(source) if watch_heartbeat else None
+            current = snapshot[0] if snapshot else checkpoint(source)
             require(current >= offset, "checkpoint_regressed")
             offset = current
             target_count = None
             now = time.monotonic()
+            if catchup_since is not None:
+                require(now - catchup_since < _HEARTBEAT_SECONDS, "inactive_decision")
+            if snapshot and snapshot[1] in (
+                "rebuilding",
+                "partial_input",
+                "awaiting_time",
+            ):
+                # A wakeup can fall between two writes of one frame. Neither
+                # a state change nor a fresh heartbeat extends the deadline.
+                if catchup_since is None:
+                    catchup_since = now
+                    if (
+                        seen is None
+                        and db.execute(
+                            "SELECT 1 FROM executions WHERE status='pending' LIMIT 1"
+                        ).fetchone()
+                    ):
+                        with quiet_sdk(), Gateway(account) as gateway:
+                            reconcile_pending(db, gateway)
+                _check_heartbeat(snapshot, limits.plan_sha256, snapshot[1])
+                progress.beat("rebuilding", seen or 0)
+                (wait_for_input or time.sleep)(_FOLLOW_POLL_SECONDS)
+                continue
+            if snapshot and (live is not None or catchup_since is not None):
+                _check_heartbeat(snapshot, limits.plan_sha256, "following")
+            elif (
+                snapshot and not intraday and (seen is not None or waiting is not None)
+            ):
+                _check_paper_heartbeat(snapshot, limits.plan_sha256)
+            catchup_since = None
             if waiting == offset and now < retry_at:
                 progress.beat("waiting_session", offset)
             elif seen is not None and (retry_probe or seen == offset):
@@ -1122,6 +1295,7 @@ def _follow_paper(
                             inspect_idle=True,
                             intraday=intraday,
                             approved=approved,
+                            history=history,
                         )
                 except Halt as exc:
                     # Only a closed session found BEFORE any write can wait.
@@ -1206,7 +1380,7 @@ def _follow_paper(
                     verify_at = time.monotonic() + verify_every
             if not follow:
                 return
-            time.sleep(1)
+            (wait_for_input or time.sleep)(_FOLLOW_POLL_SECONDS)
     except KeyboardInterrupt:
         if db.in_transaction:
             db.rollback()
@@ -1278,6 +1452,7 @@ def run(
     intraday=False,
     verify_every=0,
     strict=False,
+    wait_for_input=None,
 ):
     directory = root / "finance-state/decisions"
     source_path = directory / "decisions.sqlite3"
@@ -1338,6 +1513,7 @@ def run(
                 verify_every,
                 intraday,
                 approved,
+                wait_for_input=wait_for_input,
             )
             return
         seen = None
@@ -1359,7 +1535,7 @@ def run(
                 seen = offset
             if not follow:
                 return
-            time.sleep(1)
+            (wait_for_input or time.sleep)(_FOLLOW_POLL_SECONDS)
 
 
 def main():
@@ -1456,17 +1632,22 @@ def main():
                 )
             print(json.dumps(result), flush=True)
             return 0
-        run(
-            root.resolve(),
-            args.policy,
-            args.follow,
-            market=market,
-            venue=args.venue,
-            wait_for_open=args.wait_for_open,
-            intraday=args.intraday,
-            verify_every=args.verify_every,
-            strict=True,
-        )
+        root = root.resolve()
+        with file_waiter(
+            root / "finance-state/decisions/decisions.sqlite3" if args.follow else None
+        ) as wait:
+            run(
+                root,
+                args.policy,
+                args.follow,
+                market=market,
+                venue=args.venue,
+                wait_for_open=args.wait_for_open,
+                intraday=args.intraday,
+                verify_every=args.verify_every,
+                strict=True,
+                wait_for_input=wait,
+            )
         return 0
     except Halt as exc:
         print(str(exc), file=sys.stderr)

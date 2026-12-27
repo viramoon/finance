@@ -17,6 +17,7 @@ import time
 
 from . import execution, paper_gateway
 from .execution_checks import Halt, require
+from .replay_wait import file_waiter
 
 
 def _settings(account):
@@ -60,6 +61,11 @@ class LiveGateway(paper_gateway.Gateway):
         # Runs before reservation and again under the callback lock after fsync.
         self.guard()
         super()._check_submission(cid, previous, limit)
+
+    def _before_send(self):
+        # A revocation may have arrived during the last quote/session checks.
+        self.guard()
+        super()._before_send()
 
 
 class Live:
@@ -148,7 +154,7 @@ class Live:
         require(row is not None and int(row[0]) > self.armed_ns, "preapproval_signal")
 
 
-def follow(root, policy, plan, live):
+def follow(root, policy, plan, live, *, wait_for_input=None):
     account, name, limits = live.identity
     directory = root / "finance-state/decisions"
     source_path = directory / "decisions.sqlite3"
@@ -200,6 +206,7 @@ def follow(root, policy, plan, live):
                 True,
                 approved,
                 live=live,
+                wait_for_input=wait_for_input,
             )
 
 
@@ -227,7 +234,12 @@ def main():
             require(args.minute_plan is not None, "live_minute_required")
             if args.follow:
                 live.authorize(sys.stdin.fileno())
-                follow(root, args.policy, args.minute_plan, live)
+                with file_waiter(
+                    root / "finance-state/decisions/decisions.sqlite3"
+                ) as wait:
+                    follow(
+                        root, args.policy, args.minute_plan, live, wait_for_input=wait
+                    )
                 return 0
             symbol = next(iter(live.identity[2].contracts)) if args.probe else None
             result = execution.preflight(

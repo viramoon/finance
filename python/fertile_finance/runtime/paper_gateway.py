@@ -6,6 +6,7 @@ from decimal import Decimal
 from importlib import import_module
 from importlib.metadata import version
 import os
+import queue
 import re
 import threading
 import time
@@ -83,6 +84,70 @@ def regular_session(info):
     return start <= now.strftime("%H%M") < end
 
 
+class _Inbox:
+    """Bound the pinned SDK's EReader → EClient handoff, including decoding."""
+
+    MAX_MESSAGES = 4096
+    MAX_BYTES = 16 * 1024 * 1024
+
+    def __init__(self, fail):
+        self._fail = fail
+        self._queue = queue.SimpleQueue()
+        self._lock = threading.Lock()
+        self._pending = self._bytes = self._decoding = 0
+        self._overflow = False
+        self.received_ns = None
+
+    def put(self, message):
+        # The reader must never wait for callback processing or a durable
+        # reservation. On overflow, fail the session and stop the reader.
+        received = time.monotonic_ns()
+        with self._lock:
+            if (
+                not self._overflow
+                and self._pending < self.MAX_MESSAGES
+                and self._bytes + len(message) <= self.MAX_BYTES
+            ):
+                self._pending += 1
+                self._bytes += len(message)
+                self._queue.put((received, message))
+                return
+            self._overflow = True
+        self._fail("gateway_backlog")
+        raise queue.Full
+
+    def get(self, block=True, timeout=None):
+        # EClient.run skips msgLoopRec on a decoder error. Do not silently
+        # process subsequent messages after an incomplete callback sequence.
+        if self.received_ns is not None:
+            self._fail("invalid_gateway_message")
+            raise Halt("invalid_gateway_message")
+        self.received_ns, message = self._queue.get(block, timeout)
+        self._decoding = len(message)
+        return message
+
+    def decoded(self):
+        with self._lock:
+            self._bytes -= self._decoding
+            self._pending -= 1
+            self.received_ns = None
+            return self._pending == 0
+
+    def caught_up(self):
+        with self._lock:
+            return not self._overflow and self._pending == 0
+
+    def timestamp(self):
+        # The SDK can also invoke callbacks directly outside EClient.run.
+        return self.received_ns if self.received_ns is not None else time.monotonic_ns()
+
+    def empty(self):
+        return self._queue.empty()
+
+    def qsize(self):
+        return self._queue.qsize()
+
+
 class _Session:
     def _connection(self, account, quotes):
         require(
@@ -117,7 +182,16 @@ class _Session:
         self.sizes = {}
         self.prices = {}
         self.live = False
+        self.inbox = _Inbox(self._fail)
         gateway = self
+
+        class Client(client):
+            def msgLoopRec(self):
+                # A single SDK message can deliver both price and size.
+                # Only release a waiting consumer after the last callback.
+                if gateway.inbox.decoded():
+                    with gateway.cv:
+                        gateway.cv.notify_all()
 
         class Callbacks(wrapper):
             def connectionClosed(self):
@@ -247,7 +321,7 @@ class _Session:
             def marketRule(self, marketRuleId, priceIncrements):
                 with gateway.cv:
                     gateway.increments[marketRuleId] = priceIncrements
-                    gateway.cv.notify_all()
+                    gateway._notify()
 
             def marketDataType(self, reqId, marketDataType):
                 with gateway.cv:
@@ -255,7 +329,7 @@ class _Session:
                         if marketDataType != 1:
                             gateway._fail("non_realtime_quote")
                         gateway.live = marketDataType == 1
-                        gateway.cv.notify_all()
+                        gateway._notify()
 
             def tickPrice(self, reqId, tickType, price, attrib):
                 with gateway.cv:
@@ -264,8 +338,11 @@ class _Session:
                         if not amount.is_finite() or amount == unset_price:
                             gateway.prices.pop(tickType, None)
                         else:
-                            gateway.prices[tickType] = (amount, time.monotonic_ns())
-                        gateway.cv.notify_all()
+                            gateway.prices[tickType] = (
+                                amount,
+                                gateway.inbox.timestamp(),
+                            )
+                        gateway._notify()
 
             def tickSize(self, reqId, tickType, size):
                 with gateway.cv:
@@ -276,8 +353,11 @@ class _Session:
                         if not amount.is_finite() or amount == constants.UNSET_DECIMAL:
                             gateway.sizes.pop(tickType, None)
                         else:
-                            gateway.sizes[tickType] = (amount, time.monotonic_ns())
-                        gateway.cv.notify_all()
+                            gateway.sizes[tickType] = (
+                                amount,
+                                gateway.inbox.timestamp(),
+                            )
+                        gateway._notify()
 
             def orderStatus(
                 self,
@@ -328,19 +408,34 @@ class _Session:
                         gateway._fail("inconsistent_fill")
                         return
                     gateway.orders[orderId] = result
-                    gateway.cv.notify_all()
+                    gateway._notify()
 
-        self.client = client(Callbacks())
+        self.client = Client(Callbacks())
+        self.client.msg_queue = self.inbox
+
+    def _current(self):
+        reader = self.client.reader
+        return (
+            not self.failure
+            and self.client.isConnected()
+            and (reader is None or reader.is_alive())
+            and self.inbox.caught_up()
+        )
+
+    def _notify(self):
+        # For queued callbacks msgLoopRec wakes the waiter once per burst.
+        if self.failure or self.inbox.received_ns is None:
+            self.cv.notify_all()
 
     def _set(self, name, value):
         with self.cv:
             setattr(self, name, value)
-            self.cv.notify_all()
+            self._notify()
 
     def _done(self, key):
         with self.cv:
             self.done.add(key)
-            self.cv.notify_all()
+            self._notify()
 
     def _fail(self, code):
         with self.cv:
@@ -349,10 +444,14 @@ class _Session:
 
     def _wait(self, predicate):
         with self.cv:
-            ready = self.cv.wait_for(lambda: self.failure or predicate(), timeout=12)
+            ready = self.cv.wait_for(
+                lambda: self.failure or (predicate() and self.inbox.caught_up()),
+                timeout=12,
+            )
             if self.failure:
                 raise Halt(self.failure)
             require(ready, "gateway_timeout")
+            require(self._current(), "session_changed")
 
     def _serve(self):
         try:
@@ -424,10 +523,10 @@ def _subscribe(session, contract, subscription):
     session.client.reqMarketDataType(1)
     session.client.reqMktData(req, contract, "", False, False, [])
     subscription.callback(session.client.cancelMktData, req)
-    session._wait(
-        lambda: session.live and len(session.prices) == len(session.sizes) == 2
-    )
     with session.cv:
+        session._wait(
+            lambda: session.live and len(session.prices) == len(session.sizes) == 2
+        )
         prices = session.prices.copy()
         sizes = session.sizes.copy()
 
@@ -438,7 +537,7 @@ def _subscribe(session, contract, subscription):
                 session.live
                 and not session.failure
                 and session.request_id == req
-                and session.client.isConnected()
+                and session._current()
                 and prices == session.prices
                 and sizes == session.sizes
                 and all(
@@ -539,10 +638,7 @@ class Gateway(_Session):
 
     def _check_submission(self, cid, previous, limit):
         require(
-            self.confirmed
-            and not self.failure
-            and not self.open
-            and self.client.isConnected(),
+            self.confirmed and not self.failure and not self.open and self._current(),
             "session_changed",
         )
         require(
@@ -552,6 +648,9 @@ class Gateway(_Session):
         require(regular_session(self.info), "outside_regular_session")
         tick = self.tick_size(limit)
         require(tick > 0 and limit % tick == 0, "invalid_increment")
+
+    def _before_send(self):
+        require(self._current(), "session_changed")
 
     def submit(self, ref, cid, delta, limit, previous, reserve):
         order = self.order()
@@ -587,6 +686,7 @@ class Gateway(_Session):
                 self._check_submission(cid, previous, limit)
                 require(self.next_id == oid, "invalid_order_id")
                 reservation.check_fresh()
+                self._before_send()
                 self.next_id = oid + 1
                 self.orders[oid] = None
                 self.sent[oid] = (ref, cid, order.action, order.totalQuantity)
