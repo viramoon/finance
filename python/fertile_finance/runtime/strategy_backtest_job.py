@@ -6,6 +6,7 @@ from decimal import Decimal, localcontext
 from importlib.metadata import version
 from pathlib import Path
 import sqlite3
+from time import time_ns
 from uuid import uuid4
 
 from ..data_layer.research_catalog import EPOCH, LATEST, ResearchError, sessions
@@ -52,6 +53,16 @@ def _pinned_bytes(digest, snapshot, queue):
     if not isinstance(digest, str) or not SHA256.fullmatch(digest):
         raise ResearchError("strategy_snapshot_invalid", "Invalid stored replay digest")
     try:
+        if queue is not None:
+            marker = Path(queue).parent / "revoked" / digest
+            if marker.parent.is_symlink():
+                raise ResearchError("license_denied", "Invalid revocation directory")
+            try:
+                marker.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                raise ResearchError("license_denied", "Local replay permission revoked")
         if isinstance(snapshot, bytes):
             return snapshot
         if snapshot is not None:
@@ -162,11 +173,18 @@ def _manifest(plan, replay, request, result):
 def run_strategy_backtest_job(
     request, *, snapshot=None, queue=None, signal_observer=None
 ):
+    now = time_ns()
     plan = _checked_plan(request)
     start, end = _request_interval(request)
+    # A recovered job must never gain observations by adopting the retry clock.
+    frozen_ns = request.get("frozen_ns", now if queue is None else None)
+    if type(frozen_ns) is not int or not 0 < frozen_ns <= now:
+        raise ResearchError(
+            "strategy_snapshot_invalid", "Missing or invalid replay freeze time"
+        )
     digest = request.get("snapshot_sha256")
     raw = _pinned_bytes(digest, snapshot, queue)
-    replay = load_strategy_replay(raw, digest, plan, start, end)
+    replay = load_strategy_replay(raw, digest, plan, start, end, frozen_ns=frozen_ns)
     from .strategy_backtest import run_config_strategy_backtest
 
     result = run_config_strategy_backtest(

@@ -27,7 +27,7 @@ curl 'http://127.0.0.1:8081/api/v1/backtests?limit=20'
 
 API 首先读取已提交的幂等键。已有作业的请求、绑定版本和 ID 保持不变，重试可直接核对，无须取得 SQLite 写锁或再次固定回放文件。若没有找到记录，API 在取得写锁后再次查询同一个键，避免并发提交重复入队。容量检查、版本绑定、回放快照与新作业在同一事务内提交。数据库被独占时，读操作仍可能等待。
 
-查询可加 `visibility=legacy`，仅分页读取公开的 `DemoStrategy` 和 `SmaCrossover` 作业。API 首次打开队列或 worker 启动时，现有建表脚本自动从旧记录的 `request.strategy` 建立 `jobs_legacy_id` 部分索引。后续查询在索引上按 ID 范围读取至多 `limit + 1` 条。升级保留作业表和请求格式，旧版 API 与 worker 可继续读写同一队列。[查询参数](api.md#回测列表分页)
+查询可加 `visibility=legacy`，仅分页读取公开的 `DemoStrategy` 和 `SmaCrossover` 作业。API 首次打开队列或 worker 启动时，现有建表脚本自动从旧记录的 `request.strategy` 建立 `jobs_legacy_id` 部分索引。后续查询在索引上按 ID 范围读取至多 `limit + 1` 条。升级保留作业表和公开请求格式。单标的和配置策略作业均新增内部绑定字段，旧版 API 与 worker 不可与新版混跑。[查询参数](api.md#回测列表分页)
 
 ## 配置策略作业
 
@@ -92,7 +92,15 @@ API 首先读取已提交的幂等键。已有作业的请求、绑定版本和 
 
 ### 快照固定与恢复
 
-入队事务按 SHA-256 固定快照原始字节，并按哈希复用同一份数据。`jobs.sqlite3` 中新增的 `strategy_backtest_versions` 保存版本绑定和编译输入元数据，`strategy_backtest_snapshots` 保存经过固定的快照字节。worker 只从队列关联读取快照，校验哈希后运行；同一作业的恢复尝试使用首次入队的数据。运维备份队列时须包含这些表。修改发布文件后，新提交按当前文件固定快照。
+`SmaCrossover` 的内部队列记录另存 `catalog_binding`，包含请求首尾、预热会话数、冻结时刻、公开可见性与完整本地发布清单。客户端不能提交这个字段。幂等请求只返回原 ID，不重新固定数据。执行恢复时，每次尝试都从已固定的授权快照读取，核对输入清单和分区字节。缺绑定的旧任务以 `invalid_source` 结束，已保存结果继续按原血缘展示。准备与回退见[单标的历史回测](historical-backtest.md#准备数据)。
+
+旧请求即使包含现已禁止交易的参考指数，也能用原幂等键和相同请求取回原 ID。重复使用同一键并改变请求返回 409。用新键将参考指数作为股票提交返回 422。
+
+配置作业对 `bars_ref` 与 `universe_ref` 要求不可变引用。在 `finance-state/backtests/revoked/<snapshot_sha256>` 创建撤权标志后，该摘要对应的配置快照在入队和执行前均被拒绝，错误为 `license_denied`。撤权后同时取消已开跑的相关作业，备份和恢复须保留标志。回测引擎子进程仅继承运行路径、区域设置、数据根和指标程序等必要配置，不继承券商、行情或模型密钥。
+
+入队事务按 SHA-256 固定快照原始字节，并将本次冻结时刻 `frozen_ns`（UTC 纳秒）写入该作业的内部请求。客户端不能指定冻结时刻。多个作业可以复用同一份快照，各自保留首次入队时刻。恢复时 worker 校验原始字节和冻结时刻，禁止从数据末行推算或用重试时间替代。缺失、无效或晚于当前时刻的冻结记录使任务以 `strategy_snapshot_invalid` 结束。旧任务仍可查询，按原幂等键重试不会增补缺失的冻结时刻。直接调用在开始时固定输入。
+
+`jobs.sqlite3` 中的 `strategy_backtest_versions` 保存版本绑定和编译输入元数据，`strategy_backtest_snapshots` 保存经过固定的快照字节。worker 只从队列关联读取快照。运维备份队列时须包含这些表。修改发布文件后，新提交按当前文件固定快照。内部清单保存整数纳秒，HTTP 结果中的 `run_manifest.data.input_manifest.frozen_ns` 按[回放时钟契约](api.md#配置策略提交与结果)传输十进制字符串。
 
 成功结果 `run_manifest` 记录规范化方案和组件、Nautilus 版本和源码提交、请求区间、预热、复权口径、日历与时区、费用及滑点、可用性规则、回放字节与每标的数据分区及成分哈希。`run_manifest.account` 记录账户类型和所用保证金参数，`run_manifest.liquidity_model` 记录成交量口径。`strategy_report.pnl_as_of` 标明用于 PnL 的最后完整估值日期，`strategy_report.margin_carry` 分项记录融资利息和借券成本。查询摘要可用 `gaps` 排查缺口，可用 manifest 核对口径、版本与数据。隔离复验见 [运行手册](../RUNBOOK.md#隔离验收配置策略作业)。
 

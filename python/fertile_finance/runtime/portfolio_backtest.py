@@ -36,8 +36,10 @@ with localcontext(RESEARCH_CONTEXT):
         TargetWeights,
         UniverseSnapshot,
         prepare_portfolio,
+        native_session,
     )
     from ..data_layer.research_catalog import ResearchError
+    from ..data_layer.replay_session import FrozenSeries, RatePoint, ReplaySession
     from ..domain.backtest_account import (
         MarginCarryAudit,
         MarginParameters,
@@ -207,6 +209,7 @@ class PortfolioResult:
     volume_audit: tuple[VolumeAudit, ...]
     liquidity_model: str
     impact_model: str
+    input_manifest: dict
 
     @property
     def longest_sample(self) -> dict:
@@ -881,6 +884,22 @@ def _performance(equity, closes, fills, rf, *, carried_valuation_dates):
     return windows, risk_free
 
 
+def rate_binding(rf: RiskFreeSeries) -> FrozenSeries:
+    return FrozenSeries(
+        "risk_free",
+        "RF",
+        "rate",
+        rf.source,
+        1,
+        tuple(
+            RatePoint(row.observation_date, row.available_ts, None, row.rate)
+            for row in rf.rates
+        ),
+        price_basis=rf.basis,
+        corporate_actions="none",
+    )
+
+
 def run_portfolio_backtest(
     *,
     assets: Sequence[PortfolioAsset],
@@ -922,10 +941,12 @@ def _run_portfolio_backtest(
     target_fn: TargetFunction | None = None,
     research_details=False,
     fixture_zero_volume=False,
+    session: ReplaySession | None = None,
 ):
     # The engine invokes Python callbacks synchronously and also converts native
     # fixed-point objects through Decimal on this thread.
     with localcontext(RESEARCH_CONTEXT):
+        assets = tuple(assets)
         inputs = prepare_portfolio(
             assets,
             start=start,
@@ -939,6 +960,12 @@ def _run_portfolio_backtest(
             fixture_zero_volume=fixture_zero_volume,
             signed_weights=config.account_type == "margin",
         )
+        if session is None:
+            # Native injections enter the same immutable ledger after the
+            # instrument, tick, lot and exact close-time checks above.
+            session = native_session(
+                inputs, assets, start, end, rate_binding(rf) if rf is not None else None
+            )
         strategy, positions, orders, total_positions = _simulate(
             inputs, config, research_details=research_details
         )
@@ -985,5 +1012,6 @@ def _run_portfolio_backtest(
             if fixture_zero_volume
             else "unlimited",
             "none",
+            session.manifest,
         )
         return result, strategy.weights, logical_fills, strategy.cash

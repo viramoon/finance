@@ -135,7 +135,17 @@ pub enum JobRequestView {
 #[serde(untagged)]
 enum QueuedRequest {
     Legacy(JobRequest),
+    Catalog(QueuedCatalog),
     Bundle(QueuedBundle),
+}
+
+// Only internal queue records can carry a catalog binding. Do not accept
+// client-provided permissions or expose private provenance in JobRequestView.
+#[derive(Serialize, Deserialize)]
+struct QueuedCatalog {
+    #[serde(flatten)]
+    request: JobRequest,
+    catalog_binding: serde_json::Value,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -283,7 +293,15 @@ fn retry_job(
 ) -> Result<i64, ApiError> {
     match request {
         SubmitRequest::Legacy(req) => {
-            if serde_json::to_string(&req).map_err(storage_error)? != stored {
+            let previous =
+                match serde_json::from_str::<QueuedRequest>(&stored).map_err(storage_error)? {
+                    QueuedRequest::Legacy(job) => job,
+                    QueuedRequest::Catalog(job) => job.request,
+                    QueuedRequest::Bundle(_) => return Err(key_conflict()),
+                };
+            if serde_json::to_string(&req).map_err(storage_error)?
+                != serde_json::to_string(&previous).map_err(storage_error)?
+            {
                 return Err(key_conflict());
             }
         }
@@ -345,22 +363,29 @@ pub async fn submit(
         }
         let request = match request {
             SubmitRequest::Legacy(req) => {
-                let request = serde_json::to_string(&req).map_err(storage_error)?;
-                if req.strategy == "SmaCrossover" {
-                    let dataset = research::dataset(&research_root, &req.instrument)?;
-                    if !dataset.is_some_and(|d| {
-                        req.start.date_naive() <= d.last_session
-                            && req.end.date_naive() >= d.first_session
-                    }) {
-                        return Err(error(
-                            StatusCode::UNPROCESSABLE_ENTITY,
-                            "no_data",
-                            "No configured dataset overlaps the requested dates",
-                        ));
-                    }
+                // Older jobs may have used a reference index as an equity.
+                // Apply today's admission rules only after both retry lookups.
+                let daily = req.strategy == "SmaCrossover";
+                if daily && !research::tradable_instrument(&req.instrument) {
+                    return Err(invalid("Choose a catalog XNYS stock or ETF"));
                 }
                 check_capacity(&tx)?;
-                request
+                if daily {
+                    let catalog_binding = research::pin(
+                        &research_root,
+                        &req.instrument,
+                        req.start.date_naive(),
+                        req.end.date_naive(),
+                        req.params.slow_period.expect("validated daily parameters"),
+                    )?;
+                    serde_json::to_string(&QueuedCatalog {
+                        request: req,
+                        catalog_binding,
+                    })
+                    .map_err(storage_error)?
+                } else {
+                    serde_json::to_string(&req).map_err(storage_error)?
+                }
             }
             SubmitRequest::Bundle(req) => {
                 let queued = bundle_jobs::admit(&tx, &data_root, req, check_capacity)?;
@@ -428,6 +453,7 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
     let created_at: String = r.get(4)?;
     let request = match parse::<QueuedRequest>(&r.get::<_, String>(2)?, 2)? {
         QueuedRequest::Legacy(request) => JobRequestView::Legacy(request),
+        QueuedRequest::Catalog(daily) => JobRequestView::Legacy(daily.request),
         QueuedRequest::Bundle(bundle) => {
             JobRequestView::Bundle(bundle.view().map_err(|e| text_error(2, e))?)
         }
@@ -445,6 +471,17 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
         summary.review_schema = (r.get::<_, Option<String>>(7)?.as_deref()
             == Some(REVIEW_SCHEMA_VERSION))
         .then_some(ReviewSchema::V1);
+        // Keep the stored input manifest intact. API clocks are decimal text
+        // because a JSON number cannot round-trip UTC nanoseconds in browsers.
+        if let Some(clock) = summary
+            .run_manifest
+            .as_mut()
+            .and_then(|manifest| manifest.get_mut("data"))
+            .and_then(|data| data.pointer_mut("/input_manifest/frozen_ns"))
+            && let Some(ns) = clock.as_i64()
+        {
+            *clock = serde_json::Value::String(ns.to_string());
+        }
     }
     Ok(Job {
         id: r.get(0)?,

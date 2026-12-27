@@ -19,11 +19,11 @@ finance-backtest-worker 使用已锁定源码环境，通过独立 Python 子进
 
 仓库 [数据防护](../docs/data-guard.md) 禁止路径中出现独立的 `data` 目录段。数据层实现放在 `data_layer/`，矩阵仍使用 `data`。
 
-价格 catalog 在 `data_layer.research_catalog`。原有入口仍导出同一个 `core.research_errors.ResearchError`。指标通信层可在没有数据依赖时独立启动，仅在求值需要交易日历时载入相应模块。因子审批与证据核验在 `domain.factor_approvals`，直接引用同层的评价报告类型。Ken French 和 FRED 档案从 `data_layer.historical_factors` 读取，因子的点时规则在 `domain.research_factors`。只包含输入字段的组合记录在 `core.portfolio_contracts`，依赖历史 catalog 的转换和校验留在 `data_layer.portfolio_inputs`。
+价格 catalog 在 `data_layer.research_catalog`。原有入口仍导出同一个 `core.research_errors.ResearchError`。指标通信层可在没有数据依赖时独立启动，仅在求值需要交易日历时载入相应模块。因子审批与证据核验在 `domain.factor_approvals`，直接引用同层的评价报告类型。Ken French 和 FRED 档案从 `data_layer.historical_factors` 读取，因子的点时规则在 `domain.research_factors`。只包含输入字段的组合记录在 `core.portfolio_contracts`，依赖只读回放会话的转换和校验留在 `data_layer.portfolio_inputs`。
 
-原顶层路径继续导入同一实现并可用于原有 `python -m` 入口。Rust 采集器直接执行的 `collector_store.py` 也保持兼容。新实现从规范分层路径导入。历史研究登记继续核对已登记的成果文件和其原始提交信息。若以后重新记录当前版本的源码摘要，应使用实现文件路径，例如 `domain/research_windows.py` 和 `core/research_decimal.py`。旧脚本的固定路径在当前版本对应兼容模块。
+保留的顶层路径继续导入同一实现并可用于原有 `python -m` 入口。Rust 采集器直接执行的 `collector_store.py` 也保持兼容。新实现从规范分层路径导入。历史研究登记继续核对已登记的成果文件和其原始提交信息。若以后重新记录当前版本的源码摘要，应使用实现文件路径，例如 `domain/research_windows.py` 和 `core/research_decimal.py`。旧脚本的固定路径在当前版本对应兼容模块。
 
-运行 `python scripts/check_python_layers.py` 输出 L2a 矩阵，并检查静态导入、函数内导入和 `TYPE_CHECKING` 导入。矩阵按行引用列计数，每对实现模块计一次。对角线括号内是同层引用数，兼容入口不计入。测试套件也运行此守卫。
+运行 `python scripts/check_python_layers.py` 输出 L2a 矩阵，并检查静态导入、函数内导入和 `TYPE_CHECKING` 导入。矩阵按行引用列计数，每对实现模块计一次。对角线括号内是同层引用数，兼容入口不计入。测试套件也运行此守卫。下表是初次分层时的快照，当前数据以脚本输出为准。
 
 | 行依赖列 | core（7） | data（17） | domain（16） | runtime（18） |
 | --- | ---: | ---: | ---: | ---: |
@@ -32,7 +32,7 @@ finance-backtest-worker 使用已锁定源码环境，通过独立 Python 子进
 | domain | 13 | 11 | ■（14） | 0 |
 | runtime | 15 | 11 | 30 | ■（23） |
 
-审查指出的 12 个反向模块对都改为同层或向下引用。当前 58 个实现模块共有 165 个模块对和 166 个导入位置，跨层反向边、模块级环和层级环均为 0。
+审查指出的 12 个反向模块对都改为同层或向下引用。当时 58 个实现模块共有 165 个模块对和 166 个导入位置，跨层反向边、模块级环和层级环均为 0。
 
 ## 研究环境
 
@@ -90,13 +90,11 @@ python3 -m venv "$static_tools"
 
 | 模块 | 用途 |
 | --- | --- |
-| `fertile_finance.download_yahoo_daily` | 将公开 Yahoo chart 日线下载到指定文件，有限退避并报告实际 URL |
 | `fertile_finance.isolated_historical_job` | 在独立数据根、研究根和环回端口上通过官方 HTTP API 执行一次作业 |
-| `fertile_finance.migrate_spy` | 核对旧 SPY 固定 21:00 UTC 时点并用本地 Yahoo 存档重导，支持 `--dry-run` |
-| `fertile_finance.convert_research_csv` | 从 Yahoo 文件或历史数据根生成官方导入 CSV，输出价格口径、规范计数、拆股血缘和 SHA-256 |
-| `fertile_finance.research_catalog` | 将经审核的原始无拆股或 Yahoo 拆股归一化 OHLCV 快照发布到指定研究根 |
+| `fertile_finance.convert_research_csv` | 从经审核的本地 CSV 生成整分报价文件，报告规范化计数与输入输出 SHA-256 |
+| `fertile_finance.research_catalog` | 将经审核的未复权且无拆股的 OHLCV 快照发布到指定研究根 |
 
-完整操作见 [运行手册](../RUNBOOK.md#隔离验收官方历史作业)、[SPY 迁移](../catalog/README.md#既有-spy-固定-2100-utc-数据) 和 [CSV 导出与审核导入](../docs/historical-backtest.md#准备数据)。
+完整操作见 [运行手册](../RUNBOOK.md#隔离验收官方历史作业) 和 [CSV 导出与审核导入](../docs/historical-backtest.md#准备数据)。
 
 ### Unix epoch 边界
 
@@ -122,7 +120,7 @@ python3 -m venv "$static_tools"
 - `rf` 按收益结束的会话日提供已转换为日简单收益率的 `Decimal`，例如 `0.0001` 表示 1 bp。缺任何所需日的 RF 时 Sharpe 为 `null`。默认 `rf_source="rf=0"`，提供序列时默认标记为 `provided`，也可用 `rf_source` 指明公开来源。
 - `turnover` 按收益结束的会话日提供日换手比率，显式用 `Decimal(0)` 表示零换手。窗口汇总用各日比率的总和并以百分比表示，首条净值作为基线，其当日换手不计入。未提供序列或缺任一所需会话时换手为 `null`。
 
-例如结束于 2026-11-20 的 SPY 类样本从 1993-01-29 起约 33.81 年，只能在达到覆盖要求时报告 10 年及 5 年绩效，50 年显示不足，实际样本绩效使用独立的 `longest_sample` 行。即使长历史指数 ^GSPC 的原始数据始于 1927 年，98.89 年也不能称为已回测覆盖。50 年窗口的请求起点为 1976-11-20，只有可用部分符合上述规则才可报告。官方作业范围仍是经审核的 XNYS 股票／ETF，拒绝指数代理。
+例如结束于 2026-11-20 的 SPY 类样本从 1993-01-29 起约 33.81 年，只能在达到覆盖要求时报告 10 年及 5 年绩效，50 年显示不足，实际样本绩效使用独立的 `longest_sample` 行。即使某参考指数的原始数据始于 1927 年，98.89 年也不能称为已回测覆盖。50 年窗口的请求起点为 1976-11-20，只有可用部分符合上述规则才可报告。官方作业范围仍是经审核的 XNYS 股票／ETF，拒绝指数代理。
 
 现有 `fertile_finance.backtest_research.coverage_windows(equity, end)` 入口继续返回三个固定窗口，使用同一套计算。SmaCrossover 成功摘要和新的研究调用使用四行入口。
 
@@ -134,19 +132,7 @@ python3 -m venv "$static_tools"
 
 ## 历史数据接口
 
-加载器以本地文件为输入，返回精确的 `Decimal` 数值和 `date` 日期。加载器使用同一个 [`filter_pre_epoch`](#unix-epoch-边界) 检查观察或事件日期。`pre_epoch` 默认为 `"reject"`。选用 `"drop"` 时，`dropped_pre_epoch` 的 `count`、`first` 和 `last` 分别记录丢弃条数、最早和最晚日期。Yahoo 的条数同时包含行情记录和公司行为。获取经许可的源文件见 [运行手册](../RUNBOOK.md#手工保存公开历史数据)。
-
-### Yahoo 日线
-
-```python
-# fertile_finance.yahoo_daily
-yahoo_chart_url(symbol: str, start: date, end: date) -> str
-load_yahoo_daily(path: str | Path, *, adjustment_as_of: date, pre_epoch="reject") -> YahooDaily
-```
-
-`yahoo_chart_url` 接收 Yahoo 标的代码和含首尾的纽约当地日期，生成 `period1` 含起点、`period2` 不含终点的 `interval=1d` 请求，同时请求分红、拆股和调整收盘价。公开归档下载命令和重试策略见 [手工保存公开历史数据](../RUNBOOK.md#手工保存公开历史数据)。`adjustment_as_of` 是存档的观测截止日期，应覆盖文件内的行情及事件日期。
-
-`YahooDaily` 提供 `symbol`、`series_id`、`asset_type`、`currency`、`listing_venue`、`adjustment_as_of`、`bars`、`dividends`、`splits` 和 `dropped_pre_epoch`。行情记录包含 `session`、源 `open/high/low/close/volume`、源 `adjusted_close`、`adjustment_factor` 和 `adjustment_as_of`。`DailyBar.is_missing_quote` 标记 OHLCV 全空的行，`YahooDaily.missing_quote_rows` 统计解析后这类行的数量，包含待写入时跳过的非会话日全空行。分红提供 `session`、`source_timestamp` 和源币种 `amount`。拆股提供 `session`、`source_timestamp`、`numerator` 和 `denominator`。两类事件都提供可空的源事件键 `source_id`，时间以 Unix 秒返回。读取 catalog 后，行情还提供会话收盘时间戳。`DailyBar.adjusted()` 返回标明历史复权口径的派生记录，源调整收盘价缺失时返回 `None`，源 OHLCV 仍可读取。缺值规则、复权口径与时点限制见 [目录约定](../catalog/README.md#存储-schema-与价格口径)。
+加载器以本地文件为输入，返回精确的 `Decimal` 数值和 `date` 日期。加载器使用同一个 [`filter_pre_epoch`](#unix-epoch-边界) 检查观察或事件日期。`pre_epoch` 默认为 `"reject"`。选用 `"drop"` 时，`dropped_pre_epoch` 的 `count`、`first` 和 `last` 分别记录丢弃条数、最早和最晚日期。
 
 ### Ken French 和 FRED
 
@@ -171,38 +157,37 @@ load_fred(path: str | Path, *, series_id: str, pre_epoch="reject", as_of: date |
 ```python
 # fertile_finance.historical_catalog.HistoricalCatalog
 HistoricalCatalog(data_root: Path | None = None)
-write_yahoo(batch: YahooDaily, *, mode="append", start=None, end=None) -> WriteReport
 write_french(batch: FrenchDaily, *, mode="append", start=None, end=None) -> WriteReport
 write_fred(batch: FredDaily, *, mode="append", start=None, end=None) -> WriteReport
-read_yahoo(series_id: str, *, start=None, end=None) -> YahooHistory
 read_french(*, start=None, end=None) -> FrenchDaily
 read_fred(series_id: str, *, start=None, end=None) -> FredDaily
 ```
 
-`start`、`end` 为可选的 `date` 闭区间端点。`WriteReport` 提供 `series_id`、实际写入主记录的 `first` 与 `last`、`observations`、`dividends`、`splits`、`dropped_pre_epoch`。Yahoo 写入报告另用 `missing_quote_rows` 统计写入的 OHLCV 全空记录，用 `skipped_missing_non_sessions` 统计跳过的非会话日全空记录。`YahooHistory` 提供 `symbol`、`series_id`、`asset_type`、`currency`、`bars`、`dividends`、`splits` 和 `is_reference`。行情读取后有 `ts_event` 和 `ts_init` 两个 UTC 纳秒时间戳。读取 French catalog 返回完整因子行，其中 `rf` 与文件加载器单位相同。French 和 FRED 读取结果的 `dropped_pre_epoch` 为零，导入时的丢弃信息以写入报告为准。读取的日期是观察或交易标签，判断何时可用时应核对源发布元数据。存储、并发以及覆盖合同见 [目录约定](../catalog/README.md#公开历史数据)。
+`start`、`end` 为可选的 `date` 闭区间端点。`WriteReport` 提供 `series_id`、实际写入主记录的 `first` 与 `last`、`observations`、`dropped_pre_epoch`。读取 French catalog 返回完整因子行，其中 `rf` 与文件加载器单位相同。French 和 FRED 读取结果的 `dropped_pre_epoch` 为零，导入时的丢弃信息以写入报告为准。读取的日期是观察或交易标签，判断何时可用时应核对源发布元数据。存储、并发以及覆盖合同见 [目录约定](../catalog/README.md#公开历史数据)。
 
 ## 多标的研究
 
 `fertile_finance.portfolio_backtest.run_portfolio_backtest` 在一个 Nautilus 引擎中运行 XNYS 权益组合，支持目标权重、横截面排序、逐会话净值和成交审计。`result.windows` 使用上方统一的四行合同，最长样本覆盖检查使用请求截止日。该 Python 入口把 Nautilus 已有的多标的能力封装成可复用的研究工具。输入契约、执行时点、估值缺口和无风险利率口径见 [多标的组合回测](../docs/portfolio-backtest.md)。HTTP 作业继续运行已注册的策略，`SmaCrossover` 的数据与执行合同见 [历史回测](../docs/historical-backtest.md)。
 
-经审核的 Yahoo 日线可以通过 `PortfolioAsset.from_yahoo` 供组合研究使用。`RiskFreeSeries.from_french` 接收日频 RF 与独立提供的准确发布时间。FRED 序列的单位及版本处理见 [历史数据与组合输入](../docs/portfolio-backtest.md#历史数据与组合输入)。
+`RiskFreeSeries.from_french` 接收日频 RF 与独立提供的准确发布时间。FRED 序列的单位及版本处理见 [历史数据与组合输入](../docs/portfolio-backtest.md#历史数据与组合输入)。
 
-## Catalog 回测入口
+## 只读回放入口
 
 ```text
 fertile_finance.run_backtest(strategy, instruments, start, end, *, benchmark=None, costs=None,
-             rf="kenfrench", fill_timing="next_open", catalog=None, universe=...,
-             raw_split_free_reviewed=False, rf_available_ts=None, fixture_zero_volume=False,
+             rf="bound", fill_timing="next_open", session=..., universe=...,
+             raw_split_free_reviewed=False, fixture_zero_volume=False,
              account_type="cash", margin=None, enforce_volume=False)
 ```
 
-- `instruments` 是一个或多个不同的 Yahoo catalog 标的 ID。可成交标的为 XNYS 美元股票或 ETF。`start`、`end` 是含边界的 `date` 或 ISO 日期字符串，至少覆盖两个 XNYS 会话。默认 `catalog=None` 按 `FERTILE_DATA_ROOT` 打开 `HistoricalCatalog`。调用方先核实供应商 OHLCV 的原始、未复权及无拆股归一化口径，再设置 `raw_split_free_reviewed=True`。
+- `session` 来自 `fertile_finance.data_layer.replay_session`。调用前按资产、基准及利率角色绑定已审核的内部序列，清单中的代码、角色和日期必须与本次请求一致。可成交标的仅支持 XNYS 美元股票或 ETF。`start`、`end` 是含边界的 `date` 或 ISO 日期字符串，至少覆盖两个 XNYS 会话。调用方须核实 OHLCV 的原始未复权、无拆股归一化口径，再设置 `raw_split_free_reviewed=True`。
 - `universe` 是调用方提供的 `UniverseSnapshot` 序列。首个会话开盘前须已有成员表，后续按实际可得时点更新成员。`strategy` 接收 `TargetWeights` 序列，或接收 `SignalContext` 并返回 `{标的 ID: Decimal 权重}` 的函数。每次回调只有当期会话的 `date`、收盘 `signal_ts`、`members`、可用原始收盘价 `closes` 和 `equity`。函数可自行保留先前回调的状态。现金账户目标权重非负且总和至多为 1。保证金账户的目标权重可为负。
 - `fill_timing` 默认 `next_open`，可选 `next_close`。收盘信号仅在下一 XNYS 会话执行，默认把零量或缺少执行价的意图记录在 `gaps`。初始现金为 `100000.00` USD。佣金为零，正成交量行情按指定开盘或收盘价成交。`costs` 是既有执行成本参数，接受 `None`、整数 `0` 或 `Decimal(0)`。融资和借券费率通过 `margin` 单独设置。
 - `account_type="margin"` 需要显式提供 `margin` 的全部参数。使用 `enforce_volume=True` 时须选择 `fill_timing="next_close"`，按实际日线成交量约束当次成交。[账户、成交与数据缺口](../docs/portfolio-backtest.md)
-- `fixture_zero_volume=True` 仅用于隔离的合成研究 fixture。调用方可用合成价格和零成交量构造具备 XNYS 权益规格的指数风格日线，将其写入临时 catalog，使零量 OHLC 参与信号、估值和执行。执行时给原生 L1 引擎提供一股的报价，市价单的余量由引擎按对买卖方向不利的一跳价格即时成交。系统在下单前核对各档金额与可用现金，并逐笔核对方向、时间、数量、价格和佣金。真实参考指数仍仅用于基准，常规组合及官方单标的作业继续执行原有零量和成交规则。 [公开回测回归](../tests/test_run_backtest.py)
-- `rf="kenfrench"` 从 catalog 读取 French 日 RF，并要求 `rf_available_ts` 为按观测日期索引、已核实的 UTC 纳秒发布时间。较早的观测可通过在该映射中提供较早日期来纳入读取范围，读取到的每条非空 RF 都需要时间证据。组合引擎按每段收益的起始收盘对齐已知利率，缺少当时可得 RF 的窗口 Sharpe 为 `None`。也可传入已构造的 `RiskFreeSeries`，或用 `rf=None` 显式选择 `rf=0`。
-- `benchmark` 可传入独立的 Yahoo catalog ID，包括只用于比较的美元参考指数。基准按源收盘价序列计算价格收益，窗口内换手为零。基准报告使用其自身有效观测和相同的区间截止日与 RF 对齐规则。缺失的基准观测保留为缺口。
+- `fixture_zero_volume=True` 仅用于隔离的合成研究 fixture。调用方可用合成价格和零成交量构造具备 XNYS 权益规格的日线，绑定为合成快照，使零量 OHLC 参与信号、估值和执行。执行时给原生 L1 引擎提供一股的报价，市价单的余量由引擎按对买卖方向不利的一跳价格即时成交。系统在下单前核对各档金额与可用现金，并逐笔核对方向、时间、数量、价格和佣金。真实参考指数仍仅用于基准，常规组合及官方单标的作业继续执行原有零量和成交规则。 [公开回测回归](../tests/test_run_backtest.py)
+- `rf="bound"` 要求会话绑定一个 `risk_free` 角色，包含来源、版本、单位和每个观测版本的可见时间。组合引擎按每段收益的起始收盘对齐已知利率，缺少当时可得 RF 的窗口 Sharpe 为 `None`。也可在 `public` 模式传入 `RiskFreeSeries` 以冻结内存利率，或用 `rf=None` 显式选择 `rf=0`。后两种调用要求原会话中没有绑定利率。
+- `benchmark` 为独立绑定的标的 ID，可用美元参考指数。基准按时点可见的收盘价序列计算价格收益，窗口内换手为零。基准报告使用其自身有效观测和相同的截止日与 RF 对齐规则。缺失的基准观测保留为缺口。
+- `metadata.input_manifest` 记录本次冻结的版本、分区与内容摘要、可见性模式、许可和来源。重跑时把它传到 `ReplaySession(..., expected=manifest)`。历史版本不可用时停止，恢复副本和补录由独立任务处理。
 
 `BacktestResult.metadata` 记录标的、请求区间、成交时点、初始现金、成本、账户与流动性口径、RF 来源及频率、基准 ID 和零量 fixture 开关。`nav` 按会话返回组合净值，`weights` 返回当日已持有头寸的收盘权重，现金为剩余权重。`targets` 提供解析后的目标权重审计，`positions` 和 `cash` 分别为核对后的期末持仓和现金，`total_orders` 为实际订单数。`margin_carry` 和 `volume_audit` 分别记录保证金持有成本和成交量削减。
 
@@ -212,38 +197,33 @@ fertile_finance.run_backtest(strategy, instruments, start, end, *, benchmark=Non
 
 ### 离线最小示例
 
-从仓库根目录设置 `PYTHONPATH=python`，使用源码构建的 Python 运行以下合成 fixture。输入写入一个临时 catalog。
+从仓库根目录设置 `PYTHONPATH=python`，使用源码构建的 Python 运行以下合成 fixture。示例假定合成数据在会话收盘时即可见且已收录。实际数据须使用有据可查的可见和首次收录时间。
 
 ```python
 from datetime import date
 from decimal import Decimal
-from tempfile import TemporaryDirectory
 
 from fertile_finance import run_backtest
-from fertile_finance.historical_catalog import HistoricalCatalog
-from fertile_finance.historical_types import DailyBar, EpochDiscard
+from fertile_finance.data_layer.replay_session import DailyQuote, FrozenSeries, ReplaySession
 from fertile_finance.portfolio_backtest import UniverseSnapshot
 from fertile_finance.research_catalog import nyse, sessions
-from fertile_finance.yahoo_daily import YahooDaily
 
 start, end = date(2024, 11, 27), date(2024, 12, 2)
 symbol = "FIXTURE.XNYS"
 rows = tuple(
-    DailyBar(day, price, price, price, price, Decimal(1000), None, None, end)
-    for day, price in zip(sessions(start, end), map(Decimal, ("100", "101", "104")), strict=True)
+    DailyQuote(day, t, t, t, p, p, p, p, Decimal(1000))
+    for (day, t), p in zip(sessions(start, end).items(), map(Decimal, ("100", "101", "104")), strict=True)
 )
+series = FrozenSeries("asset", symbol, "stock", "synthetic.one", 1, rows)
+session = ReplaySession([series], start, end, visibility="recorded")
 opening = int(nyse().schedule.at[start.isoformat(), "open"].value)
 universe = (UniverseSnapshot(start, opening, (symbol,)),)
-
-with TemporaryDirectory() as directory:
-    catalog = HistoricalCatalog(directory)
-    catalog.write_yahoo(YahooDaily("FIXTURE", "stock", "USD", "XNYS", end, rows, (), (), EpochDiscard()))
-    result = run_backtest(
-        lambda context: {symbol: Decimal("0.50")}, [symbol], start, end,
-        catalog=catalog, universe=universe, raw_split_free_reviewed=True, rf=None,
-    )
-    print(result.metadata.fill_timing, result.nav)
-    print([(row["window"], row["coverage"]) for row in result.windows])
+result = run_backtest(
+    lambda context: {symbol: Decimal("0.50")}, [symbol], start, end,
+    session=session, universe=universe, raw_split_free_reviewed=True, rf=None,
+)
+print(result.metadata.fill_timing, result.nav)
+print([(row["window"], row["coverage"]) for row in result.windows])
 ```
 
 ## Ken French 日因子相关

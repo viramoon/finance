@@ -281,6 +281,13 @@ async fn configured_recipes_survive_retry_and_execute_in_the_real_worker() {
         .query_row("SELECT count(*) FROM jobs", [], |row| row.get(0))
         .unwrap();
     assert_eq!(count, 3);
+    let frozen_ns: i64 = db
+        .query_row(
+            "SELECT json_extract(request, '$.frozen_ns') FROM jobs WHERE id=?1",
+            [entry["id"].as_i64().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
     db.execute(
         "UPDATE jobs SET status='running', attempt=1 WHERE id=?1",
         [entry["id"].as_i64().unwrap()],
@@ -301,6 +308,10 @@ async fn configured_recipes_survive_retry_and_execute_in_the_real_worker() {
     let targets = await_job(&app, &targets, &mut worker, &log).await;
     let conflict = await_job(&app, &conflict, &mut worker, &log).await;
     assert_eq!(entry["attempt"], 2);
+    assert_eq!(
+        entry["summary"]["run_manifest"]["data"]["input_manifest"]["frozen_ns"],
+        frozen_ns.to_string()
+    );
     assert_eq!(targets["attempt"], 1);
     assert_eq!(conflict["attempt"], 1);
     for completed in [&entry, &targets, &conflict] {

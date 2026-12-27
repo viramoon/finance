@@ -127,6 +127,10 @@ pub(super) struct QueuedBundle {
     pub end: DateTime<Utc>,
     pub plan: Value,
     pub snapshot_sha256: String,
+    // The worker validates the stored clock before execution. A legacy or
+    // malformed clock must not hide that job or the rest of the history.
+    #[serde(default)]
+    frozen_ns: Value,
 }
 
 impl QueuedBundle {
@@ -414,7 +418,9 @@ fn pin_replay(tx: &Connection, root: &Path, inputs: &str) -> Result<String, ApiE
         })?;
     let header = serde_json::from_slice::<ReplayHeader>(&bytes)
         .map_err(|_| input_error("invalid replay header"))?;
-    if header.schema != "fertile.finance/strategy-replay/v1"
+    if !crate::research::immutable_lineage(&header.bars_ref)
+        || !crate::research::immutable_lineage(&header.universe_ref)
+        || header.schema != "fertile.finance/strategy-replay/v1"
         || header.bars_ref != inputs.bars.id
         || header.universe_ref != inputs.universe.id
         || header.calendar != inputs.bars.calendar
@@ -429,6 +435,17 @@ fn pin_replay(tx: &Connection, root: &Path, inputs: &str) -> Result<String, ApiE
         ));
     }
     let digest = format!("{:x}", Sha256::digest(&bytes));
+    let revoked = Path::new("finance-state/backtests/revoked").join(&digest);
+    if read_store::open_file(root, &revoked)
+        .map_err(input_error)?
+        .is_some()
+    {
+        return Err(error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "license_denied",
+            "Local replay permission revoked",
+        ));
+    }
     tx.execute(
         "INSERT INTO strategy_backtest_snapshots(snapshot_sha256,content) VALUES (?1,?2)
          ON CONFLICT(snapshot_sha256) DO NOTHING",
@@ -494,12 +511,17 @@ pub(super) fn admit(
     check_capacity(tx)?;
     prepared.bind(tx)?;
     let snapshot_sha256 = pin_replay(tx, root, &prepared.inputs)?;
+    let frozen_ns = Utc::now()
+        .timestamp_nanos_opt()
+        .filter(|&ns| ns > 0)
+        .ok_or_else(|| storage_error("invalid replay clock"))?;
     Ok(QueuedBundle {
         strategy: submission.strategy,
         start: submission.start,
         end: submission.end,
         plan: prepared.plan,
         snapshot_sha256,
+        frozen_ns: frozen_ns.into(),
     })
 }
 

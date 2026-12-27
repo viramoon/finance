@@ -109,6 +109,96 @@ fn persisted_request(db: &rusqlite::Connection, id: i64) -> Value {
 }
 
 #[tokio::test]
+async fn configured_job_clock_is_private_and_fixed_by_the_first_submission() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    publish(root, BARS_REF, UNIVERSE_REF, 1);
+    let mut forged = inline(ENTRY_EXIT);
+    forged["frozen_ns"] = json!(1);
+    assert_eq!(
+        request(root, "POST", BACKTESTS, "forged", forged).await.0,
+        422
+    );
+
+    let before = chrono::Utc::now().timestamp_nanos_opt().unwrap();
+    let first = request(root, "POST", BACKTESTS, "clock", inline(ENTRY_EXIT)).await;
+    let after = chrono::Utc::now().timestamp_nanos_opt().unwrap();
+    assert_eq!(first.0, 202);
+    let id = first.1["id"].as_i64().unwrap();
+    let db = queue(root);
+    let pinned = persisted_request(&db, id);
+    let clock = pinned["frozen_ns"].as_i64().expect("private enqueue time");
+    assert!((before..=after).contains(&clock));
+    assert_eq!(
+        request(root, "POST", BACKTESTS, "clock", selected()).await,
+        first
+    );
+    assert_eq!(persisted_request(&db, id), pinned);
+
+    let path = format!("{BACKTESTS}/{id}");
+    let detail = request(root, "GET", &path, "", Value::Null).await;
+    assert_eq!(detail.0, 200);
+    assert!(detail.1["request"].get("frozen_ns").is_none());
+    // Historical records remain queryable. Looking up the old key must
+    // not silently upgrade a job whose freeze time was never recorded.
+    db.execute(
+        "UPDATE jobs SET request=json_remove(request, '$.frozen_ns') WHERE id=?1",
+        [id],
+    )
+    .unwrap();
+    assert_eq!(request(root, "GET", &path, "", Value::Null).await, detail);
+    assert_eq!(
+        request(root, "POST", BACKTESTS, "clock", selected()).await,
+        first
+    );
+    assert!(persisted_request(&db, id).get("frozen_ns").is_none());
+    db.execute(
+        "UPDATE jobs SET request=json_set(request, '$.frozen_ns', 'invalid') WHERE id=?1",
+        [id],
+    )
+    .unwrap();
+    assert_eq!(request(root, "GET", &path, "", Value::Null).await, detail);
+    let page = request(root, "GET", BACKTESTS, "", Value::Null).await;
+    assert_eq!(page.0, 200);
+    assert_eq!(page.1["items"][0], detail.1);
+    assert_eq!(persisted_request(&db, id)["frozen_ns"], "invalid");
+}
+
+#[tokio::test]
+async fn configured_report_preserves_the_full_nanosecond_clock_as_text() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    publish(root, BARS_REF, UNIVERSE_REF, 1);
+    let job = request(root, "POST", BACKTESTS, "clock", inline(ENTRY_EXIT)).await;
+    let id = job.1["id"].as_i64().unwrap();
+    let db = queue(root);
+    let clock = 1_750_000_000_123_456_789i64;
+    let summary = json!({
+        "run_id":"synthetic-clock", "strategy":"StrategyBundle", "instrument":"PORTFOLIO",
+        "start":"2025-01-02T00:00:00Z", "end":"2025-03-04T00:00:00Z",
+        "total_orders":0, "total_positions":0, "pnl":"0", "currency":"USD",
+        "generated_at":"2025-08-01T00:00:00Z",
+        "run_manifest":{"data":{"input_manifest":{"frozen_ns":clock}}}
+    });
+    db.execute(
+        "UPDATE jobs SET status='succeeded',summary=?1 WHERE id=?2",
+        rusqlite::params![summary.to_string(), id],
+    )
+    .unwrap();
+    let (_, detail) = request(root, "GET", &format!("{BACKTESTS}/{id}"), "", Value::Null).await;
+    assert_eq!(
+        detail["summary"]["run_manifest"]["data"]["input_manifest"]["frozen_ns"],
+        clock.to_string()
+    );
+    let (_, page) = request(root, "GET", BACKTESTS, "", Value::Null).await;
+    assert_eq!(page["items"][0], detail);
+    let stored: String = db
+        .query_row("SELECT summary FROM jobs WHERE id=?1", [id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(stored, summary.to_string());
+}
+
+#[tokio::test]
 async fn queue_retry_checks_pinned_strategy_while_another_writer_is_busy() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -744,4 +834,25 @@ async fn strategy_preview_refuses_an_input_catalog_below_a_linked_parent() {
     .await;
     assert_eq!(status, 500);
     assert_eq!(body["error"]["code"], "strategy_input_error");
+}
+
+#[tokio::test]
+async fn configured_replay_revocation_prevents_another_queue_binding() {
+    use sha2::{Digest, Sha256};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let replay = publish(root, BARS_REF, UNIVERSE_REF, 1);
+    let digest = format!("{:x}", Sha256::digest(fs::read(replay).unwrap()));
+    let revoked = root.join("finance-state/backtests/revoked");
+    fs::create_dir_all(&revoked).unwrap();
+    fs::write(revoked.join(digest), b"").unwrap();
+    let result = request(root, "POST", BACKTESTS, "denied", inline(ENTRY_EXIT)).await;
+    assert_eq!(result.0, 422);
+    assert_eq!(result.1["error"]["code"], "license_denied");
+    assert_eq!(
+        queue(root)
+            .query_row("SELECT count(*) FROM jobs", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
 }

@@ -355,43 +355,140 @@ async fn queue_access_does_not_recreate_missing_data_mount() {
     assert!(!root.exists());
 }
 
+// Admission-only synthetic bytes. The isolated job test writes and reads
+// real Nautilus Parquet through this same cross-language digest boundary.
+fn synthetic_catalog(path: &std::path::Path) -> Value {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(b"bars.parquet\0");
+    digest.update(Sha256::digest(b"synthetic bars"));
+    std::fs::write(path.join("bars.parquet"), b"synthetic bars").unwrap();
+    let metadata = json!({
+        "instrument":"IBM.XNYS", "asset_type":"stock", "source":"fixture", "source_sha256":"a".repeat(64),
+        "data_kind":"fixture", "calendar":"XNYS", "first_session":"2025-01-02", "last_session":"2025-03-04",
+        "observations":42, "price_basis":"raw_unadjusted", "corporate_actions":"cash_dividends_excluded_split_free_reviewed",
+        "recorded_ns": 1_750_000_000_000_000_000i64, "availability":"reviewed_at_close",
+        "license":{"license_id":"synthetic-local","derive_allowed":true, "display_allowed":false,
+          "hosted_colab":false, "cross_device":false, "revoked":false, "expires_at_ns":null, "revoked_reason":null},
+        "partition_sha256":format!("{:x}",digest.finalize())
+    });
+    std::fs::write(path.join("dataset.json"), metadata.to_string()).unwrap();
+    metadata
+}
+
 #[tokio::test]
-async fn reviewed_yahoo_split_catalog_is_listed_and_can_submit_a_job() {
+async fn historical_index_retry_returns_the_original_job_without_readmitting_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = "/api/v1/backtests";
+    assert_eq!(request(&temp, "GET", path, "", "").await.0, 200);
+    let db = rusqlite::Connection::open(temp.path().join("finance-state/backtests/jobs.sqlite3"))
+        .unwrap();
+    let body = DAILY.replace("IBM.XNYS", "SPX.XNYS");
+    insert_list_fixture(&db, 7, &body);
+
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert_eq!(
+        request(&temp, "POST", path, "synthetic-7", &body).await,
+        (202, json!({"id": 7}))
+    );
+    let changed = body.replace("SPX.XNYS", "VIX.XNYS");
+    let conflict = request(&temp, "POST", path, "synthetic-7", &changed).await;
+    assert_eq!(conflict.0, 409);
+    assert_eq!(conflict.1["error"]["code"], "key_conflict");
+    db.execute_batch("ROLLBACK").unwrap();
+
+    assert_eq!(request(&temp, "POST", path, "fresh", &body).await.0, 422);
+    let page = request(&temp, "GET", path, "", "").await;
+    assert_eq!(page.1["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page.1["items"][0]["status"], "failed");
+}
+
+#[tokio::test]
+async fn reference_indices_cannot_be_submitted_under_an_equity_venue() {
+    let temp = tempfile::tempdir().unwrap();
+    for symbol in finance_ib::market::REFERENCE_INDEX_ROOTS {
+        let body = DAILY.replace("IBM.XNYS", &format!("{symbol}.XNYS"));
+        let (status, data) = request(&temp, "POST", "/api/v1/backtests", "index", &body).await;
+        assert_eq!(status, 422, "{symbol}");
+        assert_eq!(data["error"]["code"], "invalid_request", "{symbol}");
+    }
+}
+
+#[tokio::test]
+async fn retired_source_stale_rights_and_changed_partitions_cannot_enter_new_jobs() {
     let temp = tempfile::tempdir().unwrap();
     let dataset = temp.path().join("research/IBM.XNYS");
     std::fs::create_dir_all(&dataset).unwrap();
+    let original = synthetic_catalog(&dataset);
     let manifest = dataset.join("dataset.json");
-    let mut metadata = json!({
-        "instrument": "IBM.XNYS",
-        "asset_type": "stock",
-        "source": "Constructed fixture",
-        "source_sha256": "a".repeat(64),
-        "data_kind": "fixture",
-        "calendar": "XNYS",
-        "first_session": "1975-11-25",
-        "last_session": "2025-03-04",
-        "observations": 12400,
-        "price_basis": "yahoo_chart_split_normalized",
-        "corporate_actions": "cash_dividends_excluded_yahoo_split_normalized_reviewed"
-    });
-    std::fs::write(&manifest, metadata.to_string()).unwrap();
-    let (status, listed) = request(&temp, "GET", "/api/v1/backtests/datasets", "", "").await;
-    assert_eq!(status, 200);
-    assert_eq!(listed, json!({"items": [metadata.clone()]}));
+    for (field, value) in [
+        ("price_basis", json!("yahoo_chart_split_normalized")),
+        (
+            "corporate_actions",
+            json!("cash_dividends_excluded_yahoo_split_normalized_reviewed"),
+        ),
+        ("price_basis", json!("split_adjusted")),
+        ("source", json!("Yahoo Finance")),
+        ("source", json!("Reviewed (LATEST)")),
+        ("source", json!("archive/current/v1")),
+        ("asset_type", json!("index")),
+        ("source_sha256", json!("invalid")),
+        ("availability", json!("unknown")),
+        ("license", Value::Null),
+        ("recorded_ns", json!(0)),
+    ] {
+        let mut metadata = original.clone();
+        metadata[field] = value;
+        std::fs::write(&manifest, metadata.to_string()).unwrap();
+        assert_eq!(
+            request(&temp, "GET", "/api/v1/backtests/datasets", "", "")
+                .await
+                .0,
+            500
+        );
+        assert_eq!(
+            request(&temp, "POST", "/api/v1/backtests", "rejected", DAILY)
+                .await
+                .0,
+            500
+        );
+    }
+    for (field, value) in [
+        ("revoked", json!(true)),
+        ("derive_allowed", json!(false)),
+        ("expires_at_ns", json!(1)),
+    ] {
+        let mut metadata = original.clone();
+        metadata["license"][field] = value;
+        std::fs::write(&manifest, metadata.to_string()).unwrap();
+        assert_eq!(
+            request(&temp, "POST", "/api/v1/backtests", "rejected", DAILY)
+                .await
+                .0,
+            500
+        );
+    }
+    std::fs::write(&manifest, original.to_string()).unwrap();
+    std::fs::write(dataset.join("bars.parquet"), b"changed").unwrap();
     assert_eq!(
-        request(&temp, "POST", "/api/v1/backtests", "yahoo", DAILY)
-            .await
-            .0,
-        202
-    );
-
-    metadata["corporate_actions"] = json!("cash_dividends_excluded_split_free_reviewed");
-    std::fs::write(&manifest, metadata.to_string()).unwrap();
-    assert_eq!(
-        request(&temp, "GET", "/api/v1/backtests/datasets", "", "")
+        request(&temp, "POST", "/api/v1/backtests", "rejected", DAILY)
             .await
             .0,
         500
+    );
+    let mut forged: Value = serde_json::from_str(DAILY).unwrap();
+    forged["catalog_binding"] = json!({});
+    assert_eq!(
+        request(
+            &temp,
+            "POST",
+            "/api/v1/backtests",
+            "forged",
+            &forged.to_string()
+        )
+        .await
+        .0,
+        422
     );
 }
 
@@ -409,11 +506,7 @@ async fn historical_catalog_and_lookup_use_the_committed_request() {
         "no_data"
     );
     std::fs::create_dir_all(&dataset).unwrap();
-    std::fs::write(dataset.join("dataset.json"), json!({
-        "instrument":"IBM.XNYS", "asset_type":"stock", "source":"fixture", "source_sha256":"a".repeat(64),
-        "data_kind":"fixture", "calendar":"XNYS", "first_session":"2025-01-02", "last_session":"2025-03-04",
-        "observations":42, "price_basis":"raw_unadjusted", "corporate_actions":"cash_dividends_excluded_split_free_reviewed"
-    }).to_string()).unwrap();
+    let metadata = synthetic_catalog(&dataset);
     assert_eq!(
         request(&t, "GET", &format!("{path}/datasets"), "", "")
             .await
@@ -434,6 +527,23 @@ async fn historical_catalog_and_lookup_use_the_committed_request() {
     assert_eq!(
         request(&t, "GET", &lookup, "daily", "").await,
         (200, accepted.1.clone())
+    );
+    let db =
+        rusqlite::Connection::open(t.path().join("finance-state/backtests/jobs.sqlite3")).unwrap();
+    let queued: String = db
+        .query_row("SELECT request FROM jobs WHERE idem='daily'", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let bound: Value = serde_json::from_str(&queued).unwrap();
+    assert_eq!(bound["catalog_binding"]["dataset"], metadata);
+    assert_eq!(bound["catalog_binding"]["warmup_sessions"], 20);
+    assert!(bound["catalog_binding"]["frozen_ns"].is_i64());
+    let job = request(&t, "GET", "/api/v1/backtests/1", "", "").await;
+    assert_eq!(job.0, 200);
+    assert_eq!(
+        job.1["request"],
+        serde_json::from_str::<Value>(DAILY).unwrap()
     );
     // A retry of previously committed work can be identified even if the catalog goes away.
     std::fs::remove_file(dataset.join("dataset.json")).unwrap();

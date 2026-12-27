@@ -14,6 +14,7 @@ from typing import NamedTuple
 
 import pyarrow as pa
 
+from ..core.historical_types import REFERENCE_INDEX_ROOTS as INDICES
 from .history_partitions import canonical
 from .history_storage import external
 
@@ -28,7 +29,6 @@ EQUITY = re.compile(
     r"\b(?:common|ordinary|capital stock|class [A-Z] shares|depositary (?:shares|receipts)|beneficial interest|limited partnership|REIT|ADRs?|ADSs?|registered shares)\b",
     re.I,
 )
-INDICES = {"SPX", "VIX", "VVIX", "XSP", "NDX", "RUT"}
 
 
 class Listing(NamedTuple):
