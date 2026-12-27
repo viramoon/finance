@@ -2,7 +2,7 @@
 
 finance-api 是独立的 Rust / axum 进程。web 通过 HTTP 调用，frontend 只调用 web。旧 `api.subscription_owner` 仅兼容解析，独立 API 不装配真实 IB 股票、期权或深度所有者。API 启动无需 Nautilus、trader 或独立 collector，回测作业由 worker 执行。服务部署由 fertile deploy/ 管理，本仓库 service.yaml 记录组件接口。[行情订阅需求](#行情订阅需求)
 
-用于接口测试和文档的行情样本须来自已登记的合成 fixture。API 的 PR 作业以 PR 基分支 SHA 的硬规则检查 Git 对象，样本来源和 SHA-256 由候选树的清单提供。防护启用前已发布分支的合成样本也须通过该检查。将实际 API 响应、运行日志和数据库留在工作树之外，目录和样本准入方式见 [数据入仓防护](data-guard.md)。
+用于接口测试和文档的行情样本须来自已登记的合成 fixture。[日常 CI](ci.md) 在 PR 上以基分支 SHA 的硬规则检查 Git 对象，样本来源和 SHA-256 由候选树的清单提供。防护启用前已发布分支的合成样本也须通过该检查。将实际 API 响应、运行日志和数据库留在工作树之外，目录和样本准入方式见 [数据入仓防护](data-guard.md)。
 
 ## 运行与配置
 
@@ -331,7 +331,7 @@ cargo run --locked --offline -q -p finance-api -- export-openapi > /tmp/finance.
 cargo run --locked --offline -q -p finance-api -- export-read-stream /tmp/finance-read-stream
 ```
 
-utoipa 从 handler 注解和实际响应类型导出紧凑的确定性 JSON，供下游校验与生成。流生成器使用 F1 v1.0 行情事件、行情状态类型和期权流观察的消息类型。导出仅使用代码和固定合成输入。Finance API CI 比较两次导出的字节，并将流产物与 `protocol/v1/` 中的文件逐一比对，成功后上传 `finance-openapi` 和 `finance-read-stream-v1` artifact。兼容测试用旧客户端类型检查已有字段。[首批 WS/SSE 消息](market-protocol.md#首批读契约的-ws-与-sse-消息) · [期权流 WS/SSE 消息](market-protocol.md#期权流观察的-ws-与-sse-消息)
+utoipa 从 handler 注解和实际响应类型导出紧凑的确定性 JSON，供下游校验与生成。流生成器使用 F1 v1.0 行情事件、行情状态类型和期权流观察的消息类型。导出仅使用代码和固定合成输入。[手动完整验证](ci.md#bumpversion-与手动完整验证)中的 Finance API 作业比较两次导出的字节，并将流产物与 `protocol/v1/` 中的文件逐一比对，成功后上传 `finance-openapi` 和 `finance-read-stream-v1` artifact。兼容测试用旧客户端类型检查已有字段。[首批 WS/SSE 消息](market-protocol.md#首批读契约的-ws-与-sse-消息) · [期权流 WS/SSE 消息](market-protocol.md#期权流观察的-ws-与-sse-消息)
 
 finance 合并后，web 先固定 `openapi/finance.commit` 的完整 SHA，从同一提交更新快照与客户端，并扩充 web 自己的契约。frontend 随后固定 `openapi/web.commit` 并生成客户端。fertile 最后更新已合并的子仓 gitlink 和集成快照 `contracts/finance.openapi.json`，并验证契约链。生成物由相应生成流程更新，破坏性接口变更需要兼容迁移计划。[fertile contracts](https://github.com/viramoon/fertile/tree/main/contracts)
 

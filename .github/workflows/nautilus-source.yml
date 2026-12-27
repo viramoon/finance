@@ -1,7 +1,5 @@
 name: Nautilus 源码构建
 on:
-  push:
-    branches: [ha-runthrough]
   workflow_dispatch:
   workflow_call:
     outputs:
