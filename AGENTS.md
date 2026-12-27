@@ -2,12 +2,12 @@
 
 [模块与验证地图](docs/agent-map.md) · [数学工具](docs/math-index.md) · [四仓入口](https://github.com/viramoon/fertile/blob/main/docs/agent-map.md)
 
-本规范从初始化 PR 起生效。开始工作先读本文件、关联 issue 的最新方案和本仓库文档；issue #1 的「方案 v2」优先于正文 v1。
+开始工作先读本文件、关联 issue 的最新审定方案和本仓库文档。
 
 ## 任务与交付
 
 - 一个任务对应一个 issue；一个 agent 会话只做一个 issue，越界改动另开 issue。
-- 分支命名为 `issue-<号>-<简述>`；本次初始化使用 `issue-1-init`。禁止直接推送 `main`，所有变更必须走 PR，CI 必须通过后才能合并。
+- 分支命名为 `issue-<号>-<简述>`。禁止直接推送 `main`，所有变更必须走 PR，CI 必须通过后才能合并。
 - 开发中测出的问题在本分支修复到测试通过，不另开 issue；issue 只记录需求和现网问题。
 - PR 描述必须含 `Closes #<号>`、改动说明、测试结果以及开发中问题的解决过程。逐条核对 issue 的验收标准。
 - 代码变更必须在同一个 PR 同步更新文档；仓库文档是当前事实（current truth），仓库之外不维护第二份文档。
@@ -21,13 +21,9 @@
 - finance、web 的价格、数量、金额等交易相关数值必须用精确类型（定点 / Decimal / 项目领域类型），不用浮点；跨接口传输也必须保留精度。
 - 本仓库专属 Codex skill 放在 `.agents/skills/<名字>/SKILL.md`，元数据必含 `name` 和 `description`；通用 skill 在 [agent](https://github.com/viramoon/agent/tree/main/skills) 维护，不在各仓库复制。
 
-## 初始化范围与校验
+## 日常校验
 
-下面的实现范围限制仅用于已完成的 issue #1。后续 issue 按各自的最新审定方案实施，常设的依赖、评审、数据和精度要求继续适用。
-
-issue #1 只写中文文档和仓库组织结构，允许最小文档检查 CI；不写 Rust / Python / TypeScript / JavaScript 实现，不添加 Cargo.toml、package.json、pyproject 等构建配置。未来目录只放 README 说明，未定项写 `TBD` 并说明要填什么，不能把设计占位当成已运行的能力。
-
-提交前检查必需文件、非空内容、相对链接、YAML 格式、文档一致性和 `git diff --check`；PR 上的文档检查必须通过。详细知识放置规则见 [docs/README.md](docs/README.md)。
+提交前检查必需文件、非空内容、相对链接、YAML 格式、文档一致性和 `git diff --check`。PR 上的文档检查必须通过。检查范围和知识放置规则见 [docs/README.md](docs/README.md)。
 
 ## finance 专属规则
 
@@ -35,6 +31,5 @@ issue #1 只写中文文档和仓库组织结构，允许最小文档检查 CI�
 - 价格、数量、金额必须用定点 / Decimal / Nautilus 精确领域类型，不用浮点；序列化也保留精度。
 - IBKR 默认 `IB_ACCOUNT_MODE=paper`。受管 Gateway 的 `live` 仅用于只读访问，必须配置单账户 `IB_ALLOWED_ACCOUNT`，并由 fertile 校验 Gateway 的 `ReadOnlyApi=yes`。仅 [独立执行通道](docs/target-execution.md#独立-live-执行) 可使用专门的 Live 委托网关，要求显式临时授权，禁止自动启用或复用采集连接。账户号、凭据和原始报文不得入仓，操作输出须脱敏。
 - 测试不得依赖真实账户环境变量、实盘账户或真实下单；使用隔离配置和可控替身，当前联调仅限另行授权的 paper 环境。
-- 先阅读 [Nautilus 边界](docs/nautilus.md)、[连接职责](docs/connectivity.md) 及 [依赖 ADR](docs/adr/ADR-0002-nautilus-dependency.md)。本 issue 不新增任何交易实现或自研核心 crate。
-
+- 先阅读 [Nautilus 边界](docs/nautilus.md)、[连接职责](docs/connectivity.md)、[依赖 ADR](docs/adr/ADR-0002-nautilus-dependency.md) 和 [源码构建 ADR](docs/adr/ADR-0003-nautilus-source-submodule.md)。
 - 改动[自动采集和恢复](docs/integrations/market-ingest.md)时，用 `cargo test --workspace --locked` 和 `PYTHONPATH=python python -B -m unittest discover -s tests -p "test_*ingest*.py"` 核对调度与合成归档。测试目录须在源码树外。
