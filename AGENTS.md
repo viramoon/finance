@@ -1,8 +1,8 @@
 # 编码 agent 工作规范
 
-涉及订阅、Web 权限、研究或装机时，先读配套的 `fertile/AGENTS.md`，核对[用户操作共识](https://github.com/viramoon/fertile/blob/main/AGENTS.md#先核对用户怎样操作)与开发部署约定。区分所选匿名账户的原币净值（含持仓市值）、每日盈亏金额与收益率。每笔交易完全平仓后才成对提供开平仓日期与收益率，禁止公开真实账号、持仓、交易对应标的、逐笔金额、成交细节、因子、策略和研究计划。游客市场温度仅限 NDX、SPX、INDU、RUT、VIX 指数。逐项核实公开展示许可，无许可或缺数据时不提供数值，不能用私人行情补齐。选股和个股行情仅供持有者使用，浏览不改变采集范围。选源规则随代码维护。向持有者按标的、类型和用途说明产品、许可、可见时间与缺口，零连接也能指出所需凭据类型。按通道和账户隔离计划与委托授权。区分课题、计算、分片及尝试，保留计划摘要和执行证据，不从完成状态推断采信。
+涉及订阅、Web 权限、研究或装机时，先读配套的 `fertile/AGENTS.md`，核对[用户操作共识](https://github.com/viramoon/fertile/blob/main/AGENTS.md#先核对用户怎样操作)与开发部署约定。区分所选匿名账户的原币净值（含持仓市值）、每日盈亏金额与收益率。每笔交易完全平仓后才成对提供开平仓日期与收益率，禁止公开真实账号、持仓、交易对应标的、逐笔金额、成交细节、因子、策略和研究计划。指数、个股等全部行情、选股和自选仅供 Token 持有者使用。游客收益数据不附基准指数或其他行情，浏览不改变采集范围。选源规则随代码维护。向持有者按标的、类型和用途说明产品、许可、可见时间与缺口，零连接也能指出所需凭据类型。按通道和账户隔离计划与委托授权。区分课题、计算、分片及尝试，保留计划摘要和执行证据，不从完成状态推断采信。
 
-行情改动先按[来源与粒度矩阵](docs/integrations/minute-source-plan.md#能力矩阵)和[总仓 IBKR 三项订阅边界](https://github.com/viramoon/fertile/blob/main/AGENTS.md#ibkr-订阅边界)核验。按[参考合约映射](crates/finance-ib/src/market/reference.rs)区分 VIX 指数与 VX、VXM 定月期货，分别核对 NYSE 和 Nasdaq 的 TICK、TRIN、AD、VOL。道指用 INDU，DJI 是交易所标识。游客五项名单独立维护，不能从[雷达参考指数列表](crates/finance-ib/src/market/mod.rs)生成。不能从交易所代码推断订阅，不能把宽度分量当作报价。实时一档与历史分钟分别核验，缺口不换源、不自动扩订。仅凭这三项订阅禁止将 IBKR API 行情用于游客展示、共享盘或第三方可访问的系统，详见[官方使用说明](https://www.interactivebrokers.com/docs/market-data/faq)。
+行情改动先按[来源与粒度矩阵](docs/integrations/minute-source-plan.md#能力矩阵)和[总仓 IBKR 三项订阅边界](https://github.com/viramoon/fertile/blob/main/AGENTS.md#ibkr-订阅边界)核验。按[参考合约映射](crates/finance-ib/src/market/reference.rs)区分 VIX 指数与 VX、VXM 定月期货，分别核对 NYSE 和 Nasdaq 的 TICK、TRIN、AD、VOL。道指用 INDU，DJI 是交易所标识。不能从交易所代码推断订阅，不能把宽度分量当作报价。实时一档与历史分钟分别核验，缺口不换源、不自动扩订。仅凭这三项订阅禁止将 IBKR API 行情用于游客展示、共享盘或第三方可访问的系统，详见[官方使用说明](https://www.interactivebrokers.com/docs/market-data/faq)。
 
 [模块与验证地图](docs/agent-map.md) · [数学工具](docs/math-index.md) · [四仓入口](https://github.com/viramoon/fertile/blob/main/docs/agent-map.md)
 
