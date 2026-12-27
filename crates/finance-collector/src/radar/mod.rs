@@ -9,7 +9,8 @@ use rust_decimal::Decimal;
 /// A root is a lookup key, never a path or an IB order identifier.
 pub fn valid_root(s: &str) -> bool {
     (1..=24).contains(&s.len())
-        && s.as_bytes()[0].is_ascii_uppercase()
+        && (s.as_bytes()[0].is_ascii_uppercase()
+            || (s.starts_with("6E-") && finance_ib::market::future_spec(s).is_some()))
         && s.bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
         && !s.contains("..")

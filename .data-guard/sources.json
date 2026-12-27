@@ -248,13 +248,13 @@
       "source": "手写合成合约、时间和张数，覆盖美东夏令时切换、同合约差值、时钟偏差、容量和 GEX 数据有效期。运行 cargo test --locked -p finance-collector --lib line_budget::interest，或用 sh scripts/export-interest-review-sources.sh 导出测试源码。"
     },
     "crates/finance-api/src/radar/session.rs": {
-      "sha256": "1afa6b91180066fb939fcdd89ec7bd21246067e3852afe40a8703cab7731086a",
+      "sha256": "f56a5014066ed5caaaafa24961ae15908cdc4dc29da215dfeef37353953eaccd",
       "generator": "scripts/export-radar-review-source.sh",
       "seed": "fixed",
       "source": "美股日历和提前收盘的固定规则表与公历复活节算法。源码内的月份、日期常数触发数值检测，无采集样本。用 sh scripts/export-radar-review-source.sh 导出，运行 cargo test --locked -p finance-api --lib eastern_clock 验证。"
     },
     "crates/finance-api/src/radar/ib.rs": {
-      "sha256": "eeef3289198334081a51f4e90eaf7bf07c9af321cc51ab5bf220bf307c67fb88",
+      "sha256": "c7c27fbf4cc6b3978f753b215363aaa4191d28bbe67744aa7a5085106ecbdb87",
       "generator": "crates/finance-api/src/radar/tests.rs",
       "seed": "fixed",
       "source": "代码与只读采集测试在进程内构造空分钟页、虚构标的和固定递进时钟，验证回补重试、额度和开盘缓冲。运行 cargo test --workspace --locked radar，无真实账户或行情样本。"
@@ -296,7 +296,7 @@
       "source": "用 1 万个虚构标的、固定交易时钟和精确合成分钟验证队列。日历摘要由 history_partitions.sessions 在 2007 至 2035 年逐日输出日期和收盘分钟后计算。运行 cargo test --locked -p finance-api --lib radar::minute_sync。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
     },
     "docs/integrations/market-ingest.md": {
-      "sha256": "6296cf1492ff89ed45adc97017385620ad9cb06a833880ca802677589dfe6d75",
+      "sha256": "b1bb1b1582b0a0bce4952a733cebdc67b1d2f963769910a970aa2b0f3f0c1515",
       "generator": "scripts/export-ingest-review-sources.sh",
       "seed": "fixed",
       "source": "说明文档只列出 OHLCV 文件的字段名、固定演示日期和虚构标的，不含行情样本。用 scripts/finance-ingest --help 核对参数。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
@@ -332,7 +332,7 @@
       "source": "使用本地临时目录、模拟双副本、固定时刻和虚构合约，检查读回、不可变索引、空间保护、策略预热及恢复。使用 sh scripts/export-history-review-sources.sh 导出审查源码。"
     },
     "crates/finance-api/src/radar/coverage.rs": {
-      "sha256": "5fe688dfa1bea02af2cafb42b1e9758c766f6129b9345ffec07f0cf7318f0ccf",
+      "sha256": "63c85f29e8f6b3664f1cbd9bef7d0f7dcabb3219adbeca6e990754a888eb43ca",
       "generator": "scripts/export-ingest-review-sources.sh",
       "seed": "fixed",
       "source": "分钟覆盖 DTO 和本地查询源码，只含时段边界与固定状态，无行情样本。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
@@ -438,6 +438,18 @@
       "generator": "scripts/export-history-review-sources.sh",
       "seed": "fixed",
       "source": "固定合成日线在独立临时目录导入 Parquet，核对清单原件、整股、标的身份和队列冻结时刻。运行 sh scripts/export-history-review-sources.sh 导出测试源码。"
+    },
+    "crates/finance-collector/src/radar/bars.rs": {
+      "sha256": "52b99a90b8a11c3f09dfa74c00ee87ce34480e4fe162e9a6c1fc11e5c58a7a93",
+      "generator": "scripts/export-ingest-review-sources.sh",
+      "seed": "fixed",
+      "source": "雷达 K 线字段及参考指标校验源码。零和负值限 TICK，非实际行情。用 sh scripts/export-ingest-review-sources.sh 导出提交的源文件。"
+    },
+    "tests/test_ingest_references.py": {
+      "sha256": "d4752196bbd776083653bcd79b2c4dfbe672b8452091fec90be87eac4296686e",
+      "generator": "scripts/export-ingest-review-sources.sh",
+      "seed": "fixed",
+      "source": "用固定合成参考合约、日历和精确文本在临时目录构造跨夜、负值、离线种子与恢复验证。用 sh scripts/export-ingest-review-sources.sh 导出提交的源文件。"
     }
   }
 }

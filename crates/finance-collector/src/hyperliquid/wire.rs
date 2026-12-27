@@ -33,7 +33,7 @@ pub(super) struct Asset {
 #[derive(Deserialize)]
 #[serde(tag = "channel", content = "data")]
 pub(super) enum Frame {
-    #[serde(rename = "l2Book")]
+    #[serde(rename = "bbo", alias = "l2Book")]
     Book(Book),
     #[serde(rename = "trades")]
     Trades(Vec<VenueTrade>),
@@ -49,7 +49,33 @@ pub(super) enum Frame {
 pub(super) struct Book {
     pub coin: Coin,
     pub time: u64,
-    pub levels: [Vec<Level>; 2],
+    #[serde(flatten)]
+    pub sides: Sides,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum Sides {
+    Best { bbo: [Option<Level>; 2] },
+    Legacy { levels: [Vec<Level>; 2] },
+}
+
+impl Sides {
+    pub fn levels(self, max_depth: u32) -> [Vec<Level>; 2] {
+        match self {
+            Self::Best { bbo } => bbo.map(|side| side.into_iter().collect()),
+            Self::Legacy { mut levels } => {
+                // During upgrades an older local pipe may still send the old
+                // envelope. Keep only its best level at the live boundary.
+                if max_depth == 1 {
+                    for side in &mut levels {
+                        side.truncate(1);
+                    }
+                }
+                levels
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]

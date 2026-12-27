@@ -127,9 +127,7 @@ impl Settings {
             {
                 return Err("network radar feeds cannot run in a replay data root".into());
             }
-            if !settings.api.bind_host.is_loopback()
-                || (settings.api.subscription_owner.is_some() && cfg.ib.is_some())
-            {
+            if !settings.api.bind_host.is_loopback() {
                 return Err("market radar requires loopback and one IB owner".into());
             }
         }

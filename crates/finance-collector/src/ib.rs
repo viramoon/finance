@@ -37,6 +37,7 @@ fn collector_bar(bar: MinuteBar) -> Bar {
 #[derive(Clone)]
 struct Pacer(Arc<Mutex<Instant>>);
 impl Pacer {
+    #[cfg(test)]
     fn new() -> Self {
         Self(Arc::new(Mutex::new(Instant::now())))
     }
@@ -337,15 +338,8 @@ pub struct IbBarSource {
     generation: Option<Generation>,
 }
 impl IbBarSource {
-    pub fn new(delayed: bool) -> Result<Self> {
-        Ok(Self {
-            config: IbConfig::load()?,
-            delayed,
-            pacer: Pacer::new(),
-            manager: None,
-            plans: None,
-            generation: None,
-        })
+    pub fn new(_delayed: bool) -> Result<Self> {
+        bail!("disabled: IBKR equity collection is retired")
     }
 }
 impl Drop for IbBarSource {

@@ -2,6 +2,8 @@
 //! a broker request, opens an archive, or infers trades from OI, quotes or Greeks.
 mod option;
 #[cfg(test)]
+mod reference_tests;
+#[cfg(test)]
 mod tests;
 mod underlying;
 
@@ -25,8 +27,9 @@ use finance_collector::{
         exact, morning_settlement, valid_root,
     },
 };
+use finance_ib::market::future_spec;
 use finance_market_protocol::DecimalText;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
@@ -93,6 +96,7 @@ pub struct CoverageBar {
 }
 
 struct Day {
+    symbol: String,
     date: NaiveDate,
     start: u16,
     mask: Vec<u8>,
@@ -121,7 +125,7 @@ impl Day {
         volume: bool,
         count: Option<i64>,
     ) -> Result<()> {
-        ensure!(price.valid() && minute < 1440);
+        ensure!(price.valid_for_symbol(&self.symbol) && minute < 1440);
         self.span(minute, minute + 1, code)?;
         if self.detail {
             self.bars.push(CoverageBar {
@@ -142,8 +146,16 @@ impl Day {
         is_option: bool,
         bars: &mut Vec<CoverageBar>,
     ) -> Result<CoverageDay> {
-        if self.date == now.day {
-            let closed = ((now.ms.saturating_sub(2_000) / 60_000) as u16).max(self.start);
+        let overnight = self.start == 0 && !is_option;
+        if self.date == now.day || (overnight && self.date.pred_opt() == Some(now.day)) {
+            let elapsed = if !overnight {
+                now.ms
+            } else if self.date == now.day {
+                now.ms + 6 * 3_600_000
+            } else {
+                now.ms.saturating_sub(18 * 3_600_000)
+            };
+            let closed = ((elapsed.saturating_sub(2_000) / 60_000) as u16).max(self.start);
             for slot in self.mask.iter_mut().skip(usize::from(closed - self.start)) {
                 *slot = b'f';
             }
@@ -174,7 +186,8 @@ impl CoverageQuery {
                 !self.symbol.starts_with("VX-") || reference_kind(&self.symbol).is_some()
             }
             (Some(exp), Some(s), Some("C" | "P")) => {
-                !self.symbol.starts_with("VX-")
+                future_spec(&self.symbol).is_none()
+                    && !self.symbol.starts_with("VX-")
                     && *exp >= NaiveDate::from_ymd_opt(2007, 1, 1).unwrap()
                     && *exp <= NaiveDate::from_ymd_opt(9999, 12, 31).unwrap()
                     && s.len() <= 32
@@ -196,10 +209,7 @@ impl CoverageQuery {
         if let Some(expiry) = self.expiry {
             return day > expiry || (day == expiry && morning_settlement(&self.symbol));
         }
-        self.symbol
-            .strip_prefix("VX-")
-            .and_then(|s| NaiveDate::parse_from_str(s, "%Y%m%d").ok())
-            .is_some_and(|expiry| day >= expiry)
+        future_spec(&self.symbol).is_some_and(|(_, expiry)| day >= expiry)
     }
     fn load(
         self,
@@ -226,10 +236,30 @@ impl CoverageQuery {
         let mut bars = Vec::new();
         let mut days = Vec::new();
         for date in self.start.iter_days().take_while(|day| *day <= self.end) {
-            let close = session::close(date, cfg);
+            let mut close = session::close(date, cfg);
+            let mut origin = start;
+            // Older VX pages are cash-session comparisons. Preserve their
+            // original 570-based wall clock, including signed receipts.
+            if asset == "future"
+                && db
+                    .prepare_cached("SELECT expected FROM jobs WHERE day=? AND symbol=?")?
+                    .query_row(params![date.to_string(), self.symbol], |r| {
+                        r.get::<_, u16>(0)
+                    })
+                    .optional()?
+                    .is_none_or(|n| n > 390)
+            {
+                origin = 0;
+                close = session::futures_close(date).saturating_sub(OPEN);
+            }
             let mut day = Day {
+                symbol: if asset == "index" {
+                    self.symbol.clone()
+                } else {
+                    String::new()
+                },
                 date,
-                start,
+                start: origin,
                 mask: Vec::new(),
                 state: "closed",
                 reason: None,
@@ -240,8 +270,8 @@ impl CoverageQuery {
                 if self.outside(date) {
                     day.state = "outside";
                 } else {
-                    ensure!(start < close + extra && close + extra < 1440);
-                    day.mask = vec![b'u'; usize::from(close + extra - start)];
+                    ensure!(origin < close + extra && close + extra < 1440);
+                    day.mask = vec![b'u'; usize::from(close + extra - origin)];
                     day.state = "unplanned";
                     if self.expiry.is_some() {
                         option::load(&self, db, &mut day, has_bars)?;
@@ -279,7 +309,12 @@ pub(crate) async fn minute_coverage(
     let handle = sources.0.radar.as_ref().ok_or_else(unavailable)?;
     let cfg = handle.config.clone();
     let now = Clock::at(Utc::now(), &cfg);
-    if !q.valid(now.day) {
+    let last = if future_spec(&q.symbol).is_some() && now.minute() >= 18 * 60 {
+        now.day.succ_opt().unwrap_or(now.day)
+    } else {
+        now.day
+    };
+    if !q.valid(last) {
         return Err(invalid());
     }
     let permit = handle

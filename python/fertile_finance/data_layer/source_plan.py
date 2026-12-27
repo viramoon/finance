@@ -2,11 +2,12 @@
 
 from collections.abc import Iterable, Mapping
 from dataclasses import KW_ONLY, dataclass
-from datetime import date
+from datetime import date, timedelta
 from hashlib import sha256
 import re
 
-from ..core.epoch import unix_nanos
+from ..core.epoch import EPOCH, unix_nanos
+from ..core.historical_types import REFERENCE_INDEX_ROOTS, future_spec
 from ..core.market_protocol import AssetKind, Capability, Instrument, Kind
 from ..core.object_ref import LicensePolicy, ObjectRef, check_pinned_version
 from ..core.research_dataset import visible_ts_ns
@@ -21,11 +22,19 @@ class Feed:
 
 
 SEED = Feed("databento", "underlying", "ohlcv-1m")
+SUMMARY = Feed("databento", "equs.summary", "ohlcv-1m")
+SUMMARY_DAILY = Feed("databento", "equs.summary", "ohlcv-1d")
+MINI = Feed("databento", "equs.mini", "ohlcv-1m")
+MINI_SECOND = Feed("databento", "equs.mini", "ohlcv-1s")
+MINI_L1 = tuple(
+    Feed("databento", "equs.mini", schema) for schema in ("mbp-1", "tbbo", "trades")
+)
 TRADES = Feed("ibkr", "underlying", "TRADES")
 NQB = Feed("thetadata", "stocks", "nqb")
 UTP_CTA = Feed("thetadata", "stocks", "utp_cta")
 BASIC = Feed("thetadata", "stocks", "nasdaq_basic")
 GLBX = Feed("databento", "GLBX.MDP3", "ohlcv-1m")
+FROZEN_STOCKS = frozenset((NQB, UTP_CTA, BASIC))
 OPTION_OI = Feed("thetadata", "options", "open_interest")
 MACRO = Feed("macro", "macro-seed.v1", "macro.v1")
 EQUITIES = (AssetKind.STOCK, AssetKind.ETF)
@@ -54,27 +63,98 @@ CAPABILITIES = (
     FeedCapability(
         TRADES, EQUITIES, "bars.1m", "1m", "regular", "split_adjusted", "unknown"
     ),
+    *(
+        FeedCapability(
+            feed,
+            EQUITIES,
+            channel,
+            freq,
+            "regular",
+            "raw_unadjusted",
+            volume,
+            mode,
+            purposes,
+        )
+        for feed, channel, freq, volume in (
+            (SUMMARY, "bars.1m", "1m", "consolidated"),
+            (SUMMARY_DAILY, "bars.1d", "1d", "consolidated"),
+            (MINI, "bars.1m", "1m", "observed"),
+        )
+        for mode, purposes in (
+            ("history", ("research", "backtest")),
+            ("backfill", ("ingest",)),
+        )
+    ),
     FeedCapability(
-        TRADES,
+        MINI,
         EQUITIES,
         "bars.1m",
         "1m",
         "regular",
-        "split_adjusted",
-        "unknown",
-        "backfill",
-        ("ingest",),
-    ),
-    FeedCapability(
-        Feed("ibkr", "underlying", "L1"),
-        EQUITIES,
-        "quote",
-        "event",
-        "regular",
-        "native",
-        "unknown",
+        "raw_unadjusted",
+        "observed",
         "live",
-        ("display",),
+        ("display", "ingest"),
+    ),
+    # Short-lived local products. No ordinary archive or strategy purpose.
+    FeedCapability(
+        MINI_SECOND,
+        EQUITIES,
+        "bars.1s",
+        "1s",
+        "regular",
+        "raw_unadjusted",
+        "observed",
+        "history",
+        ("hot_cache",),
+    ),
+    *(
+        FeedCapability(
+            feed,
+            EQUITIES,
+            "quote" if feed.stream != "trades" else "trade",
+            "event",
+            "regular",
+            "raw_unadjusted",
+            "observed",
+            mode,
+            purposes,
+        )
+        for feed in MINI_L1
+        for mode, purposes in (
+            ("live", ("display", "ingest")),
+            ("history", ("hot_cache",)),
+        )
+    ),
+    *(
+        FeedCapability(
+            TRADES, (asset,), "bars.1m", "1m", hours, "native", volume, mode, purposes
+        )
+        for asset, hours, volume in (
+            (AssetKind.FUTURE, "overnight", "venue"),
+            (AssetKind.INDEX, "regular", "none"),
+        )
+        for mode, purposes in (
+            ("history", ("research", "backtest")),
+            ("backfill", ("ingest",)),
+        )
+    ),
+    *(
+        FeedCapability(
+            Feed("ibkr", "underlying", "L1"),
+            (asset,),
+            "quote",
+            "event",
+            hours,
+            "native",
+            volume,
+            "live",
+            ("display", "ingest"),
+        )
+        for asset, hours, volume in (
+            (AssetKind.FUTURE, "overnight", "venue"),
+            (AssetKind.INDEX, "regular", "none"),
+        )
     ),
     FeedCapability(
         OPTION_OI, (AssetKind.OPTION,), "option.oi", "1d", "regular", "native", "none"
@@ -252,7 +332,12 @@ class Request:
             or (self.asset is not None and not isinstance(self.asset, AssetKind))
         ):
             raise ValueError("invalid partition request")
-        if self.asset == AssetKind.FUTURE and not re.fullmatch(
+        if self.asset in (AssetKind.FUTURE, AssetKind.INDEX) and self.basis == "native":
+            if self.asset == AssetKind.FUTURE and not future_spec(self.key):
+                raise ValueError("require a dated reference future")
+            if self.asset == AssetKind.INDEX and self.key not in REFERENCE_INDEX_ROOTS:
+                raise ValueError("unsupported reference index")
+        elif self.asset == AssetKind.FUTURE and not re.fullmatch(
             r"(?:ES|NQ)[FGHJKMNQUVXZ][0-9]{1,4}\.XCME", self.key
         ):
             raise ValueError("require a specific CME equity index month contract")
@@ -448,6 +533,8 @@ class Plan:
 
 
 def _gate(req, spec, item, access, now):
+    if spec.feed in FROZEN_STOCKS and not item.synthetic:
+        return "disabled"
     if req.volume != "any" and spec.volume != req.volume:
         return "coverage_mismatch"
     grant = access.get((item.feed, item.series.license))
@@ -543,7 +630,7 @@ def resolve(
     if req.hours == "event" and any(w.calendar != "event-utc-v1" for w in days):
         raise ValueError("use event dates")
     if req.hours == "overnight" and any(
-        not w.calendar.startswith("xcme-") for w in days
+        not w.calendar.startswith(("xcme-", "xcfe-", "globex-")) for w in days
     ):
         raise ValueError("require versioned CME sessions")
     if any(a.spans and a.spans[-1][1] > b.spans[0][0] for a, b in zip(days, days[1:])):
@@ -579,7 +666,34 @@ def resolve(
             continue
         by_day.setdefault(item.window, []).append(item)
     result = []
+    today = EPOCH + timedelta(days=checked_ns // (86400 * 10**9))
+    try:
+        year_ago = today.replace(year=today.year - 1)
+    except ValueError:  # Leap day.
+        year_ago = today.replace(year=today.year - 1, day=28)
     for window in days:
+        if (
+            req.purpose == "hot_cache"
+            and req.frequency == "event"
+            and window.day < year_ago
+        ):
+            result.append(
+                Segment(window, None, "outside L1 retention", "outside_lifecycle")
+            )
+            continue
+        if chosen in (
+            SUMMARY,
+            SUMMARY_DAILY,
+            MINI,
+            MINI_SECOND,
+            *MINI_L1,
+        ) and window.day < (
+            date(2018, 1, 1) if chosen in (SUMMARY, SUMMARY_DAILY) else date(2023, 3, 1)
+        ):
+            result.append(
+                Segment(window, None, "before dataset start", "outside_lifecycle")
+            )
+            continue
         items = by_day.get(window, [])
         if not items:
             reason = conflicts.get(
@@ -633,6 +747,10 @@ def resolve(
             else "only matching feed"
         )
         result.append(Segment(window, selected, gap or reason, gap))
+    # Daily selection must never splice two volume definitions across days.
+    feeds = {s.selected.feed for s in result if s.selected is not None and not s.gap}
+    if feeds.intersection({SUMMARY, MINI}) and len(feeds) > 1:
+        raise ValueError("pin one equity dataset for the entire window")
     return Plan(req, tuple(result))
 
 
@@ -649,6 +767,10 @@ def plan_backfill(plan: Plan):
             if s.gap == "restore_archive"
             else "request_backfill"
             if s.gap == "retryable_missing"
+            and not (
+                plan.request.asset in EQUITIES
+                and plan.request.feed in (TRADES, SEED, *FROZEN_STOCKS)
+            )
             else "review",
             s.gap,
         )

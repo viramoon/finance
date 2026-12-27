@@ -12,7 +12,8 @@ from ..core.source_events import observe, record, status_error
 
 _HOST = "api.hyperliquid.xyz"
 _COINS = ("BTC", "ETH", "SOL")
-_CHANNELS = ("l2Book", "trades", "activeAssetCtx")
+_LIVE_CHANNELS = ("bbo", "trades", "activeAssetCtx")
+_REPLAY_CHANNELS = ("l2Book", "trades", "activeAssetCtx")
 _MAX_MESSAGE = 1024 * 1024
 _TIMEOUT = 10
 
@@ -49,6 +50,8 @@ def _read_metadata(conn, facts):
 
 
 class _NautilusSession:
+    channels = _LIVE_CHANNELS
+
     def __init__(self, transport_error):
         self._messages = asyncio.Queue(maxsize=512)
         self._overflow = False
@@ -118,9 +121,11 @@ def _emit(event, timestamp, **fields):
 
 
 async def _stream_session(session, coins, emit):
-    pending = {(coin, channel) for coin in coins for channel in _CHANNELS}
+    # Only offline transports still speak the legacy snapshot protocol.
+    channels = getattr(session, "channels", _REPLAY_CHANNELS)
+    pending = {(coin, channel) for coin in coins for channel in channels}
     for coin in coins:
-        for channel in _CHANNELS:
+        for channel in channels:
             request = {
                 "method": "subscribe",
                 "subscription": {"type": channel, "coin": coin},
@@ -158,7 +163,7 @@ async def _stream_session(session, coins, emit):
                     coin, kind = subscription.get("coin"), subscription.get("type")
                     if isinstance(coin, str) and isinstance(kind, str):
                         pending.discard((coin, kind))
-        elif channel in _CHANNELS:
+        elif channel in channels:
             emit("frame", timestamp, data=frame)
 
 

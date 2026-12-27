@@ -166,6 +166,27 @@ def sessions(start: date, end: date, *, allow_empty: bool = False) -> list[Sessi
 
 
 @lru_cache(maxsize=1)
+def _futures_calendar():
+    return exchange_calendars.get_calendar(
+        "CMES", start="2007-01-01", end="2100-12-31"
+    ).schedule
+
+
+def futures_days(start: date, end: date) -> tuple[date, ...]:
+    return tuple(d.date() for d in _futures_calendar().loc[str(start) : str(end)].index)
+
+
+@lru_cache(maxsize=1024)
+def futures_session(day: date) -> Session:
+    calendar = _futures_calendar()
+    if str(day) not in calendar.index:
+        raise ValueError("closed futures trade date")
+    opening = calendar.at[str(day), "open"]
+    closing = calendar.at[str(day), "close"]
+    return Session(day, int(opening.value), int(closing.value))
+
+
+@lru_cache(maxsize=1)
 def _minute_offsets() -> dict[date, int]:
     offsets = {}
     seq = 1

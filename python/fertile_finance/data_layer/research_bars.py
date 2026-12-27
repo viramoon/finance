@@ -1,6 +1,6 @@
 """Resolve a closed research session from authenticated History or local evidence.
 
-No broker clients live here. Only a proven miss may enter the two existing
+No broker clients live here. Only a proven miss may enter the approved
 paced acquisition lanes. The live option trade tape is not historical OHLC.
 """
 
@@ -17,7 +17,7 @@ from . import ingest_continuity as continuity
 from .history_archive import History
 from .history_partitions import MINUTE, Partition, document, frames
 from .ingest_index import Index
-from .ingest_minutes import MINUTES, ledger, session_for
+from .ingest_minutes import MINUTES, ledger, session_for, reference_session
 from .option_history.store import (
     MS,
     Settings,
@@ -33,6 +33,8 @@ from .task_demands import (
     ib_demand,
     ib_status,
     listing,
+    market_symbol,
+    has_table,
     option_bounds,
     reference,
     theta_demand,
@@ -49,19 +51,39 @@ class Need:
     symbol: str
     day: date
     frequency: str
+    equity_dataset: str = "equs.summary"
 
     def __post_init__(self):
-        root_name(self.symbol)
-        if self.source not in ("ibkr", "thetadata") or self.frequency not in (
+        if self.source == "thetadata":
+            root_name(self.symbol)
+        else:
+            market_symbol(self.symbol)
+        if self.equity_dataset not in ("equs.mini", "equs.summary") or (
+            self.source == "databento" and reference(self.symbol)
+        ):
+            raise ValueError("invalid equity dataset or instrument")
+        if self.source not in (
+            "ibkr",
+            "thetadata",
+            "databento",
+        ) or self.frequency not in (
             "1m",
             "1d",
         ):
             raise ValueError("invalid research series")
-        session_for(self.day)
+        reference_session(
+            self.day, self.symbol
+        ) if self.source == "ibkr" else session_for(self.day)
 
     @property
     def name(self):
-        asset = "underlying" if self.source == "ibkr" else "options"
+        asset = (
+            self.equity_dataset
+            if self.source == "databento"
+            else "underlying"
+            if self.source == "ibkr"
+            else "options"
+        )
         return (
             f"{self.source}.{asset}.{self.frequency}/{self.symbol}/{self.day}.parquet"
         )
@@ -89,7 +111,11 @@ def _row(kind, table, row) -> dict:
 
 
 def _ib_rows(need, observed, presence, available, asset):
-    session = session_for(need.day)
+    session = (
+        reference_session(need.day, need.symbol)
+        if asset == "future" and len(presence) > 390
+        else session_for(need.day)
+    )
     expected = (session.closes - session.opens) // MINUTE
     if (
         len(presence) != expected
@@ -113,6 +139,15 @@ def _ib_rows(need, observed, presence, available, asset):
             first_available_ns=available,
             start_minute=570,
             end_minute=570 + expected,
+            **(
+                {
+                    "session_open_ns": session.opens,
+                    "session_close_ns": session.closes,
+                    "minute_origin": 570,
+                }
+                if asset == "future"
+                else {}
+            ),
         ),
         (
             dict(minute=m - 1, available_ns=available, **values)
@@ -154,7 +189,11 @@ def _reference(index, record, need):
         or {**row, "bars": None} != meta
     ):
         raise Blocked("contract")
-    session = session_for(need.day)
+    session = (
+        reference_session(need.day, need.symbol)
+        if row["asset"] == "future" and row["expected"] > 390
+        else session_for(need.day)
+    )
     expected = (session.closes - session.opens) // MINUTE
     observed = {int(k): v for k, v in document(bytes(row["bars"])).items()}
     if expected != row["expected"] or len(observed) != row["actual"]:
@@ -267,12 +306,38 @@ def _options(index, record, need, cfg, leaves):
 
 
 class Sources:
-    def __init__(self, base: Path, history: History, options: Settings | None):
+    def __init__(
+        self,
+        base: Path,
+        history: History,
+        options: Settings | None,
+        *,
+        production: bool = False,
+    ):
         self.base = base
         self.history = history
         self.options = options
+        # Old, detached journals can replay their pre-existing assignments.
+        # The production coordinator always pins new stock work to Databento.
+        self.legacy = not production and not any(
+            s.source == "databento" and s.product in ("equs.summary", "equs.mini")
+            for s in history.series.values()
+        )
+        if self.legacy and (base / MINUTES).exists():
+            with ledger(base, MINUTES) as db:
+                self.legacy = not has_table(db, "reference_mode")
 
     def grant(self, need: Need):
+        if need.source == "databento":
+            matches = [
+                (name, s)
+                for name, s in self.history.series.items()
+                if (s.source, s.product, s.channel, s.basis)
+                == ("databento", need.equity_dataset, "bars.1m", "raw_unadjusted")
+            ]
+            if len(matches) != 1:
+                raise Blocked("unconfigured")
+            return matches[0]
         theta = need.source == "thetadata"
         if theta:
             if not self.options:
@@ -340,6 +405,10 @@ class Sources:
                 return bool(
                     settled_slices(work, option_bounds(cfg, need.day, need.symbol))
                 )
+        if need.source == "databento":
+            from . import databento_store as databento
+
+            return databento.ready(self.base, series, need.symbol, need.day)
         if not (self.base / MINUTES).exists():
             return False
         with ledger(self.base, MINUTES) as db:
@@ -400,9 +469,42 @@ class Sources:
     def resolve(self, need: Need, demand: Demand | None, now_ns: int):
         """Resolve a pool miss. A dispatch-time repair cannot enqueue new work."""
         alias, series = self.grant(need)
-        session = session_for(need.day)
+        session = (
+            reference_session(need.day, need.symbol)
+            if need.source == "ibkr"
+            else session_for(need.day)
+        )
         if session.closes > now_ns:
             return None
+        if need.source == "databento":
+            from . import databento_store as databento
+
+            try:
+                part = databento.resolve(
+                    self.base, self.history, alias, need.symbol, need.day
+                )
+                if part is not None:
+                    data = _equity(self.history, part, need, None)
+                    data.metadata.update(
+                        dataset=series.product,
+                        basis=series.basis,
+                        version=series.version,
+                    )
+                    return data
+                if demand is not None:
+                    databento.demand(
+                        self.base,
+                        series,
+                        need.symbol,
+                        need.day,
+                        demand.priority,
+                        task=demand.task,
+                    )
+                return None
+            except ValueError as exc:
+                if str(exc) in ("unlisted", "outside_lifecycle"):
+                    raise Blocked(str(exc)) from None
+                raise
         if series.channel == "bars.1m":
             if not (self.base / MINUTES).exists():
                 return self._archived_equity(need, series)
@@ -460,5 +562,7 @@ class Sources:
                 raise Blocked("unconfigured")
             theta_demand(self.base, self.options, demand, need.day, need.symbol, now_ns)
         else:
+            if not self.legacy and not reference(need.symbol):
+                raise Blocked("unconfigured")
             ib_demand(self.base, series.license, demand, need.day, need.symbol, now_ns)
         return None

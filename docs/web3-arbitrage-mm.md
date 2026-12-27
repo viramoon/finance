@@ -21,7 +21,7 @@
 ## 凭据、时钟与断流
 
 1. 用 [load_web3_credentials](../python/fertile_finance/data_layer/web3_credentials.py) 加载仓库外的私有 JSON 或 YAML 普通文件。权限必须为 `0600`，仅文件所有者读取，拒绝链接。Hyperliquid 使用独立 Agent Wallet 及账户地址，关闭 builder 归因。Binance 通过权限探针确认对应产品交易权限，拒绝提币和划转权限。不要将密钥、账户标识或探针响应写入日志。
-2. 原生接入仅使用[锁定源码构建的 Nautilus](nautilus.md)。先以不同策略标识调用 `nautilus_slot_strategy`，再用 `NautilusSlotRouter.for_nautilus` 绑定槽位、策略和合约，构造监管与协调器，最后对每个策略调用 `bind(coordinator)`。若同所行情客户端有多个，显式传入 `data_client_id`。Binance 永续通过组合标记价事件接收费率，Hyperliquid 分别订阅标记价与费率。
+2. 原生接入仅使用[锁定源码构建的 Nautilus](nautilus.md)。先以不同策略标识调用 `nautilus_slot_strategy`，再用 `NautilusSlotRouter.for_nautilus` 绑定槽位、策略和合约，构造监管与协调器，最后对每个策略调用 `bind(coordinator)`。若同所行情客户端有多个，显式传入 `data_client_id`。联网槽位只订阅 `QuoteTick` 的买卖一档，忽略多档簿回调。仅离线 `simulate` 保留旧 F3 簿回放。Binance 永续通过组合标记价事件接收费率，Hyperliquid 分别订阅标记价与费率。
 3. 调用方提供经过认证的续期传输和 Binance 权限查询。首笔挂单前、存在工作挂单期间由 `DeadMansSwitchSupervisor` 续期。Hyperliquid 使用 `scheduleCancel`，Binance USDⓈ-M 使用 `countdownCancelAll`。Binance 现货只做主动撤单，无法提供期货倒计时保证。独立定时器在没有行情时仍须推进，间隔应小于盘口有效期与续期间隔。
 4. 出现 `gap`、`continuity_unknown`、重置、断连、续期失败或盘口超龄时，撤全组报价，停止新单。年龄上限取监管和组配置中较小者。恢复前重建所有盘口快照，对账持仓与未决单，并由操作员处理相应范围的围栏。只有完成核对后才可 `resume`，重连不会自动清除围栏。
 

@@ -93,6 +93,7 @@ fn entry(row: &Row<'_>) -> Result<StudyEntry> {
             state.as_str(),
             "DISCOVERED"
                 | "CHECKING_DATA"
+                | "PULLING_DATABENTO"
                 | "PULLING_IBKR"
                 | "PULLING_THETADATA"
                 | "PULLING_BOTH"

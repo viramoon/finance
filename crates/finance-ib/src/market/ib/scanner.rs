@@ -195,6 +195,7 @@ impl PaperMarket {
         &self,
         wanted: &[ScannerCode],
     ) -> Result<BTreeSet<ScannerCode>, MarketError> {
+        self.require_legacy_replay()?;
         let doc = self
             .peer
             .while_connected(bounded_request(
@@ -214,6 +215,7 @@ impl PaperMarket {
         code: ScannerCode,
         rows: u16,
     ) -> Result<ScannerStream, MarketError> {
+        self.require_legacy_replay()?;
         if !(1..=50).contains(&rows) {
             return Err(MarketError::InvalidRequest);
         }

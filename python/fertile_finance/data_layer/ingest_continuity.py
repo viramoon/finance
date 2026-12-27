@@ -20,8 +20,16 @@ from .history_partitions import canonical, document, frames, hot_since
 from .history_archive import History, MAX_PARTITION, _locked
 from .history_storage import external, flush
 from .ingest_index import Index
-from .history_partitions import MAX_FRAME
-from .ingest_minutes import MINUTES, OPTIONS, NY, ROOT, closing_fd
+from .history_partitions import MAX_FRAME, Partition
+from .ingest_minutes import (
+    MINUTES,
+    OPTIONS,
+    NY,
+    ROOT,
+    closing_fd,
+    reference_session,
+    session_for,
+)
 from .ingest_snapshots import NAME as DAILY, SCHEMA as DAILY_SQL
 from .option_history.store import NAME as STUDY, SCHEMA as STUDY_SQL
 
@@ -264,6 +272,12 @@ def _row(db, kind, fields, day, symbol, out, budget, captured) -> dict | None:
 
 def partition(index, record):
     day = date.fromisoformat(record["day"])
+    if index.kind == "minutes":
+        job = record["meta"]["jobs"][0]
+        if job[3] == "future" and job[6] > 390:
+            return Partition(
+                index.series, record["shard"], reference_session(day, record["symbol"])
+            )
     (part,) = index.history.window(index.alias, record["shard"], day, day)
     return part
 
@@ -334,12 +348,15 @@ def _checkpoint(
                 (str(datetime.now(NY).date()), limit),
             ).fetchall()
         else:
-            from .ingest_minutes import session_for
-
             if (
                 release
                 or kind not in ("minutes", "study")
-                or session_for(target[0]).closes > time_ns()
+                or (
+                    reference_session(*target)
+                    if kind == "minutes"
+                    else session_for(target[0])
+                ).closes
+                > time_ns()
             ):
                 raise ValueError("expected retained, closed history")
             pending = db.execute(

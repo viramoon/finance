@@ -24,7 +24,7 @@ pub use state::trial::evidence;
 pub(crate) use finance_ib::market::REFERENCE_INDEX_ROOTS;
 
 pub(crate) fn is_reference_index(symbol: &str) -> bool {
-    REFERENCE_INDEX_ROOTS.contains(&symbol)
+    finance_ib::market::index_venue(symbol).is_some()
 }
 
 use crate::{
@@ -163,6 +163,7 @@ impl Owner {
             return Err("competing IB market owners".into());
         }
         let manager = Self::manager(&cfg, load)?;
+        let cfg = cfg.for_owner();
         // Different grants use separate journals but the Terminal connection
         // and IB line budget still belong to a single owner per installation.
         let lease = crate::read_store::lock_directory(&root, std::path::Path::new("market-radar"))
@@ -256,11 +257,12 @@ impl Owner {
         let held = cfg
             .ib
             .as_ref()
-            .filter(|b| b.protect_positions)
+            .filter(|b| !cfg.references_only && b.protect_positions)
             .map(|_| tokio::spawn(protected_symbols(root.clone(), cfg.clone(), tx.clone())));
         let archives = cfg
             .local
             .as_ref()
+            .filter(|_| !cfg.references_only || cfg.ib.is_none())
             .map(|_| tokio::spawn(load_archive(root, cfg.clone(), tx.clone())));
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

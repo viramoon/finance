@@ -18,6 +18,7 @@ from time import time_ns
 from typing import BinaryIO, Iterator
 
 from ..core.epoch import unix_nanos
+from ..core.historical_types import future_spec
 from .history_partitions import (
     INSTRUMENT,
     TOKEN,
@@ -27,6 +28,7 @@ from .history_partitions import (
     document,
     frames,
     hot_since,
+    futures_session,
     pack,
     sessions,
 )
@@ -234,9 +236,17 @@ class History:
 
     def _authorize(self, part: Partition) -> None:
         day = part.session.day
-        if self.by_id.get(part.series.identity) != part.series or sessions(
-            day, day
-        ) != [part.session]:
+        if self.by_id.get(part.series.identity) != part.series:
+            raise ValueError("unapproved history partition")
+        if (
+            part.series.channel == "ingest.rows"
+            and part.series.source == "ibkr"
+            and part.session.closes - part.session.opens > 390 * 60_000_000_000
+            and future_spec(part.instrument.partition(".R")[0]) is not None
+        ):
+            if futures_session(day) != part.session:
+                raise ValueError("invalid futures partition")
+        elif sessions(day, day) != [part.session]:
             raise ValueError("unapproved history partition")
 
     def _install(self, part: Partition, receipt: Receipt, path: Path, hold: int):

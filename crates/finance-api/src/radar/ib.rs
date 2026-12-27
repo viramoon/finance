@@ -9,7 +9,7 @@ use finance_ib::{
     ConnectionManager, IbTransport,
     market::{
         MarketDataType, MarketError, MarketEvent, MarketNotice, MarketSubscription, PaperMarket,
-        QuoteField, RadarContract, option_market_time,
+        QuoteField, RadarContract, breadth_components, option_market_time, signed_reference,
     },
     observations::{self, Outcome, Source},
 };
@@ -53,7 +53,10 @@ async fn listen(
     mut cancel: oneshot::Receiver<()>,
     started: std::time::Instant,
 ) -> Result<Release> {
-    let send = |e| tx.send(Event::Line(day, s.clone(), e));
+    let send = |e| {
+        let local = finance_ib::market::option_market_date(Utc::now()).unwrap_or(day);
+        tx.send(Event::Line(local, s.clone(), e))
+    };
     let mut pending = Some(started);
     let mut silent = false;
     let mut real = false;
@@ -68,7 +71,8 @@ async fn listen(
             _=&mut cancel=>break Ok(()),
             _=tokio::time::sleep_until(stale_at)=>{
                 // An index may remain entirely silent until the opening bell.
-                if delayed||option_market_time(Utc::now()).is_ok_and(|t|silent_timeout(t.num_seconds_from_midnight())){
+                if delayed||(!real && option_market_time(Utc::now()).is_ok_and(|t|
+                    silent_timeout(t.num_seconds_from_midnight()) && t.num_seconds_from_midnight() < 16*3600)){
                     silent=true;
                     denied=true;
                     break Ok(())
@@ -78,6 +82,7 @@ async fn listen(
             }
             message=line.next()=>message,
         };
+        let mut observed_day = None;
         let action = match next {
             Ok(Some(MarketEvent::DataType(ty))) => {
                 real = ty == Some(MarketDataType::Realtime);
@@ -90,7 +95,9 @@ async fn listen(
                     );
                 }
                 delayed = !real;
-                if !real {
+                if real {
+                    stale_at = Instant::now() + Duration::from_secs(180);
+                } else {
                     stale_at = stale_at.min(Instant::now() + Duration::from_secs(10));
                 }
                 (!real).then_some(LineEvent::Delayed)
@@ -102,23 +109,44 @@ async fn listen(
                 Some(LineEvent::Delayed)
             }
             Ok(Some(MarketEvent::Quote {
-                field: QuoteField::LastPrice,
-                value: Some(price),
+                field,
+                value,
                 received_at,
-                ..
-            })) if real && positive_price(price.as_str()).is_some() => {
+                delayed: false,
+            })) if real => {
                 let Ok(t) = option_market_time(received_at) else {
                     continue;
                 };
-                if t.date() != day {
+                observed_day = Some(t.date());
+                if breadth_components(&s)
+                    && !matches!(
+                        field,
+                        QuoteField::BidPrice | QuoteField::AskPrice | QuoteField::BidSize
+                    )
+                {
                     continue;
                 }
                 let ms = t.num_seconds_from_midnight() * 1000 + t.nanosecond() / 1_000_000;
-                stale_at = Instant::now() + Duration::from_secs(180);
-                Some(LineEvent::Last {
-                    ms,
-                    price: price.as_str().into(),
-                })
+                let value = value.filter(|v| match field {
+                    QuoteField::LastPrice if signed_reference(&s) => true,
+                    QuoteField::BidPrice | QuoteField::AskPrice if breadth_components(&s) => {
+                        v.value() >= 0.into()
+                    }
+                    QuoteField::LastPrice | QuoteField::BidPrice | QuoteField::AskPrice => {
+                        positive_price(v.as_str()).is_some()
+                    }
+                    _ => v.value() >= 0.into(),
+                });
+                if value.is_some() {
+                    stale_at = Instant::now() + Duration::from_secs(180);
+                }
+                match (field, value) {
+                    (QuoteField::LastPrice, Some(price)) => Some(LineEvent::Last {
+                        ms,
+                        price: price.as_str().to_owned(),
+                    }),
+                    (field, value) => Some(LineEvent::Quote { ms, field, value }),
+                }
             }
             Ok(Some(MarketEvent::Notice(MarketNotice::Pacing))) => {
                 release = if line.capacity_exhausted() {
@@ -141,10 +169,14 @@ async fn listen(
             Err(error) => break Err(error),
             _ => None,
         };
-        if let Some(e) = action
-            && send(e).await.is_err()
-        {
-            break Ok(());
+        if let Some(e) = action {
+            let forward = match observed_day {
+                Some(date) => tx.send(Event::Line(date, s.clone(), e)).await,
+                None => send(e).await,
+            };
+            if forward.is_err() {
+                break Ok(());
+            }
         }
     };
     // A successful SDK write alone cannot establish entitlement. A cancelled
@@ -199,6 +231,7 @@ impl Active {
 async fn history(
     market: &PaperMarket,
     target: &RadarContract,
+    symbol: &str,
     now: Clock,
     retry: bool,
 ) -> Result<Minutes> {
@@ -211,13 +244,13 @@ async fn history(
     let mut out = Minutes::new();
     for item in rows {
         let stamp = i64::try_from(item.close_ts.get()).map_err(|_| MarketError::Transport)?;
-        let t = option_market_time(DateTime::from_timestamp_nanos(stamp))?;
-        let end = (t.num_seconds_from_midnight() / 60) as u16;
-        if t.date() != now.day || end <= 570 || end > now.settled() {
+        let Some(end) = minute_sync::minute_at(symbol, now, DateTime::from_timestamp_nanos(stamp))
+        else {
             continue;
-        }
+        };
         let b = item.data;
-        let bar = Bar::parse(
+        let bar = Bar::parse_for_symbol(
+            symbol,
             b.open.as_str(),
             b.high.as_str(),
             b.low.as_str(),
@@ -333,6 +366,9 @@ async fn fetch(
         if busy.load(Ordering::Acquire) || !queue.background_ready() || !queue.healthy().await {
             return Ok(None);
         }
+        if minute_sync::reference_kind(&job.symbol).is_none() {
+            return Err(MarketError::InvalidRequest);
+        }
         let target = peer.radar_history_contract(&job.symbol, &job.venue).await?;
         let identity = Identity::confirmed(&target).ok_or(MarketError::UnconfirmedContract)?;
         if !identity.matches(&job.venue, job.con_id) {
@@ -352,7 +388,7 @@ async fn fetch(
         {
             return Err(MarketError::Pacing);
         }
-        let minutes = history(&peer, &target, job.clock, job.is_retry()).await?;
+        let minutes = history(&peer, &target, &job.symbol, job.clock, job.is_retry()).await?;
         Ok(Some(minute_sync::Page {
             day: job.day,
             symbol: job.symbol.clone(),
@@ -467,7 +503,7 @@ async fn session(
     let queue = lane.queue.as_ref();
     let gate = &lane.gate;
     let options = cfg.ib.as_ref().unwrap();
-    let day = plans.borrow().day;
+    let mut day = plans.borrow().day;
     let mut lines = BTreeMap::<String, Active>::new();
     let mut pages = JoinSet::<Page>::new();
     let mut background = JoinSet::<Fetch>::new();
@@ -560,7 +596,20 @@ async fn session(
             let plan=plans.borrow_and_update().clone();
             let idle=!plan.run && background.is_empty() && pending.is_none()
                 && !queue.is_some_and(|q|q.ready(60_000));
-            if *stop.borrow()||tx.is_closed()||idle||plan.day!=day{return Ok(())}
+            if *stop.borrow()||tx.is_closed()||idle{return Ok(())}
+            if plan.day!=day {
+                // Never tear down every live future just to roll the NY journal.
+                // Only regular-session foreground pages are day-relative.
+                if !pages.is_empty() { return Ok(()); }
+                day=plan.day;
+                *attempted=Backfill::default();
+                current.clear();
+            }
+            // Old journals and replay plans have no authority on this peer.
+            if plan.scan || !plan.backfill.is_empty() || !plan.scanner_ids.is_empty()
+                || plan.lines.iter().any(|s| !cfg.live_reference(s, day)) {
+                return Err(MarketError::InvalidConfiguration);
+            }
             if scanner_started && !plan.scan {
                 stop_scan.send_replace(true);
             }
@@ -598,7 +647,7 @@ async fn session(
                 let (s,result)=done.map_err(|_|MarketError::Transport)?;
                 if result.as_ref().is_err_and(fatal){return result.map(|_|())}
                 if plan.lines.contains(&s)&&lines.len()<plan.lines.len(){
-                    if options.scanner.is_some() && let Ok(target)=&result{
+                    if plan.scan && let Ok(target)=&result{
                         let _=tx.send(Event::Confirmed(day,s.clone(),target.con_id())).await;
                         if plan.scanner_ids.get(&s).is_some_and(|id|*id!=target.con_id()){
                             // Discard the scanner attribution and let the next plan
@@ -622,7 +671,7 @@ async fn session(
                     }.await;
                     match admission {
                         Ok(active)=>{lines.insert(s.clone(),active);}
-                        Err(MarketError::NotEntitled|MarketError::UnconfirmedContract|MarketError::InvalidRequest|MarketError::Timeout)=>{
+                        Err(MarketError::NotEntitled|MarketError::UnconfirmedContract|MarketError::InvalidRequest|MarketError::Timeout|MarketError::ExpiredContract)=>{
                             blocked.insert(s.clone(),Instant::now());
                             let _=tx.send(Event::Line(day,s,LineEvent::Denied)).await;
                         }
@@ -649,7 +698,7 @@ async fn session(
             if now.day!=day||pages.len()+background.len()>=3||Instant::now()<page_at||queue.is_some_and(|q|!q.can_dispatch()){continue}
             let at=Instant::now();
             let due=lines.iter()
-                .filter(|(s,_)|now.settled()>570 && !current.contains(*s) && !plan.history_stopped.contains(*s) && attempted.due(s,at))
+                .filter(|(s,_)|now.monitor() && now.settled()>570 && finance_ib::market::REFERENCE_INDEX_ROOTS.contains(&s.as_str()) && !current.contains(*s) && !plan.history_stopped.contains(*s) && attempted.due(s,at))
                 .min_by_key(|(s,_)|attempted.requested.get(*s).copied());
             let (name,target,backfill)=if let Some((s,active))=due{
                 attempted.requested.insert(s.clone(),at);
@@ -703,7 +752,7 @@ async fn session(
                     let actual=Clock::at(Utc::now(),&calendar);
                     if actual.day!=day {return Err(MarketError::Timeout)}
                     sent=Some(Instant::now());
-                    history(&peer,&contract,actual,false).await
+                    history(&peer,&contract,&name,actual,false).await
                 }.await;
                 (name,backfill,identity,result,sent)
             });

@@ -57,6 +57,7 @@ impl Board {
     }
 }
 
+#[derive(Default)]
 pub(super) struct Book {
     boards: Vec<Board>,
     limit: u16,

@@ -47,6 +47,10 @@ impl Settings {
             .map(PathBuf::from)
             .unwrap_or_else(|| dir.join("collector").join(format!("{profile}.yaml")));
         let mut cfg: Self = serde_yaml::from_str(&fs::read_to_string(path)?)?;
+        ensure!(
+            cfg.source == "replay",
+            "disabled collector source: only replay is supported"
+        );
         if let Ok(bind) = env::var("FINANCE_COLLECTOR_BIND") {
             cfg.bind = bind.parse()?;
         }

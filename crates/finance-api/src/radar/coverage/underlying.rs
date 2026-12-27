@@ -9,6 +9,7 @@ fn cause(raw: &str) -> &'static str {
         "calendar" => "calendar",
         "damaged" => "damaged",
         "unselected" => "unselected",
+        "outside_lifecycle" => "outside_lifecycle",
         "timeout" => "timeout",
         "pacing" => "pacing",
         "disconnected" => "disconnected",
@@ -80,7 +81,8 @@ pub(super) fn load(q: &CoverageQuery, db: &Connection, day: &mut Day, asset: &st
             .as_deref()
             .and_then(|s| serde_json::from_str::<SettledSparse>(s).ok())
             .filter(|m| {
-                m.validate(expected_u16, count_u16) && Some(m.cause()) == reason.as_deref()
+                m.validate_for_symbol(&q.symbol, expected_u16, count_u16)
+                    && Some(m.cause()) == reason.as_deref()
             })
         else {
             day.set("blocked", b'x');
@@ -104,14 +106,20 @@ pub(super) fn load(q: &CoverageQuery, db: &Connection, day: &mut Day, asset: &st
             day.reason = Some("damaged".into());
             return Ok(());
         };
-        if !meta.matches_bars(&bars) {
+        if !meta.matches_for_symbol(&q.symbol, &bars) {
             day.set("blocked", b'x');
             day.reason = Some("damaged".into());
             return Ok(());
         }
         day.set("settled_sparse", b'n');
         for (end, bar) in bars {
-            day.bar(end - 1, b'b', bar, asset != "index", None)?;
+            day.bar(
+                day.start + (end - OPEN) - 1,
+                b'b',
+                bar,
+                asset != "index",
+                None,
+            )?;
         }
         return Ok(());
     }
@@ -131,9 +139,9 @@ pub(super) fn load(q: &CoverageQuery, db: &Connection, day: &mut Day, asset: &st
     };
     if bars.len() != count
         || (state == "complete") != (count == expected)
-        || bars
-            .iter()
-            .any(|(m, b)| *m <= OPEN || usize::from(*m - OPEN) > expected || !b.valid())
+        || bars.iter().any(|(m, b)| {
+            *m <= OPEN || usize::from(*m - OPEN) > expected || !b.valid_for_symbol(&q.symbol)
+        })
     {
         day.set("blocked", b'x');
         day.reason = Some("damaged".into());
@@ -159,10 +167,16 @@ pub(super) fn load(q: &CoverageQuery, db: &Connection, day: &mut Day, asset: &st
     if day.state == "pending"
         && let Some((last, _)) = bars.last_key_value()
     {
-        day.span(OPEN, *last, b'n')?;
+        day.span(day.start, day.start + (*last - OPEN), b'n')?;
     }
     for (end, bar) in bars {
-        day.bar(end - 1, b'b', bar, asset != "index", None)?;
+        day.bar(
+            day.start + (end - OPEN) - 1,
+            b'b',
+            bar,
+            asset != "index",
+            None,
+        )?;
     }
     Ok(())
 }

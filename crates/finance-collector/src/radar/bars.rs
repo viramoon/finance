@@ -1,7 +1,8 @@
 //! Prices are stored as precise decimals. The minute is the END of a
 //! completed regular-session bar, in Eastern wall-clock minutes.
-use super::{exact, positive_price};
+use super::exact;
 use chrono::NaiveDate;
+use finance_ib::market::signed_reference;
 use rust_decimal::Decimal as D;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -9,6 +10,8 @@ use utoipa::ToSchema;
 
 pub const OPEN: u16 = 570;
 pub const CLOSE: u16 = 960;
+/// End offsets are always relative to the ledger origin OPEN, including night sessions.
+pub const FUTURE_MINUTES: u16 = 23 * 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bar {
@@ -21,19 +24,34 @@ pub struct Bar {
 
 impl Bar {
     pub fn parse(open: &str, high: &str, low: &str, close: &str, volume: &str) -> Option<Self> {
+        Self::parse_for_symbol("", open, high, low, close, volume)
+    }
+
+    pub fn parse_for_symbol(
+        symbol: &str,
+        open: &str,
+        high: &str,
+        low: &str,
+        close: &str,
+        volume: &str,
+    ) -> Option<Self> {
         let bar = Self {
-            open: positive_price(open)?,
-            high: positive_price(high)?,
-            low: positive_price(low)?,
-            close: positive_price(close)?,
+            open: D::from_str_exact(open).ok()?,
+            high: D::from_str_exact(high).ok()?,
+            low: D::from_str_exact(low).ok()?,
+            close: D::from_str_exact(close).ok()?,
             volume: D::from_str_exact(volume).ok()?,
         };
-        bar.valid().then_some(bar)
+        bar.valid_for_symbol(symbol).then_some(bar)
     }
 
     /// Validate typed values too, e.g. when resuming a staged partial page.
     pub fn valid(&self) -> bool {
-        self.low > D::ZERO
+        self.valid_for_symbol("")
+    }
+
+    pub fn valid_for_symbol(&self, symbol: &str) -> bool {
+        (self.low > D::ZERO || (signed_reference(symbol) && self.low >= D::from(-100_000_000i32)))
             && self.low <= self.open.min(self.close)
             && self.high >= self.open.max(self.close)
             && self.high <= D::from(100_000_000u32)
@@ -219,6 +237,13 @@ pub fn session_bar(bars: &BTreeMap<u16, Bar>, end: u16) -> Option<Bar> {
     if !(OPEN + 1..=CLOSE).contains(&end) {
         return None;
     }
+    aggregate_session(bars, end)
+}
+
+pub fn aggregate_session(bars: &BTreeMap<u16, Bar>, end: u16) -> Option<Bar> {
+    if !(OPEN + 1..=OPEN + FUTURE_MINUTES).contains(&end) {
+        return None;
+    }
     let mut bar = *bars.get(&(OPEN + 1))?;
     for m in OPEN + 2..=end {
         bar.join(*bars.get(&m)?);
@@ -299,6 +324,7 @@ pub fn classify_session_gap(state: &str, reason: Option<&str>, is_option: bool) 
         "checked" if is_option => GapClass::SettledSparse,
         "paused" => GapClass::Isolated,
         "blocked" => match reason {
+            Some("outside_lifecycle") => GapClass::OutsideLifecycle,
             Some("not_entitled" | "denied") => GapClass::Unauthorized,
             Some("parameters" | "oversized" | "contract" | "invalid") => GapClass::Unsupported,
             Some("calendar" | "damaged" | "unselected") => GapClass::Isolated,
@@ -330,7 +356,21 @@ pub struct SettledSparse {
 
 impl SettledSparse {
     pub fn from_session(bars: &BTreeMap<u16, Bar>, end: u16, confirmations: u16) -> Option<Self> {
-        if !(OPEN + 1..=CLOSE).contains(&end) || confirmations < MIN_SPARSE_CONFIRMATIONS {
+        Self::for_symbol("", bars, end, confirmations)
+    }
+
+    pub fn for_symbol(
+        symbol: &str,
+        bars: &BTreeMap<u16, Bar>,
+        end: u16,
+        confirmations: u16,
+    ) -> Option<Self> {
+        let limit = if finance_ib::market::future_spec(symbol).is_some() {
+            OPEN + FUTURE_MINUTES
+        } else {
+            CLOSE
+        };
+        if !(OPEN + 1..=limit).contains(&end) || confirmations < MIN_SPARSE_CONFIRMATIONS {
             return None;
         }
         let expected = end - OPEN;
@@ -338,7 +378,7 @@ impl SettledSparse {
         if observed >= expected
             || bars
                 .iter()
-                .any(|(&m, b)| !(OPEN + 1..=end).contains(&m) || !b.valid())
+                .any(|(&m, b)| !(OPEN + 1..=end).contains(&m) || !b.valid_for_symbol(symbol))
         {
             return None;
         }
@@ -364,7 +404,8 @@ impl SettledSparse {
             presence,
             observed_bar: agg,
         };
-        out.validate(expected, observed).then_some(out)
+        out.validate_for_symbol(symbol, expected, observed)
+            .then_some(out)
     }
 
     pub fn cause(&self) -> &'static str {
@@ -376,8 +417,17 @@ impl SettledSparse {
     }
 
     pub fn validate(&self, expected: u16, observed: u16) -> bool {
+        self.validate_for_symbol("", expected, observed)
+    }
+
+    pub fn validate_for_symbol(&self, symbol: &str, expected: u16, observed: u16) -> bool {
+        let limit = if finance_ib::market::future_spec(symbol).is_some() {
+            FUTURE_MINUTES
+        } else {
+            CLOSE - OPEN
+        };
         self.schema == SETTLED_SPARSE_SCHEMA
-            && (1..=CLOSE - OPEN).contains(&expected)
+            && (1..=limit).contains(&expected)
             && self.expected == expected
             && self.observed == observed
             && observed < expected
@@ -387,12 +437,16 @@ impl SettledSparse {
             && self.presence.bytes().filter(|&c| c == b'b').count() == usize::from(observed)
             && match (observed, self.observed_bar) {
                 (0, None) => true,
-                (1.., Some(bar)) => bar.valid(),
+                (1.., Some(bar)) => bar.valid_for_symbol(symbol),
                 _ => false,
             }
     }
 
     pub fn matches_bars(&self, bars: &BTreeMap<u16, Bar>) -> bool {
+        self.matches_for_symbol("", bars)
+    }
+
+    pub fn matches_for_symbol(&self, symbol: &str, bars: &BTreeMap<u16, Bar>) -> bool {
         if bars.len() != usize::from(self.observed) {
             return false;
         }
@@ -400,7 +454,7 @@ impl SettledSparse {
         for (idx, code) in self.presence.bytes().enumerate() {
             let minute = OPEN + 1 + idx as u16;
             match (code, bars.get(&minute)) {
-                (b'b', Some(&bar)) if bar.valid() => {
+                (b'b', Some(&bar)) if bar.valid_for_symbol(symbol) => {
                     if let Some(current) = &mut agg {
                         current.join(bar);
                     } else {

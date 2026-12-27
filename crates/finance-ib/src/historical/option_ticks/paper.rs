@@ -54,6 +54,9 @@ impl HistoricalOptionSource for PaperOptionHistory<'_> {
         contract: &ConfirmedContract,
         request: HistoricalPageRequest,
     ) -> Result<HistoricalPage, HistoricalIssueReason> {
+        if self.peer.references_only {
+            return Err(HistoricalIssueReason::Unsupported);
+        }
         contract_available(contract, Utc::now())?;
         if !self.peer.is_active() {
             return Err(HistoricalIssueReason::Disconnected);

@@ -14,7 +14,7 @@ from typing import NamedTuple
 
 import pyarrow as pa
 
-from ..core.historical_types import REFERENCE_INDEX_ROOTS as INDICES
+from ..core.historical_types import REFERENCE_INDEX_ROOTS as INDICES, FUTURE_VENUES
 from .history_partitions import canonical
 from .history_storage import external
 
@@ -43,7 +43,7 @@ def listing(symbol: str, venue: str, asset: str, con_id: str = "") -> Listing:
     if (
         not SYMBOL.fullmatch(symbol)
         or symbol in INDICES
-        or symbol.startswith("VX-")
+        or ("-" in symbol and symbol.partition("-")[0] in FUTURE_VENUES)
         or re.fullmatch(r"D?U[0-9]+", symbol)
         or not re.fullmatch(r"[A-Z][A-Z0-9]{0,15}", venue)
         or asset not in ("stock", "etf")

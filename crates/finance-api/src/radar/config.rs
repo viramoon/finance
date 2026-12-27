@@ -11,6 +11,10 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Debug, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// Set at the writer boundary. Never configurable via a private profile.
+    /// An offline projection may still replay the old scanner and line journal.
+    #[serde(skip)]
+    pub(super) references_only: bool,
     #[serde(default)]
     pub budget: RadarBudget,
     #[serde(default)]
@@ -125,12 +129,38 @@ impl Config {
         self.theta.as_ref().filter(|theta| !theta.history_only)
     }
 
+    pub(super) fn for_owner(mut self) -> Self {
+        // Standalone local archives have no IB owner or socket.
+        self.references_only = self.ib.is_some();
+        self
+    }
+
+    pub(super) fn live_reference(&self, symbol: &str, today: NaiveDate) -> bool {
+        self.ib.is_some()
+            && (self.core.contains(symbol) || self.locked.contains(symbol))
+            && (super::is_reference_index(symbol)
+                || finance_ib::market::future_spec(symbol)
+                    .is_some_and(|(_, expiry)| today < expiry))
+    }
+
     pub fn scanner(&self) -> Option<&Scanner> {
+        if self.references_only {
+            return None;
+        }
         self.ib.as_ref()?.scanner.as_ref()
     }
     pub fn capacity(&self) -> RadarBudget {
         let mut b = self.budget.clone();
-        if self.scanner().is_some() && b.scanner.is_none() {
+        if self.references_only {
+            b.core = b.lines.saturating_sub(b.reserve);
+            b.locked = 0;
+            b.premarket = 0;
+            b.expiring = 0;
+            b.flow = 0;
+            b.scanner = None;
+            b.hold_minutes = 0;
+            b.replacement_margin = 0;
+        } else if self.scanner().is_some() && b.scanner.is_none() {
             // Enabling discovery with the stock defaults keeps 95 usable
             // lines and gives up to 20 of those to scanner candidates.
             let seats = 20.min(b.lines.saturating_sub(b.reserve));
@@ -143,7 +173,7 @@ impl Config {
     }
     pub fn validate(&self) -> Result<()> {
         self.budget.validate()?;
-        if let Some(scan) = self.scanner() {
+        if let Some(scan) = self.ib.as_ref().and_then(|b| b.scanner.as_ref()) {
             ensure!(
                 (1..=50).contains(&scan.rows)
                     && (1..=10).contains(&scan.codes.len())
@@ -193,6 +223,17 @@ impl Config {
             );
         }
         if let Some(b) = &self.ib {
+            let today = finance_ib::market::option_market_date(chrono::Utc::now())?;
+            ensure!(
+                self.budget.lines <= 100
+                    && self
+                        .core
+                        .union(&self.locked)
+                        .filter(|s| self.live_reference(s, today))
+                        .count()
+                        <= self.budget.available(),
+                "static references exceed IB line budget"
+            );
             ensure!(
                 permitted(&b.access, "ibkr", "underlying")
                     && b.client_id > 0

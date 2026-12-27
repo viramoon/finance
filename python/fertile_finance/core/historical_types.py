@@ -10,7 +10,53 @@ from .epoch import EPOCH, MAX_UNIX_NS, filter_pre_epoch
 
 EpochPolicy = Literal["reject", "drop"]
 # Keep the cash-equity roster and replay admission aligned with finance_ib::market.
-REFERENCE_INDEX_ROOTS = frozenset({"SPX", "VIX", "VVIX", "XSP", "NDX", "RUT"})
+REFERENCE_INDEX_ROOTS = frozenset(
+    {
+        "SPX",
+        "VIX",
+        "VVIX",
+        "XSP",
+        "NDX",
+        "RUT",
+        "INDU",
+        "AD-NYSE",
+        "VOL-NYSE",
+        "TRIN-NYSE",
+        "TICK-NYSE",
+        "AD-NASD",
+        "VOL-NASD",
+        "TRIN-NASD",
+        "TICK-NASD",
+    }
+)
+FUTURE_VENUES = {
+    "VX": "CFE",
+    "VXM": "CFE",
+    "ES": "CME",
+    "NQ": "CME",
+    "RTY": "CME",
+    "6E": "CME",
+    "SOFR": "CME",
+    "YM": "CBOT",
+    "ZN": "CBOT",
+    "ZB": "CBOT",
+    "GC": "COMEX",
+    "CL": "NYMEX",
+}
+
+
+def future_spec(symbol: str) -> tuple[str, date] | None:
+    root, _, when = symbol.partition("-")
+    if (
+        root not in FUTURE_VENUES
+        or len(when) != 8
+        or not (when.isascii() and when.isdecimal())
+    ):
+        return None
+    try:
+        return FUTURE_VENUES[root], date.fromisoformat(when)
+    except ValueError:
+        return None
 
 
 @dataclass(frozen=True)

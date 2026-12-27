@@ -1,5 +1,7 @@
 # 历史价量批任务
 
+**现行边界**　按 [ADR-0298](adr/ADR-0298-three-source-l1.md)，真实 IB 行情只允许静态参考合约。下文涉及旧股票、期权、深度的订阅、下载及行情探针均已冻结，仅保留历史协议与合成回放。连接探针、只读账户和独立执行边界保持原约定。
+
 F11 提供按日期补拉闭合 bar 和导入 Binance 公开 Spot 逐笔日归档的命令。仅在获准访问源、保存该产品并使用指定本地数据根的部署中运行。每次命令须给出 `--allow-download`，Binance 还须给出 `--enable-binance`。启用 Binance 之前，命令返回 `disabled_by_profile`，网络和数据根均不会被访问。Binance HTTP 451 会结束本次任务并报告 `region_restricted`。
 
 | 来源 | 默认标的 | 口径 |

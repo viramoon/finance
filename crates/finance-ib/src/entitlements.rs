@@ -1,10 +1,7 @@
-use crate::{
-    ConnectionManager, IbConfig, IbTransport,
-    market::{
-        ContractQuery, MarketDataSource, MarketDataType, MarketError, MarketEvidence, MarketNotice,
-        MarketObservation, MarketRequest, MarketSession, MarketSubscription, Product,
-        RequestParameters,
-    },
+use crate::market::{
+    ContractQuery, MarketDataSource, MarketDataType, MarketError, MarketEvidence, MarketNotice,
+    MarketObservation, MarketRequest, MarketSession, MarketSubscription, Product,
+    RequestParameters,
 };
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -356,24 +353,12 @@ impl ProbeReport {
     }
 }
 
-/// Run a bounded, one-line-at-a-time permission test on the verified read-only session.
+/// The old equity/OPRA sweep has no eligible production configuration.
 pub async fn probe_entitlements(options: ProbeOptions) -> ProbeReport {
-    let config = match IbConfig::load() {
-        Ok(config) => config,
-        Err(_) => return ProbeReport::unavailable(options, Reason::InvalidConfiguration),
-    };
-    let read_timeout = Duration::from_millis(config.read_timeout_ms);
-    let manager = match ConnectionManager::new(config, IbTransport) {
-        Ok(manager) => manager,
-        Err(_) => return ProbeReport::unavailable(options, Reason::InvalidConfiguration),
-    };
-    let market = match manager.open_market().await {
-        Ok(market) => market,
-        Err(error) => return ProbeReport::unavailable(options, error.into()),
-    };
-    probe_open_market(&market, options, read_timeout).await
+    ProbeReport::unavailable(options, Reason::InvalidConfiguration)
 }
 
+#[cfg(test)]
 pub(crate) async fn probe_open_market(
     market: &crate::market::PaperMarket,
     options: ProbeOptions,

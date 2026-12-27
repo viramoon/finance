@@ -1,6 +1,6 @@
 # Drive 研究任务与按次 Colab
 
-新任务只投递到 Google Drive 的 `research-in`。生产机核对行情和云端文件，在参与实验的每个标的、每个 XNYS 交易日都已有可读分区后申请 Colab。研究者自行选择特征、因子组合、训练和验证方法。设计见 [ADR-0219](adr/ADR-0219-drive-colab-tasks.md)，进度见[只读 API](api.md#私有研究计划)。
+新任务只投递到 Google Drive 的 `research-in`。生产机核对行情和云端文件，在参与实验的每个标的、每个相应市场交易日都已有可读分区后申请 Colab。研究者自行选择特征、因子组合、训练和验证方法。设计见 [ADR-0219](adr/ADR-0219-drive-colab-tasks.md)，进度见[只读 API](api.md#私有研究计划)。
 
 ## 投递一个任务
 
@@ -11,7 +11,8 @@
 |字段|约定|
 |---|---|
 |`schema`、`task_id`、`payload_sha256`|固定 `colab-task.v1`。代号为 1 至 64 个 ASCII 字母、数字、下划线或连字符，首字符为字母或数字，不用账号样式或个人信息。载荷摘要为 64 位小写十六进制|
-|`symbols`|1 至 500 个不重复的大写代码。默认是 IBKR 股票、ETF、已批准指数或指定到期日的 VX|
+|`symbols`|1 至 500 个不重复代码。股票与 ETF 走 Databento，参考指数及 ROOT-YYYYMMDD 期货走获准 IBKR 清单|
+|`equity_dataset`|可选，默认 `EQUS.SUMMARY`。日内同源回测须显式传 `EQUS.MINI`。覆盖不够不换源|
 |`asset_type`、`option_roots`|可选。仅期权时设 `asset_type` 为 `option`，`symbols` 全部解释为 ThetaData 精确期权根。混合任务保留默认 `underlying`，另在 `option_roots` 中列出至多 500 个不重复期权根。两种写法互斥。SPX 和 SPXW 各自核对，不合并系列|
 |`start_date`、`end_date`、`frequency`|含首尾的 `YYYY-MM-DD`，2007 至 2100 年，频率 `1m` 或 `1d`。去除休市日后须有 1 至 100000 个来源、代码、交易日组合。未来会话等待闭合或任务到期|
 |`colab`|仅含 `hardware`、`timeout_seconds` 和 `entrypoint`。硬件为 CPU、T4、L4、A100 或 H100。超时为 60 至 86400 整秒。入口为包内已存在的相对 `.py` 或 `.ipynb` 路径|
@@ -50,11 +51,11 @@ Path("manifest-" + sha256(data).hexdigest() + ".json").write_bytes(data)
 
 ## 数据与运行约定
 
-分区路径为 `<series>/<symbol>/<YYYY-MM-DD>.parquet`。系列名为 `ibkr.underlying.1m`、`ibkr.underlying.1d`、`thetadata.options.1m`、`thetadata.options.1d`。分区及同名附加 `.json` 的摘要清单按唯一 ID 回读。摘要绑定系列授权版本、路径、字节数和 SHA-256，使用主机侧认证。目录同名冲突或损坏时停止使用该分区。无副本的证明不足时不会直接请求行情源。
+分区路径为 `<series>/<symbol>/<YYYY-MM-DD>.parquet`。股票系列为 `databento.equs.summary.1m`、`databento.equs.mini.1m` 或各自的 1d 研究聚合，其他系列为 `ibkr.underlying.1m`、`ibkr.underlying.1d`、`thetadata.options.1m`、`thetadata.options.1d`。分区及同名附加 `.json` 的摘要清单按唯一 ID 回读。摘要绑定系列授权版本、路径、字节数和 SHA-256，使用主机侧认证。目录同名冲突或损坏时停止使用该分区。无副本的证明不足时不会直接请求行情源。
 
 - `research-bars.v1` 的 `minute` 为纽约时间从午夜起算的起始分钟，日线为空。`available_ns` 为首次可见的 UTC 纳秒。OHLCV、执行价和成交笔数用精确文本，按日汇总时每个到期日、执行价和权利类型分别计算。确认全天无实测柱时保留零行 Parquet 及采集证据。现金指数不提供股票成交量，分钟和日线的该列均为空。正股实测零量保留为精确的零。ThetaData 明确返回的零成交记录保留零量和空价格。元数据 `coverage` 记录实收状态，`validity_flags` 预留为空对象。下游清洗和有效性标记另见 [#245](https://github.com/viramoon/finance/issues/245)。
-- 先核对研究池，再核对[双副本归档](history-archive.md)和本地原始证据。两路按小批次交替核对，单独补传未同步分区。采集端离线时仍可使用获准的现有分区和冷归档。正股本地账本尚未恢复时，只依据已认证的交接水位和当日名录定位存档，不猜测交易场所。仅为剩余缺口登记[IBKR](integrations/market-ingest.md)或[ThetaData](integrations/option-history.md)需求。拒权、无效合约或重试耗尽会阻断严格任务。暂时离线、缺授权信号、限流、未闭合或仍待重试均不能据此部分放行。
-- `DISCOVERED` 和 `CHECKING_DATA` 后按实际缺口显示 `PULLING_IBKR`、`PULLING_THETADATA` 或 `PULLING_BOTH`。每批完成就归档和补传。`SYNCING_CLOUD` 后进入 `READY_FOR_COLAB`，排队时定期复查外部补传。派发前再查全部文件摘要。此时丢失的文件只允许从已授权存档或本地副本补传，仍须匹配原摘要。本地先记 `active_session`，核对 `research-out/claim-<manifest_sha256>.json` 后才允许申请。重复任务不重开，代号冲突另写 `CONFLICT`。
+- 先核对研究池，再核对[双副本归档](history-archive.md)和本地原始证据。三路按小批次交替核对，单独补传未同步分区。采集端离线时仍可使用获准的现有分区和冷归档。正股本地账本尚未恢复时，只依据已认证的交接水位和当日名录定位存档，不猜测交易场所。仅为剩余缺口登记[Databento 或 IBKR](integrations/market-ingest.md)或[ThetaData](integrations/option-history.md)需求。拒权、无效合约或重试耗尽会阻断严格任务。暂时离线、缺授权信号、限流、未闭合或仍待重试均不能据此部分放行。
+- `DISCOVERED` 和 `CHECKING_DATA` 后按实际缺口显示 `PULLING_DATABENTO`、`PULLING_IBKR`、`PULLING_THETADATA` 或 `PULLING_BOTH`（多源）。每批完成就归档和补传。`SYNCING_CLOUD` 后进入 `READY_FOR_COLAB`，排队时定期复查外部补传。派发前再查全部文件摘要。此时丢失的文件只允许从已授权存档或本地副本补传，仍须匹配原摘要。本地先记 `active_session`，核对 `research-out/claim-<manifest_sha256>.json` 后才允许申请。重复任务不重开，代号冲突另写 `CONFLICT`。
 - `google-colab-cli 0.8.1` 仅上传 `payload.zip` 和解析后的 `manifest.json`，固定加载器在 VM 内按摘要取 `inputs.json` 与明文 Parquet，目录为 `/content/data`。解析清单包含实际 `symbols`、`option_roots`、明确的 `excluded` 列表与截止时间。脚本的第一个参数为该清单路径，工作目录为 `/content/study`。Notebook 在 VM 中通过 Jupyter 执行。结果写入 `/content/outputs`，远端打包为 `outputs-<摘要>.zip`，写入绑定认领摘要的 `result-<摘要>.json`。
 - `RUNNING_COLAB` 期间允许继续核对其他任务。执行返回后在剩余时限内核对结果和产出 ID，随后强制回收。异常、超时或重启都先回收，再从回执对账。控制端回执为 `receipt-<manifest_sha256>.json`，含终态、缺失明细、排除代码和结果摘要。终态清理属于自己的需求，保留共享作业和来源拒绝。回执断线重试只写相同字节。
 

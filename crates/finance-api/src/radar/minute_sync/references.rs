@@ -1,8 +1,9 @@
-//! Explicit cash-session comparisons, independent of the dated equity roster.
-use super::{Clock, Config, OPEN, cutoff, session};
+//! Explicit reference contracts, independent of the retired equity roster.
+use super::{Clock, Config, OPEN, windows};
 use crate::radar::config::{Broker, FullMarket};
 use anyhow::{Context, Result, ensure};
-use chrono::{Duration, NaiveDate};
+use chrono::NaiveDate;
+use finance_ib::market::{future_spec, index_venue};
 use rusqlite::{Connection, params};
 use std::collections::BTreeMap;
 
@@ -15,30 +16,25 @@ pub(in crate::radar) fn reference_kind(symbol: &str) -> Option<&'static str> {
 }
 
 fn expiry(symbol: &str) -> Option<NaiveDate> {
-    let raw = symbol.strip_prefix("VX-")?;
-    if raw.len() != 8 || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    NaiveDate::parse_from_str(raw, "%Y%m%d").ok()
+    future_spec(symbol).map(|(_, expiry)| expiry)
 }
 
 fn venue<'a>(ib: &'a Broker, symbol: &str) -> &'a str {
-    ib.venues.get(symbol).map_or(
-        match symbol {
-            "NDX" => "NASDAQ",
-            _ if symbol.starts_with("VX-") => "CFE",
-            _ => "CBOE",
-        },
-        String::as_str,
-    )
+    ib.venues
+        .get(symbol)
+        .map(String::as_str)
+        .or_else(|| index_venue(symbol))
+        .or_else(|| future_spec(symbol).map(|(exchange, _)| exchange))
+        .unwrap_or_default()
 }
 
 pub(in crate::radar) fn valid_references(ib: &Broker, market: &FullMarket) -> bool {
-    market.references.len() <= 64
+    market.references.len() <= 100
         && market.references.iter().all(|(symbol, since)| {
             *since >= NaiveDate::from_ymd_opt(2007, 1, 3).unwrap()
                 && reference_kind(symbol).is_some()
-                && expiry(symbol).is_none_or(|end| *since < end && venue(ib, symbol) == "CFE")
+                && future_spec(symbol)
+                    .is_none_or(|(exchange, end)| *since < end && venue(ib, symbol) == exchange)
         })
 }
 
@@ -50,7 +46,9 @@ pub(super) fn matches(
     day: NaiveDate,
 ) -> bool {
     let Some(kind) = reference_kind(symbol) else {
-        return !symbol.starts_with("VX-") && matches!(asset, "stock" | "etf");
+        return !cfg.references_only
+            && !symbol.starts_with("VX-")
+            && matches!(asset, "stock" | "etf");
     };
     asset == kind
         && cfg.ib.as_ref().is_some_and(|ib| {
@@ -66,7 +64,7 @@ pub(super) fn matches(
 }
 
 fn insert(db: &Connection, end: Clock, symbol: &str, primary: &str) -> Result<()> {
-    let due = (end.utc - Duration::minutes(i64::from(end.close - OPEN - 1))).timestamp_millis();
+    let due = windows::first_due(end);
     let asset = reference_kind(symbol).context("unsupported reference")?;
     db.prepare_cached("INSERT INTO jobs(day,symbol,venue,asset,source,expected,state,due_ms)
         VALUES(?1,?2,?3,?4,'ibkr',?5,'waiting',?6)
@@ -76,7 +74,7 @@ fn insert(db: &Connection, end: Clock, symbol: &str, primary: &str) -> Result<()
     Ok(())
 }
 
-pub(super) fn plan(db: &Connection, cfg: &Config, end: Clock) -> Result<()> {
+pub(super) fn plan(db: &Connection, cfg: &Config, day: NaiveDate) -> Result<()> {
     let ib = cfg.ib.as_ref().context("missing IB")?;
     for (symbol, since) in &ib
         .full_market
@@ -84,8 +82,16 @@ pub(super) fn plan(db: &Connection, cfg: &Config, end: Clock) -> Result<()> {
         .context("missing history")?
         .references
     {
-        if end.day >= *since && expiry(symbol).is_none_or(|last| end.day < last) {
-            insert(db, end, symbol, venue(ib, symbol))?;
+        if day >= *since
+            && expiry(symbol).is_none_or(|last| day < last)
+            && windows::close(day, symbol, cfg) > OPEN
+        {
+            insert(
+                db,
+                windows::end(day, symbol, cfg)?,
+                symbol,
+                venue(ib, symbol),
+            )?;
         }
     }
     Ok(())
@@ -133,6 +139,9 @@ pub(super) fn reconcile(db: &mut Connection, cfg: &Config, planned: NaiveDate) -
         "CREATE TABLE IF NOT EXISTS reference_scope(
         symbol TEXT PRIMARY KEY, since TEXT NOT NULL, venue TEXT NOT NULL) WITHOUT ROWID;",
     )?;
+    // Old VX scopes planned XNYS sessions only. Revisit the date range once
+    // on upgrade so that missing CMES holidays also acquire their own jobs.
+    let upgrade = tx.execute("INSERT OR IGNORE INTO reference_mode VALUES(1)", [])? == 1;
     let prior = checked_scope(&tx, cfg)?;
     for (symbol, first) in &prior {
         let until = selected.get(symbol).copied().unwrap_or(NaiveDate::MAX);
@@ -156,7 +165,11 @@ pub(super) fn reconcile(db: &mut Connection, cfg: &Config, planned: NaiveDate) -
         }
     }
     for (symbol, start) in selected {
-        let old = prior.get(symbol).copied().unwrap_or(NaiveDate::MAX);
+        let old = if upgrade && expiry(symbol).is_some() {
+            NaiveDate::MAX
+        } else {
+            prior.get(symbol).copied().unwrap_or(NaiveDate::MAX)
+        };
         if old == *start {
             continue;
         }
@@ -166,8 +179,8 @@ pub(super) fn reconcile(db: &mut Connection, cfg: &Config, planned: NaiveDate) -
             .iter_days()
             .take_while(|d| *d <= planned && *d < limit)
         {
-            if session::close(day, cfg) > OPEN {
-                insert(&tx, cutoff(day, cfg)?, symbol, primary)?;
+            if windows::close(day, symbol, cfg) > OPEN {
+                insert(&tx, windows::end(day, symbol, cfg)?, symbol, primary)?;
             }
         }
         tx.execute(

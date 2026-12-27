@@ -56,6 +56,34 @@ fn good_friday(day: NaiveDate) -> bool {
     NaiveDate::from_ymd_opt(y, (n / 31) as u32, (n % 31 + 1) as u32)
         .is_some_and(|easter| day.checked_add_days(Days::new(2)) == Some(easter))
 }
+/// Conservative CMES schedule mirrored by exchange_calendars in Python.
+/// The ledger origin remains 570, but each slot represents a minute since
+/// 18:00 New York on the previous date. Weekends never include a DST jump.
+pub(super) fn futures_close(day: NaiveDate) -> u16 {
+    let (m, d, w) = (day.month(), day.day(), day.weekday());
+    let mon = w == Weekday::Mon;
+    if matches!(w, Weekday::Sat | Weekday::Sun)
+        || observed(day, 1, 1)
+        || good_friday(day)
+        || observed(day, 12, 25)
+        || matches!(
+            (day.year(), m, d),
+            (2007, 1, 2) | (2018, 12, 5) | (2025, 1, 9)
+        )
+    {
+        return 0;
+    }
+    let early = (mon && matches!(m, 1 | 2) && (15..=21).contains(&d))
+        || (mon && m == 5 && d >= 25)
+        || (day.year() >= 2022 && observed(day, 6, 19))
+        || observed(day, 7, 4)
+        || (mon && m == 9 && d <= 7)
+        || (m == 11 && w == Weekday::Thu && (22..=28).contains(&d))
+        || (m == 11 && w == Weekday::Fri && (23..=29).contains(&d))
+        || (m == 12 && d == 24);
+    OPEN + if early { 19 * 60 } else { 23 * 60 }
+}
+
 pub(super) fn close(day: NaiveDate, cfg: &Config) -> u16 {
     if let Some(m) = cfg.sessions.get(&day) {
         return *m;

@@ -53,6 +53,14 @@ pub struct PaperMarket {
 }
 
 impl PaperMarket {
+    // Legacy interface remains usable by the in-memory replay transport only.
+    fn require_legacy_replay(&self) -> Result<(), MarketError> {
+        if self.peer.references_only {
+            return Err(MarketError::InvalidRequest);
+        }
+        Ok(())
+    }
+
     /// Historical option pages use the same account verification and contract
     /// cache, with the caller's external data root for the shared pacing lock.
     pub fn option_history(
@@ -68,16 +76,18 @@ impl PaperMarket {
             timeout: bound,
             confirmed: Mutex::new(HashMap::new()),
         };
-        // This is a session-wide preference. Gateway can still return type 1
-        // for an entitled request. Only callbacks identify the actual type.
+        // Production references request live data only. The callback still
+        // determines the actual latency class for each individual line.
+        let preferred = if market.peer.references_only {
+            IbDataType::Realtime
+        } else {
+            IbDataType::Delayed
+        };
         market
             .peer
             .while_connected(bounded_request(
                 bound,
-                market
-                    .peer
-                    .client
-                    .switch_market_data_type(IbDataType::Delayed),
+                market.peer.client.switch_market_data_type(preferred),
             ))
             .await?;
         Ok(market)
@@ -249,6 +259,7 @@ impl MarketDataSource for PaperMarket {
     type Subscription = PaperSubscription;
 
     async fn confirm(&self, query: &ContractQuery) -> Result<ConfirmedContract, MarketError> {
+        self.require_legacy_replay()?;
         self.peer
             .while_connected(async {
                 let contract = sdk_query(query)?;
@@ -266,6 +277,7 @@ impl MarketDataSource for PaperMarket {
     }
 
     async fn subscribe(&self, request: &MarketRequest) -> Result<Self::Subscription, MarketError> {
+        self.require_legacy_replay()?;
         if !self.peer.is_active() {
             return Err(self.peer.inactive_market_error());
         }
@@ -310,7 +322,13 @@ impl PaperMarket {
             peer: self.peer.clone(),
             timeout: self.timeout,
             request_id,
-            product,
+            volume: product == Product::Opra
+                || matches!(
+                    contract.security_type,
+                    SecurityType::Future | SecurityType::Index
+                ),
+            reference: (contract.security_type == SecurityType::Index)
+                .then(|| contract.symbol.as_str().to_owned()),
             interest_right,
             pending: None,
             line_limit: false,
@@ -567,7 +585,8 @@ pub struct PaperSubscription {
     peer: Arc<PaperPeer>,
     timeout: Duration,
     request_id: i32,
-    product: Product,
+    volume: bool,
+    reference: Option<String>,
     interest_right: Option<OptionRight>,
     pending: Option<MarketEvent>,
     line_limit: bool,
@@ -630,10 +649,14 @@ impl MarketSubscription for PaperSubscription {
                         Ok(SubscriptionItem::Data(ExactTickTypes::Size {
                             tick_type: TickType::Volume | TickType::DelayedVolume,
                             ..
-                        })) if self.product != Product::Opra => continue,
+                        })) if !self.volume => continue,
                         Ok(SubscriptionItem::Data(tick)) => {
-                            let (event, pending) =
-                                tick_events(tick, self.interest_right, Utc::now());
+                            let (event, pending) = tick_events_for(
+                                tick,
+                                self.interest_right,
+                                Utc::now(),
+                                self.reference.as_deref(),
+                            );
                             if let Some(event) = event {
                                 self.pending = pending;
                                 return Ok(Some(event));
@@ -698,10 +721,20 @@ fn generic_interest(value: f64) -> Option<DecimalText> {
     None
 }
 
+#[cfg(test)]
 fn tick_events(
     tick: ExactTickTypes,
     interest_right: Option<OptionRight>,
     now: DateTime<Utc>,
+) -> (Option<MarketEvent>, Option<MarketEvent>) {
+    tick_events_for(tick, interest_right, now, None)
+}
+
+fn tick_events_for(
+    tick: ExactTickTypes,
+    interest_right: Option<OptionRight>,
+    now: DateTime<Utc>,
+    index: Option<&str>,
 ) -> (Option<MarketEvent>, Option<MarketEvent>) {
     let single = match tick {
         ExactTickTypes::Other(TickTypes::MarketDataType(data_type)) => {
@@ -714,7 +747,21 @@ fn tick_events(
             }))
         }
         ExactTickTypes::Price { tick, size } => {
-            let price = quote_event(&tick.tick_type, positive_decimal(tick.price), now);
+            let value = if index.is_some_and(super::signed_reference)
+                && matches!(tick.tick_type, TickType::Last | TickType::DelayedLast)
+            {
+                decimal(tick.price)
+            } else if index.is_some_and(super::breadth_components)
+                && matches!(
+                    tick.tick_type,
+                    TickType::Bid | TickType::Ask | TickType::DelayedBid | TickType::DelayedAsk
+                )
+            {
+                nonnegative_decimal(tick.price)
+            } else {
+                positive_decimal(tick.price)
+            };
+            let price = quote_event(&tick.tick_type, value, now);
             let size = size
                 .and_then(|(tick_type, size)| quote_event(&tick_type, quantity(Some(size)), now));
             return if price.is_some() {

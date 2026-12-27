@@ -1,5 +1,7 @@
 # 历史期权链
 
+**现行期权入口**　[ThetaData Options Pro](integrations/option-history.md) 独占期权。本文的 IBKR 和 Databento OPRA 是冻结的离线兼容协议及成本模型，真实会话不再确认、订阅或下载此类合约。
+
 `finance_collector::option_history` 是本地 Rust 库。调用者提供候选合约集，查询返回各合约的闭合价量 bar 或可得性状态。调用在已有进程内完成，价量结果返回调用方。节流状态使用既有历史任务目录。
 
 获准的行情所有者可将已取得的 F12 批次接入第三批 HTTP 查询。页面请求读取内存中的历史窗口及可得性状态。[第三批历史期权接口](api.md#第三批读契约)

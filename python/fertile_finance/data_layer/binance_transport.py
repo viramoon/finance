@@ -10,7 +10,7 @@ import argparse
 import asyncio
 from collections.abc import Callable, Iterator
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 import json
@@ -38,6 +38,7 @@ class Market:
     depth_stream: str
     trade_stream: str
     trade_topic: str
+    book_topic: str | None = "depth@100ms"
 
 
 SPOT = Market(
@@ -54,6 +55,12 @@ PERPETUAL = Market(
     "wss://fstream.binance.com/market/stream",
     "aggTrade",
 )
+
+
+# Spot JSON bookTicker has no exchange timestamp. The event contract
+# requires one, so publish only timestamped spot trades. Futures supply E.
+LIVE_SPOT = replace(SPOT, book_topic=None)
+LIVE_PERPETUAL = replace(PERPETUAL, book_topic="bookTicker")
 
 
 class FetchFailure(Exception):
@@ -76,6 +83,8 @@ def retry_delay(value: str) -> int | None:
 
 
 async def rest(client: HttpClient, url: str, params: dict[str, str | int]) -> dict:
+    if url.endswith("/depth"):
+        raise FetchFailure()
     with observe("binance") as facts:
         response = await client.get(url, params=params)
         if response.status != 200:
@@ -113,6 +122,8 @@ async def watch_stream(
         WebSocketConfig,
     )
 
+    if "@depth" in url:
+        raise FetchFailure()
     queue = asyncio.Queue(maxsize=256)
     overflow = False
 
@@ -169,6 +180,10 @@ async def watch_stream(
                     break
                 data = json.loads(raw)["data"]
                 symbol = data["s"]
+                # A legacy replay can inject a diff through an unsubscribed
+                # transport. A live stream never accepts a depth frame.
+                if data.get("e") == "depthUpdate" and "?streams=" in url:
+                    raise FetchFailure()
                 if symbol not in symbols:
                     raise FetchFailure()
                 emit_frame(
@@ -213,7 +228,7 @@ async def collect_market(
 ) -> None:
     params = (
         {"symbols": json.dumps(symbols, separators=(",", ":"))}
-        if market == SPOT
+        if market.name == SPOT.name
         else {}
     )
     data = await rest(client, f"{market.http}/exchangeInfo", params)
@@ -223,13 +238,17 @@ async def collect_market(
     )
 
     lower = [symbol.lower() for symbol in symbols]
-    depth = [f"{symbol}@depth@100ms" for symbol in lower]
+    depth = (
+        [f"{symbol}@{market.book_topic}" for symbol in lower]
+        if market.book_topic
+        else []
+    )
     trades = [f"{symbol}@{market.trade_topic}" for symbol in lower]
 
     def url(base: str, topics: list[str]) -> str:
         return f"{base}?streams={'/'.join(topics)}"
 
-    if market == SPOT:
+    if market.name == SPOT.name:
         await watch_stream(
             client,
             market,
@@ -282,7 +301,11 @@ def primary_failure(error: BaseException) -> FetchFailure:
 
 
 async def run(
-    spot: bool, perpetual: tuple[str, ...], emit_frame: Callable[[dict], None]
+    spot: bool,
+    perpetual: tuple[str, ...],
+    emit_frame: Callable[[dict], None],
+    *,
+    markets: tuple[Market, Market] = (SPOT, PERPETUAL),
 ) -> None:
     from nautilus_trader.core.nautilus_pyo3 import HttpClient
 
@@ -290,10 +313,12 @@ async def run(
         client = HttpClient(header_keys=["retry-after"], timeout_secs=8)
         async with asyncio.TaskGroup() as group:
             if spot:
-                group.create_task(collect_market(client, SPOT, SYMBOLS, emit_frame))
+                group.create_task(
+                    collect_market(client, markets[0], SYMBOLS, emit_frame)
+                )
             if perpetual:
                 group.create_task(
-                    collect_market(client, PERPETUAL, perpetual, emit_frame)
+                    collect_market(client, markets[1], perpetual, emit_frame)
                 )
     except Exception as error:
         failure = primary_failure(error)
@@ -306,12 +331,18 @@ async def run(
         )
 
 
+async def run_live(
+    spot: bool, perpetual: tuple[str, ...], emit_frame: Callable[[dict], None]
+) -> None:
+    await run(spot, perpetual, emit_frame, markets=(LIVE_SPOT, LIVE_PERPETUAL))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--spot", action="store_true")
     parser.add_argument("--perpetual", choices=SYMBOLS, nargs="+", default=[])
     args = parser.parse_args()
-    asyncio.run(run(args.spot, tuple(args.perpetual), emit))
+    asyncio.run(run_live(args.spot, tuple(args.perpetual), emit))
 
 
 if __name__ == "__main__":

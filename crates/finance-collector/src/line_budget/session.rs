@@ -74,15 +74,15 @@ fn incomplete_metadata(error: MarketError) -> bool {
 }
 
 impl LineScheduler {
-    /// The caller owns the designated IB market client ID and runs one scheduler.
-    /// Dropping the stop sender or setting it to true ends the session.
+    /// Preserve handle shutdown semantics without ever opening the legacy
+    /// equity/OPRA/depth session, even when called outside finance-api.
     pub async fn run_paper(
         self,
-        manager: &ConnectionManager<IbTransport>,
+        _manager: &ConnectionManager<IbTransport>,
         stop: watch::Receiver<bool>,
     ) -> Result<(), MarketError> {
         self.run(
-            |pacing| async move { manager.open_market_with_pacing(&pacing).await },
+            |_| async { Err::<PaperMarket, _>(MarketError::InvalidConfiguration) },
             stop,
         )
         .await

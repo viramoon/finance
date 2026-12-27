@@ -14,6 +14,7 @@ import pyarrow.parquet as pq
 
 from ..core.market_protocol import DecimalText
 from .history_partitions import canonical, document
+from .ingest_minutes import _row, future_spec, reference_session
 from .research_bars import Evidence, Need, Sources
 from .task_demands import Blocked
 
@@ -47,9 +48,17 @@ def _minutes(need: Need, evidence: Evidence) -> Iterator[dict]:
         fields = {k: row[k] for k in PRICES}
         # Cash indices do not report share volume. The radar's internal
         # placeholder is not an observation (including at daily frequency).
+        if need.source == "ibkr":
+            _row(
+                row,
+                False,
+                reference=need.symbol
+                if evidence.metadata["asset"] == "index"
+                else None,
+            )
         if need.source == "ibkr" and evidence.metadata["asset"] == "index":
             volume = None
-        elif need.source == "ibkr":
+        elif need.source in ("ibkr", "databento"):
             volume = DecimalText(row["volume"])
         elif type(row["volume"]) is int:
             volume = DecimalText(str(row["volume"]))
@@ -74,7 +83,7 @@ def _minutes(need: Need, evidence: Evidence) -> Iterator[dict]:
                     raise Blocked("invalid")
             elif not row["trades"]:
                 raise Blocked("invalid")
-        if need.source == "ibkr" or row["volume"]:
+        if need.source != "thetadata" or row["volume"]:
             for key in PRICES:
                 DecimalText(row[key])
         yield dict(
@@ -169,6 +178,9 @@ class Pool:
         _, series = self.sources.grant(need)
         options = self.sources.options
         profile: list[str | int] = [series.identity]
+        if need.source == "ibkr" and future_spec(need.symbol):
+            session = reference_session(need.day, need.symbol)
+            profile.extend(("cmes-v1", session.opens, session.closes))
         if need.source == "thetadata" and options:
             profile.extend(options.bounds(need.day, need.symbol))
         return dict(

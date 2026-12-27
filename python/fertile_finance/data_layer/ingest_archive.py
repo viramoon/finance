@@ -19,6 +19,8 @@ from ..core.epoch import unix_nanos
 from ..core.object_ref import ObjectRef
 from .source_plan import (
     SEED,
+    MINI,
+    SUMMARY,
     TRADES,
     Access,
     Candidate,
@@ -214,7 +216,16 @@ def _settled_sparse_presence(row, expected: int) -> str | None:
         )
         vol = Decimal(observed_bar["volume"])
         if not (
-            Decimal(0) < low <= min(o, c) <= max(o, c) <= h <= Decimal(100_000_000)
+            (
+                low > 0
+                or (
+                    "symbol" in row.keys()
+                    and row["symbol"] in ("TICK-NYSE", "TICK-NASD")
+                    and row["asset"] == "index"
+                    and low >= -100_000_000
+                )
+            )
+            and low <= min(o, c) <= max(o, c) <= h <= Decimal(100_000_000)
             and Decimal(0) <= vol <= Decimal(10_000_000_000_000)
         ):
             raise ValueError("out-of-range settled sparse summary bar")
@@ -438,7 +449,11 @@ def _publish_sparse_bars(
 
 def _handoff(owner, session, instrument, seed, broker, history, *, bound=None):
     """The v1 day boundary selects a whole series, never individual minutes."""
-    is_seed = str(session.day) <= owner["through_day"]
+    # Cold recovery creates an empty reference handoff dated yesterday.
+    # Without a seed license this date conveys no Databento ownership.
+    is_seed = (
+        owner["seed_license"] is not None and str(session.day) <= owner["through_day"]
+    )
     feed = SEED if is_seed else TRADES
     series = (
         bound.series
@@ -513,13 +528,87 @@ def _candidate(history, part, feed, owner, row):
     )
 
 
+def _equity_candidate(part: Partition, feed, receipt, asset):
+    seconds, nanos = divmod(receipt.available, 1_000_000_000)
+    session = part.session
+    if receipt.rows != (session.closes - session.opens) // MINUTE:
+        raise ValueError("incomplete EQUS session")
+    return Candidate(
+        part.series,
+        feed.stream,
+        part.instrument,
+        part.instrument.rpartition(".")[0],
+        asset,
+        Window(session.day, "xnys-history-v1", ((session.opens, session.closes),)),
+        ObjectRef(
+            "dataset_bars",
+            f"minutes/{part.key}/parquet",
+            f"r{seconds}.{nanos}",
+            "sha256:" + receipt.sha256,
+        ),
+        receipt.available,
+        receipt.available,
+        receipt=part.key + ":" + receipt.sha256,
+    )
+
+
+def _equity_plan(history, request, access, checked_ns):
+    # Unlike the dated v1 handoff there can be multiple datasets on a day.
+    # A plan pins exactly one, including when one of its sessions is cold.
+    feed = request.feed
+    grants = grants_by_id(access)
+    choices = [
+        s
+        for s in history.series.values()
+        if (s.source, s.product, s.channel, s.basis)
+        == (feed.source, feed.product, "bars.1m", "raw_unadjusted")
+        and (feed, s.license) in grants
+    ]
+    if len(choices) > 1:
+        raise ValueError("ambiguous EQUS series version")
+    parts = []
+    if choices:
+        series = choices[0]
+        right = grants[feed, series.license]
+        if right.configured and right.permits(request, checked_ns):
+            for session in sessions(request.start, request.end):
+                part = Partition(series, request.key, session)
+                receipt = history.cached_receipt(part)
+                if receipt is not None:
+                    parts.append(_equity_candidate(part, feed, receipt, request.asset))
+    return resolve(request, parts, grants.values(), checked_ns=checked_ns)
+
+
+def _equity_sessions(history, request, items):
+    for session in sessions(request.start, request.end):
+        item = items[session.day]
+        if (
+            item.synthetic
+            or item.feed != request.feed
+            or item.feed not in (MINI, SUMMARY)
+        ):
+            raise ValueError("unexpected bound equity source")
+        part = Partition(item.series, request.key, session)
+        with history.lease(part, as_of=request.cutoff_ns, local_only=True) as (
+            path,
+            receipt,
+        ):
+            if item != _equity_candidate(part, item.feed, receipt, request.asset):
+                raise ValueError("equity receipt changed after binding")
+            rows = tuple(frames(path, receipt.rows))
+        _validate_session_records(rows, part, None)
+        if Event.from_json(rows[0]).asset_kind != request.asset:
+            raise ValueError("different instrument kind")
+        yield part, rows
+
+
 def plan_minutes(
     base: Path,
     history: History,
     request: Request,
     *,
-    seed: str,
-    broker: str,
+    seed: str = "",
+    broker: str = "",
     access: Iterable[Access],
     checked_ns: int,
 ) -> Plan:
@@ -530,6 +619,8 @@ def plan_minutes(
         or request.channel != "bars.1m"
     ):
         raise ValueError("unsupported by minutes-v1 reader")
+    if request.feed in (MINI, SUMMARY):
+        return _equity_plan(history, request, access, checked_ns)
     symbol, _, venue = request.key.rpartition(".")
     items = []
     gaps = {}
@@ -538,7 +629,15 @@ def plan_minutes(
         db.execute("BEGIN")
         owner = db.execute("SELECT * FROM handoff WHERE id=1").fetchone()
         for day in sessions(request.start, request.end):
-            if str(day.day) <= owner["through_day"] and owner["seed_license"] is None:
+            if (
+                str(day.day) <= owner["through_day"]
+                and owner["seed_license"] is None
+                and not db.execute(
+                    """SELECT 1 FROM jobs WHERE day=? AND symbol=? AND venue=?
+                       AND source='ibkr' AND archive IS NOT NULL""",
+                    (str(day.day), symbol, venue),
+                ).fetchone()
+            ):
                 continue
             part, feed = _handoff(owner, day, request.key, seed, broker, history)
             if request.feed is not None and request.feed != feed:
@@ -581,8 +680,8 @@ def read_sessions(
     start: date,
     end: date,
     *,
-    seed: str,
-    broker: str,
+    seed: str = "",
+    broker: str = "",
     as_of: int | None = None,
     allow_sparse: bool = False,
     plan: Plan | None = None,
@@ -609,6 +708,15 @@ def read_sessions(
         pinned = {
             item.window.day: item for item in verify(plan, access, checked_ns=time_ns())
         }
+        if req.feed in (MINI, SUMMARY):
+            if (
+                req.mode != "history"
+                or req.channel != "bars.1m"
+                or req.asset not in EQUITIES
+            ):
+                raise ValueError("unsupported EQUS reader")
+            yield from _equity_sessions(history, req, pinned)
+            return
         for item in pinned.values():
             item.require_legacy_writer()
             if item.synthetic or req.mode != "history":
@@ -647,6 +755,11 @@ def read_sessions(
             ).fetchone()
             if (
                 row is None
+                or (
+                    owner["seed_license"] is None
+                    and day <= owner["through_day"]
+                    and row["archive"] is None
+                )
                 or session.closes > cutoff
                 or owner["imported_ns"] > cutoff
                 or row["updated_ns"] < session.closes

@@ -79,7 +79,12 @@ impl Collector {
                 if let Some(adapter) = &self.adapter {
                     adapter.verify_metadata(&data)?;
                 } else {
-                    self.adapter = Some(Hyperliquid::open(
+                    let open = if replay {
+                        Hyperliquid::open
+                    } else {
+                        Hyperliquid::open_live
+                    };
+                    self.adapter = Some(open(
                         &self.root,
                         self.config.clone(),
                         &data,

@@ -191,6 +191,11 @@ impl PaperPeer {
     }
 
     fn ensure_stock_session(&self) -> Result<(), StockMinuteError> {
+        if self.references_only {
+            return Err(StockMinuteError::InvalidInstrument(
+                "IB equity minutes disabled",
+            ));
+        }
         if self.client.writable_api_detected() {
             return Err(StockMinuteError::WritableApi);
         }
