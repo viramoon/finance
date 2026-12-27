@@ -356,7 +356,7 @@
       "source": "受限模板的固定合成请求参数和字段边界，无真实研究计划。用 sh scripts/export-study-review-sources.sh 导出并核对摘要。"
     },
     "python/fertile_finance/domain/research_coverage.py": {
-      "sha256": "7a0c701df7a7623f64bc25d71bfd36e24024aa2c0f079b6713396043ddefd496",
+      "sha256": "68456444993f93c09ded590b2178858ca07c59eba286678858ed2b3a64a9fd82",
       "generator": "scripts/export-study-review-sources.sh",
       "seed": "fixed",
       "source": "合成时间窗、分钟聚合与覆盖校验源码，无真实记录或席位。用 sh scripts/export-study-review-sources.sh 导出并核对摘要。"

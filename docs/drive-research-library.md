@@ -243,3 +243,5 @@ python3 -B scripts/data_guard.py --show-paths staged
 `quotes` 保留新鲜的观察值供审计，模拟必须同时查看 `quote_exclusions` 或 `execution_issue()` 并另查授权和数据缺口。条件码 0、1、50 是此处显式采用的双边研究筛选条件。零量、缺量、非正价、锁盘、交叉、未封账、撤销及更正、冲突或来源不明均不能直接做可执行依据，不能跳过最后一个坏状态向前取好价。仍活动的采集日不导出。已停止但未封账的采集日保留审计标志，同日同标的发现冲突时保守标记整组。统计清洗状态由外部回执独立管理。
 
 旧版保留原始文件和版本。由原始账本重新发布到新版本，核对 18、30、0 和未知量在两种格式下分别往返，对依赖旧投影的容量与模拟结果重新计算。运行 `PYTHONPATH=python python -B -m unittest discover -s tests -p test_option_quote_evidence.py`。
+
+离线研究节点核对原生成交配对记录时，`research_coverage.inspect_print` 和获准的归档恢复共用 `option_history.rows.archived_print`。读取时间、修订、先后顺序、数量及条件不依赖恢复器或采集程序。缺量、缺顺序或更正的分类不因运行位置改变，配对记录始终不能证明无成交期间的报价。用 `PYTHONPATH=python python -B -m unittest discover -s tests -p test_offline_quote_coverage.py` 在禁用恢复、采集及终端模块后重放合成证据。

@@ -10,39 +10,8 @@ from ..history_partitions import frames
 from ..ingest_minutes import OPTIONS, ledger
 from .analysis import dirty, rebuild
 from .collect import insert_sql, read_live, record_stream, tape_coverage
-from .rows import EmptyTrade, count, dump, live
-from .store import ALIASES, MS, midnight, require_space, verify_tape
-
-
-def _native(frame, d, root):
-    payload = frame["payload"]
-    start = midnight(d)
-    ms = count(payload["ms_of_day"])
-    when = start + ms * MS
-    received = count(payload["received_ns"])
-    if count(frame["exchange_ts"]) != when or count(frame["first_available_ts"]) != max(
-        received, when
-    ):
-        raise ValueError("archive clock mismatch")
-    q = None
-    if payload["quote_status"] in ("paired", "incomplete"):
-        at = count(payload["quote_ts"]) - start
-        if at < 0 or at > ms * MS or at % MS:
-            raise ValueError("invalid archived book clock")
-        q = {**payload, "ms_of_day": at // MS}
-    elif payload["quote_status"] != "missing":
-        raise ValueError("invalid archived book")
-    row = dict(
-        payload=dump({**payload, "quote": q}),
-        contract=frame["contract"],
-        day=str(d),
-        ms=ms,
-        received_ns=received,
-        seq=payload["sequence"],
-        exchange=payload["exchange"],
-        condition=payload["condition"],
-    )
-    return live(row, d, root)
+from .rows import EmptyTrade, archived_print, dump
+from .store import ALIASES, require_space, verify_tape
 
 
 def restore(db, cfg, base, archive, alias, d, root, stop):
@@ -116,7 +85,7 @@ def restore(db, cfg, base, archive, alias, d, root, stop):
             if data["root"] != root or not lo <= data["ms_of_day"] < hi:
                 continue
             try:
-                key, body = _native(frame, d, root)
+                key, body = archived_print(frame, d, root)
             except EmptyTrade:
                 rejected += 1
                 continue
