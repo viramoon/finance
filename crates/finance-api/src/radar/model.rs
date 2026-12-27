@@ -124,6 +124,24 @@ pub struct RadarMotion {
     pub up: usize,
     pub down: usize,
 }
+/// Latest live top-of-book in this subscription generation. AD and VOL
+/// carry advancing/declining/unchanged instead of executable bid/ask fields.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, ToSchema)]
+pub struct RadarL1 {
+    pub updated_ms: u32,
+    pub bid: Option<String>,
+    pub ask: Option<String>,
+    pub bid_size: Option<String>,
+    pub ask_size: Option<String>,
+    pub last: Option<String>,
+    pub last_size: Option<String>,
+    pub cumulative_volume: Option<String>,
+    pub volume_delta: Option<String>,
+    pub advancing: Option<String>,
+    pub declining: Option<String>,
+    pub unchanged: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
 pub struct RadarRow {
     pub symbol: String,
@@ -143,6 +161,8 @@ pub struct RadarRow {
     pub state: LineState,
     pub price: Option<String>,
     pub quote_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub l1: Option<RadarL1>,
     pub latest: Option<Factors>,
     pub ready: bool,
     pub consecutive: u16,
@@ -284,7 +304,15 @@ pub(super) enum Event {
 }
 pub(super) enum LineEvent {
     Open,
-    Last { ms: u32, price: String },
+    Last {
+        ms: u32,
+        price: String,
+    },
+    Quote {
+        ms: u32,
+        field: finance_ib::market::QuoteField,
+        value: Option<finance_market_protocol::DecimalText>,
+    },
     Delayed,
     Denied,
     Closed,

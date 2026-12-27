@@ -7,7 +7,7 @@ from decimal import Decimal, localcontext
 from hashlib import sha256
 from importlib import import_module
 
-from ..core.web3_types import Web3RiskError, Web3VenueProduct
+from ..core.web3_types import Web3Environment, Web3RiskError, Web3VenueProduct
 from ..domain.subaccount_ledger import (
     LEDGER_CONTEXT,
     ZERO,
@@ -315,9 +315,14 @@ def nautilus_slot_strategy(
             self.coordinator = coordinator
 
         def on_start(self):
-            self.subscribe_order_book_at_interval(
-                instrument_id, interval_ms=interval_ms, client_id=data_client_id
-            )
+            slot = self.coordinator.group.slots[slot_id]
+            if slot.environment == Web3Environment.SIMULATE:
+                # The offline F3 replay engine still delivers archived book deltas.
+                self.subscribe_order_book_at_interval(
+                    instrument_id, interval_ms=interval_ms, client_id=data_client_id
+                )
+            else:
+                self.subscribe_quote_ticks(instrument_id, client_id=data_client_id)
             self.clock.set_timer_ns(
                 f"web3-watch-{slot_id}",
                 interval_ms * 1_000_000,
@@ -365,7 +370,23 @@ def nautilus_slot_strategy(
             self.clock.cancel_timer(f"web3-watch-{slot_id}")
             self.coordinator.supervisor.stop(self.clock.timestamp_ns())
 
+        def on_quote_tick(self, tick):
+            if tick.instrument_id != instrument_id:
+                return
+            with localcontext(LEDGER_CONTEXT):
+                self.coordinator._book(
+                    slot_id,
+                    ((tick.bid_price.as_decimal(), tick.bid_size.as_decimal()),),
+                    ((tick.ask_price.as_decimal(), tick.ask_size.as_decimal()),),
+                    tick.ts_event,
+                    True,
+                )
+                self.coordinator.on_timer(self.clock.timestamp_ns())
+
         def on_order_book(self, order_book):
+            slot = self.coordinator.group.slots[slot_id]
+            if slot.environment != Web3Environment.SIMULATE:
+                return
             if order_book.instrument_id != instrument_id:
                 return
 

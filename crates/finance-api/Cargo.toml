@@ -31,7 +31,7 @@ serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
 serde_yaml = "0.9"
 sha2 = "0.10"
 rustix = { version = "1.1", features = ["fs", "process"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "fs", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "fs", "process", "signal", "sync", "time"] }
 unsafe-libyaml = "0.2"
 utoipa = { version = "5", features = ["chrono"] }
 

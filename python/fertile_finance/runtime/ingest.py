@@ -1,15 +1,16 @@
-"""Private US equity roster, one-time OHLCV seed, coverage and archive bridge."""
+"""Private market ingestion, reference ledger, coverage and archive bridge."""
 
 import argparse
 import csv
 from datetime import date, datetime
 import http.client
 import json
+import os
 from pathlib import Path
 import signal
 import sqlite3
 import sys
-from threading import Event
+from threading import Event, Thread
 
 from ..core.source_events import record
 from ..data_layer.history_archive import History, PublicationBudget
@@ -31,10 +32,27 @@ def parser():
     cli.add_argument("--data-root", type=Path, required=True)
     commands = cli.add_subparsers(dest="command", required=True)
     auto = commands.add_parser(
-        "automatic", help="refresh official listings, initialize only a missing ledger"
+        "automatic", help="initialize the IBKR reference ledger without equity requests"
     )
     auto.add_argument("--approved", action="store_true", required=True)
     auto.add_argument("--ib-license", required=True)
+    equities = commands.add_parser("databento", help="approved US equity streams")
+    equities.add_argument("--config", type=Path, required=True)
+    equities.add_argument("--follow", action="store_true")
+    equities.add_argument("--parent-pid", type=int, help=argparse.SUPPRESS)
+    future = commands.add_parser(
+        "seed-future", help="import one reviewed, mapped future session"
+    )
+    future.add_argument("--approved", action="store_true", required=True)
+    future.add_argument("--seed-license", required=True)
+    future.add_argument("--symbol", required=True)
+    future.add_argument("--day", type=date.fromisoformat, required=True)
+    future.add_argument("--dbn-symbol")
+    future.add_argument("--instrument-id", type=int)
+    future.add_argument("--input", type=Path, required=True)
+    future.add_argument(
+        "--price-format", choices=("fixed-1e9", "decimal"), required=True
+    )
     for name in ("resume", "checkpoint"):
         cmd = commands.add_parser(
             name, help="synchronize the approved market coverage index"
@@ -45,7 +63,7 @@ def parser():
             cmd.add_argument(
                 "--recover-legacy",
                 action="store_true",
-                help="scan pre-index receipts and renew the official cash roster when needed",
+                help="scan verified pre-index receipts without fetching listings",
             )
         if name == "checkpoint":
             cmd.add_argument("--limit", type=int, default=128)
@@ -190,10 +208,41 @@ def _archive(root: Path, args, stop: Event):
     return report
 
 
+def _watch_parent(pid):
+    # A crashed radar cannot orphan an unmonitored live subscription.
+    wait = Event()
+    while os.getppid() == pid:
+        wait.wait(2)
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
 def run(args):
     root = radar_root(
-        args.data_root, create=args.command in ("init", "automatic", "resume")
+        args.data_root,
+        create=args.command
+        in ("init", "automatic", "resume", "databento", "seed-future"),
     )
+    if args.command == "databento":
+        from ..data_layer import databento
+
+        if args.parent_pid is not None:
+            if args.parent_pid <= 1 or os.getppid() != args.parent_pid:
+                raise ValueError("missing radar parent")
+            Thread(target=_watch_parent, args=(args.parent_pid,), daemon=True).start()
+        return databento.run(root, args.config, follow=args.follow)
+    if args.command == "seed-future":
+        from ..data_layer.ingest_minutes import seed_future
+
+        return seed_future(
+            root,
+            symbol=args.symbol,
+            day=args.day,
+            path=args.input,
+            license_id=args.seed_license,
+            price_format=args.price_format,
+            dbn_symbol=args.dbn_symbol,
+            instrument_id=args.instrument_id,
+        )
     if args.command in ("resume", "checkpoint"):
         from ..data_layer.ingest_continuity import DATASETS, LEDGERS, checkpoint, resume
         from ..data_layer.ingest_index import Index

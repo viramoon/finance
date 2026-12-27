@@ -1,5 +1,7 @@
 # finance 运行手册
 
+生产切换见[三源手册](docs/integrations/market-ingest.md)。私有授权和可信发行版就绪后，只在总仓运行 `sudo ./install.sh production`。不要为停用 IB 股票强停雷达。以下旧订阅、深度、期权流、回放与 collector 命令仅供隔离验收。
+
 [分布式研究](docs/distributed-research.md)先检查摘要和控制修订。紧急暂停、取消或降低尝试总额时，用 `sync --stops-only` 核对送达，勿以本地登记或旧简报作为确认。全局预检返回 `requires_publication` 时，待授权的混合修订尚未完整送达。工作节点可能因控制修订有缺口而停止领取，按请求核对原历史、发布许可与引擎后正常同步，勿删除或重编号。证据有分歧时暂停新增、保全本地账本与未上传原件，重建事件并核查授权，再执行独立复算。事件研究升级、复核费用与均值边界或收到 `restart_required`、`unresolved_mean` 时，按[工作包与报告核对步骤](docs/study-evidence.md#重启和复核)检查计算版本和留出揭示历史。[Paper 分歧复盘](docs/paper-replay.md)只读获准导出，保留固定运行版本。
 
 [独立 Live 执行](docs/target-execution.md#独立-live-执行) 需要单独的实盘授权、连接和账本。原行情网关只读，Paper 入口拒绝实盘。实盘未联网验收。
@@ -215,10 +217,6 @@ PYTHONPATH=python "$FINANCE_PYTHON" -m unittest discover -s tests -p 'test_marke
 
 测试用固定合成合约、逐笔和时钟，在临时目录检查观察与核验计数、同秒重复成交、方向估计、权限分流和 F3 回放。调用方在经授权的私有运行中提供 OPRA L1 与历史逐笔各自的许可策略。历史源按 IBKR 只读配置显式接入。记录模式用 `finance-market-wal` 的 `watermarks` 和 `quality` 对 `ibkr/opra-history` 核对持久位置及逐笔缺口。遇到 pacing 或权限问题，按原因处理并保留未核验区间。到期不可回补的区间保留覆盖状态。相关接口、字段和上下游边界见 [期权流观察与历史核验](docs/option-flow.md)。
 
-### 私有验证美股 L1 与 OPRA
-
-经授权后，在美股常规交易时段使用该部署已登录的 IBKR Gateway，确认 Gateway 的 API 设置为只读。选择一份已知活跃的 SMART USD 美股期权，使用该合约的 `conId`，按 [产品权限验收](docs/integrations/ib.md#美股-l1-和-opra-权限验收) 运行 `scripts/check-ib-entitlements.sh`。权限探针占用现有 probe client ID 91，逐标的开一条流并在进入下一项前取消。`pending` 保留具体原因。遇到 `api_not_read_only` 时，先核对 Gateway 的 `ReadOnlyApi=yes`，再重新运行探针。遇到 `gateway_disconnected` 时，先恢复通过模式核验的只读会话，再重新运行探针。遇到 `cancel_failed` 时，本轮行数回收结果未知，探针关闭连接并保留已完成标的的证据。发现休市、无回调或报价不完整时，于常规交易时段复测。探针只输出脱敏摘要，原始行情和账户资料留在私有环境。
-
 ### 离线验收 IBKR 行情线预算
 
 在仓库根执行下列测试。测试在进程内构造期权链和行情回调，并推进虚拟时间验证轮换、行数回收及恢复限速。
@@ -229,7 +227,7 @@ cargo test --locked --offline -p finance-ib --lib connection_replay_tests
 cargo test --locked --offline -p finance-ib --lib market::ib::chain
 ```
 
-接入时由调用方显式运行 `LineScheduler::run_paper` 并持有专用行情 client ID。默认使用配置中的 probe client ID，同一 ID 需要在调度器和私有权限探针之间互斥使用。读取 `LineHandle::status()` 核对三类占用、预留和发现状态。股票确认超时会在同一会话退避并排到队尾。初始握手失败时从失败返回起至少等 15 秒才重连，较长的配置冷却或重连退避仍生效。账户验证及行情类型选择期间收到的全局节流也限制下一次重连时间。发生节流、链响应丢帧或重连时，可继续查已观测窗口和缺口，等 `discovery_complete` 后再使用完整分母。额度以账户实测为准，调低 `BudgetConfig` 并保留 TWS/深度余量即可按部署调整。行情正文和覆盖状态驻于本进程内存。[IBKR 行情线预算](docs/integrations/ib-line-budget.md)
+真实 `LineScheduler::run_paper` 已冻结，保留上述合成回归。
 
 ### 离线验收 Nasdaq TotalView 场所深度
 
@@ -243,7 +241,7 @@ cargo test --locked --offline -p finance-collector --test nasdaq_totalview
 cargo test --locked --offline -p finance-collector totalview_product_cannot_record_derive_or_back_up
 ```
 
-授权的私有 paper 验收须独立核对综合股票 L1、TotalView-OpenView、EDS、paper 数据共享和实际 Nasdaq 深度回调。遇到休市或无回调时保留待验证状态，遇到名额不足时检查同一用户名的现有深度窗口。真实证据遵循 [数据入仓防护](docs/data-guard.md)。接口和故障状态见 [Nasdaq TotalView 场所深度](docs/integrations/ib.md#nasdaq-totalview-场所深度)。
+不再开启真实 TotalView。
 
 ### F1 行情 WAL 与投影
 
@@ -299,23 +297,6 @@ F3 投影进程发布 F1 事件的 Parquet 和修订索引。主图读取 `finan
 
 逐笔和盘口指标查询使用 `GET /api/v1/market/analytics`。复核时固定同一产品的 WAL 水位、事件范围和可用时间。核对产品的非展示计算许可、交易方向覆盖以及盘口重置后的快照。跨来源研究通过 `POST /api/v1/research/market-metrics` 提交按时钟与来源标记的输入。
 
-### 在盒子上验证 paper 行情恢复
-
-先用已登录的 Gateway 运行上方 probe。给 paper collector 配置独立的已挂载数据根目录，例如 /home/box/fertile/data-paper；finance-api 用同一数据根，回放继续使用自己的目录。使用实时市场数据订阅时将 FINANCE_COLLECTOR_CONFIG 指向 config/collector/ib-cloudbox.yaml；选择延迟数据时使用 config/collector/ib-delayed.yaml。确认 SPY 对应交易时段有行情，按 [IB 接入](docs/integrations/ib.md) 检查订阅权限与 pacing 日志。
-
-在 collector、finance-api 已运行时，记录 /healthz/ready、/api/v1/market/status 和当时的持久水位。连续采集至少 30 分钟，再从盒子执行：
-
-```sh
-# 在 finance 仓库内执行。只阻断本地 paper Gateway 端口，脚本到时撤销规则。
-bash scripts/fault-ib-outage.sh 120
-curl -sS http://127.0.0.1:8082/healthz/ready
-curl -sS http://127.0.0.1:8081/api/v1/market/status
-```
-
-记录断开和恢复的 UTC 时间、订阅重建、补数区间、首尾 bar 时间和数量。核对 Nautilus 在受影响交易时段读回的时间戳与 IB 历史返回一致，再确认 ready 为 200。休市和无成交区间要单独标注，不能用合成行情填补。遇到 2FA、无权限或历史数据不可用时保存脱敏错误并保留未验证状态。
-
-历史回测导入、信号和审计见 [研究回测手册](docs/historical-backtest.md)。部署时向 API 和 worker 配置同一只读研究 catalog；请求状态和结果仍由持久作业队列管理。
-
 ### 实时决策与并行回测
 
 如需执行已生成的目标，先按下文启动决策进程，再使用同一数据根运行 `scripts/finance-execute` 做内部模拟。专用 Paper Gateway、限额配置和对账步骤见[目标仓位执行](docs/target-execution.md)。
@@ -354,7 +335,7 @@ FINANCE_STRATEGY_BIN="$PWD/target/debug/finance-strategy" \
 
 ### 历史价量补拉
 
-在获准采集并落盘的部署上，使用 [历史价量批任务](docs/historical-pull.md) 拉取九只美股日线和 IBKR 只读分钟线、BTC/ETH/SOL 公共 K 线及 Binance Spot 逐笔归档。命令需显式授权，Binance 默认关闭。使用独立于工作树的配置数据根，记录 JSON 的水位和缺口，失败后用同一参数续拉。与 Gateway 的其他历史请求错开。来源口径、命令、退出状态和耗时估算见批任务文档。
+新增股票分钟和日线按[EQUS 指引](docs/integrations/market-ingest.md)处理，九股命令已冻结。
 
 ### 离线验证历史期权链
 
@@ -496,9 +477,7 @@ PY
 
 启用[长期采集](docs/integrations/market-ingest.md)前，复核私有名录、一次性交接日期、许可和空间。用 `finance-api check-market-radar` 只读检查。启用后执行 `scripts/finance-ingest --data-root "$FERTILE_DATA_ROOT" status`，核对最近完成量、已闭合分钟缺口、拒权、期权中断与未配对统计。隔夜检查上一交易日，必要时传 `--start` 和 `--end`。采集进程、可选的日快照和归档进程分别检查。
 
-若遇持续限速、断线或磁盘不足，先保留原账本和覆盖证据，核实授权、Gateway 或 Terminal 状态和可用容量。不可删除不完整或未完成双副本校验的采集数据。正常停止后移除 `ib.full_market`、`theta.capture_trades` 及对应的独立进程即可停用。回退旧版本前也须移除新配置项。
-
-默认关闭。按[市场雷达](docs/integrations/market-radar.md)先只启用已授权的本地历史，再分别核对 Theta 到期目录和全市场流、IBKR 专用只读连接。先看各源状态和有效额度，再比对已选、实际订阅、新鲜行情与指标就绪。复盘时检查完整、部分和未知标的数。停用前停止该实例，移除 `api.market_radar` 后重启，确认两个雷达接口恢复 503。
+若遇持续限速、断线或磁盘不足，先保留原账本和覆盖证据，核实授权、Gateway、Terminal、磁盘与 EQUS 的独立状态。撤销 EQUS 配置只影响该源。新版本回退遵循 [ADR-0298](docs/adr/ADR-0298-three-source-l1.md) 的备份和单写者要求。
 
 ## 期权研究
 

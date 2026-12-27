@@ -86,14 +86,26 @@ async fn close_read_only(session: &impl Session) -> Result<()> {
 /// }
 /// ```
 pub struct PaperPeer {
+    // Set at construction, never controlled by a profile or an environment variable.
+    references_only: bool,
     client: Client,
     notices: tokio::sync::Mutex<ibapi::subscriptions::NoticeStream>,
     invalidated: watch::Sender<bool>,
     market_pacing: watch::Sender<Option<Instant>>,
 }
 impl PaperPeer {
+    #[cfg(test)]
     fn new(client: Client, notices: ibapi::subscriptions::NoticeStream) -> Self {
+        // In-memory SDK replay retains the old instrument and depth decoders.
         Self {
+            references_only: false,
+            ..Self::gateway(client, notices)
+        }
+    }
+
+    fn gateway(client: Client, notices: ibapi::subscriptions::NoticeStream) -> Self {
+        Self {
+            references_only: true,
             client,
             notices: tokio::sync::Mutex::new(notices),
             invalidated: watch::Sender::new(false),
@@ -247,7 +259,7 @@ impl Transport for IbTransport {
             .connect_with_notice_stream()
             .await
             .map_err(Error::from_sdk)?;
-        Ok(PaperPeer::new(client, notices))
+        Ok(PaperPeer::gateway(client, notices))
     }
 }
 

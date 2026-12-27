@@ -65,6 +65,7 @@ impl PaperMarket {
         &self,
         equity: &ConfirmedContract,
     ) -> Result<(), MarketError> {
+        self.require_legacy_replay()?;
         if equity.kind != ContractKind::Equity {
             return Err(MarketError::InvalidRequest);
         }

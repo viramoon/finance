@@ -1,4 +1,5 @@
 //! Synthetic fixtures only. Time, feed connectivity and coverage are independent.
+mod reference_cases;
 mod scanner_cases;
 mod trial_cases;
 use super::*;

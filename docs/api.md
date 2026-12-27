@@ -1,6 +1,6 @@
 # 面向 web 的 HTTP API
 
-finance-api 是独立的 Rust / axum 进程。web 通过 HTTP 调用，frontend 只调用 web。默认关闭 IBKR 连接。部署显式配置 `api.subscription_owner` 后，API 在同一进程运行 IBKR 只读行情所有者，沿用默认 paper 或显式的 live 白名单配置。API 启动无需 Nautilus、trader 或独立 collector，回测作业由 worker 执行。服务部署由 fertile deploy/ 管理，本仓库 service.yaml 记录组件接口。[行情订阅需求](#行情订阅需求)
+finance-api 是独立的 Rust / axum 进程。web 通过 HTTP 调用，frontend 只调用 web。旧 `api.subscription_owner` 仅兼容解析，独立 API 不装配真实 IB 股票、期权或深度所有者。API 启动无需 Nautilus、trader 或独立 collector，回测作业由 worker 执行。服务部署由 fertile deploy/ 管理，本仓库 service.yaml 记录组件接口。[行情订阅需求](#行情订阅需求)
 
 用于接口测试和文档的行情样本须来自已登记的合成 fixture。API 的 PR 作业以 PR 基分支 SHA 的硬规则检查 Git 对象，样本来源和 SHA-256 由候选树的清单提供。防护启用前已发布分支的合成样本也须通过该检查。将实际 API 响应、运行日志和数据库留在工作树之外，目录和样本准入方式见 [数据入仓防护](data-guard.md)。
 
@@ -243,13 +243,7 @@ IBKR 响应的 `access` 是 API 的显示用途许可，来源为 `ibkr`，产�
 
 ### 行情所有者接入
 
-独立 `finance-api` 进程提供本地 bars、Binance profile 和 F3 记录查询。期权链、预算、覆盖和深度可由 [IBKR 只读行情所有者](#行情订阅需求)提供。嵌入 API 的已授权接入方也可以通过 `router_with_market_reads` 提供 `MarketReadSources`。
-
-- 期权链和预算接入现有 `LineHandle`（实现 `OptionLineSource`），GET 不分配行情行。
-- OI 查询不指定标的时优先 SPY，其次按代码排序的首只已确认股票。按 `symbol` 查找时忽略大小写，找不到时不替换为其他标的。日期格式为 YYYY-MM-DD。默认观察日取美东今天与所选到期日中较早的一天，默认到期日等于观察日。比较日必须早于观察日，省略时取该到期日上一个有 OI 记录的日期。观察日不可晚于美东今天或到期日。无样本时返回空点列，`previous: null` 表示未指定比较日且没有更早的观察。
-- 只读订阅所有者为最新敞口提供同日现价、模型 gamma 和持仓量。仅使用实时行情，现价最大年龄 60 秒，gamma 最大年龄 300 秒，二者时差上限 60 秒。没有现价时不提供估值，也不倒推历史估值或价格网格。若高精度模型 gamma 使敞口超出 F1 表示范围，仅实时展示模型可将 gamma 按十进制四舍六入五成双保留十位小数后重算，标为 `gex-v1-ibkr-model-gamma-10dp`。非零值舍入为零的行按缺 gamma 排除。价格及 OI 不变，仍无法表示时估值不可用。已有自定义 `ExposureSource` 保持优先并使用原精度策略。
-- 场所深度将 `run_depth` 的显示回调交给 `DepthFrames::publish`，包括 reset、inactive 和冷启动空簿。
-- 敞口由 `ExposureSource` 查找估值快照、时序阈值和可选价格网格，计算走 F9d 的 `evaluate`。历史由 `HistorySource` 查找 F12 的 `ContractHistory` 结果。两个查找接口读取内存，由所有者提供生命周期与留存策略。
+独立进程保留本地 bars、加密市场和 F3 查询。旧 LineHandle、OPRA、DepthFrames 及敞口只接受已有证据或离线回放。查询和管理需求不能分配新行情线。真实参考和期权雷达见[采集说明](integrations/market-radar.md)。
 
 数据源未接入时返回 `503 / market_read_source_unavailable`。数据源已接入但深度、估值或历史窗口不可用时返回 `404 / market_read_not_found`。查询参数无效返回 `400 / market_read_query_invalid`。覆盖键、估值快照键或历史标的和窗口与请求不匹配，链快照时钟无法转换为美东日期，或估值计算失败时，返回 `500 / market_read_failed` 和固定消息 `Could not read market data`，省略底层详情。IBKR 响应和敞口计算结果只在进程内与授权的私有请求中使用。页面焦点经[行情订阅需求](#行情订阅需求)提交。本批复用 F1/F3 数据通道与既有 WS/SSE 导出。
 
@@ -307,7 +301,7 @@ GET 和合法 PUT 返回 200。未接入或已移除接收端时为 `state: disa
 
 `budget` 复用原行数接口的实际使用量、额度、调度状态和 OPRA 展示策略，未接入对应读源时为 `null`。`depth_budget` 的 `pinned_slots` 与 `page_focus_slots` 分别为 2 和 1，`access` 是已接入的 TotalView 私有展示策略，未接入时为 `null`。产品权限确认及簿新鲜度见 `GET /api/v1/market/book`。需求响应不带价量、金额或流序号。预算、期权链和覆盖继续使用原有 GET 路径和响应格式。
 
-缺省或设置 `api.subscription_owner: null` 时，独立 `finance-api` 不加载 IB 连接设置。已核实 IBKR 账户、只读 API 及 L1、OPRA 展示许可的部署可在现有 API profile 中配置以下字段。示例中的许可标识和 client ID 由部署方确定。
+即使保留旧 profile，生产 API 也只返回上述关闭态。以下为解析旧文件和合成回放的兼容样本，不会启用真实订阅。
 
 ```yaml
 api:
@@ -318,11 +312,7 @@ api:
     nasdaq_totalview_license: approved-totalview-example
 ```
 
-`client_id` 必须为正整数，且与 collector、probe、trader 及同一 Gateway 上运行的客户端不同。只有同时核实股票 L1、TotalView-OpenView 和 EDS 权限才填 `nasdaq_totalview_license`。省略该字段时，只运行 L1 和 OPRA 调度，合法 focus 仍可随需求提交，`depth_budget.access` 为 `null`。
-
-启用后，API 在同一进程运行 F9b 行数调度器，复用 finance-ib 的账户模式校验、重连与只读会话。自选股票优先获得首次确认，其期权发现和轮换也可优先。确认超时的股票退到重试队尾，其余股票先完成首次尝试。九只基础股票及各池额度仍按 F9b 配置分配。此 IBKR 所有者接收已登记的加密标的 ID，公共加密采集按自身 profile 运行。启用 TotalView 时，同一 IBKR 会话运行 F9c 深度循环，固定 QQQ 与 AAPL，动态更新第三个名额。深度与 L1、OPRA 共用请求间隔和节流冷却。深度所有者在取得每个合约确认、订阅或重订阅的时隙后复查最新需求。等待期间清空 focus 会释放页面名额，连续替换时只为最新选择发起后续请求。已发出的请求等到结果返回，再按最新需求处理。断线清除现有深度帧，重连使用最后一次收到的需求。
-
-嵌入 API 的接入方可用 `LineScheduler::with_subscription_demand` 创建同一调度接收端，并通过 `MarketReadSources.subscription_demand` 和 `subscription_registry` 注入句柄及完整注册表。需求通道可合并连续更新，所有者按最新快照处理。所有者停止时先关闭 IBKR 连接，再释放含页面 focus 在内的活动订阅。所有者退出后，API 报告 `disabled`。需求随进程消失，重启后由 web 重送。
+旧 in-process 读者可核对已记录状态。真实传输禁止 OPRA 轮转与 Nasdaq TotalView。
 
 ## 示例批任务
 
@@ -366,6 +356,8 @@ GET /api/v1/backtests/by-key 使用提交时的同一 `Idempotency-Key` 请求�
 通过独立的本机 API 实例验收官方历史作业时，提交和轮询仍使用上述路由。使用方法见 [隔离运行官方历史作业](backtest-jobs.md#隔离运行官方历史作业)。
 
 ## 市场雷达
+
+参考行兼容新增可选 `l1`，字段、宽度和时钟见[静态参考合约](integrations/market-radar.md#静态参考合约)。旧筛选继续解析，冻结的扫描与股票池不产生新结果。
 
 私有接口 `GET /api/v1/market/radar` 和 `GET /api/v1/market/radar/interest` 由显式配置的本地投影提供。筛选、分页、授权、两日公布值和盘后复盘口径见[市场雷达](integrations/market-radar.md)。
 

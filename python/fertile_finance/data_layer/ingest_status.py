@@ -2,7 +2,7 @@
 
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import closing, contextmanager
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 import json
 import os
 from pathlib import Path
@@ -1049,7 +1049,7 @@ def summarize_watermarks_by_source(
 
 
 def coverage(base: Path, start: date, end: date, *, symbol: str | None = None) -> dict:
-    from .ingest_minutes import ledger, seed_checked
+    from .ingest_minutes import ledger, seed_checked, future_spec
     from .ingest_snapshots import daily_coverage
     from .ingest_universe import SYMBOL
 
@@ -1061,9 +1061,10 @@ def coverage(base: Path, start: date, end: date, *, symbol: str | None = None) -
         with ledger(base, MINUTES) as db:
             now = time_ns()
             local = datetime.fromtimestamp(now // 1_000_000_000, NY)
-            closed = max(
-                0, local.hour * 60 + local.minute - 570 - int(local.second < 2)
-            )
+            minute = local.hour * 60 + local.minute - int(local.second < 2)
+            closed = max(0, minute - 570)
+            trading_day = local.date() + timedelta(days=int(minute >= 18 * 60))
+            elapsed = (minute + 6 * 60) % (24 * 60) if minute >= 0 else 359
             head = db.execute(
                 """SELECT through_day,planned_through,roster_date,pause_until,imported_ns,digest,roster_digest,
                   (SELECT count(*) FROM listings WHERE until_day IS NULL) members FROM handoff WHERE id=1"""
@@ -1072,12 +1073,22 @@ def coverage(base: Path, start: date, end: date, *, symbol: str | None = None) -
             for row in db.execute(
                 """SELECT day,source,count(*) AS symbols,
                  sum(state='complete') AS complete, sum(actual) AS bars,sum(expected-actual) AS missing_minutes,
-                 sum(max(0,case when day<? then expected when day=? then min(?,expected) else 0 end-actual)) AS missing_closed_minutes,
+                 sum(max(0,case when asset='future' and expected>390 then
+                   case when day<? then expected when day=? then min(?,expected) else 0 end
+                   when day<? then expected when day=? then min(?,expected) else 0 end-actual)) AS missing_closed_minutes,
                  sum(state='blocked') AS blocked, sum(state='running') AS running,
                  sum(state='retry') AS retry,sum(state='waiting') AS waiting,
                  sum(state='sparse') AS seed_sparse,sum(tries) AS requests,sum(archive IS NOT NULL) AS archived
                  FROM jobs WHERE day BETWEEN ? AND ? GROUP BY day,source ORDER BY day,source""",
-                (str(local.date()), str(local.date()), closed, *params),
+                (
+                    str(trading_day),
+                    str(trading_day),
+                    elapsed,
+                    str(local.date()),
+                    str(local.date()),
+                    closed,
+                    *params,
+                ),
             ):
                 window[row["day"], row["source"]] = {**dict(row), "causes": {}}
             for row in db.execute(
@@ -1086,6 +1097,9 @@ def coverage(base: Path, start: date, end: date, *, symbol: str | None = None) -
                 params,
             ):
                 window[row[0], row[1]]["causes"][row[2]] = row[3]
+            active = db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='reference_mode'"
+            ).fetchone()
             result["minutes"] = {
                 **dict(head),
                 "seed_validation_required": not seed_checked(db),
@@ -1099,12 +1113,15 @@ def coverage(base: Path, start: date, end: date, *, symbol: str | None = None) -
                     (now - 3600 * 10**9, now),
                 ).fetchone()[0],
                 "oldest_pending": db.execute(
-                    "SELECT min(day) FROM jobs WHERE due_ms IS NOT NULL"
+                    """SELECT min(day) FROM jobs WHERE due_ms IS NOT NULL
+                       AND source='ibkr' AND asset IN ('index','future')"""
+                    if active
+                    else "SELECT min(day) FROM jobs WHERE due_ms IS NOT NULL"
                 ).fetchone()[0],
                 "days": list(window.values()),
             }
             if symbol is not None:
-                if not SYMBOL.fullmatch(symbol):
+                if not SYMBOL.fullmatch(symbol) and not future_spec(symbol):
                     raise ValueError("invalid listing identifier")
                 result["minutes"]["listing"] = [
                     dict(r)
@@ -1136,11 +1153,19 @@ def coverage(base: Path, start: date, end: date, *, symbol: str | None = None) -
 
 def retry_blocked(base: Path, day: date, reason: str) -> dict:
     from .history_partitions import sessions
-    from .ingest_minutes import ledger
+    from .ingest_minutes import (
+        ledger,
+        future_spec,
+        reference_session,
+        outside_lifecycle,
+    )
 
     with ledger(base, MINUTES, write=True) as db, db:
         now = time_ns() // 1_000_000
-        scope = "asset IN ('stock','etf')"
+        active = db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='reference_mode'"
+        ).fetchone()
+        scope = "0" if active else "asset IN ('stock','etf')"
         references = db.execute(
             "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='reference_scope'"
         ).fetchone()
@@ -1163,7 +1188,11 @@ def retry_blocked(base: Path, day: date, reason: str) -> dict:
                 "SELECT through_day<? FROM handoff WHERE planned_through>=?",
                 (str(day),) * 2,
             ).fetchone()
-            if allowed and (daily := sessions(day, day, allow_empty=True)):
+            if (
+                allowed
+                and not active
+                and (daily := sessions(day, day, allow_empty=True))
+            ):
                 session = daily[0]
                 params = (
                     str(day),
@@ -1177,12 +1206,35 @@ def retry_blocked(base: Path, day: date, reason: str) -> dict:
                         WHERE since<=?1 AND (until_day IS NULL OR until_day>=?1)""",
                         params,
                     ).rowcount
-                if references:
+            if references and allowed:
+                for symbol, venue in db.execute(
+                    "SELECT symbol,venue FROM reference_scope WHERE since<=?",
+                    (str(day),),
+                ):
+                    spec = future_spec(symbol)
+                    if spec and (
+                        venue != spec[0]
+                        or day >= spec[1]
+                        or (
+                            active
+                            and outside_lifecycle(symbol, datetime.now(NY).date())
+                        )
+                    ):
+                        continue
+                    try:
+                        session = reference_session(day, symbol)
+                    except ValueError:
+                        continue
                     changed += db.execute(
                         """INSERT OR IGNORE INTO jobs(day,symbol,venue,asset,source,expected,state,due_ms)
-                        SELECT ?1,symbol,venue,CASE WHEN symbol LIKE 'VX-%' THEN 'future' ELSE 'index' END,
-                        'ibkr',?2,'waiting',?3 FROM reference_scope WHERE since<=?1
-                        AND (symbol NOT LIKE 'VX-%' OR substr(symbol,4)>replace(?1,'-',''))""",
-                        params,
+                           VALUES(?,?,?,?,'ibkr',?,'waiting',?)""",
+                        (
+                            str(day),
+                            symbol,
+                            venue,
+                            "future" if spec else "index",
+                            (session.closes - session.opens) // MINUTE,
+                            max(now, (session.opens + MINUTE) // 1_000_000 + 3000),
+                        ),
                     ).rowcount
     return {"requeued": changed}

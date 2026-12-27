@@ -24,7 +24,7 @@ pub enum Market {
     Perpetual,
 }
 
-pub fn capability(policy: &ProductPolicy, context: bool) -> Capability {
+pub fn capability(policy: &ProductPolicy, context: bool, max_depth: u32) -> Capability {
     Capability {
         schema_version: if context {
             SchemaVersion::V2
@@ -35,10 +35,14 @@ pub fn capability(policy: &ProductPolicy, context: bool) -> Capability {
         product: policy.product.clone(),
         message_kinds: if context {
             vec![MarketKind::FundingRate, MarketKind::OpenInterest]
+        } else if max_depth == 0 {
+            vec![MarketKind::Trade]
+        } else if max_depth == 1 {
+            vec![MarketKind::Trade, MarketKind::Snapshot]
         } else {
             vec![MarketKind::Trade, MarketKind::Snapshot, MarketKind::Delta]
         },
-        max_depth: if context { 0 } else { SNAPSHOT_LIMIT },
+        max_depth: if context { 0 } else { max_depth },
         can_backfill: false,
         delay_tier: DelayTier::Realtime,
     }
@@ -245,6 +249,23 @@ impl Diff {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "e")]
 pub enum StreamMessage {
+    #[serde(rename = "bookTicker")]
+    Best {
+        #[serde(rename = "s")]
+        symbol: String,
+        #[serde(rename = "u")]
+        id: u64,
+        #[serde(rename = "E")]
+        event_ms: u64,
+        #[serde(rename = "b")]
+        bid: DecimalText,
+        #[serde(rename = "B")]
+        bid_size: DecimalText,
+        #[serde(rename = "a")]
+        ask: DecimalText,
+        #[serde(rename = "A")]
+        ask_size: DecimalText,
+    },
     #[serde(rename = "depthUpdate")]
     Depth {
         #[serde(rename = "s")]

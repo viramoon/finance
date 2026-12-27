@@ -748,7 +748,7 @@ pub(crate) fn load_ib_day_receipt(
         && let Some(meta) = daily_raw
             .as_deref()
             .and_then(|s| serde_json::from_str::<SettledSparse>(s).ok())
-            .filter(|m| m.validate(expected, actual))
+            .filter(|m| m.validate_for_symbol(symbol, expected, actual))
     {
         settled_detail = Some(SettledSparseDrilldown {
             confirmations: meta.confirmations,
@@ -1084,7 +1084,7 @@ fn summarize_ib_source(
                 daily_raw
                     .as_deref()
                     .and_then(|s| serde_json::from_str::<SettledSparse>(s).ok())
-                    .filter(|m| m.validate(expected, actual))
+                    .filter(|m| m.validate_for_symbol(&symbol, expected, actual))
                     .map(|m| SettledSparseDrilldown {
                         confirmations: m.confirmations,
                         expected_minutes: m.expected,

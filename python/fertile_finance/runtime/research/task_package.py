@@ -10,9 +10,11 @@ import stat
 from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 from zlib import error as ZlibError
 
-from ...data_layer.history_partitions import document, sessions
+from ...core.historical_types import future_spec
+from ...data_layer.history_partitions import document, futures_days, sessions
 from ...data_layer.option_history.store import root_name
 from ...data_layer.research_bars import Need
+from ...data_layer.task_demands import market_symbol, reference
 
 MAX_MANIFEST = 64 * 1024
 MAX_PAYLOAD = 8 * 1024 * 1024
@@ -29,7 +31,13 @@ REQUIRED = {
     "colab",
     "expires_at",
 }
-OPTIONAL = {"priority", "allow_partial_symbols", "asset_type", "option_roots"}
+OPTIONAL = {
+    "priority",
+    "allow_partial_symbols",
+    "asset_type",
+    "option_roots",
+    "equity_dataset",
+}
 HEX = re.compile("[0-9a-f]{64}")
 
 
@@ -56,10 +64,10 @@ def _path(name):
     return name
 
 
-def _roots(items, minimum=0):
+def _roots(items, minimum=0, *, underlying=False):
     if not isinstance(items, list) or not minimum <= len(items) <= 500:
         raise ValueError("invalid symbol list")
-    result = tuple(root_name(s) for s in items)
+    result = tuple(market_symbol(s) if underlying else root_name(s) for s in items)
     if len(set(result)) != len(result):
         raise ValueError("duplicate symbol")
     return result
@@ -72,6 +80,7 @@ class Task:
     symbols: tuple[str, ...]
     options: tuple[str, ...]
     days: tuple[date, ...]
+    future_days: tuple[date, ...] = ()
 
     @property
     def task_id(self):
@@ -93,11 +102,29 @@ class Task:
     def colab(self):
         return self.manifest["colab"]
 
-    def needs(self):
+    @property
+    def dataset(self):
+        return self.manifest.get("equity_dataset", "EQUS.SUMMARY").lower()
+
+    def needs(self, *, legacy=True):
         for provider, roots in (("ibkr", self.symbols), ("thetadata", self.options)):
             for symbol in roots:
-                for day in self.days:
-                    yield Need(provider, symbol, day, self.manifest["frequency"])
+                days = (
+                    self.future_days
+                    if provider == "ibkr" and future_spec(symbol)
+                    else self.days
+                )
+                for day in days:
+                    source = provider
+                    if (
+                        provider == "ibkr"
+                        and not reference(symbol)
+                        and (not legacy or "equity_dataset" in self.manifest)
+                    ):
+                        source = "databento"
+                    yield Need(
+                        source, symbol, day, self.manifest["frequency"], self.dataset
+                    )
 
     def summary(self):
         return dict(
@@ -134,7 +161,11 @@ def parse(raw: bytes, expected: str) -> Task:
         or not HEX.fullmatch(m["payload_sha256"])
     ):
         raise ValueError("invalid task identity")
-    symbols = _roots(m["symbols"], 1)
+    if m.get("equity_dataset", "EQUS.SUMMARY") not in ("EQUS.SUMMARY", "EQUS.MINI"):
+        raise ValueError("unsupported equity dataset")
+    symbols = _roots(
+        m["symbols"], 1, underlying=m.get("asset_type", "underlying") == "underlying"
+    )
     options = _roots(m.get("option_roots", []))
     asset = m.get("asset_type", "underlying")
     if asset == "option" and "option_roots" not in m:
@@ -164,10 +195,15 @@ def parse(raw: bytes, expected: str) -> Task:
     ):
         raise ValueError("invalid Colab settings")
     integer(cfg["timeout_seconds"], 60, 86400)
-    days = tuple(s.day for s in sessions(start, end))
-    if not 1 <= len(days) * (len(symbols) + len(options)) <= 100000:
+    futures = sum(future_spec(symbol) is not None for symbol in symbols)
+    regular = len(symbols) + len(options) - futures
+    days = (
+        tuple(s.day for s in sessions(start, end, allow_empty=True)) if regular else ()
+    )
+    overnight = futures_days(start, end) if futures else ()
+    if not 1 <= len(days) * regular + len(overnight) * futures <= 100000:
         raise ValueError("invalid number of sessions")
-    return Task(expected, m, symbols, options, days)
+    return Task(expected, m, symbols, options, days, overnight)
 
 
 def validate_payload(task: Task, raw: bytes):

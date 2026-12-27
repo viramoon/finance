@@ -133,6 +133,9 @@ impl<T: Transport> ConnectionManager<T> {
     where
         T::S: MinuteSession,
     {
+        if !T::S::SUPPORTS_EQUITY_HISTORY {
+            return Err(Error::Config("IB equity history disabled".into()));
+        }
         let pacing = Pacer::acquire(root).await?;
         pacing.wait().await?;
         let (paper, _) = self.open(self.config.probe_client_id).await?;
@@ -167,11 +170,13 @@ impl<T: Transport> ConnectionManager<T> {
 
 #[async_trait]
 trait MinuteSession: Session {
+    const SUPPORTS_EQUITY_HISTORY: bool = true;
     async fn minute_bars(&self, request: &MinuteRequest) -> Result<Vec<historical::Bar>>;
 }
 
 #[async_trait]
 impl MinuteSession for PaperPeer {
+    const SUPPORTS_EQUITY_HISTORY: bool = false;
     async fn minute_bars(&self, request: &MinuteRequest) -> Result<Vec<historical::Bar>> {
         let end = OffsetDateTime::from_unix_timestamp(request.end)
             .map_err(|_| Error::Config("historical end timestamp out of range".into()))?;

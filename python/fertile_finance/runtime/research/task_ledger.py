@@ -14,11 +14,12 @@ from .storage import Local
 from .task_package import Task, digest
 
 NAME = "colab-tasks-v1.sqlite"
-PULLING = {"PULLING_IBKR", "PULLING_THETADATA", "PULLING_BOTH"}
+PULLING = {"PULLING_DATABENTO", "PULLING_IBKR", "PULLING_THETADATA", "PULLING_BOTH"}
 TERMINAL = {"COMPLETED", "BLOCKED", "FAILED", "CONFLICT", "CANCELLED"}
 NEXT = {
     "DISCOVERED": {"CHECKING_DATA"},
     "CHECKING_DATA": PULLING | {"SYNCING_CLOUD"},
+    "PULLING_DATABENTO": {"PULLING_BOTH", "SYNCING_CLOUD"},
     "PULLING_IBKR": {"PULLING_BOTH", "SYNCING_CLOUD"},
     "PULLING_THETADATA": {"PULLING_BOTH", "SYNCING_CLOUD"},
     "PULLING_BOTH": {"SYNCING_CLOUD"},
@@ -194,14 +195,14 @@ class Ledger:
         with self.write():
             self._move(task.sha, state, now, reason)
 
-    def start_check(self, task, now):
+    def start_check(self, task, now, *, legacy=False):
         with self.write() as db:
             self._move(task.sha, "CHECKING_DATA", now)
             db.executemany(
                 "INSERT INTO parts(task,source,symbol,day) VALUES(?,?,?,?)",
                 (
                     (task.sha, need.source, need.symbol, str(need.day))
-                    for need in task.needs()
+                    for need in task.needs(legacy=legacy)
                 ),
             )
             self._counts(task.sha)
@@ -227,7 +228,7 @@ class Ledger:
                 (sha, source, limit),
             ).fetchall()
 
-        mixed = zip_longest(oldest("ibkr"), oldest("thetadata"))
+        mixed = zip_longest(oldest("ibkr"), oldest("thetadata"), oldest("databento"))
         return [r for pair in mixed for r in pair if r is not None][:limit]
 
     def touch(self, task, need, now):
@@ -291,6 +292,8 @@ class Ledger:
                 )
             }
             if pulling and stage != "SYNCING_CLOUD":
+                if stage == "PULLING_DATABENTO":
+                    pulling.add("databento")
                 if stage in ("PULLING_IBKR", "PULLING_BOTH"):
                     pulling.add("ibkr")
                 if stage in ("PULLING_THETADATA", "PULLING_BOTH"):

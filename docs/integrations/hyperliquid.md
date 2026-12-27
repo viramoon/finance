@@ -1,6 +1,6 @@
 # Hyperliquid 公共永续行情
 
-F5 使用主网公共 HTTPS `POST /info` 的 `meta` 请求读取标的精度，并在同一条公共 WebSocket 上订阅所选标的的 `l2Book`、`trades` 和 `activeAssetCtx`。传输层复用源码构建的 Nautilus WebSocket 客户端。请求只带公共频道名和币种。运行时无需账户、钱包、签名或 API key。
+F5 使用主网公共 HTTPS `POST /info` 的 `meta` 请求读取标的精度，并在同一条公共 WebSocket 上订阅所选标的的 `bbo`、`trades` 和 `activeAssetCtx`。传输层复用源码构建的 Nautilus WebSocket 客户端。请求只带公共频道名和币种。运行时无需账户、钱包、签名或 API key。
 
 | coin | F1 instrument_id |
 | --- | --- |
@@ -16,9 +16,11 @@ F5 使用主网公共 HTTPS `POST /info` 的 `meta` 请求读取标的精度，�
 
 | WS 频道 | F1 channel | 事件 |
 | --- | --- | --- |
-| `l2Book` | `book` | v1.0 `snapshot` 完整替换两侧，每侧最多 20 档。空侧清除旧侧。连续接收时丢弃严格更早的快照，同毫秒的更新仍可替换当前簿。 |
+| `bbo` | `book` | v1.0 `snapshot` 完整替换两侧，每侧最多一档。空侧清除旧侧。连续接收时丢弃严格更早的快照，同毫秒的更新仍可替换当前簿。 |
 | `trades` | `trades` | v1.0 `trade`。`B` 为主动买，`A` 为主动卖，其余字符串、缺失或 null 保留为 `unknown`。只提取币种、毫秒时钟、tid、价格、数量和方向。 |
 | `activeAssetCtx` | `perpetual_context` | v2.0 `perpetual_context`。`funding_rate` 是源提供的资金费率比例，`open_interest` 是基币数量，`mark_price` 是 USD 标记价格。保留源十进制字符串的精度和尾随零。 |
+
+实时会话只请求上述三个频道，忽略未订阅的 `l2Book`。Rust 的 `open_live` 把 `max_depth` 固定为 1，遇到旧本机传输格式也仅发布买卖一档。旧账本及 `--replay` 保留原多档格式的离线读取。
 
 盘口和成交使用交易所毫秒转换为 UTC 纳秒。永续上下文没有交易所时钟，`exchange_ts` 为 null。三类事件的 `first_available_ts` 取本次接收时钟。标记价格由交易所计算，可比交易网格更细。
 

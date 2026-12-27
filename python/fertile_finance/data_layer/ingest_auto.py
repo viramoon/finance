@@ -1,49 +1,53 @@
-"""Maintain dated cash listings without resetting the broker's durable queue."""
+"""Initialize the reference ledger without fetching a cash directory."""
 
 from datetime import date, datetime, timedelta
 from hashlib import sha256
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from ..core.source_events import observe
 from .history_partitions import canonical
 from .ingest_minutes import MINUTES, NY, initialize, ledger
 from .ingest_universe import refresh, roster
 
-DIRECTORY = "https://www.nasdaqtrader.com/dynamic/SymDir/"
-MAX_FILE = 16 * 1024**2
-
-
-class _Direct(HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
-
 
 def download(path: Path):
-    if path.name not in ("nasdaqlisted.txt", "otherlisted.txt"):
-        raise ValueError("unexpected symbol directory")
-    request = Request(DIRECTORY + path.name, headers={"User-Agent": "Fertile listings"})
-    with (
-        observe("nasdaq") as facts,
-        build_opener(_Direct()).open(request, timeout=45) as response,
-    ):
-        data = response.read(MAX_FILE + 1)
-        facts["download_bytes"] = len(data)
-        if response.status != 200 or not 0 < len(data) <= MAX_FILE:
-            raise ValueError("invalid symbol directory download")
-        if response.length is not None and response.length != 0:
-            raise OSError("incomplete symbol directory")
-    with os.fdopen(
-        os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb"
-    ) as out:
-        out.write(data)
+    """Legacy offline directory replay hook. Never re-enable a Nasdaq download."""
+    raise ValueError("automatic IBKR equity directories disabled")
+
+
+def _references(base: Path, license_id: str):
+    fresh = not os.path.lexists(base / MINUTES)
+    if fresh:
+        # The v1 handoff only partitions legacy cash rows. Reference dates
+        # come from the separately approved reference_scope, never from this day.
+        initialize(
+            base,
+            {},
+            sha256(canonical({})).hexdigest(),
+            datetime.now(NY).date() - timedelta(days=1),
+            license_id,
+            files=[],
+            seed_license=None,
+            price_format=None,
+            no_seed=True,
+        )
+    # A running serve-radar already holds the directory lock. A periodic
+    # check must be read-only and must not attempt to take that lock.
+    with ledger(base, MINUTES) as db:
+        if (
+            db.execute("SELECT ib_license FROM handoff WHERE id=1").fetchone()[0]
+            != license_id
+        ):
+            raise ValueError("different broker grant")
+    return {"initialized": fresh, "members": 0, "equities": "disabled"}
 
 
 def maintain(base: Path, license_id: str, *, today: date | None = None):
     """One repeatable pass. A failure must leave the last good roster usable."""
-    today = today or datetime.now(NY).date()
+    if today is None:
+        return _references(base, license_id)
+    # Dated v1 replay requires an injected offline directory reader.
     with TemporaryDirectory(dir=base) as temp:
         paths = [Path(temp) / name for name in ("nasdaqlisted.txt", "otherlisted.txt")]
         for path in paths:

@@ -1,4 +1,4 @@
--- Private staging area for a single approved one-off import, then IBKR only.
+-- Private staging for existing handoffs and approved reference contracts.
 -- A completed, verified archive may release the bars. Coverage stays queryable.
 CREATE TABLE IF NOT EXISTS handoff (
     id INTEGER PRIMARY KEY CHECK (id=1),
@@ -31,7 +31,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     updated_ns INTEGER, bars BLOB, archive TEXT, daily TEXT,
     PRIMARY KEY(day,symbol),
     CHECK (source IN ('ibkr','databento')),
-    CHECK (expected BETWEEN 1 AND 390 AND actual BETWEEN 0 AND expected),
+    CHECK (expected BETWEEN 1 AND CASE WHEN asset='future' THEN 1380 ELSE 390 END AND actual BETWEEN 0 AND expected),
     CHECK ((state='complete')=(expected=actual)),
     CHECK (source='ibkr' OR (state IN ('complete','sparse') AND due_ms IS NULL))
 ) WITHOUT ROWID;

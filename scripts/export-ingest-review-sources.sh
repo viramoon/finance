@@ -9,4 +9,6 @@ exec git -C "$root" archive --format=tar HEAD -- \
     crates/finance-api/src/radar/tape/tests.rs \
     docs/integrations/market-ingest.md \
     tests/test_ingest_recovery.py \
+    crates/finance-collector/src/radar/bars.rs \
+    tests/test_ingest_references.py \
     tests/test_market_ingest.py

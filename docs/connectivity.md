@@ -1,5 +1,7 @@
 # 连接、恢复与风险职责
 
+**现行边界**　按 [ADR-0298](adr/ADR-0298-three-source-l1.md)，真实 IB 行情只允许静态参考合约。下文涉及旧股票、期权、深度的订阅、下载及行情探针均已冻结，仅保留历史协议与合成回放。连接探针、只读账户和独立执行边界保持原约定。
+
 本设计沿用 [fertile ADR-001](https://github.com/viramoon/fertile/blob/main/docs/adr/ADR-001-cloud-box-network-constraints.md)。下表描述依赖能力和 finance 需要补的配置、验证与业务规则，不能把上游已有能力等同于本项目已验证可用。
 
 [目标仓位执行](target-execution.md)的 Paper 和 Live 入口各自检查隔离连接、账户与账本，复用 SDK 回调、持久化委托引用与对账。Live 写入仅由显式限时授权的独立进程负责，受管行情 Gateway 保持只读。下表中完整 Nautilus 执行引擎的能力仍属设计范围。

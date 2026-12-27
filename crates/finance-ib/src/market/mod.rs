@@ -1,6 +1,8 @@
 //! Read-only, request-scoped IBKR L1 for equity and US equity options.
 
 mod ib;
+mod reference;
+pub use reference::{breadth_components, future_spec, index_venue, signed_reference};
 
 use crate::historical::OptionMinuteBar;
 use async_trait::async_trait;

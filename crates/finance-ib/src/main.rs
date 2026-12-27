@@ -1,13 +1,11 @@
 use finance_ib::{
     ConnectionManager, IbConfig, IbTransport, Transport,
     entitlements::{ProbeOptions, ProbeReport, USAGE, probe_entitlements},
-    historical::{MINUTE_DECIMAL_POLICY, MinuteRequest},
 };
 use std::{
     env,
     ffi::OsStr,
     io::{self, Write},
-    path::PathBuf,
     process::ExitCode,
     time::Instant,
 };
@@ -24,12 +22,9 @@ async fn main() -> ExitCode {
     let args: Option<Vec<_>> = args.iter().map(|arg| arg.to_str()).collect();
     match args.as_deref() {
         Some(["probe"]) => connection_probe().await,
-        Some(["historical-minute", "--allow-download", symbol, start, end]) => {
-            tracing_subscriber::fmt()
-                .json()
-                .with_writer(std::io::stderr)
-                .init();
-            historical_minute(symbol, start, end).await
+        Some(["historical-minute", "--allow-download", _, _, _]) => {
+            eprintln!("disabled: IBKR equity minutes are retired");
+            ExitCode::FAILURE
         }
         _ => {
             eprintln!(
@@ -124,32 +119,6 @@ async fn connection_probe_report(
         "managed_accounts": accounts,
         "elapsed_ms": start.elapsed().as_millis(),
     }))
-}
-
-async fn historical_minute(symbol: &str, start: &str, end: &str) -> ExitCode {
-    let result = async {
-        let request = MinuteRequest::parse(symbol, start, end)?;
-        let root = env::var_os("FERTILE_DATA_ROOT").ok_or_else(|| {
-            finance_ib::Error::Config("historical-minute requires FERTILE_DATA_ROOT".into())
-        })?;
-        ConnectionManager::new(IbConfig::load()?, IbTransport)?
-            .historical_minute(request, &PathBuf::from(root))
-            .await
-    }
-    .await;
-    match result {
-        Ok(bars) => {
-            println!(
-                "{}",
-                serde_json::json!({"precision": MINUTE_DECIMAL_POLICY, "bars": bars})
-            );
-            ExitCode::SUCCESS
-        }
-        Err(error) => {
-            eprintln!("IBKR historical-minute failed: {error}");
-            ExitCode::FAILURE
-        }
-    }
 }
 
 #[cfg(test)]

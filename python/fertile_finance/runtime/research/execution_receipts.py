@@ -101,6 +101,7 @@ DRIVE_STATUS = {
     "PULLING_IBKR": "pending",
     "PULLING_BOTH": "pending",
     "PULLING_THETADATA": "pending",
+    "PULLING_DATABENTO": "pending",
     "SYNCING_CLOUD": "pending",
     "READY_FOR_COLAB": "pending",
     "RUNNING_COLAB": "running",

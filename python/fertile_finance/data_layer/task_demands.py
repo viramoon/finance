@@ -1,4 +1,4 @@
-"""Finite interest in shared IBKR jobs and ThetaData close batches.
+"""Finite interest in reference, Databento and ThetaData jobs.
 
 A demand never owns a broker connection, a retry counter or a coverage cursor.
 Only the option writer may turn a mailbox entry into a ThetaData work item.
@@ -6,7 +6,7 @@ Only the option writer may turn a mailbox entry into a ThetaData work item.
 
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 import os
 from pathlib import Path
 import re
@@ -15,7 +15,16 @@ import stat
 
 from .history_partitions import MINUTE, document
 from .history_storage import external, private
-from .ingest_minutes import MINUTES, ROOT, ledger, session_for
+from .ingest_minutes import (
+    MINUTES,
+    ROOT,
+    NY,
+    ledger,
+    session_for,
+    future_spec,
+    outside_lifecycle,
+    reference_session,
+)
 from .ingest_universe import INDICES
 from .option_history import bars
 from .option_history.store import MS, Settings, midnight, root_name
@@ -50,7 +59,13 @@ class Demand:
         db.execute(
             """INSERT OR IGNORE INTO task_demands
             (day,symbol,task_sha256,priority,created_ms) VALUES(?,?,?,?,?)""",
-            (str(day), root_name(symbol), self.task, self.priority, self.created_ms),
+            (
+                str(day),
+                market_symbol(symbol),
+                self.task,
+                self.priority,
+                self.created_ms,
+            ),
         )
 
 
@@ -77,7 +92,7 @@ def healthy(path: Path, source: str, now: int, *, require_source: bool = True) -
         }
         if (
             sample.keys() != numbers | {"schema", "ibkr_ready", "theta_ready"}
-            or source not in ("ibkr", "thetadata")
+            or source not in ("ibkr", "thetadata", "databento")
             or sample["schema"] != "production-backfill.v1"
             or any(
                 type(sample[k]) is not int or not 0 <= sample[k] < 2**64
@@ -89,6 +104,9 @@ def healthy(path: Path, source: str, now: int, *, require_source: bool = True) -
         return (
             (
                 not require_source
+                # This only registers local interest. The independent EQUS
+                # worker checks configuration and price before any request.
+                or source == "databento"
                 or sample["ibkr_ready" if source == "ibkr" else "theta_ready"]
             )
             and 0
@@ -117,17 +135,19 @@ def has_table(db, name):
     )
 
 
+def market_symbol(symbol: str):
+    if isinstance(symbol, str) and future_spec(symbol):
+        return symbol
+    return root_name(symbol)
+
+
 def reference(symbol: str):
     if symbol in INDICES:
         return "index"
-    if symbol.startswith("VX-"):
-        if not re.fullmatch("VX-[0-9]{8}", symbol):
-            raise Blocked("invalid")
-        try:
-            date.fromisoformat(symbol[3:])
-        except ValueError:
-            raise Blocked("invalid") from None
+    if future_spec(symbol):
         return "future"
+    if re.fullmatch(r"(?:VX|VXM|ES|NQ|RTY|SOFR|6E|YM|ZN|ZB|GC|CL)-[0-9]*", symbol):
+        raise Blocked("invalid")
     return None
 
 
@@ -139,7 +159,7 @@ def listing(db, day: date, symbol: str, license_id: str):
     ).fetchone()
     if not handoff or handoff["ib_license"] != license_id:
         raise Blocked("permission")
-    asset = reference(root_name(symbol))
+    asset = reference(market_symbol(symbol))
     if asset:
         if not has_table(db, "reference_scope"):
             raise Blocked("unconfigured")
@@ -147,8 +167,11 @@ def listing(db, day: date, symbol: str, license_id: str):
             "SELECT venue FROM reference_scope WHERE symbol=? AND since<=?",
             (symbol, stamp),
         ).fetchone()
-        if not row or (asset == "future" and day >= date.fromisoformat(symbol[3:])):
+        spec = future_spec(symbol)
+        if not row or (spec and day >= spec[1]):
             raise Blocked("outside_lifecycle")
+        if spec and row[0] != spec[0]:
+            raise Blocked("contract")
         return row[0], asset, None
     if stamp <= handoff["through_day"]:
         raise Blocked("outside_lifecycle")
@@ -169,6 +192,8 @@ def ib_status(row):
         raise Blocked("outside_lifecycle")
     if row["state"] == "blocked":
         cause = row["cause"]
+        if cause == "outside_lifecycle":
+            raise Blocked(cause)
         raise Blocked(
             cause if cause in ("not_entitled", "contract", "invalid") else "invalid"
         )
@@ -190,7 +215,9 @@ def ib_status(row):
 def ib_demand(
     base: Path, license_id: str, demand: Demand, day: date, symbol: str, now_ns: int
 ):
-    session = session_for(day)
+    if outside_lifecycle(symbol, datetime.fromtimestamp(now_ns // SECOND, NY).date()):
+        raise Blocked("outside_lifecycle")
+    session = reference_session(day, symbol)
     if now_ns < session.opens + MINUTE + 3000 * MS:
         return
     with ledger(base, MINUTES, write=True) as db, db:
@@ -198,6 +225,10 @@ def ib_demand(
             db.executescript((ROOT / "sql/market-minutes.sql").read_text())
         db.execute("BEGIN IMMEDIATE")
         venue, asset, con_id = listing(db, day, symbol, license_id)
+        # v1 offline journals retain their local replay protocol. A queue
+        # claimed by the production writer cannot accept equity jobs.
+        if asset in ("stock", "etf") and has_table(db, "reference_mode"):
+            raise Blocked("unconfigured")
         args = (str(day), symbol)
         row = db.execute("SELECT * FROM jobs WHERE day=? AND symbol=?", args).fetchone()
         if ib_status(row):
@@ -325,6 +356,11 @@ def cleanup(
     day: str | None = None,
 ):
     """Delete only interest, including after a crash between DB commits."""
+    if source == "databento":
+        from . import databento_store as databento
+
+        databento.cancel(base, task, symbol, date.fromisoformat(day) if day else None)
+        return
     if not (base / (MINUTES if source == "ibkr" else MAILBOX)).exists():
         return
     with (

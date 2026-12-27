@@ -1,11 +1,13 @@
 # finance 架构与边界
 
+[三源分工](adr/ADR-0298-three-source-l1.md)由 serve-radar 托管。ThetaData 期权和 IBKR 参考在原宿主，Databento 股票、ETF 使用独立写者与锁。长期按 1m 对齐，禁止 L2/L3。回放与旧账本读兼容不代表仍可开启旧网络路径。
+
 finance 是 fertile 的主项目与 submodule，交易核心以 vendor/nautilus_trader 源码 submodule 引入并从源码构建，补丁维护遵守 ADR-0003。Rust 内核与 PyO3 Python 接口提供统一回测、模拟和实盘基础；我们只管理策略、做市商数据 adapter、配置、进程入口、运维和研究。
 
 ```text
-CSV Replay / IB 只读数据源 → finance-collector → Nautilus Parquet catalog + 状态文件
+CSV Replay → finance-collector → Nautilus Parquet catalog + 状态文件
 F1 事件生产者（finance-collector / finance-binance / finance-hyperliquid / finance-market-wal）→ MarketIngress
-  ├─ 仅展示事件（如场所深度）→ 短时内存
+  ├─ 仅展示的顶档事件→ 短时内存
   └─ 允许落盘事件 → 本地 WAL → finance-projector → 事件 Parquet + SQLite 索引与游标
 美股分钟补录 / 期权链与逐笔 / 宏观消息财报 → finance-ingest / finance-options / finance-macro → 本机 SQLite 账本 + 双副本归档（finance-history）
 获准快照 → replay_session → 组合、配置策略与单标的回测
@@ -17,7 +19,7 @@ decisions.sqlite3 → 默认关闭的独立执行入口（finance-execute 模拟
 上游 CSV 示例 → 回测批任务 → 原子 latest.json
 ```
 
-`finance-collector`（含 `finance-ib` 只读订阅及独立采集入口 `finance-binance`、`finance-hyperliquid`、`finance-market-wal`）、`finance-ingest`、`finance-options`、`finance-macro`、`finance-projector`、`finance-backtest-worker`、`finance-decision`、默认关闭的只读对账 `finance-accounts` 与 `finance-api` 均可独立运行，示例回测是批任务。委托执行由默认关闭的独立入口 `finance-execute` 与 `finance-execute-live` 承担；`nodes/` 下仅含说明的通用常驻交易节点仍为设计占位。查询或 API 故障不影响采集、决策与执行主循环，采集停止或心跳超期时触发行情与信号陈旧保护，并在执行侧落实发单前预留幂等和风控核验。
+`finance-collector`（含独立采集入口 `finance-binance`、`finance-hyperliquid`、`finance-market-wal`）、`finance-ingest`、`finance-options`、`finance-macro`、`finance-projector`、`finance-backtest-worker`、`finance-decision`、默认关闭的只读对账 `finance-accounts` 与 `finance-api` 均可独立运行，示例回测是批任务。委托执行由默认关闭的独立入口 `finance-execute` 与 `finance-execute-live` 承担；`nodes/` 下仅含说明的通用常驻交易节点仍为设计占位。查询或 API 故障不影响采集、决策与执行主循环，采集停止或心跳超期时触发行情与信号陈旧保护，并在执行侧落实发单前预留幂等和风控核验。
 
 回测 worker 通过本地 SQLite 作业队列租约横向扩展。实时决策从持久断点重启，与 `SmaCrossover`、`StrategyBundle` 回测及 [PaperStrategy 分钟绑定](paper-strategies.md)共用对应的闭合行情求值器，向 `decisions.sqlite3` 追加目标。配置策略的会话输入包含点时成分及只读组合快照，回测继续使用原有成交模型。独立的 [finance-execute 与 finance-execute-live](target-execution.md) 默认关闭，按已提交目标分别执行内部仓位模拟、专用 IBKR Paper 委托或经显式临时授权的独立 Live 委托。输入与数据目录见 [实时决策接口](decision-process.md)。
 

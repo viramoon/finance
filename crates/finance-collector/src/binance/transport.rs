@@ -86,8 +86,24 @@ impl Transport {
             "Binance transport closed or frame too large"
         );
         // Never include upstream payloads in diagnostics.
-        serde_json::from_slice(&bytes)
-            .map_err(|_| anyhow::anyhow!("invalid Binance transport frame"))
+        Self::live_frame(&bytes)
+    }
+
+    pub(super) fn live_frame(bytes: &[u8]) -> Result<Frame> {
+        let frame = serde_json::from_slice(bytes)
+            .map_err(|_| anyhow::anyhow!("invalid Binance transport frame"))?;
+        ensure!(
+            !matches!(
+                frame,
+                Frame::Snapshot { .. }
+                    | Frame::Stream {
+                        data: StreamMessage::Depth { .. },
+                        ..
+                    }
+            ),
+            "Binance depth is disabled"
+        );
+        Ok(frame)
     }
 
     pub(super) async fn close(&mut self) -> Result<()> {

@@ -8,7 +8,8 @@ use crate::config::SubscriptionOwnerConfig;
 
 use super::{DepthFrames, Licensed, MarketReadSources};
 
-/// Runtime owner of the API's optional read-only IB subscriptions.
+/// Legacy in-memory projection for replay consumers. Production never attaches
+/// this owner. Even an explicit run cannot open a transport (ADR-0298).
 pub struct PaperSubscriptionOwner {
     scheduler: LineScheduler,
     manager: ConnectionManager<IbTransport>,

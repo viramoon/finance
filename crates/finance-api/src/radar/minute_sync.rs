@@ -1,5 +1,4 @@
-//! Durable, single-owner IBKR history lane. Only closed XNYS minutes are due.
-//! One row per instrument/session keeps 10,000 names out of the live L1 pool.
+//! Single-owner IBKR reference queue. Historical stock rows remain readable.
 use super::{
     Config,
     config::BackfillHealth,
@@ -10,7 +9,7 @@ use crate::read_store;
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use finance_collector::radar::{
-    bars::{MIN_SPARSE_CONFIRMATIONS, OPEN, SettledSparse, session_bar},
+    bars::{MIN_SPARSE_CONFIRMATIONS, OPEN, SettledSparse, aggregate_session},
     valid_root,
 };
 use finance_ib::market::{MarketError, RadarContract, option_market_time};
@@ -25,7 +24,10 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot, watch};
 mod references;
+mod schema;
+mod windows;
 pub(super) use references::{reference_kind, valid_references};
+pub(super) use windows::minute_at;
 
 const DB: &str = "market-radar/minutes-v1.sqlite";
 const LEASE_MS: i64 = 180_000;
@@ -33,7 +35,8 @@ const LEASE_MS: i64 = 180_000;
 fn terminal(error: MarketError) -> Option<&'static str> {
     match error {
         MarketError::NotEntitled => Some("not_entitled"),
-        MarketError::InvalidRequest | MarketError::ExpiredContract => Some("invalid"),
+        MarketError::InvalidRequest => Some("invalid"),
+        MarketError::ExpiredContract => Some("outside_lifecycle"),
         MarketError::UnconfirmedContract => Some("contract"),
         _ => None,
     }
@@ -43,6 +46,7 @@ fn refusal(cause: &str) -> MarketError {
     match cause {
         "not_entitled" => MarketError::NotEntitled,
         "contract" => MarketError::UnconfirmedContract,
+        "outside_lifecycle" => MarketError::ExpiredContract,
         _ => MarketError::InvalidRequest,
     }
 }
@@ -132,14 +136,7 @@ fn check_db(db: &Connection, cfg: &Config) -> Result<NaiveDate> {
         license == ib.access.license.as_str() && through <= planned,
         "IB history handoff does not match the active grant"
     );
-    ensure!(
-        db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM listings WHERE until_day IS NULL)",
-            [],
-            |r| r.get::<_, bool>(0)
-        )?,
-        "missing active universe"
-    );
+    // A reference-only handoff has no stock roster.
     Ok(planned)
 }
 
@@ -166,7 +163,7 @@ impl Store {
         let planned = check_db(&db, &cfg)?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
         // Apply the same idempotent demand DDL to pre-existing handoffs.
-        db.execute_batch(include_str!("../../../../sql/market-minutes.sql"))?;
+        schema::prepare(&mut db, &cfg)?;
         // Existing handoffs may hold a pacing notice from an older writer.
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS history_gate(
@@ -213,25 +210,30 @@ impl Store {
     }
 
     fn plan(&mut self, now: Clock) -> Result<()> {
+        let limit = if self.cfg.references_only {
+            windows::day_limit(now)
+        } else {
+            now.day
+        };
         // Limit each pass so a long outage cannot monopolize the writer.
         // Seed today's jobs before walking years of dated membership. The
         // contiguous watermark must still visit every intervening day.
         for i in 0..3 {
-            if self.planned >= now.day {
+            if self.planned >= limit {
                 break;
             }
-            let ahead = i == 0 && self.latest < now.day && (now.day - self.planned).num_days() > 3;
+            let ahead = i == 0 && self.latest < limit && (limit - self.planned).num_days() > 3;
             let day = if ahead {
-                now.day
+                limit
             } else {
                 self.planned.succ_opt().context("invalid handoff day")?
             };
             let tx = self
                 .db
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            if session::close(day, &self.cfg) > 0 {
+            references::plan(&tx, &self.cfg, day)?;
+            if !self.cfg.references_only && session::close(day, &self.cfg) > 0 {
                 let end = cutoff(day, &self.cfg)?;
-                references::plan(&tx, &self.cfg, end)?;
                 tx.execute(
                     "INSERT OR IGNORE INTO jobs(day,symbol,venue,asset,con_id,source,expected,state,due_ms)
                     SELECT ?1,symbol,venue,asset,con_id,'ibkr',?2,'waiting',?3 FROM listings
@@ -245,11 +247,16 @@ impl Store {
                     ],
                 )?;
             }
-            // Live contracts can be qualified before a large planning backlog
-            // reaches today. Match the then-effective listing before dispatch.
+            // Preserve legacy stock denials without applying them to a frozen row.
+            let denials = if self.cfg.references_only {
+                "WHERE day=?1 AND symbol IN (SELECT symbol FROM reference_scope WHERE since<=?1)"
+            } else {
+                "WHERE day=?1"
+            };
             {
-                let mut stmt =
-                    tx.prepare("SELECT symbol,venue,con_id,cause FROM early_denials WHERE day=?1")?;
+                let mut stmt = tx.prepare(&format!(
+                    "SELECT symbol,venue,con_id,cause FROM early_denials {denials}"
+                ))?;
                 let mut rows = stmt.query([day.to_string()])?;
                 while let Some(row) = rows.next()? {
                     let identity = Identity {
@@ -265,7 +272,10 @@ impl Store {
                     )?;
                 }
             }
-            tx.execute("DELETE FROM early_denials WHERE day=?1", [day.to_string()])?;
+            tx.execute(
+                &format!("DELETE FROM early_denials {denials}"),
+                [day.to_string()],
+            )?;
             if ahead {
                 tx.commit()?;
                 self.latest = day;
@@ -282,11 +292,22 @@ impl Store {
         Ok(())
     }
 
+    fn job_filter(&self) -> &'static str {
+        if self.cfg.references_only {
+            "AND asset IN ('index','future') AND source='ibkr'"
+        } else {
+            ""
+        }
+    }
+
     fn due(&self) -> Result<Option<i64>> {
         Ok(self.db.query_row(
-            "SELECT max(pause_until,shared_ms,background_ms,
-                        (SELECT min(due_ms) FROM jobs WHERE due_ms IS NOT NULL))
+            &format!(
+                "SELECT max(pause_until,shared_ms,background_ms,
+                        (SELECT min(due_ms) FROM jobs WHERE due_ms IS NOT NULL {}))
             FROM handoff JOIN history_gate USING(id) WHERE id=1",
+                self.job_filter()
+            ),
             [],
             |r| r.get(0),
         )?)
@@ -297,6 +318,12 @@ impl Store {
         if self.due()?.is_none_or(|at| at > ms) || !self.health.available(now.utc.timestamp()) {
             return Ok(None);
         }
+        let filter = self.job_filter();
+        let limit = if self.cfg.references_only {
+            windows::day_limit(now)
+        } else {
+            now.day
+        };
         let options = self
             .cfg
             .ib
@@ -306,7 +333,11 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let latest = if now.after() && now.settled() == now.close {
+        // During an overnight session the newest due future belongs to the
+        // next trade date. Keep the fourth turn for older pages.
+        let latest = if self.cfg.references_only {
+            Some(limit)
+        } else if now.after() && now.settled() == now.close {
             Some(now.day)
         } else {
             session::prior(now.day, &self.cfg)
@@ -327,12 +358,12 @@ impl Store {
         // single job and its existing due time, including a live worker lease.
         let mut row = tx
             .query_row(
-                "SELECT j.day,j.symbol,j.venue,j.con_id,j.tries,j.expected,j.closed_tries,j.asset
+                &format!("SELECT j.day,j.symbol,j.venue,j.con_id,j.tries,j.expected,j.closed_tries,j.asset
              FROM task_demands d CROSS JOIN jobs j ON j.day=d.day AND j.symbol=d.symbol
              WHERE j.due_ms<=?1 AND j.day<=?2 AND j.source='ibkr'
-               AND j.state IN ('waiting','retry','running')
-             ORDER BY d.priority DESC,d.created_ms ASC,j.due_ms ASC,j.day ASC,j.symbol ASC LIMIT 1",
-                params![ms, now.day.to_string()],
+               AND j.state IN ('waiting','retry','running') {filter}
+             ORDER BY d.priority DESC,d.created_ms ASC,j.due_ms ASC,j.day ASC,j.symbol ASC LIMIT 1"),
+                params![ms, limit.to_string()],
                 decode,
             )
             .optional()?;
@@ -342,8 +373,8 @@ impl Store {
             if let Some(day) = latest.filter(|_| !self.turn.is_multiple_of(4)) {
                 row = tx
                     .query_row(
-                        "SELECT day,symbol,venue,con_id,tries,expected,closed_tries,asset FROM jobs
-                     WHERE due_ms<=?1 AND day=?2 ORDER BY due_ms,symbol LIMIT 1",
+                        &format!("SELECT day,symbol,venue,con_id,tries,expected,closed_tries,asset FROM jobs
+                     WHERE due_ms<=?1 AND day=?2 {filter} ORDER BY due_ms,symbol LIMIT 1"),
                         params![ms, day.to_string()],
                         decode,
                     )
@@ -352,9 +383,9 @@ impl Store {
             if row.is_none() {
                 row = tx
                     .query_row(
-                        "SELECT day,symbol,venue,con_id,tries,expected,closed_tries,asset FROM jobs
-                     WHERE due_ms<=?1 AND day<=?2 ORDER BY due_ms,day,symbol LIMIT 1",
-                        params![ms, now.day.to_string()],
+                        &format!("SELECT day,symbol,venue,con_id,tries,expected,closed_tries,asset FROM jobs
+                     WHERE due_ms<=?1 AND day<=?2 {filter} ORDER BY due_ms,day,symbol LIMIT 1"),
+                        params![ms, limit.to_string()],
                         decode,
                     )
                     .optional()?;
@@ -368,7 +399,7 @@ impl Store {
             && !references::matches(&self.cfg, &symbol, &venue, &asset, day)
         {
             // A legacy retry command may have revived an out-of-scope row.
-            // Quarantine only that row, keeping the equity lane operational.
+            // Quarantine only that row and preserve historical equity evidence.
             tx.execute(
                 "UPDATE jobs SET state='blocked',cause='unselected',due_ms=NULL
                 WHERE day=? AND symbol=? AND source='ibkr'",
@@ -377,8 +408,41 @@ impl Store {
             tx.commit()?;
             return Ok(None);
         }
-        let actual_close = session::close(day, &self.cfg);
+        if windows::too_old(&symbol, now.day) {
+            tx.execute(
+                "UPDATE jobs SET state='blocked',cause='outside_lifecycle',due_ms=NULL
+                WHERE symbol=? AND source='ibkr' AND asset='future' AND due_ms IS NOT NULL",
+                [&symbol],
+            )?;
+            tx.commit()?;
+            return Ok(None);
+        }
+        let actual_close = windows::close(day, &symbol, &self.cfg);
         if actual_close != OPEN + expected {
+            // Do not mix a prior cash-hours VX page into a new overnight page.
+            // Scope calendar repairs to the affected series on a live worker.
+            if self.cfg.references_only {
+                if actual_close > OPEN {
+                    tx.execute("INSERT INTO retired_pages
+                        SELECT day,symbol,expected,actual,updated_ns,con_id,bars,'calendar'
+                        FROM jobs WHERE day=? AND symbol=? AND actual>0 AND cause='calendar_reviewed'",
+                        params![date,symbol])?;
+                    tx.execute("UPDATE jobs SET actual=0,bars=NULL,daily=NULL,updated_ns=NULL,closed_tries=0,expected=?3
+                        WHERE day=?1 AND symbol=?2 AND (actual=0 OR cause='calendar_reviewed')",
+                        params![date,symbol,actual_close-OPEN])?;
+                }
+                tx.execute(
+                    "DELETE FROM sparse_confirmations WHERE day=? AND symbol=?",
+                    params![date, symbol],
+                )?;
+                tx.execute(
+                    "UPDATE jobs SET state='blocked',cause='calendar',due_ms=NULL
+                    WHERE day=?1 AND symbol=?2 AND expected+?3!=?4",
+                    params![date, symbol, OPEN, actual_close],
+                )?;
+                tx.commit()?;
+                return Ok(None);
+            }
             // A calendar change must not destroy prior observations or take
             // other sessions out of service. Empty jobs can safely be resized.
             if actual_close > OPEN {
@@ -417,13 +481,22 @@ impl Store {
             tx.commit()?;
             return Ok(None);
         }
-        let end = cutoff(day, &self.cfg)?;
+        let end = windows::end(day, &symbol, &self.cfg)?;
         let close_ms = end.utc.timestamp_millis();
+        if self.cfg.references_only && ms < windows::first_due(end) {
+            // A reviewed refusal can become due before this trade date opens.
+            tx.execute(
+                "UPDATE jobs SET due_ms=? WHERE day=? AND symbol=?",
+                params![windows::first_due(end), date, symbol],
+            )?;
+            tx.commit()?;
+            return Ok(None);
+        }
         // Don't dispatch a partial request just as the final minute settles.
         if (close_ms - 5_000..close_ms).contains(&ms) {
             return Ok(None);
         }
-        let clock = if ms < close_ms { now } else { end };
+        let clock = windows::at(now, end)?;
         ensure!(
             valid_root(&symbol)
                 && references::matches(&self.cfg, &symbol, &venue, &asset, day)
@@ -480,6 +553,25 @@ impl Store {
         let ready = Self::permission(&tx, request, ms)?;
         if !matches!(ready, Ok(0)) {
             return Ok(ready);
+        }
+        if self.cfg.references_only {
+            let day = Clock::at(
+                DateTime::from_timestamp_millis(ms).context("invalid request clock")?,
+                &self.cfg,
+            )
+            .day;
+            if windows::too_old(&request.symbol, day) {
+                return Ok(Err(MarketError::ExpiredContract));
+            }
+            if !self
+                .cfg
+                .ib
+                .as_ref()
+                .and_then(|ib| ib.full_market.as_ref())
+                .is_some_and(|scope| scope.references.contains_key(&request.symbol))
+            {
+                return Ok(Err(MarketError::InvalidRequest));
+            }
         }
         let mut next_background = 0;
         if request.attempt.is_some() {
@@ -570,6 +662,9 @@ impl Store {
         identity: &Identity,
         error: MarketError,
     ) -> Result<()> {
+        if self.cfg.references_only && reference_kind(symbol).is_none() {
+            return Ok(());
+        }
         let Some(cause) = terminal(error) else {
             return Ok(());
         };
@@ -679,8 +774,11 @@ impl Store {
         let row = tx
             .query_row(
                 "SELECT venue,con_id,expected,tries,state,bars,updated_ns,actual FROM jobs
-            WHERE day=?1 AND symbol=?2 AND source='ibkr' AND state NOT IN ('complete','sparse','blocked')",
-                params![date, symbol],
+            WHERE day=?1 AND symbol=?2 AND source='ibkr' AND state NOT IN ('complete','sparse','blocked')
+            AND (NOT ?3 OR asset IN ('future','index'))",
+                // An already issued lease can finish during a handoff. Never accept an
+                // unsolicited stock page after entering reference-only mode.
+                params![date, symbol, self.cfg.references_only && job.is_none()],
                 |r| {
                     Ok((
                         r.get::<_, String>(0)?,
@@ -699,7 +797,7 @@ impl Store {
             return Ok(());
         };
         if !identity.matches(&venue, id)
-            || session::close(day, &self.cfg) != OPEN + expected
+            || windows::close(day, symbol, &self.cfg) != OPEN + expected
             || job.is_some_and(|j| {
                 j.attempt != tries || state != "running" || j.day != day || j.symbol != *symbol
             })
@@ -713,9 +811,9 @@ impl Store {
         {
             Ok(Some(bars))
                 if bars.len() == usize::from(actual)
-                    && bars
-                        .iter()
-                        .all(|(m, b)| *m > OPEN && *m <= OPEN + expected && b.valid()) =>
+                    && bars.iter().all(|(m, b)| {
+                        *m > OPEN && *m <= OPEN + expected && b.valid_for_symbol(symbol)
+                    }) =>
             {
                 bars
             }
@@ -741,7 +839,9 @@ impl Store {
         let end = OPEN + expected;
         let cutoff_minute = job.map_or(end, |j| j.clock.settled());
         ensure!(
-            minutes.keys().all(|m| *m > OPEN && *m <= cutoff_minute),
+            minutes
+                .iter()
+                .all(|(m, b)| *m > OPEN && *m <= cutoff_minute && b.valid_for_symbol(symbol)),
             "out-of-session historical bar"
         );
         // TRADES is split-adjusted as of the request. A revision or a new
@@ -760,7 +860,7 @@ impl Store {
         }
         merged.extend(minutes.iter().map(|(&m, &b)| (m, b)));
         let merged_bytes = serde_json::to_vec(&merged)?;
-        let daily = session_bar(&merged, end);
+        let daily = aggregate_session(&merged, end);
         let received_ms = received.timestamp_millis();
         let mut schedule = job.is_some() || daily.is_some();
         let mut settled_sparse: Option<SettledSparse> = None;
@@ -793,7 +893,7 @@ impl Store {
                     .map_or(0, |(_, n)| n)
             };
             if consistent && passes >= MIN_SPARSE_CONFIRMATIONS {
-                let settled = SettledSparse::from_session(&merged, end, passes)
+                let settled = SettledSparse::for_symbol(symbol, &merged, end, passes)
                     .context("invalid settled sparse session")?;
                 tx.execute(
                     "DELETE FROM sparse_confirmations WHERE day=?1 AND symbol=?2",
@@ -824,7 +924,7 @@ impl Store {
         } else if job.is_some() || (state == "waiting" && !empty) {
             // A live minute refresh also pays down this listing's work. Do
             // not request it twice. Intraday passes never consume close retries.
-            let close_ms = cutoff(day, &self.cfg)?.utc.timestamp_millis();
+            let close_ms = windows::end(day, symbol, &self.cfg)?.utc.timestamp_millis();
             schedule = true;
             (
                 "waiting",
@@ -1054,6 +1154,8 @@ impl Queue {
         mut store: Store,
         stop: watch::Receiver<bool>,
     ) -> (Self, tokio::task::JoinHandle<Result<()>>) {
+        // A manually constructed worker has the same hard limit as serve-radar.
+        Arc::make_mut(&mut store.cfg).references_only = true;
         let (tx, mut rx) = mpsc::channel(64);
         let (ready, rx_ready) = watch::channel(None);
         let reader = store.reader.clone();
@@ -1130,6 +1232,9 @@ impl Queue {
         )
     }
 }
+
+#[cfg(test)]
+mod reference_tests;
 
 #[cfg(test)]
 mod tests;

@@ -1,8 +1,7 @@
+mod equities;
 use finance_api::{
-    ApiDoc, AppState,
-    config::Settings,
-    market_options::{MarketReadSources, PaperSubscriptionOwner},
-    option_flow_stream, read_stream, router_with_market_reads,
+    ApiDoc, AppState, config::Settings, market_options::MarketReadSources, option_flow_stream,
+    read_stream, router_with_market_reads,
 };
 use finance_market_protocol::{
     SchemaVersion,
@@ -99,7 +98,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
             },
             MarketReadSources::default(),
             None,
-            None,
             true,
         )
         .await;
@@ -163,8 +161,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         });
     }
     if let Some(socket) = socket {
-        if settings.api.subscription_owner.is_some()
-            || env.get("FERTILE_MARKET_SOURCE").map(String::as_str) != Some("ib")
+        if env.get("FERTILE_MARKET_SOURCE").map(String::as_str) != Some("ib")
             || settings.paths.data_root.ends_with("replay")
         {
             return Err("private radar requires a dedicated non-replay root and owner".into());
@@ -178,11 +175,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
             || finance_ib::IbConfig::from_environment(&dir, profile),
         )?
         .ok_or("missing radar owner")?;
+        let equities = equities::Writer::configured(&settings.paths.data_root, &dir);
         let state = AppState {
             data_root: settings.paths.data_root,
             research_root: settings.paths.research_root,
         };
-        return serve_radar(socket, finance_api::radar_router(state, sources), owner).await;
+        return serve_radar(
+            socket,
+            finance_api::radar_router(state, sources),
+            owner,
+            equities,
+        )
+        .await;
     }
     let binance_config = std::env::var_os("FINANCE_BINANCE_CONFIG")
         .map(PathBuf::from)
@@ -191,10 +195,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         binance_config: Some(binance_config),
         ..Default::default()
     };
-    let owner =
-        PaperSubscriptionOwner::attach(&mut sources, settings.api.subscription_owner, || {
-            finance_ib::IbConfig::from_environment(&dir, profile)
-        })?;
+    // Old profiles may still carry subscription_owner. Leave lines, depth
+    // and demand detached so the existing HTTP handlers report disabled.
     let radar = finance_api::radar::Owner::attach(
         &mut sources,
         settings.api.market_radar,
@@ -210,7 +212,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
             research_root: settings.paths.research_root,
         },
         sources,
-        owner,
         radar,
         false,
     )
@@ -221,7 +222,6 @@ async fn serve(
     listener: tokio::net::TcpListener,
     state: AppState,
     sources: MarketReadSources,
-    owner: Option<PaperSubscriptionOwner>,
     radar: Option<finance_api::radar::Owner>,
     isolated: bool,
 ) -> Result<(), Box<dyn Error>> {
@@ -234,14 +234,7 @@ async fn serve(
     }
     let (stop_owner, owner_shutdown) = tokio::sync::watch::channel(false);
     let (stop_streams, stream_shutdown) = tokio::sync::watch::channel(false);
-    let radar = radar.map(|r| tokio::spawn(r.run(owner_shutdown.clone())));
-    let owner = owner.map(|owner| {
-        tokio::spawn(async move {
-            if let Err(error) = owner.run(owner_shutdown).await {
-                eprintln!("IB subscription owner stopped: {error}");
-            }
-        })
-    });
+    let radar = radar.map(|r| tokio::spawn(r.run(owner_shutdown)));
     let router = option_flow_stream::with_shutdown(
         router_with_market_reads(state, sources),
         stream_shutdown,
@@ -260,9 +253,6 @@ async fn serve(
     if let Some(radar) = radar {
         radar.await?;
     }
-    if let Some(owner) = owner {
-        owner.await?;
-    }
     result?;
     Ok(())
 }
@@ -273,6 +263,7 @@ async fn serve_radar(
     socket: &Path,
     router: axum::Router,
     owner: finance_api::radar::Owner,
+    equities: Option<equities::Writer>,
 ) -> Result<(), Box<dyn Error>> {
     use std::os::unix::fs::MetadataExt;
     let parent = socket.parent().ok_or("missing private socket directory")?;
@@ -288,6 +279,7 @@ async fn serve_radar(
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let listener = tokio::net::UnixListener::bind(socket)?;
     let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let writer = equities.map(|writer| tokio::spawn(writer.supervise(shutdown.clone())));
     let radar = tokio::spawn(owner.run(shutdown));
     let result = axum::serve(listener, router)
         .with_graceful_shutdown(async move {
@@ -298,6 +290,9 @@ async fn serve_radar(
         })
         .await;
     stop.send_replace(true);
+    if let Some(writer) = writer {
+        writer.await?;
+    }
     radar.await?;
     result?;
     Ok(())

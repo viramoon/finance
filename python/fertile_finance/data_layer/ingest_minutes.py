@@ -1,4 +1,4 @@
-"""One physical handoff: private Databento OHLCV-1m files -> IBKR only."""
+"""Legacy equity handoff, IBKR reference sessions and isolated futures seeds."""
 
 from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta, timezone
@@ -12,17 +12,28 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
+import struct
 from tempfile import TemporaryDirectory
 from time import time_ns
 from zoneinfo import ZoneInfo
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 
 from ..core.epoch import unix_nanos
+from ..core.atomic_file import create_new
+from ..core.historical_types import future_spec as future_spec
 from ..core.market_protocol import DecimalText
-from .history_partitions import MINUTE, TOKEN, canonical, sessions
+from .history_partitions import (
+    MINUTE,
+    TOKEN,
+    Session,
+    canonical,
+    sessions,
+    futures_session,
+)
 from .history_storage import directory, external, flush
-from .ingest_universe import Listing, file_digest, table
+from .ingest_universe import Listing, file_digest, table, input_file
 
 ROOT = Path(__file__).resolve().parents[3]
 NY = ZoneInfo("America/New_York")
@@ -69,6 +80,26 @@ def session_for(day: date):
     return sessions(day, day)[0]
 
 
+def reference_session(day: date, symbol: str) -> Session:
+    if future_spec(symbol) is not None:
+        return futures_session(day)
+    return session_for(day)
+
+
+def outside_lifecycle(symbol: str, today: date) -> bool:
+    spec = future_spec(symbol)
+    if spec is None:
+        return False
+    _, expiry = spec
+    if expiry.year > today.year - 2:
+        return False
+    try:
+        limit = expiry.replace(year=expiry.year + 2)
+    except ValueError:
+        limit = expiry.replace(year=expiry.year + 2, day=28)
+    return today > limit
+
+
 @lru_cache(maxsize=1024)
 def _trading_day(day: date):
     daily = sessions(day, day, allow_empty=True)
@@ -108,12 +139,13 @@ def _price(value: str, fixed: bool) -> str:
     return str(DecimalText(value))
 
 
-def _row(row: dict, fixed: bool):
+def _row(row: dict, fixed: bool, *, reference: str | None = None):
     values = [_price(row[field], fixed) for field in FIELDS[:4]]
     o, h, low, c = map(Decimal, values)
     v = DecimalText(row["volume"])
     if not (
-        0 < low <= min(o, c) <= max(o, c) <= h <= 100_000_000
+        (low > 0 or (reference in ("TICK-NYSE", "TICK-NASD") and low >= -100_000_000))
+        and low <= min(o, c) <= max(o, c) <= h <= 100_000_000
         and 0 <= v.decimal <= 10_000_000_000_000
     ):
         raise ValueError("invalid OHLCV")
@@ -435,3 +467,221 @@ def closing_fd(base: Path):
         yield
     finally:
         os.close(fd)
+
+
+@contextmanager
+def _dbn_file(base: Path, path: Path):
+    if path.suffix == ".dbn":
+        yield path
+        return
+    # One metadata header and at most one 56-byte bar per session minute.
+    limit = 8 + 1_048_576 + 1380 * 56
+    with (
+        TemporaryDirectory(dir=base) as stage,
+        input_file(path) as source,
+        pa.input_stream(source, compression="zstd") as stream,
+    ):
+        data = stream.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError("oversized futures DBN")
+        raw = Path(stage) / "one.dbn"
+        raw.touch(mode=0o600)
+        raw.write_bytes(data)
+        yield raw
+
+
+def _dbn_minutes(path, session, symbol, raw_symbol, instrument_id):
+    from .databento_history import check_delivery
+
+    root = symbol.partition("-")[0]
+    if (
+        not raw_symbol
+        or not (
+            code := re.fullmatch(
+                ("SR3" if root == "SOFR" else root) + r"([FGHJKMNQUVXZ])([0-9]{1,2})",
+                raw_symbol,
+            )
+        )
+        or type(instrument_id) is not int
+        or not 0 < instrument_id < 2**32
+    ):
+        raise ValueError("expected reviewed DBN definition")
+    spec = future_spec(symbol)
+    if not spec:
+        raise ValueError("unsupported expiry")
+    # These contracts expire in their quoted delivery month. Others (e.g.
+    # CL and SR3) may expire in a different month and require reviewed mapping.
+    if root in {"ES", "NQ", "RTY", "YM", "6E", "ZN", "ZB", "GC"} and (
+        code[1] != "FGHJKMNQUVXZ"[spec[1].month - 1]
+        or not str(spec[1].year).endswith(code[2])
+    ):
+        raise ValueError("DBN delivery month differs from expiry")
+    check_delivery(
+        path,
+        dict(
+            dataset="XCBF.PITCH" if spec[0] == "CFE" else "GLBX.MDP3",
+            schema="ohlcv-1m",
+            symbol=raw_symbol,
+            start_ns=session.opens,
+            end_ns=session.closes,
+        ),
+    )
+    with input_file(path) as stream:
+        prefix = stream.read(8)
+        size = int.from_bytes(prefix[4:], "little")
+        if not 120 <= size <= 1_048_576 or len(stream.read(size)) != size:
+            raise ValueError("invalid DBN metadata size")
+        publisher = None
+        record = struct.Struct("<BBHIQqqqqQ")
+        while raw := stream.read(record.size):
+            if len(raw) != record.size:
+                raise ValueError("truncated DBN record")
+            n, kind, pub, contract, ts, *values = record.unpack(raw)
+            if (
+                n * 4 != record.size
+                or kind != 33
+                or not pub
+                or contract != instrument_id
+                or publisher not in (None, pub)
+            ):
+                raise ValueError("conflicting DBN record identity")
+            publisher = pub
+            yield dict(
+                ts_event=str(ts),
+                symbol=symbol,
+                publisher_id=str(pub),
+                instrument_id=str(contract),
+                **dict(zip(FIELDS, map(str, values), strict=True)),
+            )
+
+
+def _seed_path(base: Path, symbol: str, day: date) -> Path:
+    if not future_spec(symbol):
+        raise ValueError("expected a dated reference contract")
+    return external(base / "future-seed-v1" / symbol / f"{day}.parquet")
+
+
+def read_future_seed(
+    base: Path, *, symbol: str, day: date, license_id: str
+) -> pa.Table:
+    """Read an explicitly approved offline handoff without filling an IBKR page."""
+    path = _seed_path(base, symbol, day)
+    with input_file(path) as stream:
+        parquet = pq.ParquetFile(stream)
+        if not 0 < parquet.metadata.num_rows <= 1380:
+            raise ValueError("invalid futures partition size")
+        bars = parquet.read()
+    meta = bars.schema.metadata or {}
+    if (
+        not TOKEN.fullmatch(license_id)
+        or meta.get(b"schema") != b"offline-future.1m.v1"
+        or meta.get(b"license") != license_id.encode()
+        or meta.get(b"symbol") != symbol.encode()
+        or meta.get(b"day") != str(day).encode()
+        or meta.get(b"content")
+        != hashlib.sha256(canonical(bars.to_pylist())).hexdigest().encode()
+    ):
+        raise ValueError("wrong futures seed identity or content")
+    return bars
+
+
+def seed_future(
+    base: Path,
+    *,
+    symbol: str,
+    day: date,
+    path: Path,
+    license_id: str,
+    price_format: str,
+    dbn_symbol: str | None = None,
+    instrument_id: int | None = None,
+) -> dict:
+    """One reviewed, expired contract and trade date. Missing minutes remain absent."""
+    spec = future_spec(symbol)
+    if (
+        not spec
+        or day >= spec[1]
+        or not outside_lifecycle(symbol, datetime.now(NY).date())
+        or not TOKEN.fullmatch(license_id)
+        or price_format not in ("decimal", "fixed-1e9")
+    ):
+        raise ValueError("invalid offline futures handoff")
+    session = reference_session(day, symbol)
+    source = file_digest(path)
+    fixed = price_format == "fixed-1e9"
+    rows: dict[int, dict] = {}
+    identities = set()
+
+    def collect(records):
+        for row in records:
+            if (
+                None in row
+                or None in row.values()
+                or not {"ts_event", "symbol", *FIELDS}.issubset(row)
+                or row["symbol"] != symbol
+                or row.get("rtype", "33") not in ("33", "ohlcv-1m")
+                or not row["ts_event"].isascii()
+                or not row["ts_event"].isdecimal()
+            ):
+                raise ValueError("wrong futures seed schema")
+            identities.add(
+                (
+                    _vendor_id(row, "publisher_id", 16),
+                    _vendor_id(row, "instrument_id", 32),
+                )
+            )
+            if len(identities) != 1:
+                raise ValueError("conflicting futures identity")
+            ns = unix_nanos(int(row["ts_event"]))
+            if ns % MINUTE or not session.opens <= ns < session.closes or ns in rows:
+                raise ValueError("duplicate or out-of-session futures bar")
+            values = _row(row, fixed).split(",")
+            rows[ns] = dict(ts_event=ns, **dict(zip(FIELDS, values, strict=True)))
+
+    if path.suffix == ".dbn" or path.name.endswith(".dbn.zst"):
+        if not fixed:
+            raise ValueError("DBN requires fixed-1e9")
+        with _dbn_file(base, path) as raw:
+            collect(_dbn_minutes(raw, session, symbol, dbn_symbol, instrument_id))
+    else:
+        if dbn_symbol is not None or instrument_id is not None:
+            raise ValueError("unexpected DBN identity for CSV")
+        with table(path) as reader:
+            collect(reader)
+    if not rows or source != file_digest(path):
+        raise ValueError("empty or changed futures seed")
+    data = [rows[t] for t in sorted(rows)]
+    metadata = {
+        b"schema": b"offline-future.1m.v1",
+        b"symbol": symbol.encode(),
+        b"venue": spec[0].encode(),
+        b"day": str(day).encode(),
+        b"license": license_id.encode(),
+        b"input": source.encode(),
+        b"basis": b"raw_unadjusted",
+        b"content": hashlib.sha256(canonical(data)).hexdigest().encode(),
+        b"definition": canonical([dbn_symbol, *next(iter(identities))]),
+    }
+    target = _seed_path(base, symbol, day)
+    directory(target.parent)
+    reuse = False
+    try:
+        with create_new(target) as output:
+            pq.write_table(
+                pa.Table.from_pylist(data).replace_schema_metadata(
+                    {**metadata, b"available_ns": str(time_ns()).encode()}
+                ),
+                output,
+                compression="zstd",
+            )
+    except FileExistsError:
+        reuse = True
+    flush(target.parent)
+    actual = read_future_seed(base, symbol=symbol, day=day, license_id=license_id)
+    if any((actual.schema.metadata or {}).get(k) != v for k, v in metadata.items()):
+        raise ValueError("conflicting futures seed")
+    return {
+        "reused": reuse,
+        "minutes": len(rows),
+        "expected": (session.closes - session.opens) // MINUTE,
+    }

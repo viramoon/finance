@@ -13,7 +13,7 @@ from time import time_ns
 
 from ...data_layer.history_archive import History
 from ...data_layer.history_partitions import canonical, document
-from ...data_layer.ingest_minutes import radar_root, session_for
+from ...data_layer.ingest_minutes import radar_root, session_for, reference_session
 from ...data_layer.option_history.store import Settings
 from ...data_layer.research_bars import Need, Sources, SyncPending
 from ...data_layer.research_pool import Pool
@@ -106,6 +106,7 @@ class Controller:
             record["symbol"],
             date.fromisoformat(record["day"]),
             task.manifest["frequency"],
+            task.dataset,
         )
         sources = self.pool.sources
         now = clock()
@@ -129,7 +130,11 @@ class Controller:
                 ):
                     self.ledger.save(task, need, phase, now)
                     return "resources"
-                due = session_for(need.day).closes
+                due = (
+                    reference_session(need.day, need.symbol)
+                    if need.source == "ibkr"
+                    else session_for(need.day)
+                ).closes
                 if need.source == "thetadata" and sources.options:
                     due = max(
                         due, option_bounds(sources.options, need.day, need.symbol)[2]
@@ -187,7 +192,7 @@ class Controller:
             return
         if row["state"] == "DISCOVERED":
             self._payload(task)
-            self.ledger.start_check(task, now)
+            self.ledger.start_check(task, now, legacy=self.pool.sources.legacy)
         if row["state"] != "READY_FOR_COLAB":
             request = Demand(task.sha, task.priority, row["created_ms"])
             excluded = {
@@ -244,6 +249,7 @@ class Controller:
                 record["symbol"],
                 date.fromisoformat(record["day"]),
                 task.manifest["frequency"],
+                task.dataset,
             )
             current = self.pool.lookup(need)
             if not current:
@@ -277,7 +283,11 @@ class Controller:
             task_id=task.task_id,
             manifest_sha256=task.sha,
             claim_sha256=digest(claim),
-            symbols=[s for s in task.symbols if ("ibkr", s) not in skip],
+            symbols=[
+                s
+                for s in task.symbols
+                if ("ibkr", s) not in skip and ("databento", s) not in skip
+            ],
             option_roots=[s for s in task.options if ("thetadata", s) not in skip],
             excluded=excluded,
             colab=task.colab,
@@ -399,7 +409,7 @@ class Controller:
             key = item["task"]
             if not item["cleaned"]:
                 try:
-                    for source in ("ibkr", "thetadata"):
+                    for source in ("ibkr", "thetadata", "databento"):
                         cleanup(self.pool.sources.base, key, source)
                     with self.ledger.write() as db:
                         db.execute("UPDATE receipts SET cleaned=1 WHERE task=?", (key,))
@@ -487,7 +497,9 @@ def main(argv=None):
             options = (
                 Settings.load(args.options_config) if args.options_config else None
             )
-            sources = Sources(radar_root(args.data_root), history, options)
+            sources = Sources(
+                radar_root(args.data_root), history, options, production=True
+            )
             inbox, data, outbox = folders(local, args.drive_config, history)
             controller = Controller(
                 journal_db,

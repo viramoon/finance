@@ -1,5 +1,7 @@
 # IB Gateway 只读接入
 
+**现行边界**　按 [ADR-0298](../adr/ADR-0298-three-source-l1.md)，真实 IB 行情只允许静态参考合约。下文涉及旧股票、期权、深度的订阅、下载及行情探针均已冻结，仅保留历史协议与合成回放。连接探针、只读账户和独立执行边界保持原约定。
+
 finance-ib 使用自维护仓库 viramoon/rust-ibapi 的 3.2.0 补丁版本，Cargo 固定完整提交。Nautilus 仍按自己的锁文件构建。独立 Rust 采集进程直接使用连接和恢复钩子。Nautilus 负责回测和 Parquet catalog。IBKR 连接层提供账户清单验证、Gateway 配置读取、server time 和行情读取。finance-ib 只提供只读 IBKR 接口。[Paper 执行器](../target-execution.md) 使用隔离的 Gateway 和独立客户端。[SDK 补丁](../adr/ADR-0038-ibapi-market-data.md)
 
 ## 模式与账户校验

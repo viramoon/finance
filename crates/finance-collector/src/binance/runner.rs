@@ -7,7 +7,8 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use finance_market_protocol::{
-    Capability, Event, FundingRate, Gap, Instrument, Message, OpenInterest, Reset, Trade, TradeSide,
+    BookLevel, BookSnapshot, Capability, Event, FundingRate, Gap, Instrument, Message,
+    OpenInterest, Reset, Trade, TradeSide,
 };
 use rust_decimal::Decimal;
 use serde::Serialize;
@@ -57,11 +58,16 @@ pub async fn run(
 }
 
 pub(super) trait Session {
+    // The original fixture transport replays archived depth snapshots.
+    const MAX_DEPTH: u32 = wire::SNAPSHOT_LIMIT;
+
     fn next(&mut self) -> impl Future<Output = Result<Frame>>;
     fn close(&mut self) -> impl Future<Output = Result<()>>;
 }
 
 impl Session for Transport {
+    const MAX_DEPTH: u32 = 1;
+
     async fn next(&mut self) -> Result<Frame> {
         self.next().await
     }
@@ -81,7 +87,7 @@ pub(super) async fn run_with<T: Session>(
         observer.status(Status::DisabledByProfile);
         return Ok(Status::DisabledByProfile);
     }
-    let mut feed = Feed::open(config, root, observer)?;
+    let mut feed = Feed::open(config, root, observer, T::MAX_DEPTH)?;
     let mut backoff = 1;
     while !*stop.borrow() {
         feed.observer.status(Status::Connecting);
@@ -190,6 +196,7 @@ struct Symbol {
     streams: BTreeMap<Channel, Stream>,
     book: Book,
     last_trade: Option<u64>,
+    last_ticker: Option<u64>,
     last_interest: Option<u64>,
 }
 
@@ -320,12 +327,17 @@ impl Product {
 }
 
 impl<'a, O: Observer> Feed<'a, O> {
-    fn open(config: &'a Config, root: &Path, observer: &'a mut O) -> Result<Self> {
+    fn open(config: &'a Config, root: &Path, observer: &'a mut O, max_depth: u32) -> Result<Self> {
         let mut products = BTreeMap::new();
         let display_epoch = now()?;
         for policy in config.policies()? {
             let name = policy.product.as_str().to_owned();
-            let capability = wire::capability(&policy, name == CONTEXT_PRODUCT);
+            let depth = if name == SPOT_PRODUCT && max_depth == 1 {
+                0
+            } else {
+                max_depth
+            };
+            let capability = wire::capability(&policy, name == CONTEXT_PRODUCT, depth);
             let ingress = MarketIngress::open(root, policy.clone())?;
             let base_epoch = match ingress.writer_generation() {
                 // Keep restarts and in-process resets disjoint in persisted streams.
@@ -406,7 +418,11 @@ impl<'a, O: Observer> Feed<'a, O> {
             Market::Spot if self.config.spot.is_some() => (
                 SPOT_PRODUCT,
                 wire::SYMBOLS.to_vec(),
-                Channel::MARKET.to_vec(),
+                if self.products[SPOT_PRODUCT].capability.max_depth == 0 {
+                    vec![Channel::Trades]
+                } else {
+                    Channel::MARKET.to_vec()
+                },
             ),
             Market::Perpetual => {
                 let config = self
@@ -471,6 +487,7 @@ impl<'a, O: Observer> Feed<'a, O> {
                 streams,
                 book: Book::default(),
                 last_trade: None,
+                last_ticker: None,
                 last_interest: None,
             });
         }
@@ -481,15 +498,65 @@ impl<'a, O: Observer> Feed<'a, O> {
         let expected =
             usize::from(self.config.spot.is_some()) + usize::from(self.config.perpetual.is_some());
         self.markets.len() == expected
-            && self
-                .markets
-                .values()
-                .flatten()
-                .all(|symbol| symbol.book.ready())
+            && self.markets.values().flatten().all(|symbol| {
+                if symbol.streams.contains_key(&Channel::Depth) {
+                    symbol.book.ready() || symbol.last_ticker.is_some()
+                } else {
+                    symbol.streams[&Channel::Trades].seq > 0
+                }
+            })
     }
 
     fn data(&mut self, frame: Frame, metadata: &BTreeSet<Market>) -> Result<Option<End>> {
         match frame {
+            Frame::Stream {
+                market: Market::Perpetual,
+                received,
+                data:
+                    StreamMessage::Best {
+                        symbol,
+                        id,
+                        event_ms,
+                        bid,
+                        bid_size,
+                        ask,
+                        ask_size,
+                    },
+            } => {
+                let market = Market::Perpetual;
+                let (index, state) = locate(&mut self.markets, metadata, market, &symbol)?;
+                if state.last_ticker.is_some_and(|previous| previous >= id) {
+                    return Ok(None);
+                }
+                // bookTicker updates replace both sides. Native IDs need not be contiguous.
+                ensure!(
+                    bid.value() > Decimal::ZERO && ask.value() > Decimal::ZERO,
+                    "invalid Binance best price"
+                );
+                let snapshot = BookSnapshot {
+                    bids: vec![BookLevel {
+                        price: bid,
+                        quantity: bid_size,
+                    }],
+                    asks: vec![BookLevel {
+                        price: ask,
+                        quantity: ask_size,
+                    }],
+                };
+                state.last_ticker = Some(id);
+                self.publish(
+                    market,
+                    index,
+                    Channel::Depth,
+                    Observation::event(
+                        Message::Snapshot(snapshot),
+                        Some(id),
+                        ns(event_ms)?,
+                        received,
+                    ),
+                )?;
+                Ok(None)
+            }
             Frame::Snapshot {
                 market,
                 symbol,
@@ -688,6 +755,7 @@ impl<'a, O: Observer> Feed<'a, O> {
         for (&market, symbols) in &mut self.markets {
             for (index, symbol) in symbols.iter_mut().enumerate() {
                 symbol.book = Book::default();
+                symbol.last_ticker = None;
                 for (&channel, stream) in &mut symbol.streams {
                     if stream.gap.is_some() {
                         continue;
@@ -843,4 +911,82 @@ fn now() -> Result<u64> {
         .duration_since(UNIX_EPOCH)?
         .as_nanos()
         .try_into()?)
+}
+
+#[cfg(test)]
+mod top_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Display(Vec<Event>);
+    impl Observer for Display {
+        fn display(&mut self, event: &Event) {
+            self.0.push(event.clone());
+        }
+    }
+
+    #[test]
+    fn ticker_replaces_both_sides_without_rest_or_diff_sequence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg: Config = serde_yaml::from_str(
+            r#"
+enabled: true
+perpetual:
+  symbols: [BTCUSDT]
+  market: &grant
+    license: fixture
+    display_live: true
+    record_local: false
+    derive_non_display: false
+    backup_personal_drive: false
+  context: *grant
+"#,
+        )
+        .unwrap();
+        let mut display = Display::default();
+        let mut feed = Feed::open(&cfg, tmp.path(), &mut display, Transport::MAX_DEPTH).unwrap();
+        assert_eq!(feed.products[PERP_PRODUCT].capability.max_depth, 1);
+        feed.metadata(
+            Market::Perpetual,
+            serde_json::from_str(
+                r#"{"symbols":[{
+            "symbol":"BTCUSDT","baseAsset":"BTC","quoteAsset":"USDT","status":"TRADING",
+            "contractType":"PERPETUAL","marginAsset":"USDT","filters":[
+            {"filterType":"PRICE_FILTER","tickSize":"0.01"},
+            {"filterType":"LOT_SIZE","stepSize":"0.001"}]}]}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let metadata = [Market::Perpetual].into();
+        for id in [1, 1, 7] {
+            let frame = serde_json::json!({"type":"stream","market":"perpetual","received": 1_100_000,
+                "data":{"e":"bookTicker","E":1,"s":"BTCUSDT","u":id,
+                    "b":"12.12","a":"12.13","B":"1.004","A":"2.123"}});
+            feed.data(
+                Transport::live_frame(&serde_json::to_vec(&frame).unwrap()).unwrap(),
+                &metadata,
+            )
+            .unwrap();
+        }
+        assert!(feed.live());
+        let observations = display
+            .0
+            .iter()
+            .filter_map(|e| match &e.message {
+                Message::Snapshot(s) => Some(s),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(observations.len(), 2);
+        assert_eq!(observations[1].bids[0].price.as_str(), "12.12");
+        assert_eq!(observations[1].asks[0].quantity.as_str(), "2.123");
+        assert!(
+            Transport::live_frame(
+                br#"{"type":"stream","market":"spot","received":1,
+            "data":{"e":"depthUpdate","s":"BTCUSDT","U":2,"u":3,"E":1,"b":[],"a":[]}}"#
+            )
+            .is_err()
+        );
+    }
 }

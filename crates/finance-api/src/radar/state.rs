@@ -14,9 +14,11 @@ use finance_collector::radar::{
     bars::{self, Scan},
     exact,
     flow::{Batch, RadarAlert},
-    pool::{Candidate, Pool, RadarGroup, Rank},
+    pool::{Admission, Candidate, Pool, RadarGroup, Rank},
     underlying, valid_root,
 };
+use finance_ib::market::{QuoteField, breadth_components};
+use finance_market_protocol::DecimalText;
 use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
     sync::Arc,
@@ -28,14 +30,82 @@ struct Line {
     open_ms: u32,
     last: Option<(u32, String)>,
     delayed: bool,
+    l1: Option<RadarL1>,
+    volume_baseline: Option<(NaiveDate, rust_decimal::Decimal)>,
 }
 impl Line {
     fn fresh(&self, now: Clock) -> bool {
+        !self.delayed
+            && self.l1.as_ref().is_some_and(|l1| {
+                now.ms
+                    .checked_sub(l1.updated_ms)
+                    .is_some_and(|age| age <= 90_000)
+            })
+    }
+
+    fn last_fresh(&self, now: Clock) -> bool {
         !self.delayed
             && self
                 .last
                 .as_ref()
                 .is_some_and(|(at, _)| now.ms.checked_sub(*at).is_some_and(|age| age <= 90_000))
+    }
+
+    fn quote(
+        &mut self,
+        s: &str,
+        day: NaiveDate,
+        ms: u32,
+        field: QuoteField,
+        value: Option<DecimalText>,
+    ) {
+        use QuoteField::*;
+        if self.l1.is_none() && value.is_none() {
+            return;
+        }
+        let l1 = self.l1.get_or_insert_default();
+        if value.is_some() {
+            if self.delayed {
+                self.open_ms = ms;
+            }
+            self.delayed = false;
+            l1.updated_ms = ms;
+        }
+        let text = value.as_ref().map(|v| v.as_str().to_owned());
+        match field {
+            BidPrice if breadth_components(s) => l1.advancing = text,
+            AskPrice if breadth_components(s) => l1.declining = text,
+            BidSize if breadth_components(s) => l1.unchanged = text,
+            BidPrice => l1.bid = text,
+            AskPrice => l1.ask = text,
+            BidSize => l1.bid_size = text,
+            AskSize => l1.ask_size = text,
+            LastPrice => {
+                self.last = text.clone().map(|p| (ms, p));
+                l1.last = text;
+            }
+            LastSize => l1.last_size = text,
+            CumulativeVolume => {
+                // First observation, decrease (session reset), missing value,
+                // delayed feed and reconnect all start a fresh baseline.
+                let session =
+                    if ms >= 18 * 3_600_000 && finance_ib::market::future_spec(s).is_some() {
+                        day.succ_opt().unwrap_or(day)
+                    } else {
+                        day
+                    };
+                let next = value.map(|v| (session, v.value()));
+                l1.volume_delta = self
+                    .volume_baseline
+                    .zip(next)
+                    .filter(|((previous, _), _)| *previous == session)
+                    .and_then(|((_, old), (_, new))| new.checked_sub(old))
+                    .filter(|delta| !delta.is_sign_negative())
+                    .map(exact);
+                self.volume_baseline = next;
+                l1.cumulative_volume = text;
+            }
+        }
     }
 }
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -110,22 +180,39 @@ impl State {
         journal.prune(day)?;
         let mut universe = HashMap::<String, Candidate>::new();
         for s in &cfg.core {
+            if cfg.references_only && !cfg.live_reference(s, day) {
+                continue;
+            }
             universe.entry(s.clone()).or_default().core = true;
         }
         for s in &cfg.locked {
+            if cfg.references_only && !cfg.live_reference(s, day) {
+                continue;
+            }
             universe.entry(s.clone()).or_default().locked = true;
         }
-        for s in &cfg.watch {
-            universe.entry(s.clone()).or_default().manual = true;
+        if !cfg.references_only {
+            for s in &cfg.watch {
+                universe.entry(s.clone()).or_default().manual = true;
+            }
         }
         for (s, pulse) in journal.entries(day, "pulse")? {
             universe.entry(s).or_default().flow = pulse;
         }
-        for (s, bars) in journal.series(day)? {
-            universe.entry(s).or_default().premarket = super::store::screen(bars, day, &cfg);
+        if !cfg.references_only {
+            for (s, bars) in journal.series(day)? {
+                universe.entry(s).or_default().premarket = super::store::screen(bars, day, &cfg);
+            }
         }
-        let book = Book::load(cfg.scanner(), day, &journal, &mut universe)?;
-        let minutes = journal.minutes(now)?;
+        let book = if cfg.references_only {
+            Book::default()
+        } else {
+            Book::load(cfg.scanner(), day, &journal, &mut universe)?
+        };
+        let mut minutes = journal.minutes(now)?;
+        if cfg.references_only && cfg.ib.is_some() {
+            minutes.retain(|symbol, _| cfg.live_reference(symbol, day));
+        }
         let scanned = minutes
             .iter()
             .map(|(s, b)| {
@@ -155,8 +242,9 @@ impl State {
         };
         let ib = init(cfg.ib.is_some());
         let theta = init(cfg.theta_stream().is_some());
-        let positions = init(cfg.ib.as_ref().is_some_and(|c| c.protect_positions));
-        let history = init(cfg.local.is_some());
+        let positions =
+            init(!cfg.references_only && cfg.ib.as_ref().is_some_and(|c| c.protect_positions));
+        let history = init(cfg.local.is_some() && (!cfg.references_only || cfg.ib.is_none()));
         let bars = init(cfg.ib.is_some() || cfg.local.is_some());
         let backfill_plan = journal.recent(day, "backfill")?;
         let attempts = journal.entries::<Attempt>(day, "attempt")?;
@@ -232,6 +320,24 @@ impl State {
         let mut next = Self::new(now, self.cfg, self.journal, self.targets, self.zero)?;
         next.theta_status(self.theta);
         next.ib = self.ib;
+        // The civil-day journal changes at midnight, the Globex trading day
+        // does not. Carry only an active line and its matching volume baseline.
+        if next.cfg.references_only && self.ib == FeedState::Connected {
+            for (s, line) in self.lines {
+                if next.cfg.live_reference(&s, now.day) {
+                    next.lines.insert(
+                        s,
+                        Line {
+                            delayed: line.delayed,
+                            volume_baseline: line
+                                .volume_baseline
+                                .filter(|(session, _)| *session == now.day),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+        }
         Ok(next)
     }
     fn apply_archive(&mut self, now: Clock, archive: Option<Archive>) -> Result<()> {
@@ -392,7 +498,9 @@ impl State {
         self.save_trial()
     }
     fn line(&mut self, now: Clock, s: String, e: LineEvent) -> Result<()> {
-        if self.paper_lease.is_some() && !matches!(e, LineEvent::Last { .. }) {
+        if self.paper_lease.is_some()
+            && !matches!(e, LineEvent::Last { .. } | LineEvent::Quote { .. })
+        {
             super::paper::invalidate(&self.journal, Some(&s))?;
         }
         match e {
@@ -406,18 +514,27 @@ impl State {
                 );
             }
             LineEvent::Last { ms, price } => {
-                if let Some(l) = self.lines.get_mut(&s) {
-                    if l.delayed {
-                        l.open_ms = now.ms;
-                    }
-                    l.delayed = false;
-                    l.last = Some((ms, price));
+                if let Some(line) = self.lines.get_mut(&s) {
+                    line.quote(
+                        &s,
+                        self.day,
+                        ms,
+                        QuoteField::LastPrice,
+                        Some(price.parse()?),
+                    );
+                }
+            }
+            LineEvent::Quote { ms, field, value } => {
+                if let Some(line) = self.lines.get_mut(&s) {
+                    line.quote(&s, self.day, ms, field, value);
                 }
             }
             LineEvent::Delayed => {
                 if let Some(l) = self.lines.get_mut(&s) {
                     l.delayed = true;
                     l.last = None;
+                    l.l1 = None;
+                    l.volume_baseline = None;
                 }
             }
             LineEvent::Denied => {
@@ -431,7 +548,7 @@ impl State {
         Ok(())
     }
     fn start_review(&mut self, close: u16) -> Result<()> {
-        if close == 0 || self.review_started {
+        if self.cfg.references_only || close == 0 || self.review_started {
             return Ok(());
         }
         for s in self.minutes.keys().cloned().collect::<Vec<_>>() {
@@ -474,7 +591,7 @@ impl State {
         if live
             && self.ib == FeedState::Connected
             && let Some(a) = self.pool.slots.get(s)
-            && let Some(l) = self.lines.get(s).filter(|l| l.fresh(now))
+            && let Some(l) = self.lines.get(s).filter(|l| l.last_fresh(now))
         {
             let eligible = |m| {
                 let end = u32::from(m) * 60000;
@@ -688,7 +805,8 @@ impl State {
             }
             Event::Line(d, s, e) if d == self.day => self.line(now, s, e)?,
             Event::ReserveBackfill(day, symbol, reply) => {
-                let allowed = day == self.day && self.reserve(now, &symbol)?;
+                let allowed =
+                    !self.cfg.references_only && day == self.day && self.reserve(now, &symbol)?;
                 let _ = reply.send(allowed);
             }
             Event::StopBackfill(day, symbol) if day == self.day => {
@@ -744,10 +862,6 @@ impl State {
     }
     fn tick(&mut self, now: Clock) -> Result<()> {
         self.flush()?;
-        self.book
-            .refresh(now, self.ib, &mut self.universe, &self.journal)?;
-        self.pool.scanner_phase = self.book.phase(now);
-        let old = self.pool.slots.clone();
         let mut budget = self.cfg.capacity();
         if let Some((mut cap, retry)) = self.limit {
             if now.ms >= retry {
@@ -756,6 +870,13 @@ impl State {
             }
             budget.lines = budget.reserve + cap.min(budget.available()) as u16;
         }
+        if self.cfg.references_only {
+            return self.static_tick(now, budget.available());
+        }
+        self.book
+            .refresh(now, self.ib, &mut self.universe, &self.journal)?;
+        self.pool.scanner_phase = self.book.phase(now);
+        let old = self.pool.slots.clone();
         // Initial directories arrive independently. Do not let a partial
         // projection claim a 15-minute hold on every unfilled group.
         let starting = now.ms.saturating_sub(self.startup_ms) < 45000
@@ -920,6 +1041,103 @@ impl State {
         });
         self.sample_trial(now)
     }
+    // Deliberately separate the display universe (including Theta prints) from
+    // IB subscriptions. No score, held position or persisted scanner row can
+    // introduce a line, evict a reference, or authorize a historical request.
+    fn static_tick(&mut self, now: Clock, capacity: usize) -> Result<()> {
+        self.pool.blocked_until.retain(|_, until| *until > now.ms);
+        let mut target = Targets {
+            day: self.day,
+            line_limited: self.limit.is_some(),
+            ..Default::default()
+        };
+        let mut slots = std::collections::BTreeMap::new();
+        self.overflow = 0;
+        self.ranked.clear();
+        for symbol in self
+            .cfg
+            .locked
+            .iter()
+            .chain(self.cfg.core.difference(&self.cfg.locked))
+        {
+            if !self.cfg.live_reference(symbol, self.day) {
+                continue;
+            }
+            let locked = self.cfg.locked.contains(symbol);
+            let group = if locked {
+                RadarGroup::Locked
+            } else {
+                RadarGroup::Core
+            };
+            self.ranked.push((
+                symbol.clone(),
+                Rank {
+                    group,
+                    score: 0,
+                    priority: true,
+                },
+            ));
+            if self.pool.blocked_until.contains_key(symbol) {
+                continue;
+            }
+            if slots.len() >= capacity {
+                self.overflow += 1;
+                continue;
+            }
+            let prior = self.pool.slots.get(symbol).copied();
+            slots.insert(
+                symbol.clone(),
+                prior.unwrap_or(Admission {
+                    admitted_by: group,
+                    since_ms: now.ms,
+                    group,
+                }),
+            );
+            target.lines.push(symbol.clone());
+            if self.attempts.get(symbol).is_some_and(|a| a.stopped) {
+                target.history_stopped.insert(symbol.clone());
+            }
+        }
+        if self.paper_lease.is_some() {
+            for removed in self.pool.slots.keys().filter(|s| !slots.contains_key(*s)) {
+                super::paper::invalidate(&self.journal, Some(removed))?;
+            }
+        }
+        self.pool.slots = slots;
+        target.run = !target.lines.is_empty();
+        let mut others = self
+            .universe
+            .iter()
+            .filter(|(s, c)| {
+                !self.cfg.live_reference(s, self.day) && (c.expiring || c.flow.alert_count > 0)
+            })
+            .map(|(s, c)| {
+                (
+                    s.clone(),
+                    Rank {
+                        group: if c.expiring {
+                            RadarGroup::Expiring
+                        } else {
+                            RadarGroup::Flow
+                        },
+                        priority: false,
+                        score: 0,
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        others.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        self.ranked.extend(others);
+        self.targets.send_if_modified(|current| {
+            if *current == target {
+                return false;
+            }
+            *current = target;
+            true
+        });
+        self.sample_trial(now)
+    }
+
     fn status(&self, now: Clock, s: &str) -> LineState {
         if self.pool.blocked_until.contains_key(s) {
             return LineState::Blocked;
@@ -927,7 +1145,7 @@ impl State {
         if !self.pool.slots.contains_key(s) {
             return LineState::Waiting;
         }
-        if !now.monitor() {
+        if !self.cfg.references_only && !now.monitor() {
             return LineState::Closed;
         }
         let Some(line) = self.lines.get(s) else {
@@ -935,7 +1153,7 @@ impl State {
         };
         if line.delayed {
             LineState::Delayed
-        } else if line.last.is_none() {
+        } else if line.l1.is_none() {
             LineState::Subscribed
         } else if line.fresh(now) {
             LineState::Live
@@ -1052,6 +1270,7 @@ impl State {
                 state,
                 price: quote.map(|v| v.1.clone()),
                 quote_ms: quote.map(|v| v.0),
+                l1: self.lines.get(s).and_then(|line| line.l1.clone()),
                 latest: latest.cloned(),
                 ready,
                 consecutive: scan.map_or(0, |a| a.contiguous),
@@ -1060,7 +1279,7 @@ impl State {
                 move_3m_pct: pct.map(exact),
             });
         }
-        let review = if now.after() {
+        let review = if now.after() && !self.cfg.references_only {
             Some(self.review.summary(
                 self.day,
                 self.universe.len(),

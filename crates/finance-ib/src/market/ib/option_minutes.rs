@@ -23,6 +23,7 @@ impl OptionMinuteSource for PaperMarket {
         expires_at: U64Text,
         data_root: &Path,
     ) -> Result<Vec<OptionMinuteBar>, MarketError> {
+        self.require_legacy_replay()?;
         self.peer
             .while_connected(async {
                 if self.confirmed.lock().await.get(&confirmed.con_id) != Some(confirmed) {

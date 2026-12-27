@@ -25,6 +25,7 @@ impl DepthSource for PaperMarket {
     type Subscription = PaperDepthSubscription;
 
     async fn confirm_depth(&self, symbol: DepthSymbol) -> Result<ConfirmedContract, DepthError> {
+        self.require_legacy_replay()?;
         Ok(self.confirm(&symbol.contract_query()).await?)
     }
 
@@ -32,6 +33,7 @@ impl DepthSource for PaperMarket {
         &self,
         request: &DepthRequest,
     ) -> Result<Self::Subscription, DepthError> {
+        self.require_legacy_replay()?;
         if !self.peer.is_active() {
             return Err(DepthError::Disconnected);
         }

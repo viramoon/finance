@@ -10,23 +10,9 @@ fertile 的主项目与 submodule，基于 NautilusTrader 的交易与数据系�
 
 本仓库按 [issue #1 方案 v2](https://github.com/viramoon/finance/issues/1#issuecomment-6834604073) 初始化。当前提供 [Nautilus 源码构建](docs/build.md)、实时与长期采集（`finance-collector`、`finance-binance`、`finance-hyperliquid`、`finance-market-wal`、`finance-ingest`、`finance-options`、`finance-macro`）、`finance-projector`、上游离线回测批任务、[配置策略回测](docs/backtest-jobs.md#配置策略作业)、[只读实时决策](docs/decision-process.md) 及 [行情与回测 HTTP API](docs/api.md)（无下单接口）。可选用默认关闭的独立执行入口（`scripts/finance-execute` 本地模拟与专用 `4003` Paper、`scripts/finance-execute-live` 需显式临时授权的 `4004` Live，均使用本机 SQLite 决策与执行恢复账本），详见 [目标仓位执行](docs/target-execution.md)。开发从 [AGENTS.md](AGENTS.md) 开始。
 
-`finance-ib` 提供 IBKR 只读的美股及 OPRA 顶档订阅接口，以及需显式启用的私有权限探针。受管行情与账户采集 Gateway 默认 `IB_ACCOUNT_MODE=paper`（`127.0.0.1:4002`），受管 `live`（`127.0.0.1:4001`）仅用于只读访问，必须配置单账户 `IB_ALLOWED_ACCOUNT` 并启用 `ReadOnlyApi=yes`；委托执行严禁复用采集连接，仅走默认关闭的独立执行通道（`4003` Paper / `4004` Live）。真实账户各产品权限仍待验收。[IBKR 接入](docs/integrations/ib.md)
+[三源采集](docs/integrations/market-ingest.md)按资产分工。Databento 独占股票与 ETF，SUMMARY 用于盘后综合量，MINI 用于实时和日内回测。ThetaData Options Pro 独占期权。IBKR 仅订阅[静态参考合约](docs/integrations/market-radar.md)，包括到期月期货、指数和市场宽度。长期以 1m 为主，秒级只进本地白名单，冻结多档深度。见 [ADR-0298](docs/adr/ADR-0298-three-source-l1.md)。
 
-`finance_collector::line_budget` 为美股 L1 和 OPRA 提供进程内订阅调度、分批期权链轮询、共享读者和覆盖查询。使用方显式启动调度器，默认分配 9 个股票行、16 个热点期权行、45 个轮换行并预留 30 行。[IBKR 行情线预算](docs/integrations/ib-line-budget.md)
-
-期权 [两日持仓量与 0DTE](docs/integrations/ib-line-budget.md#两日持仓量与-0dte) 使用同一组 OPRA 订阅。按美东观测日对齐同一标的、到期日的看涨与看跌持仓量，保留未知值、覆盖数和可比合约变化。私有展示窗口仅在进程内保留。
-
-新接入可选用[市场雷达](docs/integrations/market-radar.md)。盘前本地筛选、Theta 全市场期权异动和 IBKR 动态底层行情线分别记录候选与实际覆盖。
-
-[美股分钟补录和期权长期采集](docs/integrations/market-ingest.md)支持独立股票及 ETF 名录、一次性 Databento 导入、IBKR 空闲时补录、ThetaData 逐笔和对应报价、每日合约目录与 OI。按日核实覆盖后可将获准的历史发布到双副本仓库。
-
-期权流接口从共享 OPRA L1 识别待核验的放量和报价线索，并通过 IBKR 只读历史逐笔核验指定合约和交易时窗。获准记录的历史报价与成交证据通过 F3 发布。[期权流观察与历史核验](docs/option-flow.md)
-
-第四批 HTTP 读契约提供期权流观察和历史核验分页，保留产品许可、观察覆盖、逐笔核验状态和 F3 证据水位。共享行情所有者提供已取得的结果，独立 API 未接入时返回 503。[第四批读契约](docs/api.md#第四批期权流读契约)
-
-期权流观察可按合约订阅 WS 或 SSE，事件保留产品许可、预算和覆盖。断开后可用游标接续，收到 `reset_required` 时从 REST 快照恢复。独立 API 默认发布停用状态。[推送接口与恢复](docs/api.md#期权流观察推送与续传)
-
-Nasdaq TotalView 提供八只自选标的的场所深度，最多同时钉住两只，另有一个名额跟随当前页面。SPY 保留综合顶档。场所簿仅供授权的会话在内存中展示。接口和权限见 [Nasdaq TotalView 场所深度](docs/integrations/ib.md#nasdaq-totalview-场所深度)。
+生产机使用总仓的 `sudo ./install.sh production`。在授权文件就绪后，已有雷达宿主管理独立 EQUS 写者，原 Theta 和参考合约归档保持独立。旧 collector 的 IB 模式、股票轮询、OPRA 和深度分配均已冻结。普通 collector 仅可回放。
 
 本地行情链路支持 F1 事件追加、恢复和独立 Parquet 投影。已接入 [Hyperliquid 公共永续行情](docs/integrations/hyperliquid.md) 和 [Binance 现货与 USDT 永续](docs/integrations/binance.md)，Binance 内置 profile 默认关闭。[本地行情 WAL、投影与封段接口](docs/market-wal.md)
 
@@ -34,13 +20,13 @@ F3 的投影重放校验和 Python 最新事件查询同步读取单个 Parquet 
 
 finance-api 提供 v1 行情 WAL、投影、水位、缺口及因子研究只读查询，并从代码导出 REST OpenAPI 和版本化 WS/SSE 消息契约。第三批覆盖主图 K 线、指标、Binance profile 状态以及期权链、订阅预算、Nasdaq 场所簿、期权敞口和历史窗口。IBKR 查询由获准的共享行情所有者接入，独立 API 未接入时返回 503。[第三批读契约](docs/api.md#第三批读契约)
 
-web 可通过 `GET` 和 `PUT /api/v1/market/subscriptions/demand` 读取或替换管理员的追加自选与页面深度 focus。独立 API 默认返回 `disabled`。经产品权限核验后，可用 `api.subscription_owner` 在 API 进程内启用 IBKR 只读行情所有者，由行数调度器消费自选，Nasdaq 深度循环按最新 focus 使用页面名额。[行情订阅需求](docs/api.md#行情订阅需求)
+旧 `/api/v1/market/subscriptions/demand` 保留 [disabled 契约](docs/api.md#行情订阅需求)，不会打开真实行情线。
 
 第二批生产者契约覆盖配置策略校验与版本选择、离线回测与取消、worker 租约状态、获准发布的决策信号以及因子报告直达查询。[第二批契约](docs/api.md#第二批策略回测与研究契约)
 
 finance 提供 `GET /api/v1/backtests?visibility=legacy`，供 web 匿名回测列表按公开的 `DemoStrategy` 和 `SmaCrossover` 作业分页。省略参数时读取完整队列。[回测列表分页](docs/api.md#回测列表分页)
 
-历史期权库复用 F9a 的 IBKR 只读会话确认合约，读取未到期 IBKR 期权的闭合分钟 bar。合成回放覆盖到期、权限与数据边界。Databento OPRA 提供默认禁用的离线费用估算。[历史期权链](docs/option-history.md)
+历史期权使用 [ThetaData 采集](docs/integrations/option-history.md)。旧 OPRA 兼容回放保留原证据。
 
 ## 系统中的位置
 

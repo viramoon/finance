@@ -26,7 +26,7 @@ use wire::{Frame, Metadata};
 
 pub const SOURCE: &str = "hyperliquid";
 pub const PRODUCT: &str = "perp-public";
-const DEPTH: u32 = 20;
+const REPLAY_DEPTH: u32 = 20;
 const NS_PER_MS: u64 = 1_000_000;
 const RECORD_DEDUP_NS: u64 = 120_000_000_000;
 const DISPLAY_DEDUP_NS: u64 = 5_000_000_000;
@@ -231,7 +231,27 @@ pub struct Hyperliquid {
 }
 
 impl Hyperliquid {
+    /// Legacy WAL and offline fixture replay.
     pub fn open(data_root: &Path, config: Config, metadata: &str, receive_ts: u64) -> Result<Self> {
+        Self::open_with_depth(data_root, config, metadata, receive_ts, REPLAY_DEPTH)
+    }
+
+    pub fn open_live(
+        data_root: &Path,
+        config: Config,
+        metadata: &str,
+        receive_ts: u64,
+    ) -> Result<Self> {
+        Self::open_with_depth(data_root, config, metadata, receive_ts, 1)
+    }
+
+    fn open_with_depth(
+        data_root: &Path,
+        config: Config,
+        metadata: &str,
+        receive_ts: u64,
+        max_depth: u32,
+    ) -> Result<Self> {
         config.validate()?;
         let mut assets = configured_instruments(config.coins, &config.policy, metadata)?
             .into_iter()
@@ -257,7 +277,7 @@ impl Hyperliquid {
                 MarketKind::Snapshot,
                 MarketKind::PerpetualContext,
             ],
-            max_depth: DEPTH,
+            max_depth,
             can_backfill: false,
             delay_tier: DelayTier::Realtime,
         };
@@ -492,7 +512,7 @@ impl Hyperliquid {
                 {
                     return Ok(Vec::new());
                 }
-                let [bids, asks] = book.levels;
+                let [bids, asks] = book.sides.levels(self.capability.max_depth);
                 let snapshot = BookSnapshot {
                     bids: bids
                         .into_iter()
@@ -739,4 +759,56 @@ fn decode<'a, T: Deserialize<'a>>(body: &'a str, label: &str) -> Result<T> {
             error.column()
         )
     })
+}
+
+#[cfg(test)]
+mod top_tests {
+    use super::*;
+
+    #[test]
+    fn live_bbo_replaces_missing_sides_and_limits_legacy_input_to_top() {
+        let temp = tempfile::tempdir().unwrap();
+        let cfg: Config = serde_json::from_str(
+            r#"{"coins":["BTC"],"policy":{
+            "source":"hyperliquid","product":"perp-public","license":"fixture",
+            "display_live":true,"record_local":false,"derive_non_display":false,
+            "backup_personal_drive":false}}"#,
+        )
+        .unwrap();
+        let mut feed = Hyperliquid::open_live(
+            temp.path(),
+            cfg,
+            r#"{"universe":[{"name":"BTC","szDecimals":5}]}"#,
+            1,
+        )
+        .unwrap();
+        assert_eq!(feed.capability().max_depth, 1);
+        feed.connect(2).unwrap();
+        feed.frame(
+            r#"{"channel":"l2Book","data":{"coin":"BTC","time":1,"levels":[
+            [{"px":"12.1","sz":"1"},{"px":"12.0","sz":"2"}],
+            [{"px":"12.3","sz":"3"}]]}}"#,
+            1_000_001,
+        )
+        .unwrap();
+        feed.frame(
+            r#"{"channel":"bbo","data":{"coin":"BTC","time":2,"bbo":[
+             null,{"px":"12.2","sz":"4.00000"}]}}"#,
+            2_000_001,
+        )
+        .unwrap();
+        let books = feed
+            .ingress()
+            .display_events()
+            .filter_map(|e| match &e.message {
+                Message::Snapshot(b) => Some(b.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(books.len(), 2);
+        assert_eq!(books[0].bids.len(), 1);
+        assert_eq!(books[0].bids[0].price.as_str(), "12.1");
+        assert!(books[1].bids.is_empty());
+        assert_eq!(books[1].asks[0].quantity.as_str(), "4.00000");
+    }
 }
