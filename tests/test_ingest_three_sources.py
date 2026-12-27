@@ -30,7 +30,8 @@ class ThreeSources(unittest.TestCase):
         self.base = radar_root(self.root, create=True)
 
     def test_automatic_is_idempotent_under_radar_lock_and_never_downloads(self):
-        with patch.object(ingest_auto, "download", side_effect=AssertionError):
+        self.assertFalse(hasattr(ingest_auto, "download"))
+        with patch("socket.socket.connect", side_effect=AssertionError):
             self.assertTrue(ingest_auto.maintain(self.base, "synthetic")["initialized"])
             with closing_fd(self.base):
                 result = ingest_auto.maintain(self.base, "synthetic")
@@ -147,3 +148,19 @@ class ThreeSources(unittest.TestCase):
             plan.resolve(
                 req, items, map(synthetic.grant, feeds), checked_ns=req.cutoff_ns
             )
+
+
+class RetiredDirectory(unittest.TestCase):
+    def test_dated_request_does_not_stage_or_modify_a_roster(self):
+        with (
+            TemporaryDirectory() as work,
+            patch(
+                "tempfile.TemporaryDirectory.__init__",
+                side_effect=AssertionError("staging"),
+            ),
+        ):
+            base = Path(work)
+            with self.assertRaisesRegex(ValueError, "disabled"):
+                ingest_auto.maintain(base, "synthetic", today=date(2024, 11, 29))
+            self.assertFalse(hasattr(ingest_auto, "download"))
+            self.assertEqual(list(base.iterdir()), [])

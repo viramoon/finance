@@ -9,7 +9,7 @@
 
 ## IBKR 只读配置
 
-`finance-ib` 在连接前验证账户模式、地址、client ID 与超时。账户模式与部署 profile 独立。collector 的 `ib` 和 `ib-delayed` 数据源共用下列设置。
+`finance-ib` 在连接前验证账户模式、地址、client ID 与超时。账户模式与部署 profile 独立。下列设置用于获准的只读连接。普通 collector 仅允许 `replay`。旧 `ib` 和 `ib-delayed` 模板保留用于旧版识别，当前会拒绝两种来源。新接入见[三源手册](../docs/integrations/market-ingest.md)。
 
 | 环境变量 | 配置规则 |
 | --- | --- |

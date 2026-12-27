@@ -8,7 +8,7 @@
 
 ## IBKR 未到期期权
 
-在获准读取的环境中，由调用者通过 `ConnectionManager::open_market()` 打开已验证的只读 `PaperMarket` 会话，将 `IbkrOptionHistory::new(&market, data_root)` 传给 `fetch_ibkr_chain`。读取完成后调用 `market.close().await` 关闭专用会话。该会话使用 probe client ID，须与占用该 ID 的权限探针和 F11 批任务错开。
+仅在历史核验和合成夹具中解释旧 `IbkrOptionHistory` 结果。禁止为了回填缺口重建 IB 行情会话。原始合约元数据、时点和限速状态需要一起保留。
 
 每个 `ConfirmedOption` 包含 F1 `InstrumentId`、正整数 IBKR `con_id` 及权威合约元数据提供的 UTC 到期时刻 `expires_at`。调用者提供返回 UTC Unix 纳秒的请求时钟 `now`。对于尚未到期的合约，适配器先在同一会话通过 F9a `ContractQuery::Option` 确认合约，再通过 `OptionMinuteSource` 读取分钟线。SDK 历史请求由 `finance-ib` 内部构建。F9a 提供的美东到期日期另作校验，精确截止时刻取自 `expires_at`。
 

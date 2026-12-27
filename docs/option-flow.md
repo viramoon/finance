@@ -6,6 +6,8 @@ F9e 为已确认的 SMART USD 美股期权提供进程内接口。观察结果�
 
 ## 实时观察
 
+下列 F9e 规则用于合成回放和已有报告的核验，生产不启动轮转。现行期权接入见 [ThetaData Options Pro](integrations/option-history.md)。
+
 - 调用 `LiveOptionFlow::watch(line_handle, ObservationEngine::default(), policy, usage)` 订阅已有 [行情线调度器](integrations/ib-line-budget.md)。启动调度器前建立观察者可接收首批行情类型回调。调用方在调度器停止时取消等待。观察者与页面共用现有行数。
 - 只处理实际 `marketDataType=1`、非延迟的合约回调。轮换、断线、行情类型改变、会话段改变或消费滞后时重置对应采样状态。消费滞后后需要新的实际行情类型证据。交易时段使用经确认合约的 `liquid_hours`。每条线索附调度预算快照，F9b 可查询时另附已覆盖、未覆盖和未知的时窗。样本时钟相同形成零宽窗口，或窗口末端晚于调度时钟时，覆盖为 `None`。覆盖依据 F9b 的合格行情回调，描述本地观测范围。
 - `ObservationEngine::summary(as_of)` 返回观察数、放量线索数、超基线数、价差扩大数、读者滞后数和最近线索接收时间。默认规则 `ibkr_l1_observation_v2` 按同标的 conId、同到期日及交易段开始后每 30 分钟分组。分组滚动保留近七天的最近 32 个样本，至少 3 个才有中位数基线。奇数样本取排序后的中间值，偶数样本取中间两个值的算术平均。速率基线用精确的张数分子与毫秒分母表示。
@@ -14,7 +16,7 @@ F9e 为已确认的 SMART USD 美股期权提供进程内接口。观察结果�
 
 ## 历史逐笔核验
 
-1. 接入方沿用 `ConnectionManager` 开立经账户模式核验的只读 `PaperMarket`，在该会话确认期权 conId，使用 `PaperMarket::option_history(data_root)` 取得历史源。若与行情调度器同时运行，由接入方分配独占的已审核 client ID。复用 F11 历史 pacing 状态，单次请求超时 45 秒，请求之间至少间隔 16 秒。核验同批候选可用 `prioritize_history(contracts, market_date)` 将当日可查的 0DTE 和最近到期日排在前面。
+1. 仅对原来经许可取得的逐笔记录或合成回放核验。保留原合约、确认时点和查询窗口，不新建 IBKR 扫描、历史请求或 OPRA 会话。
 2. 用 `HistoricalWindow::new(start, end, quote_start, max_pages_per_kind)` 给出同一美东交易日期的常规交易时段 `[start, end)`。三项时间均为 UTC 整秒。查询可给报价留同日的前置窗口。每个种类最多 64 页，单次请求 1,000 条，供应商可返齐末秒而超过 1,000。
 3. `OptionHistoryIngress::verify` 接受经确认的合约、F1 标的、核验策略及可选的 F9b 覆盖。标的须为 USD 期权，实际合约乘数一致，并带 `ibkr/opra-history` 对应的十进制 conId。归档保留 `TRADES` 和 `BID_ASK` 各自的请求起点、页号、请求 ID、接收时间、源秒和秒内出现序号。
 4. 分页接受带完成回调的批次，下一页从已完整处理的末秒后一秒开始。收到覆盖已处理秒的重复行时比较各行的多重集合，相同价和数量的两笔保留两个出现位置，重叠不一致标为待核验。无权限、限流、超时、未完整和达到页数上限保留具体未完成区间。已过期的合约在请求前标记不可回补。无历史与不支持由来源返回明确原因。历史窗内缺失的逐笔由历史证据说明，分钟 bar 和 L2 各有自己的覆盖。

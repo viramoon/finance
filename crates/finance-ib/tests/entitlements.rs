@@ -894,3 +894,47 @@ async fn read_errors_and_cleanup_have_distinct_target_and_sweep_results() {
         }
     }
 }
+
+#[test]
+fn retired_entrypoints_explain_sources_before_accessing_business_settings() {
+    let root = tempfile::tempdir().unwrap();
+    for args in [
+        vec!["historical-minute"],
+        vec!["historical-minute", "--allow-download", "SPY", "1", "2"],
+        vec!["entitlements", "--help"],
+        vec!["entitlements"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_finance-ib"))
+            .env_clear()
+            .env("FINANCE_CONFIG_DIR", root.path())
+            .env("FERTILE_DATA_ROOT", root.path())
+            .env("IB_LIVE_TEST", "1")
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let message = if args == ["entitlements"] {
+            let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(json["failure"], "invalid_configuration");
+            json["disabled"].as_str().unwrap().to_string()
+        } else {
+            String::from_utf8(output.stderr).unwrap()
+        };
+        assert!(message.contains("Databento"), "{message}");
+        if args[0] == "entitlements" {
+            assert!(message.contains("ThetaData"));
+        }
+        assert_eq!(root.path().read_dir().unwrap().count(), 0);
+    }
+
+    let output = Command::new("/bin/bash")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/check-ib-entitlements.sh"))
+        .env_clear()
+        .env("IB_LIVE_TEST", "1")
+        .env("PATH", root.path())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Databento"));
+    assert_eq!(root.path().read_dir().unwrap().count(), 0);
+}

@@ -16,12 +16,13 @@ from fertile_finance.data_layer.historical_equity import (
     equity_daily_closes,
 )
 from fertile_finance.data_layer.historical_pull import (
-    IbkrMinute,
+    _merge_history,
     NS_PER_MINUTE,
     main,
     pull_bars,
 )
 from nautilus_trader.persistence.catalog.parquet import ParquetDataCatalog
+from retired_market_fixture import MinuteReplay
 
 
 MINUTE = NS_PER_MINUTE
@@ -274,9 +275,9 @@ class HistoricalPullTests(unittest.TestCase):
             response = {"precision": EXPECTED_IBKR_PRECISION, "bars": minute_rows}
             return CompletedProcess(cmd, 0, json.dumps(response).encode())
 
-        report = pull_bars(
+        report = _merge_history(
             self.root,
-            IbkrMinute("fake-ib", self.root, run=fake_rust),
+            MinuteReplay("fake-ib", self.root, run=fake_rust),
             EQUITY_INSTRUMENTS,
             start,
             end,
@@ -319,11 +320,11 @@ class HistoricalPullTests(unittest.TestCase):
                 def fake_rust(cmd, **kwargs):
                     return CompletedProcess(cmd, 0, json.dumps(payload).encode())
 
-                provider = IbkrMinute("fake-ib", self.root, run=fake_rust)
+                provider = MinuteReplay("fake-ib", self.root, run=fake_rust)
                 with self.assertRaisesRegex(
                     ValueError, "precision policy does not match"
                 ):
-                    pull_bars(self.root, provider, ["SPY"], at, at, now_ns=at)
+                    _merge_history(self.root, provider, ["SPY"], at, at, now_ns=at)
                 self.assertEqual(ParquetDataCatalog(catalog).bars(), [])
 
     def test_ibkr_refuses_to_relabel_legacy_catalog_before_fetch(self):
@@ -340,9 +341,9 @@ class HistoricalPullTests(unittest.TestCase):
                 "unlabelled legacy catalog must be rejected before requesting"
             )
 
-        provider = IbkrMinute("fake-ib", self.root, run=fake_rust)
+        provider = MinuteReplay("fake-ib", self.root, run=fake_rust)
         with self.assertRaisesRegex(ValueError, "different source metadata"):
-            pull_bars(self.root, provider, ["SPY"], at, at, now_ns=at)
+            _merge_history(self.root, provider, ["SPY"], at, at, now_ns=at)
         provenance = json.loads(
             (catalog / ".finance-collector/source.json").read_text()
         )

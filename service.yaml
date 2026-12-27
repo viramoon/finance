@@ -59,8 +59,7 @@ processes:
     source_config_env: FINANCE_COLLECTOR_CONFIG
     source_configs:
       replay: config/collector/cloudbox.yaml
-      ib: config/collector/ib-cloudbox.yaml
-      ib-delayed: config/collector/ib-delayed.yaml
+    retired_sources: [ib, ib-delayed] # ADR-0298，旧配置仅供识别与回退
     catalog_isolation: 每种数据源分配独立的 FERTILE_DATA_ROOT，API 读取该源的根目录
     health:
       live_path: /healthz/live
@@ -189,7 +188,7 @@ processes:
         sma_license_proof: sma_replay_license
       local_state_paths: 数据根以下的目录和文件禁止使用符号链接
       binance_profile_env: FINANCE_BINANCE_CONFIG # 默认 config/binance/<profile>.yaml
-      ibkr_read_source: 内存中的获准 IBKR 只读行情所有者，通过 router_with_market_reads 接入
+      ibkr_read_source: 生产不装配股票、OPRA 或深度所有者，旧接口仅供合成回放与历史读取
       ibkr_without_source: 503 market_read_source_unavailable # REST 查询
       option_flow_stream:
         version: "1.0"
@@ -207,10 +206,9 @@ processes:
       replace: 'PUT /api/v1/market/subscriptions/demand'
       default_response: '200 state=disabled'
       access: web 管理员转发，finance 仅向受信内网提供
-      owner_input: finance_collector::line_budget::SubscriptionDemandHandle # 深度确认和订阅在请求时隙读取最新 focus
-      owner_config: api.subscription_owner # 缺省关闭。配置时使用独占 IBKR client ID
-      owner_session: 同一 API 进程内的 IBKR 只读行情会话，随 API 停止
-      storage: memory_only
+      owner_config: api.subscription_owner # 旧字段仅兼容解析
+      owner_session: disabled
+      storage: none
       documentation: docs/api.md#行情订阅需求
     health:
       live_path: /healthz/live
@@ -226,14 +224,6 @@ batch_jobs:
     opt_in_env: IB_LIVE_TEST
     client_id_from: ib.probe_client_id
     output: 脱敏 JSON 到标准输出，账户字段为 managed_accounts
-  - name: ib-market-entitlements
-    command: bash scripts/check-ib-entitlements.sh
-    working_directory: finance
-    dependencies: [ib_gateway]
-    account_mode_from: dependencies.ib_gateway
-    opt_in_env: IB_LIVE_TEST
-    client_id_from: ib.probe_client_id
-    output: 脱敏 JSON 到标准输出
   - name: backtest-sample
     command: bash scripts/backtest-sample.sh
     output: "${FERTILE_DATA_ROOT}/finance-state/backtests/sample/latest.json"
@@ -246,7 +236,8 @@ batch_jobs:
     data_root: --data-root 或 FERTILE_DATA_ROOT，显式绝对路径且在 Git 工作树之外
     output: "${FERTILE_DATA_ROOT}/catalog/historical"
     state: "${FERTILE_DATA_ROOT}/finance-state/historical"
-    ibkr: 使用按模式核验的只读 Gateway 和 probe client ID
+    sources: [hyperliquid, binance, binance-trades]
+    retired_sources: [ibkr-minute] # 保留原来源归档
     binance_enabled_by_default: false
 offline_research:
   factor_evaluation: fertile_finance.factor_evaluation.evaluate_factor
@@ -260,37 +251,23 @@ option_exposure:
   persistence: disabled
   documentation: docs/option-exposure.md
 option_flow:
-  invocation: in_process_rust_library
-  account_mode_from: dependencies.ib_gateway
-  live: finance_collector::option_flow::LiveOptionFlow
-  historical: finance_collector::option_flow::OptionHistoryIngress
-  activation: 共享行情接入方显式提供产品许可与历史查询时窗
-  observation: memory_only
+  invocation: offline_replay_only
   history_product: ibkr/opra-history
-  historical_wal: finance-state/market-wal/ibkr/opra-history # 仅经许可记录
-  http_read_source: 由共享行情所有者注入观察快照和已取得的核验报告
+  historical_wal: finance-state/market-wal/ibkr/opra-history
   documentation: docs/option-flow.md
 ib_line_budget:
-  invocation: in_process_rust_library
-  runner: finance_collector::line_budget::LineScheduler::run_paper
-  account_mode_from: dependencies.ib_gateway
-  l1_defaults: {account: 100, stock: 9, hot_options: 16, rotating_options: 45, reserve: 30}
-  depth_defaults: {pinned: 2, page_focus: 1}
-  coverage: memory_only
+  invocation: static_reference_only
+  legacy_rotation: disabled
   documentation: docs/integrations/ib-line-budget.md
 nasdaq_totalview:
-  invocation: in_process_rust_library
-  account_mode_from: dependencies.ib_gateway
-  activation: 由共享行情所有者接入，启用前核对综合股票 L1、TotalView-OpenView 和 EDS
-  concurrent_depth: {pinned: 2, page_focus: 1}
-  output: private_session_display
+  activation: disabled
   persistence: disabled
   documentation: docs/integrations/ib.md#nasdaq-totalview-场所深度
 library_interfaces:
   option_history:
     entry: finance_collector::option_history
-    ibkr: f9a_verified_read_only_market
-    pacing_state: finance-state/historical # 与 F11 共用数据根
+    ibkr: offline_replay_only
+    pacing_state: finance-state/historical # 保留历史限速状态
     databento_opra: disabled_without_estimate_config
     databento_network: false
     documentation: docs/option-history.md

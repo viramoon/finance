@@ -70,3 +70,67 @@ class RetiredMarketSource(unittest.TestCase):
             self.assertEqual(sorted(root.rglob("*")), before)
             self.assertEqual(marker.read_bytes(), b"synthetic legacy evidence")
             connect.assert_not_called()
+
+    def test_ibkr_minute_disabled_before_root_or_executable_even_with_opt_in(self):
+        from fertile_finance.data_layer import historical_pull as hist
+
+        with TemporaryDirectory() as work:
+            root = Path(work) / "untouched"
+            for args in (
+                ["ibkr-minute"],
+                ["--ib-binary", "synthetic-unavailable", "ibkr-minute"],
+                [
+                    "ibkr-minute",
+                    "--start",
+                    "2024-11-29",
+                    "--end",
+                    "2024-11-29",
+                    "--allow-download",
+                    "--data-root",
+                    str(root),
+                    "--ib-binary",
+                    "synthetic-unavailable",
+                    "--rescan",
+                ],
+                ["--start", "2024-11-29", "--end", "2024-11-29", "ibkr-minute"],
+            ):
+                with (
+                    self.subTest(args=args),
+                    patch.object(
+                        hist,
+                        "validate_history_root",
+                        side_effect=AssertionError("root"),
+                    ),
+                    patch("subprocess.Popen", side_effect=AssertionError("subprocess")),
+                    patch(
+                        "socket.socket.connect", side_effect=AssertionError("network")
+                    ),
+                    patch("sys.stderr", new_callable=StringIO) as stderr,
+                    self.assertRaises(SystemExit) as rejected,
+                ):
+                    hist.main(args)
+                self.assertEqual(rejected.exception.code, 2)
+                self.assertIn("disabled", stderr.getvalue())
+                self.assertIn("Databento", stderr.getvalue())
+                self.assertNotIn("synthetic-unavailable", stderr.getvalue())
+            self.assertFalse(root.exists())
+
+    def test_ibkr_minute_direct_calls_cannot_fetch_or_publish(self):
+        from fertile_finance.data_layer import historical_pull as hist
+
+        with (
+            TemporaryDirectory() as work,
+            patch.object(
+                hist, "validate_history_root", side_effect=AssertionError("root")
+            ),
+            patch("subprocess.Popen", side_effect=AssertionError("subprocess")),
+        ):
+            root = Path(work)
+            with self.assertRaisesRegex(ValueError, "Databento"):
+                hist.IbkrMinute("synthetic-unavailable", root)
+            from retired_market_fixture import MinuteReplay
+
+            replay = MinuteReplay("synthetic-unavailable", root, run=self.fail)
+            with self.assertRaisesRegex(ValueError, "Databento"):
+                hist.pull_bars(root, replay, ["SPY"], 1, 2, now_ns=3)
+            self.assertEqual(list(root.iterdir()), [])

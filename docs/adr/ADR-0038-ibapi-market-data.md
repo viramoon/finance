@@ -8,6 +8,8 @@
 
 关联：[issue #38](https://github.com/viramoon/finance/issues/38)
 
+**当前适用范围**　[ADR-0298](ADR-0298-three-source-l1.md) 已停用股票分钟补录、动态扫描、OPRA 轮转、TotalView 和旧权限扫描。以下旧请求记录用于历史核验及合成回放。现行 IB 行情仅接入[获准的静态参考合约](../integrations/market-radar.md#静态参考合约)，独立连接核验和只读保护继续有效。
+
 ## 背景
 
 `ibapi` 3.2.0 的实际 `marketDataType` 带有请求 ID，但 SDK 未按该 ID 分发，订阅收不到回调。SDK 还会把顶档十进制数量字符串预先转换成 binary64，并将取消报文的写入错误仅记入日志。这三处行为分别影响产品权限结论、数量精度和订阅行回收。
@@ -62,7 +64,7 @@ finance 将账户核验规则按模式应用于每次物理连接。paper 默认
 
 ## 市场扫描请求
 
-[issue 158](https://github.com/viramoon/finance/issues/158) 在私有会话请求清单仅新增 `RequestScannerParameters`、`RequestScannerSubscription`、`CancelScannerSubscription`。继续使用原有账户核验、只读配置、脱敏与断线策略。扫描由同一已验证会话管理。每个请求的排名只用于发现股票，独立确认合约后才使用行情额度。[雷达配置与口径](../integrations/market-radar.md#ibkr-市场扫描)
+[issue 158](https://github.com/viramoon/finance/issues/158) 在私有会话请求清单仅新增 `RequestScannerParameters`、`RequestScannerSubscription`、`CancelScannerSubscription`。继续使用原有账户核验、只读配置、脱敏与断线策略。扫描由同一已验证会话管理。每个请求的排名只用于发现股票，独立确认合约后才使用行情额度。
 
 在自维护 SDK 补丁中扩展内存回放。运行 `cargo test --locked -p finance-ib --lib radar` 验证私有清单、参数请求、不同请求编号的整批响应、拒权、普通通知、空批和取消写入。扫描前后检查交易报文仍被阻止。不保存实际会话参数目录或市场报文。
 
