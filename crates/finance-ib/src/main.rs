@@ -18,7 +18,7 @@ async fn main() -> ExitCode {
         [command] if command == "probe" => connection_probe().await,
         [command, ..] if command == "historical-minute" => {
             eprintln!(
-                "disabled: IBKR equity minutes are retired. Use authorized Databento EQUS per ADR-0298."
+                "disabled: the legacy IBKR equity command historical-minute --allow-download SYMBOL START_UNIX END_UNIX is retired. Use authorized Databento EQUS per ADR-0298."
             );
             ExitCode::FAILURE
         }
