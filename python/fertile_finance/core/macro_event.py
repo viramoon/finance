@@ -137,6 +137,7 @@ def lane(event: dict) -> str:
         return kind
     if (
         kind in FORECASTS
+        or (kind == "withdrawn" and details.get("review_schema") == "macro-evidence.v1")
         or details.get("category") == "forecast_snapshot"
         or (kind == "unchanged" and "snapshot_day" in details)
     ):

@@ -90,6 +90,20 @@ def _index(
             (checksum,),
         ).rowcount
         return checksum, added
+    details = event["details"]
+    if details.get("review_schema") == "macro-evidence.v1":
+        # Idempotence is per reviewed snapshot, even if a resubmission changes its clock.
+        for prior, frame in db.execute(
+            "SELECT digest, frame FROM events WHERE series=? AND measure=? AND period=?",
+            (event["series"], event["measure"], event["period"]),
+        ):
+            old = document(frame)["details"]
+            if (
+                old.get("review_schema") == "macro-evidence.v1"
+                and old.get("snapshot_id") == details["snapshot_id"]
+                and prior != checksum
+            ):
+                raise ValueError("conflicting snapshot; quarantine this batch")
     key = (
         event["series"],
         event["measure"],
