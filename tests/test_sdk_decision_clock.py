@@ -28,7 +28,9 @@ CUTOFF = START + 23 * MINUTE
 NOW = 1_737_000_000
 
 
-def seed(workspace: Path, price: str, *, public=RECEIPT, revision=False):
+def seed(
+    workspace: Path, price: str, *, public=RECEIPT, revision=False, edit_rows=None
+):
     publisher = DriveResearchSnapshotPublisher(
         dev_transport=LocalDirectoryTransport(workspace / "dev_snapshots", create=True),
         holdout_transport=LocalDirectoryTransport(
@@ -71,6 +73,8 @@ def seed(workspace: Path, price: str, *, public=RECEIPT, revision=False):
                     close_px=Decimal(price),
                 )
             rows.append(row)
+    if edit_rows is not None:
+        rows = edit_rows(rows)
     result = publisher.publish_dataset(
         kind="dataset_bars",
         object_id="synthetic/minute",
@@ -250,3 +254,89 @@ class DecisionClockTests(unittest.TestCase):
             )
             with self.assertRaises(PitLookaheadError):
                 sdk.reuse(rec["request_id"], next_task_type="factor_correlation")
+
+    def test_tail_only_asset_and_missing_minute_cannot_move_training_or_ranks(self):
+        def late_only(rows):
+            return [
+                replace(row, first_available_ts_ns=RECEIPT, recorded_ts_ns=RECEIPT)
+                if row.exchange_ts_ns == EVENT
+                else row
+                for row in rows
+            ] + [
+                replace(
+                    rows[0],
+                    instrument_id="GHOST.XNAS",
+                    listing_root="GHOST",
+                    exchange_ts_ns=START - MINUTE,
+                    first_available_ts_ns=RECEIPT,
+                    recorded_ts_ns=RECEIPT,
+                )
+            ]
+
+        def missing(rows):
+            return [row for row in rows if row.exchange_ts_ns != EVENT]
+
+        for clock in ("public", "recorded"):
+            cases = []
+            for transform in (late_only, missing):
+                with self.subTest(clock=clock), TemporaryDirectory() as tmp:
+                    sdk, bars = seed(Path(tmp) / "ws", "99.20", edit_rows=transform)
+                    plan = sdk.template("factor_mining", clock=clock)["data"]["plan"]
+                    grid = sdk._pull_dev_bars_panel(sdk._coerce_request(plan), bars)
+                    panels = mine(sdk, clock)
+                    self.assertTrue(panels)
+                    cases.append(
+                        (
+                            plan["windows"],
+                            plan["matrix_mode"]["tensor_shape"],
+                            grid.timestamps_ns,
+                            grid.asset_ids,
+                            observed(sdk, panels),
+                        )
+                    )
+            self.assertEqual(cases[0], cases[1])
+            # A missing minute is a gap, never a shortcut between adjacent bars.
+            self.assertEqual(cases[0][2], tuple(START + i * MINUTE for i in range(24)))
+            self.assertEqual(cases[0][3], ("AAA", "BBB", "CCC", "DDD"))
+
+    def test_listing_roots_survive_narrow_reads_and_publication(self):
+        def classes(rows):
+            roots = {"AAA": "SYN.A", "BBB": "SYN.B"}
+            return [
+                replace(
+                    row,
+                    instrument_id=roots[row.listing_root] + ".XNAS",
+                    listing_root=roots[row.listing_root],
+                )
+                if row.listing_root in roots
+                else row
+                for row in rows
+            ]
+
+        with TemporaryDirectory() as tmp:
+            sdk, bars = seed(Path(tmp) / "ws", "99.20", edit_rows=classes)
+            for root in ("SYN.A", "SYN.B"):
+                sample = sdk.sample(
+                    bars, as_of_ns=START, symbols=[root], columns=["instrument_id"]
+                )["data"]["rows"]
+                self.assertEqual(sample, [{"instrument_id": root + ".XNAS"}])
+            self.assertEqual(
+                sdk.sample(bars, as_of_ns=START, symbols=["SYN"])["data"]["rows"], []
+            )
+            panels = mine(sdk)
+            self.assertTrue(panels)
+            for panel in panels:
+                readback = sdk.sample(panel, as_of_ns=CUTOFF, limit=100)["data"]["rows"]
+                self.assertEqual(
+                    {row["listing_root"] for row in readback},
+                    {"SYN.A", "SYN.B", "CCC", "DDD"},
+                )
+
+    def test_cannot_join_different_instruments_under_one_listing_root(self):
+        def dual_listing(rows):
+            return [*rows, replace(rows[0], instrument_id="AAA.XNYS")]
+
+        with TemporaryDirectory() as tmp:
+            sdk, _ = seed(Path(tmp) / "ws", "99.20", edit_rows=dual_listing)
+            with self.assertRaises(PitLookaheadError):
+                sdk.template("factor_mining")

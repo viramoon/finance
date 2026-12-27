@@ -302,4 +302,6 @@ git diff --check
 
 区分回放决策与物化查询。按实收时钟挖掘的因子已经按原始实收时刻筛选，同一时钟的下游模拟复用该决策面板。对物化结果按 `sample(clock="recorded")` 查询时还须等到面板自身的记录时间。模型早停、相关矩阵与组合选优使用验证期，故在研究冻结前不发布为当时可见的结果。
 
-旧版 SDK 未带 `decision-close.v2` 的面板停止采样及复用。对旧队列用 `results` 查看 `pit_recompute_required`，先用 `lineage(direction="reverse")` 盘点下游，再从原始不可变引用用新研究 ID、请求 ID 和版本逐层重跑。保留旧回执和原始证据。复验运行 `PYTHONPATH=python python -B -m unittest discover -s tests -p test_sdk_decision_clock.py`。
+模板及执行共用同一组可见的时间和 `listing_root`。只在后来才出现的数据不能新增标的或改变训练切分。分钟面板在同一时区、本地同一日期内，从最早到最晚的已知闭合点保留缺分钟，不推定跨夜或缺失整日的交易日历。日频或整日缺席需由上游按交易日历发布带可见时间的缺口记录。保留 `SYN.A`、`SYN.B` 等独立标识，拒绝多支证券共用同一根代码或相反的映射。
+
+旧版 SDK 未带 `decision-close.v3` 的面板停止采样及复用。对旧队列用 `results` 查看 `pit_recompute_required`，先用 `lineage(direction="reverse")` 盘点下游，再从原始不可变引用用新研究 ID、请求 ID 和版本逐层重跑。保留旧回执和原始证据。复验运行 `PYTHONPATH=python python -B -m unittest discover -s tests -p test_sdk_decision_clock.py`。

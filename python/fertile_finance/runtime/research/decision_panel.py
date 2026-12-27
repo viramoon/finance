@@ -1,13 +1,16 @@
 """Freeze each SDK input at the decision it belongs to, before any DAG or fit."""
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import date, datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from ...core.object_ref import CatalogIndex, Envelope
 from ...core.research_dataset import PIT_CLOCKS, PitLookaheadError, visible_ts_ns
 from ...core.study_v4 import StudyRequestV4, StudyV4Error
 
-PIT_POLICY = "decision-close.v2"
+PIT_POLICY = "decision-close.v3"
 SDK_PANEL_SOURCES = frozenset(
     {"matrix_factor_miner", "research_dl_trainer", "research_combo_optimizer"}
 )
@@ -39,17 +42,32 @@ def check_study_clock(req: StudyRequestV4, catalog: CatalogIndex) -> None:
             check_panel(env, clock)
 
 
-def decision_cells(
-    rows: Sequence[Mapping[str, Any]], *, clock: str, freeze_ns: int
-) -> dict[tuple[str, int], Mapping[str, Any]]:
-    """One immutable observation per asset and close. Never revise an old decision.
+@dataclass(frozen=True)
+class DecisionGrid:
+    timestamps: tuple[int, ...]
+    assets: tuple[str, ...]
+    cells: dict[tuple[str, int], Mapping[str, Any]]
+
+
+def decision_grid(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    clock: str,
+    freeze_ns: int,
+    frequency: str | None = None,
+) -> DecisionGrid:
+    """Derive both axes and observations from the same decision-visible records.
 
     A missed close stays missing, including in the history of later decisions.
-    Keep the time slot itself for rolling windows. Conflicting simultaneous
-    revisions lack a trustworthy order, so exclude the cell in either order.
+    Conflicting simultaneous revisions lack a trustworthy order, so exclude
+    the cell in either order. The close remains a known slot in this case.
     """
     cells: dict[tuple[str, int], Mapping[str, Any]] = {}
     conflicts: set[tuple[str, int]] = set()
+    roots: dict[str, str] = {}
+    instruments: dict[str, str] = {}
+    times: set[int] = set()
+    zones: set[str] = set()
     for row in rows:
         decision = row["exchange_ts_ns"]
         available = visible_ts_ns(
@@ -57,7 +75,17 @@ def decision_cells(
         )
         if decision > freeze_ns or available > decision:
             continue
-        key = (row["instrument_id"].split(".", 1)[0], decision)
+        root, instrument = row["listing_root"], row["instrument_id"]
+        # The SDK emits one series per listing. Never splice venues or share classes.
+        if (
+            roots.setdefault(root, instrument) != instrument
+            or instruments.setdefault(instrument, root) != root
+        ):
+            raise PitLookaheadError("Ambiguous instrument and listing root mapping")
+        times.add(decision)
+        if frequency == "1m":
+            zones.add(row["timezone"])
+        key = (root, decision)
         if key in conflicts:
             continue
         if key in cells and cells[key] != row:
@@ -65,4 +93,26 @@ def decision_cells(
             conflicts.add(key)
         else:
             cells[key] = row
-    return cells
+
+    timestamps = sorted(times)
+    if frequency == "1m" and timestamps:
+        if len(zones) != 1:
+            raise StudyV4Error("A minute panel needs one session timezone")
+        zone = ZoneInfo(zones.pop())
+        minute = 60 * 10**9
+
+        # The minute grid is known in advance. Keep all-missing slots within
+        # each observed session date without inventing trading days overnight.
+        def local_day(ts: int) -> date:
+            return datetime.fromtimestamp(ts // 10**9, zone).date()
+
+        aligned = [timestamps[0]]
+        for current in timestamps[1:]:
+            previous = aligned[-1]
+            if local_day(previous) == local_day(current):
+                if (current - previous) % minute:
+                    raise StudyV4Error("Minute closes are on incompatible grids")
+                aligned.extend(range(previous + minute, current, minute))
+            aligned.append(current)
+        timestamps = aligned
+    return DecisionGrid(tuple(timestamps), tuple(sorted(roots)), cells)

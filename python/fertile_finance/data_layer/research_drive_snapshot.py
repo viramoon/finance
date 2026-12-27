@@ -2716,6 +2716,7 @@ class ScopedPullResult:
     bytes_transferred: int
     rows: tuple[dict[str, Any], ...]
     gap_summary: dict[str, int]
+    frequency: str | None = None
 
 
 def _resolve_pinned_manifest(
@@ -2874,8 +2875,9 @@ def pull_research_partitions(
         for ts_col in ("exchange_ts_ns", "release_ts_ns", "first_available_ts_ns"):
             if ts_col in schema_col_names and ts_col not in decode_cols_list:
                 decode_cols_list.append(ts_col)
+    by_listing = manifest.envelope.ref.kind in ("dataset_bars", "factor_panel")
     if sym_filter is not None:
-        for s_col in ("instrument_id", "underlying_id", "series_id"):
+        for s_col in ("instrument_id", "underlying_id", "series_id", "listing_root"):
             if s_col in schema_col_names and s_col not in decode_cols_list:
                 decode_cols_list.append(s_col)
     if (
@@ -2913,7 +2915,11 @@ def pull_research_partitions(
             continue
         if sym_filter is not None and detail.symbols:
             part_syms = set(detail.symbols)
-            part_bare = {s.split(".", 1)[0] for s in part_syms}
+            part_bare = (
+                set(detail.listing_roots)
+                if by_listing
+                else {s.split(".", 1)[0] for s in part_syms}
+            )
             if not (sym_filter & part_syms) and not (sym_filter & part_bare):
                 skipped_ids.append(part.partition_id)
                 continue
@@ -2956,8 +2962,12 @@ def pull_research_partitions(
                 if end_ns is not None and ev_ns > end_ns:
                     continue
             if sym_filter is not None:
-                sym, _ = _extract_symbol_and_root(row)
-                bare = None if sym is None else sym.split(".", 1)[0]
+                sym, listing = _extract_symbol_and_root(row)
+                bare = (
+                    listing
+                    if by_listing
+                    else (None if sym is None else sym.split(".", 1)[0])
+                )
                 if sym not in sym_filter and bare not in sym_filter:
                     continue
             if root_filter is not None:
@@ -2980,4 +2990,5 @@ def pull_research_partitions(
         bytes_transferred=bytes_transferred,
         rows=tuple(collected_rows),
         gap_summary=dict(manifest.gap_summary),
+        frequency=manifest.frequency,
     )

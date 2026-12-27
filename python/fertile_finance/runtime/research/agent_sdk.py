@@ -114,7 +114,7 @@ from .decision_panel import (
     PIT_POLICY,
     check_panel,
     check_study_clock,
-    decision_cells,
+    decision_grid,
     decision_clock,
 )
 from .gpu_capabilities import SimulatedHardwareSpec, probe_gpu_capabilities
@@ -1272,7 +1272,7 @@ class ResearchAgentSDK:
                 ):
                     as_of_ns = str(ds_env.as_of_ns)
                     windows, t_bars, n_assets = self._derive_windows_from_dataset(
-                        ds_env, task_type=task_type
+                        ds_env, task_type=task_type, clock=clock
                     )
                     f_dim = max(2, len(f_refs) if f_refs else 4)
                     if task_type == "factor_correlation":
@@ -2525,10 +2525,15 @@ class ResearchAgentSDK:
                 f"Dataset {dataset_ref.canonical_uri} contains zero PIT rows <= as_of_ns"
             )
 
-        timestamps = tuple(sorted({int(r["exchange_ts_ns"]) for r in pulled.rows}))
-        assets = tuple(
-            sorted({str(r["instrument_id"]).split(".", 1)[0] for r in pulled.rows})
+        clock = decision_clock(req)
+        grid = decision_grid(
+            pulled.rows, clock=clock, freeze_ns=cutoff_ns, frequency=pulled.frequency
         )
+        timestamps, assets = grid.timestamps, grid.assets
+        if not timestamps:
+            raise MissingStudyInputError(
+                "No decision-visible closes for this PIT clock"
+            )
         ts_idx = {ts: i for i, ts in enumerate(timestamps)}
         t_len = len(timestamps)
         col_names = [
@@ -2546,10 +2551,8 @@ class ResearchAgentSDK:
         buffers: dict[str, dict[str, list[Decimal | None]]] = {
             c: {a: [None] * t_len for a in assets} for c in col_names
         }
-        clock = decision_clock(req)
-        cells = decision_cells(pulled.rows, clock=clock, freeze_ns=cutoff_ns)
         visibility: dict[str, list[int | None]] = {a: [None] * t_len for a in assets}
-        for (aid, ts), row in cells.items():
+        for (aid, ts), row in grid.cells.items():
             if row["gap_status"] not in ("bar", "regular_bar"):
                 continue
             ti = ts_idx[ts]
@@ -2614,12 +2617,12 @@ class ResearchAgentSDK:
         check_panel(env, clock)
         # A recorded-clock simulation has already screened raw receipt times.
         # Its materialisation is distinct from historical decision availability.
-        cells = decision_cells(
+        grid = decision_grid(
             pulled.rows,
             clock="public" if PIT_POLICY in env.topics else clock,
             freeze_ns=cutoff_ns,
         )
-        for (aid, ts), row in cells.items():
+        for (aid, ts), row in grid.cells.items():
             if (
                 ts in ts_idx
                 and aid in buf
@@ -2765,7 +2768,7 @@ class ResearchAgentSDK:
                                 {
                                     "factor_id": ev.observation_snapshot.envelope.ref.id,
                                     "instrument_id": aid,
-                                    "listing_root": aid.split(".", 1)[0],
+                                    "listing_root": aid,
                                     "exchange_ts_ns": ts_ns,
                                     "first_available_ts_ns": ts_ns,
                                     "recorded_ts_ns": cutoff_ns,
@@ -3116,7 +3119,11 @@ class ResearchAgentSDK:
                 dev_cutoff_ns=cutoff_ns,
                 # Frozen weights use validation for early stopping.
                 rows=[
-                    dict(row, first_available_ts_ns=cutoff_ns)
+                    dict(
+                        row,
+                        listing_root=row["instrument_id"],
+                        first_available_ts_ns=cutoff_ns,
+                    )
                     for row in dl_res.factor_panel_rows
                 ],
                 dependencies=(*dl_panel.feature_refs, ds_ref),
@@ -3352,7 +3359,11 @@ class ResearchAgentSDK:
             dev_cutoff_ns=cutoff_ns,
             # Optimised weights are only known after the selection window.
             rows=[
-                dict(row, first_available_ts_ns=cutoff_ns)
+                dict(
+                    row,
+                    listing_root=row["instrument_id"],
+                    first_available_ts_ns=cutoff_ns,
+                )
                 for row in manifest.emitted_panel_rows
             ],
             dependencies=deps,
@@ -3478,7 +3489,7 @@ class ResearchAgentSDK:
         }
 
     def _derive_windows_from_dataset(
-        self, ds_env: Envelope, *, task_type: str
+        self, ds_env: Envelope, *, task_type: str, clock: str
     ) -> tuple[StudyWindowsV4, int, int]:
         assert ds_env.window_start_ns is not None and ds_env.window_end_ns is not None
         pulled = pull_research_partitions(
@@ -3486,12 +3497,23 @@ class ResearchAgentSDK:
             ds_env.ref,
             execution_venue="local_worker",
             at_ns=ds_env.created_at_ns,
-            columns=("instrument_id", "exchange_ts_ns"),
+            columns=(
+                "instrument_id",
+                "listing_root",
+                "exchange_ts_ns",
+                "timezone",
+                "first_available_ts_ns",
+                "recorded_ts_ns",
+            ),
         )
-        ts_list = sorted({int(r["exchange_ts_ns"]) for r in pulled.rows})
-        n_assets = max(
-            1, len({str(r["instrument_id"]).split(".", 1)[0] for r in pulled.rows})
+        grid = decision_grid(
+            pulled.rows,
+            clock=clock,
+            freeze_ns=ds_env.as_of_ns,
+            frequency=pulled.frequency,
         )
+        ts_list = grid.timestamps
+        n_assets = len(grid.assets)
         t_total = len(ts_list)
         if t_total < 12:
             raise StudyV4Error(
