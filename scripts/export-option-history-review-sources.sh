@@ -4,6 +4,8 @@ set -eu
 root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 exec git -C "$root" archive --format=tar HEAD -- \
     crates/finance-api/src/radar/options/tests.rs \
+    python/fertile_finance/data_layer/option_slice.py \
+    tests/test_option_slice.py \
     docs/integrations/option-history.md \
     python/fertile_finance/data_layer/option_history \
     sql/option-research.sql \
