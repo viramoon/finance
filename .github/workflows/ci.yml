@@ -1,0 +1,92 @@
+name: Finance CI
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+
+permissions:
+  contents: read
+
+# A title/body edit must never replace a still-running build at the same SHA.
+concurrency:
+  group: ${{ github.repository }}-${{ github.workflow }}-pr-${{ github.run_attempt == 1 && github.event.pull_request.number || github.run_id }}-${{ (github.event.action == 'edited' && !github.event.changes.base || github.event.action == 'ready_for_review') && 'metadata' || 'code' }}
+  cancel-in-progress: ${{ github.event.action == 'synchronize' && github.run_attempt == 1 }}
+
+jobs:
+  docs:
+    uses: ./.github/workflows/docs-check.yml
+  guard:
+    uses: ./.github/workflows/data-guard.yml
+
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      unit: ${{ steps.scope.outputs.unit }}
+      api: ${{ steps.scope.outputs.api }}
+      source: ${{ steps.scope.outputs.source }}
+      wheel: ${{ steps.scope.outputs.wheel }}
+      review: ${{ steps.scope.outputs.review }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: scope
+        run: python3 -I -B .github/ci.py plan
+
+  unit:
+    needs: [plan, guard]
+    if: ${{ !cancelled() && needs.guard.result == 'success' && needs.guard.outputs.checked == 'success' && needs.plan.outputs.unit != 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version-file: .python-version
+      - name: 检查 Python 代码、分层与独立模块
+        run: |
+          python -m pip install -r scripts/requirements-python-static.txt
+          ruff check --no-cache
+          python -B scripts/check_python_static.py format
+          python -B scripts/check_python_layers.py
+          PYTHONPATH=python:tests python -B -S -m unittest -v \
+            test_python_layers test_event_returns test_event_predictions test_macro_events \
+            test_research_data_contracts test_market_protocol test_option_snapshot_identity
+
+  api:
+    needs: [plan, guard]
+    if: ${{ !cancelled() && needs.guard.result == 'success' && needs.guard.outputs.checked == 'success' && needs.plan.outputs.api != 'false' }}
+    uses: ./.github/workflows/api.yml
+
+  source:
+    needs: [plan, guard]
+    if: ${{ !cancelled() && needs.guard.result == 'success' && needs.guard.outputs.checked == 'success' && needs.plan.outputs.source != 'false' }}
+    uses: ./.github/workflows/nautilus-source.yml
+
+  wheel:
+    needs: [plan, guard]
+    if: ${{ !cancelled() && needs.guard.result == 'success' && needs.guard.outputs.checked == 'success' && needs.plan.outputs.wheel != 'false' }}
+    uses: ./.github/workflows/nautilus-wheel.yml
+
+  review:
+    needs: [plan, guard]
+    if: ${{ !cancelled() && needs.guard.result == 'success' && needs.guard.outputs.checked == 'success' && needs.plan.outputs.review != 'false' }}
+    uses: ./.github/workflows/nautilus-upstream.yml
+
+  summary:
+    name: ${{ (github.event.action == 'edited' && !github.event.changes.base || github.event.action == 'ready_for_review') && 'Finance PR metadata' || 'Finance CI summary' }}
+    if: ${{ always() }}
+    needs: [docs, guard, plan, unit, api, source, wheel, review]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 核对计划、任务与子工作流结果
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: python3 -I -B .github/ci.py check

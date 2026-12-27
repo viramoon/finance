@@ -1,14 +1,19 @@
 name: 文档检查
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, edited, ready_for_review]
+  workflow_call:
+    outputs:
+      checked:
+        description: 必需作业的实际结果
+        value: ${{ jobs.docs.outputs.checked }}
 
 permissions:
   contents: read
 
 jobs:
   docs:
+    outputs:
+      checked: ${{ steps.complete.outputs.checked }}
     name: 文档检查
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -89,8 +94,15 @@ jobs:
               if path.suffix == ".md":
                   content = path.read_text(encoding="utf-8")
                   assert content.strip(), f"空文档: {name}"
+                  metadata = None
                   if content.startswith("---\n"):
-                      yaml.safe_load(content.split("---", 2)[1])
+                      metadata = yaml.safe_load(content.split("---", 2)[1])
+                  if path.name == "SKILL.md":
+                      assert content.startswith("---\n") and "\n---\n" in content, f"缺少 Skill 元数据: {name}"
+                      assert isinstance(metadata, dict) and all(
+                          isinstance(metadata.get(key), str) and metadata[key].strip()
+                          for key in ("name", "description")
+                      ), f"Skill 元数据不完整: {name}"
                   for target in re.findall(r"\[[^\]]*\]\(([^)]+)\)", content):
                       target = target.strip().strip("<>")
                       if urlsplit(target).scheme or target.startswith("#"):
@@ -109,5 +121,7 @@ jobs:
           assert "测试结果" in body, "PR 描述缺少测试结果"
           print(f"通过：{len(required)} 个必需文件，文档非空、相对链接、YAML、初始化范围与 PR 描述")
           PY
-      - name: 离线验证 Nautilus 源码构建工作流的 apt 步骤
+      - name: 离线验证 CI 分类、汇总与源码构建工作流
         run: python -B -m unittest discover -s .github/tests -v
+      - id: complete
+        run: echo "checked=success" >> "$GITHUB_OUTPUT"

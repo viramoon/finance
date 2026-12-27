@@ -3,26 +3,19 @@ on:
   schedule:
     - cron: '17 4 * * 1'
   workflow_dispatch:
-  pull_request:
-    paths:
-      - .github/workflows/nautilus-upstream.yml
-      - .gitmodules
-      - scripts/nautilus_inputs.py
-      - scripts/nautilus_upstream.py
-      - scripts/nautilus_security.py
-      - scripts/nautilus-audit.sh
-      - vendor/nautilus_trader
-      - toolchain.env
-      - uv.lock
-      - Cargo.toml
-      - Cargo.lock
-      - patches/**
+  workflow_call:
+    outputs:
+      checked:
+        description: 必需作业的实际结果
+        value: ${{ jobs.review.outputs.checked }}
 
 permissions:
   contents: read
 
 jobs:
   review:
+    outputs:
+      checked: ${{ steps.complete.outputs.checked }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -58,3 +51,5 @@ jobs:
             ${{ runner.temp }}/review/compiled-tree.txt
           if-no-files-found: error
           retention-days: 90
+      - id: complete
+        run: echo "checked=success" >> "$GITHUB_OUTPUT"

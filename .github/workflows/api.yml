@@ -2,12 +2,19 @@ name: Finance API
 on:
   push:
     branches: [ha-runthrough]
-  pull_request:
-    types: [opened, synchronize, reopened]
+  workflow_call:
+    outputs:
+      checked:
+        description: 必需作业的实际结果
+        value: ${{ jobs.api.outputs.checked }}
+  workflow_dispatch:
+
 permissions:
   contents: read
 jobs:
   api:
+    outputs:
+      checked: ${{ steps.complete.outputs.checked }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -60,3 +67,5 @@ jobs:
         with:
           name: finance-read-stream-v1
           path: ${{ runner.temp }}/finance-read-stream/
+      - id: complete
+        run: echo "checked=success" >> "$GITHUB_OUTPUT"
