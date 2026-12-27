@@ -253,6 +253,10 @@ PYTHONPATH=python python3 -B -S -m unittest discover -s tests -p "test_colab_par
 
 `ParallelColabDispatcher` 接到未绑定程序的正式请求，返回 `program_required`，先于预算派生、认领和开机。控制端须在审查程序、用途和数据许可后显式配置。原 `daily-ridge-v1` 和自带程序的 Drive 任务包有各自入口，不从分片校验结果生成因子。
 
+只有显式指定 `execution_venue=hosted_colab` 的未过期计划可进入这一派单器。即使绑定了程序，直接派送 `local_worker` 或 `research_node` 计划也会拒绝。`poll_research_in_queue` 保留为 SDK 入口，逐条跳过已消失、过大、格式错误、自授权、过期或其他场地的清单，原件留给所属执行者。传输不可用、派单失败和结果异常仍向调用方报告。
+
+同一控制器标识再次收到在途计划时，现有短租约只供监控，不允许再次开机。短租约到期后，本机账本若仍有同计划同分片未释放的会话，须先核对并回收。已完成分片仍按下文的本机凭证和回执复核。本机保留核验凭证而远端回执丢失时停止重派，须从受信备份核对原件，禁止删库重跑。
+
 | 类型 | 运行和证据 | 可以使用的结论 |
 | --- | --- | --- |
 | `validation_only=True` | `validation/v1` 的独立租约、步骤、回执和报告，只写校验进度，计量独立保留 | 连接和环境校验，研究观测数为零 |

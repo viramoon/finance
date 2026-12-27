@@ -71,6 +71,7 @@ from ...data_layer.research_drive_snapshot import (
     RemoteSnapshotIntegrityError,
     ResearchSnapshotTransport,
     ScopedPullResult,
+    SnapshotObjectNotFoundError,
     ensure_sanitized_publisher_config,
 )
 from .execution_trace import SessionTrace
@@ -911,8 +912,11 @@ class ShardLeaseArbitrator:
 
             if active_leases:
                 winner = min(active_leases, key=lambda rec: rec.tie_break_key())
+                # A dispatcher ID survives redeliveries and restarts. It does not
+                # authorize a second allocation while the first lease is live.
                 if (
-                    winner.claimant_kind == claimant_kind
+                    claimant_kind == "research_node_24h"
+                    and winner.claimant_kind == claimant_kind
                     and winner.claimant_id == claimant_id
                 ):
                     return LeaseArbitrationOutcome(
@@ -1590,6 +1594,25 @@ class ParallelColabDispatcher:
         now_ts: int,
     ) -> ShardExecutionReceipt:
         """Allocate Colab session, bootstrap, pull `dev` partitions, checkpoint, and teardown in `finally`."""
+        if self.program is not None:
+            # No remote receipt was visible at claim time. Local evidence of a
+            # completed calculation requires reconciliation, not another VM.
+            local = Local(self.session_ledger.db_path.parent, create=False)
+            for prior in self.session_ledger.list_sessions(states=("stopped",)):
+                if prior.plan_digest != request.key or prior.shard_id != shard.shard_id:
+                    continue
+                attempt = digest(
+                    encode([request.key, shard.shard_id, prior.session_name])
+                )
+                raw = local.get(f"verified-{attempt}.json", 4096)
+                if raw is None:
+                    continue
+                proof = decode_strict_json(raw)
+                if (
+                    proof["program"] == self.program.key
+                    and proof["simulated"] is self.simulation
+                ):
+                    raise ColabDispatcherError("missing remote computation receipt")
         with tier_lock:
             local_stock = dict(tier_stock_shared)
         tier_plan = self.vram_scheduler.schedule(request, tier_stock=local_stock)
@@ -1990,17 +2013,11 @@ class ParallelColabDispatcher:
             f"Exhausted {max_attempts} Colab retry attempts for {shard.shard_id}: {last_err}"
         )
 
-    def dispatch_plan(
-        self,
+    @staticmethod
+    def _hosted_request(
         raw_or_compiled: StudyRequestV4 | Mapping[str, Any] | str | bytes,
-        *,
-        catalog_envelopes: Mapping[tuple[str, str, str], Envelope] | None = None,
-        initial_tier_stock: Mapping[str, bool] | None = None,
-        now_ts: int | None = None,
-    ) -> DispatchPlanOutcome:
-        """Evaluate, arbitrate short leases, dispatch parallel Colab sessions, and merge shards."""
-        now = int(time.time()) if now_ts is None else now_ts
-
+        now: int,
+    ) -> StudyRequestV4:
         if isinstance(raw_or_compiled, StudyRequestV4):
             request = raw_or_compiled
         elif isinstance(raw_or_compiled, Mapping):
@@ -2013,6 +2030,21 @@ class ParallelColabDispatcher:
 
         if request.expires_at <= now:
             raise StudyV4Error("Cannot dispatch expired research.v4 plan")
+        if request.execution_venue != "hosted_colab":
+            raise StudyV4Error("Colab dispatch requires execution_venue=hosted_colab")
+        return request
+
+    def dispatch_plan(
+        self,
+        raw_or_compiled: StudyRequestV4 | Mapping[str, Any] | str | bytes,
+        *,
+        catalog_envelopes: Mapping[tuple[str, str, str], Envelope] | None = None,
+        initial_tier_stock: Mapping[str, bool] | None = None,
+        now_ts: int | None = None,
+    ) -> DispatchPlanOutcome:
+        """Evaluate, arbitrate short leases, dispatch parallel Colab sessions, and merge shards."""
+        now = int(time.time()) if now_ts is None else now_ts
+        request = self._hosted_request(raw_or_compiled, now)
 
         # 1. Production Health Guard (pauses new Colab allocations without killing active teardown!).
         health = self.health_signal.check_health(now_ts=now)
@@ -2281,10 +2313,18 @@ class ParallelColabDispatcher:
         ]
         outcomes: list[DispatchPlanOutcome] = []
         for rel in plan_files:
-            raw_bytes = self.research_in.get_bytes(rel, max_bytes=65_536)
+            try:
+                raw_bytes = self.research_in.get_bytes(rel, max_bytes=65_536)
+            except (SnapshotObjectNotFoundError, RemoteSnapshotIntegrityError):
+                continue
+            try:
+                request = self._hosted_request(raw_bytes, now)
+            except (ValueError, TypeError, RecursionError, PolicyGrantError):
+                # Isolate a bad queue entry, never suppress a dispatch failure.
+                continue
             outcomes.append(
                 self.dispatch_plan(
-                    raw_bytes,
+                    request,
                     catalog_envelopes=catalog_envelopes,
                     initial_tier_stock=initial_tier_stock,
                     now_ts=now,

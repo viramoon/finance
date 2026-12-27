@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from fertile_finance.core.research_plan import decode, digest, encode
+from fertile_finance.core.study_v4 import StudyV4Error
 from fertile_finance.data_layer.research_drive_snapshot import ScopedPullResult
 from fertile_finance.runtime.research import (
     execution_receipts,
@@ -30,6 +31,7 @@ from fertile_finance.runtime.research.shard_compute import (
     payload,
     verify_result,
 )
+from fertile_finance.runtime.research.colab_reaper import ColabQuotaExceededError
 import test_colab_parallel_dispatcher_and_leases as fixtures
 
 
@@ -153,6 +155,144 @@ class ComputeTest(unittest.TestCase):
         self.assertEqual(f.colab_cli.new_calls, 0)
         self.assertIsNone(result.result_manifest)
         self.assertFalse(f.research_out.put_calls)
+        self.assertEqual(
+            f.policy_ledger.db.execute("SELECT count(*) FROM usage_charges").fetchone(),
+            (0,),
+        )
+
+    def test_program_cannot_override_execution_venue(self):
+        f = self.f
+        for venue in ("local_worker", "research_node"):
+            request = replace(self.request, execution_venue=venue)
+            disp = f._make_dispatcher(
+                program=replace(self.program, plan_digest=request.key),
+            )
+            with self.assertRaisesRegex(StudyV4Error, "hosted_colab"):
+                disp.dispatch_plan(
+                    request, catalog_envelopes=f._catalog(), now_ts=f.now_ts
+                )
+            self.assertFalse(disp.session_ledger.list_sessions())
+        self.assertEqual(f.colab_cli.new_calls, 0)
+        self.assertFalse(f.research_out.put_calls)
+        self.assertEqual(
+            f.policy_ledger.db.execute("SELECT count(*) FROM usage_charges").fetchone(),
+            (0,),
+        )
+
+    def test_queue_isolates_invalid_expired_and_non_hosted_plans(self):
+        f = self.f
+        disp = f._make_dispatcher(program=self.program)
+        expired = replace(
+            self.request, budget=replace(self.request.budget, expires_at=f.now_ts)
+        )
+        for i, raw in enumerate(
+            (
+                b"{",
+                b"x" * 65_537,
+                encode({"policy_grant": {}}),
+                expired.canonical_bytes(),
+                replace(self.request, execution_venue="local_worker").canonical_bytes(),
+                replace(
+                    self.request, execution_venue="research_node"
+                ).canonical_bytes(),
+                self.request.canonical_bytes(),
+            )
+        ):
+            f.research_in.put_bytes(f"plans/p{i}.json", raw)
+        (result,) = disp.poll_research_in_queue(
+            catalog_envelopes=f._catalog(), now_ts=f.now_ts
+        )
+        self.assertEqual(result.plan_digest, self.request.key)
+        self.assertEqual(result.status, "simulation_complete")
+        self.assertEqual(f.colab_cli.new_calls, 1)
+        with (
+            patch.object(disp, "dispatch_plan", side_effect=ValueError("bad result")),
+            self.assertRaisesRegex(ValueError, "bad result"),
+        ):
+            disp.poll_research_in_queue(catalog_envelopes=f._catalog(), now_ts=f.now_ts)
+
+    def test_redelivery_before_first_result_cannot_allocate_twice(self):
+        f = self.f
+        disp = f._make_dispatcher(program=self.program)
+        original = f.colab_cli.create_session
+
+        def run():
+            return disp.dispatch_plan(
+                self.request, catalog_envelopes=f._catalog(), now_ts=f.now_ts
+            )
+
+        def redeliver(*args, **kwargs):
+            with patch.object(f.colab_cli, "create_session", original):
+                self.assertEqual(run().status, "in_progress")
+            return original(*args, **kwargs)
+
+        with patch.object(f.colab_cli, "create_session", redeliver):
+            first = run()
+        self.assertEqual(first.status, "simulation_complete")
+        self.assertEqual(run().result_manifest, first.result_manifest)
+        self.assertEqual(len(disp.session_ledger.list_sessions()), 1)
+        self.assertEqual(f.colab_cli.new_calls, 1)
+        self.assertEqual(
+            f.policy_ledger.db.execute("SELECT state FROM usage_charges").fetchall(),
+            [("settled",)],
+        )
+
+    def test_lease_expiry_does_not_release_an_active_session(self):
+        f = self.f
+        disp = f._make_dispatcher(program=self.program)
+        ledger = disp.session_ledger
+
+        def reserve(name, now):
+            ledger.reserve_session(
+                session_name=name,
+                account_digest=disp.account_digest,
+                plan_digest=self.request.key,
+                shard_id="shard-00",
+                allocated_tier="CPU",
+                estimated_vram_mb=0,
+                reserved_cu="0",
+                lease_expires_at=now + 30,
+                pre_existing_endpoints=(),
+                now_ts=now,
+            )
+
+        first = "research-1111111111111111"
+        second = "research-2222222222222222"
+        reserve(first, f.now_ts)
+        with self.assertRaisesRegex(ColabQuotaExceededError, "active session"):
+            reserve(second, f.now_ts + 31)
+        self.assertEqual(len(ledger.list_sessions()), 1)
+        ledger.mark_terminal(
+            first,
+            lifecycle_state="reaped",
+            stop_reason="orphan_reaped_on_server",
+            now_ts=f.now_ts + 32,
+        )
+        reserve(second, f.now_ts + 33)
+        self.assertEqual(len(ledger.list_sessions()), 2)
+
+    def test_missing_remote_receipt_cannot_reopen_a_verified_shard(self):
+        f = self.f
+        disp = f._make_dispatcher(program=self.program)
+        result = disp.dispatch_plan(
+            self.request, catalog_envelopes=f._catalog(), now_ts=f.now_ts
+        )
+        self.assertEqual(result.status, "simulation_complete")
+        with (
+            patch.object(
+                disp.arbitrator, "list_committed_shard_receipts", return_value=()
+            ),
+            self.assertRaisesRegex(
+                ColabDispatcherError, "missing remote computation receipt"
+            ),
+        ):
+            disp.dispatch_plan(
+                self.request,
+                catalog_envelopes=f._catalog(),
+                now_ts=f.now_ts + disp.lease_ttl_seconds + 1,
+            )
+        self.assertEqual(f.colab_cli.new_calls, 1)
+        self.assertEqual(len(disp.session_ledger.list_sessions()), 1)
 
     def test_validation_never_publishes_scores_or_normal_checkpoints(self):
         f = self.f
