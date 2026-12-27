@@ -16,7 +16,7 @@ from ...core.study_v4 import (
 )
 from ...domain.matrix_factor_mining import MatrixPanelInput
 
-PIT_POLICY = "decision-close.v5"
+PIT_POLICY = "decision-close.v6"
 MINUTE_NS = 60 * 10**9
 SDK_PANEL_SOURCES = frozenset(
     {"matrix_factor_miner", "research_dl_trainer", "research_combo_optimizer"}
@@ -106,6 +106,20 @@ class DecisionGrid:
     cells: dict[tuple[str, int], Mapping[str, Any]]
 
 
+def _eligible_price_basis(row: Mapping[str, Any]) -> bool:
+    # Provider history may be rescaled for corporate actions that had not
+    # happened at the decision. It remains readable for source auditing.
+    basis = row.get("adjustment_basis")
+    if basis == "raw_unadjusted":
+        return True
+    revision = row.get("corporate_action_revision")
+    return (
+        basis in ("point_in_time_split", "point_in_time_total_return")
+        and bool(revision)
+        and revision not in ("unverified", "unknown")
+    )
+
+
 def decision_grid(
     rows: Sequence[Mapping[str, Any]],
     *,
@@ -128,6 +142,7 @@ def decision_grid(
     instruments: dict[str, str] = {}
     times: set[int] = set()
     zones: set[str] = set()
+    ineligible: set[tuple[str, int]] = set()
     for row in rows:
         # Shift the decision grid, never the source's availability or receipt.
         decision = row["exchange_ts_ns"] + delay_ns
@@ -137,6 +152,13 @@ def decision_grid(
         if decision > freeze_ns or available > decision:
             continue
         root, instrument = row["listing_root"], row["instrument_id"]
+        key = (root, decision)
+        # Only bar inputs have a frequency here. An ineligible visible
+        # revision invalidates that slot even if an earlier row was usable.
+        if frequency is not None and not _eligible_price_basis(row):
+            ineligible.add(key)
+            cells.pop(key, None)
+            continue
         # The SDK emits one series per listing. Never splice venues or share classes.
         if (
             roots.setdefault(root, instrument) != instrument
@@ -146,8 +168,7 @@ def decision_grid(
         times.add(decision)
         if frequency == "1m":
             zones.add(row["timezone"])
-        key = (root, decision)
-        if key in conflicts:
+        if key in conflicts or key in ineligible:
             continue
         if key in cells and cells[key] != row:
             del cells[key]
@@ -155,6 +176,10 @@ def decision_grid(
         else:
             cells[key] = row
 
+    if ineligible and not cells:
+        raise PitLookaheadError(
+            "No eligible prices: supplier adjustment requires independent PIT evidence"
+        )
     timestamps = sorted(times)
     if frequency == "1m" and timestamps:
         if len(zones) != 1:

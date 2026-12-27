@@ -16,6 +16,7 @@ from fertile_finance.data_layer.research_drive_snapshot import (
     LocalDirectoryTransport,
 )
 from fertile_finance.runtime.research.agent_sdk import ResearchAgentSDK
+from fertile_finance.runtime.research.decision_panel import decision_grid
 
 START = (
     int(datetime(2025, 1, 6, 9, 31, tzinfo=ZoneInfo("America/New_York")).timestamp())
@@ -116,6 +117,56 @@ def observed(sdk, panels, end=EARLY):
 
 
 class DecisionClockTests(unittest.TestCase):
+    def test_supplier_adjustment_does_not_enter_the_decision_grid(self):
+        def row(root, ts, basis, *, arrival=None):
+            return dict(
+                instrument_id=root + ".ARCA",
+                listing_root=root,
+                exchange_ts_ns=ts,
+                first_available_ts_ns=arrival or ts,
+                recorded_ts_ns=arrival or ts,
+                timezone="America/New_York",
+                adjustment_basis=basis,
+                corporate_action_revision="unverified",
+            )
+
+        def grid(rows):
+            return decision_grid(
+                rows, clock="recorded", freeze_ns=CUTOFF, frequency="1m"
+            )
+
+        valid = row("AAA", EVENT, "raw_unadjusted")
+        peer = row("BBB", EVENT, "raw_unadjusted")
+        bad = row("AAA", EVENT, "split_adjusted")
+        future = row("CCC", EARLY, "split_adjusted")
+        with self.assertRaisesRegex(PitLookaheadError, "adjustment"):
+            grid([bad])
+        self.assertEqual(grid([valid, future]), grid([valid]))
+        late = row("AAA", EVENT, "split_adjusted", arrival=RECEIPT)
+        self.assertEqual(grid([valid, late]), grid([valid]))
+        for source in ([valid, bad, peer], [bad, peer, valid]):
+            self.assertEqual(grid(source).cells, {("BBB", EVENT): peer})
+
+    def test_unverified_adjustment_is_auditable_but_cannot_seed_a_plan(self):
+        def edit(rows):
+            return [
+                replace(
+                    r,
+                    adjustment_basis="point_in_time_split",
+                    corporate_action_revision="unverified",
+                )
+                for r in rows
+            ]
+
+        with TemporaryDirectory() as tmp:
+            sdk, ref = seed(Path(tmp) / "ws", "99.20", edit_rows=edit)
+            for clock in ("public", "recorded"):
+                sample = sdk.sample(ref, as_of_ns=EARLY, clock=clock, limit=1)
+                row = sample["data"]["rows"][0]
+                self.assertEqual(row["corporate_action_revision"], "unverified")
+                with self.assertRaisesRegex(PitLookaheadError, "adjustment"):
+                    sdk.template("factor_mining", clock=clock)
+
     def test_delayed_input_is_immutable_across_prices_and_cache_hits(self):
         observations = []
         for price in ("99.20", "101.20"):

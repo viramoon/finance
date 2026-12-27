@@ -3525,6 +3525,8 @@ class ResearchAgentSDK:
                 "listing_root",
                 "exchange_ts_ns",
                 "timezone",
+                "adjustment_basis",
+                "corporate_action_revision",
                 "first_available_ts_ns",
                 "recorded_ts_ns",
             ),

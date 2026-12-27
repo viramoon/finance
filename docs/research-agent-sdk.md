@@ -310,4 +310,6 @@ git diff --check
 
 例如某标的 09:31 已有价格，其余标的 09:45 才开始交易，默认规则在 09:42 保持时序排名。因子须在预热后首次观察到有效变化才允许发布。时序模式要求至少有一个标的在不同时刻取过两个不同分数，截面模式要求同一次决策有两个不同分数。此前的格保持缺失，后续变化不会使它们补发。评价用的可配对样本与打分算子分开核对，单标的不计算截面 IC。定义摘要绑定实际算子方向、原始柱频率、时钟和等待时间，分钟因子写为 `1m`，日频为 `1d`。同一链上不混用不同频率的 SDK 面板。
 
-未带 `decision-close.v5` 的旧版 SDK 面板（含 v4）停止采样及复用。对旧队列用 `results` 查看 `pit_recompute_required`，先用 `lineage(direction="reverse")` 盘点下游，再从原始不可变引用用新研究 ID、请求 ID 和版本逐层重跑。保留旧回执和原始证据。复验运行 `PYTHONPATH=python python -B -m unittest discover -s tests -p test_sdk_decision_clock.py`。
+原始 `sample` 保留复权依据与公司行动版本供审计。模板与执行只让 `raw_unadjusted`，或有明确修订版本的 `point_in_time_split`、`point_in_time_total_return` 进入计算。IBKR 历史 TRADES 等供应商按后续拆股调整的 `split_adjusted` 不能直接生成当年决策。同格混入这种可见修订时整格停用，不回捞好价。没有可算价格时明确报错。后到的修订不追改早期决定。数据提供方须按决策时点另行重建并核实公司行动，不能改标签冒充已审定版本。
+
+未带 `decision-close.v6` 的旧版 SDK 面板（含 v5）停止采样及复用。对旧队列用 `results` 查看 `pit_recompute_required`，先用 `lineage(direction="reverse")` 盘点下游，再从原始不可变引用用新研究 ID、请求 ID 和版本逐层重跑。保留旧回执和原始证据。复验运行 `PYTHONPATH=python python -B -m unittest discover -s tests -p test_sdk_decision_clock.py`。
