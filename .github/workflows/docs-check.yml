@@ -37,10 +37,11 @@ jobs:
         run: python -m pip install --disable-pip-version-check PyYAML==6.0.3
       - name: 检查文档与 PR 描述
         env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_BODY: ${{ github.event.pull_request.body }}
           HEAD_REF: ${{ github.head_ref }}
         run: |
-          python - <<'PY'
+          python -B - <<'PY'
           import os
           import re
           import subprocess
@@ -49,6 +50,9 @@ jobs:
 
           import yaml
 
+          from scripts.check_docs_pr import check_pr
+
+          check_pr(os.environ["HEAD_REF"], os.environ["PR_BODY"], os.environ["BASE_SHA"])
           root = Path.cwd()
           required = [
               ".agents/skills/README.md",
@@ -56,6 +60,7 @@ jobs:
               ".github/ISSUE_TEMPLATE/feature.md",
               ".github/ISSUE_TEMPLATE/production-bug.md",
               ".github/pull_request_template.md",
+              ".github/tests/test_docs_pr.py",
               ".github/workflows/docs-check.yml",
               "AGENTS.md",
               "README.md",
@@ -75,6 +80,7 @@ jobs:
               "docs/nautilus.md",
               "nodes/README.md",
               "python/README.md",
+              "scripts/check_docs_pr.py",
               "service.yaml",
               "strategies/README.md"
           ]
@@ -112,16 +118,10 @@ jobs:
                           destination = (path.parent / relative).resolve()
                           assert destination.is_relative_to(root.resolve()), f"链接越界: {name}: {target}"
                           assert destination.exists(), f"链接不存在: {name}: {target}"
-              if os.environ.get("HEAD_REF") == "issue-1-init":
-                  allowed = set()
-                  assert path.suffix in {".md", ".yaml", ".yml"} or name in allowed, f"初始化范围外文件: {name}"
 
-          body = os.environ.get("PR_BODY", "")
-          assert re.search(r"\bCloses\s+#\d+\b", body, re.IGNORECASE), "PR 描述缺少 Closes #<号>"
-          assert "测试结果" in body, "PR 描述缺少测试结果"
           print(f"通过：{len(required)} 个必需文件，文档非空、相对链接、YAML、初始化范围与 PR 描述")
           PY
-      - name: 离线验证 CI 分类、汇总与源码构建工作流
+      - name: 离线验证文档门禁、CI 分类与汇总、Nautilus 源码构建的 apt 步骤
         run: python -B -m unittest discover -s .github/tests -v
       - id: complete
         run: echo "checked=success" >> "$GITHUB_OUTPUT"
