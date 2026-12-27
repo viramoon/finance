@@ -1,14 +1,19 @@
 name: Repository Data Guard
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_call:
+    outputs:
+      checked:
+        description: 必需作业的实际结果
+        value: ${{ jobs.data-guard.outputs.checked }}
 
 permissions:
   contents: read
 
 jobs:
   data-guard:
+    outputs:
+      checked: ${{ steps.complete.outputs.checked }}
     name: Repository Data Guard
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -24,3 +29,5 @@ jobs:
         run: python3 -B scripts/data_guard.py range "$BASE_SHA" HEAD
       - name: 离线验证钩子与 CI 拒绝行为
         run: python3 -B -m unittest discover -s tests -p test_data_guard.py -v
+      - id: complete
+        run: echo "checked=success" >> "$GITHUB_OUTPUT"

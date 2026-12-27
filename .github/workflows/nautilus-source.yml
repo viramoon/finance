@@ -2,13 +2,19 @@ name: Nautilus 源码构建
 on:
   push:
     branches: [ha-runthrough]
-  pull_request:
-    types: [opened, synchronize, reopened]
   workflow_dispatch:
+  workflow_call:
+    outputs:
+      checked:
+        description: 必需作业的实际结果
+        value: ${{ jobs.source.outputs.checked }}
+
 permissions:
   contents: read
 jobs:
   source:
+    outputs:
+      checked: ${{ steps.complete.outputs.checked }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -155,3 +161,5 @@ jobs:
             first-build.log
             second-build.log
             ${{ runner.temp }}/finance-build/logs
+      - id: complete
+        run: echo "checked=success" >> "$GITHUB_OUTPUT"

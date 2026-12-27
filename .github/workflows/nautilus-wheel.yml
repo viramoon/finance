@@ -1,8 +1,14 @@
 name: Nautilus 双模式 Wheel
 on:
   workflow_dispatch:
-  pull_request:
-    paths: &inputs
+  workflow_call:
+    outputs:
+      checked:
+        description: 必需作业的实际结果
+        value: ${{ jobs.compare.outputs.checked }}
+  push:
+    branches: [main]
+    paths:
       - .github/workflows/nautilus-wheel.yml
       - .gitmodules
       - vendor/nautilus_trader
@@ -19,9 +25,6 @@ on:
       - scripts/setup-llvm.sh
       - scripts/bootstrap-research.sh
       - tests/test_nautilus_governance.py
-  push:
-    branches: [main]
-    paths: *inputs
 
 permissions:
   contents: read
@@ -77,6 +80,8 @@ jobs:
           if-no-files-found: error
 
   compare:
+    outputs:
+      checked: ${{ steps.complete.outputs.checked }}
     needs: wheel
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -101,3 +106,5 @@ jobs:
           path: ${{ runner.temp }}/compare/accepted.json
           retention-days: 90
           if-no-files-found: error
+      - id: complete
+        run: echo "checked=success" >> "$GITHUB_OUTPUT"
