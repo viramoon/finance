@@ -138,7 +138,7 @@ PYTHONPATH=python:tests python -B -m unittest -v \
 
 ### 合成来源复核
 
-`sh scripts/export-study-review-sources.sh` 从当前提交导出被表格检测命中的固定合成参数和测试源码。将标准输出保存在仓库外的临时目录，按 [来源清单](../.data-guard/sources.json) 核对十份源码原始字节的 SHA-256，包括只读 API、Drive 双源核对与会话回收夹具，以及用有理数复核费用与均值的 `tests/test_event_returns.py`，再运行上述隔离测试。没有使用实收行情、账户或运行配置。
+`sh scripts/export-study-review-sources.sh` 从当前提交导出被表格检测命中的固定合成参数和测试源码。将标准输出保存在仓库外的临时目录，按 [来源清单](../.data-guard/sources.json) 核对对应源码原始字节的 SHA-256，包括只读 API、Drive 双源核对与会话回收夹具，以及用有理数复核费用与均值的 `tests/test_event_returns.py`，再运行上述隔离测试。没有使用实收行情、账户或运行配置。
 
 ## 角色限定与独立回写
 

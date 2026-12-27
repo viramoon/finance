@@ -46,6 +46,7 @@ from .factor_corr_matrix import (
     encode_correlation_tile_payload,
     validate_incremental_factor_append,
 )
+from .matrix_operators import Operators, MaskPreparation, combine
 from .research_stats import rank_correlation
 
 
@@ -744,65 +745,82 @@ def _compute_tile_gemm(
     missing_pair_rule: str,
     min_valid_pairs: int,
     bar_slices: tuple[tuple[int, int], ...],
+    operators: Operators | None = None,
+    reuse: MaskPreparation | None = None,
 ) -> tuple[list[list[Decimal | None]], list[list[int]], int]:
     """Compute a (B_r x B_c) correlation tile via vectorized numpy / torch (CPU or CUDA) GEMM."""
     rows = len(row_vecs)
     cols = len(col_vecs)
     s_len = len(row_vecs[0]) if rows else 0
 
+    log = operators if operators is not None else Operators()
     # When cross_section_intersection has multi-asset per-bar>=2 pair filtering, delegate per-bar filtered masks.
     if (
         missing_pair_rule == "cross_section_intersection"
         and bar_slices
         and any(s1 - s0 > 1 for s0, s1 in bar_slices)
     ):
-        vals, cnts = _compute_tile_stdlib_float64(
-            row_vecs,
-            col_vecs,
-            is_diagonal_block=is_diagonal_block,
-            method=method,
-            missing_pair_rule=missing_pair_rule,
-            min_valid_pairs=min_valid_pairs,
-            bar_slices=bar_slices,
-        )
+        log.fallbacks.add("cross_section_intersection")
+        log.record("stdlib_float64", method)
+        with log.stage("corr_intersection"):
+            vals, cnts = _compute_tile_stdlib_float64(
+                row_vecs,
+                col_vecs,
+                is_diagonal_block=is_diagonal_block,
+                method=method,
+                missing_pair_rule=missing_pair_rule,
+                min_valid_pairs=min_valid_pairs,
+                bar_slices=bar_slices,
+            )
         return (vals, cnts, (rows + cols) * s_len * 8)
 
-    x0_l, mx_l, vx_cnt = _prepare_masked_matrix(row_vecs)
-    y0_l, my_l, vy_cnt = (
-        (x0_l, mx_l, vx_cnt) if is_diagonal_block else _prepare_masked_matrix(col_vecs)
-    )
+    with log.stage("decimal_and_masks"):
+        x0_l, mx_l, vx_cnt = (
+            _prepare_masked_matrix(row_vecs)
+            if reuse is None
+            else reuse.get(row_vecs, _prepare_masked_matrix, log)
+        )
+        y0_l, my_l, vy_cnt = (
+            (x0_l, mx_l, vx_cnt)
+            if is_diagonal_block
+            else _prepare_masked_matrix(col_vecs)
+        )
+    log.record("host", "prepare_masks")
 
     device_bytes = 0
     if actual_backend == "numpy":
         np_mod = _try_import_optional("numpy")
         if np_mod is None:
             raise MatrixCorrelationKernelError("numpy backend unavailable")
-        x0 = np_mod.asarray(x0_l, dtype=np_mod.float64)
-        mx = np_mod.asarray(mx_l, dtype=np_mod.float64)
-        y0 = x0 if is_diagonal_block else np_mod.asarray(y0_l, dtype=np_mod.float64)
-        my = mx if is_diagonal_block else np_mod.asarray(my_l, dtype=np_mod.float64)
+        with log.stage("array_prepare"):
+            x0 = np_mod.asarray(x0_l, dtype=np_mod.float64)
+            mx = np_mod.asarray(mx_l, dtype=np_mod.float64)
+            y0 = x0 if is_diagonal_block else np_mod.asarray(y0_l, dtype=np_mod.float64)
+            my = mx if is_diagonal_block else np_mod.asarray(my_l, dtype=np_mod.float64)
 
-        n_mat = mx @ my.T
+        with log.stage("pair_counts"):
+            n_mat = mx @ my.T
         pair_counts_2d: list[list[int]] = [
             [int(round(v)) for v in row] for row in n_mat.tolist()
         ]
         device_bytes = int(x0.nbytes + mx.nbytes + y0.nbytes + my.nbytes + n_mat.nbytes)
 
         if method == "pearson":
-            sx = x0 @ my.T
-            sy = mx @ y0.T
-            sxx = (x0 * x0) @ my.T
-            syy = mx @ (y0 * y0).T
-            sxy = x0 @ y0.T
-            safe_n = np_mod.where(n_mat > 0.0, n_mat, 1.0)
-            cov = sxy - (sx * sy) / safe_n
-            var_x = sxx - (sx * sx) / safe_n
-            var_y = syy - (sy * sy) / safe_n
-            valid = (n_mat >= min_valid_pairs) & (var_x > 1e-30) & (var_y > 1e-30)
-            denom = np_mod.sqrt(np_mod.where(valid, var_x * var_y, 1.0))
-            corr_2d = np_mod.where(
-                valid, np_mod.clip(cov / denom, -1.0, 1.0), np_mod.nan
-            )
+            with log.stage("pearson_gemm"):
+                sx = x0 @ my.T
+                sy = mx @ y0.T
+                sxx = (x0 * x0) @ my.T
+                syy = mx @ (y0 * y0).T
+                sxy = x0 @ y0.T
+                safe_n = np_mod.where(n_mat > 0.0, n_mat, 1.0)
+                cov = sxy - (sx * sy) / safe_n
+                var_x = sxx - (sx * sx) / safe_n
+                var_y = syy - (sy * sy) / safe_n
+                valid = (n_mat >= min_valid_pairs) & (var_x > 1e-30) & (var_y > 1e-30)
+                denom = np_mod.sqrt(np_mod.where(valid, var_x * var_y, 1.0))
+                corr_2d = np_mod.where(
+                    valid, np_mod.clip(cov / denom, -1.0, 1.0), np_mod.nan
+                )
             raw_corr_list: list[list[float]] = corr_2d.tolist()
         else:  # spearman
             rx_l, ok_x = _prepare_normalized_rank_rows(row_vecs)
@@ -831,6 +849,8 @@ def _compute_tile_gemm(
                                 raw_corr_list[c][r] = val
                     else:
                         # Pairwise missingness differs: rank on the exact joint valid mask
+                        log.record("stdlib_float64", "pairwise_rank")
+                        log.fallbacks.add("different_spearman_masks")
                         xs_d, ys_d = _extract_pair_observations(
                             row_vecs[r],
                             col_vecs[c],
@@ -852,41 +872,52 @@ def _compute_tile_gemm(
         device = torch_mod.device("cuda" if actual_backend == "torch_cuda" else "cpu")
         if actual_backend == "torch_cuda":
             torch_mod.cuda.reset_peak_memory_stats(device)
-        x0_t = torch_mod.tensor(x0_l, dtype=torch_mod.float64, device=device)
-        mx_t = torch_mod.tensor(mx_l, dtype=torch_mod.float64, device=device)
-        y0_t = (
-            x0_t
-            if is_diagonal_block
-            else torch_mod.tensor(y0_l, dtype=torch_mod.float64, device=device)
-        )
-        my_t = (
-            mx_t
-            if is_diagonal_block
-            else torch_mod.tensor(my_l, dtype=torch_mod.float64, device=device)
-        )
-        n_t = torch_mod.matmul(mx_t, my_t.T)
-        pair_counts_2d = [
-            [int(round(v)) for v in row] for row in n_t.detach().cpu().tolist()
-        ]
+        cuda = torch_mod.cuda if actual_backend == "torch_cuda" else None
+        with log.stage("tensor_prepare"):
+            hosts = [
+                torch_mod.tensor(v, dtype=torch_mod.float64, device="cpu")
+                for v in (
+                    (x0_l, mx_l) if is_diagonal_block else (x0_l, mx_l, y0_l, my_l)
+                )
+            ]
+        if cuda is not None:
+            with log.stage("host_to_device", cuda=cuda):
+                hosts = [a.to(device) for a in hosts]
+        x0_t, mx_t = hosts[:2]
+        y0_t, my_t = hosts[:2] if is_diagonal_block else hosts[2:]
+        with log.stage("pair_counts", cuda=cuda):
+            n_t = torch_mod.matmul(mx_t, my_t.T)
+        if n_t.device.type != device.type:
+            raise MatrixCorrelationKernelError("unexpected GEMM device")
+        with log.stage(
+            "device_to_host" if cuda is not None else "count_result", cuda=cuda
+        ):
+            n_host = n_t.detach().cpu()
+        pair_counts_2d = [[int(round(v)) for v in row] for row in n_host.tolist()]
         if method == "pearson":
-            sx_t = torch_mod.matmul(x0_t, my_t.T)
-            sy_t = torch_mod.matmul(mx_t, y0_t.T)
-            sxx_t = torch_mod.matmul(x0_t * x0_t, my_t.T)
-            syy_t = torch_mod.matmul(mx_t, (y0_t * y0_t).T)
-            sxy_t = torch_mod.matmul(x0_t, y0_t.T)
-            safe_n_t = torch_mod.where(n_t > 0.0, n_t, torch_mod.ones_like(n_t))
-            cov_t = sxy_t - (sx_t * sy_t) / safe_n_t
-            vx_t = sxx_t - (sx_t * sx_t) / safe_n_t
-            vy_t = syy_t - (sy_t * sy_t) / safe_n_t
-            valid_t = (n_t >= min_valid_pairs) & (vx_t > 1e-30) & (vy_t > 1e-30)
-            den_t = torch_mod.sqrt(
-                torch_mod.where(valid_t, vx_t * vy_t, torch_mod.ones_like(n_t))
-            )
-            nan_t = torch_mod.full_like(n_t, float("nan"))
-            corr_t = torch_mod.where(
-                valid_t, torch_mod.clamp(cov_t / den_t, -1.0, 1.0), nan_t
-            )
-            raw_corr_list = corr_t.detach().cpu().tolist()
+            with log.stage("pearson_gemm", cuda=cuda):
+                sx_t = torch_mod.matmul(x0_t, my_t.T)
+                sy_t = torch_mod.matmul(mx_t, y0_t.T)
+                sxx_t = torch_mod.matmul(x0_t * x0_t, my_t.T)
+                syy_t = torch_mod.matmul(mx_t, (y0_t * y0_t).T)
+                sxy_t = torch_mod.matmul(x0_t, y0_t.T)
+                safe_n_t = torch_mod.where(n_t > 0.0, n_t, torch_mod.ones_like(n_t))
+                cov_t = sxy_t - (sx_t * sy_t) / safe_n_t
+                vx_t = sxx_t - (sx_t * sx_t) / safe_n_t
+                vy_t = syy_t - (sy_t * sy_t) / safe_n_t
+                valid_t = (n_t >= min_valid_pairs) & (vx_t > 1e-30) & (vy_t > 1e-30)
+                den_t = torch_mod.sqrt(
+                    torch_mod.where(valid_t, vx_t * vy_t, torch_mod.ones_like(n_t))
+                )
+                nan_t = torch_mod.full_like(n_t, float("nan"))
+                corr_t = torch_mod.where(
+                    valid_t, torch_mod.clamp(cov_t / den_t, -1.0, 1.0), nan_t
+                )
+            with log.stage(
+                "device_to_host" if cuda is not None else "corr_result", cuda=cuda
+            ):
+                host_corr = corr_t.detach().cpu()
+            raw_corr_list = host_corr.tolist()
         else:
             rx_l, ok_x = _prepare_normalized_rank_rows(row_vecs)
             ry_l, ok_y = (
@@ -922,6 +953,8 @@ def _compute_tile_gemm(
                             if is_diagonal_block:
                                 raw_corr_list[c][r] = val
                     else:
+                        log.record("stdlib_float64", "pairwise_rank")
+                        log.fallbacks.add("different_spearman_masks")
                         xs_d, ys_d = _extract_pair_observations(
                             row_vecs[r],
                             col_vecs[c],
@@ -947,22 +980,26 @@ def _compute_tile_gemm(
             f"Unsupported GEMM backend {actual_backend!r}"
         )
 
-    vals_out: list[list[Decimal | None]] = [[None] * cols for _ in range(rows)]
-    for r in range(rows):
-        c_start = r if is_diagonal_block else 0
-        for c in range(c_start, cols):
-            cnt = pair_counts_2d[r][c]
-            if is_diagonal_block and r != c:
-                pair_counts_2d[c][r] = cnt
-            if cnt < min_valid_pairs:
-                vals_out[r][c] = None
-            elif is_diagonal_block and r == c:
-                vals_out[r][c] = _ONE
-            else:
-                dec = _float_corr_to_decimal(raw_corr_list[r][c])
-                vals_out[r][c] = dec
-                if is_diagonal_block:
-                    vals_out[c][r] = dec
+    log.record(actual_backend, method + "_gemm")
+    if method == "spearman":
+        log.record("host", "rank_prepare")
+    with log.stage("corr_accept"):
+        vals_out: list[list[Decimal | None]] = [[None] * cols for _ in range(rows)]
+        for r in range(rows):
+            c_start = r if is_diagonal_block else 0
+            for c in range(c_start, cols):
+                cnt = pair_counts_2d[r][c]
+                if is_diagonal_block and r != c:
+                    pair_counts_2d[c][r] = cnt
+                if cnt < min_valid_pairs:
+                    vals_out[r][c] = None
+                elif is_diagonal_block and r == c:
+                    vals_out[r][c] = _ONE
+                else:
+                    dec = _float_corr_to_decimal(raw_corr_list[r][c])
+                    vals_out[r][c] = dec
+                    if is_diagonal_block:
+                        vals_out[c][r] = dec
     return (vals_out, pair_counts_2d, device_bytes)
 
 
@@ -1060,6 +1097,8 @@ class CorrelationBackendReceipt:
     max_abs_diff: Decimal
     max_allowed_abs_diff: Decimal
     spotcheck_passed: bool
+    operator_routes: tuple[tuple[str, str], ...] = ()
+    fallback_reasons: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1075,6 +1114,8 @@ class CorrelationBackendReceipt:
                 _quantize_nonneg(self.max_allowed_abs_diff)
             ),
             "spotcheck_passed": self.spotcheck_passed,
+            "operator_routes": [list(route) for route in self.operator_routes],
+            "fallback_reasons": list(self.fallback_reasons),
         }
 
 
@@ -1286,6 +1327,7 @@ def _execute_aligned_correlation_shard(
     max_diff = _ZERO
     total_spot_cells = 0
     max_device_bytes = 0
+    operators = Operators()
 
     try:
         for r_blk, c_blk in shard_plan.tile_coords:
@@ -1298,6 +1340,7 @@ def _execute_aligned_correlation_shard(
             is_diag = r_blk == c_blk
 
             if actual_backend == "decimal_exact":
+                operators.record(actual_backend, config.method)
                 rows_n, cols_n = len(row_vecs), len(col_vecs)
                 vals: list[list[Decimal | None]] = [
                     [None] * cols_n for _ in range(rows_n)
@@ -1324,6 +1367,7 @@ def _execute_aligned_correlation_shard(
                     1 for r in range(rows_n) for c in range(r if is_diag else 0, cols_n)
                 )
             elif actual_backend == "stdlib_float64":
+                operators.record(actual_backend, config.method)
                 vals, cnts = _compute_tile_stdlib_float64(
                     row_vecs,
                     col_vecs,
@@ -1354,6 +1398,7 @@ def _execute_aligned_correlation_shard(
                     row_vecs,
                     col_vecs,
                     actual_backend=actual_backend,
+                    operators=operators,
                     is_diagonal_block=is_diag,
                     method=config.method,
                     missing_pair_rule=config.missing_pair_rule,
@@ -1414,7 +1459,7 @@ def _execute_aligned_correlation_shard(
         runtime_ms = Decimal(elapsed_ns) / Decimal("1000000")
     receipt = CorrelationBackendReceipt(
         requested_backend=config.requested_backend,
-        actual_backend=actual_backend,
+        actual_backend=operators.backend(actual_backend),
         peak_memory_bytes=max(int(py_peak), max_device_bytes),
         runtime_ns=elapsed_ns,
         runtime_ms=_quantize_nonneg(runtime_ms),
@@ -1423,6 +1468,7 @@ def _execute_aligned_correlation_shard(
         max_abs_diff=max_diff,
         max_allowed_abs_diff=tol_dec,
         spotcheck_passed=(max_diff <= tol_dec),
+        **operators.fields(),
     )
     return CorrelationShardResult(
         shard_index=shard_plan.shard_index,
@@ -1658,6 +1704,7 @@ def _verify_and_merge_tiles(
         max_abs_diff=max_diff,
         max_allowed_abs_diff=tol_dec,
         spotcheck_passed=all(r.spotcheck_passed for r in receipts),
+        **combine(receipts),
     )
     return ComputedCorrelationMatrixBundle(
         matrix=matrix,

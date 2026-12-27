@@ -2,6 +2,8 @@
 
 从 [模块地图](agent-map.md)、[数学工具索引](math-index.md) 或 [研究对象与数据契约](research-data-contracts.md) 进入。数据脱敏与合成样本规则遵循 [数据入仓防护](data-guard.md)。本文档说明两个确定性矩阵化研究任务领域内核的数学口径、分片与抽检机制、失败隔离边界以及输出契约。
 
+查看[算子归属与离线规模测试](matrix-operator-benchmark.md)，核对主机回退、真实设备计时及单块与全流程成本。
+
 ## 模块与分层边界
 
 两个内核均严格位于 `domain` 层（`rank 2`），遵守 [`scripts/check_python_layers.py`](../scripts/check_python_layers.py) 的单向依赖约束（仅导入 `core/` 与同层 `domain/`，不导入 `runtime/`）：
