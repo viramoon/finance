@@ -136,6 +136,7 @@ impl<T: Transport> ConnectionManager<T> {
         let pacing = Pacer::acquire(root).await?;
         pacing.wait().await?;
         let (paper, _) = self.open(self.config.probe_client_id).await?;
+        let started = std::time::Instant::now();
         let raw_bars = async {
             pacing.begin()?;
             tokio::select! {
@@ -147,6 +148,15 @@ impl<T: Transport> ConnectionManager<T> {
             }
         }
         .await;
+        crate::observations::emit(
+            crate::observations::Source::IbkrHistory,
+            raw_bars.as_ref().err().map_or(
+                crate::observations::Outcome::Success,
+                crate::observations::Outcome::from,
+            ),
+            Some(started),
+            Default::default(),
+        );
         let closed = crate::close_read_only(paper.as_ref()).await;
         let pacing_recorded = pacing.finish();
         closed?;

@@ -236,6 +236,8 @@ def _classify_history_series_to_source(series: str, key: str) -> str | None:
 
 def _read_verified_archive_watermarks(
     history_cache_root: Path | None,
+    *,
+    receipts_only: bool = False,
 ) -> dict[str, int]:
     """Read dual-replica verified Receipt timestamps from history-v1/cache.sqlite3 without touching catalog_key."""
     watermarks: dict[str, int] = {}
@@ -275,6 +277,9 @@ def _read_verified_archive_watermarks(
                             ts_ns = int(parsed["available"])
                     except (UnicodeDecodeError, ValueError):
                         ts_ns = None
+                if receipts_only and ts_ns is None:
+                    # A cache access or an inferred close is not an observed receipt.
+                    continue
                 if ts_ns is None and isinstance(row["touched"], int):
                     ts_ns = int(row["touched"])
                 if ts_ns is None:

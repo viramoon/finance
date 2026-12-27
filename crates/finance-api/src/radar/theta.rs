@@ -12,6 +12,7 @@ use finance_collector::radar::{
     flow::{Batch, FlowRules, FrameState, Tape},
     positive_price, valid_root,
 };
+use finance_ib::observations::{Facts, Outcome, Source, emit};
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::{Request, body::Bytes};
@@ -28,12 +29,15 @@ use tokio_tungstenite::{
 };
 
 pub(super) async fn csv(port: u16, uri: &str, max: usize) -> Result<Bytes> {
-    timeout(Duration::from_secs(45), async {
+    let started = std::time::Instant::now();
+    let mut status = None;
+    let result = timeout(Duration::from_secs(45), async {
         let client = Client::builder(TokioExecutor::new()).build_http::<Empty<Bytes>>();
         let request = Request::get(format!("http://127.0.0.1:{port}{uri}"))
             .header("Connection", "close")
             .body(Empty::<Bytes>::new())?;
         let response = client.request(request).await?;
+        status = Some(response.status().as_u16());
         if response.status().as_u16() == 472 && uri.starts_with("/v3/option/history/open_interest?")
         {
             return Ok(Bytes::new());
@@ -47,7 +51,32 @@ pub(super) async fn csv(port: u16, uri: &str, max: usize) -> Result<Bytes> {
 
         Ok(body)
     })
-    .await?
+    .await;
+    let outcome = match (&result, status) {
+        (Err(_), _) => Outcome::Timeout,
+        (_, Some(401 | 402 | 403 | 471)) => Outcome::Permission,
+        (_, Some(404 | 472)) => Outcome::NotFound,
+        (_, Some(429)) => Outcome::RateLimit,
+        (_, Some(500..)) => Outcome::Service,
+        (_, Some(400..)) => Outcome::Rejected,
+        (Ok(Ok(_)), _) => Outcome::Success,
+        (_, None) => Outcome::Network,
+        _ => Outcome::Format,
+    };
+    emit(
+        Source::Thetadata,
+        outcome,
+        Some(started),
+        Facts {
+            download_bytes: result
+                .as_ref()
+                .ok()
+                .and_then(|r| r.as_ref().ok())
+                .map(Bytes::len),
+            ..Default::default()
+        },
+    );
+    result?
 }
 pub(super) fn date(v: &str) -> Option<NaiveDate> {
     v.parse()
@@ -176,16 +205,32 @@ async fn listen(
         let ws_config = WebSocketConfig::default()
             .max_message_size(Some(65_536))
             .max_frame_size(Some(65_536));
+        let started = std::time::Instant::now();
+        let facts = Facts {
+            retry: Some(attempts > 1),
+            ..Default::default()
+        };
         let connection = tokio::select! {
             _=stop.changed()=>return,
             v=timeout(Duration::from_secs(8),connect_async_with_config(&url,Some(ws_config),true))=>v,
         };
         let Ok(Ok((mut socket, _))) = connection else {
+            emit(
+                Source::Thetadata,
+                if connection.is_err() {
+                    Outcome::Timeout
+                } else {
+                    Outcome::Network
+                },
+                Some(started),
+                facts,
+            );
             let _ = tx.send(Event::Theta(FeedState::Offline)).await;
             continue;
         };
         id = id.wrapping_add(2);
         if socket.send(request(id, true)).await.is_err() {
+            emit(Source::Thetadata, Outcome::Network, Some(started), facts);
             continue;
         }
         let mut now = Clock::at(Utc::now(), &cfg);
@@ -242,6 +287,7 @@ async fn listen(
                         FrameState::Disconnected=>break,
                         FrameState::Refused=>{status=FeedState::Refused;attempts=6;break}
                         FrameState::Subscribed(n) if n==id && !subscribed=>{
+                            emit(Source::Thetadata,Outcome::Success,Some(started),Facts{retry: facts.retry,..Default::default()});
                             subscribed=true;
                             attempts=0;
                             if let Some(r)=&mut recording && !r.send(day,Edge::Connected).await{return}
@@ -254,6 +300,25 @@ async fn listen(
                     last=Instant::now();
                     if batch.alerts.len()>=1000&&!flush(&tx,day,&mut batch).await{return}
                 }
+            }
+        }
+        if !stopping {
+            if subscribed {
+                emit(
+                    Source::Thetadata,
+                    Outcome::Disconnect,
+                    None,
+                    Default::default(),
+                );
+            } else {
+                let outcome = if status == FeedState::Refused {
+                    Outcome::Rejected
+                } else if last.elapsed() > Duration::from_secs(10) {
+                    Outcome::Timeout
+                } else {
+                    Outcome::Network
+                };
+                emit(Source::Thetadata, outcome, Some(started), facts);
             }
         }
         if subscribed {
