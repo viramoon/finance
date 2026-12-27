@@ -74,6 +74,7 @@ from ...data_layer.research_drive_snapshot import (
     ensure_sanitized_publisher_config,
 )
 from .execution_trace import SessionTrace
+from .storage import Local
 from .shard_compute import ColumnProgram, Computation, SCALE, bind, remote
 from .colab_bootstrap import (
     ColabBootstrapReceipt,
@@ -834,8 +835,14 @@ class ShardLeaseArbitrator:
             if self.scope and (
                 rec.vram_receipt.get("simulated")
                 is not self.scope.startswith("simulation/")
-                or (rec.purpose == "validation")
-                != self.scope.endswith("validation/v1/")
+                or rec.purpose
+                != (
+                    "validation"
+                    if self.scope.endswith("validation/v1/")
+                    else "column_sum"
+                )
+                or rel != self.scope + rec.storage_relpath()
+                or raw != rec.to_bytes()
                 or (
                     rec.computation
                     and not self.scope.endswith(
@@ -1163,6 +1170,8 @@ def deduplicate_and_merge_shard_receipts(
     ordered_winners = [canonical_winners[s.shard_id] for s in shards]
     if len({r.purpose for r in ordered_winners}) != 1:
         raise ShardDivergenceConflictError("mixed computation purposes")
+    if len({r.vram_receipt.get("simulated") for r in ordered_winners}) != 1:
+        raise ShardDivergenceConflictError("mixed simulation and observed evidence")
     values = [r.computation for r in ordered_winners if r.computation is not None]
     if len({r.program for r in values}) > 1:
         raise ShardDivergenceConflictError("mixed programs")
@@ -1527,6 +1536,49 @@ class ParallelColabDispatcher:
             ).fetchone()
             return bool(row and row[0] == 1)
 
+    def _check_computation(
+        self, receipt: ShardExecutionReceipt, *, record: bool = False
+    ) -> None:
+        """Only this controller can attest to a verified download and normal teardown."""
+        calc = receipt.computation
+        session = self.session_ledger.get_session(receipt.session_name)
+        if (
+            not calc
+            or not self.program
+            or calc.program != self.program.key
+            or receipt.claimant_kind != "colab_dispatcher"
+            or receipt.vram_receipt.get("simulated") is not self.simulation
+            or session is None
+            or session.plan_digest != receipt.plan_digest
+            or session.account_digest != self.account_digest
+            or session.shard_id != receipt.shard_id
+            or session.allocated_tier != receipt.vram_receipt["allocated_tier"]
+            or session.lifecycle_state != "stopped"
+            or session.stop_reason != "normal_completion"
+            or session.stopped_at is None
+        ):
+            raise ColabDispatcherError("missing matching released computation session")
+        proof = encode(
+            dict(
+                schema="verified-column.v1",
+                account=self.account_digest,
+                attempt=calc.attempt,
+                receipt=receipt.receipt_digest,
+                program=calc.program,
+                inputs=calc.input_sha256,
+                output=calc.output_sha256,
+                engine=calc.engine,
+                simulated=self.simulation,
+            )
+        )
+        local = Local(self.session_ledger.db_path.parent, create=False)
+        name = f"verified-{calc.attempt}.json"
+        if record:
+            # Unlike best-effort performance telemetry, absence blocks reuse.
+            local.put(name, proof)
+        elif local.get(name, 4096) != proof:
+            raise ColabDispatcherError("missing or mismatched local computation proof")
+
     def _execute_single_shard(
         self,
         request: StudyRequestV4,
@@ -1610,6 +1662,7 @@ class ParallelColabDispatcher:
             stop_reason = "normal_completion"
             settled_cu: str | None = None
             teardown_done = False
+            accepted: ShardExecutionReceipt | None = None
 
             def _destroy_immediately_on_init_fail() -> None:
                 nonlocal teardown_done, terminal_state, stop_reason
@@ -1873,6 +1926,7 @@ class ParallelColabDispatcher:
                 trace.begin("return")
                 self.arbitrator.commit_shard_receipt(receipt)
                 trace.output = receipt.output_digest
+                accepted = receipt
                 return receipt
 
             except ColabTierStockoutError as exc:
@@ -1929,6 +1983,8 @@ class ParallelColabDispatcher:
                     shard.shard_id,
                     session_name,
                 )
+                if accepted and accepted.computation:
+                    self._check_computation(accepted, record=True)
 
         raise GpuAllocationError(
             f"Exhausted {max_attempts} Colab retry attempts for {shard.shard_id}: {last_err}"
@@ -2139,6 +2195,11 @@ class ParallelColabDispatcher:
 
         # 6. Idempotent Deduplication & Deterministic Merge across all arrived shard receipts.
         all_receipts = self.arbitrator.list_committed_shard_receipts(request.key)
+        if self.program:
+            expected = {(s.experiment_id, s.shard_id) for s in shards}
+            for rec in all_receipts:
+                if (rec.experiment_id, rec.shard_id) in expected:
+                    self._check_computation(rec)
         winners, dedup_count, final_manifest = deduplicate_and_merge_shard_receipts(
             request, shards, all_receipts
         )

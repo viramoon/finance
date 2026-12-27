@@ -265,4 +265,5 @@ PYTHONPATH=python python3 -B -S -m unittest discover -s tests -p "test_colab_par
 
 - 本机调用 `shard_compute.bind` 和 `local`，读已核验的受限切片并标记 `local_cpu`。托管路径保留各输入的 dev 授权与校验，只上传选定的定点列到一次性会话。由 CLI 运行冻结程序并下载新文件，不能仅凭退出码或脚本元数据接受。CPU 和执行了 CUDA 整数归约的分片分别报告 `remote_cpu` 与 `remote_gpu`，后者需同步并给出显存测量。分配的机器型号不能证明算子执行位置。
 - 结果必须与完整输入和尝试摘要、运行状态、计数、精确 CPU 参考值一致。错误或空结果、旧尝试、重复冲突、无依据的设备标签都拒绝。重复相同结果只记一次。开机、自举、执行和回收失败仍由 [#267 的执行回执](execution-receipts.md)按尝试记录。计费估值和实际账单分开。
+- 每次复用还核对本机私有会话账本的账户、计划、分片、设备和正常释放终态。下载核验、回执写入和会话释放全部成功后，控制器才在账本同目录持久化 `verified-<attempt>.json`，绑定完整回执摘要和实算输入输出。写入中断、孤立的远端回执、换机无本地证据或回执变动均停止归并，先核对用量和受信备份，不能从研究盘重签或直接重开付费会话。
 - 本地自检运行 `PYTHONPATH=python python -B -S -m unittest discover -s tests -p test_shard_computation.py`。隔离子进程取 101 和 203，另以 32 个合成值核对发布、读取、下载、归并与回收。没有真实 Colab 或 GPU 实测。

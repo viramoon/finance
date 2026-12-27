@@ -463,7 +463,7 @@ def session_records(local, db, kind, since, until):
     db.row_factory = sqlite3.Row
     db.executescript("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN;")
     sql = """
-        SELECT plan_digest, shard_id, session_name, allocated_tier, lifecycle_state,
+        SELECT plan_digest, shard_id, session_name, account_digest, allocated_tier, lifecycle_state,
                stop_reason, actual_cu, created_at, updated_at, stopped_at,
                row_number() OVER w AS ordinal, lag(session_name) OVER w AS previous
         FROM colab_sessions
@@ -559,13 +559,29 @@ def session_records(local, db, kind, since, until):
             row["program_sha256"] = (
                 check_digest(m["program"]) if m.get("program") else None
             )
+            proof = (
+                local.get(f"verified-{attempt}.json", 4096)
+                if purpose == "column_sum"
+                else None
+            )
+            verified = decode(proof) if proof else None
             row["computation_verified"] = bool(
-                purpose == "column_sum"
-                and not row["simulated"]
+                verified
+                and row["simulated"] is False
                 and engine
+                and row["input_sha256"]
                 and row["output_sha256"]
                 and row["program_sha256"]
                 and status == "succeeded"
+                and verified["schema"] == "verified-column.v1"
+                and verified["account"] == item["account_digest"]
+                and verified["attempt"] == attempt
+                and verified["simulated"] is False
+                and verified["engine"] == engine
+                and verified["program"] == row["program_sha256"]
+                and verified["inputs"] == row["input_sha256"]
+                and verified["output"] == row["output_sha256"]
+                and check_digest(verified["receipt"])
             )
             if row["computation_verified"] and engine == "remote_gpu":
                 row["gpu_type"] = item["allocated_tier"]
@@ -611,15 +627,12 @@ def shard_record(path: Path, kind):
         compute_type=rec.purpose,
         engine=rec.computation.engine if rec.computation else None,
         simulated=vram.get("simulated", False),
-        computation_verified=bool(rec.computation and not vram.get("simulated", False)),
+        # A detached shard lacks the trusted controller and release journal.
+        computation_verified=False,
         program_sha256=rec.computation.program if rec.computation else None,
         input_sha256=rec.computation.input_sha256 if rec.computation else None,
         output_sha256=check_digest(rec.output_digest.removeprefix("sha256:")),
-        gpu_type=tier
-        if rec.computation
-        and rec.computation.engine == "remote_gpu"
-        and not vram.get("simulated")
-        else None,
+        requested_tier=tier,
         finished_at=utc(end),
         downloaded_bytes=number(rec.bytes_pulled),
         resumed_from_step=number(rec.resumed_from_step),

@@ -224,6 +224,78 @@ class ComputeTest(unittest.TestCase):
             replace(receipt, session_name="different")
         self.assertEqual(len(f.colab_cli.stop_calls), 1)
 
+    def test_retry_requires_local_proof_and_rejects_rewritten_remote_receipt(self):
+        f = self.f
+        disp = f._make_dispatcher(program=self.program)
+        now = f.now_ts
+
+        def run():
+            return disp.dispatch_plan(
+                self.request, catalog_envelopes=f._catalog(), now_ts=now
+            )
+
+        result = run()
+        (rec,) = result.shard_receipts.values()
+        self.assertEqual(run().result_manifest, result.result_manifest)
+        self.assertEqual(f.colab_cli.new_calls, 1)
+        path = disp.scope + rec.storage_relpath()
+        changed = replace(rec, bytes_pulled=rec.bytes_pulled + 1)
+        f.research_out.put_bytes(path, changed.to_bytes(), immutable=False)
+        with self.assertRaisesRegex(ColabDispatcherError, "local computation proof"):
+            run()
+        f.research_out.put_bytes(path, rec.to_bytes(), immutable=False)
+        (proof,) = disp.session_ledger.db_path.parent.glob("verified-*.json")
+        proof.rename(proof.with_suffix(".missing"))
+        with self.assertRaisesRegex(ColabDispatcherError, "local computation proof"):
+            run()
+        self.assertEqual(f.colab_cli.new_calls, 1)
+        self.assertEqual(len(disp.session_ledger.list_sessions()), 1)
+        with TemporaryDirectory() as tmp:
+            detached = Path(tmp) / "detached.json"
+            detached.write_bytes(
+                replace(
+                    rec, vram_receipt={**rec.vram_receipt, "simulated": False}
+                ).to_bytes()
+            )
+            detached.chmod(0o600)
+            self.assertFalse(
+                execution_receipts.shard_record(detached, "research")[
+                    "computation_verified"
+                ]
+            )
+
+    def test_interrupted_teardown_never_promotes_a_download_on_retry(self):
+        f = self.f
+        disp = f._make_dispatcher(program=self.program)
+        with (
+            patch.object(
+                f.colab_cli, "stop_session", side_effect=OSError("interrupted")
+            ),
+            self.assertRaises(OSError),
+        ):
+            disp.dispatch_plan(
+                self.request, catalog_envelopes=f._catalog(), now_ts=f.now_ts
+            )
+        self.assertFalse(
+            list(disp.session_ledger.db_path.parent.glob("verified-*.json"))
+        )
+        self.assertFalse(any("/reports/" in p for p in f.research_out.put_calls))
+        with self.assertRaisesRegex(
+            ColabDispatcherError, "released computation session"
+        ):
+            disp.dispatch_plan(
+                self.request, catalog_envelopes=f._catalog(), now_ts=f.now_ts
+            )
+        self.assertEqual(f.colab_cli.new_calls, 1)
+        (session,) = disp.session_ledger.list_sessions()
+        self.assertEqual(session.lifecycle_state, "tearing_down")
+        self.addCleanup(f.colab_cli.stop_session, session.session_name)
+        rows = list(
+            execution_receipts.records(disp.session_ledger.db_path, "synthetic")
+        )
+        self.assertFalse(rows[0].get("computation_verified"))
+        self.assertFalse(rows[0]["release_confirmed"])
+
     def test_metadata_only_or_aborted_execution_never_accepted(self):
         f = self.f
         disp = f._make_dispatcher(program=self.program)
