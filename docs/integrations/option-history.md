@@ -154,3 +154,29 @@ option_study audit --root SPY --start 2025-11-03 --end 2025-11-28 \
 - 非更正交易若价格或数量为零，按来源与成交键隔离并计入拒收。重复投递不累加，同片合规成交仍可用。其他格式错误回滚整片。实收的可用时刻取接收与交易所时刻中较晚者，原始接收时间仍留在实收库。OI 在参考时刻之后才公布会禁用该笔 OI 敞口，已确认的盘中流量 GEX 可以独立计算。
 - 全市场行情连接的无效消息数 `stream_invalid` 无法分摊到某个期权根。对账使用实收时，存在无效消息、连接未闭合或状态未知均不能通过。次日先运行同步或对指定根重新 `project`，确认最新断线记录已入账。外机仅恢复原始逐笔可能缺少连接状态。
 - 周期内的合约历史按当天有 OI、Greeks 或逐笔的日期计数。仅保留上次公布值的空档仍可查询，但不延长实际观测区间。手动投影和恢复优先发布指定根与交易日，不消耗全局积压队列的发布限额。
+
+## 独立期权报价按需回放（#273）
+
+ThetaData Options Pro 可申请[独立历史报价](https://thetadata.net/docs/operations/option_history_quote.html)。逐笔使用单日、精确合约和 `interval=tick`。REST 行权价是美元，例 100.125，[独立实时流](https://thetadata.net/docs/Streaming/US-Options/Quote-Stream.html)和本地采集器用 100125。历史报价时间为纽约毫秒。双边价、量、场所和条件都变成独立的 `nbbo` 证据。此接口没有源序号、本机接收时刻、订单队列、深度或成交保证。不能按 CSV 行号打破同刻异态，也不能证明毫秒内订单与更新的先后。需要更保守的时序可以提高可见延迟并重跑。
+
+| 入口 | 可验证范围 |
+| --- | --- |
+| `QuoteWindow` | 指定挂牌根、到期日、千分之一美元行权价、C/P 和窗口内独立变化，含无成交的更新 |
+| 原 `quotes` | 有报价的合约目录 |
+| 原 `strict/inclusive/ordered` | [成交关联报价](https://thetadata.net/docs/operations/option_history_trade_quote.html)，配对时钟依入口而异 |
+| 原 OHLC、分钟报价或全成交实时流 | 分别保留柱、采样或成交语义，不能推断两次成交之间的盘口 |
+
+沿用 Terminal 的请求观测接口。接入 #269 的版本只在实际向 ThetaData 发出 HTTP 请求时产生一次请求观测，复用、本机拒绝与未挂牌预检不增加请求数。472 记录为 `not_found`，是否属于未覆盖、无更新或断流仍取决于以上证据。运行正常或传输字节数非零均不能证明覆盖或成交。
+
+### 使用与检查
+
+1. 只在有权留存的本机，向 `data_layer.option_history.nbbo.NbboHistory` 传入专用私有 SQLite 连接、现有 Terminal 和受信 `authorize(job)`。逐次核对该来源、精确合约、日期范围、授权版本、保留期限和派生许可，跨设备另查。配置中的历史起日、会话和乘数仍生效。缺许可即停。计划名和[产品宣传](https://www.thetadata.net/pricing)都不能证明具体合约有历史、允许传往 Drive/Colab 或包含股票许可。任务结束或授权到期按授权方要求销毁临时库。
+2. 生成 `windows(contract, day, lo, hi, source_version="1.0.0", multiplier=100, delay_ns=1_000_000)`。示例延迟是模型假设。纽约日内毫秒左闭右开，发给 Terminal 的结束点减一毫秒。默认每片 60 秒，单片最多 10 分钟或 10 万行，超限再拆。固定源版本和修订，变更另开版本。先取少量合约和预热窗口验证端点，再按同一规则补整个持仓路径。
+3. 单次执行 `read(job)`。也可在既有 `runner.drain` 显式传入本地 `quote_demand(terminal)` 回调，每次用共享 Terminal 处理一个获准窗口，空队列返回 None。沿用负载门控、实时和 OHLC 优先级、后台保留槽、请求间隔和持久冷却。调用者保留逐窗回执，按退避重新提交缺口，不循环重放失败请求。没有默认回调、全链订阅、网络触发写入或跨机发送。
+4. 受信 `coverage(job)` 传入独立核实的挂牌状态和从窗口起点连续覆盖到的排他毫秒水位，内部有缺口就止于缺口。没有该水位时，对非空文件最多读到最后一条的时间戳，不把其后静默当成价格不变。无连续性证据时不能宣称完整回放。完整响应按任务和许可标识原子入库，复用前复核摘要、权限、水位与质量，断点重启只需重交同一计划。只保存规范化所需的原字段和取得时间。
+5. 回执可用时配置 `quality=lambda p: ledger.flags(actor, Partition(**p), rule, rule_version)`，其中 `ledger` 是 #245 的独立清洗账本。这里仅允许对原始分区本身的批准，原始和批准产物的摘要都要匹配。新清洗产物单独发布。未评价默认不可用于回放，隔离合成演练可显式设置 `allow_unevaluated=True`。撤销、无效或待核对不能作为可执行证据。
+6. 用 `QuoteTimeline(contract.contract_id, spans, clock="public")` 建索引，`at(arrival_ns, max_age_ns=1_000_000_000)` 返回当时观察和拒绝原因。公开时钟按历史报价时间加显式延迟建模。两种时钟均不得早于该行交易所事件时间。数值相同、仅小数位数不同的重复行选用一致的编码来核验恢复日志，经济状态不一致时仍须有可证的顺序。索引摘要含 `event-clock.v2`，旧版索引和回放检查点需重建。`recorded` 还要等到取得文件，事后下载不会倒填当日实收。只从同会话连续、质量通过的前片继承前态。无前态、过期、零量、异常条件与无序同刻异态都不能向前回捞好价。
+
+[错误码](https://thetadata.net/docs/Articles/Errors-Exchanges-Conditions/Error-Codes.html) 429、471、472、474 分别回报限流、无权限、未报告和断连。`unlisted` 需要挂牌证据。`empty` 是空响应，只有已核对覆盖才报告 `no_updates`。`gap` 保留可用前缀，不会确认全窗。完整 CSV 的封账只指该本地版本可复核，供应商以后仍可修订。来源样本未覆盖、窗口尾部断流和无序同毫秒异态必须分别计数，不能外推付费库缺失率。
+
+离线复核运行 `PYTHONPATH=python python -B -m unittest discover -s tests -p test_nbbo_history.py`。只用虚构合约和内存替身。

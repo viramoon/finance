@@ -2,6 +2,7 @@
 
 from contextlib import closing, contextmanager
 import csv
+from dataclasses import dataclass
 from datetime import date
 import http.client
 from tempfile import TemporaryFile
@@ -10,7 +11,11 @@ from urllib.parse import urlencode
 
 from ...core.source_events import observe
 from ..ingest_snapshots import RequestError
-from .store import VARIANTS, check_managed_grants, require_space
+from .store import DAY, MS, VARIANTS, check_managed_grants, midnight, require_space
+
+from ...core.object_ref import check_pinned_version
+from ...core.option_contract import OptionContract
+from ...core.research_plan import check_int
 
 MAX_BYTES = 512 * 1024**2
 MAX_LINE = 16384
@@ -20,7 +25,46 @@ def clock(ms: int):
     return f"{ms // 3600000:02d}:{ms // 60000 % 60:02d}:{ms // 1000 % 60:02d}.{ms % 1000:03d}"
 
 
+@dataclass(frozen=True)
+class QuoteWindow:
+    """One demand on a single listed contract. Half-open New York milliseconds."""
+
+    contract: OptionContract
+    day: date
+    lo: int
+    hi: int
+    source_version: str
+    multiplier: int
+    delay_ns: int
+
+    def __post_init__(self):
+        if not isinstance(self.contract, OptionContract) or type(self.day) is not date:
+            raise ValueError("expected an option and session")
+        if self.day > self.contract.expiry or not isinstance(self.source_version, str):
+            raise ValueError("expired contract or missing version")
+        check_pinned_version(self.source_version)
+        check_int(self.lo, low=0, high=DAY - 1)
+        check_int(self.hi, low=self.lo + 1, high=min(self.lo + 600_000, DAY))
+        check_int(self.multiplier, low=1, high=10**6)
+        check_int(self.delay_ns, low=0, high=DAY * MS)
+
+    def stamp(self, ms: int) -> int:
+        return midnight(self.day) + ms * MS
+
+
 def request(job, today):
+    if isinstance(job, QuoteWindow):
+        contract = job.contract
+        return "history/quote", {
+            "date": job.day.strftime("%Y%m%d"),
+            "symbol": contract.root,
+            "expiration": contract.expiry.strftime("%Y%m%d"),
+            "strike": format(contract.strike, ".3f"),
+            "right": {"C": "call", "P": "put"}[contract.right],
+            "interval": "tick",
+            "start_time": clock(job.lo),
+            "end_time": clock(job.hi - 1),
+        }
     day, root, kind, lo, hi = job
     params = {"date": day.replace("-", "")}
     if kind in ("quotes", "trades"):
@@ -62,7 +106,14 @@ def fields(path):
     if path.startswith("list/dates/"):
         return {"date"}
     keys = {"symbol", "expiration", "right", "strike"}
-    if path.endswith("trade_quote"):
+    if path == "history/quote":
+        keys.add("timestamp")
+        keys.update(
+            side + suffix
+            for side in ("bid", "ask")
+            for suffix in ("", "_size", "_exchange", "_condition")
+        )
+    elif path.endswith("trade_quote"):
         keys.update(
             (
                 "trade_timestamp",
@@ -140,7 +191,7 @@ class Terminal:
                         facts["outcome"] = "not_found"
                         check_managed_grants()
                         # A missing report is not a successful zero-row CSV.
-                        if path == "history/ohlc":
+                        if path in ("history/ohlc", "history/quote"):
                             raise RequestError(472)
                         yield (), time_ns()
                         return
