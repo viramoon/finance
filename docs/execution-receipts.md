@@ -31,12 +31,14 @@ PYTHONPATH=python python -B -m fertile_finance.runtime.research.execution_receip
 
 起止时间均为带 UTC 偏移的 ISO 时间，最多毫秒，左闭右开，按 `updated_at` 选择。省略一端则该侧不设限。无行代表窗口内没有匹配证据。读取主库和已提交 WAL 帧，SQLite 可维护自身共享索引。缺库、权限问题、坏摘要、绑定冲突或不支持的状态会退出 2，错误输出不含原始内容。仅在退出 0 后发布输出。不要把失败留下的空文件当成没有异常。
 
+节点有补充计量时，`updated_at` 使用实际记录的结束毫秒。若 `measurement_available=false`，节点事件只精确到秒，导出将该秒的最后一毫秒作为窗口归属上界。例如只记到 12:00:05 的事件不会提前出现在截止 12:00:05.375 的窗口，截止 12:00:06 时才纳入。这个上界只用于增量选取，`finished_at` 仍保留账本原有秒级精度，耗时和阶段数据只取已有计量。秒内的尝试顺序按账本及重试关联核对。
+
 | 来源 | 关联与范围 |
 | --- | --- |
 | `--ledger .../charges.sqlite` | [分布式节点](distributed-research.md) 每个已登记的尝试。用 Job 批次摘要作 `task_id`，发布清单键作 `manifest_sha256`。私有发件箱事件校验名字、摘要与前驱。没有领取或只有独立复核的工作不计为计算尝试 |
 | `--ledger .../colab_sessions.sqlite` | [并行调度](research-v4-protocol.md) 每次会话预留，任务键为规范 JSON 数组 `[plan_digest,shard_id]` 的 SHA-256。保留初始化失败、抢占、重试、回收、分片进度和实际发生的传输。会话关闭须有终态 |
 | `--shard /absolute/private/receipt.json` | 仅用本机已核实、受保护的 `research-shard-receipt.v1`。适用于没有控制端账本的接收方。调度器分片的任务键和尝试键与上一行相同，优先使用账本。不得两份相加 |
-| `--ledger .../colab-tasks-v1.sqlite` | [Drive 单入口 #246](https://github.com/viramoon/finance/pull/246) 的兼容读路径。只针对已发现并建档的任务，每份清单最多一次认领。清单按原始字节验 SHA-256，`task_id` 为原任务名 UTF-8 的 SHA-256（小写十六进制）。终态复验控制器 `colab-receipt.v1` 的绑定和接收状态。无法解析且未登记的包不属于计算尝试。当前主线没有此写者 |
+| `--ledger .../colab-tasks-v1.sqlite` | [Drive 单入口 #246](https://github.com/viramoon/finance/pull/246) 的兼容读路径。只针对已发现并建档的任务，每份清单最多一次认领。清单按原始字节验 SHA-256，`task_id` 为原任务名 UTF-8 的 SHA-256（小写十六进制）。终态复验控制器 `colab-receipt.v1` 的绑定和接收状态。无法解析且未登记的包不属于计算尝试。写入由 Drive 协调器负责 |
 
 以 `(manifest_sha256,task_id,attempt_id)` 去重，同一尝试跨期更新时保留新旧观测。相同时间有不一致内容需回读原账本。控制端补传可只改变确认位，旧协议没有独立补传时间。增量提取时重读最近窗口，保留未确认、未完成和待补账条目的原时间区间，确认后再关闭缺口。一次输出仅有当前快照，不能从中还原每次历史状态跳转。旧的中断项可能只有最后一次事件时间。历史聚合按实际工作区间处理重叠，独立尝试消耗均保留。
 

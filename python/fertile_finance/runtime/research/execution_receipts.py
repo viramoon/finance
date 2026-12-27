@@ -278,6 +278,10 @@ def node_records(local, db, kind, since, until):
             if measurement.get("synthetic") and kind == "research":
                 raise ValueError("synthetic execution in production selection")
             end = measurement.get("ended_ms", last.at * 1000)
+            # A ledger event identifies a whole second. Export it only once
+            # that second is fully covered by the exclusive cutoff. Preserve
+            # the recorded finish time and never infer subsecond duration.
+            updated = end if measurement else end + 999
             start = measurement.get("started_ms", first.at * 1000)
             row = base(
                 batch,
@@ -287,7 +291,7 @@ def node_records(local, db, kind, since, until):
                 status,
                 "research_node",
                 reason,
-                end,
+                updated,
             )
             seen = charge["first_seen"]
             row.update(

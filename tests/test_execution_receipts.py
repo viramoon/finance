@@ -107,6 +107,43 @@ class ExecutionEvidence(unittest.TestCase):
         self.assertEqual((code, out), (2, ""))
         self.assertNotIn("private-text", err)
 
+    def test_partial_second_does_not_move_unmeasured_work_before_a_precise_receipt(
+        self,
+    ):
+        second = int(time.time())
+        start = second * 1000
+        shared = self.root / "exchange"
+        source = Exchange.connect(Local(self.root / "source"), None, shared)
+        state = Local(self.root / "worker")
+        path = state.root / "charges.sqlite"
+        with (
+            patch("time.time", return_value=second + 0.375),
+            patch("time.time_ns", return_value=(start + 375) * 1_000_000),
+        ):
+            source.publish(example(second + 3600))
+            ex = Exchange.connect(state, None, shared)
+            with closing(Node(ex, Monitor(state, None, None, isolated=True))) as peer:
+                self.assertEqual(peer.once(), "accepted")
+                # A legacy attempt in the same second has no supplemental file.
+                with patch(
+                    "fertile_finance.runtime.research.execution_trace.Trace.save"
+                ):
+                    self.assertEqual(peer.once(), "accepted")
+
+        def window(a, b):
+            return list(receipts.records(path, "synthetic", start + a, start + b))
+
+        precise, coarse = window(0, 1000)
+        self.assertTrue(precise["measurement_available"])
+        self.assertFalse(coarse["measurement_available"])
+        self.assertEqual(precise["updated_at"], receipts.utc(start + 375))
+        self.assertEqual(window(0, 375), [])
+        self.assertEqual(window(375, 999), [precise])
+        self.assertEqual(window(999, 1000), [coarse])
+        self.assertEqual(window(1000, 2000), [])
+        self.assertEqual(coarse["finished_at"], receipts.utc(start))
+        self.assertIsNone(coarse["stages_ms"]["compute"])
+
     def test_yield_relinquishes_without_inventing_gpu_or_queue_time(self):
         shared = self.root / "exchange"
         ex = Exchange.connect(Local(self.root / "producer"), None, shared)
