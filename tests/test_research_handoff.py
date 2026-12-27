@@ -87,7 +87,9 @@ def audit(h, objects, **kwargs):
 
 
 def complete(*, exit_size=30, signals=True):
-    e = option(B, qty=Sizing(3), exit_size=exit_size)
+    planned = Sizing(3)
+    e = option(B, qty=planned, exit_size=exit_size)
+    assert e.sizing == planned
     assert isinstance(e.leg, Option)
     t = e.leg
     q = ref("dataset_options", "quotes", t.quotes)
@@ -98,7 +100,7 @@ def complete(*, exit_size=30, signals=True):
         e.entry_ns,
         e.exit_ns,
         q,
-        e.sizing,
+        planned,
         t.terms,
         t.buy_limit,
         t.sell_limit,
