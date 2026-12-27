@@ -325,6 +325,12 @@
       "seed": "fixed",
       "source": "使用固定的虚构标的、测试日历时间、整数价格和成交量调用分钟编码器，输入临时目录重放，账户和委托全部由替身构造。用 sh scripts/export-execution-review-source.sh 导出测试与合成策略生成函数。"
     },
+    "tests/test_option_replay.py": {
+      "sha256": "baa965f344067f8d8523e89c2ffbdb6dfd3bf27407109e1d7e687c3d76d2feac",
+      "generator": "scripts/export-option-history-review-sources.sh",
+      "seed": "fixed",
+      "source": "按 #274 的 24 张与 18 张人工构造虚构 SYN 合约、纽约两日窗口、精确金额与报价变更，不含供应商样本。使用脚本导出源码并以 python -B -m unittest discover -s tests -p test_option_replay.py 复核。"
+    },
     "tests/test_ingest_recovery.py": {
       "sha256": "5c5c59fe6e0c42a34699d83f1d5e3ff4fbf25d31b928f9890d2d5a94b783d341",
       "generator": "scripts/export-ingest-review-sources.sh",
