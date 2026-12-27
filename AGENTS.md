@@ -2,6 +2,8 @@
 
 涉及订阅、Web 权限、研究或装机时，先读配套的 `fertile/AGENTS.md`，核对[用户操作共识](https://github.com/viramoon/fertile/blob/main/AGENTS.md#先核对用户怎样操作)与开发部署约定。区分所选匿名账户的原币净值（含持仓市值）、每日盈亏金额与收益率。每笔交易完全平仓后才成对提供开平仓日期与收益率，禁止公开真实账号、持仓、交易对应标的、逐笔金额、成交细节、因子、策略和研究计划。行情看板单独核对持有者选定的公开标的及其展示许可，不能从交易反推清单或因浏览改变采集范围。选源规则随代码维护。向持有者按标的、类型和用途说明产品、许可、可见时间与缺口，零连接也能指出所需凭据类型。按通道和账户隔离计划与委托授权。区分课题、计算、分片及尝试，保留计划摘要和执行证据，不从完成状态推断采信。
 
+行情改动先按[来源与粒度矩阵](docs/integrations/minute-source-plan.md#能力矩阵)和[总仓 IBKR 三项订阅边界](https://github.com/viramoon/fertile/blob/main/AGENTS.md#ibkr-订阅边界)核验。按[参考合约映射](crates/finance-ib/src/market/reference.rs)区分 VIX 指数与 VX、VXM 定月期货，分别核对 NYSE 和 Nasdaq 的 TICK、TRIN、AD、VOL。不能从交易所代码推断订阅，不能把宽度分量当作报价。实时一档与历史分钟分别核验，缺口不换源、不自动扩订。仅凭这三项订阅禁止将 IBKR API 行情用于游客展示、共享盘或第三方可访问的系统，详见[官方使用说明](https://www.interactivebrokers.com/docs/market-data/faq)。
+
 [模块与验证地图](docs/agent-map.md) · [数学工具](docs/math-index.md) · [四仓入口](https://github.com/viramoon/fertile/blob/main/docs/agent-map.md)
 
 本规范从初始化 PR 起生效。开始工作先读本文件、关联 issue 的最新方案和本仓库文档；issue #1 的「方案 v2」优先于正文 v1。
