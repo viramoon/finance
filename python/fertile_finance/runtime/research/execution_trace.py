@@ -62,6 +62,10 @@ class Trace:
 
 @dataclass
 class SessionTrace(Trace):
+    purpose: str = "legacy"
+    simulated: bool = False
+    engine: str | None = None
+    program: str | None = None
     downloaded: int | None = None
     resumed_step: int | None = None
     environment: str | None = None
@@ -89,6 +93,10 @@ class SessionTrace(Trace):
                         wheels=self.wheels,
                         output=self.output,
                         inputs=self.inputs,
+                        purpose=self.purpose,
+                        simulated=self.simulated,
+                        engine=self.engine,
+                        program=self.program,
                     )
                 ),
             )

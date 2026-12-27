@@ -723,6 +723,14 @@ class ColabSessionLedger:
 
         with self._lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
+            # A short Drive lease can expire before execution or teardown ends.
+            # Only reconciliation or normal release frees this shard locally.
+            if self.db.execute(
+                """SELECT 1 FROM colab_sessions
+                WHERE plan_digest=? AND shard_id=? AND stopped_at IS NULL LIMIT 1""",
+                (plan_digest, shard_id),
+            ).fetchone():
+                raise ColabQuotaExceededError("Shard already has an active session")
             active_count, used_cu = self._active_usage_locked()
             if active_count >= self.max_concurrent_sessions:
                 raise ColabQuotaExceededError(

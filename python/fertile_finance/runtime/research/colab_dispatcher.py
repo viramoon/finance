@@ -29,7 +29,7 @@ Holdout leakage, or production credential exposure:
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from decimal import Decimal, ROUND_HALF_EVEN
 import os
 from pathlib import Path
@@ -57,8 +57,6 @@ from ...core.research_dataset import (
 from ...core.research_plan import check_digest, check_int, digest, encode
 from ...core.study_v4 import (
     GPU_TIERS,
-    RESULT_SCHEMA_V4,
-    MatrixResultManifestV4,
     MissingStudyInputError,
     StudyRequestV4,
     StudyV4Error,
@@ -73,9 +71,12 @@ from ...data_layer.research_drive_snapshot import (
     RemoteSnapshotIntegrityError,
     ResearchSnapshotTransport,
     ScopedPullResult,
+    SnapshotObjectNotFoundError,
     ensure_sanitized_publisher_config,
 )
 from .execution_trace import SessionTrace
+from .storage import Local
+from .shard_compute import ColumnProgram, Computation, SCALE, bind, remote
 from .colab_bootstrap import (
     ColabBootstrapReceipt,
     HostProbeReport,
@@ -106,7 +107,6 @@ from .vram_scheduler import (
     GPU_TIER_CATALOG,
     GpuAllocationError,
     TierAllocationPlan,
-    VramExecutionReceipt,
     VramScheduler,
 )
 
@@ -631,10 +631,10 @@ class ShardExecutionReceipt:
     completed_steps: int
     pulled_partition_ids: tuple[str, ...]
     bytes_pulled: int
-    primary_metric_value: str
+    primary_metric_value: str | None
     rank_ic: str | None
-    net_return: str
-    turnover: str
+    net_return: str | None
+    turnover: str | None
     max_abs_error: str
     max_rel_error: str
     output_digest: str
@@ -642,6 +642,8 @@ class ShardExecutionReceipt:
     bootstrap_receipt: dict[str, Any] | None
     pull_context_audit: dict[str, Any] | None
     completed_at: int
+    computation: Computation | None = None
+    purpose: str = "legacy"
 
     def __post_init__(self) -> None:
         if self.schema != SHARD_RECEIPT_SCHEMA:
@@ -650,15 +652,40 @@ class ShardExecutionReceipt:
         check_digest(self.experiment_id)
         if self.claimant_kind not in CLAIMANT_KINDS:
             raise ColabDispatcherError(f"Invalid claimant_kind {self.claimant_kind!r}")
-        check_decimal_str(
-            self.primary_metric_value,
-            field_name="primary_metric_value",
-            signed=True,
-        )
-        if self.rank_ic is not None:
-            check_decimal_str(self.rank_ic, field_name="rank_ic", signed=True)
-        check_decimal_str(self.net_return, field_name="net_return", signed=True)
-        check_decimal_str(self.turnover, field_name="turnover", signed=False)
+        if self.purpose == "legacy":
+            check_decimal_str(
+                self.primary_metric_value,
+                field_name="primary_metric_value",
+                signed=True,
+            )
+            if self.rank_ic is not None:
+                check_decimal_str(self.rank_ic, field_name="rank_ic", signed=True)
+            check_decimal_str(self.net_return, field_name="net_return", signed=True)
+            check_decimal_str(self.turnover, field_name="turnover", signed=False)
+        elif self.purpose not in ("validation", "column_sum") or any(
+            x is not None
+            for x in (
+                self.primary_metric_value,
+                self.rank_ic,
+                self.net_return,
+                self.turnover,
+            )
+        ):
+            raise ColabDispatcherError(
+                "computation and validation receipts cannot carry strategy scores"
+            )
+        if (self.purpose == "column_sum") != (self.computation is not None):
+            raise ColabDispatcherError("missing or unexpected computation")
+        if self.computation and (
+            self.computation.attempt
+            != digest(encode([self.plan_digest, self.shard_id, self.session_name]))
+            or self.computation.experiment != self.experiment_id
+            or self.output_digest != "sha256:" + self.computation.output_sha256
+            or (self.computation.engine == "remote_gpu")
+            != (self.vram_receipt["allocated_tier"] != "CPU")
+            or self.computation.engine == "local_cpu"
+        ):
+            raise ColabDispatcherError("wrong computation binding")
         check_decimal_str(self.max_abs_error, field_name="max_abs_error", signed=False)
         check_decimal_str(self.max_rel_error, field_name="max_rel_error", signed=False)
         check_prefixed_sha256(self.output_digest, field_name="output_digest")
@@ -680,6 +707,8 @@ class ShardExecutionReceipt:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "purpose": self.purpose,
+            "computation": asdict(self.computation) if self.computation else None,
             "bootstrap_receipt": self.bootstrap_receipt,
             "bytes_pulled": self.bytes_pulled,
             "claimant_id": self.claimant_id,
@@ -726,10 +755,12 @@ class ShardExecutionReceipt:
             completed_steps=int(m["completed_steps"]),
             pulled_partition_ids=tuple(str(x) for x in m["pulled_partition_ids"]),
             bytes_pulled=int(m["bytes_pulled"]),
-            primary_metric_value=str(m["primary_metric_value"]),
+            primary_metric_value=None
+            if m["primary_metric_value"] is None
+            else str(m["primary_metric_value"]),
             rank_ic=None if m["rank_ic"] is None else str(m["rank_ic"]),
-            net_return=str(m["net_return"]),
-            turnover=str(m["turnover"]),
+            net_return=None if m["net_return"] is None else str(m["net_return"]),
+            turnover=None if m["turnover"] is None else str(m["turnover"]),
             max_abs_error=str(m["max_abs_error"]),
             max_rel_error=str(m["max_rel_error"]),
             output_digest=str(m["output_digest"]),
@@ -745,6 +776,10 @@ class ShardExecutionReceipt:
                 else dict(m["pull_context_audit"])
             ),
             completed_at=int(m["completed_at"]),
+            purpose=m.get("purpose", "legacy"),
+            computation=Computation(**m["computation"])
+            if m.get("computation") is not None
+            else None,
         )
 
 
@@ -769,8 +804,14 @@ def _put_and_verify_readback(
 class ShardLeaseArbitrator:
     """Unified Drive short-lease arbitrator shared between 24h research nodes and Colab dispatcher."""
 
-    def __init__(self, research_out: ResearchSnapshotTransport) -> None:
+    def __init__(
+        self, research_out: ResearchSnapshotTransport, *, scope: str = ""
+    ) -> None:
         self.research_out = research_out
+        self.scope = scope
+        self._lease_scope = (
+            scope if scope.startswith(("validation/", "simulation/")) else ""
+        )
         self._local_lock = threading.RLock()
 
     def list_committed_shard_receipts(
@@ -781,15 +822,36 @@ class ShardLeaseArbitrator:
             if shard_id is not None
             else f"shards/{plan_digest}"
         )
-        files = self.research_out.list_files(prefix)
+        files = self.research_out.list_files(self.scope + prefix)
         out: list[ShardExecutionReceipt] = []
         for rel in sorted(files):
             if not rel.endswith(".json"):
                 continue
             raw = self.research_out.get_bytes(rel, max_bytes=65_536)
             rec = ShardExecutionReceipt.from_bytes(raw)
-            if rec.plan_digest != plan_digest:
-                raise RemoteSnapshotIntegrityError("Shard receipt plan_digest mismatch")
+            if rec.plan_digest != plan_digest or (
+                shard_id is not None and rec.shard_id != shard_id
+            ):
+                raise RemoteSnapshotIntegrityError("Shard receipt identity mismatch")
+            if self.scope and (
+                rec.vram_receipt.get("simulated")
+                is not self.scope.startswith("simulation/")
+                or rec.purpose
+                != (
+                    "validation"
+                    if self.scope.endswith("validation/v1/")
+                    else "column_sum"
+                )
+                or rel != self.scope + rec.storage_relpath()
+                or raw != rec.to_bytes()
+                or (
+                    rec.computation
+                    and not self.scope.endswith(
+                        f"computations/{rec.computation.program}/"
+                    )
+                )
+            ):
+                raise RemoteSnapshotIntegrityError("Shard evidence in wrong scope")
             out.append(rec)
         return tuple(out)
 
@@ -798,6 +860,8 @@ class ShardLeaseArbitrator:
     ) -> tuple[ShardLeaseRecord, ...]:
         prefix = f"leases/{plan_digest}/{shard_id}"
         files = self.research_out.list_files(prefix)
+        if self._lease_scope:
+            files = (*files, *self.research_out.list_files(self._lease_scope + prefix))
         leases: list[ShardLeaseRecord] = []
         for rel in sorted(files):
             if not rel.endswith(".json"):
@@ -848,8 +912,11 @@ class ShardLeaseArbitrator:
 
             if active_leases:
                 winner = min(active_leases, key=lambda rec: rec.tie_break_key())
+                # A dispatcher ID survives redeliveries and restarts. It does not
+                # authorize a second allocation while the first lease is live.
                 if (
-                    winner.claimant_kind == claimant_kind
+                    claimant_kind == "research_node_24h"
+                    and winner.claimant_kind == claimant_kind
                     and winner.claimant_id == claimant_id
                 ):
                     return LeaseArbitrationOutcome(
@@ -894,7 +961,7 @@ class ShardLeaseArbitrator:
             )
             _put_and_verify_readback(
                 self.research_out,
-                candidate.storage_relpath(),
+                self._lease_scope + candidate.storage_relpath(),
                 candidate.to_bytes(),
                 immutable=True,
             )
@@ -934,7 +1001,7 @@ class ShardLeaseArbitrator:
     def load_latest_checkpoint(
         self, plan_digest: str, experiment_id: str, shard_id: str
     ) -> ShardCheckpointRecord | None:
-        prefix = f"checkpoints/{plan_digest}/{shard_id}"
+        prefix = self.scope + f"checkpoints/{plan_digest}/{shard_id}"
         files = self.research_out.list_files(prefix)
         valid: list[ShardCheckpointRecord] = []
         for rel in sorted(files):
@@ -951,7 +1018,7 @@ class ShardLeaseArbitrator:
     def save_checkpoint(self, checkpoint: ShardCheckpointRecord) -> None:
         _put_and_verify_readback(
             self.research_out,
-            checkpoint.storage_relpath(),
+            self.scope + checkpoint.storage_relpath(),
             checkpoint.to_bytes(),
             immutable=True,
         )
@@ -959,7 +1026,7 @@ class ShardLeaseArbitrator:
     def commit_shard_receipt(self, receipt: ShardExecutionReceipt) -> None:
         _put_and_verify_readback(
             self.research_out,
-            receipt.storage_relpath(),
+            self.scope + receipt.storage_relpath(),
             receipt.to_bytes(),
             immutable=True,
         )
@@ -985,6 +1052,40 @@ def _within_verification_tolerance(
     return diff <= abs_tol or rel_diff <= rel_tol
 
 
+@dataclass(frozen=True)
+class DispatchReport:
+    """Session checks and verified statistics cannot masquerade as strategy results."""
+
+    plan_digest: str
+    purpose: str
+    completed_shards: int
+    allocated_tier: str
+    degradation_reason: str
+    compute_units_charged: str
+    wall_seconds: int
+    program: str | None
+    observations: int
+    rejected: int
+    total_units: int | None
+    engines: tuple[str, ...]
+    outputs: tuple[str, ...]
+    scale: int = SCALE
+
+    def validate_against(self, request: StudyRequestV4) -> None:
+        if self.plan_digest != request.key or not self.completed_shards:
+            raise ColabDispatcherError("wrong report plan")
+        if Decimal(self.compute_units_charged) > request.budget.max_cu_decimal:
+            raise ColabDispatcherError("compute estimate exceeded budget")
+        if self.purpose == "column_sum":
+            if not self.program or self.observations < 1 or self.total_units is None:
+                raise ColabDispatcherError("missing computation")
+        elif self.observations or self.total_units is not None:
+            raise ColabDispatcherError("unexpected validation observations")
+
+    def to_dict(self):
+        return {"schema": "dispatch-report.v1", **asdict(self)}
+
+
 def deduplicate_and_merge_shard_receipts(
     request: StudyRequestV4,
     shards: Sequence[MatrixShardSpec],
@@ -992,7 +1093,7 @@ def deduplicate_and_merge_shard_receipts(
 ) -> tuple[
     dict[str, ShardExecutionReceipt],
     int,
-    MatrixResultManifestV4 | None,
+    DispatchReport | None,
 ]:
     """Idempotently deduplicate duplicate race shard outputs and merge when all shards complete.
 
@@ -1006,6 +1107,12 @@ def deduplicate_and_merge_shard_receipts(
         spec = expected_by_id.get(rec.shard_id)
         if spec is None or rec.experiment_id != spec.experiment_id:
             continue
+        if (rec.shard_index, rec.total_shards, rec.completed_steps) != (
+            spec.shard_index,
+            spec.total_shards,
+            spec.total_steps,
+        ):
+            raise ColabDispatcherError("incomplete or mismatched shard")
         grouped.setdefault((rec.experiment_id, rec.shard_id), []).append(rec)
 
     ver_policy = request.matrix_mode.verification_policy
@@ -1019,7 +1126,23 @@ def deduplicate_and_merge_shard_receipts(
         ordered = sorted(group, key=lambda r: r.tie_break_key())
         winner = ordered[0]
         for dup in ordered[1:]:
-            if ver_policy.mode == "exact_decimal":
+            if dup.vram_receipt.get("simulated") != winner.vram_receipt.get(
+                "simulated"
+            ):
+                raise ShardDivergenceConflictError(
+                    "mixed simulation and observed evidence"
+                )
+            if dup.purpose != winner.purpose:
+                raise ShardDivergenceConflictError("mixed computation purposes")
+            if winner.computation:
+                if (
+                    not dup.computation
+                    or winner.computation.value_digest != dup.computation.value_digest
+                ):
+                    raise ShardDivergenceConflictError(
+                        "conflicting computation results"
+                    )
+            elif ver_policy.mode == "exact_decimal":
                 if dup.output_digest != winner.output_digest:
                     raise ShardDivergenceConflictError(
                         f"Exact-decimal duplicate race receipts diverged on {shard_id}: "
@@ -1049,119 +1172,42 @@ def deduplicate_and_merge_shard_receipts(
         return canonical_winners, dedup_count, None
 
     ordered_winners = [canonical_winners[s.shard_id] for s in shards]
-    n_shards_dec = Decimal(len(ordered_winners))
-
-    avg_primary = (
-        sum((Decimal(r.primary_metric_value) for r in ordered_winners), Decimal("0"))
-        / n_shards_dec
-    )
-    avg_net_ret = (
-        sum((Decimal(r.net_return) for r in ordered_winners), Decimal("0"))
-        / n_shards_dec
-    )
-    avg_turnover = (
-        sum((Decimal(r.turnover) for r in ordered_winners), Decimal("0")) / n_shards_dec
-    )
-
-    single_asset = request.matrix_mode.tensor_shape[1] == 1
-    merged_rank_ic: str | None
-    if single_asset or any(r.rank_ic is None for r in ordered_winners):
-        merged_rank_ic = None
-    else:
-        ic_avg = (
-            sum(
-                (Decimal(r.rank_ic) for r in ordered_winners if r.rank_ic is not None),
-                Decimal("0"),
-            )
-            / n_shards_dec
-        )
-        merged_rank_ic = _format_dec(ic_avg)
-
-    max_abs_err = max(Decimal(r.max_abs_error) for r in ordered_winners)
-    max_rel_err = max(Decimal(r.max_rel_error) for r in ordered_winners)
-    total_cu = sum(
-        (
-            Decimal(str(r.vram_receipt["compute_units_charged"]))
-            for r in ordered_winners
+    if len({r.purpose for r in ordered_winners}) != 1:
+        raise ShardDivergenceConflictError("mixed computation purposes")
+    if len({r.vram_receipt.get("simulated") for r in ordered_winners}) != 1:
+        raise ShardDivergenceConflictError("mixed simulation and observed evidence")
+    values = [r.computation for r in ordered_winners if r.computation is not None]
+    if len({r.program for r in values}) > 1:
+        raise ShardDivergenceConflictError("mixed programs")
+    usage = [r.vram_receipt for r in ordered_winners]
+    tiers = [str(r["allocated_tier"]) for r in usage]
+    report = DispatchReport(
+        request.key,
+        "column_sum" if values else "validation",
+        len(ordered_winners),
+        next((t for t in tiers if t in GPU_TIERS), "CPU"),
+        next(
+            (
+                str(r["degradation_reason"])
+                for r in usage
+                if r["degradation_reason"] != "none"
+            ),
+            "none",
         ),
-        Decimal("0"),
+        _format_dec(
+            sum((Decimal(str(r["compute_units_charged"])) for r in usage), Decimal(0)),
+            places="0.0001",
+        ),
+        max(int(r["wall_seconds"]) for r in usage),
+        values[0].program if values else None,
+        sum(r.observations for r in values),
+        sum(r.rejected for r in values),
+        sum(r.total_units for r in values) if values else None,
+        tuple(r.engine for r in values),
+        tuple(r.output_digest for r in ordered_winners),
     )
-    # Cap charged CU string to budget check precision while staying faithful to measured sum.
-    total_cu_str = _format_dec(total_cu, places="0.0001")
-    wall_seconds = min(
-        request.budget.max_wall_seconds,
-        max(1, max(int(r.vram_receipt["wall_seconds"]) for r in ordered_winners)),
-    )
-    est_vram = max(int(r.vram_receipt["estimated_vram_mb"]) for r in ordered_winners)
-    peak_vram = max(int(r.vram_receipt["peak_vram_mb"]) for r in ordered_winners)
-
-    # Pick representative allocated_tier & degradation_reason across shards.
-    tiers_used = [str(r.vram_receipt["allocated_tier"]) for r in ordered_winners]
-    non_cpu_tiers = [t for t in tiers_used if t in GPU_TIERS]
-    if non_cpu_tiers:
-        rep_tier = non_cpu_tiers[0]
-        peak_vram = max(1, peak_vram)
-    else:
-        rep_tier = "CPU"
-        peak_vram = 0
-
-    degradations = [
-        str(r.vram_receipt["degradation_reason"])
-        for r in ordered_winners
-        if str(r.vram_receipt["degradation_reason"]) != "none"
-    ]
-    rep_degradation = degradations[0] if degradations else "none"
-
-    exec_ver = (
-        "cpu_exact" if ver_policy.mode == "exact_decimal" else "simulated_verification"
-    )
-
-    emitted_kind = {
-        "factor_mining": "factor_panel",
-        "factor_correlation": "factor_corr_matrix",
-        "deep_learning_factor": "model_artifact",
-        "factor_combination_search": "study_run",
-    }[request.task_type]
-    merged_digest = format_sha256_digest(
-        encode([request.key, [r.output_digest for r in ordered_winners]])
-    )
-    emitted_ref = ObjectRef(
-        kind=emitted_kind,
-        id=f"outputs/{request.research_id}",
-        version=request.version,
-        digest=merged_digest,
-    )
-
-    manifest = MatrixResultManifestV4(
-        schema=RESULT_SCHEMA_V4,
-        task_type=request.task_type,
-        request_digest=request.key,
-        completed_shards=len(shards),
-        total_shards=len(shards),
-        verification_mode=ver_policy.mode,
-        verification_passed=True,
-        max_abs_error="0"
-        if ver_policy.mode == "exact_decimal"
-        else _format_dec(max_abs_err, places="0.00000001"),
-        max_rel_error="0"
-        if ver_policy.mode == "exact_decimal"
-        else _format_dec(max_rel_err, places="0.00000001"),
-        primary_metric_name=request.objective.primary_metric,
-        primary_metric_value=_format_dec(avg_primary),
-        net_return=_format_dec(avg_net_ret),
-        rank_ic=merged_rank_ic,
-        turnover=_format_dec(max(Decimal("0"), avg_turnover)),
-        emitted_refs=(emitted_ref,),
-        allocated_tier=rep_tier,
-        estimated_vram_mb=est_vram,
-        peak_vram_mb=peak_vram,
-        wall_seconds=wall_seconds,
-        compute_units_charged=total_cu_str,
-        degradation_reason=rep_degradation,
-        execution_verification=exec_ver,
-    )
-    manifest.validate_against(request)
-    return canonical_winners, dedup_count, manifest
+    report.validate_against(request)
+    return canonical_winners, dedup_count, report
 
 
 @dataclass(frozen=True)
@@ -1181,26 +1227,21 @@ ShardStepKernelFn = Callable[[ShardStepContext], tuple[Decimal, int]]
 
 
 def _default_shard_step_kernel(ctx: ShardStepContext) -> tuple[Decimal, int]:
-    """Deterministic exact-Decimal matrix shard kernel over pulled `dev` snapshot rows."""
-    row_acc = Decimal("0")
-    obs_count = 0
-    for pull_res in ctx.pulled_results.values():
-        for idx, row in enumerate(pull_res.rows):
-            if idx % ctx.total_steps != ctx.step_index:
+    """Validation diagnostic only. No fallback scores or synthetic observations."""
+    total = Decimal(0)
+    count = 0
+    for result in ctx.pulled_results.values():
+        for i, row in enumerate(result.rows):
+            if (
+                i % ctx.total_steps != ctx.step_index
+                or row.get("gap_status", "bar") != "bar"
+            ):
                 continue
-            for col_name in ("close", "value", "mid_price", "factor_value"):
-                cell = row.get(col_name)
-                if isinstance(cell, Decimal):
-                    row_acc += (cell % Decimal("10")) * Decimal("0.001")
-                    obs_count += 1
-                    break
-    if obs_count == 0:
-        # Synthetic metadata-only fallback when catalog refs carry 0 rows in range.
-        seed_offset = Decimal(ctx.shard.shard_index + 1 + ctx.step_index) * Decimal(
-            "0.0125"
-        )
-        return seed_offset, 1
-    return row_acc / Decimal(obs_count), obs_count
+            cell = row.get("close_px")
+            if isinstance(cell, Decimal) and cell.is_finite():
+                total += cell
+                count += 1
+    return total, count
 
 
 @dataclass(frozen=True)
@@ -1218,7 +1259,7 @@ class DispatchPlanOutcome:
     failover_taken_over_shards: tuple[str, ...]
     deduplicated_race_receipts: int
     shard_receipts: Mapping[str, ShardExecutionReceipt]
-    result_manifest: MatrixResultManifestV4 | None
+    result_manifest: DispatchReport | None
 
 
 class ParallelColabDispatcher:
@@ -1254,6 +1295,8 @@ class ParallelColabDispatcher:
         pip_installer: PipInstallerFn | None = None,
         custom_smoke_runner: SmokeRunnerFn | None = None,
         shard_step_kernel: ShardStepKernelFn | None = None,
+        program: ColumnProgram | None = None,
+        validation_only: bool = False,
         dispatcher_config: Mapping[str, Any] | None = None,
         injected_env: Mapping[str, str] | None = None,
     ) -> None:
@@ -1329,7 +1372,15 @@ class ParallelColabDispatcher:
                 available_tiers=allowed_tiers,
             )
         )
-        self.arbitrator = ShardLeaseArbitrator(self.research_out)
+        if program and (validation_only or shard_step_kernel is not None):
+            raise ColabDispatcherError("cannot combine a program with smoke checks")
+        self.program = program
+        self.simulation = simulated_host_probe is not None
+        self.validation_only = program is None and (validation_only or self.simulation)
+        self.scope = ("simulation/" if self.simulation else "") + (
+            "validation/v1/" if program is None else f"computations/{program.key}/"
+        )
+        self.arbitrator = ShardLeaseArbitrator(self.research_out, scope=self.scope)
         self.dispatcher_id = dispatcher_id
         self.lease_ttl_seconds = lease_ttl_seconds
         self.required_packages = tuple(required_packages)
@@ -1396,7 +1447,11 @@ class ParallelColabDispatcher:
                 raise PitLookaheadError(
                     f"Input {ref.canonical_uri} as_of_ns exceeds plan as_of_ns"
                 )
-            if not env.license.is_active(cutoff_ns) or not env.license.derive_allowed:
+            if (
+                not env.license.is_active(cutoff_ns)
+                or not env.license.is_active(now_ts * 10**9)
+                or not env.license.derive_allowed
+            ):
                 raise DatasetLicenseError(
                     f"Inactive or non-derivable license on {ref.canonical_uri}"
                 )
@@ -1485,6 +1540,49 @@ class ParallelColabDispatcher:
             ).fetchone()
             return bool(row and row[0] == 1)
 
+    def _check_computation(
+        self, receipt: ShardExecutionReceipt, *, record: bool = False
+    ) -> None:
+        """Only this controller can attest to a verified download and normal teardown."""
+        calc = receipt.computation
+        session = self.session_ledger.get_session(receipt.session_name)
+        if (
+            not calc
+            or not self.program
+            or calc.program != self.program.key
+            or receipt.claimant_kind != "colab_dispatcher"
+            or receipt.vram_receipt.get("simulated") is not self.simulation
+            or session is None
+            or session.plan_digest != receipt.plan_digest
+            or session.account_digest != self.account_digest
+            or session.shard_id != receipt.shard_id
+            or session.allocated_tier != receipt.vram_receipt["allocated_tier"]
+            or session.lifecycle_state != "stopped"
+            or session.stop_reason != "normal_completion"
+            or session.stopped_at is None
+        ):
+            raise ColabDispatcherError("missing matching released computation session")
+        proof = encode(
+            dict(
+                schema="verified-column.v1",
+                account=self.account_digest,
+                attempt=calc.attempt,
+                receipt=receipt.receipt_digest,
+                program=calc.program,
+                inputs=calc.input_sha256,
+                output=calc.output_sha256,
+                engine=calc.engine,
+                simulated=self.simulation,
+            )
+        )
+        local = Local(self.session_ledger.db_path.parent, create=False)
+        name = f"verified-{calc.attempt}.json"
+        if record:
+            # Unlike best-effort performance telemetry, absence blocks reuse.
+            local.put(name, proof)
+        elif local.get(name, 4096) != proof:
+            raise ColabDispatcherError("missing or mismatched local computation proof")
+
     def _execute_single_shard(
         self,
         request: StudyRequestV4,
@@ -1496,11 +1594,32 @@ class ParallelColabDispatcher:
         now_ts: int,
     ) -> ShardExecutionReceipt:
         """Allocate Colab session, bootstrap, pull `dev` partitions, checkpoint, and teardown in `finally`."""
+        if self.program is not None:
+            # No remote receipt was visible at claim time. Local evidence of a
+            # completed calculation requires reconciliation, not another VM.
+            local = Local(self.session_ledger.db_path.parent, create=False)
+            for prior in self.session_ledger.list_sessions(states=("stopped",)):
+                if prior.plan_digest != request.key or prior.shard_id != shard.shard_id:
+                    continue
+                attempt = digest(
+                    encode([request.key, shard.shard_id, prior.session_name])
+                )
+                raw = local.get(f"verified-{attempt}.json", 4096)
+                if raw is None:
+                    continue
+                proof = decode_strict_json(raw)
+                if (
+                    proof["program"] == self.program.key
+                    and proof["simulated"] is self.simulation
+                ):
+                    raise ColabDispatcherError("missing remote computation receipt")
         with tier_lock:
             local_stock = dict(tier_stock_shared)
         tier_plan = self.vram_scheduler.schedule(request, tier_stock=local_stock)
 
-        max_attempts = max(2, len(GPU_TIER_CATALOG) + 3)
+        max_attempts = min(
+            request.budget.max_attempts, max(2, len(GPU_TIER_CATALOG) + 3)
+        )
         attempt_no = 0
         last_err: Exception | None = None
 
@@ -1557,11 +1676,16 @@ class ParallelColabDispatcher:
             ctx_scratch_file.write_bytes(encode(pull_ctx.to_redacted_dict()))
             os.chmod(ctx_scratch_file, 0o600)
 
-            trace = SessionTrace(current="node_start")
+            trace = SessionTrace(
+                current="node_start",
+                purpose="validation" if self.validation_only else "column_sum",
+                simulated=self.simulation,
+            )
             terminal_state = "stopped"
             stop_reason = "normal_completion"
             settled_cu: str | None = None
             teardown_done = False
+            accepted: ShardExecutionReceipt | None = None
 
             def _destroy_immediately_on_init_fail() -> None:
                 nonlocal teardown_done, terminal_state, stop_reason
@@ -1672,106 +1796,121 @@ class ParallelColabDispatcher:
 
                 trace.resumed_step = start_step
                 trace.begin("compute")
-                # Execute remote verification script via Colab CLI (`exec`) with zero secrets/Holdout.
-                worker_script = session_scratch / f"run_{shard.shard_id}.py"
-                worker_script.write_text(
-                    "import pathlib, json\n"
-                    f"out = {{'shard_id': {shard.shard_id!r}, 'tier': {tier_plan.allocated_tier!r}, "
-                    f"'start_step': {start_step}, 'total_steps': {shard.total_steps}}}\n"
-                    f"pathlib.Path({f'out_{shard.shard_id}.json'!r}).write_text(json.dumps(out), encoding='ascii')\n",
-                    encoding="utf-8",
-                )
-                self.colab_cli.exec_script(
-                    session_name,
-                    worker_script,
-                    timeout_seconds=min(300, request.budget.max_wall_seconds),
-                )
-
-                for step_idx in range(start_step, shard.total_steps):
+                calculation = None
+                if self.program is not None:
+                    if prior_ckpt is not None:
+                        raise ColabDispatcherError("unexpected validation checkpoint")
+                    work = bind(
+                        self.program,
+                        pulled_by_slot[self.program.ref.identity_slot],
+                        experiment=shard.experiment_id,
+                        index=shard.shard_index,
+                        shards=shard.total_shards,
+                    )
+                    trace.program = self.program.key
+                    trace.inputs = work.key
                     if self._is_policy_revoked_threadsafe():
-                        terminal_state = "failed"
-                        stop_reason = "policy_revoked_mid_run"
-                        raise PolicyGrantError(
-                            "Policy revoked during shard execution",
-                            missing_items=("policy_revoked",),
-                        )
-                    step_val, step_obs = self.shard_step_kernel(
-                        ShardStepContext(
-                            request=request,
-                            shard=shard,
-                            step_index=step_idx,
-                            total_steps=shard.total_steps,
-                            tier_plan=tier_plan,
-                            pulled_results=pulled_by_slot,
-                            session_name=session_name,
-                        )
+                        raise ColabDispatcherError("policy revoked before compute")
+                    calculation = remote(
+                        work,
+                        cli=self.colab_cli,
+                        session=session_name,
+                        scratch=session_scratch,
+                        timeout=request.budget.max_wall_seconds,
+                        gpu=tier_plan.allocated_tier != "CPU",
                     )
-                    metric_sum += step_val
-                    obs_total += step_obs
+                    trace.engine = calculation.engine
+                    if self._is_policy_revoked_threadsafe():
+                        raise ColabDispatcherError("policy revoked after compute")
+                else:
+                    # Execute remote verification script via Colab CLI (`exec`) with zero secrets/Holdout.
+                    worker_script = session_scratch / f"run_{shard.shard_id}.py"
+                    worker_script.write_text(
+                        "import pathlib, json\n"
+                        f"out = {{'shard_id': {shard.shard_id!r}, 'tier': {tier_plan.allocated_tier!r}, "
+                        f"'start_step': {start_step}, 'total_steps': {shard.total_steps}}}\n"
+                        f"pathlib.Path({f'out_{shard.shard_id}.json'!r}).write_text(json.dumps(out), encoding='ascii')\n",
+                        encoding="utf-8",
+                    )
+                    self.colab_cli.exec_script(
+                        session_name,
+                        worker_script,
+                        timeout_seconds=min(300, request.budget.max_wall_seconds),
+                    )
 
-                    completed_now = step_idx + 1
-                    state_sha = format_sha256_digest(
-                        encode(
-                            [
-                                request.key,
-                                shard.experiment_id,
-                                shard.shard_id,
-                                completed_now,
-                                _format_dec(metric_sum),
-                                obs_total,
-                            ]
+                    for step_idx in range(start_step, shard.total_steps):
+                        if self._is_policy_revoked_threadsafe():
+                            terminal_state = "failed"
+                            stop_reason = "policy_revoked_mid_run"
+                            raise PolicyGrantError(
+                                "Policy revoked during shard execution",
+                                missing_items=("policy_revoked",),
+                            )
+                        self.shard_step_kernel(
+                            ShardStepContext(
+                                request=request,
+                                shard=shard,
+                                step_index=step_idx,
+                                total_steps=shard.total_steps,
+                                tier_plan=tier_plan,
+                                pulled_results=pulled_by_slot,
+                                session_name=session_name,
+                            )
                         )
-                    )
-                    self.arbitrator.save_checkpoint(
-                        ShardCheckpointRecord(
-                            schema=SHARD_CHECKPOINT_SCHEMA,
-                            plan_digest=request.key,
-                            experiment_id=shard.experiment_id,
-                            shard_id=shard.shard_id,
-                            completed_steps=completed_now,
-                            total_steps=shard.total_steps,
-                            partial_metric_sum=_format_dec(metric_sum),
-                            partial_observation_count=obs_total,
-                            saved_at=now_ts,
-                            state_digest=state_sha,
+                        # Only checkpoint validation progress. Never save a score or count.
+                        metric_sum = Decimal(0)
+                        obs_total = 0
+
+                        completed_now = step_idx + 1
+                        state_sha = format_sha256_digest(
+                            encode(
+                                [
+                                    request.key,
+                                    shard.experiment_id,
+                                    shard.shard_id,
+                                    completed_now,
+                                    _format_dec(metric_sum),
+                                    obs_total,
+                                ]
+                            )
                         )
-                    )
+                        self.arbitrator.save_checkpoint(
+                            ShardCheckpointRecord(
+                                schema=SHARD_CHECKPOINT_SCHEMA,
+                                plan_digest=request.key,
+                                experiment_id=shard.experiment_id,
+                                shard_id=shard.shard_id,
+                                completed_steps=completed_now,
+                                total_steps=shard.total_steps,
+                                partial_metric_sum=_format_dec(metric_sum),
+                                partial_observation_count=obs_total,
+                                saved_at=now_ts,
+                                state_digest=state_sha,
+                            )
+                        )
 
                 trace.begin("result")
-                wall_sec = max(1, min(30, request.budget.max_wall_seconds))
-                peak_vram = (
-                    0
-                    if tier_plan.allocated_tier == "CPU"
-                    else max(128, tier_plan.estimated_vram_mb)
+                wall_sec = max(
+                    1, (time.time_ns() // 1_000_000 - trace.started_ms + 999) // 1000
                 )
-                vram_rec: VramExecutionReceipt = tier_plan.finalize_receipt(
-                    peak_vram_mb=peak_vram,
-                    wall_seconds=wall_sec,
+                peak_vram = (
+                    (calculation.peak_cuda_bytes + 2**20 - 1) // 2**20
+                    if calculation
+                    else 0
+                    if tier_plan.allocated_tier == "CPU"
+                    else tier_plan.estimated_vram_mb
+                )
+                vram_rec = tier_plan.finalize_receipt(
+                    peak_vram_mb=peak_vram, wall_seconds=wall_sec
                 )
                 settled_cu = vram_rec.compute_units_charged
-
-                primary_val = metric_sum / Decimal(shard.total_steps)
-                bounded_ic = max(Decimal("-0.95"), min(Decimal("0.95"), primary_val))
-                single_asset = request.matrix_mode.tensor_shape[1] == 1
-                rank_ic_str = None if single_asset else _format_dec(bounded_ic)
-                net_ret_str = _format_dec(primary_val * Decimal("0.5"))
-                turnover_str = _format_dec(Decimal("0.12"))
-                exact_mode = (
-                    request.matrix_mode.verification_policy.mode == "exact_decimal"
-                )
-                abs_err_str = "0" if exact_mode else "0.0000001"
-                rel_err_str = "0" if exact_mode else "0.000001"
-
-                out_digest = format_sha256_digest(
-                    encode(
-                        [
-                            shard.experiment_id,
-                            shard.shard_id,
-                            _format_dec(primary_val),
-                            rank_ic_str,
-                            net_ret_str,
-                            turnover_str,
-                        ]
+                if wall_sec > request.budget.max_wall_seconds:
+                    raise ColabDispatcherError("compute exceeded wall budget")
+                out_digest = (
+                    "sha256:" + calculation.output_sha256
+                    if calculation
+                    else format_sha256_digest(
+                        encode(["validation.v1", shard.experiment_id, shard.shard_id])
                     )
                 )
                 receipt = ShardExecutionReceipt(
@@ -1788,14 +1927,21 @@ class ParallelColabDispatcher:
                     completed_steps=shard.total_steps,
                     pulled_partition_ids=tuple(sorted(set(pulled_part_ids))),
                     bytes_pulled=bytes_pulled,
-                    primary_metric_value=_format_dec(primary_val),
-                    rank_ic=rank_ic_str,
-                    net_return=net_ret_str,
-                    turnover=turnover_str,
-                    max_abs_error=abs_err_str,
-                    max_rel_error=rel_err_str,
+                    primary_metric_value=None,
+                    rank_ic=None,
+                    net_return=None,
+                    turnover=None,
+                    max_abs_error="0",
+                    max_rel_error="0",
                     output_digest=out_digest,
-                    vram_receipt=vram_rec.to_dict(),
+                    purpose=trace.purpose,
+                    computation=calculation,
+                    vram_receipt={
+                        **vram_rec.to_dict(),
+                        "simulated": self.simulation,
+                        "peak_basis": "observed" if calculation else "estimate",
+                        "cu_basis": "estimate",
+                    },
                     bootstrap_receipt=bootstrap_rec.to_dict(),
                     pull_context_audit=pull_audit,
                     completed_at=now_ts,
@@ -1803,6 +1949,7 @@ class ParallelColabDispatcher:
                 trace.begin("return")
                 self.arbitrator.commit_shard_receipt(receipt)
                 trace.output = receipt.output_digest
+                accepted = receipt
                 return receipt
 
             except ColabTierStockoutError as exc:
@@ -1859,22 +2006,18 @@ class ParallelColabDispatcher:
                     shard.shard_id,
                     session_name,
                 )
+                if accepted and accepted.computation:
+                    self._check_computation(accepted, record=True)
 
         raise GpuAllocationError(
             f"Exhausted {max_attempts} Colab retry attempts for {shard.shard_id}: {last_err}"
         )
 
-    def dispatch_plan(
-        self,
+    @staticmethod
+    def _hosted_request(
         raw_or_compiled: StudyRequestV4 | Mapping[str, Any] | str | bytes,
-        *,
-        catalog_envelopes: Mapping[tuple[str, str, str], Envelope] | None = None,
-        initial_tier_stock: Mapping[str, bool] | None = None,
-        now_ts: int | None = None,
-    ) -> DispatchPlanOutcome:
-        """Evaluate, arbitrate short leases, dispatch parallel Colab sessions, and merge shards."""
-        now = int(time.time()) if now_ts is None else now_ts
-
+        now: int,
+    ) -> StudyRequestV4:
         if isinstance(raw_or_compiled, StudyRequestV4):
             request = raw_or_compiled
         elif isinstance(raw_or_compiled, Mapping):
@@ -1887,6 +2030,21 @@ class ParallelColabDispatcher:
 
         if request.expires_at <= now:
             raise StudyV4Error("Cannot dispatch expired research.v4 plan")
+        if request.execution_venue != "hosted_colab":
+            raise StudyV4Error("Colab dispatch requires execution_venue=hosted_colab")
+        return request
+
+    def dispatch_plan(
+        self,
+        raw_or_compiled: StudyRequestV4 | Mapping[str, Any] | str | bytes,
+        *,
+        catalog_envelopes: Mapping[tuple[str, str, str], Envelope] | None = None,
+        initial_tier_stock: Mapping[str, bool] | None = None,
+        now_ts: int | None = None,
+    ) -> DispatchPlanOutcome:
+        """Evaluate, arbitrate short leases, dispatch parallel Colab sessions, and merge shards."""
+        now = int(time.time()) if now_ts is None else now_ts
+        request = self._hosted_request(raw_or_compiled, now)
 
         # 1. Production Health Guard (pauses new Colab allocations without killing active teardown!).
         health = self.health_signal.check_health(now_ts=now)
@@ -1954,6 +2112,26 @@ class ParallelColabDispatcher:
                 result_manifest=None,
             )
 
+        # Bind the controller-approved program before reserving any budget.
+        if not self.validation_only and (
+            self.program is None
+            or self.program.plan_digest != request.key
+            or self.program.ref not in shards[0].required_refs
+        ):
+            return DispatchPlanOutcome(
+                plan_digest=request.key,
+                status="program_required",
+                route="blocked",
+                restriction_reason="missing_or_mismatched_program",
+                total_shards=len(shards),
+                completed_shards=0,
+                colab_sessions_allocated=0,
+                skipped_for_24h_node_shards=(),
+                failover_taken_over_shards=(),
+                deduplicated_race_receipts=0,
+                shard_receipts={},
+                result_manifest=None,
+            )
         # 3. PolicyGrantLedger Auto-Grant (or manual study-grant.v2 fallback).
         approved, derivation_id, missing_items = self._authorize_plan(
             request, envelopes, now_ts=now
@@ -2049,15 +2227,22 @@ class ParallelColabDispatcher:
 
         # 6. Idempotent Deduplication & Deterministic Merge across all arrived shard receipts.
         all_receipts = self.arbitrator.list_committed_shard_receipts(request.key)
+        if self.program:
+            expected = {(s.experiment_id, s.shard_id) for s in shards}
+            for rec in all_receipts:
+                if (rec.experiment_id, rec.shard_id) in expected:
+                    self._check_computation(rec)
         winners, dedup_count, final_manifest = deduplicate_and_merge_shard_receipts(
             request, shards, all_receipts
         )
 
         if final_manifest is not None:
+            if final_manifest.program != (self.program.key if self.program else None):
+                raise ColabDispatcherError("report not bound to approved program")
             _put_and_verify_readback(
                 self.research_out,
-                f"results/{request.key}/research-v4-result.v1.json",
-                encode(final_manifest.to_dict()),
+                f"{self.scope}reports/{request.key}.json",
+                encode({**final_manifest.to_dict(), "simulated": self.simulation}),
                 immutable=False,
             )
             if derivation_id is not None and self.policy_ledger is not None:
@@ -2075,7 +2260,14 @@ class ParallelColabDispatcher:
                 except PolicyGrantError:
                     # Already settled on an earlier pass (idempotent re-merge).
                     pass
-            final_status = "verified_complete"
+            # Legacy simulated lease checks report their lifecycle only.
+            final_status = (
+                ("verified_complete" if self.simulation else "validation_complete")
+                if self.validation_only
+                else (
+                    "simulation_complete" if self.simulation else "computation_verified"
+                )
+            )
         elif skipped_for_24h:
             final_status = "monitoring_24h_node_leases"
         else:
@@ -2089,7 +2281,11 @@ class ParallelColabDispatcher:
         return DispatchPlanOutcome(
             plan_digest=request.key,
             status=final_status,
-            route="hosted_colab",
+            route="validation_only"
+            if self.validation_only
+            else "simulation"
+            if self.simulation
+            else "hosted_colab",
             restriction_reason=None,
             total_shards=len(shards),
             completed_shards=len(winners),
@@ -2117,10 +2313,18 @@ class ParallelColabDispatcher:
         ]
         outcomes: list[DispatchPlanOutcome] = []
         for rel in plan_files:
-            raw_bytes = self.research_in.get_bytes(rel, max_bytes=65_536)
+            try:
+                raw_bytes = self.research_in.get_bytes(rel, max_bytes=65_536)
+            except (SnapshotObjectNotFoundError, RemoteSnapshotIntegrityError):
+                continue
+            try:
+                request = self._hosted_request(raw_bytes, now)
+            except (ValueError, TypeError, RecursionError, PolicyGrantError):
+                # Isolate a bad queue entry, never suppress a dispatch failure.
+                continue
             outcomes.append(
                 self.dispatch_plan(
-                    raw_bytes,
+                    request,
                     catalog_envelopes=catalog_envelopes,
                     initial_tier_stock=initial_tier_stock,
                     now_ts=now,
