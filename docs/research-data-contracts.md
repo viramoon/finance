@@ -88,7 +88,8 @@
 ### 三类基础行情与事件 PIT 校验规则
 
 1. **股票与 ETF K 线（`1d` / `1m`）**：
-   - 绑定稳定 `instrument_id`、`listing_root`、IANA `timezone`、交易日历 `calendar`（如 `XNYS`）、复权口径 `adjustment_basis`（`raw_unadjusted` / `point_in_time_split` / `point_in_time_total_return`）及公司行动修订链 `CorporateActionRevision`。
+   - 绑定稳定 `instrument_id`、`listing_root`、IANA `timezone`、交易日历 `calendar`（如 `XNYS`）、复权口径 `adjustment_basis`（`raw_unadjusted` / `split_adjusted` / `point_in_time_split` / `point_in_time_total_return`）及公司行动修订链 `CorporateActionRevision`。
+   - [分钟分区](integrations/minute-source-plan.md)的 `split_adjusted` 只保存供应商口径，时点切片拒绝直接消费。须另行核验当时可得的公司行动和修订证据后重新构建时点版本。
    - 显式区分 6 种缺口状态码：`bar`（完整柱线）、`explicit_zero_volume`（上游明确报告零成交量，保持价格列为 `None`，严禁伪造零价格）、`settled_sparse`（收盘后多轮复核确认的稀疏无成交省略）、`market_closed`、`unlisted`、`missing`；后四类严禁任何零值填充。
    - `validate_pit_equity_slice` 结合 `PitUniverseMembershipEntry` 与公司行动披露时点，拦截未来指数成分回填至历史区间（`SurvivorshipBackfillError`）及未来拆股系数提前泄漏。
 2. **期权（链、成交、报价与持仓量 OI）**：

@@ -421,6 +421,15 @@ async fn radar_watermarks_and_coverage_drill_down_from_gaps_to_partition_receipt
             )
             .unwrap();
         }
+        // An independent dev product cannot advance the IBKR snapshot watermark.
+        db.execute(
+            "INSERT INTO publish_watermarks SELECT kind, 'feeds/thetadata/synthetic', 'dev',
+             version, object_digest, manifest_digest, dev_cutoff_ns, max_first_available_ts_ns,
+             revision_seq, partition_count, row_count, updated_at_ns
+             FROM publish_watermarks WHERE kind='dataset_bars' AND visibility_partition='holdout'",
+            [],
+        )
+        .unwrap();
     }
     fs::set_permissions(&wm_db_path, fs::Permissions::from_mode(0o600)).unwrap();
 
