@@ -289,13 +289,20 @@ fn file_digest(file: &File, bytes: u64) -> Result<String> {
 
 /// Reserve the fixed header first so even a large event is encoded only
 /// once. Allocation and validation finish before any rollover or file I/O.
+#[derive(Default)]
 struct FrameBuffer(Vec<u8>);
 
 impl FrameBuffer {
+    #[cfg(test)]
     fn encode(event: &Event, position: u64, generation: u64) -> Result<Vec<u8>> {
-        let mut frame = Self(vec![0; FRAME_HEADER + FRAME_POSITION]);
-        serde_json::to_writer(&mut frame, event)?;
-        let (header, body) = frame.0.split_at_mut(FRAME_HEADER);
+        Self::default().encode_into(event, position, generation)
+    }
+
+    fn encode_into(mut self, event: &Event, position: u64, generation: u64) -> Result<Vec<u8>> {
+        self.0.clear();
+        self.0.resize(FRAME_HEADER + FRAME_POSITION, 0);
+        serde_json::to_writer(&mut self, event)?;
+        let (header, body) = self.0.split_at_mut(FRAME_HEADER);
         header[..4].copy_from_slice(&(body.len() as u32).to_le_bytes());
         body[..8].copy_from_slice(&position.to_le_bytes());
         body[8..16].copy_from_slice(&generation.to_le_bytes());
@@ -303,7 +310,7 @@ impl FrameBuffer {
             .chain_update(body)
             .finalize();
         header[4..].copy_from_slice(&digest);
-        Ok(frame.0)
+        Ok(self.0)
     }
 }
 
@@ -428,6 +435,7 @@ pub(crate) struct WalWriter {
     index: SeekIndex,
     staged_position: u64,
     staged_bytes: u64,
+    scratch: FrameBuffer,
     poisoned: bool,
     _lock: directory::WriterLock,
 }
@@ -514,6 +522,7 @@ impl WalWriter {
             index,
             staged_position,
             staged_bytes,
+            scratch: FrameBuffer::default(),
             poisoned: false,
             _lock: lock,
         })
@@ -550,9 +559,14 @@ impl WalWriter {
         Ok(())
     }
 
-    /// Stages an event. Its position becomes confirmed only on a successful
-    /// flush. A rollover may first commit the preceding staged batch.
-    pub(crate) fn append(&mut self, event: &Event) -> Result<u64> {
+    #[cfg(test)]
+    fn append(&mut self, event: &Event) -> Result<u64> {
+        self.append_with_size(event).map(|(position, _)| position)
+    }
+
+    /// Stages an event, returning its position and JSON byte count (no WAL
+    /// envelope). A rollover may first commit the preceding staged batch.
+    pub(crate) fn append_with_size(&mut self, event: &Event) -> Result<(u64, usize)> {
         self.check_writeable()?;
         self.state.check_product(event)?;
         event.validate()?;
@@ -560,7 +574,8 @@ impl WalWriter {
             .staged_position
             .checked_add(1)
             .context("WAL position exhausted")?;
-        let frame = FrameBuffer::encode(event, position, self.generation())?;
+        let frame =
+            std::mem::take(&mut self.scratch).encode_into(event, position, self.generation())?;
         if self.staged_bytes + frame.len() as u64 > MAX_SEGMENT_BYTES {
             self.seal()?;
         }
@@ -580,7 +595,12 @@ impl WalWriter {
             self.generation(),
         );
         self.poisoned = false;
-        Ok(position)
+        let event_bytes = frame.len() - FRAME_HEADER - FRAME_POSITION;
+        // Reuse the hot path's allocation, but don't retain a multi-MiB outlier.
+        if frame.capacity() <= 64 * 1024 {
+            self.scratch.0 = frame;
+        }
+        Ok((position, event_bytes))
     }
 
     pub(crate) fn flush(&mut self) -> Result<u64> {

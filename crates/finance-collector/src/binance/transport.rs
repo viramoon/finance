@@ -80,13 +80,18 @@ impl Transport {
             .take(remaining)
             .read_until(b'\n', &mut self.partial)
             .await?;
-        let bytes = std::mem::take(&mut self.partial);
         ensure!(
-            bytes.ends_with(b"\n"),
+            self.partial.ends_with(b"\n"),
             "Binance transport closed or frame too large"
         );
-        // Never include upstream payloads in diagnostics.
-        Self::live_frame(&bytes)
+        // Only recycle complete frames. A cancelled read must keep its prefix.
+        let frame = Self::live_frame(&self.partial)?;
+        if self.partial.capacity() > 64 * 1024 {
+            self.partial = Vec::new();
+        } else {
+            self.partial.clear();
+        }
+        Ok(frame)
     }
 
     pub(super) fn live_frame(bytes: &[u8]) -> Result<Frame> {

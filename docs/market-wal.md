@@ -11,6 +11,7 @@
 - `publish(event, instrument, capability)` 校验 F1 结构、标的、产品和精度，并核对许可标签。生产者负责 F1 协议序号的分配、上游连续性判断和缺口报告。重投沿用同一流分区、epoch、seq、cursor 和内容，接收时钟可以更新。本地 WAL 记录每次合规投递，接收顺序与 F1 流位置独立。
 - `record_local=true` 时，`publish` 返回 `Staged(position)`。调用方按时间或批大小调用 `flush()`，用其返回的持久位置确认投递。文件达到滚动上限时写入端也会提交并封闭前一段，确认仍以成功的 `flush` 或 `seal` 返回值为准。`seal()` 提交当前批、封闭非空活动段并返回本地清单。`seal_for_backup()` 额外检查云备份授权。退出前调用方负责主动提交或封段。
 - 仅展示的产品只在进程内提供 `display_events()`，窗口最多 5 秒、256 条并受 16 MiB 的编码大小约束。调用方可在空闲时调用 `expire_display()` 释放内存。此路径不创建任何行情文件或持久状态。缺少展示与落盘权限时返回 `Denied`。投影只把已获准落盘的事件转换为归档与查询索引，F6 等非展示计算由调用方另行检查 `derive_non_display`。
+- 展示窗口按事件 JSON 的实际 UTF-8 字节数计量。仅展示时直接计数，同时落盘时复用 WAL 编码得到的正文长度，扣除帧头、位置和代际。WAL 写者复用每个产品至多 64 KiB 的编码缓冲，超出时在本帧写完后释放。Binance 观察者按展示许可借用已通过校验的事件，回调不会提前确认落盘。
 - `report_quality(QualityReport)` 记录流的 `channel`、`instrument_id`、含端点的 UTC 纳秒区间、原因、恢复类别与计数，重复报告同一区间和相同内容时幂等。原因包括 `license_skip`、`rotation`、`source_rate_limit`、`disconnected`、`source_gap` 和 `storage_unavailable`。恢复类别为 `tick_backfilled`（已逐笔补齐）、`bar_backfilled`（仅 bar 补齐）、`book_restored_from_snapshot`（从新快照恢复当前簿）、`history_unrecoverable`（历史缺口不可补）。`outcome: null` 表示待恢复，`count: null` 表示数量未知。计数为恢复的条目数，或不可恢复区间内已知缺失的条目数。有落盘权限的产品将报告保存在本机。其余产品仅在内存中保存最多 256 条，`MarketIngress::quality()` 只返回收到后 5 秒内的记录，期间的重复报告沿用首次到期时间。写入时清理过期质量记录，空闲适配器可调用 `expire_display()` 释放这些记录的内存。
 - `report_quality_batch` 一次接收同一产品的多条报告。全批区间通过校验后，按首次出现顺序去重追加。已有报告及批内的重复项均跳过。落盘产品沿用 `quality.json` 数组格式，每批最多原子替换一次，重复整批不写文件。Binance、Hyperliquid 断线及恢复和期权历史核验按产品汇总同批报告。
 

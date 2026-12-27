@@ -59,14 +59,15 @@ pub async fn run(
 
 pub(super) trait Session {
     // The original fixture transport replays archived depth snapshots.
-    const MAX_DEPTH: u32 = wire::SNAPSHOT_LIMIT;
+    const LIVE: bool = false;
+    const MAX_DEPTH: u32 = if Self::LIVE { 1 } else { wire::SNAPSHOT_LIMIT };
 
     fn next(&mut self) -> impl Future<Output = Result<Frame>>;
     fn close(&mut self) -> impl Future<Output = Result<()>>;
 }
 
 impl Session for Transport {
-    const MAX_DEPTH: u32 = 1;
+    const LIVE: bool = true;
 
     async fn next(&mut self) -> Result<Frame> {
         self.next().await
@@ -179,7 +180,6 @@ struct Product {
     capability: Capability,
     ingress: MarketIngress,
     license: finance_market_protocol::Token,
-    display_live: bool,
     base_epoch: u64,
 }
 
@@ -204,7 +204,14 @@ struct Stream {
     epoch: u64,
     seq: u64,
     last_receive: Option<u64>,
+    price_deadline: Option<Instant>,
     gap: Option<(u64, GapCause)>,
+}
+
+impl Stream {
+    fn price_clock_regressed(&self, received: u64) -> bool {
+        self.price_deadline.is_some() && self.last_receive.is_some_and(|last| received < last)
+    }
 }
 
 struct Observation {
@@ -249,6 +256,8 @@ impl Product {
                 .checked_add(1)
                 .context("Binance sequence exhausted")?;
         }
+        let admitted = Instant::now();
+        let published = now()?;
         let event = Event {
             schema_version: self.capability.schema_version,
             channel: channel.name().parse()?,
@@ -259,7 +268,7 @@ impl Product {
             venue: instrument.venue.clone(),
             exchange_ts: observation.exchange.map(Into::into),
             receive_ts: observation.receive.into(),
-            first_available_ts: now()?.max(observation.receive).into(),
+            first_available_ts: published.max(observation.receive).into(),
             epoch: stream.epoch.into(),
             seq: stream.seq.into(),
             cursor: format!("{}:{}", stream.epoch, stream.seq).parse()?,
@@ -271,14 +280,22 @@ impl Product {
                 .transpose()?,
             message: observation.message,
         };
-        if self.display_live {
-            self.ingress
-                .publish(event.clone(), instrument, &self.capability)?;
-            observer.display(&event);
-        } else {
-            self.ingress.publish(event, instrument, &self.capability)?;
-        }
+        self.ingress
+            .publish_with_display(event, instrument, &self.capability, |event| {
+                observer.display(event)
+            })?;
         if observation.exchange.is_some() {
+            let price = channel == Channel::Depth
+                || (channel == Channel::Trades && self.capability.max_depth == 0);
+            if price
+                && (stream.price_deadline.is_none()
+                    || stream.last_receive != Some(observation.receive))
+            {
+                // Charge time spent in the transport queue against the same
+                // timeout. Never compare the exchange clock to our system clock.
+                let age = Duration::from_nanos(published.saturating_sub(observation.receive));
+                stream.price_deadline = Some(admitted + SESSION_TIMEOUT.saturating_sub(age));
+            }
             let observed = stream.last_receive.unwrap_or(0).max(observation.receive);
             stream.last_receive = Some(observed);
             if let Some((from, cause)) = stream.gap.take() {
@@ -352,7 +369,6 @@ impl<'a, O: Observer> Feed<'a, O> {
                     capability,
                     ingress,
                     license: policy.license,
-                    display_live: policy.display_live,
                     base_epoch,
                 },
             );
@@ -373,29 +389,58 @@ impl<'a, O: Observer> Feed<'a, O> {
         Ok(())
     }
 
-    async fn session(
+    async fn session<T: Session>(
         &mut self,
-        session: &mut impl Session,
+        session: &mut T,
         stop: &mut watch::Receiver<bool>,
     ) -> Result<End> {
         let mut timer = interval(FLUSH_INTERVAL);
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let mut idle = Instant::now() + SESSION_TIMEOUT;
-        let mut syncing = Some(idle);
+        let mut deadline = Instant::now() + SESSION_TIMEOUT;
+        let mut syncing = true;
         let mut metadata = BTreeSet::new();
         loop {
             if *stop.borrow() {
                 return Ok(End::Stopped);
             }
+            // Only rescan the symbols at the earliest outstanding deadline.
+            // Other symbols, context and repeated IDs cannot extend it.
+            if Instant::now() >= deadline {
+                if syncing || !T::LIVE {
+                    return Ok(End::Disconnect);
+                }
+                deadline = self.price_deadline()?;
+                if deadline <= Instant::now() {
+                    return Ok(End::Disconnect);
+                }
+            }
             tokio::select! {
+                biased;
                 _ = stop.changed() => return Ok(End::Stopped),
+                _ = sleep_until(deadline) => continue,
                 _ = timer.tick() => self.flush()?,
-                _ = sleep_until(idle.min(syncing.unwrap_or(idle))) => return Ok(End::Disconnect),
                 frame = session.next() => {
                     let Ok(frame) = frame else { return Ok(End::Disconnect) };
-                    idle = Instant::now() + SESSION_TIMEOUT;
                     if let Frame::Failure { status, retry_after } = frame {
                         return Ok(status.map_or(End::Disconnect, |code| End::Http { code, retry_after }));
+                    }
+                    if !T::LIVE {
+                        // The archived depth replay intentionally uses historical timestamps.
+                        if !syncing {
+                            deadline = Instant::now() + SESSION_TIMEOUT;
+                        }
+                    } else if let Frame::Stream { received, .. } | Frame::Interest { received, .. } = &frame {
+                        let at = Instant::now();
+                        let Some(age) = now()?.checked_sub(*received) else { return Ok(End::Disconnect) };
+                        let age = Duration::from_nanos(age);
+                        if age >= SESSION_TIMEOUT {
+                            return Ok(End::Disconnect);
+                        }
+                        if !syncing {
+                            // A backed-up pipe can bring the next check forward.
+                            // Only admitted per-symbol prices may push it back.
+                            deadline = deadline.min(at + (SESSION_TIMEOUT - age));
+                        }
                     }
                     if let Frame::Metadata { market, data } = frame {
                         ensure!(metadata.insert(market), "duplicate Binance metadata frame");
@@ -404,8 +449,16 @@ impl<'a, O: Observer> Feed<'a, O> {
                     } else if let Some(end) = self.data(frame, &metadata)? {
                         return Ok(end);
                     }
-                    if syncing.is_some() && self.live() {
-                        syncing = None;
+                    if syncing && self.live() {
+                        syncing = false;
+                        if T::LIVE {
+                            deadline = self.price_deadline()?;
+                            if deadline <= Instant::now() {
+                                return Ok(End::Disconnect);
+                            }
+                        } else {
+                            deadline = Instant::now() + SESSION_TIMEOUT;
+                        }
                         self.observer.status(Status::Live);
                     }
                 }
@@ -470,6 +523,7 @@ impl<'a, O: Observer> Feed<'a, O> {
                     epoch: product.base_epoch,
                     seq: 0,
                     last_receive: None,
+                    price_deadline: None,
                     gap: None,
                 };
                 product.publish(
@@ -507,6 +561,22 @@ impl<'a, O: Observer> Feed<'a, O> {
             })
     }
 
+    fn price_deadline(&self) -> Result<Instant> {
+        self.markets
+            .values()
+            .flatten()
+            .map(|symbol| {
+                let stream = symbol
+                    .streams
+                    .get(&Channel::Depth)
+                    .unwrap_or_else(|| &symbol.streams[&Channel::Trades]);
+                stream.price_deadline
+            })
+            .min()
+            .flatten()
+            .context("missing live Binance price deadline")
+    }
+
     fn data(&mut self, frame: Frame, metadata: &BTreeSet<Market>) -> Result<Option<End>> {
         match frame {
             Frame::Stream {
@@ -527,6 +597,9 @@ impl<'a, O: Observer> Feed<'a, O> {
                 let (index, state) = locate(&mut self.markets, metadata, market, &symbol)?;
                 if state.last_ticker.is_some_and(|previous| previous >= id) {
                     return Ok(None);
+                }
+                if state.streams[&Channel::Depth].price_clock_regressed(received) {
+                    return Ok(Some(End::Disconnect));
                 }
                 // bookTicker updates replace both sides. Native IDs need not be contiguous.
                 ensure!(
@@ -641,6 +714,9 @@ impl<'a, O: Observer> Feed<'a, O> {
                     let id = observation.native.expect("Binance trade ID");
                     if state.last_trade.is_some_and(|last| last >= id) {
                         return Ok(None);
+                    }
+                    if state.streams[&Channel::Trades].price_clock_regressed(received) {
+                        return Ok(Some(End::Disconnect));
                     }
                     state.last_trade = Some(id);
                 }
@@ -757,6 +833,7 @@ impl<'a, O: Observer> Feed<'a, O> {
                 symbol.book = Book::default();
                 symbol.last_ticker = None;
                 for (&channel, stream) in &mut symbol.streams {
+                    stream.price_deadline = None;
                     if stream.gap.is_some() {
                         continue;
                     }

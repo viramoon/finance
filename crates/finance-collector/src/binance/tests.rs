@@ -559,3 +559,220 @@ async fn continuous_depth_with_invalid_tick_or_lot_resets_and_restores_book() {
         }));
     }
 }
+
+/// Replay the production L1 contract, including a partial outage while other
+/// subscriptions remain busy. Keep arrivals intact across timer cancellations.
+struct TimedL1(VecDeque<(Instant, Frame)>);
+
+impl TimedL1 {
+    fn new(arrivals: Vec<(u64, Value)>) -> Self {
+        let start = Instant::now();
+        Self(
+            arrivals
+                .into_iter()
+                .map(|(seconds, data)| {
+                    (
+                        start + Duration::from_secs(seconds),
+                        serde_json::from_value(data).unwrap(),
+                    )
+                })
+                .collect(),
+        )
+    }
+}
+
+impl Session for TimedL1 {
+    const LIVE: bool = true;
+    async fn next(&mut self) -> anyhow::Result<Frame> {
+        let Some((at, _)) = self.0.front() else {
+            return pending().await;
+        };
+        tokio::time::sleep_until(*at).await;
+        let (_, mut frame) = self.0.pop_front().unwrap();
+        // Zero means a timely arrival. Nonzero timestamps model a blocked pipe.
+        if let Frame::Stream { received, .. } = &mut frame
+            && *received == 0
+        {
+            *received = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+                .try_into()?;
+        }
+        Ok(frame)
+    }
+    async fn close(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+fn ticker(id: u64, received: u64) -> Value {
+    json!({"type":"stream","market":"perpetual","received": received,
+        "data":{"e":"bookTicker","E":1,"s":"BTCUSDT","u":id,
+            "b":"12.12","a":"12.13","B":"1.004","A":"2.123"}})
+}
+
+#[tokio::test(start_paused = true)]
+async fn funding_and_duplicate_tickers_cannot_mask_a_stalled_book() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = config(false, true);
+    let (_shutdown, stop) = watch::channel(false);
+    let mut observer = Capture::default();
+    let start = Instant::now();
+    let mut attempts = 0;
+    run_with(&cfg, tmp.path(), stop, &mut observer, |_| {
+        attempts += 1;
+        if attempts == 1 {
+            Ok(TimedL1::new(vec![
+                (0, metadata("perpetual")),
+                (0, ticker(1, 0)),
+                (15, ticker(2, 0)),
+                (25, ticker(2, 0)),
+                (
+                    39,
+                    json!({"type":"stream","market":"perpetual","received":0,
+                    "data":{"e":"markPriceUpdate","s":"BTCUSDT","E":1000,"r":"0.000001","T":2000}}),
+                ),
+                (50, failure(451, None)),
+            ]))
+        } else {
+            assert_eq!(attempts, 2);
+            assert!((45..=46).contains(&start.elapsed().as_secs()));
+            Ok(TimedL1::new(vec![
+                (0, metadata("perpetual")),
+                (0, ticker(3, 0)),
+                (0, failure(451, None)),
+            ]))
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(attempts, 2);
+    assert_eq!(
+        observer
+            .statuses
+            .iter()
+            .filter(|&&s| s == Status::Live)
+            .count(),
+        2
+    );
+    assert!(observer.statuses.contains(&Status::Recovering));
+    let records = events(tmp.path(), PERP_PRODUCT);
+    let depth: Vec<_> = records
+        .iter()
+        .filter(|e| e.channel.as_str() == "depth")
+        .collect();
+    assert!(matches!(depth[3].message, Message::Gap(_)));
+    assert!(matches!(depth[4].message, Message::Reset(_)));
+    assert!(matches!(depth[5].message, Message::Snapshot(_)));
+    for pair in depth.windows(2) {
+        pair[1].validate_successor(pair[0]).unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_or_future_frames_never_restore_live_or_reach_the_wal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = config(false, true);
+    let (_shutdown, stop) = watch::channel(false);
+    let mut observer = Capture::default();
+    let mut attempts = 0;
+    run_with(&cfg, tmp.path(), stop, &mut observer, |_| {
+        attempts += 1;
+        let received = match attempts {
+            1 => 1_500_000_000,
+            2 => u64::MAX,
+            3 => 0,
+            _ => panic!("unexpected retry"),
+        };
+        let mut arrivals = vec![(0, metadata("perpetual")), (0, ticker(attempts, received))];
+        if received == 0 {
+            arrivals.push((0, failure(451, None)));
+        }
+        Ok(TimedL1::new(arrivals))
+    })
+    .await
+    .unwrap();
+    assert_eq!(attempts, 3);
+    assert_eq!(
+        observer
+            .statuses
+            .iter()
+            .filter(|&&s| s == Status::Live)
+            .count(),
+        1
+    );
+    let records = events(tmp.path(), PERP_PRODUCT);
+    for batch in [&records, &observer.events] {
+        let ids: Vec<_> = batch
+            .iter()
+            .filter_map(|e| e.native_id.as_ref().map(|id| id.as_str()))
+            .collect();
+        assert_eq!(ids, ["3"]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn liquid_spot_pairs_cannot_keep_a_silent_pair_live() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = config(true, false);
+    let (_shutdown, stop) = watch::channel(false);
+    let trade = |symbol: &str, id: u64| {
+        json!({"type":"stream","market":"spot","received":0,
+        "data":{"e":"trade","s":symbol,"E":1000,"T":999,"t":id,"p":"10.010","q":"0.001","m":true}})
+    };
+    let mut sessions = VecDeque::from([
+        TimedL1::new(vec![
+            (0, metadata("spot")),
+            (0, trade("BTCUSDT", 1)),
+            (0, trade("ETHUSDT", 1)),
+            (0, trade("SOLUSDT", 1)),
+            (20, trade("BTCUSDT", 2)),
+            (20, trade("ETHUSDT", 2)),
+            (35, failure(451, None)),
+        ]),
+        TimedL1::new(vec![(0, failure(451, None))]),
+    ]);
+    let mut observer = Capture::default();
+    run_with(&cfg, tmp.path(), stop, &mut observer, |_| {
+        Ok(sessions.pop_front().unwrap())
+    })
+    .await
+    .unwrap();
+    assert!(sessions.is_empty());
+    assert!(observer.statuses.contains(&Status::Live));
+    assert!(observer.statuses.contains(&Status::Recovering));
+}
+
+#[tokio::test(start_paused = true)]
+async fn advancing_ticker_id_cannot_roll_back_the_receive_clock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = config(false, true);
+    let (_shutdown, stop) = watch::channel(false);
+    let mut observer = Capture::default();
+    let earlier = (std::time::SystemTime::now() - Duration::from_secs(1))
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    let mut sessions = VecDeque::from([
+        TimedL1::new(vec![
+            (0, metadata("perpetual")),
+            (0, ticker(1, 0)),
+            (1, ticker(2, earlier)),
+            (2, failure(451, None)),
+        ]),
+        TimedL1::new(vec![(0, failure(451, None))]),
+    ]);
+    run_with(&cfg, tmp.path(), stop, &mut observer, |_| {
+        Ok(sessions.pop_front().unwrap())
+    })
+    .await
+    .unwrap();
+    assert!(sessions.is_empty());
+    assert!(observer.statuses.contains(&Status::Recovering));
+    assert!(
+        !observer
+            .events
+            .iter()
+            .any(|e| e.native_id.as_ref().is_some_and(|id| id.as_str() == "2"))
+    );
+}
