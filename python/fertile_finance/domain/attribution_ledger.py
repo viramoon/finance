@@ -70,6 +70,19 @@ class Sizing:
 
 
 @dataclass(frozen=True)
+class LockedQuantity:
+    """A known sizing outcome, including a budget rejection before submission."""
+
+    requested: int
+
+    def __post_init__(self):
+        check_int(self.requested, low=0, high=10**9)
+
+    def quantity(self, cash: D, per_unit: D, fees: Cost) -> int:
+        return self.requested
+
+
+@dataclass(frozen=True)
 class Equity:
     """Explicit, previously simulated whole-share prices for the separate ETF leg."""
 
@@ -110,7 +123,7 @@ class Entry:
     key: str
     entry_ns: int
     exit_ns: int
-    sizing: Sizing
+    sizing: Sizing | LockedQuantity
     leg: Equity | Option
 
     def __post_init__(self):
