@@ -132,11 +132,8 @@ fn dated_reference_contracts_require_exact_venue_expiry_and_multiplier() {
     );
 }
 
+use super::super::{MarketReplay, MarketWrite, ReplayHistoricalBar, TickType};
 use crate::market::{MarketEvent, MarketSubscription, QuoteField, ScannerCode};
-use ibapi::{
-    contracts::tick_types::TickType,
-    replay::{MarketReplay, MarketWrite, ReplayHistoricalBar},
-};
 
 async fn gateway_replay() -> (MarketReplay, PaperMarket) {
     let (replay, client) =

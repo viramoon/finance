@@ -17,6 +17,8 @@ use crate::{PaperPeer, Session, market_connection_error};
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, Utc};
 use finance_market_protocol::DecimalText;
+#[cfg(test)]
+use ibapi::replay::{MarketReplay, MarketWrite, ReplayHistoricalBar};
 use ibapi::{
     Error as SdkError,
     contracts::{
@@ -24,8 +26,8 @@ use ibapi::{
         tick_types::TickType,
     },
     market_data::{
-        MarketDataType as IbDataType,
-        historical::{BarTimestamp, ExactHistoricalBar},
+        MarketDataType as IbDataType, TradingHours,
+        historical::{self, BarSize, BarTimestamp, ExactHistoricalBar, WhatToShow},
         realtime::{ExactTickTypes, TickTypes, generic_tick},
     },
     prelude::StreamExt,
@@ -182,6 +184,57 @@ fn sdk_query(query: &ContractQuery) -> Result<Contract, MarketError> {
         }),
         _ => Err(MarketError::InvalidRequest),
     }
+}
+
+async fn extended_minutes(
+    peer: &PaperPeer,
+    contract: &Contract,
+    anchor: time::OffsetDateTime,
+) -> Result<Vec<ExactHistoricalBar>, MarketError> {
+    // The exact RTH helper cannot request extended trading.
+    // If a finite extended request times out, drop this peer
+    // rather than reusing its still outstanding capacity.
+    let request = peer
+        .client
+        .historical_data(contract, BarSize::Min)
+        .duration(historical::Duration::days(1))
+        .ending(anchor)
+        .what_to_show(WhatToShow::Trades)
+        .trading_hours(TradingHours::Extended)
+        .fetch();
+    match tokio::time::timeout(Duration::from_secs(35), request)
+        .await
+        .map_err(|_| MarketError::Disconnected)?
+    {
+        Err(e) => minute_error(e).map_or_else(|| Ok(Vec::new()), Err),
+        Ok(page) => future_page(page),
+    }
+}
+
+fn future_page(page: historical::HistoricalData) -> Result<Vec<ExactHistoricalBar>, MarketError> {
+    if page.start <= time::OffsetDateTime::UNIX_EPOCH || page.end < page.start {
+        return Err(MarketError::IncompleteResponse);
+    }
+    page.bars
+        .into_iter()
+        .map(|bar| {
+            // The SDK's extended builder supplies binary64 fields, including
+            // default zero for malformed volume. The selected futures trade in
+            // whole contracts. Reject zero, fractions and unsafe integer ranges.
+            let volume = bar
+                .volume
+                .to_string()
+                .parse::<u64>()
+                .ok()
+                .filter(|n| (1..=9_007_199_254_740_991).contains(n))
+                .ok_or(MarketError::IncompleteResponse)?;
+            Ok(ExactHistoricalBar {
+                date: bar.date,
+                ohlc: [bar.open, bar.high, bar.low, bar.close].map(|value| value.to_string()),
+                volume: Some(volume.to_string()),
+            })
+        })
+        .collect()
 }
 
 // HMDS reuses 162 and 165 for different failures. Never expose the notice

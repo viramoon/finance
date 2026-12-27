@@ -9,10 +9,6 @@ use crate::historical::OptionMinuteBar;
 use crate::market::{index_venue, option_market_date, reference::dated_future};
 use chrono::{DateTime, NaiveDate, Utc};
 use finance_market_protocol::ClosedBar;
-use ibapi::market_data::{
-    TradingHours,
-    historical::{self, BarSize, WhatToShow},
-};
 use std::{
     sync::{Arc, Weak},
     time::Duration,
@@ -240,25 +236,7 @@ impl PaperMarket {
         self.peer
             .while_connected(async {
                 let bars = if target.contract.security_type == SecurityType::Future {
-                    // The exact RTH helper cannot request extended trading.
-                    // If a finite extended request times out, drop this peer
-                    // rather than reusing its still outstanding capacity.
-                    let request = self
-                        .peer
-                        .client
-                        .historical_data(&target.contract, BarSize::Min)
-                        .duration(historical::Duration::days(1))
-                        .ending(anchor)
-                        .what_to_show(WhatToShow::Trades)
-                        .trading_hours(TradingHours::Extended)
-                        .fetch();
-                    match tokio::time::timeout(Duration::from_secs(35), request)
-                        .await
-                        .map_err(|_| MarketError::Disconnected)?
-                    {
-                        Err(e) => return minute_error(e).map_or_else(|| Ok(Vec::new()), Err),
-                        Ok(page) => future_page(page)?,
-                    }
+                    super::extended_minutes(&self.peer, &target.contract, anchor).await?
                 } else {
                     let result = tokio::time::timeout(
                         Duration::from_secs(40),
@@ -285,32 +263,6 @@ impl PaperMarket {
             })
             .await
     }
-}
-
-fn future_page(page: historical::HistoricalData) -> Result<Vec<ExactHistoricalBar>, MarketError> {
-    if page.start <= OffsetDateTime::UNIX_EPOCH || page.end < page.start {
-        return Err(MarketError::IncompleteResponse);
-    }
-    page.bars
-        .into_iter()
-        .map(|bar| {
-            // The SDK's extended builder supplies binary64 fields, including
-            // default zero for malformed volume. The selected futures trade in
-            // whole contracts. Reject zero, fractions and unsafe integer ranges.
-            let volume = bar
-                .volume
-                .to_string()
-                .parse::<u64>()
-                .ok()
-                .filter(|n| (1..=9_007_199_254_740_991).contains(n))
-                .ok_or(MarketError::IncompleteResponse)?;
-            Ok(ExactHistoricalBar {
-                date: bar.date,
-                ohlc: [bar.open, bar.high, bar.low, bar.close].map(|value| value.to_string()),
-                volume: Some(volume.to_string()),
-            })
-        })
-        .collect()
 }
 
 fn exact_minute(
