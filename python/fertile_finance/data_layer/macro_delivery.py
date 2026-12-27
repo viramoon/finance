@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from time import time_ns
 from urllib.parse import urlsplit
 from zipfile import ZipFile, ZipInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ..core.atomic_file import create_new
 from ..core.macro_event import SECOND, SOURCE, TEXT, check_event, nanos
@@ -73,7 +74,7 @@ _REQUIRED: frozenset[str] = frozenset(
 )
 _EXTRA_DETAILS = frozenset(
     "issuer issuer_id fiscal_period currency split_basis eps_basis cik lei isin period_start "
-    "period_end basis previous_scheduled_ns sample_size".split()
+    "period_end basis previous_scheduled_ns sample_size source_tz snapshot_version".split()
 )
 
 
@@ -135,6 +136,17 @@ def import_evidence(archive: MacroArchive, alias: str, path: Path) -> dict:
     extra = data.get("details", {})
     if not isinstance(extra, dict) or extra.keys() - _EXTRA_DETAILS:
         raise ValueError("invalid review details")
+    if "source_tz" in extra:
+        try:
+            ZoneInfo(extra["source_tz"])
+        except (TypeError, ZoneInfoNotFoundError):
+            raise ValueError("unknown source timezone") from None
+    if "snapshot_version" in extra and (
+        not isinstance(extra["snapshot_version"], str)
+        or not TEXT.fullmatch(extra["snapshot_version"])
+        or not extra["snapshot_version"].strip()
+    ):
+        raise ValueError("invalid supplier snapshot version")
     if "previous_scheduled_ns" in extra:
         nanos(extra["previous_scheduled_ns"])
     if (
