@@ -498,3 +498,48 @@ class Equities(unittest.TestCase):
                 guard.close()
                 self.assertIsNone(read())
         self.assertFalse((self.base / "databento-l1.sock").exists())
+
+    def test_hot_csv_must_not_relabel_minutes_or_depth_as_fine_l1(self):
+        hot = HotCache(
+            self.base,
+            self.mini,
+            dict(symbols=["AAA"], hot_sessions=1, max_bytes=100000),
+        )
+        for schema, extra in (
+            ("ohlcv-1s", dict(rtype=33)),
+            ("mbp-1", dict(rtype="mbp-10")),
+            ("tbbo", dict(bid_px_01="1")),
+            ("trades", dict(rtype="mbo")),
+        ):
+            with self.assertRaisesRegex(ValueError, "wrong hot observation"):
+                hot.write(
+                    "AAA",
+                    schema,
+                    DAY,
+                    [dict(second("AAA", 0), schema=schema, **extra)],
+                    now=CLOSE,
+                )
+        self.assertEqual(list(hot.root.glob("*.parquet")), [])
+
+    def test_disconnect_commits_accepted_tail_and_closes_stream(self):
+        self.ingest()
+        live = dict(series="mini", schemas=["ohlcv-1m"], symbols=["EXAMPLE"])
+
+        def frames():
+            yield SimpleNamespace(**minute(0), rtype="ohlcv-1m", publisher_id=95)
+            raise ConnectionError("synthetic interruption")
+
+        with (
+            patch.object(feed, "sdk") as sdk,
+            patch.object(feed, "time_ns", return_value=CLOSE),
+        ):
+            stream = sdk.return_value.Live.return_value
+            stream.__iter__.return_value = frames()
+            stream.symbology_map = {41: "EXAMPLE"}
+            with self.assertRaises(ConnectionError):
+                feed.stream(
+                    self.base, self.mini, self.history.secret, live, b"synthetic", None
+                )
+            stream.terminate.assert_called_once()
+        with storage.store(self.base) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM bars").fetchone()[0], 1)

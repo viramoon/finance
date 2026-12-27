@@ -365,9 +365,13 @@ def stream(
                                 flush(force=True)
             except (KeyError, ValueError, TypeError):
                 record("databento", "data_anomaly")
-        flush(force=True)
     finally:
-        if guard:
-            guard.client = None
-        record("databento", "disconnect")
-        client.terminate()
+        try:
+            # LiveIterator also ends by raising on a lost connection. Preserve
+            # already accepted events, subject to the same final grant check.
+            flush(force=True)
+        finally:
+            if guard:
+                guard.client = None
+            record("databento", "disconnect")
+            client.terminate()

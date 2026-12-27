@@ -22,6 +22,12 @@ from .ingest_universe import SYMBOL
 SECOND = 1_000_000_000
 L1 = {"mbp-1", "tbbo", "trades"}
 HOT = L1 | {"ohlcv-1s"}
+HOT_RECORDS = {
+    "ohlcv-1s": ("32", "ohlcv-1s"),
+    "tbbo": ("1", "mbp-1"),
+    "mbp-1": ("1", "mbp-1"),
+    "trades": ("0", "mbp-0"),
+}
 # Databento 0.94 publisher IDs. A mapped export can supply a dataset
 # declaration instead. Contradictory metadata must never cross streams.
 PUBLISHER = {"EQUS.SUMMARY": 90, "EQUS.MINI": 95}
@@ -214,6 +220,21 @@ class HotCache:
             if (
                 row.get("symbol") != symbol
                 or row.get("schema") != schema
+                or ("rtype" in row and str(row["rtype"]) not in HOT_RECORDS[schema])
+                or any(
+                    field.startswith(
+                        (
+                            "bid_px_",
+                            "ask_px_",
+                            "bid_sz_",
+                            "ask_sz_",
+                            "bid_ct_",
+                            "ask_ct_",
+                        )
+                    )
+                    and not field.endswith("_00")
+                    for field in row
+                )
                 or not session.opens <= stamp < session.closes
                 or stamp > now
                 or len(batch) >= 65536

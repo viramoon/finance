@@ -39,8 +39,8 @@ sudo ./install.sh production
 ```
 
 - Definitions 使用审核过的规范化 CSV，列为 `symbol,venue,asset,since,until,available_ns,version`。保留历史退市区间，未终止的 until 留空。行动与因子用 `symbol,day,action,factor,available_ns,version`。按原始公开时间和版本查询，不改写 OHLC。由授权数据准备端更新文件并原子替换，写者持续重读。未提供历史名录时不能把今天的成分外推到过去。
-- 支持映射完整的 DBN、DBN.ZST 或 CSV。分钟 CSV 必备 `ts_event,symbol,instrument_id,open,high,low,close,volume`。并须保留 dataset 或 publisher_id（SUMMARY 为 90，MINI 为 95）。使用 UTC 起始纳秒、整数纳美元、整数数量。输入须与指定产品、schema、供应商标识和有效名录相符。保留原始精度和真实缺口。仅完整常规交易时段或完整日线进入 History 并核验双副本。缺柱留在暂存库，不合成无成交柱，不用另一个产品补齐。
-- 启用外部请求前，核实实际产品、许可和供应商端硬费用限制。将以下获准字段合并到同一私有对象。省略不用的部分。历史逐批询价，只有明确批准免计量且报价为零才下载。不会用研究优先级扩大已批历史范围。实际可用日随授权和发布进度变化。
+- 支持映射完整的 DBN、DBN.ZST 或 CSV。分钟 CSV 必备 `ts_event,symbol,instrument_id,open,high,low,close,volume`。并须保留 dataset 或 publisher_id（SUMMARY 为 90，MINI 为 95）。使用 UTC 起始纳秒、整数纳美元、整数数量。官方 SDK 导出 CSV 时指定 `pretty_px=False`、`pretty_ts=False`、`map_symbols=True`，保留原始 rtype。避免任何多档字段，即使只需第一档也不能输入深度文件。输入须与指定产品、schema、供应商标识和有效名录相符。保留原始精度和真实缺口。仅完整常规交易时段或完整日线进入 History 并核验双副本。缺柱留在暂存库，不合成无成交柱，不用另一个产品补齐。
+- 启用外部请求前，核实实际产品、许可和供应商端硬费用限制。将以下获准字段合并到同一私有对象。省略不用的部分。历史逐批询价，只有明确批准免计量且报价为零才下载。不会用研究优先级扩大已批历史范围。实际可用日随授权和发布进度变化。每批最多 128 只，交付中出现 partial 或 not_found 时整批延期，15 分钟后可重试。
 
 ```json
 {
