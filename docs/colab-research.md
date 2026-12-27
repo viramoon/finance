@@ -59,6 +59,23 @@ Path("manifest-" + sha256(data).hexdigest() + ".json").write_bytes(data)
 - `google-colab-cli 0.8.1` 仅上传 `payload.zip` 和解析后的 `manifest.json`，固定加载器在 VM 内按摘要取 `inputs.json` 与明文 Parquet，目录为 `/content/data`。解析清单包含实际 `symbols`、`option_roots`、明确的 `excluded` 列表与截止时间。脚本的第一个参数为该清单路径，工作目录为 `/content/study`。Notebook 在 VM 中通过 Jupyter 执行。结果写入 `/content/outputs`，远端打包为 `outputs-<摘要>.zip`，写入绑定认领摘要的 `result-<摘要>.json`。
 - `RUNNING_COLAB` 期间允许继续核对其他任务。执行返回后在剩余时限内核对结果和产出 ID，随后强制回收。异常、超时或重启都先回收，再从回执对账。控制端回执为 `receipt-<manifest_sha256>.json`，含终态、缺失明细、排除代码和结果摘要。终态清理属于自己的需求，保留共享作业和来源拒绝。回执断线重试只写相同字节。
 
+## 外部清洗回执（#245）
+
+`research-bars.v1` 的 `validity_flags={}` 始终表示未评价。原始分区、稀疏或空会话、采集完整性、水位和许可不随评价改变。外部研究端在**独立的私有 SQLite 连接**上调用 [ValidityLedger](../python/fertile_finance/data_layer/research_validity.py)。这是本地接收契约，生产采集器不做统计复核，也不自动接收远端指令。
+
+|字段|含义|
+|---|---|
+|`schema`、`partition`|固定 `validity_flags.v1`。绑定来源、挂牌根、交易日、频率、原始字节 SHA-256 和可选的精确合约。空合约指整个分区，不能替代特定合约结论|
+|`rule`、`rule_version`|固定规则名及不可变版本。当前修订换版后不能回退复用旧规则|
+|`writer`、`revision`、`prior_sha256`|独立认证的写入者代号。首版为 1、前驱为空。修订递增且引用当前回执的完整摘要。规范 JSON 不允许未知字段、重复键或浮点数|
+|`state`、`artifact_sha256`、`revoked`|有效 `valid` 必须绑定清洗产物。无效 `invalid`、待核对 `pending_review` 不释放产物。无标志或已撤销为 `unevaluated`。撤销必须匹配当前规则版本并追加一条修订|
+
+1. 经授权的接收方用 `pool.validity_partition(need)` 重验来源授权和签名索引、读回分区并核验字节摘要。缺分区时返回 `None`。核对合约切片时还要指定准确的合约 ID。授权方必须从受信会话取得操作者，并按本任务许可提供 `authorize(actor, action, partition)`，不得从回执或任务自授权限。
+2. 仅向获准外部清洗者授予 `write`，对审核者单独授予 `revoke`，研究任务按分区授予 `read`。接收方写入 `record(actor, receipt.canonical())`。相同字节重投返回原摘要，不会把旧版恢复为当前版。前驱或修订冲突拒绝，保留原证据。
+3. 后续任务先重新核准分区读取范围，再用 `flags` 检查当前状态，并用 `verify_reuse` 核对规则、回执摘要和清洗产物原始字节。许可撤销、摘要改变、规则不符或评价撤回均停止复用。任务身份不进入分区主键。评价不提供交易、跨机、留出或数据再分发权限。
+
+纯合成示例运行 `PYTHONPATH=python python -B -S -m unittest discover -s tests -p test_research_validity.py`，包括两任务复用、异议修订、撤销、旧消息重放及输入变化。
+
 ## 回收与排错
 
 启动前和释放后同时检查 `sessions` 与 `usage` 的 `Active assignments`。只停止可证明属于本轮的端点。归属不明、身份不符、计数矛盾或停机未确认时保留本地占用，禁止再开实例。重启先执行回收和回执对账。恢复原专用身份并核对服务端，禁止删库强行解锁。若控制端只留下认领而没有有效结果，按失败处理，复跑须用新任务代号。
@@ -248,20 +265,3 @@ job run --grant "$CONTROL_GRANT" --validation-only --allow-colab --colab-account
 ```bash
 PYTHONPATH=python python3 -B -S -m unittest discover -s tests -p "test_colab_parallel_dispatcher_and_leases.py" -v
 ```
-
-## 外部清洗回执（#245）
-
-`research-bars.v1` 的 `validity_flags={}` 始终表示未评价。原始分区、稀疏或空会话、采集完整性、水位和许可不随评价改变。外部研究端在**独立的私有 SQLite 连接**上调用 [ValidityLedger](../python/fertile_finance/data_layer/research_validity.py)。这是本地接收契约，生产采集器不做统计复核，也不自动接收远端指令。
-
-|字段|含义|
-|---|---|
-|`schema`、`partition`|固定 `validity_flags.v1`。绑定来源、挂牌根、交易日、频率、原始字节 SHA-256 和可选的精确合约。空合约指整个分区，不能替代特定合约结论|
-|`rule`、`rule_version`|固定规则名及不可变版本。当前修订换版后不能回退复用旧规则|
-|`writer`、`revision`、`prior_sha256`|独立认证的写入者代号。首版为 1、前驱为空。修订递增且引用当前回执的完整摘要。规范 JSON 不允许未知字段、重复键或浮点数|
-|`state`、`artifact_sha256`、`revoked`|有效 `valid` 必须绑定清洗产物。无效 `invalid`、待核对 `pending_review` 不释放产物。无标志或已撤销为 `unevaluated`。撤销必须匹配当前规则版本并追加一条修订|
-
-1. 经授权的接收方用 `pool.validity_partition(need)` 重验来源授权和签名索引、读回分区并核验字节摘要。缺分区时返回 `None`。核对合约切片时还要指定准确的合约 ID。授权方必须从受信会话取得操作者，并按本任务许可提供 `authorize(actor, action, partition)`，不得从回执或任务自授权限。
-2. 仅向获准外部清洗者授予 `write`，对审核者单独授予 `revoke`，研究任务按分区授予 `read`。接收方写入 `record(actor, receipt.canonical())`。相同字节重投返回原摘要，不会把旧版恢复为当前版。前驱或修订冲突拒绝，保留原证据。
-3. 后续任务先重新核准分区读取范围，再用 `flags` 检查当前状态，并用 `verify_reuse` 核对规则、回执摘要和清洗产物原始字节。许可撤销、摘要改变、规则不符或评价撤回均停止复用。任务身份不进入分区主键。评价不提供交易、跨机、留出或数据再分发权限。
-
-纯合成示例运行 `PYTHONPATH=python python -B -S -m unittest discover -s tests -p test_research_validity.py`，包括两任务复用、异议修订、撤销、旧消息重放及输入变化。
