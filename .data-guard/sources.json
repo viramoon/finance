@@ -385,6 +385,18 @@
       "seed": "fixed",
       "source": "固定虚构行情、策略版本及执行证据生成函数，用于隔离重放异常。用 sh scripts/export-study-review-sources.sh 导出并核对摘要。"
     },
+    "tests/test_window_attribution.py": {
+      "sha256": "876e411ff8388d51938e18d49679460d915712dfc90dae54be5f99f0d1b848c4",
+      "generator": "scripts/export-attribution-review-sources.sh",
+      "seed": "fixed",
+      "source": "五个与九十六个虚构会话中的 ETF 和标准期权均为人工固定值，源自 #281 的盈亏算例。sh scripts/export-attribution-review-sources.sh 导出源码，PYTHONPATH=python:tests python -B -S -m unittest test_window_attribution 复算。"
+    },
+    "docs/window-attribution.md": {
+      "sha256": "d7ef82551a1c0a1eefedf78c3021d75dc6e2d04c74ed3810eef6d70ed21ced69",
+      "generator": "scripts/export-attribution-review-sources.sh",
+      "seed": "fixed",
+      "source": "内嵌 #281 人工构造的固定日期覆盖次数及净额示例。sh scripts/export-attribution-review-sources.sh 导出文档与测试，PYTHONPATH=python:tests python -B -S -m unittest test_window_attribution 复算。"
+    },
     "tests/test_research_search.py": {
       "sha256": "e28582394a0ce670b6295c0f9ab6f8e7ff51e79cf932e2b481c5b95dc3a05b28",
       "generator": "scripts/export-study-review-sources.sh",
