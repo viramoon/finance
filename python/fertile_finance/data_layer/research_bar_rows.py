@@ -1,4 +1,4 @@
-"""Pure bar transforms shared by the legacy reader and the v4 publisher."""
+"""Pure v4 projections. Retain the historical aggregation and precision conventions."""
 
 from collections.abc import Iterator
 from decimal import Decimal, localcontext

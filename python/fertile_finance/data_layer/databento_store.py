@@ -220,15 +220,28 @@ def key(series: Series, symbol: str, day: date):
 
 
 def demand(
-    base: Path, series: Series, symbol: str, day: date, priority: int, task: str = ""
+    base: Path,
+    series: Series,
+    symbol: str,
+    day: date,
+    priority: int,
+    task: str = "",
+    *,
+    expires_ns: int | None = None,
 ):
     """Interest can advance an approved day, never expand an operator's grant."""
     if type(priority) is not int or not 0 <= priority <= 1000:
         raise ValueError("invalid demand")
+    now = time_ns()
+    until = now + DAY
+    if expires_ns is not None:
+        if type(expires_ns) is not int or expires_ns <= now:
+            raise ValueError("expired demand")
+        until = min(until, expires_ns)
     with store(base, create=True) as db:
         db.execute(
             "INSERT OR REPLACE INTO interest VALUES(?,?,?,?,?,?)",
-            (*key(series, symbol, day), task, priority, time_ns() + DAY),
+            (*key(series, symbol, day), task, priority, until),
         )
 
 

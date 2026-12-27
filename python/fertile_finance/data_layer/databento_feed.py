@@ -147,6 +147,15 @@ def _next_request(db, secret: bytes, series: Series, start: date, now: int):
         # Fixed groups keep the resumable cursor stable when task priorities change.
         groups = [symbols[i : i + 128] for i in range(0, len(symbols), 128)]
         groups.sort(key=lambda group: -max(tasks.get((day, s), 0) for s in group))
+        # Keep each receipt keyed by its original roster group. A research
+        # promotion must not request symbols already sealed in that same group.
+        sealed = {
+            row[0]
+            for row in db.execute(
+                "SELECT symbol FROM received WHERE feed=? AND day=? AND actual=expected AND archive IS NOT NULL",
+                (feed, day),
+            )
+        }
         deferred = False
         for group in groups:
             marker = sha256(canonical([day, group])).hexdigest()
@@ -160,6 +169,9 @@ def _next_request(db, secret: bytes, series: Series, start: date, now: int):
             ).fetchone():
                 deferred = True
                 continue
+            remaining = [symbol for symbol in group if symbol not in sealed]
+            if not remaining:
+                continue
             daily = series.channel == "bars.1d"
             begin = (session.day - EPOCH).days * DAY if daily else session.opens
             return (
@@ -168,7 +180,7 @@ def _next_request(db, secret: bytes, series: Series, start: date, now: int):
                 dict(
                     dataset=series.product.upper(),
                     schema="ohlcv-1d" if daily else "ohlcv-1m",
-                    symbol=",".join(s.replace(".", " ") for s in group),
+                    symbol=",".join(s.replace(".", " ") for s in remaining),
                     start_ns=begin,
                     end_ns=begin + DAY if daily else session.closes,
                 ),
