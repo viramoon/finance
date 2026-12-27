@@ -134,7 +134,9 @@ impl<T: Transport> ConnectionManager<T> {
         T::S: MinuteSession,
     {
         if !T::S::SUPPORTS_EQUITY_HISTORY {
-            return Err(Error::Config("IB equity history disabled".into()));
+            return Err(Error::Config(
+                "IB equity history disabled. Use authorized Databento EQUS per ADR-0298.".into(),
+            ));
         }
         let pacing = Pacer::acquire(root).await?;
         pacing.wait().await?;

@@ -85,38 +85,12 @@ SMA CPU 求值器用两个有限窗口比较收盘均线，窗口和以 27 位�
 
 ## 专用 Paper 分钟输入
 
-现有 IB 采集器写入 Nautilus Parquet。启动采集器本身不会产生 `--replay` 文件。可显式运行 `scripts/finance-paper-feed`，在源码构建的 `FINANCE_PYTHON` 环境下从当前已授权的 IB 实时采集目录读取单个已收盘分钟，使用本机时间记首次可用时刻。该入口不会连接 IB、占用额外行情线或提交委托。雷达名单与扫描命中不会设定目标。
+[ADR-0298](adr/ADR-0298-three-source-l1.md) 停用了股票和 ETF 的 IB 采集。依赖 `source=ib`、`1-MINUTE-LAST` 和订阅时间的 `finance-paper-feed` 已失去实时上游，不要启动这条跟随链。不得将旧归档、补录、雷达命中、回放或 EQUS 数据重标成 IB 实时输入。接入新来源前须逐项核对产品授权、角色绑定、成交量口径、分钟时效和计划摘要，完成独立验证。
 
-1. 采集源为 `ib`，规格为 `1-MINUTE-LAST`，使用 `$FERTILE_DATA_ROOT/catalog` 和 `$FERTILE_DATA_ROOT/finance-state/collector`。只用已订阅且成交连续的标的。IB 采集配置使用 IB 的主交易所后缀，如 `SPY.ARCA`。请用准确的 ETF 或股票分类，保持计划、采集配置和执行白名单一致。
-2. 在数据根与备份树之外创建本机专用 0700 目录。私有 `grant.json` 必须 0600，内容为此标的确有授权的 IB 产品策略。下例仅示意结构，合成许可不能替代真实授权。许可必须允许本地留存与非展示计算，个人网盘备份关闭。产品记录不写入仓库。
-3. 固定并核对计划。分钟多因子方案先按[策略库](paper-strategies.md)执行 v1 的 `pin` 或 v2 的 `bind`，跳过 SMA 编译步骤。旧版均线交叉方案使用 `compile-paper-sma` 保留原有 XNYS 计划及摘要，其他可选后缀为 NYSE、XNAS、NASDAQ、ARCX 和 ARCA，使用 `fertile.finance/paper-sma-crossover-plan/v1`。后缀参与计划摘要。历史研究和组合会话的市场限制保持不变。
-
-```json
-{"source":"ibkr","product":"underlying","license":"synthetic","display_live":true,"derive_non_display":true,"record_local":true,"backup_personal_drive":false}
-```
-
-```sh
-umask 077
-export FERTILE_MARKET_SOURCE=ib
-export SESSION="$HOME/paper-observation"
-mkdir -p -m 700 "$SESSION"
-# 仅使用旧 SMA 时单独生成，不覆盖已固定的多因子计划。
-# (set -C; finance-strategy compile-paper-sma SPY.ARCA 10 30 1 > "$SESSION/plan.json")
-test -s "$SESSION/plan.json" || exit 1
-scripts/finance-paper-feed --plan "$SESSION/plan.json" --asset etf \
-  --grant "$SESSION/grant.json" --replay "$SESSION/stream.ndjson" --follow
-```
-
-含参考角色的 v2 计划仍由同一桥进程输出。交易目标和股票、ETF 参考必须在同一 IB 实时采集器内。指数须另传 `--radar-file "$FINANCE_MARKET_RADAR_FILE"`，对应雷达文件需与生效配置一致，属主私有 0600，最多 64 KiB，指数明确列入 `core` 或 `locked`。所有输入须经授权且 IB 许可标签一致。v2 股票与 ETF 要求采集器状态里有本次订阅开始的纳秒字符串 `subscription_ns`，且柱的起点不早于订阅。重连后的补回和跨界分钟不作为实时输入。缺少此字段时先升级采集器。雷达只为已占线、L1 新鲜、盘中向前推进且已结算的指数分钟记录凭据，事后补录和后续修订不发凭据。读取时校验分钟、配置和原值，写入前按同一份配置再次确认。雷达退出后独占凭据失效，断线、撤权、延迟或转出席位也会作废相关凭据。即使实时报价正常，历史分钟接口拒权或合约确认失败也会撤销对应指数凭据并停止当天签发，重启不解除。行情许可失效时立即停止并核查。
+保留已固定的计划、许可证明、原始 NDJSON、检查点和账本。遇到缺口先停执行并核对未决委托与余仓。可用经审核的离线回放做历史核验。策略登记、绑定和[独立执行与对账](target-execution.md)仍按各自许可处理。下面的字段用于排查已存在的旧会话。
 
 每行保留原有目标 F1 字段。有参考时最外层为 `target` 和 `references`，后者按角色保存闭合柱、来源配置摘要、许可与观测时刻。整行参与原检查点摘要。各角色收盘纳秒必须相同，观测发生在收盘后且不得晚于整帧发布，最长 90 秒。跟随中暂缺会记 `paper_reference_wait`，越过窗口或无法证明有效性时以 `paper_reference_unavailable` 停止。序号错乱、日历缺口、参考错配分别检查 `invalid_minute_sequence`、`minute_gap` 与 `invalid_paper_reference`。查 `finance-strategies report` 的 `match`、`reference_count` 和 `reference_lag_ms`（最晚观察相对收盘的毫秒数）。停发信号不会自行平仓。
 
-另开同环境进程运行决策。执行器需要额外的[独立配置与授权](target-execution.md)。
-
-```sh
-scripts/finance-decision --plan "$SESSION/plan.json" --replay "$SESSION/stream.ndjson" --follow
-```
-
-转换进程使用项目交易日历的常规时段，按一分钟收盘时刻追加。首次仅接最新可用的一根，从此处预热。确认目录与水位属于同一 IB 来源、状态为实时且写入完成、采集心跳未过期、分钟距现在不超过 90 秒。每两秒检查一次，休市、状态未就绪或水位尚未落稳时等待。单次运行去掉 `--follow`，`no_new_regular_minute` 表示本轮无新增行。每个文件只允许一个写者。目录身份、计划、资产类别、许可和事件序号必须延续。发生常规时段分钟缺口会以 `minute_gap` 停止。先停执行并核对行情与仓位，使用审核过的回放修复或建立独立基线，不将追补历史当成实时新单。该入口不处理盘前盘后交易、期权或多标的组合。
+检查目录、水位和计划是否绑定同一 IB 来源。v2 股票与 ETF 要求原始采集状态提供 `subscription_ns`，柱的起点不早于订阅。指数须有对应雷达的实时结算凭据。重连补录和跨界分钟都不能证明当时可执行。
 
 `trial_frames` 和目标、检查点同事务提交，预热和控制帧也可核对。仅闭合柱或会话记录输入时钟。跟随模式、来源类别和当时目标条数用于区分离线重放、积压与按时输入。`trial_heartbeat` 和 `trial_lifecycle` 记录进程状态及退出情况。核对计划时用实际的 `plan_sha256`，组合求值器的检查点身份另含求值版本。没有目标帧、目标不变和目标变化各自单列。

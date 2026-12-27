@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from fertile_finance.data_layer.history_archive import History
 from fertile_finance.data_layer.history_storage import HISTORY_RIGHTS, Mounted
-from fertile_finance.data_layer.ingest_auto import maintain
+from retired_market_fixture import replay_directory as maintain
 from fertile_finance.data_layer.ingest_continuity import (
     checkpoint,
     cold,
@@ -37,7 +37,7 @@ from test_macro_events import event, T
 from test_macro_seed import seed
 from test_option_history import trade, D0, STAMP, SYN, DAY
 
-DIRECTORY = "fertile_finance.data_layer.ingest_auto.download"
+DIRECTORY = "retired_market_fixture.download"
 
 
 def listing(day=D0, symbol="SYN", *, truncate=False):

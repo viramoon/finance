@@ -46,11 +46,21 @@ impl Settings {
         let path = env::var_os("FINANCE_COLLECTOR_CONFIG")
             .map(PathBuf::from)
             .unwrap_or_else(|| dir.join("collector").join(format!("{profile}.yaml")));
-        let mut cfg: Self = serde_yaml::from_str(&fs::read_to_string(path)?)?;
+        // Read only the selector before interpreting any business settings.
+        #[derive(Deserialize)]
+        struct Selector {
+            source: String,
+        }
+        let input = fs::read_to_string(path)?;
+        let selector: Selector = serde_yaml::from_str(&input)?;
+        if matches!(selector.source.as_str(), "ib" | "ib-delayed") {
+            anyhow::bail!(crate::ib::DISABLED);
+        }
         ensure!(
-            cfg.source == "replay",
+            selector.source == "replay",
             "disabled collector source: only replay is supported"
         );
+        let mut cfg: Self = serde_yaml::from_str(&input)?;
         if let Ok(bind) = env::var("FINANCE_COLLECTOR_BIND") {
             cfg.bind = bind.parse()?;
         }

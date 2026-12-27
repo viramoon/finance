@@ -1,6 +1,6 @@
 use finance_ib::{
     ConnectionManager, IbConfig, IbTransport, Transport,
-    entitlements::{ProbeOptions, ProbeReport, USAGE, probe_entitlements},
+    entitlements::{ProbeOptions, ProbeReport, Reason, USAGE, probe_entitlements},
 };
 use std::{
     env,
@@ -13,23 +13,17 @@ use std::{
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    if let [command, rest @ ..] = args.as_slice()
-        && command == "entitlements"
-    {
-        // The private probe emits only its allowlisted report. Leave SDK logging disabled.
-        return entitlement_probe(rest).await;
-    }
-    let args: Option<Vec<_>> = args.iter().map(|arg| arg.to_str()).collect();
-    match args.as_deref() {
-        Some(["probe"]) => connection_probe().await,
-        Some(["historical-minute", "--allow-download", _, _, _]) => {
-            eprintln!("disabled: IBKR equity minutes are retired");
+    match args.as_slice() {
+        [command, rest @ ..] if command == "entitlements" => entitlement_probe(rest).await,
+        [command] if command == "probe" => connection_probe().await,
+        [command, ..] if command == "historical-minute" => {
+            eprintln!(
+                "disabled: the legacy IBKR equity command historical-minute --allow-download SYMBOL START_UNIX END_UNIX is retired. Use authorized Databento EQUS per ADR-0298."
+            );
             ExitCode::FAILURE
         }
         _ => {
-            eprintln!(
-                "usage: finance-ib probe | historical-minute --allow-download SYMBOL START_UNIX END_UNIX | {USAGE}"
-            );
+            eprintln!("usage: finance-ib probe");
             ExitCode::FAILURE
         }
     }
@@ -44,28 +38,25 @@ fn probe_opted_in() -> bool {
 }
 
 async fn entitlement_probe(args: &[std::ffi::OsString]) -> ExitCode {
-    if args == ["--help"] {
-        println!("usage: {USAGE}\nRequires IB_LIVE_TEST=1 and a read-only IB Gateway.");
-        return ExitCode::SUCCESS;
+    if env::var_os("IB_LIVE_TEST").as_deref() != Some(OsStr::new("1")) {
+        eprintln!("{USAGE} Only the independent connection probe requires IB_LIVE_TEST=1.");
+        return ExitCode::FAILURE;
     }
     let Some(options) = ProbeOptions::parse(args) else {
-        eprintln!("usage: {USAGE}");
+        eprintln!("{USAGE}");
         return ExitCode::FAILURE;
     };
-    if !probe_opted_in() {
-        return ExitCode::FAILURE;
-    }
+    // Preserve the legacy, opt-in JSON failure report without loading configuration.
     let report = probe_entitlements(options).await;
     write_entitlement_report(&report, io::stdout().lock())
 }
 
 fn write_entitlement_report(report: &ProbeReport, mut output: impl Write) -> ExitCode {
-    writeln!(
-        output,
-        "{}",
-        serde_json::to_string(report).expect("serializable report")
-    )
-    .expect("write entitlement report");
+    let mut json = serde_json::to_value(report).expect("serializable report");
+    if report.failure == Some(Reason::InvalidConfiguration) {
+        json["disabled"] = USAGE.into();
+    }
+    writeln!(output, "{json}").expect("write entitlement report");
     if report.failure.is_some() {
         ExitCode::FAILURE
     } else {

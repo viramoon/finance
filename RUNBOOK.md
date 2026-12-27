@@ -6,7 +6,7 @@
 
 [独立 Live 执行](docs/target-execution.md#独立-live-执行) 需要单独的实盘授权、连接和账本。原行情网关只读，Paper 入口拒绝实盘。实盘未联网验收。
 
-[分钟 Paper 策略试跑与诊断](docs/paper-strategies.md)先登记、同步核验、固定版本，再检查执行授权。遇到分歧先查 `scripts/finance-strategies report --last 60` 和对应追踪号。先核对未决与余仓，再决定是否恢复。实盘仍只读。
+[分钟 Paper 策略试跑与诊断](docs/paper-strategies.md)保留登记、同步核验、固定版本与原有对账。当前不要启动依赖旧 IB 股票采集的实时跟随。遇到分歧先查 `scripts/finance-strategies report --last 60` 和对应追踪号。先核对未决与余仓，再决定是否恢复。实盘仍只读。
 
 本仓库已提供源码构建、示例批任务、行情采集、回测 worker 与 HTTP API。交易服务尚未实现，其启动命令、恢复阈值和凭据配置仍为 TBD；下述交易运维段落是后续设计。服务部署以 [fertile deploy/](https://github.com/viramoon/fertile/tree/main/deploy) 为唯一准绳，Maas · Ruler 只按 fertile tag 部署和回滚，不部署任意子模块分支。
 
@@ -196,7 +196,6 @@ cargo test --locked --offline -p finance-collector --test option_exposure
 
 ```sh
 cargo build --release --locked --workspace
-IB_LIVE_TEST=1 cargo run --release --locked -p finance-ib -- probe
 cargo run --release --locked -p finance-collector
 # 另一个终端
 curl --fail http://127.0.0.1:8082/healthz/ready
@@ -204,7 +203,7 @@ curl --fail http://127.0.0.1:8081/api/v1/market/status
 scripts/finance-backtest-worker
 ```
 
-Replay 可单独运行。probe 默认用 client ID 91，collector 用 92，93 预留。获授权的部署由 fertile 加载账户模式和白名单，登录凭据交给 IBC。连接、补数、权限与 pacing 故障定位见 [IB 接入](docs/integrations/ib.md)，水位、精度和杀进程恢复见 [catalog](catalog/README.md)，worker 的资源限制、队列恢复及幂等请求见 [作业说明](docs/backtest-jobs.md)。部署守护从 fertile 的 runbook 进入。
+普通 collector 只接回放，不需要 Gateway。获准的独立连接检查参见 [IB 连接探针](docs/integrations/ib.md#手工核验)，默认使用 client ID 91。获授权的部署由 fertile 加载账户模式和白名单，登录凭据交给 IBC。连接、补数、权限与 pacing 故障定位见 [IB 接入](docs/integrations/ib.md)，水位、精度和杀进程恢复见 [catalog](catalog/README.md)，worker 的资源限制、队列恢复及幂等请求见 [作业说明](docs/backtest-jobs.md)。部署守护从 fertile 的 runbook 进入。
 
 ### 离线验收期权流观察与核验
 
@@ -215,7 +214,7 @@ cargo test --locked --offline -p finance-market-protocol option_history
 PYTHONPATH=python "$FINANCE_PYTHON" -m unittest discover -s tests -p 'test_market_projector.py' -v
 ```
 
-测试用固定合成合约、逐笔和时钟，在临时目录检查观察与核验计数、同秒重复成交、方向估计、权限分流和 F3 回放。调用方在经授权的私有运行中提供 OPRA L1 与历史逐笔各自的许可策略。历史源按 IBKR 只读配置显式接入。记录模式用 `finance-market-wal` 的 `watermarks` 和 `quality` 对 `ibkr/opra-history` 核对持久位置及逐笔缺口。遇到 pacing 或权限问题，按原因处理并保留未核验区间。到期不可回补的区间保留覆盖状态。相关接口、字段和上下游边界见 [期权流观察与历史核验](docs/option-flow.md)。
+测试用固定合成合约、逐笔和时钟，在临时目录检查观察与核验计数、同秒重复成交、方向估计、权限分流和 F3 回放。原 OPRA 轮询和 IBKR 历史请求已停用。新期权数据按 [ThetaData 许可](docs/integrations/option-history.md)核对。原有记录仅供历史核验。记录模式用 `finance-market-wal` 的 `watermarks` 和 `quality` 对 `ibkr/opra-history` 核对持久位置及逐笔缺口。遇到 pacing 或权限问题，按原因处理并保留未核验区间。到期不可回补的区间保留覆盖状态。相关接口、字段和上下游边界见 [期权流观察与历史核验](docs/option-flow.md)。
 
 ### 离线验收 IBKR 行情线预算
 
@@ -339,11 +338,11 @@ FINANCE_STRATEGY_BIN="$PWD/target/debug/finance-strategy" \
 
 ### 离线验证历史期权链
 
-在已准备好锁定的 Rust 工具链和依赖缓存后运行 `cargo test -p finance-collector --test option_history --locked --offline`。测试通过 F9a 接口的合成替身核对合约确认、历史请求和到期行为。真实读取使用经过账户模式核验的 IBKR 只读会话，并与 F11 使用同一数据根以共用历史请求节流。权限或连接错误按单合约返回。
+在已准备好锁定的 Rust 工具链和依赖缓存后运行 `cargo test -p finance-collector --test option_history --locked --offline`。测试通过 F9a 接口的合成替身核对合约确认、历史请求和到期行为。真实 IBKR 期权读取已停用，保留历史限速状态。
 
 运行 `cargo test -p finance-ib --lib verified_paper_option_history_requests_and_decodes_synthetic_bars --locked --offline`，在内存传输上验证生产历史请求的发出、解码与到期阻断。
 
-Databento 缺省禁用，即使配置估算常量也只进行离线估算。取得注明日期和来源的按量费率后才能用于预算。启用任何真实 Databento 请求之前须由 vira 确认费用、预算和数据用途授权。[历史期权链](docs/option-history.md)
+F12 的 Databento OPRA 适配器缺省禁用，即使配置估算常量也只进行离线估算。取得注明日期和来源的按量费率后才能用于预算。启用任何真实 Databento 请求之前须由 vira 确认费用、预算和数据用途授权。[历史期权链](docs/option-history.md)
 
 ### 隔离验收配置策略作业
 

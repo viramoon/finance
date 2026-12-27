@@ -8,7 +8,7 @@ use serde::Serialize;
 use std::time::Duration;
 use tokio::time::{Instant, timeout, timeout_at};
 
-pub const USAGE: &str = "finance-ib entitlements [--opra-con-id ID] [--confirm-equity-l1-permission] [--confirm-opra-permission]";
+pub const USAGE: &str = "IBKR stock/OPRA sweep disabled by ADR-0298. Check authorized Databento EQUS and ThetaData Options Pro grants separately.";
 
 /// The two confirmations record a separate manual check of the account's product permissions.
 /// A successful realtime callback alone cannot establish consolidated coverage.

@@ -1,10 +1,5 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ ${1:-} != --help && ${IB_LIVE_TEST:-} != 1 ]]; then
-  printf '%s\n' 'IB_PROBE_OPT_IN_REQUIRED: the private IBKR probe requires IB_LIVE_TEST=1.' >&2
-  exit 1
-fi
-
-cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
-exec cargo run --quiet --locked --offline -p finance-ib --bin finance-ib -- entitlements "$@"
+printf '%s\n' 'IBKR stock/OPRA sweep disabled by ADR-0298. Check authorized Databento EQUS and ThetaData Options Pro grants separately. Use finance-ib probe only for a permitted connection check.' >&2
+exit 1
