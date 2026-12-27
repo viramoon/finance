@@ -594,3 +594,7 @@ PYTHONPATH=python python3 -B -S -m unittest discover -s tests -p "test_research_
 python3 -B scripts/check_python_layers.py
 python3 -B scripts/data_guard.py --show-paths staged
 ```
+
+### 逐格可见性
+
+[SDK 的决策面板](research-agent-sdk.md#逐决策冻结与重算270)采用 `decision-close.v6`。模板的窄列投影和完整执行同时读取 `adjustment_basis` 和 `corporate_action_revision`，排除供应商事后调整及缺少明确版本的时点复权记录。时钟使用 `pit-public` 或 `pit-recorded` 以及 `pit-delay-ns-<整数>` 主题。分钟研究允许在闭合后等待不足 60 秒再决策，`search_space.param_grid.decision_delay_ns` 固定唯一纳秒数字符串，缺省为 0。等待时间只移动决策，原始柱、可见时间、实收时间与冻结上界不变。研究总截止只约束可装载的上界。对决策时刻 t，公开时钟取首次可见时间，实收时钟取首次可见和记录时间中更晚者。两者均须不晚于 t。标的、模板切窗与计算格点也使用同一可见集。按完整 `listing_root` 对齐，拒绝与 `instrument_id` 的非一一映射。未到、缺口与同刻冲突在已知格点保留空格，不用后到修订覆盖。日内分钟格保留同日已观察边界之间的空分钟。滚动输入是此前已冻结的格，截面输入是本时刻可见的格。源列可见时间随面板传入，因果 DAG 的输出最早在该格决策时可见。内置 DAG 在首个有合格收盘价的决策或按预先指定的方向选择算子。时序或截面首次满足非零方差条件之前的格持续缺失。记录 `axis-time_series` 或 `axis-cross_section` 及原始柱频率，频率、等待时间、时钟与所选方向一并参与定义摘要。模型拟合或选优产物还须等到使用的训练、验证与标签都已冻结。保留全部原始修订，旧 SDK 产物需按新版本重算。

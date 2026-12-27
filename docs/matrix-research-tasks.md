@@ -47,6 +47,8 @@
 
 所有有效候选同步输出按时间子窗口与波动率分段（`low_vol` / `high_vol` 或显式 `regime_labels`）汇总的稳定性指标 `RegimeStabilityMetrics`。
 
+[SDK 逐决策发布](research-agent-sdk.md#逐决策冻结与重算270)固定 `MatrixFactorMiningConfig.decision_axis`。用 `time_series` 时按同一标的在不同格中的变化核对，用 `cross_section` 时按同一格中不同标的的变化核对。预热后在当前和过去均没有变化证据的格保持空值，不使用整个研究结束后才知道的方差追认历史分数。过滤后的分数用于快照、覆盖率和评价。没有指定该字段的旧批量评测保留原有整段检查，不能将这类整段候选筛选结果当作当时已知的研究决定。
+
 ### 1.4 单候选故障隔离与非实盘状态围栏
 
 - 同一批次内个别候选出现以下错误时，独立记入 `BatchFactorMiningReport.failures`，**绝不中断同批次其余合法候选的求值**：

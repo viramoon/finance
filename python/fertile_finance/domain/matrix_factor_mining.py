@@ -622,6 +622,7 @@ class MatrixFactorMiningConfig:
     created_at_ns: int | None = None
     license_policy: LicensePolicy | None = None
     source_tag: str = "matrix_factor_miner"
+    decision_axis: str | None = None
 
     def __post_init__(self) -> None:
         if self.requested_backend not in REQUESTED_BACKENDS:
@@ -683,6 +684,8 @@ class MatrixFactorMiningConfig:
                 self.license_policy, LicensePolicy, MatrixFactorMiningError
             )
         check_object_id(self.source_tag, field_name="source_tag")
+        if self.decision_axis not in (None, "time_series", "cross_section"):
+            raise MatrixFactorMiningError("Invalid decision qualification axis")
 
 
 @dataclass(frozen=True)
@@ -1997,6 +2000,29 @@ def _compute_stability_metrics(
 # ---------------------------------------------------------------------------
 
 
+def _first_variation(
+    scores: Mapping[str, Sequence[Decimal | None]],
+    indices: Sequence[int],
+    axis: str,
+) -> int | None:
+    """Return the first decision with evidence of a nonconstant candidate."""
+    initial: dict[str, Decimal] = {}
+    for i in indices:
+        reference: Decimal | None = None
+        for asset, series in scores.items():
+            value = series[i]
+            if value is None:
+                continue
+            if axis == "time_series":
+                if value != initial.setdefault(asset, value):
+                    return i
+            elif reference is None:
+                reference = value
+            elif value != reference:
+                return i
+    return None
+
+
 def _normalize_candidate_definition(
     definition: FactorDefinitionVersion,
     *,
@@ -2238,8 +2264,31 @@ def _evaluate_single_candidate(
             extra_bytes,
         )
 
-    # Degenerate zero-variance check:
-    if n_assets >= config.min_cross_section:
+    # SDK publication must not make a tied prefix observable just because a
+    # later price or a new listing eventually qualifies the candidate.
+    if config.decision_axis is not None:
+        ready = _first_variation(
+            panel_values, post_warmup_indices, config.decision_axis
+        )
+        if ready is None:
+            return (
+                None,
+                FactorCandidateFailure(
+                    candidate_id=spec.candidate_id,
+                    failure_code="degenerate_zero_variance",
+                    message=f"No post-warmup variation along {config.decision_axis}",
+                    definition_ref=def_ref,
+                ),
+                extra_bytes,
+            )
+        panel_values = {
+            aid: (None,) * ready + series[ready:]
+            for aid, series in panel_values.items()
+        }
+        scored_obs = sum(
+            val is not None for series in panel_values.values() for val in series
+        )
+    elif n_assets >= config.min_cross_section:
         has_nondegenerate_cs = False
         for t_idx in post_warmup_indices:
             cs_vals = [

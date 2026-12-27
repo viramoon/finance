@@ -30,6 +30,8 @@ from ...core.object_ref import (
     format_sha256_digest,
 )
 from ...core.research_dataset import (
+    PIT_CLOCKS,
+    visible_ts_ns,
     DatasetContractError,
     DatasetLicenseError,
     HoldoutContaminationError,
@@ -100,13 +102,23 @@ from ...domain.matrix_factor_correlation import (
 from ...domain.matrix_factor_mining import (
     FactorMiningCandidateSpec,
     MatrixFactorMiningConfig,
-    MatrixPanelInput,
     run_batch_factor_mining,
 )
 from ...domain.model_artifact import (
     LabelSpec,
     ModelArtifact,
     TimeWindow,
+)
+from .decision_panel import (
+    MINUTE_NS,
+    PIT_POLICY,
+    DecisionPanel,
+    check_delay,
+    check_panel,
+    check_study_clock,
+    decision_grid,
+    decision_clock,
+    decision_delay,
 )
 from .gpu_capabilities import SimulatedHardwareSpec, probe_gpu_capabilities
 from .policy_grant import (
@@ -730,6 +742,7 @@ class ResearchAgentSDK:
         version: int | str | None = None,
         *,
         as_of_ns: int | str,
+        clock: str = "public",
         columns: Sequence[str] | None = None,
         start_ns: int | str | None = None,
         end_ns: int | str | None = None,
@@ -785,6 +798,11 @@ class ResearchAgentSDK:
                 cat = self._load_catalog()
                 env = self._resolve_ref_input(cat, ref_or_kind, object_id, version)
 
+                if clock not in PIT_CLOCKS:
+                    raise DatasetContractError("clock must be public or recorded")
+                check_panel(env)
+                if env.ref.kind == "factor_corr_matrix" and cutoff_ns < env.as_of_ns:
+                    raise PitLookaheadError("Correlation was fitted after the decision")
                 # Special tile-slice sampling for factor_corr_matrix:
                 if env.ref.kind == "factor_corr_matrix":
                     c_dir = self._corr_matrix_dir(env.ref)
@@ -841,8 +859,9 @@ class ResearchAgentSDK:
                 )
                 if user_cols is not None:
                     req_cols = list(user_cols)
-                    if "first_available_ts_ns" not in req_cols:
-                        req_cols.append("first_available_ts_ns")
+                    for field in ("first_available_ts_ns", "recorded_ts_ns"):
+                        if field not in req_cols:
+                            req_cols.append(field)
 
                 pull_res = pull_research_partitions(
                     self._dev_transport,
@@ -858,8 +877,12 @@ class ResearchAgentSDK:
                 projected_cols = user_cols or pull_res.selected_columns
                 pit_rows: list[dict[str, Any]] = []
                 for row in pull_res.rows:
-                    vis_ns = row.get("first_available_ts_ns")
-                    if isinstance(vis_ns, int) and vis_ns > cutoff_ns:
+                    if (
+                        visible_ts_ns(
+                            row["first_available_ts_ns"], row["recorded_ts_ns"], clock
+                        )
+                        > cutoff_ns
+                    ):
                         continue
                     pit_rows.append({c: row[c] for c in projected_cols})
 
@@ -873,6 +896,7 @@ class ResearchAgentSDK:
                         "ref": env.ref.to_dict(),
                         "as_of_ns": str(cutoff_ns),
                         "visibility_partition": "dev",
+                        "clock": clock,
                         "selected_columns": list(projected_cols),
                         "pulled_partition_ids": list(pull_res.pulled_partition_ids),
                         "skipped_partition_ids": list(pull_res.skipped_partition_ids),
@@ -1191,9 +1215,12 @@ class ResearchAgentSDK:
         corr_matrix_refs: Sequence[ObjectRef] = (),
         model_refs: Sequence[ObjectRef] = (),
         expires_at: int = 4_102_444_800,
+        clock: str = "public",
+        decision_delay_ns: int = 0,
     ) -> dict[str, Any]:
         """Generate a valid ready-to-customize research.v4 JSON plan template for any of the 4 task types."""
         with self._assert_zero_task_mutation("template"):
+            check_delay(decision_delay_ns)
             if task_type not in TASK_TYPES:
                 raise StudyV4Error(f"task_type must be one of {TASK_TYPES}")
             base_req, _, _ = build_synthetic_v4_pair(task_type, expires_at=expires_at)
@@ -1250,7 +1277,10 @@ class ResearchAgentSDK:
                 ):
                     as_of_ns = str(ds_env.as_of_ns)
                     windows, t_bars, n_assets = self._derive_windows_from_dataset(
-                        ds_env, task_type=task_type
+                        ds_env,
+                        task_type=task_type,
+                        clock=clock,
+                        delay_ns=decision_delay_ns,
                     )
                     f_dim = max(2, len(f_refs) if f_refs else 4)
                     if task_type == "factor_correlation":
@@ -1342,8 +1372,18 @@ class ResearchAgentSDK:
                     weights=(("net_return", "1.0"),),
                 )
 
+            if clock not in PIT_CLOCKS:
+                raise StudyV4Error("Invalid PIT clock")
+            parameters = (
+                *base_req.search_space.param_grid,
+                ("pit_clock", (clock,)),
+                ("decision_delay_ns", (str(decision_delay_ns),)),
+            )
+            if task_type == "factor_mining":
+                parameters += (("factor_axis", ("initial",)),)
             built = replace(
                 base_req,
+                search_space=replace(base_req.search_space, param_grid=parameters),
                 request_id=request_id or base_req.request_id,
                 research_id=research_id or base_req.research_id,
                 as_of_ns=as_of_ns,
@@ -1482,6 +1522,7 @@ class ResearchAgentSDK:
                     req, catalog_envelopes=cat_map, now_ts=now
                 )
 
+                check_study_clock(req, cat)
                 policy_checked = False
                 if (
                     self._policy_grant_path is not None
@@ -1666,6 +1707,7 @@ class ResearchAgentSDK:
                     "request_digest": rec["digest"],
                     "lifecycle_stage": rec["lifecycle_stage"],
                     "result_manifest": rec["result_manifest"],
+                    "pit_recompute_required": rec.get("pit_policy") != PIT_POLICY,
                     "trials": sliced_trials,
                     "summary": extra_summary,
                     "correlation_slice": corr_slice,
@@ -1777,6 +1819,7 @@ class ResearchAgentSDK:
         cat_map = {e.ref.identity_slot: e for e in cat.all_envelopes()}
         validate_v4_submission_context(req, catalog_envelopes=cat_map, now_ts=now)
 
+        check_study_clock(req, cat)
         derived_grant_id: str | None = None
         if self._policy_grant_path is not None and self._policy_grant_path.is_file():
             pol = PolicyGrantV1.from_dict(
@@ -2025,6 +2068,17 @@ class ResearchAgentSDK:
                 },
             )
         if stage == "verified_complete":
+            if rec.get("pit_policy") != PIT_POLICY:
+                return self._response(
+                    command="execute_plan",
+                    ok=False,
+                    status="pit_recompute_required",
+                    read_only=False,
+                    data={"request_id": rec["request_id"]},
+                    next_actions=[
+                        "Publish a new study version. The original evidence is retained."
+                    ],
+                )
             return self._response(
                 command="execute_plan",
                 ok=True,
@@ -2065,6 +2119,7 @@ class ResearchAgentSDK:
             cat_map = {e.ref.identity_slot: e for e in cat.all_envelopes()}
             validate_v4_submission_context(req, catalog_envelopes=cat_map, now_ts=now)
 
+            check_study_clock(req, cat)
             emitted_envelopes, trials_list, summary_dict, report_md, metrics_summary = (
                 self._dispatch_v4_kernel(
                     req=req,
@@ -2207,6 +2262,7 @@ class ResearchAgentSDK:
         cat.register(run_env)
         self._save_catalog(cat)
 
+        rec["pit_policy"] = PIT_POLICY
         rec["lifecycle_stage"] = "verified_complete"
         rec["completed_shards"] = req.matrix_mode.max_parallel_shards
         rec["ephemeral_cleaned_verified"] = ephemeral_cleaned_verified
@@ -2301,8 +2357,16 @@ class ResearchAgentSDK:
 
             panel_refs: list[ObjectRef] = []
             def_refs: list[ObjectRef] = []
+            clocks: set[tuple[str, int]] = set()
             for rec in matched_records:
+                if rec.get("pit_policy") != PIT_POLICY:
+                    raise PitLookaheadError("Recompute legacy SDK studies before reuse")
                 up_req = StudyRequestV4.from_dict(rec["canonical_plan"])
+                clocks.add((decision_clock(up_req), decision_delay(up_req)))
+                if len(clocks) > 1:
+                    raise PitLookaheadError(
+                        "Cannot combine different PIT clocks or delays"
+                    )
                 if universe_ref is None:
                     universe_ref = up_req.universe_ref
                 for d_ref in up_req.dataset_refs:
@@ -2340,8 +2404,11 @@ class ResearchAgentSDK:
 
             next_res_id = research_id or f"reuse-{next_task_type.replace('_', '-')}"
             next_req_id = request_id or f"req-{next_res_id}-v1"
+            clock, delay_ns = next(iter(clocks))
             tmpl_resp = self.template(
                 next_task_type,
+                clock=clock,
+                decision_delay_ns=delay_ns,
                 research_id=next_res_id,
                 request_id=next_req_id,
                 universe_ref=universe_ref,
@@ -2364,6 +2431,9 @@ class ResearchAgentSDK:
                 for k, v in overrides.items():
                     plan_dict[k] = v
             compiled = StudyRequestV4.from_dict(plan_dict)
+            if (decision_clock(compiled), decision_delay(compiled)) not in clocks:
+                raise PitLookaheadError("Cannot override upstream PIT clock or delay")
+            check_study_clock(compiled, cat)
 
             return self._response(
                 command="reuse",
@@ -2396,6 +2466,7 @@ class ResearchAgentSDK:
         factor_id: str,
         version: int | str,
         source_tag: str,
+        frequency: str,
         license_policy: LicensePolicy,
         dev_cutoff_ns: int,
         rows: Sequence[Mapping[str, Any]],
@@ -2427,6 +2498,7 @@ class ResearchAgentSDK:
             object_id=factor_id,
             version=version,
             source=source_tag,
+            frequency=frequency,
             license_policy=license_policy,
             dev_cutoff_ns=dev_cutoff_ns,
             rows=rows,
@@ -2445,12 +2517,7 @@ class ResearchAgentSDK:
 
     def _pull_dev_bars_panel(
         self, req: StudyRequestV4, dataset_ref: ObjectRef
-    ) -> tuple[
-        tuple[int, ...],
-        tuple[str, ...],
-        dict[str, tuple[Decimal | None, ...]],
-        dict[tuple[ObjectRef, str | None], dict[str, tuple[Decimal | None, ...]]],
-    ]:
+    ) -> DecisionPanel:
         cutoff_ns = parse_utc_nanos_str(req.as_of_ns, field_name="as_of_ns")
         venue = (
             "hosted_colab"
@@ -2473,10 +2540,19 @@ class ResearchAgentSDK:
                 f"Dataset {dataset_ref.canonical_uri} contains zero PIT rows <= as_of_ns"
             )
 
-        timestamps = tuple(sorted({int(r["exchange_ts_ns"]) for r in pulled.rows}))
-        assets = tuple(
-            sorted({str(r["instrument_id"]).split(".", 1)[0] for r in pulled.rows})
+        clock = decision_clock(req)
+        grid = decision_grid(
+            pulled.rows,
+            clock=clock,
+            freeze_ns=cutoff_ns,
+            frequency=pulled.frequency,
+            delay_ns=decision_delay(req),
         )
+        timestamps, assets = grid.timestamps, grid.assets
+        if not timestamps:
+            raise MissingStudyInputError(
+                "No decision-visible closes for this PIT clock"
+            )
         ts_idx = {ts: i for i, ts in enumerate(timestamps)}
         t_len = len(timestamps)
         col_names = [
@@ -2494,33 +2570,48 @@ class ResearchAgentSDK:
         buffers: dict[str, dict[str, list[Decimal | None]]] = {
             c: {a: [None] * t_len for a in assets} for c in col_names
         }
-        for row in pulled.rows:
-            if int(row["first_available_ts_ns"]) > cutoff_ns:
+        visibility: dict[str, list[int | None]] = {a: [None] * t_len for a in assets}
+        for (aid, ts), row in grid.cells.items():
+            if row["gap_status"] not in ("bar", "regular_bar"):
                 continue
-            aid = str(row["instrument_id"]).split(".", 1)[0]
-            ti = ts_idx[int(row["exchange_ts_ns"])]
+            ti = ts_idx[ts]
+            visibility[aid][ti] = visible_ts_ns(
+                row["first_available_ts_ns"], row["recorded_ts_ns"], clock
+            )
             for c in col_names:
                 val = row.get(c)
                 if isinstance(val, Decimal):
                     buffers[c][aid][ti] = val
 
-        cols_by_src: dict[
+        columns: dict[
             tuple[ObjectRef, str | None], dict[str, tuple[Decimal | None, ...]]
         ] = {
             (dataset_ref, c): {a: tuple(buffers[c][a]) for a in assets}
             for c in col_names
         }
-        closes = {a: tuple(buffers["close_px"][a]) for a in assets}
-        return (timestamps, assets, closes, cols_by_src)
+        times = {a: tuple(visibility[a]) for a in assets}
+        if pulled.frequency not in ("1m", "1d"):
+            raise PitLookaheadError("Missing or unsupported source bar frequency")
+        return DecisionPanel(
+            frequency=pulled.frequency,
+            universe_ref=req.universe_ref,
+            dataset_refs=(dataset_ref,),
+            timestamps_ns=timestamps,
+            decision_cutoff_ns=cutoff_ns,
+            asset_ids=assets,
+            columns_by_source=columns,
+            close_prices=columns[(dataset_ref, "close_px")],
+            first_available_ts_by_source={key: times for key in columns},
+        )
 
     def _pull_dev_factor_series(
         self,
         req: StudyRequestV4,
         factor_ref: ObjectRef,
         *,
-        timestamps_ns: Sequence[int],
-        asset_ids: Sequence[str],
+        panel: DecisionPanel,
     ) -> FactorPanelSeriesInput:
+        timestamps_ns, asset_ids = panel.timestamps_ns, panel.asset_ids
         cutoff_ns = parse_utc_nanos_str(req.as_of_ns, field_name="as_of_ns")
         venue = (
             "hosted_colab"
@@ -2541,11 +2632,21 @@ class ResearchAgentSDK:
         ts_idx = {ts: i for i, ts in enumerate(timestamps_ns)}
         t_len = len(timestamps_ns)
         buf: dict[str, list[Decimal | None]] = {a: [None] * t_len for a in asset_ids}
-        for row in pulled.rows:
-            if int(row["first_available_ts_ns"]) > cutoff_ns:
-                continue
-            ts = int(row["exchange_ts_ns"])
-            aid = str(row["instrument_id"]).split(".", 1)[0]
+        env = self._load_catalog().resolve(
+            factor_ref.kind, factor_ref.id, factor_ref.version
+        )
+        clock = decision_clock(req)
+        check_panel(env, clock, decision_delay(req))
+        if PIT_POLICY in env.topics and pulled.frequency != panel.frequency:
+            raise PitLookaheadError("Upstream factor and study frequencies differ")
+        # A recorded-clock simulation has already screened raw receipt times.
+        # Its materialisation is distinct from historical decision availability.
+        grid = decision_grid(
+            pulled.rows,
+            clock="public" if PIT_POLICY in env.topics else clock,
+            freeze_ns=cutoff_ns,
+        )
+        for (aid, ts), row in grid.cells.items():
             if (
                 ts in ts_idx
                 and aid in buf
@@ -2572,6 +2673,8 @@ class ResearchAgentSDK:
         dict[str, Any],
     ]:
         cutoff_ns = parse_utc_nanos_str(req.as_of_ns, field_name="as_of_ns")
+        clock = decision_clock(req)
+        pit_topics = (PIT_POLICY, f"pit-{clock}", f"pit-delay-ns-{decision_delay(req)}")
         grid_dict = {k: v for k, v in req.search_space.param_grid}
 
         # Pick compatible downstream license from inputs:
@@ -2598,18 +2701,9 @@ class ResearchAgentSDK:
         # ---------------- TASK 1: factor_mining ----------------
         if req.task_type == "factor_mining":
             ds_ref = req.dataset_refs[0]
-            timestamps, assets, closes, cols_by_src = self._pull_dev_bars_panel(
-                req, ds_ref
-            )
-            panel = MatrixPanelInput(
-                universe_ref=req.universe_ref,
-                dataset_refs=(ds_ref,),
-                timestamps_ns=timestamps,
-                decision_cutoff_ns=cutoff_ns,
-                asset_ids=assets,
-                columns_by_source=cols_by_src,
-                close_prices=closes,
-            )
+            panel = self._pull_dev_bars_panel(req, ds_ref)
+            assets = panel.asset_ids
+            axis = panel.mining_axis(req)
             templates = grid_dict.get(
                 "dag_template", ("cs_rank_pct_change", "winsorized_ema_spread")
             )
@@ -2630,7 +2724,10 @@ class ResearchAgentSDK:
                         dataset_ref=ds_ref,
                         as_of_ns=cutoff_ns,
                         license_policy=derived_license,
-                        single_asset=(len(assets) == 1),
+                        axis=axis,
+                        frequency=panel.frequency,
+                        delay_ns=decision_delay(req),
+                        clock=clock,
                     )
                     dag_path = self._dag_file(dag_def.envelope.ref)
                     dag_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -2661,7 +2758,8 @@ class ResearchAgentSDK:
                 candidate_batch_size=req.search_space.batch_size,
                 num_shards=req.matrix_mode.max_parallel_shards,
                 label_horizon_bars=max(1, req.windows.label_horizon_bars),
-                min_cross_section=min(2, max(2, len(assets))),
+                min_cross_section=2,
+                decision_axis=axis,
                 quantile_count=min(3, max(2, len(assets))),
                 cost_bps=cost_total,
                 spotcheck_seed=req.matrix_mode.verification_policy.deterministic_seed,
@@ -2698,7 +2796,7 @@ class ResearchAgentSDK:
                                 {
                                     "factor_id": ev.observation_snapshot.envelope.ref.id,
                                     "instrument_id": aid,
-                                    "listing_root": aid.split(".", 1)[0],
+                                    "listing_root": aid,
                                     "exchange_ts_ns": ts_ns,
                                     "first_available_ts_ns": ts_ns,
                                     "recorded_ts_ns": cutoff_ns,
@@ -2711,17 +2809,19 @@ class ResearchAgentSDK:
                     factor_id=ev.observation_snapshot.envelope.ref.id,
                     version=req.version,
                     source_tag="matrix_factor_miner",
+                    frequency=panel.frequency,
                     license_policy=derived_license,
                     dev_cutoff_ns=cutoff_ns,
                     rows=rows,
                     dependencies=(ev.candidate_definition.envelope.ref, ds_ref),
-                    topics=("factor_mining", "candidate"),
+                    topics=("factor_mining", "candidate", f"axis-{axis}", *pit_topics),
                 )
                 emitted_panels.append(pub_env)
                 trials_out.append(
                     {
                         "candidate_id": ev.candidate_id,
                         "emitted_factor_ref": pub_env.ref.to_dict(),
+                        "factor_axis": axis,
                         "evaluation_mode": ev.evaluation_mode,
                         "cross_sectional_rank_ic": format_exact_decimal(
                             ev.cross_sectional_rank_ic
@@ -2791,7 +2891,12 @@ class ResearchAgentSDK:
                     if e.ref.kind == "dataset_bars" and e.visibility_partition == "dev"
                 )
             )
-            timestamps, assets, closes, _ = self._pull_dev_bars_panel(req, ds_ref)
+            bars = self._pull_dev_bars_panel(req, ds_ref)
+            timestamps, assets, closes = (
+                bars.timestamps_ns,
+                bars.asset_ids,
+                bars.close_prices,
+            )
             corr_methods = grid_dict.get("corr_method", ("spearman",))
             min_pairs = int(grid_dict.get("min_valid_pairs", ("4",))[0])
             tr_start = parse_utc_nanos_str(
@@ -2808,15 +2913,11 @@ class ResearchAgentSDK:
                     self._corr_matrix_dir(base_ref)
                 )
                 old_inputs = [
-                    self._pull_dev_factor_series(
-                        req, r, timestamps_ns=timestamps, asset_ids=assets
-                    )
+                    self._pull_dev_factor_series(req, r, panel=bars)
                     for r in base_mat.factor_refs
                 ]
                 new_inputs = [
-                    self._pull_dev_factor_series(
-                        req, r, timestamps_ns=timestamps, asset_ids=assets
-                    )
+                    self._pull_dev_factor_series(req, r, panel=bars)
                     for r in req.factor_refs
                 ]
                 bundle = append_factors_to_correlation_matrix(
@@ -2835,9 +2936,7 @@ class ResearchAgentSDK:
                 )
             else:
                 f_inputs = [
-                    self._pull_dev_factor_series(
-                        req, r, timestamps_ns=timestamps, asset_ids=assets
-                    )
+                    self._pull_dev_factor_series(req, r, panel=bars)
                     for r in req.factor_refs
                 ]
                 corr_cfg = MatrixCorrelationConfig(
@@ -2919,15 +3018,18 @@ class ResearchAgentSDK:
         # ---------------- TASK 3: deep_learning_factor ----------------
         if req.task_type == "deep_learning_factor":
             ds_ref = req.dataset_refs[0]
-            timestamps, assets, closes, cols_by_src = self._pull_dev_bars_panel(
-                req, ds_ref
+            bars = self._pull_dev_bars_panel(req, ds_ref)
+            timestamps, assets, closes = (
+                bars.timestamps_ns,
+                bars.asset_ids,
+                bars.close_prices,
             )
             if req.factor_refs:
                 dl_feats = tuple(
                     DeepLearningFeatureSeries(
                         feature_ref=r,
                         values_by_asset=self._pull_dev_factor_series(
-                            req, r, timestamps_ns=timestamps, asset_ids=assets
+                            req, r, panel=bars
                         ).values_by_asset,
                     )
                     for r in req.factor_refs
@@ -2936,7 +3038,10 @@ class ResearchAgentSDK:
                 dl_feats = (
                     DeepLearningFeatureSeries(
                         feature_ref=ds_ref,
-                        values_by_asset=cols_by_src[(ds_ref, "close_px")],
+                        values_by_asset=closes,
+                        first_available_ts_by_asset=(
+                            bars.first_available_ts_by_source or {}
+                        ).get((ds_ref, "close_px")),
                     ),
                 )
 
@@ -3034,11 +3139,20 @@ class ResearchAgentSDK:
                 factor_id=factor_id,
                 version=req.version,
                 source_tag="research_dl_trainer",
+                frequency=bars.frequency,
                 license_policy=derived_license,
                 dev_cutoff_ns=cutoff_ns,
-                rows=dl_res.factor_panel_rows,
+                # Frozen weights use validation for early stopping.
+                rows=[
+                    dict(
+                        row,
+                        listing_root=row["instrument_id"],
+                        first_available_ts_ns=cutoff_ns,
+                    )
+                    for row in dl_res.factor_panel_rows
+                ],
                 dependencies=(*dl_panel.feature_refs, ds_ref),
-                topics=("deep_learning", "candidate_factor"),
+                topics=("deep_learning", "candidate_factor", *pit_topics),
             )
 
             raw_art = dl_res.model_artifact
@@ -3138,12 +3252,14 @@ class ResearchAgentSDK:
                 if e.ref.kind == "dataset_bars" and e.visibility_partition == "dev"
             )
         )
-        timestamps, assets, closes, _ = self._pull_dev_bars_panel(req, ds_ref)
+        bars = self._pull_dev_bars_panel(req, ds_ref)
+        timestamps, assets, closes = (
+            bars.timestamps_ns,
+            bars.asset_ids,
+            bars.close_prices,
+        )
         f_inputs = tuple(
-            self._pull_dev_factor_series(
-                req, r, timestamps_ns=timestamps, asset_ids=assets
-            )
-            for r in req.factor_refs
+            self._pull_dev_factor_series(req, r, panel=bars) for r in req.factor_refs
         )
         corr_mat: FactorCorrelationMatrix | None = None
         corr_store: CorrelationTileStore | None = None
@@ -3261,11 +3377,20 @@ class ResearchAgentSDK:
             factor_id=combo_factor_id,
             version=req.version,
             source_tag="research_combo_optimizer",
+            frequency=bars.frequency,
             license_policy=derived_license,
             dev_cutoff_ns=cutoff_ns,
-            rows=manifest.emitted_panel_rows,
+            # Optimised weights are only known after the selection window.
+            rows=[
+                dict(
+                    row,
+                    listing_root=row["instrument_id"],
+                    first_available_ts_ns=cutoff_ns,
+                )
+                for row in manifest.emitted_panel_rows
+            ],
             dependencies=deps,
-            topics=("factor_combination", "candidate"),
+            topics=("factor_combination", "candidate", *pit_topics),
         )
 
         sel = manifest.selected_trial
@@ -3387,7 +3512,7 @@ class ResearchAgentSDK:
         }
 
     def _derive_windows_from_dataset(
-        self, ds_env: Envelope, *, task_type: str
+        self, ds_env: Envelope, *, task_type: str, clock: str, delay_ns: int
     ) -> tuple[StudyWindowsV4, int, int]:
         assert ds_env.window_start_ns is not None and ds_env.window_end_ns is not None
         pulled = pull_research_partitions(
@@ -3395,18 +3520,37 @@ class ResearchAgentSDK:
             ds_env.ref,
             execution_venue="local_worker",
             at_ns=ds_env.created_at_ns,
-            columns=("instrument_id", "exchange_ts_ns"),
+            columns=(
+                "instrument_id",
+                "listing_root",
+                "exchange_ts_ns",
+                "timezone",
+                "adjustment_basis",
+                "corporate_action_revision",
+                "first_available_ts_ns",
+                "recorded_ts_ns",
+            ),
         )
-        ts_list = sorted({int(r["exchange_ts_ns"]) for r in pulled.rows})
-        n_assets = max(
-            1, len({str(r["instrument_id"]).split(".", 1)[0] for r in pulled.rows})
+        grid = decision_grid(
+            pulled.rows,
+            clock=clock,
+            freeze_ns=ds_env.as_of_ns,
+            frequency=pulled.frequency,
+            delay_ns=delay_ns,
         )
+        ts_list = grid.timestamps
+        n_assets = len(grid.assets)
         t_total = len(ts_list)
         if t_total < 12:
             raise StudyV4Error(
                 "Dataset requires at least 12 bars for train/purge/val split"
             )
-        bar_ns = max(60_000_000_000, (ts_list[-1] - ts_list[0]) // max(1, t_total - 1))
+        # Closed sessions do not lengthen a minute bar or its purge period.
+        bar_ns = (
+            MINUTE_NS
+            if pulled.frequency == "1m"
+            else max(MINUTE_NS, (ts_list[-1] - ts_list[0]) // (t_total - 1))
+        )
         horizon = 0 if task_type == "factor_correlation" else 1
         purge = 0 if task_type == "factor_correlation" else 1
         embargo = 1
@@ -3454,8 +3598,12 @@ class ResearchAgentSDK:
         dataset_ref: ObjectRef,
         as_of_ns: int,
         license_policy: LicensePolicy,
-        single_asset: bool,
+        axis: str,
+        frequency: str,
+        delay_ns: int,
+        clock: str,
     ) -> FactorDefinitionVersion:
+        temporal = axis == "time_series"
         inp = FactorInputBinding(
             alias="close_px",
             source_kind="dataset_column",
@@ -3478,9 +3626,9 @@ class ResearchAgentSDK:
                 ),
                 DagNode(
                     node_id="out",
-                    op=("ts_rank" if single_asset else "cs_zscore"),
+                    op=("ts_rank" if temporal else "cs_zscore"),
                     args=("ratio",),
-                    params=({"window": 3} if single_asset else {}),
+                    params=({"window": 3} if temporal else {}),
                 ),
             )
         else:
@@ -3493,14 +3641,19 @@ class ResearchAgentSDK:
                 ),
                 DagNode(
                     node_id="out",
-                    op=("ts_rank" if single_asset else "cs_rank"),
+                    op=("ts_rank" if temporal else "cs_rank"),
                     args=("ret",),
-                    params=({"window": 3} if single_asset else {}),
+                    params=({"window": 3} if temporal else {}),
                 ),
             )
 
         commit = {
             "slug": slug,
+            "pit_policy": PIT_POLICY,
+            "factor_axis": axis,
+            "frequency": frequency,
+            "decision_delay_ns": str(delay_ns),
+            "clock": clock,
             "version": str(version),
             "template": template_name,
             "lookback": lookback,
@@ -3530,7 +3683,7 @@ class ResearchAgentSDK:
             nodes=nodes,
             output_node="out",
             unit="score",
-            frequency="1d",
+            frequency=frequency,
             universe_scope=UniverseScope(
                 universe_id="us_equities_dev",
                 asset_classes=("equity",),
@@ -3608,6 +3761,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     p_smp.add_argument("--id", default=None, dest="object_id")
     p_smp.add_argument("--version", default=None)
     p_smp.add_argument("--as-of-ns", required=True)
+    p_smp.add_argument("--clock", choices=PIT_CLOCKS, default="public")
     p_smp.add_argument("--columns", default=None, help="Comma-separated column names.")
     p_smp.add_argument("--symbols", default=None, help="Comma-separated symbols.")
     p_smp.add_argument("--partition", default="dev")
@@ -3641,6 +3795,8 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     p_tmp = sub.add_parser("template", help="Generate valid research.v4 template JSON.")
     p_tmp.add_argument("--task-type", required=True, choices=TASK_TYPES)
     p_tmp.add_argument("--venue", default="local_worker")
+    p_tmp.add_argument("--clock", choices=PIT_CLOCKS, default="public")
+    p_tmp.add_argument("--decision-delay-ns", type=int, default=0)
     p_tmp.add_argument("--research-id", default=None)
     p_tmp.add_argument("--request-id", default=None)
 
@@ -3745,6 +3901,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             res = sdk.sample(
                 args.ref,
                 as_of_ns=args.as_of_ns,
+                clock=args.clock,
                 columns=cols,
                 symbols=syms,
                 visibility_partition=args.partition,
@@ -3762,6 +3919,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.object_id,
                 ver_s,
                 as_of_ns=args.as_of_ns,
+                clock=args.clock,
                 columns=cols,
                 symbols=syms,
                 visibility_partition=args.partition,
@@ -3789,6 +3947,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         res = sdk.template(
             args.task_type,
             execution_venue=args.venue,
+            clock=args.clock,
+            decision_delay_ns=args.decision_delay_ns,
             research_id=args.research_id,
             request_id=args.request_id,
         )
