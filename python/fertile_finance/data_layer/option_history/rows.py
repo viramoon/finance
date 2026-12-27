@@ -259,3 +259,35 @@ def greek(r, day, root, kind, lo, hi, ns):
         if k in r:
             data[k] = estimate(r[k], MONEY_LIMIT)
     return c, ms, data
+
+
+def archived_print(frame, d, root):
+    """Validate paired tape evidence without loading collection or recovery code."""
+    payload = frame["payload"]
+    start = midnight(d)
+    ms = count(payload["ms_of_day"])
+    when = start + ms * MS
+    received = count(payload["received_ns"])
+    if count(frame["exchange_ts"]) != when or count(frame["first_available_ts"]) != max(
+        received, when
+    ):
+        raise ValueError("archive clock mismatch")
+    q = None
+    if payload["quote_status"] in ("paired", "incomplete"):
+        at = count(payload["quote_ts"]) - start
+        if at < 0 or at > ms * MS or at % MS:
+            raise ValueError("invalid archived book clock")
+        q = {**payload, "ms_of_day": at // MS}
+    elif payload["quote_status"] != "missing":
+        raise ValueError("invalid archived book")
+    row = dict(
+        payload=dump({**payload, "quote": q}),
+        contract=frame["contract"],
+        day=str(d),
+        ms=ms,
+        received_ns=received,
+        seq=payload["sequence"],
+        exchange=payload["exchange"],
+        condition=payload["condition"],
+    )
+    return live(row, d, root)

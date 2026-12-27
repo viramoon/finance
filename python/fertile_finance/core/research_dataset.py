@@ -449,11 +449,37 @@ def build_equity_bars_schema(frequency: str) -> DatasetSchema:
     )
 
 
+OPTION_EVIDENCE_SCHEMA = "option-evidence.v2"
+OPTION_ORDER_FIELDS = (
+    "stream_start_ns",
+    "quote_order",
+    "source_sequence",
+    "trade_order",
+    "trade_sequence",
+    "trade_exchange",
+    "trade_condition",
+    "bid_exchange",
+    "ask_exchange",
+    "bid_condition",
+    "ask_condition",
+    "revision",
+)
+OPTION_AUDIT_FIELDS = ("sealed", "correction", "conflict")
+QUOTE_EXTRA_FIELDS = (
+    "bid_size",
+    "ask_size",
+    "quote_kind",
+    "sequence_domain",
+    *OPTION_ORDER_FIELDS,
+    *OPTION_AUDIT_FIELDS,
+)
+
+
 def build_options_quotes_schema() -> DatasetSchema:
     """Return canonical exact-Decimal128 PIT schema for option chain/quote/OI records."""
     return DatasetSchema(
         dataset_kind="dataset_options",
-        table_name="option_pit_records",
+        table_name="option_pit_records_v2",
         frequency="tick",
         primary_key=("contract_id", "exchange_ts_ns", "first_available_ts_ns"),
         columns=(
@@ -496,6 +522,23 @@ def build_options_quotes_schema() -> DatasetSchema:
                 precision=38,
                 scale=8,
             ),
+            ColumnSpec("evidence_schema", "string", nullable=True),
+            ColumnSpec("record_type", "string", nullable=True),
+            ColumnSpec("quote_kind", "string", nullable=True),
+            ColumnSpec("sequence_domain", "string", nullable=True),
+            *(
+                ColumnSpec(
+                    name,
+                    "decimal128",
+                    nullable=True,
+                    semantic_role="volume",
+                    precision=38,
+                    scale=0,
+                )
+                for name in ("bid_size", "ask_size")
+            ),
+            *(ColumnSpec(name, "int64", nullable=True) for name in OPTION_ORDER_FIELDS),
+            *(ColumnSpec(name, "bool", nullable=True) for name in OPTION_AUDIT_FIELDS),
             ColumnSpec(
                 "trade_px",
                 "decimal128",
@@ -954,12 +997,29 @@ class OptionQuoteRecord:
     multiplier: Decimal
     bid_px: Decimal
     ask_px: Decimal
-    bid_size: Decimal
-    ask_size: Decimal
+    bid_size: Decimal | None
+    ask_size: Decimal | None
     exchange_ts_ns: int
     quote_ts_ns: int
     first_available_ts_ns: int
     recorded_ts_ns: int
+    quote_kind: str = "unknown"
+    bid_exchange: int | None = None
+    ask_exchange: int | None = None
+    bid_condition: int | None = None
+    ask_condition: int | None = None
+    stream_start_ns: int | None = None
+    quote_order: int | None = None
+    sequence_domain: str | None = None
+    source_sequence: int | None = None
+    trade_order: int | None = None
+    trade_sequence: int | None = None
+    trade_exchange: int | None = None
+    trade_condition: int | None = None
+    revision: int | None = None
+    sealed: bool | None = None
+    correction: bool | None = None
+    conflict: bool | None = None
 
     def __post_init__(self) -> None:
         strike_dec, mult_dec = _validate_option_identity(
@@ -977,20 +1037,37 @@ class OptionQuoteRecord:
         ask = parse_exact_decimal(
             self.ask_px, field_name="ask_px", allow_negative=False, allow_zero=True
         )
-        if bid > ask:
+        if self.quote_kind not in ("unknown", "nbbo", "sampled", "trade_quote"):
+            raise DatasetContractError("unknown quote kind")
+        if bid > ask and self.quote_kind == "unknown":
             raise DatasetContractError("Inverted option quote: bid_px > ask_px")
-        bsz = parse_exact_decimal(
-            self.bid_size, field_name="bid_size", allow_negative=False, allow_zero=True
-        )
-        asz = parse_exact_decimal(
-            self.ask_size, field_name="ask_size", allow_negative=False, allow_zero=True
-        )
+        for field in ("bid_size", "ask_size"):
+            size = getattr(self, field)
+            if size is not None:
+                exact = parse_exact_decimal(size, field_name=field)
+                if exact != exact.to_integral_value():
+                    raise DatasetContractError("fractional displayed contracts")
+                object.__setattr__(self, field, exact)
+        for field in OPTION_ORDER_FIELDS:
+            value = getattr(self, field)
+            if value is not None:
+                low = (
+                    -(2**63)
+                    if field.endswith(("_condition", "_exchange"))
+                    or field == "trade_sequence"
+                    else 0
+                )
+                check_int(value, low=low, high=2**63 - 1)
+        if self.sequence_domain is not None:
+            _check_stable_id(self.sequence_domain, field_name="sequence_domain")
+        for field in OPTION_AUDIT_FIELDS:
+            value = getattr(self, field)
+            if value is not None and type(value) is not bool:
+                raise DatasetContractError("invalid quote audit flag")
         object.__setattr__(self, "strike", strike_dec)
         object.__setattr__(self, "multiplier", mult_dec)
         object.__setattr__(self, "bid_px", bid)
         object.__setattr__(self, "ask_px", ask)
-        object.__setattr__(self, "bid_size", bsz)
-        object.__setattr__(self, "ask_size", asz)
         for ts in (
             self.exchange_ts_ns,
             self.quote_ts_ns,
@@ -1004,6 +1081,56 @@ class OptionQuoteRecord:
             raise DatasetContractError(
                 "first_available_ts_ns cannot precede quote_ts_ns"
             )
+
+    def execution_issue(self) -> str | None:
+        """Independent quote evidence, before time, licensing and strategy gates."""
+        if self.conflict is True:
+            return "conflict"
+        if self.correction is True or self.trade_condition in (40, 41, 42, 43, 44, 117):
+            return "correction"
+        if self.sealed is not True:
+            return "unsealed"
+        if self.conflict is not False or self.correction is not False:
+            return "unknown_audit"
+        if self.quote_kind != "nbbo":
+            return "not_independent"
+        if self.bid_px <= 0 or self.ask_px <= 0:
+            return "withdrawn"
+        if self.bid_px >= self.ask_px:
+            return "locked" if self.bid_px == self.ask_px else "crossed"
+        if self.bid_size is None or self.ask_size is None:
+            return "unknown_size"
+        if not self.bid_size or not self.ask_size:
+            return "zero_size"
+        if self.bid_condition not in (0, 1, 50) or self.ask_condition not in (0, 1, 50):
+            return "nonfirm_condition"
+        return None
+
+
+def resolve_quote_tie(quotes: Sequence[OptionQuoteRecord]) -> OptionQuoteRecord | None:
+    """Resolve only a single latest quote time. Never use iteration order as evidence."""
+    distinct = set(quotes)
+    if len(distinct) == 1:
+        return next(iter(distinct))
+    if not distinct:
+        return None
+    winners = set()
+    for scope, order in (
+        ("sequence_domain", "source_sequence"),
+        ("stream_start_ns", "quote_order"),
+    ):
+        scopes = {getattr(q, scope) for q in distinct}
+        if (
+            len(scopes) != 1
+            or None in scopes
+            or any(getattr(q, order) is None for q in distinct)
+        ):
+            continue
+        last = max(getattr(q, order) for q in distinct)
+        winners.update(q for q in distinct if getattr(q, order) == last)
+    if len(winners) == 1:
+        return next(iter(winners))
+    return None
 
 
 @dataclass(frozen=True)
@@ -1240,6 +1367,8 @@ class PitOptionSnapshot:
     trades: tuple[OptionTradeRecord, ...]
     quotes: Mapping[str, OptionQuoteRecord]
     stale_quote_contracts: tuple[str, ...]
+    ambiguous_quote_contracts: tuple[str, ...]
+    quote_exclusions: Mapping[str, str]
     open_interest: Mapping[str, OptionOpenInterestRecord]
     underlying_bar: EquityBarRecord | None
     macro_events: tuple[MacroEarningsRecord, ...]
@@ -1305,30 +1434,54 @@ def lookup_pit_option_state(
             visible_trades.append(trade)
     visible_trades.sort(key=lambda t: (t.exchange_ts_ns, t.contract_id))
 
-    latest_quote_by_contract: dict[str, OptionQuoteRecord] = {}
+    latest: dict[str, list[OptionQuoteRecord]] = {}
     for quote in quotes:
         if not isinstance(quote, OptionQuoteRecord):
             raise DatasetContractError("Expected OptionQuoteRecord")
-        if quote.contract_id not in visible_contracts:
+        cid = quote.contract_id
+        if cid not in visible_contracts:
             continue
         vis = visible_ts_ns(quote.first_available_ts_ns, quote.recorded_ts_ns, clock)
-        if quote.quote_ts_ns > cutoff_ns or vis > cutoff_ns:
+        if max(quote.exchange_ts_ns, quote.quote_ts_ns, vis) > cutoff_ns:
             continue
-        prior_q = latest_quote_by_contract.get(quote.contract_id)
-        if prior_q is None or (quote.quote_ts_ns, vis) >= (
-            prior_q.quote_ts_ns,
-            visible_ts_ns(prior_q.first_available_ts_ns, prior_q.recorded_ts_ns, clock),
+        chain = latest_chain[cid]
+        if any(
+            getattr(chain, field) != getattr(quote, field)
+            for field in (
+                "underlying_id",
+                "listing_root",
+                "expiry_date",
+                "right",
+                "strike",
+                "multiplier",
+            )
         ):
-            latest_quote_by_contract[quote.contract_id] = quote
+            raise DatasetContractError("quote conflicts with listed contract")
+        group = latest.get(cid)
+        if not group or group[0].quote_ts_ns < quote.quote_ts_ns:
+            latest[cid] = [quote]
+        elif group[0].quote_ts_ns == quote.quote_ts_ns:
+            group.append(quote)
 
     fresh_quotes: dict[str, OptionQuoteRecord] = {}
     stale_contracts: list[str] = []
-    for cid in sorted(latest_quote_by_contract):
-        q = latest_quote_by_contract[cid]
-        if cutoff_ns - q.quote_ts_ns <= max_staleness_ns:
-            fresh_quotes[cid] = q
-        else:
+    ambiguous: list[str] = []
+    exclusions: dict[str, str] = {}
+    for cid in sorted(visible_contracts):
+        if cid not in latest:
+            exclusions[cid] = "missing"
+            continue
+        q = resolve_quote_tie(latest[cid])
+        if q is None:
+            ambiguous.append(cid)
+            exclusions[cid] = "ambiguous_order"
+        elif cutoff_ns - q.quote_ts_ns > max_staleness_ns:
             stale_contracts.append(cid)
+            exclusions[cid] = "stale"
+        else:
+            fresh_quotes[cid] = q
+            if issue := q.execution_issue():
+                exclusions[cid] = issue
 
     # OI must satisfy first_available_ts_ns <= cutoff_ns so next-day T+1 published OI
     # never leaks into day-T intraday decisions.
@@ -1386,6 +1539,8 @@ def lookup_pit_option_state(
         trades=tuple(visible_trades),
         quotes=fresh_quotes,
         stale_quote_contracts=tuple(stale_contracts),
+        ambiguous_quote_contracts=tuple(ambiguous),
+        quote_exclusions=exclusions,
         open_interest=ordered_oi,
         underlying_bar=latest_underlying,
         macro_events=linked_macro,
@@ -1408,7 +1563,7 @@ def validate_pit_option_slice(
         raise DatasetContractError(f"clock must be in {PIT_CLOCKS}")
     for q in quotes:
         vis = visible_ts_ns(q.first_available_ts_ns, q.recorded_ts_ns, clock)
-        if q.quote_ts_ns > cutoff_ns or vis > cutoff_ns:
+        if max(q.quote_ts_ns, q.exchange_ts_ns, vis) > cutoff_ns:
             raise PitLookaheadError(
                 f"Option quote {q.contract_id}@{q.quote_ts_ns} (visible {vis}) exceeds cutoff {cutoff_ns}"
             )

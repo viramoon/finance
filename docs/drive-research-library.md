@@ -233,3 +233,15 @@ python3 -B scripts/data_guard.py --show-paths staged
 1. 发行前运行 `cargo test --locked -p finance-collector --test option_snapshot_identity` 核对 Rust 序列化与 Python 解析，再运行 `PYTHONPATH=python python -B -m unittest discover -s tests -p test_option_snapshot_identity.py` 覆盖原始 SQL、夏冬令时、半日市、标准列块和安装 PyArrow 时的 Parquet。
 2. 在有许可的本机只读打开原账本，按报错的 `day/ms/seq` 定位并核对完整主键和结构化字段。排查已发布对象时用 `pull_research_partitions` 按固定版本、根和时间窗读取 `contract_id,underlying_id,listing_root,expiry_date,strike,right`，用 `OptionContract.parse(contract_id, underlying_id)` 重算后逐列比对。分别记录不匹配、不可解析的计数和受影响的分区摘要。不能只搜索原先的默认合约，它可能本来就存在。
 3. 隔离可疑版本，沿目录的 `reverse_consumers` 逐层列出依赖。修复来源后从原始证据以新版本重发，独立读回再重算依赖的切片、因子和模拟。原账本、旧清单、回执和审核记录均保留。禁止在外部报告附原始载荷。
+
+### 期权报价证据 v2（#272）
+
+新 `dataset_options` 使用 `option_pit_records_v2` 列定义，逐行标记 `evidence_schema=option-evidence.v2`。双边规模是以张计的十进制定点整数。空表示没有该证据，零表示显示量为零，两者都不能作为足量依据。独立报价、采样、交易配对和未知来源分别用 `nbbo/sampled/trade_quote/unknown`。成交、OI 和挂牌记录按 `record_type` 分开。配对报价有自己的 `quote_ts_ns`，不得早于配对成交的可见时点取用。交易所、条件码、流起点、接收序号、源序号与顺序范围、成交序号、修订、封账、更正和冲突状态按实传递，缺少的列保留空值。
+
+`option_quote_from_row` 将完整列读回类型化报价。旧分区按原清单读取，缺量或没有证据版本时降级，不补猜。按精确合约和当时可见集选择最后时刻，只在同一序列范围内比较源序号或同一连接内比较接收序号。成交序号不充当报价序号。重复的相同记录折叠。无可证顺序、同序异态或两个顺序互相矛盾时，`ambiguous_quote_contracts` 显示歧义。物理列块确定性排序只为复现字节。
+
+`quotes` 保留新鲜的观察值供审计，模拟必须同时查看 `quote_exclusions` 或 `execution_issue()` 并另查授权和数据缺口。条件码 0、1、50 是此处显式采用的双边研究筛选条件。零量、缺量、非正价、锁盘、交叉、未封账、撤销及更正、冲突或来源不明均不能直接做可执行依据，不能跳过最后一个坏状态向前取好价。仍活动的采集日不导出。已停止但未封账的采集日保留审计标志，同日同标的发现冲突时保守标记整组。统计清洗状态由外部回执独立管理。
+
+旧版保留原始文件和版本。由原始账本重新发布到新版本，核对 18、30、0 和未知量在两种格式下分别往返，对依赖旧投影的容量与模拟结果重新计算。运行 `PYTHONPATH=python python -B -m unittest discover -s tests -p test_option_quote_evidence.py`。
+
+离线研究节点核对原生成交配对记录时，`research_coverage.inspect_print` 和获准的归档恢复共用 `option_history.rows.archived_print`。读取时间、修订、先后顺序、数量及条件不依赖恢复器或采集程序。缺量、缺顺序或更正的分类不因运行位置改变，配对记录始终不能证明无成交期间的报价。用 `PYTHONPATH=python python -B -m unittest discover -s tests -p test_offline_quote_coverage.py` 在禁用恢复、采集及终端模块后重放合成证据。

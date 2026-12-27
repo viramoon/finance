@@ -12,8 +12,7 @@ from ..core.market_protocol import AssetKind, BarClosed, DecimalText, Event, U64
 from ..core.research_plan import check_digest, check_int, digest, encode
 from ..data_layer.history_partitions import MINUTE, Session, document, sessions
 from ..data_layer.option_history.analysis import valid_book
-from ..data_layer.option_history.restore import _native
-from ..data_layer.option_history.rows import CORRECTIONS
+from ..data_layer.option_history.rows import CORRECTIONS, archived_print
 from ..data_layer.option_history.store import ALIASES
 
 # Keep the whole sum of products of two 28-digit protocol numbers, including
@@ -222,7 +221,7 @@ def inspect_print(row: dict, day: Session, *, symbol: str, license_id: str) -> t
     # Reuse ingestion's canonical identity, delivery order, bid/ask and
     # timestamp checks. A reset or disconnect does not supply missing data.
     with localcontext(_CONTEXT):
-        key, sample = _native(row, day.day, root)
+        key, sample = archived_print(row, day.day, root)
     identity = root, key
     ms = key[0]
     correction = key[-1] in CORRECTIONS
