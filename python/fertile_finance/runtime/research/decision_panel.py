@@ -8,9 +8,10 @@ from zoneinfo import ZoneInfo
 
 from ...core.object_ref import CatalogIndex, Envelope
 from ...core.research_dataset import PIT_CLOCKS, PitLookaheadError, visible_ts_ns
-from ...core.study_v4 import StudyRequestV4, StudyV4Error
+from ...core.study_v4 import StudyRequestV4, StudyV4Error, parse_utc_nanos_str
 
-PIT_POLICY = "decision-close.v3"
+PIT_POLICY = "decision-close.v4"
+MINUTE_NS = 60 * 10**9
 SDK_PANEL_SOURCES = frozenset(
     {"matrix_factor_miner", "research_dl_trainer", "research_combo_optimizer"}
 )
@@ -23,23 +24,41 @@ def decision_clock(req: StudyRequestV4) -> str:
     return values[0]
 
 
-def check_panel(env: Envelope, clock: str | None = None) -> None:
+def check_delay(value: int) -> int:
+    if type(value) is not int or not 0 <= value < MINUTE_NS:
+        raise StudyV4Error("decision_delay_ns must be integer nanoseconds in [0, 60s)")
+    return value
+
+
+def decision_delay(req: StudyRequestV4) -> int:
+    values = dict(req.search_space.param_grid).get("decision_delay_ns", ("0",))
+    if len(values) != 1:
+        raise StudyV4Error("Specify a single delay per study")
+    return check_delay(parse_utc_nanos_str(values[0], field_name="decision_delay_ns"))
+
+
+def check_panel(env: Envelope, clock: str | None = None, delay_ns: int = 0) -> None:
     if env.ref.kind != "factor_panel" or env.source not in SDK_PANEL_SOURCES:
         return
     if PIT_POLICY not in env.topics:
         raise PitLookaheadError(
             "Legacy SDK factor requires recomputation in a new version"
         )
-    if clock is not None and f"pit-{clock}" not in env.topics:
-        raise PitLookaheadError("Upstream factor and study PIT clocks differ")
+    if clock is not None:
+        clock_tags = {t for t in env.topics if t.startswith("pit-")}
+        if clock_tags != {f"pit-{clock}", f"pit-delay-ns-{delay_ns}"}:
+            raise PitLookaheadError(
+                "Upstream factor and study PIT clocks or delays differ"
+            )
 
 
 def check_study_clock(req: StudyRequestV4, catalog: CatalogIndex) -> None:
     clock = decision_clock(req)
+    delay_ns = decision_delay(req)
     for ref in req.factor_refs:
         env = catalog.get(ref)
         if env is not None:
-            check_panel(env, clock)
+            check_panel(env, clock, delay_ns)
 
 
 @dataclass(frozen=True)
@@ -55,6 +74,7 @@ def decision_grid(
     clock: str,
     freeze_ns: int,
     frequency: str | None = None,
+    delay_ns: int = 0,
 ) -> DecisionGrid:
     """Derive both axes and observations from the same decision-visible records.
 
@@ -62,6 +82,8 @@ def decision_grid(
     Conflicting simultaneous revisions lack a trustworthy order, so exclude
     the cell in either order. The close remains a known slot in this case.
     """
+    if check_delay(delay_ns) and frequency != "1m":
+        raise StudyV4Error("Decision delays require minute bars")
     cells: dict[tuple[str, int], Mapping[str, Any]] = {}
     conflicts: set[tuple[str, int]] = set()
     roots: dict[str, str] = {}
@@ -69,7 +91,8 @@ def decision_grid(
     times: set[int] = set()
     zones: set[str] = set()
     for row in rows:
-        decision = row["exchange_ts_ns"]
+        # Shift the decision grid, never the source's availability or receipt.
+        decision = row["exchange_ts_ns"] + delay_ns
         available = visible_ts_ns(
             row["first_available_ts_ns"], row["recorded_ts_ns"], clock
         )
@@ -99,7 +122,6 @@ def decision_grid(
         if len(zones) != 1:
             raise StudyV4Error("A minute panel needs one session timezone")
         zone = ZoneInfo(zones.pop())
-        minute = 60 * 10**9
 
         # The minute grid is known in advance. Keep all-missing slots within
         # each observed session date without inventing trading days overnight.
@@ -110,9 +132,9 @@ def decision_grid(
         for current in timestamps[1:]:
             previous = aligned[-1]
             if local_day(previous) == local_day(current):
-                if (current - previous) % minute:
+                if (current - previous) % MINUTE_NS:
                     raise StudyV4Error("Minute closes are on incompatible grids")
-                aligned.extend(range(previous + minute, current, minute))
+                aligned.extend(range(previous + MINUTE_NS, current, MINUTE_NS))
             aligned.append(current)
         timestamps = aligned
     return DecisionGrid(tuple(timestamps), tuple(sorted(roots)), cells)

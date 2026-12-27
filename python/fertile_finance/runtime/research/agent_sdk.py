@@ -111,11 +111,14 @@ from ...domain.model_artifact import (
     TimeWindow,
 )
 from .decision_panel import (
+    MINUTE_NS,
     PIT_POLICY,
+    check_delay,
     check_panel,
     check_study_clock,
     decision_grid,
     decision_clock,
+    decision_delay,
 )
 from .gpu_capabilities import SimulatedHardwareSpec, probe_gpu_capabilities
 from .policy_grant import (
@@ -1213,9 +1216,11 @@ class ResearchAgentSDK:
         model_refs: Sequence[ObjectRef] = (),
         expires_at: int = 4_102_444_800,
         clock: str = "public",
+        decision_delay_ns: int = 0,
     ) -> dict[str, Any]:
         """Generate a valid ready-to-customize research.v4 JSON plan template for any of the 4 task types."""
         with self._assert_zero_task_mutation("template"):
+            check_delay(decision_delay_ns)
             if task_type not in TASK_TYPES:
                 raise StudyV4Error(f"task_type must be one of {TASK_TYPES}")
             base_req, _, _ = build_synthetic_v4_pair(task_type, expires_at=expires_at)
@@ -1272,7 +1277,10 @@ class ResearchAgentSDK:
                 ):
                     as_of_ns = str(ds_env.as_of_ns)
                     windows, t_bars, n_assets = self._derive_windows_from_dataset(
-                        ds_env, task_type=task_type, clock=clock
+                        ds_env,
+                        task_type=task_type,
+                        clock=clock,
+                        delay_ns=decision_delay_ns,
                     )
                     f_dim = max(2, len(f_refs) if f_refs else 4)
                     if task_type == "factor_correlation":
@@ -1373,6 +1381,7 @@ class ResearchAgentSDK:
                     param_grid=(
                         *base_req.search_space.param_grid,
                         ("pit_clock", (clock,)),
+                        ("decision_delay_ns", (str(decision_delay_ns),)),
                     ),
                 ),
                 request_id=request_id or base_req.request_id,
@@ -2348,14 +2357,16 @@ class ResearchAgentSDK:
 
             panel_refs: list[ObjectRef] = []
             def_refs: list[ObjectRef] = []
-            clocks: set[str] = set()
+            clocks: set[tuple[str, int]] = set()
             for rec in matched_records:
                 if rec.get("pit_policy") != PIT_POLICY:
                     raise PitLookaheadError("Recompute legacy SDK studies before reuse")
                 up_req = StudyRequestV4.from_dict(rec["canonical_plan"])
-                clocks.add(decision_clock(up_req))
+                clocks.add((decision_clock(up_req), decision_delay(up_req)))
                 if len(clocks) > 1:
-                    raise PitLookaheadError("Cannot combine different PIT clocks")
+                    raise PitLookaheadError(
+                        "Cannot combine different PIT clocks or delays"
+                    )
                 if universe_ref is None:
                     universe_ref = up_req.universe_ref
                 for d_ref in up_req.dataset_refs:
@@ -2393,9 +2404,11 @@ class ResearchAgentSDK:
 
             next_res_id = research_id or f"reuse-{next_task_type.replace('_', '-')}"
             next_req_id = request_id or f"req-{next_res_id}-v1"
+            clock, delay_ns = next(iter(clocks))
             tmpl_resp = self.template(
                 next_task_type,
-                clock=next(iter(clocks)),
+                clock=clock,
+                decision_delay_ns=delay_ns,
                 research_id=next_res_id,
                 request_id=next_req_id,
                 universe_ref=universe_ref,
@@ -2418,8 +2431,8 @@ class ResearchAgentSDK:
                 for k, v in overrides.items():
                     plan_dict[k] = v
             compiled = StudyRequestV4.from_dict(plan_dict)
-            if decision_clock(compiled) not in clocks:
-                raise PitLookaheadError("Cannot override upstream PIT clock")
+            if (decision_clock(compiled), decision_delay(compiled)) not in clocks:
+                raise PitLookaheadError("Cannot override upstream PIT clock or delay")
             check_study_clock(compiled, cat)
 
             return self._response(
@@ -2527,7 +2540,11 @@ class ResearchAgentSDK:
 
         clock = decision_clock(req)
         grid = decision_grid(
-            pulled.rows, clock=clock, freeze_ns=cutoff_ns, frequency=pulled.frequency
+            pulled.rows,
+            clock=clock,
+            freeze_ns=cutoff_ns,
+            frequency=pulled.frequency,
+            delay_ns=decision_delay(req),
         )
         timestamps, assets = grid.timestamps, grid.assets
         if not timestamps:
@@ -2614,7 +2631,7 @@ class ResearchAgentSDK:
             factor_ref.kind, factor_ref.id, factor_ref.version
         )
         clock = decision_clock(req)
-        check_panel(env, clock)
+        check_panel(env, clock, decision_delay(req))
         # A recorded-clock simulation has already screened raw receipt times.
         # Its materialisation is distinct from historical decision availability.
         grid = decision_grid(
@@ -2650,7 +2667,7 @@ class ResearchAgentSDK:
     ]:
         cutoff_ns = parse_utc_nanos_str(req.as_of_ns, field_name="as_of_ns")
         clock = decision_clock(req)
-        pit_topics = (PIT_POLICY, f"pit-{clock}")
+        pit_topics = (PIT_POLICY, f"pit-{clock}", f"pit-delay-ns-{decision_delay(req)}")
         grid_dict = {k: v for k, v in req.search_space.param_grid}
 
         # Pick compatible downstream license from inputs:
@@ -3489,7 +3506,7 @@ class ResearchAgentSDK:
         }
 
     def _derive_windows_from_dataset(
-        self, ds_env: Envelope, *, task_type: str, clock: str
+        self, ds_env: Envelope, *, task_type: str, clock: str, delay_ns: int
     ) -> tuple[StudyWindowsV4, int, int]:
         assert ds_env.window_start_ns is not None and ds_env.window_end_ns is not None
         pulled = pull_research_partitions(
@@ -3511,6 +3528,7 @@ class ResearchAgentSDK:
             clock=clock,
             freeze_ns=ds_env.as_of_ns,
             frequency=pulled.frequency,
+            delay_ns=delay_ns,
         )
         ts_list = grid.timestamps
         n_assets = len(grid.assets)
@@ -3519,7 +3537,12 @@ class ResearchAgentSDK:
             raise StudyV4Error(
                 "Dataset requires at least 12 bars for train/purge/val split"
             )
-        bar_ns = max(60_000_000_000, (ts_list[-1] - ts_list[0]) // max(1, t_total - 1))
+        # Closed sessions do not lengthen a minute bar or its purge period.
+        bar_ns = (
+            MINUTE_NS
+            if pulled.frequency == "1m"
+            else max(MINUTE_NS, (ts_list[-1] - ts_list[0]) // (t_total - 1))
+        )
         horizon = 0 if task_type == "factor_correlation" else 1
         purge = 0 if task_type == "factor_correlation" else 1
         embargo = 1
@@ -3759,6 +3782,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     p_tmp.add_argument("--task-type", required=True, choices=TASK_TYPES)
     p_tmp.add_argument("--venue", default="local_worker")
     p_tmp.add_argument("--clock", choices=PIT_CLOCKS, default="public")
+    p_tmp.add_argument("--decision-delay-ns", type=int, default=0)
     p_tmp.add_argument("--research-id", default=None)
     p_tmp.add_argument("--request-id", default=None)
 
@@ -3910,6 +3934,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.task_type,
             execution_venue=args.venue,
             clock=args.clock,
+            decision_delay_ns=args.decision_delay_ns,
             research_id=args.research_id,
             request_id=args.request_id,
         )

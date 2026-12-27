@@ -3,6 +3,7 @@
 from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -340,3 +341,129 @@ class DecisionClockTests(unittest.TestCase):
             sdk, _ = seed(Path(tmp) / "ws", "99.20", edit_rows=dual_listing)
             with self.assertRaises(PitLookaheadError):
                 sdk.template("factor_mining")
+
+    def test_weekend_does_not_change_minute_purge_or_shift_validation_off_grid(self):
+        def weekend(rows):
+            day = 86400 * 10**9
+            return [
+                replace(
+                    r,
+                    exchange_ts_ns=r.exchange_ts_ns - 3 * day,
+                    first_available_ts_ns=r.first_available_ts_ns - 3 * day,
+                    recorded_ts_ns=r.recorded_ts_ns - 3 * day,
+                )
+                if r.exchange_ts_ns < START + 12 * MINUTE
+                else r
+                for r in rows
+            ]
+
+        with TemporaryDirectory() as tmp:
+            sdk, bars = seed(Path(tmp) / "ws", "99.20", edit_rows=weekend)
+            plan = sdk.template("factor_mining")["data"]["plan"]
+            grid = sdk._pull_dev_bars_panel(sdk._coerce_request(plan), bars)
+            windows = plan["windows"]
+            self.assertEqual(len(grid.timestamps_ns), 24)
+            self.assertEqual(windows["bar_interval_ns"], str(MINUTE))
+            first = (
+                windows["train"]["bars"]
+                + windows["purge_bars"]
+                + windows["embargo_bars"]
+            )
+            self.assertEqual(
+                int(windows["validation"]["start_ns"]), grid.timestamps_ns[first]
+            )
+            self.assertEqual(windows["validation"]["bars"], 24 - first)
+            self.assertEqual(len(mine(sdk)), 4)
+
+    def test_explicit_decision_delay_preserves_real_visibility_and_pins_reuse(self):
+        delay = 300_000_000
+
+        def delivered(rows):
+            return [
+                replace(
+                    r,
+                    first_available_ts_ns=r.exchange_ts_ns + delay - 1,
+                    recorded_ts_ns=r.exchange_ts_ns
+                    + delay
+                    + int(r.exchange_ts_ns == EVENT and r.listing_root == "AAA"),
+                )
+                for r in rows
+                if r.exchange_ts_ns < CUTOFF
+            ]
+
+        for clock in ("public", "recorded"):
+            with self.subTest(clock=clock), TemporaryDirectory() as tmp:
+                sdk, bars = seed(Path(tmp) / "ws", "101.20", edit_rows=delivered)
+                with self.assertRaisesRegex(ValueError, "at least 12 bars"):
+                    sdk.template("factor_mining", clock=clock)
+                plan = sdk.template(
+                    "factor_mining", clock=clock, decision_delay_ns=delay
+                )["data"]["plan"]
+                self.assertEqual(
+                    plan["windows"]["train"]["start_ns"], str(START + delay)
+                )
+                grid = sdk._pull_dev_bars_panel(sdk._coerce_request(plan), bars)
+                self.assertEqual(
+                    grid.timestamps_ns,
+                    tuple(START + i * MINUTE + delay for i in range(23)),
+                )
+                self.assertEqual(
+                    grid.close_prices["AAA"][10],
+                    Decimal("101.20") if clock == "public" else None,
+                )
+                sdk.submit(plan, mode="publish", now_ts=NOW)
+                result = sdk.execute_plan(plan["request_id"], now_ts=NOW)
+                refs = [
+                    ObjectRef.from_dict(ref)
+                    for ref in result["data"]["emitted_refs"]
+                    if ref["kind"] == "factor_panel"
+                ]
+                self.assertEqual(len(refs), 4)
+                self.assertFalse(any(observed(sdk, refs, EVENT + delay - 1).values()))
+                for rows in observed(sdk, refs, EVENT + delay).values():
+                    self.assertTrue(rows)
+                    self.assertEqual(
+                        {
+                            (r["exchange_ts_ns"], r["first_available_ts_ns"])
+                            for r in rows
+                        },
+                        {(EVENT + delay, EVENT + delay)},
+                    )
+                    self.assertEqual(
+                        any(r["instrument_id"] == "AAA" for r in rows),
+                        clock == "public",
+                    )
+                child = sdk.reuse(
+                    plan["request_id"], next_task_type="factor_correlation"
+                )["data"]["plan"]
+                self.assertEqual(
+                    child["search_space"]["param_grid"]["decision_delay_ns"],
+                    [str(delay)],
+                )
+                self.assertTrue(sdk.validate(child, now_ts=NOW)["ok"])
+                sdk.submit(child, mode="publish", now_ts=NOW)
+                self.assertTrue(sdk.execute_plan(child["request_id"], now_ts=NOW)["ok"])
+                child["search_space"]["param_grid"]["decision_delay_ns"] = ["0"]
+                with self.assertRaises(PitLookaheadError):
+                    sdk.reuse(
+                        plan["request_id"],
+                        next_task_type="factor_correlation",
+                        overrides={"search_space": child["search_space"]},
+                    )
+                self.assertFalse(sdk.validate(child, now_ts=NOW)["ok"])
+
+    def test_decision_delay_cannot_invent_receipt_or_cross_freeze(self):
+        with TemporaryDirectory() as tmp:
+            sdk, bars = seed(Path(tmp) / "ws", "99.20")
+            for bad in json.loads(f"[-1, true, 0.1, {MINUTE}]"):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    sdk.template("factor_mining", decision_delay_ns=bad)
+            plan = sdk.template("factor_mining", decision_delay_ns=MINUTE - 1)["data"][
+                "plan"
+            ]
+            panel = sdk._pull_dev_bars_panel(sdk._coerce_request(plan), bars)
+            self.assertEqual(panel.timestamps_ns[-1], CUTOFF - 1)
+            self.assertIsNone(panel.close_prices["AAA"][10])
+            for bad_grid in (["1", "2"], ["01"], [str(MINUTE)]):
+                plan["search_space"]["param_grid"]["decision_delay_ns"] = bad_grid
+                self.assertFalse(sdk.validate(plan, now_ts=NOW)["ok"])
