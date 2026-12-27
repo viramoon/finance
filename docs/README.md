@@ -19,6 +19,16 @@
 
 [Web3 跨账号做市与套利](web3-arbitrage-mm.md)涵盖策略组、执行门禁、行情监管、资金费与离线合成验收。
 
+## 文档检查
+
+所有 PR 都要在描述中写明 `Closes #<号>` 和测试结果。文档工作流检查引入的 Git 对象、必需文件、文档非空、相对链接和 YAML。可在仓库根目录运行 `python -B -m unittest discover -s .github/tests -v` 复核门禁和源码构建工作流。
+
+对于 `issue-<正整数>-init` 分支，PR 基准必须是检出合并提交的第一父提交，并提供完整的 40 位提交号。以该基准到合并结果的差异为准，只允许变更普通、不可执行的 `.md`、`.yaml` 和 `.yml` 文件。重命名同时检查原路径与新路径，禁止符号链接和子模块。未改动的业务代码不参与这项范围检查。
+
+### 初始化历史
+
+[issue #1](https://github.com/viramoon/finance/issues/1) 的方案 v2 取代了正文 v1。当时只建立中文文档、仓库目录和最小文档检查 CI，规划中的目录只放 README，待定事项用 `TBD` 说明。该期不引入 Rust、Python、TypeScript、JavaScript 实现、交易逻辑、自研核心 crate 或 Cargo.toml、package.json、pyproject 等构建配置。后续任务按各自最新审定方案实施。
+
 ## 系统共同约定
 
 | 仓库 | 在 fertile 系统中的职责 |
