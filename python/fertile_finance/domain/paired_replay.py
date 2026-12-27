@@ -10,10 +10,20 @@ from ..core.option_contract import OptionContract
 from ..core.option_timeline import QuoteTimeline
 from ..core.research_dataset import visible_ts_ns
 from ..core.research_plan import check_digest, digest, encode
-from .attribution_ledger import Day, Entry, Equity, Option, Path, Sizing, Study, run
+from .attribution_ledger import (
+    Day,
+    Entry,
+    Equity,
+    LockedQuantity,
+    Option,
+    Path,
+    Sizing,
+    Study,
+    run,
+)
 from .option_replay import Assumptions, ReplaySession, _money, _wire
 
-SCHEMA = "paired-replay.v1"
+SCHEMA = "paired-replay.v2"
 
 
 class NotVisible(ValueError):
@@ -333,7 +343,12 @@ def _simulate(spec: Strategy, mode: str, parent: Variant | None = None, freeze=F
     selected = []
     current = {d.day: d for d in spec.base.days}
     original = {s.key: s for s in parent.choices} if parent else {}
-    fixed = {e.key: e.requested for e in parent.path.trades} if parent else {}
+    # An explicit zero preserves the budget decision. Only missing keys lack a plan.
+    fixed = (
+        {e.key: LockedQuantity(e.requested) for e in parent.path.trades}
+        if parent
+        else {}
+    )
     if freeze:
         assert parent is not None
         # A stopped plan has known absences. A blocked plan has no evidence of later orders.
@@ -346,9 +361,9 @@ def _simulate(spec: Strategy, mode: str, parent: Variant | None = None, freeze=F
                 continue
             if record.entries:
                 frozen = tuple(
-                    replace(e, sizing=Sizing(fixed[e.key]))
+                    replace(e, sizing=fixed[e.key])
                     for e in record.entries
-                    if fixed.get(e.key)
+                    if e.key in fixed
                 )
                 current[record.day] = (
                     Day(record.day, frozen)
@@ -367,12 +382,12 @@ def _simulate(spec: Strategy, mode: str, parent: Variant | None = None, freeze=F
         if not tape or day.gap:
             continue
         assert s.limit is not None
-        sizing = d.size
+        sizing: Sizing | LockedQuantity = d.size
         if freeze:
-            if not fixed.get(d.key):
+            if d.key not in fixed:
                 selected[-1] = replace(s, reason="no_original_quantity")
                 continue
-            sizing = Sizing(fixed[d.key])
+            sizing = fixed[d.key]
         entry = Entry(
             d.key,
             d.entry_ns,

@@ -348,3 +348,59 @@ class PairedReplayTest(unittest.TestCase):
         assert x and y
         self.assertEqual((x.equity, y.equity), (2, 1))
         self.assertEqual((x.total, y.total), (-9, -10))
+
+    def test_locked_zero_size_does_not_create_an_earlier_difference(self):
+        first = choice(S, "one", Sizing(10, D("0.01")))
+        second = choice(T, "two", Sizing(10, D(1)))
+        a = simulate(strategy(first, second, cash="299"))
+        self.assertEqual(a.path.trades[0].requested, 0)
+        self.assertEqual(a.path.trades[0].issue, "insufficient_budget")
+
+        same = change_execution(a, {"one": first.chain[0].tape})
+        self.assertEqual(compare(a, same).changes, ())
+        self.assertEqual(a.path.closes, same.path.closes)
+        self.assertEqual(a.path.trades, same.path.trades)
+        b = change_execution(a, {"two": tape(T, bid="1.09")})
+        for result in (compare(a, b), compare(b, a)):
+            assert result.first is not None
+            self.assertEqual((result.first.day, result.first.key), (T.day, "two"))
+            self.assertEqual(result.known_days, (S.day, T.day))
+
+    def test_locked_zero_etf_and_option_stay_zero_after_the_account_improves(self):
+        size = Sizing(10, D("0.8"))
+        spec = strategy(
+            choice(S, "one", size=Sizing(1)),
+            choice(T, "two", size=size),
+            etf=True,
+            cash="104",
+        )
+        day_two = Day(T.day, (replace(base(T, 1), sizing=size),))
+        spec = replace(spec, base=replace(spec.base, days=(spec.base.days[0], day_two)))
+        a = simulate(spec)
+        change = {"one": tape(S, bid="1.30")}
+        b = change_execution(a, change)
+        c = change_execution(a, change, lock_quantities=False)
+        for v in (a, b):
+            self.assertEqual(
+                [
+                    (x.key, x.requested, x.issue)
+                    for x in v.path.trades
+                    if x.day == T.day
+                ],
+                [
+                    ("etf-1", 0, "insufficient_budget"),
+                    ("two", 0, "insufficient_budget"),
+                ],
+            )
+            self.assertEqual(v.path.closes[-1].status, "rejected")
+            self.assertFalse(
+                any(x.arrivals or x.fees for x in v.path.trades if x.day == T.day)
+            )
+        self.assertEqual([x.requested for x in c.path.trades if x.day == T.day], [1, 1])
+        self.assertEqual((a.path.net, b.path.net, c.path.net), (9, 29, 38))
+        locked, resized = compare(a, b).breakdown, compare(a, c).breakdown
+        assert locked is not None and resized is not None
+        self.assertEqual((locked.total, locked.equity, locked.right_only), (20, 0, 0))
+        self.assertEqual(
+            (resized.total, resized.equity, resized.right_only), (29, -1, 10)
+        )
