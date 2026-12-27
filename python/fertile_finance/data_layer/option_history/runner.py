@@ -1,6 +1,7 @@
 """Run without HTTP-triggered writes. One private writer, independent read-only clients."""
 
 from collections import Counter
+from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from hashlib import sha256
 import json
@@ -16,6 +17,7 @@ from .collect import SECOND, attempt, next_job, plan, plan_demands, read_live
 from .project import publish
 from .restore import reconcile
 from .terminal import Terminal
+from .nbbo import Read
 from .store import (
     check_managed_grants,
     require_space,
@@ -222,7 +224,17 @@ def backfill(db, cfg, today, now, *, batch_days: int = 1):
     return total
 
 
-def drain(db, cfg, base, stop, *, limit, follow, emit):
+def drain(
+    db,
+    cfg,
+    base,
+    stop,
+    *,
+    limit,
+    follow,
+    emit,
+    quote_demand: Callable[[Terminal], Read | None] | None = None,
+):
     signal = os.environ.get("FINANCE_BACKFILL_HEALTH")
     terminal = Terminal(base, cfg, stop)
     turn = 0
@@ -278,6 +290,45 @@ def drain(db, cfg, base, stop, *, limit, follow, emit):
                 job = next_job(
                     db, dispatch, turn, prioritize=prioritized, background=available
                 )
+                # Only a trusted local worker can supply this callback. Yield to
+                # live evidence, existing OHLC demands and one backfill slot.
+                if (
+                    quote_demand is not None
+                    and available
+                    and (
+                        not job
+                        or (
+                            turn % 5 != 4
+                            and job[2] not in ("ohlc_live", "ordered")
+                            and not (prioritized and job[2] == "ohlc")
+                        )
+                    )
+                    and not db.execute(
+                        "SELECT 1 FROM terminal_pause WHERE id=1 AND until_ns>?",
+                        (dispatch,),
+                    ).fetchone()
+                ):
+                    read = quote_demand(terminal)
+                    if read is not None:
+                        turn += 1
+                        if read.status not in ("ready", "no_updates"):
+                            failures[read.status] += 1
+                        if read.status in ("rate_limited", "disconnected"):
+                            retry_after = monotonic_ns() + 60 * SECOND
+                            with db:
+                                db.execute(
+                                    """INSERT INTO terminal_pause VALUES(1,?)
+                                    ON CONFLICT(id) DO UPDATE SET until_ns=max(until_ns,excluded.until_ns)""",
+                                    (time_ns() + 60 * SECOND,),
+                                )
+                        emit(
+                            dict(
+                                attempted=turn,
+                                quote_status=read.status,
+                                failures=dict(failures),
+                            )
+                        )
+                        continue
             if not job:
                 if not follow:
                     break
