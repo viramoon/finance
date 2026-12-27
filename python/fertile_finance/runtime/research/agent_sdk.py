@@ -102,7 +102,6 @@ from ...domain.matrix_factor_correlation import (
 from ...domain.matrix_factor_mining import (
     FactorMiningCandidateSpec,
     MatrixFactorMiningConfig,
-    MatrixPanelInput,
     run_batch_factor_mining,
 )
 from ...domain.model_artifact import (
@@ -113,6 +112,7 @@ from ...domain.model_artifact import (
 from .decision_panel import (
     MINUTE_NS,
     PIT_POLICY,
+    DecisionPanel,
     check_delay,
     check_panel,
     check_study_clock,
@@ -1374,16 +1374,16 @@ class ResearchAgentSDK:
 
             if clock not in PIT_CLOCKS:
                 raise StudyV4Error("Invalid PIT clock")
+            parameters = (
+                *base_req.search_space.param_grid,
+                ("pit_clock", (clock,)),
+                ("decision_delay_ns", (str(decision_delay_ns),)),
+            )
+            if task_type == "factor_mining":
+                parameters += (("factor_axis", ("initial",)),)
             built = replace(
                 base_req,
-                search_space=replace(
-                    base_req.search_space,
-                    param_grid=(
-                        *base_req.search_space.param_grid,
-                        ("pit_clock", (clock,)),
-                        ("decision_delay_ns", (str(decision_delay_ns),)),
-                    ),
-                ),
+                search_space=replace(base_req.search_space, param_grid=parameters),
                 request_id=request_id or base_req.request_id,
                 research_id=research_id or base_req.research_id,
                 as_of_ns=as_of_ns,
@@ -2466,6 +2466,7 @@ class ResearchAgentSDK:
         factor_id: str,
         version: int | str,
         source_tag: str,
+        frequency: str,
         license_policy: LicensePolicy,
         dev_cutoff_ns: int,
         rows: Sequence[Mapping[str, Any]],
@@ -2497,6 +2498,7 @@ class ResearchAgentSDK:
             object_id=factor_id,
             version=version,
             source=source_tag,
+            frequency=frequency,
             license_policy=license_policy,
             dev_cutoff_ns=dev_cutoff_ns,
             rows=rows,
@@ -2515,7 +2517,7 @@ class ResearchAgentSDK:
 
     def _pull_dev_bars_panel(
         self, req: StudyRequestV4, dataset_ref: ObjectRef
-    ) -> MatrixPanelInput:
+    ) -> DecisionPanel:
         cutoff_ns = parse_utc_nanos_str(req.as_of_ns, field_name="as_of_ns")
         venue = (
             "hosted_colab"
@@ -2588,7 +2590,10 @@ class ResearchAgentSDK:
             for c in col_names
         }
         times = {a: tuple(visibility[a]) for a in assets}
-        return MatrixPanelInput(
+        if pulled.frequency not in ("1m", "1d"):
+            raise PitLookaheadError("Missing or unsupported source bar frequency")
+        return DecisionPanel(
+            frequency=pulled.frequency,
             universe_ref=req.universe_ref,
             dataset_refs=(dataset_ref,),
             timestamps_ns=timestamps,
@@ -2604,9 +2609,9 @@ class ResearchAgentSDK:
         req: StudyRequestV4,
         factor_ref: ObjectRef,
         *,
-        timestamps_ns: Sequence[int],
-        asset_ids: Sequence[str],
+        panel: DecisionPanel,
     ) -> FactorPanelSeriesInput:
+        timestamps_ns, asset_ids = panel.timestamps_ns, panel.asset_ids
         cutoff_ns = parse_utc_nanos_str(req.as_of_ns, field_name="as_of_ns")
         venue = (
             "hosted_colab"
@@ -2632,6 +2637,8 @@ class ResearchAgentSDK:
         )
         clock = decision_clock(req)
         check_panel(env, clock, decision_delay(req))
+        if PIT_POLICY in env.topics and pulled.frequency != panel.frequency:
+            raise PitLookaheadError("Upstream factor and study frequencies differ")
         # A recorded-clock simulation has already screened raw receipt times.
         # Its materialisation is distinct from historical decision availability.
         grid = decision_grid(
@@ -2696,6 +2703,7 @@ class ResearchAgentSDK:
             ds_ref = req.dataset_refs[0]
             panel = self._pull_dev_bars_panel(req, ds_ref)
             assets = panel.asset_ids
+            axis = panel.mining_axis(req)
             templates = grid_dict.get(
                 "dag_template", ("cs_rank_pct_change", "winsorized_ema_spread")
             )
@@ -2716,7 +2724,9 @@ class ResearchAgentSDK:
                         dataset_ref=ds_ref,
                         as_of_ns=cutoff_ns,
                         license_policy=derived_license,
-                        single_asset=(len(assets) == 1),
+                        axis=axis,
+                        frequency=panel.frequency,
+                        delay_ns=decision_delay(req),
                         clock=clock,
                     )
                     dag_path = self._dag_file(dag_def.envelope.ref)
@@ -2748,7 +2758,8 @@ class ResearchAgentSDK:
                 candidate_batch_size=req.search_space.batch_size,
                 num_shards=req.matrix_mode.max_parallel_shards,
                 label_horizon_bars=max(1, req.windows.label_horizon_bars),
-                min_cross_section=min(2, max(2, len(assets))),
+                min_cross_section=2,
+                decision_axis=axis,
                 quantile_count=min(3, max(2, len(assets))),
                 cost_bps=cost_total,
                 spotcheck_seed=req.matrix_mode.verification_policy.deterministic_seed,
@@ -2798,17 +2809,19 @@ class ResearchAgentSDK:
                     factor_id=ev.observation_snapshot.envelope.ref.id,
                     version=req.version,
                     source_tag="matrix_factor_miner",
+                    frequency=panel.frequency,
                     license_policy=derived_license,
                     dev_cutoff_ns=cutoff_ns,
                     rows=rows,
                     dependencies=(ev.candidate_definition.envelope.ref, ds_ref),
-                    topics=("factor_mining", "candidate", *pit_topics),
+                    topics=("factor_mining", "candidate", f"axis-{axis}", *pit_topics),
                 )
                 emitted_panels.append(pub_env)
                 trials_out.append(
                     {
                         "candidate_id": ev.candidate_id,
                         "emitted_factor_ref": pub_env.ref.to_dict(),
+                        "factor_axis": axis,
                         "evaluation_mode": ev.evaluation_mode,
                         "cross_sectional_rank_ic": format_exact_decimal(
                             ev.cross_sectional_rank_ic
@@ -2900,15 +2913,11 @@ class ResearchAgentSDK:
                     self._corr_matrix_dir(base_ref)
                 )
                 old_inputs = [
-                    self._pull_dev_factor_series(
-                        req, r, timestamps_ns=timestamps, asset_ids=assets
-                    )
+                    self._pull_dev_factor_series(req, r, panel=bars)
                     for r in base_mat.factor_refs
                 ]
                 new_inputs = [
-                    self._pull_dev_factor_series(
-                        req, r, timestamps_ns=timestamps, asset_ids=assets
-                    )
+                    self._pull_dev_factor_series(req, r, panel=bars)
                     for r in req.factor_refs
                 ]
                 bundle = append_factors_to_correlation_matrix(
@@ -2927,9 +2936,7 @@ class ResearchAgentSDK:
                 )
             else:
                 f_inputs = [
-                    self._pull_dev_factor_series(
-                        req, r, timestamps_ns=timestamps, asset_ids=assets
-                    )
+                    self._pull_dev_factor_series(req, r, panel=bars)
                     for r in req.factor_refs
                 ]
                 corr_cfg = MatrixCorrelationConfig(
@@ -3022,7 +3029,7 @@ class ResearchAgentSDK:
                     DeepLearningFeatureSeries(
                         feature_ref=r,
                         values_by_asset=self._pull_dev_factor_series(
-                            req, r, timestamps_ns=timestamps, asset_ids=assets
+                            req, r, panel=bars
                         ).values_by_asset,
                     )
                     for r in req.factor_refs
@@ -3132,6 +3139,7 @@ class ResearchAgentSDK:
                 factor_id=factor_id,
                 version=req.version,
                 source_tag="research_dl_trainer",
+                frequency=bars.frequency,
                 license_policy=derived_license,
                 dev_cutoff_ns=cutoff_ns,
                 # Frozen weights use validation for early stopping.
@@ -3251,10 +3259,7 @@ class ResearchAgentSDK:
             bars.close_prices,
         )
         f_inputs = tuple(
-            self._pull_dev_factor_series(
-                req, r, timestamps_ns=timestamps, asset_ids=assets
-            )
-            for r in req.factor_refs
+            self._pull_dev_factor_series(req, r, panel=bars) for r in req.factor_refs
         )
         corr_mat: FactorCorrelationMatrix | None = None
         corr_store: CorrelationTileStore | None = None
@@ -3372,6 +3377,7 @@ class ResearchAgentSDK:
             factor_id=combo_factor_id,
             version=req.version,
             source_tag="research_combo_optimizer",
+            frequency=bars.frequency,
             license_policy=derived_license,
             dev_cutoff_ns=cutoff_ns,
             # Optimised weights are only known after the selection window.
@@ -3590,9 +3596,12 @@ class ResearchAgentSDK:
         dataset_ref: ObjectRef,
         as_of_ns: int,
         license_policy: LicensePolicy,
-        single_asset: bool,
-        clock: str = "public",
+        axis: str,
+        frequency: str,
+        delay_ns: int,
+        clock: str,
     ) -> FactorDefinitionVersion:
+        temporal = axis == "time_series"
         inp = FactorInputBinding(
             alias="close_px",
             source_kind="dataset_column",
@@ -3615,9 +3624,9 @@ class ResearchAgentSDK:
                 ),
                 DagNode(
                     node_id="out",
-                    op=("ts_rank" if single_asset else "cs_zscore"),
+                    op=("ts_rank" if temporal else "cs_zscore"),
                     args=("ratio",),
-                    params=({"window": 3} if single_asset else {}),
+                    params=({"window": 3} if temporal else {}),
                 ),
             )
         else:
@@ -3630,15 +3639,18 @@ class ResearchAgentSDK:
                 ),
                 DagNode(
                     node_id="out",
-                    op=("ts_rank" if single_asset else "cs_rank"),
+                    op=("ts_rank" if temporal else "cs_rank"),
                     args=("ret",),
-                    params=({"window": 3} if single_asset else {}),
+                    params=({"window": 3} if temporal else {}),
                 ),
             )
 
         commit = {
             "slug": slug,
             "pit_policy": PIT_POLICY,
+            "factor_axis": axis,
+            "frequency": frequency,
+            "decision_delay_ns": str(delay_ns),
             "clock": clock,
             "version": str(version),
             "template": template_name,
@@ -3669,7 +3681,7 @@ class ResearchAgentSDK:
             nodes=nodes,
             output_node="out",
             unit="score",
-            frequency="1d",
+            frequency=frequency,
             universe_scope=UniverseScope(
                 universe_id="us_equities_dev",
                 asset_classes=("equity",),

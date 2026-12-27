@@ -8,9 +8,15 @@ from zoneinfo import ZoneInfo
 
 from ...core.object_ref import CatalogIndex, Envelope
 from ...core.research_dataset import PIT_CLOCKS, PitLookaheadError, visible_ts_ns
-from ...core.study_v4 import StudyRequestV4, StudyV4Error, parse_utc_nanos_str
+from ...core.study_v4 import (
+    MissingStudyInputError,
+    StudyRequestV4,
+    StudyV4Error,
+    parse_utc_nanos_str,
+)
+from ...domain.matrix_factor_mining import MatrixPanelInput
 
-PIT_POLICY = "decision-close.v4"
+PIT_POLICY = "decision-close.v5"
 MINUTE_NS = 60 * 10**9
 SDK_PANEL_SOURCES = frozenset(
     {"matrix_factor_miner", "research_dl_trainer", "research_combo_optimizer"}
@@ -52,7 +58,39 @@ def check_panel(env: Envelope, clock: str | None = None, delay_ns: int = 0) -> N
             )
 
 
+def factor_axis(req: StudyRequestV4) -> str:
+    values = dict(req.search_space.param_grid).get("factor_axis", ("initial",))
+    if len(values) != 1 or values[0] not in ("initial", "time_series", "cross_section"):
+        raise StudyV4Error(
+            "Choose exactly one factor axis: initial, time_series or cross_section"
+        )
+    return values[0]
+
+
+@dataclass(frozen=True, kw_only=True)
+class DecisionPanel(MatrixPanelInput):
+    """Retain the source bar frequency and freeze the operator before emitting scores."""
+
+    frequency: str
+
+    def mining_axis(self, req: StudyRequestV4) -> str:
+        policy = factor_axis(req)
+        if policy != "initial":
+            return policy
+        # The full set of asset columns includes listings that can first appear
+        # after a decision. Those columns must not choose an earlier operator.
+        for i in range(len(self.timestamps_ns)):
+            count = sum(prices[i] is not None for prices in self.close_prices.values())
+            if count:
+                return "time_series" if count == 1 else "cross_section"
+        raise MissingStudyInputError(
+            "No visible closing price to initialize factor axis"
+        )
+
+
 def check_study_clock(req: StudyRequestV4, catalog: CatalogIndex) -> None:
+    if req.task_type == "factor_mining":
+        factor_axis(req)
     clock = decision_clock(req)
     delay_ns = decision_delay(req)
     for ref in req.factor_refs:

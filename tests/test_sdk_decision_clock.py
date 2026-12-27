@@ -300,6 +300,129 @@ class DecisionClockTests(unittest.TestCase):
             self.assertEqual(cases[0][2], tuple(START + i * MINUTE for i in range(24)))
             self.assertEqual(cases[0][3], ("AAA", "BBB", "CCC", "DDD"))
 
+    def test_future_listings_cannot_switch_the_factor_axis_for_earlier_decisions(self):
+        for clock in ("public", "recorded"):
+            cases = []
+            for added in (False, True):
+
+                def membership(rows):
+                    return [
+                        r
+                        for r in rows
+                        if r.listing_root == "AAA"
+                        or (added and r.exchange_ts_ns >= RECEIPT)
+                    ]
+
+                with (
+                    self.subTest(clock=clock, added=added),
+                    TemporaryDirectory() as tmp,
+                ):
+                    sdk, _ = seed(
+                        Path(tmp) / "ws", "101.20", revision=True, edit_rows=membership
+                    )
+                    refs = mine(sdk, clock)
+                    prior = observed(sdk, refs)
+                    self.assertTrue(any(prior.values()))
+                    self.assertEqual(
+                        observed(ResearchAgentSDK(sdk.workspace_root), refs), prior
+                    )
+                    cases.append(prior)
+                    if added:
+                        self.assertTrue(
+                            any(
+                                row["instrument_id"] == "BBB"
+                                for rows in observed(sdk, refs, CUTOFF).values()
+                                for row in rows
+                            )
+                        )
+            self.assertEqual(cases[0], cases[1])
+
+    def test_published_minute_dag_and_all_mined_panels_keep_the_input_frequency(self):
+        from fertile_finance.data_layer.research_drive_snapshot import (
+            pull_research_partitions,
+        )
+
+        with TemporaryDirectory() as tmp:
+            sdk, _ = seed(Path(tmp) / "ws", "99.20")
+            refs = mine(sdk)
+            self.assertEqual(len(refs), 4)
+            for ref in refs:
+                env = sdk._load_catalog().resolve(ref.kind, ref.id, ref.version)
+                parent = next(
+                    r for r in env.dependencies if r.kind == "factor_definition"
+                )
+                dag = json.loads(sdk._dag_file(parent).read_bytes())
+                self.assertEqual(dag["frequency"], "1m")
+                published = pull_research_partitions(
+                    sdk._dev_transport,
+                    ref,
+                    execution_venue="local_worker",
+                    at_ns=CUTOFF,
+                )
+                self.assertEqual(published.frequency, "1m")
+
+    def test_factor_axis_and_delay_are_explicit_and_versioned_in_the_definition(self):
+        inputs, hashes, operators = set(), set(), []
+        for axis, delay in (
+            ("cross_section", 0),
+            ("time_series", 0),
+            ("time_series", 1),
+        ):
+            with TemporaryDirectory() as tmp:
+                sdk, source = seed(Path(tmp) / "ws", "99.20")
+                inputs.add(source)
+                plan = sdk.template("factor_mining", decision_delay_ns=delay)["data"][
+                    "plan"
+                ]
+                grid = plan["search_space"]["param_grid"]
+                for invalid in (["other"], ["time_series", "cross_section"]):
+                    grid["factor_axis"] = invalid
+                    self.assertFalse(sdk.validate(plan, now_ts=NOW)["ok"])
+                grid["factor_axis"] = [axis]
+                self.assertTrue(sdk.submit(plan, mode="publish", now_ts=NOW)["ok"])
+                result = sdk.execute_plan(plan["request_id"], now_ts=NOW)
+                ref = next(
+                    ObjectRef.from_dict(r)
+                    for r in result["data"]["emitted_refs"]
+                    if r["kind"] == "factor_panel"
+                    and r["id"].endswith("cs_rank_pct_change_5b")
+                )
+                env = sdk._load_catalog().resolve(ref.kind, ref.id, ref.version)
+                parent = next(
+                    r for r in env.dependencies if r.kind == "factor_definition"
+                )
+                hashes.add(parent.digest)
+                dag = json.loads(sdk._dag_file(parent).read_bytes())
+                operators.append(dag["nodes"][-1]["op"])
+                self.assertIn("axis-" + axis, env.topics)
+        self.assertEqual(len(inputs), 1)
+        self.assertEqual(len(hashes), 3)
+        self.assertEqual(operators, ["cs_rank", "ts_rank", "ts_rank"])
+
+    def test_future_variance_cannot_qualify_a_constant_prefix(self):
+        for count in (1, 4):
+
+            def flat_until_receipt(rows):
+                return [
+                    replace(r, close_px=Decimal("100"))
+                    if r.exchange_ts_ns < RECEIPT
+                    else r
+                    for r in rows
+                    if count == 4 or r.listing_root == "AAA"
+                ]
+
+            with self.subTest(count=count), TemporaryDirectory() as tmp:
+                sdk, _ = seed(
+                    Path(tmp) / "ws",
+                    "101.20",
+                    revision=True,
+                    edit_rows=flat_until_receipt,
+                )
+                panels = mine(sdk)
+                self.assertTrue(panels)
+                self.assertFalse(any(observed(sdk, panels, RECEIPT - 1).values()))
+                self.assertTrue(any(observed(sdk, panels, CUTOFF).values()))
+
     def test_listing_roots_survive_narrow_reads_and_publication(self):
         def classes(rows):
             roots = {"AAA": "SYN.A", "BBB": "SYN.B"}
