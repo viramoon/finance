@@ -134,6 +134,20 @@ AGENT_ROLES: tuple[str, ...] = (
 )
 MAX_PAGE_LIMIT = 100
 DEFAULT_PAGE_LIMIT = 20
+_PUBLISHED_NOTICE = (
+    "published 表示已登记到本地队列。投递、认领、计算、核验和释放均需单独举证。"
+)
+
+
+def _published_actions(venue: str | None) -> list[str]:
+    actions = [_PUBLISHED_NOTICE, "用 track 核对本地状态。"]
+    if venue == "local_worker":
+        actions.append("获准后由 controller 调用 execute_plan 在本机执行。")
+    elif venue == "hosted_colab":
+        actions.append(
+            "请核对托管调度器的收件与执行回执。SDK 不会代为投递或启动 Colab。"
+        )
+    return actions
 
 
 class ResearchAgentSDKError(RuntimeError):
@@ -1597,9 +1611,7 @@ class ResearchAgentSDK:
                             None if rec is None else rec.get("lifecycle_stage")
                         ),
                     },
-                    next_actions=[
-                        "Call track() or execute_plan() to complete the study first."
-                    ],
+                    next_actions=["Call track() to inspect the local queue first."],
                 )
 
             run_dir = self._run_artifact_dir(str(rec["digest"]))
@@ -1860,9 +1872,7 @@ class ResearchAgentSDK:
                 "plan_object_ref": plan_ref.to_dict(),
                 "derived_grant_id": derived_grant_id,
             },
-            next_actions=[
-                f"Call execute_plan({req.request_id!r}) to execute shards or track({req.request_id!r}) to monitor."
-            ],
+            next_actions=_published_actions(req.execution_venue),
         )
 
     def track(
@@ -1891,6 +1901,11 @@ class ResearchAgentSDK:
                     status="ok",
                     read_only=True,
                     data={"plan": self._summarize_queue_record(rec)},
+                    next_actions=(
+                        [_PUBLISHED_NOTICE]
+                        if rec["lifecycle_stage"] == "published"
+                        else []
+                    ),
                 )
 
             summaries = [self._summarize_queue_record(queue[k]) for k in sorted(queue)]
@@ -1902,6 +1917,11 @@ class ResearchAgentSDK:
                 read_only=True,
                 data={"plans": sliced},
                 pagination=page_meta,
+                next_actions=(
+                    [_PUBLISHED_NOTICE]
+                    if any(item["lifecycle_stage"] == "published" for item in sliced)
+                    else []
+                ),
             )
 
     def pause(
@@ -1976,12 +1996,20 @@ class ResearchAgentSDK:
         rec["lifecycle_stage"] = new_stage
         queue[str(rec["digest"])] = rec
         self._save_queue(queue)
+        plan = rec.get("canonical_plan")
         return self._response(
             command=action,
             ok=True,
             status=new_stage,
             read_only=False,
             data={"plan": self._summarize_queue_record(rec)},
+            next_actions=(
+                _published_actions(
+                    plan.get("execution_venue") if isinstance(plan, Mapping) else None
+                )
+                if new_stage == "published"
+                else []
+            ),
         )
 
     def execute_plan(
@@ -2038,6 +2066,19 @@ class ResearchAgentSDK:
             )
 
         req = StudyRequestV4.from_dict(rec["canonical_plan"])
+        # This entry point runs in the current process and has no Colab transport.
+        if req.execution_venue == "hosted_colab":
+            return self._response(
+                command="execute_plan",
+                ok=False,
+                status="blocked_execution_venue",
+                read_only=False,
+                data={
+                    "request_id": req.request_id,
+                    "error": "Local execution cannot fulfill a hosted_colab plan.",
+                },
+                next_actions=["Use track() and verify the hosted dispatcher receipts."],
+            )
         attempts_used = int(rec["attempts_used"]) + 1
         if attempts_used > req.limit:
             return self._response(
@@ -2382,7 +2423,7 @@ class ResearchAgentSDK:
                     "plan": compiled.to_canonical_dict(),
                 },
                 next_actions=[
-                    "Call validate(plan) and submit(plan, mode='publish') to execute the follow-up study."
+                    "Call validate(plan) and submit(plan, mode='publish') to queue the follow-up study locally."
                 ],
             )
 
@@ -3662,7 +3703,8 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     p_out.add_argument("--cursor", default=None)
 
     p_sub = sub.add_parser(
-        "submit", help="Submit draft to inbox or validate & publish."
+        "submit",
+        help="Stage a local draft or validate and register a local queue entry.",
     )
     p_sub.add_argument("--plan-file", type=Path, default=None)
     p_sub.add_argument("--draft-id", default=None)
@@ -3682,7 +3724,8 @@ def _build_cli_parser() -> argparse.ArgumentParser:
             p_ctl.add_argument("--reason", default=f"cli_{ctl_cmd}")
 
     p_exe = sub.add_parser(
-        "execute", help="Execute a published research.v4 plan on dev."
+        "execute",
+        help="Run a dev plan in this process. Cannot execute hosted_colab plans.",
     )
     p_exe.add_argument("--plan", required=True)
     p_exe.add_argument("--backend", default="auto")
@@ -3835,7 +3878,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         raise ValueError(f"Unhandled subcommand {cmd!r}")
 
-    sys.stdout.write(json.dumps(res, indent=2, sort_keys=True) + "\n")
+    sys.stdout.write(
+        json.dumps(res, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    )
     return 0 if res.get("ok") else 1
 
 
