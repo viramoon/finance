@@ -1,0 +1,440 @@
+"""Exact time-series diagnostics for close-time factors, evaluated on development only."""
+
+from bisect import bisect_left
+from decimal import Decimal, localcontext
+from statistics import mean, stdev
+
+from ..core.research_decimal import RESEARCH_CONTEXT
+from .strategy_lab import _text, _risk, _drawdowns, evaluate
+
+ZERO = Decimal(0)
+ONE = Decimal(1)
+
+
+def _rank(x):
+    """One-based average ranks; ties are never ordered by future outcomes."""
+    order = sorted(range(len(x)), key=x.__getitem__)
+    ranks = [ZERO] * len(x)
+    i = 0
+    while i < len(x):
+        j = i + 1
+        while j < len(x) and x[order[j]] == x[order[i]]:
+            j += 1
+        for k in range(i, j):
+            ranks[order[k]] = Decimal(i + 1 + j) / 2
+        i = j
+    return ranks
+
+
+def _correlation(x, y):
+    if len(x) < 2:
+        return None
+    a, b = mean(x), mean(y)
+    left = [v - a for v in x]
+    right = [v - b for v in y]
+    scale = sum((v * v for v in left), ZERO) * sum((v * v for v in right), ZERO)
+    if not scale:
+        return None
+    cov = sum(u * v for u, v in zip(left, right, strict=True))
+    return min(ONE, max(-ONE, cov / scale.sqrt()))
+
+
+def _hac_average_t(x, lag):
+    """Bartlett HAC t for the *mean label return*, with lag at least overlap."""
+    if len(x) < max(3, 2 * lag + 1):
+        return None
+    center = mean(x)
+    u = [v - center for v in x]
+    var = sum((v * v for v in u), ZERO)
+    for j in range(1, lag + 1):
+        var += (
+            2 * Decimal(lag + 1 - j) / (lag + 1) * sum(a * b for a, b in zip(u[j:], u))
+        )
+    return center * len(x) / var.sqrt() if var > 0 else None
+
+
+def quantiles(values):
+    values = sorted(values)
+    return [values[(len(values) * i - 1) // 5] for i in range(1, 5)]
+
+
+def _buckets(grouped):
+    return [
+        dict(bucket=i + 1, count=len(b), mean_return=_text(mean(b)) if b else None)
+        for i, b in enumerate(grouped)
+    ]
+
+
+def _forward(rows, name, split, horizon):
+    if type(horizon) is not int or not 1 <= horizon <= 365:
+        raise ValueError("expected horizon from 1 to 365 sessions")
+    xs = [Decimal(r["factors"][name]) for r in rows]
+    cuts = quantiles(xs[:split])
+    paired = []
+    grouped = [[] for _ in range(5)]
+    for i in range(split, len(rows) - horizon):
+        # Only score signals whose label *finishes* inside the declared slice.
+        y = Decimal(rows[i + horizon]["close"]) / Decimal(rows[i + 1]["open"]) - ONE
+        k = bisect_left(cuts, xs[i])
+        grouped[k].append(y)
+        paired.append((xs[i], y, k))
+    return cuts, grouped, paired
+
+
+def horizon_groups(rows, name, split, horizon):
+    with localcontext(RESEARCH_CONTEXT):
+        _, groups, _ = _forward(rows, name, split, horizon)
+        return _buckets(groups)
+
+
+def _series(returns):
+    wealth = peak = ONE
+    out = []
+    for v in returns:
+        wealth *= ONE + v
+        peak = max(wealth, peak)
+        out.append([_text(wealth - ONE), _text(ONE - wealth / peak)])
+    return out
+
+
+def thin(rows, limit=120):
+    """Evenly spaced exact samples including both endpoints; metrics use all rows."""
+    if len(rows) <= limit:
+        return rows
+    return [rows[i * (len(rows) - 1) // (limit - 1)] for i in range(limit)]
+
+
+def describe_trace(trace, split):
+    """The validation funnel, stops and path come from the actual evaluator loop."""
+    with localcontext(RESEARCH_CONTEXT):
+        val = trace[split:]
+        curves = _series([t.change for t in val])
+        path = [
+            dict(date=t.date, total_return=r, drawdown=d)
+            for t, (r, d) in zip(val, curves, strict=True)
+        ]
+        parts = []
+        n = min(len(val), 3)
+        for i in range(n):
+            seq = val[i * len(val) // n : (i + 1) * len(val) // n]
+            parts.append(
+                dict(
+                    start=seq[0].date,
+                    end=seq[-1].date,
+                    trades=sum(t.funded for t in seq),
+                    total_return=_text(_drawdowns([t.change for t in seq])[0] - ONE),
+                )
+            )
+        summary = dict(
+            stops=sum(t.stopped for t in val),
+            funnel=dict(
+                periods=len(val),
+                passed_gates=sum(t.passed_gates for t in val),
+                passed_score=sum(t.passed_score for t in val),
+                funded=sum(t.funded for t in val),
+            ),
+            segments=parts,
+            curve=thin(path),
+        )
+        return summary, path
+
+
+def _distribution(x):
+    if not x:
+        return {"count": 0}
+    x = sorted(x)
+    return dict(
+        count=len(x),
+        mean=_text(mean(x)),
+        stdev=_text(stdev(x)) if len(x) > 1 else None,
+        positive=_text(Decimal(sum(v > 0 for v in x)) / len(x)),
+        minimum=_text(x[0]),
+        p05=_text(x[(5 * len(x) - 1) // 100]),
+        median=_text((x[len(x) // 2] + x[(len(x) - 1) // 2]) / 2),
+        p95=_text(x[(95 * len(x) - 1) // 100]),
+        maximum=_text(x[-1]),
+    )
+
+
+def _factor_stats(rows, name, split, horizons, annual_periods):
+    metrics = {}
+    series = {}
+    val_n = len(rows) - split - 1
+    for h in sorted({1, *horizons}):
+        cuts, groups, pairs = _forward(rows, name, split, h)
+        x = [v for v, _, _ in pairs]
+        y = [v for _, v, _ in pairs]
+        spread = (
+            mean(groups[-1]) - mean(groups[0]) if groups[-1] and groups[0] else None
+        )
+        by_group: list[dict] = [
+            {**s, **_distribution(g)}
+            for s, g in zip(_buckets(groups), groups, strict=True)
+        ]
+        metrics[str(h)] = dict(
+            count=len(pairs),
+            signals=val_n + 1,
+            unpriced_tail=val_n + 1 - len(pairs),
+            extra_unpriced=val_n - len(pairs),
+            overlapping=h > 1,
+            ic=_text(_correlation(x, y)),
+            rank_ic=_text(_correlation(_rank(x), _rank(y))),
+            mean_return_t_hac=_text(_hac_average_t(y, h - 1)),
+            hac_lag=h - 1,
+            factor=_distribution(x),
+            forward_return=_distribution(y),
+            high_minus_low=_text(spread),
+            spread_interval=spread_interval(pairs, h),
+            cuts=[_text(c) for c in cuts],
+            groups=by_group,
+        )
+        series[f"labels_{h}"] = [
+            dict(
+                signal=rows[i]["date"],
+                exit=rows[i + h]["date"],
+                value=_text(a),
+                forward_return=_text(b),
+                bucket=k + 1,
+            )
+            for i, (a, b, k) in enumerate(pairs, split)
+        ]
+        if h != 1:
+            continue
+        # Compound only non-overlapping one-session legs. Flat when outside a bucket.
+        by_day = []
+        for k in range(5):
+            legs = [v if bucket == k else ZERO for _, v, bucket in pairs]
+            by_group[k]["risk"] = _risk(legs, annual_periods) if groups[k] else None
+            by_day.append(_series(legs))
+        series["groups"] = [
+            [
+                rows[i + split + 1]["date"],
+                *[by_day[k][i][0] if groups[k] else None for k in range(5)],
+            ]
+            for i in range(len(y))
+        ]
+        series["rolling_ic"] = [
+            [
+                rows[i + split + 1]["date"],
+                _text(_correlation(x[i - 59 : i + 1], y[i - 59 : i + 1])),
+            ]
+            for i in range(59, len(y))
+        ]
+        series["intraday"] = _series(y)
+    return metrics, series
+
+
+def analyze(
+    rows, name, split, horizons, annual_periods, configs, traces, *, costs, panels
+):
+    """Full local result. All fitted quantities precede validation decisions.
+
+    The intraday reference is cost-free for factor diagnostics. The matched
+    control is passed as a normal cost-bearing trial. Never annualize overlapping
+    labels or turn an empty high/low group into a zero spread.
+    """
+    with localcontext(RESEARCH_CONTEXT):
+        metrics, series = _factor_stats(rows, name, split, horizons, annual_periods)
+        sensitivity = []
+        breakdown = []
+        paths = []
+        score_stats = []
+        for cfg, trace, panel in zip(configs, traces, panels, strict=True):
+            training = sorted(t.score for t in trace[:split] if t.score is not None)
+            cuts = quantiles(training) if len(training) >= 5 else []
+            buckets = [[] for _ in range(5)]
+            if cuts:
+                for t, r in zip(trace[split:], rows[split + 1 :], strict=True):
+                    if t.score is not None:
+                        buckets[bisect_left(cuts, t.score)].append(
+                            Decimal(r["close"]) / Decimal(r["open"]) - ONE
+                        )
+            score_stats.append(
+                dict(
+                    training_count=len(training),
+                    gated_out=sum(t.score is None for t in trace[split:]),
+                    cuts=[_text(c) for c in cuts],
+                    groups=_buckets(buckets) if cuts else [],
+                )
+            )
+            val = trace[split:]
+            paths.append(describe_trace(trace, split)[1])
+            active = [t for t in val if t.funded]
+            wins = sum((t.change for t in active if t.change > 0), ZERO)
+            losses = -sum((t.change for t in active if t.change < 0), ZERO)
+            breakdown.append(
+                dict(
+                    trades=len(active),
+                    win_rate=_text(
+                        Decimal(sum(t.change > 0 for t in active)) / len(active)
+                    )
+                    if active
+                    else None,
+                    profit_factor=_text(wins / losses) if losses else None,
+                    mean_exposure=_text(mean(t.exposure for t in val)),
+                    turnover_two_way=_text(2 * sum((t.exposure for t in val), ZERO)),
+                    returns=_distribution([t.change for t in active]),
+                )
+            )
+            sensitivity.append(
+                [
+                    {
+                        "cost_bps": fee,
+                        **evaluate(
+                            panel,
+                            {**cfg, "cost_bps": fee},
+                            annual_periods=annual_periods,
+                            validation_split=split,
+                        )["validation_metrics"],
+                    }
+                    for fee in costs
+                ]
+            )
+        series["strategies"] = paths
+        series["daily"] = [
+            daily_path(trace, split, rows[split]["date"]) for trace in traces
+        ]
+        return {
+            "horizons": metrics,
+            "trade_stats": breakdown,
+            "score_groups": score_stats,
+            "comparisons": [
+                dict(current=i, prior=j, **paired_returns(current, prior))
+                for i, current in enumerate(series["daily"])
+                for j, prior in enumerate(series["daily"][:i])
+            ],
+            "cost_sensitivity": sensitivity,
+            "training_signals": split,
+            "validation_periods": len(rows) - 1 - split,
+        }, series
+
+
+def _interval(center, influence, lag):
+    """Approximate 95% HAC interval for a prespecified contrast; no search correction."""
+    n = len(influence)
+    if n < max(10, 2 * lag + 1):
+        return {
+            "mean": _text(center),
+            "low": None,
+            "high": None,
+            "count": n,
+            "lag": lag,
+        }
+    total = sum((x * x for x in influence), ZERO)
+    for k in range(1, lag + 1):
+        total += (
+            2
+            * Decimal(lag + 1 - k)
+            / (lag + 1)
+            * sum(x * y for x, y in zip(influence[k:], influence))
+        )
+    width = Decimal("1.96") * max(total, ZERO).sqrt() / n
+    return dict(
+        mean=_text(center),
+        low=_text(center - width),
+        high=_text(center + width),
+        count=n,
+        lag=lag,
+    )
+
+
+def spread_interval(pairs, horizon):
+    """Difference of two conditional means on an unchanged time axis."""
+    high = [y for _, y, k in pairs if k == 4]
+    low = [y for _, y, k in pairs if k == 0]
+    if not high or not low:
+        return None
+    a, b = mean(high), mean(low)
+    influence = [
+        (y - a) * len(pairs) / len(high)
+        if k == 4
+        else -(y - b) * len(pairs) / len(low)
+        if k == 0
+        else ZERO
+        for _, y, k in pairs
+    ]
+    interval = _interval(a - b, influence, max(5, horizon - 1))
+    if min(len(high), len(low)) < 5:
+        interval.update(low=None, high=None)
+    return interval
+
+
+def paired_returns(current, prior, *, lag=5):
+    """Do not hide a changed validation window by silently taking its intersection."""
+    if type(lag) is not int or not 0 <= lag <= 365:
+        raise ValueError("invalid HAC lag")
+    if not current or [x["date"] for x in current] != [x["date"] for x in prior]:
+        raise ValueError("paired returns require the same ordered validation dates")
+    with localcontext(RESEARCH_CONTEXT):
+        deltas = [
+            Decimal(a["net_return"]) - Decimal(b["net_return"])
+            for a, b in zip(current, prior, strict=True)
+        ]
+        center = mean(deltas)
+        interval = _interval(center, [v - center for v in deltas], lag)
+        # Compare actual funding, not non-zero returns. A flat trade is still an entry.
+        names = {
+            (True, True): "both",
+            (False, False): "neither",
+            (True, False): "current_only",
+            (False, True): "prior_only",
+        }
+        summary = {}
+        for flags, label in names.items():
+            subset = [
+                (a["date"], delta, a.get("signal_date"))
+                for a, b, delta in zip(current, prior, deltas, strict=True)
+                if (a["funded"], b["funded"]) == flags
+            ]
+            summary[label] = dict(
+                count=len(subset),
+                contribution=_text(sum((x[1] for x in subset), ZERO) / len(deltas)),
+                examples=[
+                    dict(date=d, signal_date=s, exit_date=d, net_change=_text(v))
+                    for d, v, s in subset[:5]
+                ],
+            )
+        return {**interval, "entries": summary}
+
+
+def daily_path(trace, split, first_signal):
+    """One daily path format for named factor trials and approved catalog replays."""
+    return [
+        dict(
+            date=t.date,
+            signal_date=trace[i - 1].date if i > split else first_signal,
+            score=_text(t.score),
+            net_return=_text(t.change),
+            funded=t.funded,
+            exposure=_text(t.exposure),
+            stopped=t.stopped,
+        )
+        for i, t in enumerate(trace[split:], split)
+    ]
+
+
+def paired_segments(current, prior, *, segments=2, lag=5):
+    """Preserve both signal and settlement calendars. Partition only after aligning."""
+    if type(segments) is not int or not 1 <= segments <= min(len(current), 32):
+        raise ValueError("invalid segment count")
+    if [t["signal_date"] for t in current] != [t["signal_date"] for t in prior]:
+        raise ValueError("different signal dates")
+
+    def contrast(a, b):
+        return dict(
+            first_signal=a[0]["signal_date"],
+            first_settlement=a[0]["date"],
+            end=a[-1]["date"],
+            **paired_returns(a, b, lag=lag),
+        )
+
+    summary = contrast(current, prior)
+    n = len(current)
+    edges = [n * i // segments for i in range(segments + 1)]
+    return {
+        **summary,
+        "segments": [
+            contrast(current[a:b], prior[a:b])
+            for a, b in zip(edges[:-1], edges[1:], strict=True)
+        ],
+    }

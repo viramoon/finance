@@ -80,6 +80,7 @@ fertile 以 git submodule 引入 finance、web、frontend，agent 单独维护�
 - [分布式研究与验收](distributed-research.md) · [独立复算和预算边界](adr/ADR-0198-distributed-research.md) · [中断工作的本地预留](adr/ADR-0218-local-reservations.md)
 - [逐次执行与资源回执](execution-receipts.md) · [ADR-0267](adr/ADR-0267-execution-receipts.md)
 - [同预算搜索与反例](research-search.md)
+- [内部开发数据、因子、神经网络与逐轮研究](unified-research.md) · [托管与本机演练](hosted-neural.md) · [范围决策](adr/ADR-0333-unified-research.md)
 - [策略实验室、参数回测、信号及受控执行](strategy-lab.md)
 - [全市场覆盖核对与席位预演](research-coverage.md)
 - [Paper 故障回放与证据比较](paper-replay.md)

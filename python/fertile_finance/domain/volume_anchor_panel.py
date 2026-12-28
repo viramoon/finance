@@ -12,9 +12,10 @@ _EXPORT_STEP = Decimal("1e-16")
 
 
 class _RollingZ:
-    """A 252-session calendar window. Missing early values still occupy a day."""
+    """A rolling session window. Missing early values still occupy a day."""
 
-    def __init__(self) -> None:
+    def __init__(self, length: int = 252) -> None:
+        self.length = length
         self.history: deque[int | None] = deque()
         self.count = 0
         self.total = 0
@@ -24,7 +25,7 @@ class _RollingZ:
         # Integer sufficient statistics prevent cancellation when entire windows
         # share a large offset. The common scale cancels from the resulting z.
         scaled = None if value is None else int(value.scaleb(48).to_integral_value())
-        if len(self.history) == 252:
+        if len(self.history) == self.length:
             old = self.history.popleft()
             if old is not None:
                 self.total -= old
@@ -148,3 +149,61 @@ def build_panel(bars: Sequence[dict]) -> list[dict]:
     with localcontext(RESEARCH_CONTEXT) as ctx:
         ctx.prec = 96
         return _panel(bars)
+
+
+def build_momentum(bars: Sequence[dict], *, volume_weighted: bool = True) -> list[dict]:
+    """40 prior sessions, ATR14 through today's close, 365-session sample z.
+
+    Setting volume_weighted=False is the matched price-only ablation. A flat
+    log-volume distribution has equal weights, the continuous zero-signal case.
+    """
+    if not 100 <= len(bars) <= 100_099:
+        raise ValueError(
+            "expected at least 100 sessions and at most 100000 after warmup"
+        )
+    name = "vol-expvwap-momentum-40" if volume_weighted else "price-momentum-40"
+    with localcontext(RESEARCH_CONTEXT) as ctx:
+        ctx.prec = 42
+        history: deque[tuple[Decimal, Decimal]] = deque(maxlen=40)
+        ranges: deque[Decimal] = deque(maxlen=14)
+        z = _RollingZ(365)
+        previous = None
+        prior = None
+        result = []
+        for i, row in enumerate(bars):
+            day, _, high, low, close = _ohlc(row, previous)
+            volume = _decimal(row["volume"], "volume")
+            if volume < 0:
+                raise ValueError("expected nonnegative volume")
+            ranges.append(max(high, prior or close) - min(low, prior or close))
+            tr14 = sum(ranges, Decimal(0))
+            distance = None
+            if len(history) == 40 and tr14:
+                avg = sum((v for _, v in history), Decimal(0)) / 40
+                variance = sum(((v - avg) ** 2 for _, v in history), Decimal(0)) / 39
+                std = variance.sqrt()
+                weights = [
+                    min(Decimal(5), max(Decimal(-5), (v - avg) / std)).exp()
+                    if volume_weighted and std
+                    else Decimal(1)
+                    for _, v in history
+                ]
+                avg_price = sum(
+                    (w * p for w, (p, _) in zip(weights, history, strict=True)),
+                    Decimal(0),
+                ) / (3 * sum(weights, Decimal(0)))
+                distance = 14 * (close - avg_price) / tr14
+            signal = z.push(distance)
+            history.append((high + low + close, (1 + volume).ln()))
+            previous, prior = day, close
+            if i < 99:
+                continue
+            if signal is None:
+                raise ValueError(f"undefined momentum or standardization on {day}")
+            result.append(
+                {
+                    **{k: row[k] for k in ("date", "open", "high", "low", "close")},
+                    "factors": {name: _text(signal.quantize(_EXPORT_STEP))},
+                }
+            )
+        return result

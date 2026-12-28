@@ -1,5 +1,7 @@
 # Finance 模块地图与故障入口
 
+研究想法从[开发数据、指标库与预测](unified-research.md)开始。实现由 runtime/unified 负责，测试用 test_unified_data、test_unified_ideas、test_unified_forecasts、test_unified_workflow。
+
 [本机下单前报价](adr/ADR-0300-private-pretrade-quotes.md)由 `runtime/pretrade_quotes.py`、`finance-api/src/radar/quote_stream.rs` 负责。核对本机双边报价运行 `test_pretrade_execution.py` 和 `cargo test --locked -p finance-api --lib quote_stream`。
 
 当前行情分工见 [ADR-0298](adr/ADR-0298-three-source-l1.md)。Theta 独占期权，IB 仅参考，Databento 独占股票和 ETF。生产机沿用总仓安装脚本。

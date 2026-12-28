@@ -1,5 +1,7 @@
 # 确定性小模型 `safetensors` 训练转因子、带约束多因子组合优化与统一 Research Agent SDK
 
+若只需在批准的开发数据上做因子对照、神经网络或策略试算，先用[统一研究入口](unified-research.md)。正式托管、调度和证据交接仍按本文办理。
+
 从 [模块地图](agent-map.md)、[数学工具索引](math-index.md)、[矩阵化研究任务内核](matrix-research-tasks.md)、[`research.v4` 协议](research-v4-protocol.md) 或 [物理隔离 Holdout 的 Drive 研究快照](drive-research-library.md) 进入。数据脱敏与合成样本规则遵循 [数据入仓防护](data-guard.md)，底层对象信封与安全模型契约见 [研究对象与 PIT 数据契约](research-data-contracts.md)。
 
 本文档定义矩阵化研究 Task 3（小模型 `safetensors` 确定性训练、断点恢复与冻结推理转候选因子）、Task 4（精确 `Decimal` 带约束多因子组合与多参数联合优化及隔离留出审计），以及串联七类研究目录与四类 `research.v4` 任务的统一 `ResearchAgentSDK` 与 CLI。所有核心功能均可在纯 Python 3.12 标准库环境（`python3 -B -S`）与安装 `numpy` / `pyarrow` / `torch` 的加速环境中确定性运行，且**全程保持零实盘/委托权限（`trading_authority = "none"`）**。

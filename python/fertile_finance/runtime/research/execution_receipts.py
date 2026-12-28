@@ -547,10 +547,19 @@ def session_records(local, db, kind, since, until):
                     row[field] = check_digest(m[key].removeprefix("sha256:"))
             purpose = m.get("purpose", "legacy")
             engine = m.get("engine")
-            if purpose not in ("legacy", "validation", "column_sum") or engine not in (
-                None,
-                "remote_cpu",
-                "remote_gpu",
+            if (
+                purpose not in ("legacy", "validation", "column_sum", "neural_training")
+                or engine
+                not in (
+                    None,
+                    "remote_cpu",
+                    "remote_gpu",
+                    "local_cpu",
+                )
+                or (
+                    engine == "local_cpu"
+                    and (m.get("simulated") is not True or purpose != "neural_training")
+                )
             ):
                 raise ValueError("unknown compute evidence")
             row["compute_type"] = purpose
@@ -561,7 +570,7 @@ def session_records(local, db, kind, since, until):
             )
             proof = (
                 local.get(f"verified-{attempt}.json", 4096)
-                if purpose == "column_sum"
+                if purpose in ("column_sum", "neural_training")
                 else None
             )
             verified = decode(proof) if proof else None
@@ -573,7 +582,12 @@ def session_records(local, db, kind, since, until):
                 and row["output_sha256"]
                 and row["program_sha256"]
                 and status == "succeeded"
-                and verified["schema"] == "verified-column.v1"
+                and verified["schema"]
+                == (
+                    "verified-neural.v1"
+                    if purpose == "neural_training"
+                    else "verified-column.v1"
+                )
                 and verified["account"] == item["account_digest"]
                 and verified["attempt"] == attempt
                 and verified["simulated"] is False

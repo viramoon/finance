@@ -1,0 +1,321 @@
+"""Rehearse research → review → operator import → projected Web decisions with synthetic data."""
+
+from pathlib import Path
+import json
+from shutil import copytree
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from fertile_finance.runtime.lab_files import Refused, digest, encode, load, store
+from fertile_finance.runtime.strategy_lab import Lab, dispatch
+from fertile_finance.runtime.unified import (
+    Evaluation,
+    Workspace,
+    config,
+    indicator,
+    strategy,
+)
+from fertile_finance.runtime.unified.cleaning import publish_cleaning
+from fertile_finance.runtime.unified.data import DAY, utc
+from unified_fixture import START, seed, catalog, idea, source
+
+
+DECISION = dict(
+    verdict="retain",
+    finding="Synthetic rehearsal only",
+    counterexample="Insufficient external evidence",
+    next_step="Use a new population",
+    framework="Reviewed model input",
+    data="Audited synthetic dates",
+)
+SPEC = dict(strategy_id="anchor", version="1")
+DETAILS = dict(
+    hypothesis="Lower loss",
+    method="Use registered strategy",
+    change="Base case",
+    expected="Higher return",
+)
+CHOICE = dict(
+    label="control", strategy_id="momentum-rule", version="1", title="Momentum and risk"
+)
+
+
+def program():
+    return idea(
+        steps=[
+            indicator("mom", "return", "asset.close", period=8),
+            indicator("vol", "volatility", "asset.close", period=8),
+        ],
+        evaluate=Evaluation(
+            "mom",
+            strategies=(
+                strategy("control", {"mom": "1", "vol": "-0.3"}, percent="0.4"),
+            ),
+        ),
+    )
+
+
+def add_recipe(root, recipe):
+    book = load(root / "catalog.json")
+    book["strategies"].append(recipe["strategy"])
+    for f in recipe["factors"]:
+        book["factors"].append(f)
+        book["links"].append(
+            {
+                "from": "strategy:momentum-rule@1",
+                "to": f"factor:{f['id']}@{f['version']}",
+                "relation": "uses",
+                "anchor": f["title"],
+            }
+        )
+    store(root, "catalog.json", book, replace=True)
+
+
+class Workflow(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        seed(self.root)
+        catalog(self.root)
+        self.ws = Workspace(self.root)
+
+    def cli(self, *arguments):
+        return json.loads(
+            subprocess.check_output(
+                [
+                    sys.executable,
+                    "-B",
+                    "-m",
+                    "fertile_finance.runtime.unified",
+                    "--root",
+                    str(self.root),
+                    *arguments,
+                ]
+            )
+        )
+
+    def test_approved_domain_registration_replay_selection_and_append(self):
+        ws = self.ws
+        self.assertEqual(len(self.cli("datasets")), 1)
+        staged = ws.stage_binding(source(), strategies=["anchor"], allow_signals=True)
+        self.assertFalse((self.root / "binding.json").exists())
+        sha = staged["sha256"]
+        with self.assertRaisesRegex(ValueError, "unapproved"):
+            ws.apply_binding("extend", sha)
+        result = self.cli("bind", "--approved-sha256", sha)
+        self.assertTrue(result["local_signals"])
+        with self.assertRaisesRegex(ValueError, "stale"):
+            ws.apply_binding("bind", sha)
+        lab = Lab(self.root)
+        self.assertEqual(lab.panel["annual_periods"], 365)
+        self.assertEqual(result["panel"], digest(lab.panel))
+        self.assertFalse((self.root / "panels").exists())
+        self.assertNotIn(b'"open":', encode(lab.binding))
+        cfg = config(weights=["1"], threshold="-1", percent="0.3", stop_loss="0.02")
+        request = dict(**SPEC, scope=lab.scope, config=cfg)
+        web = dispatch(self.root, "backtest", request)
+        self.assertGreater(web["validation_metrics"]["trades"], 0)
+        run = ws.study(
+            "catalog", title="Candidate", question="Is the rule stable?", documents=[]
+        ).register(
+            ws.active_query(), trials=[ws.trial("anchor", config=cfg)], **DETAILS
+        )
+        run.run()
+        row = run.review(**DECISION)
+        trial = row["trials"][0]
+        self.assertTrue(trial["replayable"])
+        restored = ws.study("catalog").result(1)
+        self.assertEqual(restored.compare("anchor", "anchor")["mean"], "0")
+        self.assertEqual(
+            restored.series["daily"][0][0]["signal_date"], row["data"]["first_signal"]
+        )
+        self.assertEqual(trial["result"], web)
+        self.assertEqual(self.cli("studies"), dispatch(self.root, "studies", {}))
+        selection = dict(**SPEC, confirm=True, run_id=web["run_id"])
+        self.assertEqual(dispatch(self.root, "activate", selection)["status"], "active")
+        seed(self.root, n=365, version="2")
+        ext = source(version="2", end="2021-12-31")
+        step = ws.stage_extension(ext)
+        self.assertEqual(
+            self.cli("extend", "--approved-sha256", step["sha256"])["last_date"],
+            ext.end,
+        )
+        self.assertEqual(len(Lab(self.root).current_rows()), len(lab.panel["rows"]) + 3)
+        decision = dispatch(
+            self.root, "signal", dict(**SPEC, as_of=ext.end, equity="10000")
+        )
+        self.assertEqual(decision["run_id"], web["run_id"])
+        self.assertEqual(decision["execution"], "signals_only")
+        self.assertEqual(
+            dispatch(self.root, "deactivate", selection)["status"], "inactive"
+        )
+        ws.bind(ext, strategies=["anchor"])
+        self.assertFalse(Lab(self.root).enabled)
+        with self.assertRaises(Refused):
+            dispatch(self.root, "backtest", request)
+        with self.assertRaises(Refused):
+            dispatch(self.root, "activate", selection)
+
+    def test_revised_sample_or_clock_fails_and_rewind_does_not_move_head(self):
+        ws = self.ws
+        ws.bind(source(), strategies=["anchor"])
+
+        def revision(rows):
+            for r in rows:
+                r.update(adjustment_basis="split_adjusted")
+
+        seed(self.root, n=363, version="2", mutate=revision)
+
+        def extended(n):
+            return source(version=str(n), end=utc(START + DAY * 370 - 1)[:10])
+
+        with self.assertRaisesRegex(ValueError, "revised"):
+            ws.extend(extended(2))
+        seed(self.root, n=365, version="3")
+        ws.extend(extended(3))
+        seed(self.root, n=364, version="4")
+        with self.assertRaisesRegex(ValueError, "rewind"):
+            ws.extend(extended(4))
+        self.assertEqual(Lab(self.root).current_rows()[-1]["date"], "2021-12-31")
+
+    def test_research_only_sources_never_switch_on(self):
+        with self.assertRaisesRegex(ValueError, "recorded"):
+            self.ws.bind(
+                source(clock="public"), strategies=["anchor"], allow_signals=True
+            )
+        seed(self.root, topics=("research-only",), version="2")
+        with self.assertRaisesRegex(ValueError, "production-eligible"):
+            self.ws.stage_binding(
+                source(version="2"), strategies=["anchor"], allow_signals=True
+            )
+        self.assertFalse((self.root / "binding.json").exists())
+
+    def test_candidate_has_no_values_and_rebuilds_reviewed_metrics(self):
+        ws = self.ws
+        r = ws.test(program())
+        with self.assertRaisesRegex(ValueError, "retained"):
+            ws.propose("momentum", 1, **CHOICE)
+        r.review(**DECISION)
+        bundle = ws.propose("momentum", 1, **CHOICE)
+        compiled = bundle["candidate"]
+        key = bundle["sha256"]
+        self.assertEqual(
+            set(compiled["source"]),
+            {"domain", "kind", "instrument", "frequency", "clock"},
+        )
+        self.assertNotIn(b'"rows":', encode(compiled))
+        add_recipe(self.root, compiled)
+        opts = {"strategies": ["momentum-rule"], "approved_recipes": [key]}
+        with self.assertRaisesRegex(ValueError, "unrecognized"):
+            ws.bind(source(), strategies=["momentum-rule"])
+        ws.bind(source(), **opts)
+        lab = Lab(self.root)
+        replay = dispatch(
+            self.root,
+            "backtest",
+            dict(
+                strategy_id="momentum-rule",
+                version="1",
+                config=compiled["strategy"]["config"],
+                scope=lab.scope,
+            ),
+        )
+        self.assertEqual(
+            replay["validation_metrics"],
+            r.round["trials"][3]["result"]["validation_metrics"],
+        )
+        self.assertEqual(replay["factors"], r.round["trials"][3]["result"]["factors"])
+        compiled["steps"][0]["recipe"]["period"] = 12
+        store(self.root, f"compiled/{key}.json", compiled, replace=True)
+        with self.assertRaisesRegex(ValueError, "changed indicator"):
+            Lab(self.root)
+        self.assertIsNone(dispatch(self.root, "studies", {})["scope"])
+
+    def test_local_custom_function_does_not_become_an_installable_program(self):
+        r = self.ws.test(idea())
+        r.review(**DECISION)
+        with self.assertRaisesRegex(ValueError, "custom functions"):
+            self.ws.propose(
+                "momentum", 1, **dict(CHOICE, label=r.round["trials"][0]["label"])
+            )
+        self.assertFalse((self.root / "compiled").exists())
+
+    def test_cross_host_delivery_checks_review_order_schema_and_current_grant(self):
+        ws = self.ws
+        q = ws.query(
+            "synthetic/asset",
+            instrument="SYNTH",
+            start=source().start,
+            end=source().end,
+        )
+        publish_cleaning(
+            ws.transport,
+            q.manifest,
+            input_rows=363,
+            excluded={"duplicate": 1},
+            checks=["calendar"],
+            input_sha256="a" * 64,
+        )
+        declared = ws.source("synthetic/asset", "SYNTH")
+        a = ws.test(idea(data={"asset": declared}))
+        self.assertIn(declared.cleaning_sha256, str(a.round["exhibits"]))
+        with self.assertRaises(ValueError):
+            ws.export_round("momentum", 1)
+        a.review(**DECISION)
+        b = ws.test(idea(data={"asset": declared}, change="Repeatability"))
+        b.review(**DECISION)
+        dest = Path(self.enterContext(TemporaryDirectory())).resolve()
+        receiver = Workspace(dest)
+        catalog(dest)
+        first, second = [ws.export_round("momentum", n) for n in (1, 2)]
+        for delivery in (first, second):
+            raw = load(self.root / "study-outbox" / delivery["name"])
+            self.assertNotIn("series", raw)
+            self.assertNotIn("model.json", str(raw))
+            store(dest, "study-inbox/" + delivery["sha256"] + ".json", raw)
+
+        def accept(item):
+            return receiver.receive_round(item["sha256"])
+
+        with self.assertRaises(FileNotFoundError):
+            accept(first)
+        copytree(self.root / "dev", dest / "dev")
+        with self.assertRaisesRegex(ValueError, "prefix"):
+            accept(second)
+        self.assertEqual(accept(first), accept(first))
+        self.assertEqual(accept(second), b.study.rounds()[-1]["digest"])
+        self.assertEqual(receiver.studies(), ws.studies())
+        self.assertFalse((dest / "binding.json").exists())
+        self.assertFalse(list(dest.rglob("*.series")))
+        invalid = {**raw, "bars": []}
+        bad = digest(invalid)
+        store(dest, "study-inbox/" + bad + ".json", invalid)
+        with self.assertRaisesRegex(ValueError, "unexpected fields"):
+            receiver.receive_round(bad)
+        store(dest, "study-inbox/" + bad + ".json", raw, replace=True)
+        with self.assertRaisesRegex(ValueError, "unapproved"):
+            receiver.receive_round(bad)
+        with self.assertRaises(ValueError):
+            receiver.receive_round("../arbitrary")
+
+    def test_complete_pages_and_concurrent_change_invalidate_old_cursor(self):
+        for n in range(2):
+            self.ws.test(idea(change=f"run {n}")).review(**DECISION)
+        snapshot = dispatch(self.root, "studies", {})
+        expected = snapshot["studies"][0]["rounds"]
+        limit = len(encode(snapshot)) - len(encode(expected[0])) // 2
+        with patch("fertile_finance.runtime.unified.ledger.LIMIT", limit):
+            page = dispatch(self.root, "studies", {})
+            self.assertEqual(page["studies"][0]["rounds"], expected[1:])
+            cursor = page["next_cursor"]
+            self.assertEqual(
+                dispatch(self.root, "studies", {"cursor": cursor})["studies"][0][
+                    "rounds"
+                ],
+                expected[:1],
+            )
+        self.ws.test(idea(change="One more")).review(**DECISION)
+        with self.assertRaises(Refused):
+            dispatch(self.root, "studies", {"cursor": cursor})

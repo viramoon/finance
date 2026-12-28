@@ -1,0 +1,38 @@
+"""Public, local research API. Imports do not create directories, network clients or jobs."""
+
+from .data import Source
+from .predictions import Forecast
+from .forms import Feature, Trial, config, exhibit, issue
+from .ideas import Evaluation, Idea, Step, Strategy, indicator, strategy
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .workspace import Workspace, Result
+
+
+def __getattr__(name):
+    # The CLI imports read-only bindings without importing the local study runner.
+    if name in ("Workspace", "Result"):
+        from .workspace import Workspace, Result
+
+        return {"Workspace": Workspace, "Result": Result}[name]
+    raise AttributeError(name)
+
+
+__all__ = [
+    "Evaluation",
+    "Feature",
+    "Forecast",
+    "Idea",
+    "Result",
+    "Source",
+    "Step",
+    "Strategy",
+    "indicator",
+    "strategy",
+    "Trial",
+    "Workspace",
+    "config",
+    "exhibit",
+    "issue",
+]
