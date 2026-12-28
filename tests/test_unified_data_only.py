@@ -1,0 +1,482 @@
+"""One local, isolated Drive per actor, exact production ingest and publication."""
+
+import asyncio
+from decimal import Decimal
+from dataclasses import replace
+from time import time, time_ns
+import unittest
+from unittest.mock import patch
+
+import test_research_market_inputs as fixture
+from fertile_finance.core.research_plan import decode, encode
+from fertile_finance.data_layer.research_drive_snapshot import (
+    LocalDirectoryTransport as Volume,
+)
+from fertile_finance.runtime.research.data_only import process_requests
+from fertile_finance.runtime.research.data_request import DataPlan
+from fertile_finance.runtime.unified import Workspace, Source
+from fertile_finance.runtime.unified.cleaning import location
+from fertile_finance.runtime.unified.data import INDEX
+from fertile_finance.core.object_ref import ObjectRef
+
+
+class PureData(unittest.TestCase):
+    def setUp(self):
+        self.inputs = f = fixture.Inputs()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        self.box, self.output, self.state, self.work = [
+            Volume(f.base / name) for name in ("requests", "receipts", "state", "agent")
+        ]
+        self.owner = f.preparer()
+        self.client = self.connect()
+        self.line: dict = fixture.line()
+        self.daily: dict = fixture.line("1d")
+
+    def connect(self):
+        return Workspace(self.work.root).data_requests(
+            inbox=self.box, outbox=self.output, development=self.inputs.dev
+        )
+
+    def tick(self):
+        return process_requests(self.owner, self.box, self.output, self.state.root)
+
+    def test_resume_while_doing_other_work_and_no_compute_authority(self):
+        f = self.inputs
+        no_hosted = replace(f.policy, hosted_colab=False)
+        f.catalog.access = tuple(replace(a, policy=no_hosted) for a in f.catalog.access)
+        first = self.client.ensure("first", **self.line, priority=6)
+        key = first["ticket"]
+        self.assertEqual(self.connect().ensure("second", **self.line)["ticket"], key)
+        self.assertEqual(len(self.box.list_files()), 1)
+        self.assertEqual(self.tick()["pending"], 1)
+        self.assertEqual(self.tick()["pending"], 1)
+        self.assertEqual(len(f.interests()), 1)
+        self.assertEqual(f.interests()[0][-1], 600)
+        self.assertFalse(f.dev.exists(INDEX))
+        self.assertEqual(self.client.resume(key)["code"], "missing")
+        self.assertEqual(
+            asyncio.run(self.client.wait(key, timeout=0))["state"], "waiting"
+        )
+
+        async def work():
+            pending = asyncio.create_task(
+                self.connect().wait(key, interval=1, timeout=10)
+            )
+            await asyncio.sleep(0)
+            self.assertFalse(pending.done())
+            another = self.client.ensure("independent", **self.daily)
+            self.assertNotEqual(another["ticket"], key)
+            f.ingest("summary")
+            self.assertEqual(self.tick()["ready"], 1)
+            return await pending
+
+        ready = asyncio.run(work())
+        self.assertEqual(ready["state"], "ready")
+        self.assertEqual(ready["studies"], ["first", "second"])
+        self.assertEqual(ready["rows"], 210)
+        self.assertIsNone(ready["late_for_next_open"])
+        self.assertEqual(ready["received_after_event"], 210)
+        self.assertEqual(self.tick()["ready"], 0)
+        revived = self.connect()
+        again = revived.resume(key)
+        self.assertEqual(again, ready)
+        s = Source(**again["source"])
+        self.assertEqual(
+            revived.ws.query(s).rows()[0]["open_px"], Decimal("12.000000001")
+        )
+        self.assertTrue(revived.ws.audit(s, require_cleaning=True)["cleaning"])
+        self.assertFalse(revived.ws.datasets()[0]["hosted_colab"])
+        self.assertEqual({row["state"] for row in revived.list()}, {"ready", "waiting"})
+        self.assertEqual(
+            f.preparer()
+            .prepare(dict(f.draft, market_requirements=[self.line]))
+            .status["state"],
+            "blocked",
+        )
+        self.assertTrue(
+            all(
+                n.startswith("data-only/")
+                for n in self.box.list_files() + self.output.list_files()
+            )
+        )
+
+    def test_daily_late_has_no_trading_authority_and_reuse_skips_request(self):
+        self.inputs.ingest("daily")
+        key = self.client.ensure("a", **self.daily)["ticket"]
+        self.assertEqual(self.tick()["ready"], 1)
+        receipt = self.client.resume(key)
+        self.assertEqual(receipt["usage"], "observations_only")
+        self.assertEqual(receipt["late_for_next_open"], 1)
+        src = Source(**receipt["source"])
+        with self.assertRaisesRegex(ValueError, "too late"):
+            self.client.ws.audit(src, require_cleaning=True)
+        self.work = Volume(self.inputs.base / "another")
+        self.assertEqual(self.connect().ensure("b", **self.daily)["state"], "ready")
+        self.assertEqual(len(self.box.list_files()), 1)
+
+    def test_tampered_cleaning_or_receipt_never_installs_index(self):
+        f = self.inputs
+        f.ingest("summary")
+        key = self.client.ensure("a", **self.line)["ticket"]
+        self.tick()
+        path = f"data-only/receipts/{key}.json"
+        saved = self.output.get_bytes(path)
+        msg = decode(saved)
+        ref = ObjectRef.from_dict(msg["dataset"]["ref"])
+        for variant in (
+            dict(msg, request="1" * 64),
+            dict(msg, required=9, verified=9),
+            dict(msg, command="anything"),
+        ):
+            self.output.put_bytes(path, encode(variant), immutable=False)
+            self.assertEqual(self.client.resume(key)["state"], "blocked")
+            self.assertFalse((self.work.root / "dev" / INDEX).exists())
+        self.output.put_bytes(path, saved, immutable=False)
+        f.dev.put_bytes(location(ref), b"{}", immutable=False)
+        self.assertEqual(self.client.resume(key)["state"], "blocked")
+        self.assertFalse((self.work.root / "dev" / INDEX).exists())
+
+    def test_expiry_reclaims_interest_after_restart(self):
+        key = self.client.ensure("a", ttl=60, **self.line)["ticket"]
+        self.tick()
+        self.assertTrue(self.inputs.interests())
+        until = int(time()) + 62
+        with patch(
+            "fertile_finance.runtime.research.market_inputs.time_ns",
+            return_value=until * 10**9,
+        ):
+            self.assertEqual(self.tick()["blocked"], 1)
+        self.assertEqual(self.connect().resume(key)["code"], "expired")
+        self.assertFalse(self.inputs.interests())
+
+    def test_malformed_out_of_scope_and_unauthorized(self):
+        f = self.inputs
+        bad: tuple[dict, ...] = (
+            dict(self.line, priority=True),
+            dict(self.line, ttl=0),
+            dict(self.line, frequency="trade"),
+        )
+
+        def invalid(row: dict):
+            with self.assertRaises(ValueError):
+                self.client.ensure("a", **row)
+
+        for row in bad:
+            invalid(row)
+        raw = self.client.ensure("a", **self.line)
+        task_path = self.box.list_files()[0]
+        value = decode(self.box.get_bytes(task_path))
+        for extra in (
+            dict(kind="compute"),
+            dict(program="test"),
+            dict(role="controller"),
+            dict(source="other"),
+        ):
+            with self.assertRaises(ValueError):
+                DataPlan.parse(encode(dict(value, **extra)))
+        self.box.put_bytes("data-only/requests/" + "f" * 64 + ".json", b"{}")
+        f.catalog.access = tuple(
+            replace(a, operations=("history",)) for a in f.catalog.access
+        )
+        status = self.tick()
+        self.assertEqual(status["blocked"], 1)
+        self.assertEqual(status["invalid"], 1)
+        self.assertEqual(self.client.resume(raw["ticket"])["code"], "permission")
+        self.assertFalse(f.interests())
+
+    def test_offline_after_put_is_idempotent(self):
+        put = self.box.put_bytes
+
+        def uncertain(*args, **kwargs):
+            put(*args, **kwargs)
+            raise OSError()
+
+        with patch.object(self.box, "put_bytes", side_effect=uncertain):
+            item = self.client.ensure("a", **self.line)
+        self.assertEqual(item["code"], "offline")
+        self.assertEqual(self.connect().resume(item["ticket"])["code"], "submitted")
+        self.assertEqual(len(self.box.list_files()), 1)
+
+    def test_separate_development_grant_for_new_history_cannot_reclassify_prior_rows(
+        self,
+    ):
+        f = self.inputs
+        self.owner.reserve_new_history = True
+        self.owner.dev_cutoff_ns = fixture.stock.CLOSE + 10**9
+        f.ingest("daily")
+        already = self.client.ensure("a", **self.daily)
+        self.assertEqual(self.tick()["blocked"], 1)
+        self.assertEqual(self.client.resume(already["ticket"])["code"], "as_of")
+        new = self.client.ensure("b", **self.line)
+        self.assertEqual(self.tick()["pending"], 1)
+        with patch.object(fixture.stock, "CLOSE", time_ns() - 3 * fixture.storage.DAY):
+            f.ingest("summary")
+        self.assertEqual(self.tick()["ready"], 1)
+        self.assertEqual(self.client.resume(new["ticket"])["rows"], 210)
+        self.assertFalse(Volume(f.base / "holdout").list_files())
+
+    def test_feedback_projection_does_not_grant_or_block_access(self):
+        from fertile_finance.runtime.strategy_lab import dispatch
+
+        f = self.inputs
+        t = self.client.ensure("a", **self.line)
+
+        def tick():
+            return process_requests(
+                self.owner,
+                self.box,
+                self.output,
+                self.state.root,
+                lab_root=self.work.root,
+            )
+
+        with patch(
+            "fertile_finance.runtime.unified.feedback.transfer", side_effect=OSError()
+        ):
+            first = tick()
+        self.assertEqual(first["projection_failed"], 1)
+        self.assertEqual(self.client.resume(t["ticket"])["code"], "missing")
+        self.assertEqual(tick()["pending"], 1)
+        f.ingest("summary")
+        self.assertEqual(tick()["ready"], 1)
+        view = dispatch(self.work.root, "feedback", {})
+        self.assertEqual(view["transfer_count"], 1)
+        self.assertEqual(view["transfers"][0]["state"], "ready")
+        self.assertNotIn(b"EXAMPLE", encode(view))
+        self.assertNotIn(b"dataset", encode(view))
+        with self.assertRaises(ValueError):
+            process_requests(
+                self.owner, self.box, Volume(f.base / "holdout"), self.state.root
+            )
+
+    def test_progress_must_match_the_ticket_and_report_a_waiting_reason(self):
+        ticket = self.client.ensure("a", **self.line)["ticket"]
+        self.assertEqual(self.tick()["pending"], 1)
+        path = f"data-only/progress/{ticket}.json"
+        row = decode(self.output.get_bytes(path))
+        for changes in (dict(required=2), dict(code="permission"), dict(required=0)):
+            self.output.put_bytes(path, encode(dict(row, **changes)), immutable=False)
+            self.assertEqual(self.client.resume(ticket)["code"], "verification_failed")
+        self.output.put_bytes(path, encode(row), immutable=False)
+        self.assertEqual(self.client.resume(ticket)["code"], "missing")
+
+    def test_retry_only_the_original_projection_after_terminal_write(self):
+        from fertile_finance.runtime.strategy_lab import dispatch
+
+        def tick(root):
+            return process_requests(
+                self.owner, self.box, self.output, self.state.root, lab_root=root
+            )
+
+        lab = self.work.root
+        other = Volume(self.inputs.base / "other").root
+        key = self.client.ensure("a", **self.line)["ticket"]
+        self.assertEqual(tick(lab)["pending"], 1)
+        self.inputs.ingest("summary")
+        with patch(
+            "fertile_finance.runtime.unified.feedback.transfer", side_effect=OSError()
+        ):
+            stats = tick(lab)
+        self.assertEqual((stats["projection_failed"], stats["ready"]), (1, 1))
+        self.assertEqual(self.client.resume(key)["state"], "ready")
+        self.assertEqual(
+            dispatch(lab, "feedback", {})["transfers"][0]["state"], "pending"
+        )
+        with (
+            patch.object(self.owner, "prepare_data", side_effect=AssertionError()),
+            patch.object(self.output, "put_bytes", side_effect=AssertionError()),
+        ):
+            tick(None)
+            tick(other)
+            self.assertEqual(dispatch(other, "feedback", {})["transfer_count"], 0)
+            self.assertEqual(tick(lab)["ready"], 0)
+            self.assertEqual(
+                dispatch(lab, "feedback", {})["transfers"][0]["state"], "ready"
+            )
+            with patch(
+                "fertile_finance.runtime.unified.feedback.transfer",
+                side_effect=AssertionError(),
+            ):
+                tick(lab)
+
+    def test_terminal_receipt_arrives_before_development_volume(self):
+        self.inputs.ingest("summary")
+        ticket = self.client.ensure("a", **self.line)["ticket"]
+        self.assertEqual(self.tick()["ready"], 1)
+        dev = self.inputs.dev
+        check = dev.exists
+        with patch.object(
+            dev,
+            "exists",
+            side_effect=lambda name: False if name == INDEX else check(name),
+        ):
+            lag = self.client.resume(ticket)
+            self.assertEqual((lag["state"], lag["code"]), ("waiting", "syncing"))
+            self.assertNotIn("source", lag)
+        self.assertEqual(self.connect().resume(ticket)["state"], "ready")
+        self.assertEqual(len(self.box.list_files()), 1)
+
+    def test_lost_network_after_verification_keeps_original_pin(self):
+        self.inputs.ingest("daily")
+        key = self.client.ensure("first", **self.daily)["ticket"]
+        self.tick()
+        initial = self.client.resume(key)
+        with patch.object(self.inputs.dev, "get_bytes", side_effect=OSError()):
+            offline = self.connect().resume(key)
+            self.assertNotIn("source", offline)
+            self.assertEqual(offline["code"], "offline")
+        self.assertEqual(self.connect().resume(key), initial)
+
+    def test_nontrading_endpoint_and_unchanged_mirror(self):
+        self.inputs.ingest("summary")
+        params: dict = dict(self.line, end_date="2025-07-06")
+        t = self.client.ensure("a", **params)
+        self.assertEqual(self.tick()["ready"], 1)
+        item = self.client.resume(t["ticket"])
+        self.assertEqual(item["rows"], 210)
+        self.assertEqual(item["source"]["end"], "2025-07-03")
+        self.assertEqual(self.connect().resume(t["ticket"]), item)
+
+
+class ReviewFeedback(unittest.TestCase):
+    def setUp(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        self.base = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.study = Volume(self.base / "private").root
+        self.target = Volume(self.base / "web").root
+        self.inbox = Volume(self.base / "inbox")
+
+    def note(self) -> dict:
+        return dict(
+            schema="research-feedback.v1",
+            study="one",
+            round=1,
+            kind="descriptive",
+            failure_count=0,
+            feedback={
+                "framework": dict(
+                    status="clear",
+                    observation="Used the built-in summary",
+                    impact="",
+                    follow_up="",
+                ),
+                "data": dict(
+                    status="issue",
+                    observation="Minute history unavailable",
+                    impact="Cannot estimate intraday risk",
+                    follow_up="Check the grant",
+                    code="market.gap",
+                    reproduce="Request the same sessions",
+                    workaround="Restrict the claim",
+                ),
+            },
+        )
+
+    def view(self):
+        from fertile_finance.runtime.strategy_lab import dispatch
+
+        return dispatch(self.target, "feedback", {})
+
+    def test_aggregate_feedback_without_journals_or_automatic_issue_filing(self):
+        from fertile_finance.runtime.unified.feedback import receive, record
+
+        self.assertEqual(self.view()["rounds"], 0)
+        note = self.note()
+        record(self.study, note)
+        self.assertFalse(self.inbox.list_files())
+        for name in ("one", "two", "two"):
+            record(self.study, dict(note, study=name), outgoing=self.inbox)
+        self.assertEqual(receive(self.target, self.inbox), dict(imported=2, invalid=0))
+        self.assertEqual(receive(self.target, self.inbox), dict(imported=0, invalid=0))
+        view = self.view()
+        self.assertEqual(view["rounds"], 2)
+        self.assertEqual(view["clear"], 2)
+        self.assertEqual(view["group_count"], 1)
+        self.assertEqual(view["groups"][0]["priority"], 2)
+        broken = self.note()
+        broken["feedback"]["data"]["status"] = "blocked"
+        broken["feedback"]["framework"] = dict(
+            status="pending", observation="", impact="", follow_up=""
+        )
+        record(
+            self.target,
+            dict(broken, study="third", kind="interruption", failure_count=1),
+        )
+        view = self.view()
+        self.assertEqual([row["priority"] for row in view["groups"]], [1, 4])
+        group = view["groups"][0]
+        self.assertEqual(group["occurrences"], 3)
+        self.assertEqual(group["studies"], 3)
+        self.assertEqual(group["reproduce"], "Request the same sessions")
+        self.assertEqual(group["refs"][0]["linked"], False)
+        self.assertEqual(
+            (view["pending"], view["blocked"], view["failures"]), (1, 1, 1)
+        )
+
+    def test_fail_closed_on_unscreened_logs_conflicts_and_malformed_imports(self):
+        from fertile_finance.runtime.unified.feedback import receive, record
+        from fertile_finance.runtime.lab_files import Refused
+        from fertile_finance.runtime.strategy_lab import dispatch
+
+        note = self.note()
+        record(self.study, note)
+        for text in (
+            "token=private",
+            "/workspace/local/db",
+            "https://invalid.test",
+            "<b>unsafe</b>",
+            "x" * 4097,
+        ):
+            bad = self.note()
+            bad["feedback"]["data"]["observation"] = text
+            with self.assertRaises((Refused, ValueError)):
+                record(self.study, dict(bad, round=2), outgoing=self.inbox)
+        self.assertFalse(self.inbox.list_files())
+        with self.assertRaises((Refused, ValueError)):
+            record(self.study, dict(note, failure_count=1))
+        with self.assertRaises(Refused):
+            dispatch(self.target, "feedback", {"write": True})
+        self.inbox.put_bytes("data-only/feedback/" + "a" * 64 + ".json", b"{}")
+        self.assertEqual(receive(self.target, self.inbox), dict(imported=0, invalid=1))
+        self.assertEqual(self.view()["rounds"], 0)
+
+    def test_match_annotations_to_immutable_sdk_review_and_prefer_the_ledger(self):
+        from fertile_finance.runtime.unified.feedback import record
+        from unified_fixture import seed, idea
+        from test_unified_ideas import DECISION
+
+        seed(self.target)
+        run = Workspace(self.target).test(idea())
+        self.assertEqual(self.view()["pending"], 2)
+        row = run.review(**DECISION)
+        note: dict = dict(
+            self.note(), study=run.study.id, kind="sdk", feedback=row["feedback"]
+        )
+        note["feedback"]["data"]["code"] = "missing.vintages"
+        record(self.target, note)
+        view = self.view()
+        self.assertEqual(view["rounds"], 1)
+        self.assertEqual(view["groups"][0]["code"], "missing.vintages")
+        self.assertTrue(view["groups"][0]["refs"][0]["linked"])
+        self.assertEqual(view["pending"], 0)
+
+    def test_resumed_interruption_retains_evidence_without_doubling_rounds(self):
+        from fertile_finance.runtime.unified.feedback import record
+
+        note = self.note()
+        note["kind"] = "interruption"
+        note["feedback"]["data"]["status"] = "blocked"
+        record(self.target, note)
+        self.assertEqual(self.view()["blocked"], 1)
+        follow = self.note()
+        follow["feedback"]["data"] = follow["feedback"]["framework"]
+        record(self.target, follow)
+        view = self.view()
+        self.assertEqual((view["rounds"], view["records"]), (1, 2))
+        self.assertEqual((view["resumed"], view["blocked"]), (1, 0))
+        self.assertEqual(view["groups"][0]["status"], "resumed")
+        self.assertEqual(view["groups"][0]["priority"], 4)
+        self.assertEqual(view["groups"][0]["impact"], "Cannot estimate intraday risk")

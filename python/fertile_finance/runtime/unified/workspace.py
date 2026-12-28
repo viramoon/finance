@@ -575,6 +575,13 @@ class Workspace:
     def transport(self):
         return self._transport if self._transport is not None else local(self.root)
 
+    def data_requests(self, *, inbox, outbox, development, **options):
+        """Use the operator's three scoped transports. No compute privileges."""
+        from .data_requests import DataRequests
+
+        require(self._transport is None, "use a private, local workspace")
+        return DataRequests(self, inbox, outbox, development, **options)
+
     def datasets(self):
         return datasets(self.transport)
 

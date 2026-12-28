@@ -61,7 +61,7 @@ jobs:
             test_nautilus_governance
           PYTHONPATH=python:tests python -B -m unittest -v test_target_execution test_live_execution
           PYTHONPATH=python:tests python -B -m unittest -v \
-            test_unified_data test_unified_ideas test_unified_forecasts test_unified_workflow \
+            test_unified_data test_unified_data_only test_research_market_inputs test_unified_ideas test_unified_forecasts test_unified_workflow \
             test_strategy_lab test_strategy_lab_runtime test_strategy_lab_execution \
             test_volume_anchor_panel test_neural_shard test_hosted_neural
           PYTHONPATH=python python -B -m unittest discover -s tests -p 'test_accounts*.py' -v

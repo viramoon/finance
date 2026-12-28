@@ -74,6 +74,17 @@ def mirror(
     List the exact domains requested. A local mirror cannot observe a later remote
     withdrawal while disconnected. Before shipping results, check the current source.
     """
+    return _install(
+        root,
+        transport,
+        sources,
+        max_bytes,
+        lambda q: audit(q, require_cleaning=require_cleaning),
+    )
+
+
+def _install(root, transport, sources, max_bytes, inspect):
+    """A check on the staged bytes must succeed before updating the catalog."""
     require(
         type(max_bytes) is int and max_bytes > 0,
         "expected positive maximum transfer size",
@@ -101,7 +112,7 @@ def mirror(
         for q in requests:
             query = Query(staged, q.request)
             require(q.pin() == query.pin(), "staged data changed")
-            checks.append(audit(query, require_cleaning=require_cleaning))
+            checks.append(inspect(query))
             q.recheck()
         with locked(root):
             (root / "dev").mkdir(mode=0o700, exist_ok=True)

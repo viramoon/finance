@@ -94,3 +94,26 @@ r.review(verdict=decision, finding=finding, counterexample=counterexample,
 6. Web 管理员看研究、调参并重新回测。回测最优、选用参数、交易授权各有边界。研究摘要不会自动导入可执行配置。见[信号与执行](strategy-lab.md)。
 
 安装版操作命令以 `python -I -B -m fertile_finance.runtime.unified --root "$FERTILE_LAB_ROOT"` 开头。只读子命令为 `datasets`、`studies`、`study ID`、`recoverable`、`pending ID`。操作者可用 `export-round ID N`、`receive-round --approved-sha256 SHA`、`bind --approved-sha256 SHA` 或 `extend --approved-sha256 SHA`。模拟须显式 `simulate-neural KEY --confirm-local-simulation`。私有工作区的写权限本身是信任边界，不能让研究身份有权改写生产机目录、审批和选择状态。
+
+## 缺数与研究恢复
+
+用三个相互独立、持有方已配置的 Drive 传输对象。收件仅供投递，回执和开发数据只读。无需 Colab。下面的 `ws` 是本机私有工作区，`inbox`、`outbox`、`development` 是预配置的传输实例。
+
+```python
+desk = ws.data_requests(inbox=inbox, outbox=outbox, development=development)
+ticket = desk.ensure("study-a", instrument_id="etf:SPY:ARCX",
+                     start_date="2024-01-02", end_date="2024-06-28",
+                     frequency="1d", priority=3)
+```
+
+`desk.list()` 列出本地课题和请求，`desk.resume(ticket["ticket"])` 重启后复验并继续。同一范围内相同需求跨课题合并。可并发 `await desk.wait(key, timeout=300, interval=15)`，其他研究协程继续执行。超时保留等待状态。已过期或阻断的请求在排除原因后显式用 `renew=True` 重新提交。校验通过后使用 `Source(**result["source"])`，只消费固定版本。观察用途见 `usage`，回测前还须 `ws.audit(src, require_cleaning=True)`。[持有机的发布、许可和时点边界](integrations/research-market-requirements.md) 仍适用。
+
+## 研究反馈
+
+每轮分别检查框架与数据，明确通过依据或描述问题、影响和后续措施。SDK 轮次仍由实验记录核验。使用 `runtime.unified.feedback.record` 可补充 `code`、`reproduce`、`workaround`，或单独记录描述性研究与中断。格式为 `research-feedback.v1`，包含 `study`、正整数 `round`、`kind`（sdk、descriptive 或 interruption）、`failure_count` 以及 `feedback.framework` 和 `feedback.data`。每项含 `status`、`observation`、`impact`、`follow_up`。状态为 clear、issue、blocked，只有中断才可使用待查 pending。遇到阻断立即反馈，结束时仍须报告两项。
+
+默认只在私有工作区保存。明确允许同步时，仅把筛选过的记录投递到独立收件区 `data-only/feedback/`，持有机用 `receive` 导入。不得传输原始日志、行情、外部链接、凭证或模型。无自动报障或交易动作。管理端 `feedback` 只读接口按课题、轮次、类型去重，本地 SDK 记录优先，按问题码或归一化观察合并。优先展示阻断、重复、单发和待查，保留总计，最多展示 100 组、每组 12 个来源和 100 项补采进度。只有能核验本机研究记录的来源有可跳转标志。
+
+分钟线的 `late_for_next_open` 为 null，下一开盘口径仅适用于日线。两种频率均提供实际晚于事件收录的行数 `received_after_event`。反馈中心中 `rounds` 按课题与轮次去重，`records` 保留中断和终态两份证据。此前阻断的同一项在终态明确通过或仍有一般问题时，历史阻断计入 `resumed`，表示课题已能继续，原问题是否修复仍须复验。
+
+启用私有进度后，持有机会在写入终态前记下回执摘要。若实验室暂时不可写，下次检查在原通道和实验室核对同一请求及终态回执，仅重试进度同步。不会重发采集或改写终态。关闭反馈时不补传到其他实验室。
