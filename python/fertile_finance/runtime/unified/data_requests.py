@@ -286,7 +286,6 @@ class DataRequests:
             )
             checked(value["state"] in ("ready", "blocked"))
             if value["state"] == "ready":
-                checked(value["required"] == len(requirements([plan.requirement])))
                 return self._adopt(plan, value["dataset"])
             return dict(
                 state="blocked",

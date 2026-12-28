@@ -250,6 +250,56 @@ class PureData(unittest.TestCase):
                 self.owner, self.box, Volume(f.base / "holdout"), self.state.root
             )
 
+    def test_progress_must_match_the_ticket_and_report_a_waiting_reason(self):
+        ticket = self.client.ensure("a", **self.line)["ticket"]
+        self.assertEqual(self.tick()["pending"], 1)
+        path = f"data-only/progress/{ticket}.json"
+        row = decode(self.output.get_bytes(path))
+        for changes in (dict(required=2), dict(code="permission"), dict(required=0)):
+            self.output.put_bytes(path, encode(dict(row, **changes)), immutable=False)
+            self.assertEqual(self.client.resume(ticket)["code"], "verification_failed")
+        self.output.put_bytes(path, encode(row), immutable=False)
+        self.assertEqual(self.client.resume(ticket)["code"], "missing")
+
+    def test_retry_only_the_original_projection_after_terminal_write(self):
+        from fertile_finance.runtime.strategy_lab import dispatch
+
+        def tick(root):
+            return process_requests(
+                self.owner, self.box, self.output, self.state.root, lab_root=root
+            )
+
+        lab = self.work.root
+        other = Volume(self.inputs.base / "other").root
+        key = self.client.ensure("a", **self.line)["ticket"]
+        self.assertEqual(tick(lab)["pending"], 1)
+        self.inputs.ingest("summary")
+        with patch(
+            "fertile_finance.runtime.unified.feedback.transfer", side_effect=OSError()
+        ):
+            stats = tick(lab)
+        self.assertEqual((stats["projection_failed"], stats["ready"]), (1, 1))
+        self.assertEqual(self.client.resume(key)["state"], "ready")
+        self.assertEqual(
+            dispatch(lab, "feedback", {})["transfers"][0]["state"], "pending"
+        )
+        with (
+            patch.object(self.owner, "prepare_data", side_effect=AssertionError()),
+            patch.object(self.output, "put_bytes", side_effect=AssertionError()),
+        ):
+            tick(None)
+            tick(other)
+            self.assertEqual(dispatch(other, "feedback", {})["transfer_count"], 0)
+            self.assertEqual(tick(lab)["ready"], 0)
+            self.assertEqual(
+                dispatch(lab, "feedback", {})["transfers"][0]["state"], "ready"
+            )
+            with patch(
+                "fertile_finance.runtime.unified.feedback.transfer",
+                side_effect=AssertionError(),
+            ):
+                tick(lab)
+
     def test_terminal_receipt_arrives_before_development_volume(self):
         self.inputs.ingest("summary")
         ticket = self.client.ensure("a", **self.line)["ticket"]

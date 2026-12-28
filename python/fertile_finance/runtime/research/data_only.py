@@ -5,6 +5,7 @@ import re
 import time
 
 from ...core.research_plan import decode, encode
+from ...data_layer.market_requirements import requirements
 from ...data_layer.research_drive_snapshot import (
     assert_disjoint_targets,
     TransportUnavailableError,
@@ -38,7 +39,8 @@ def check_receipt(plan, raw):
     state = value["state"]
     code = value["code"]
     n, ok = value["required"], value["verified"]
-    checked(type(n) is type(ok) is int and 0 <= ok <= n <= 100000)
+    checked(type(n) is type(ok) is int and 0 <= ok <= n <= 100000 and n > 0)
+    checked(n == len(requirements([plan.requirement])))
     data = value["dataset"]
     checked(value == result(plan, state, code, required=n, verified=ok, dataset=data))
     if state == "ready":
@@ -47,6 +49,7 @@ def check_receipt(plan, raw):
         checked(re.fullmatch("[0-9a-f]{64}", data["cleaning_sha256"]))
     else:
         checked(data is None and state in ("blocked", "pending") and code in REASONS)
+        checked((state == "pending") == (code in {"missing", "deferred", "syncing"}))
     return value
 
 
@@ -110,6 +113,8 @@ def process_requests(
 
     Rotate over outstanding requests even when one source is unavailable. A terminal
     receipt is immutable. Progress may be replaced and never authorizes a study.
+    A private marker binds a failed terminal status to its original lab and
+    exact receipt. Replay the projection only, never the acquisition.
     """
     checked(type(limit) is int and 1 <= limit <= 128)
     preparer.publisher.check_exchange(inbox, outbox)
@@ -124,8 +129,20 @@ def process_requests(
         if len(names) != len(set(names)):
             raise ValueError("duplicate data_only keys")
         terminals = set(outbox.list_files(f"{PREFIX}/receipts"))
+        scope = digest(
+            [str(lab_root), inbox.target_identity(), outbox.target_identity()]
+        )
+        folder = f"projection/{scope}"
+        retry = (
+            {p.name for p in (state_dir / folder).glob("*.json")}
+            if lab_root is not None
+            else set()
+        )
         names = sorted(
-            n for n in names if n.replace("/requests/", "/receipts/") not in terminals
+            n
+            for n in names
+            if n.replace("/requests/", "/receipts/") not in terminals
+            or n.rsplit("/", 1)[-1] in retry
         )
         last = optional(state_dir / "cursor.json") or ""
         rotation = [n for n in names if n > last] + [n for n in names if n <= last]
@@ -134,18 +151,35 @@ def process_requests(
             try:
                 plan = DataPlan.parse(inbox.get_bytes(name, max_bytes=MAX_PLAN))
                 checked(plan.path == name)
-                outcome = advance(preparer, plan)
-                terminal = outcome["state"] != "pending"
-                path = plan.receipt if terminal else plan.progress
-                raw = encode(outcome)
-                check_receipt(plan, raw)
-                write_verified(outbox, path, raw, immutable=terminal)
-                counts[outcome["state"]] += 1
+                marker = f"{folder}/{plan.key}.json"
+                saved = False
+                if plan.receipt in terminals:
+                    raw = outbox.get_bytes(plan.receipt, max_bytes=MAX_RECEIPT)
+                    outcome = check_receipt(plan, raw)
+                    checked(outcome["state"] in ("ready", "blocked"))
+                    checked(digest(outcome) == optional(state_dir / marker))
+                    saved = terminal = True
+                else:
+                    outcome = advance(preparer, plan)
+                    terminal = outcome["state"] != "pending"
+                    path = plan.receipt if terminal else plan.progress
+                    raw = encode(outcome)
+                    check_receipt(plan, raw)
+                    if terminal and lab_root is not None:
+                        try:
+                            store(state_dir, marker, digest(outcome), replace=True)
+                            saved = True
+                        except (OSError, ValueError, Refused):
+                            counts["projection_failed"] += 1
+                    write_verified(outbox, path, raw, immutable=terminal)
+                    counts[outcome["state"]] += 1
                 if lab_root is not None:
                     from ..unified.feedback import transfer
 
                     try:
                         transfer(lab_root, plan, outcome)
+                        if saved:
+                            (state_dir / marker).unlink(missing_ok=True)
                     except (OSError, ValueError, Refused):
                         counts["projection_failed"] += 1
             except (OSError, TransportUnavailableError):
