@@ -3,7 +3,9 @@
 from datetime import date
 from decimal import Decimal
 from importlib.util import find_spec
+from io import StringIO
 import json
+import os
 from pathlib import Path
 import socket
 from tempfile import TemporaryDirectory
@@ -65,6 +67,49 @@ class LocalBook(unittest.TestCase):
     def start(self):
         self.push = self.enterContext(db.book(self.root, self.series, Mock()))
         self.push("SYN", "mbp-1", self.row)
+
+    def test_cli_probe_checks_binding_before_quote_grant_without_broker_fallback(self):
+        policy = self.root / "policy"
+        limits = execution.Limits(paper.PLAN, {paper.SYMBOL: 37}, 5, "100", 100, 90)
+        policy.write_text(json.dumps(vars(limits)))
+        policy.chmod(0o600)
+        args = [
+            "execute",
+            "--mode",
+            "paper",
+            "--policy",
+            str(policy),
+            "--probe",
+            paper.SYMBOL,
+        ]
+        env = dict(
+            FERTILE_DATA_ROOT=str(self.root),
+            IB_ACCOUNT_MODE="paper",
+            IB_ALLOWED_ACCOUNT=paper.ACCOUNT,
+        )
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(paper_gateway, "_native") as native,
+            patch.object(paper_gateway, "Gateway") as gateway,
+            patch.object(paper_gateway, "IBQuotes") as quotes,
+            patch("os.umask"),
+        ):
+            for options, reason in (
+                (
+                    ["--minute-plan", str(self.root / "missing")],
+                    "strategy_not_verified",
+                ),
+                ([], "quote_not_authorized"),
+            ):
+                with (
+                    patch("sys.argv", args + options),
+                    patch("sys.stderr", new_callable=StringIO) as stderr,
+                ):
+                    self.assertEqual(execution.main(), 1)
+                    self.assertEqual(stderr.getvalue().strip(), reason)
+            native.assert_not_called()
+            gateway.assert_not_called()
+            quotes.assert_not_called()
 
     def test_latest_exact_series_no_last_price_and_recheck(self):
         with self.assertRaisesRegex(Halt, "local_quote_unavailable"):

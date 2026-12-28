@@ -81,7 +81,7 @@ scripts/finance-execute --mode paper --policy "$HOME/paper-policy.json" --quote-
 {"directory":"/private/market-radar","schema":"mbp-1","license":"synthetic","version":"v1","non_display_execution":false}
 ```
 
-目录指向同用户的 `databento-l1.sock` 所在目录，许可标识与版本须匹配发布者。传入 `tbbo`、错配、授权变更、无连接或陈旧报价均停止。缺文件为 `quote_not_authorized`，无可用值为 `local_quote_unavailable`。用 `--check` 验证离线设置后按上例做只读探测。仅对账不需要行情。冻结的旧通道保留供显式回滚，须主动指定 `--quote-source ibkr-frozen` 并省略许可文件，Paper 客户端默认为 94，Live 只读连接为 4001 客户端 96。不得自动回滚。兼容旧程序的内部 Python 调用若直接传入 `market=None` 仍表示旧通道，服务请使用上述命令入口。详见 [ADR-0300](adr/ADR-0300-private-pretrade-quotes.md)。
+目录指向同用户的 `databento-l1.sock` 所在目录，许可标识与版本须匹配发布者。传入 `tbbo`、错配、授权变更、无连接或陈旧报价均停止。缺文件为 `quote_not_authorized`，无可用值为 `local_quote_unavailable`。用 `--check` 验证离线设置后按上例做只读探测。用 `--probe` 时先核对账户配置、计划绑定及未决委托，再校验本机报价许可。缺少许可时在连接 Gateway 前停止。仅对账不需要行情，不读取报价许可文件。冻结的旧通道保留供显式回滚，须主动指定 `--quote-source ibkr-frozen` 并省略许可文件，Paper 客户端默认为 94，Live 只读连接为 4001 客户端 96。不得自动回滚。兼容旧程序的内部 Python 调用若直接传入 `market=None` 仍表示旧通道，服务请使用上述命令入口。详见 [ADR-0300](adr/ADR-0300-private-pretrade-quotes.md)。
 
 ## 配置 IBKR Paper
 
@@ -215,6 +215,8 @@ IBKR 的 [Paper 说明](https://www.interactivebrokers.com/campus/glossary-terms
 - 单账户账本为 `finance-state/decisions/live-<摘要>.sqlite3`。保留账本、决策与原始批准文件。未决、失联或意外重启时停止并在券商端核对。经人工确认后可使用同一环境的 `scripts/finance-execute-live --policy "$POLICY" --reconcile-only` 对账，禁止自动重发。撤销授权不能收回已送达订单，也不负责撤单或平仓。回退先停止写入并复核券商记录，再回到只读运行。
 
 ## 虚拟子账户双层下单前风控与三级停发新单围栏
+
+协调器按标的分别保留估值与观测时间。下单前复核持仓估值和信号时效，复读同一标的的双边价量与时间。无报价、报价变动或已过期时停发该笔新单，释放尚未发送的预留。用 `test_subaccount_coordinator_and_reconcile` 的离线替身核验。
 
 在单实体账户划分多虚拟子账户的场景下，领域账本 [domain/subaccount_ledger.py](../python/fertile_finance/domain/subaccount_ledger.py) 与持久化风控引擎 [runtime/subaccount_risk.py](../python/fertile_finance/runtime/subaccount_risk.py) 在委托发往场所适配器前提供精确十进制的双层拦截与隔离能力（多子账户同标的净额协调器与 HTTP 管理面由后续阶段独立承接，当前 `finance-api` 仍无 HTTP 下单接口）：
 

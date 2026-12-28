@@ -238,10 +238,7 @@ def main():
             require(args.minute_plan is not None, "live_minute_required")
             if args.follow:
                 live.authorize(sys.stdin.fileno())
-            market = pretrade_quotes.select(
-                args.quote_source, args.quote_file, offline=args.check
-            )
-            if args.follow:
+                market = pretrade_quotes.select(args.quote_source, args.quote_file)
                 follow(root, args.policy, args.minute_plan, live, market)
                 return 0
             symbol = next(iter(live.identity[2].contracts)) if args.probe else None
@@ -249,9 +246,9 @@ def main():
                 root,
                 args.policy,
                 symbol,
-                market,
                 minute_plan=args.minute_plan,
                 live=live,
+                quote_selection=(args.quote_source, args.quote_file),
             )
         print(json.dumps(result), flush=True)
         return 0
