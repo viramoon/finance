@@ -231,7 +231,13 @@ def bind(root, spec, *, preview=False):
             basis=None,
         )
         if spec["channel"] == "paper":
-            _paper_authority(root, state)
+            _, path, _, _ = _paper_authority(root, state)
+        else:
+            path = root / ("simulate-" + state["plan_sha256"] + ".sqlite3")
+        # Never open a gateway or issue a fresh plan over a consumed ledger.
+        if path.exists() or path.is_symlink():
+            with _ledger(path) as db:
+                _preflight(db, state, plan["opens"])
         store(root, EXECUTION_STATE, state, replace=True)
         return execution_view(root, state)
 
@@ -313,9 +319,24 @@ def _checked_book(root, state, feed):
             _paper_authority(root, state)
         fresh()
 
-    return replace(
-        book, bid=book.bid * lot, ask=book.ask * lot, verify=verify, check_fresh=fresh
+    # Keep a whole-share Paper price in the original external precision.
+    bid, ask = (book.bid, book.ask) if lot == 1 else (book.bid * lot, book.ask * lot)
+    for price in (bid, ask):
+        check(_basis(format(price, "f")) == price)
+    return replace(book, bid=bid, ask=ask, verify=verify, check_fresh=fresh)
+
+
+def _basis(text):
+    """A ledger product may contain twice the digits of an external quote."""
+    check(
+        isinstance(text, str)
+        and len(text) <= 57
+        and len(text.replace(".", "")) <= 56
+        and re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.[0-9]+)?", text)
     )
+    value = Decimal(text)
+    check(value > 0)
+    return value
 
 
 def _target(state, book):
@@ -326,7 +347,7 @@ def _target(state, book):
         stop = Decimal(signal["decision"]["stop_loss"])
         if now >= plan["closes"] - 60 * SECOND:
             phase = "close"
-        elif stop > 0 and book.bid <= money(state["basis"]) * (1 - stop):
+        elif stop > 0 and book.bid <= _basis(state["basis"]) * (1 - stop):
             phase = "stop"
         else:
             return None
@@ -338,7 +359,10 @@ def _target(state, book):
         fee = Decimal(signal["cost_bps"]) / 10000
         check(0 <= amount <= money(spec["equity"]))
         quantity = int(amount // (book.ask * (1 + fee)))
-        reference = money(signal["reference"]) * money(spec["lot_size"])
+        reference = money(signal["reference"])
+        lot = money(spec["lot_size"])
+        if lot != 1:
+            reference *= lot
     check(0 <= quantity <= spec["max_shares"])
     delta = quantity - state["held"]
     if delta:
@@ -361,26 +385,39 @@ def _target(state, book):
     )
 
 
-def _consume(source, db, state, target, market, paper):
+def _preflight(db, state, offset):
+    """Check the last local commitment before creating a pending marker."""
+    key = state["plan_sha256"]
+    symbol = state["plan"]["spec"]["instrument"]
+    check(
+        not db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE name='minute_binding'"
+        ).fetchone(),
+        "conflict",
+    )
     # A prior reservation, foreign plan or unknown fill needs separate reconciliation.
     previous = db.execute(
         "SELECT plan,instrument,target,status,delta,filled,replay_offset FROM executions ORDER BY replay_offset DESC LIMIT 1"
     ).fetchone()
     if previous:
         check(
-            previous[:3] == (target.plan, target.symbol, state["held"])
+            previous[:3] == (key, symbol, state["held"])
             and previous[3] in ("simulated", "Filled", "unchanged")
             and previous[5] == abs(previous[4])
-            and previous[6] < target.offset
+            and previous[6] < offset
         )
     else:
         check(state["held"] == 0)
     check(
         not db.execute(
-            "SELECT 1 FROM executions WHERE plan!=? OR status='pending' LIMIT 1",
-            (target.plan,),
-        ).fetchone()
+            "SELECT 1 FROM executions WHERE plan IS NOT ? OR instrument IS NOT ? OR status='pending' LIMIT 1",
+            (key, symbol),
+        ).fetchone(),
+        "conflict",
     )
+
+
+def _consume(source, db, state, target, market, paper):
     if paper is None:
         execution.simulate(source, db, market, venue="lab")
     else:
@@ -451,6 +488,7 @@ def _tick(root, state):
     with _ledger(path) as db, closing(sqlite3.connect(":memory:")) as source:
         _target_source(source, target)
         book.verify()
+        _preflight(db, state, target.offset)
         # A crash at any point after this durable marker blocks automatic replay.
         state.update(
             status="reconcile_required", last_receipt=_receipt(plan, phase, "pending")

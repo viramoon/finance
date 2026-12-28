@@ -371,3 +371,84 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(interrupted["last_receipt"]["status"], "pending")
         self.assertEqual(worker.run_once(self.root), interrupted)
         self.assertEqual(len(self.records()), 1)
+
+    def test_stop_recovers_full_precision_internal_basis(self):
+        self.spec["lot_size"] = "0.0010000000000000"
+        self.arm()
+        quote(self.root, "100.0000000000000000")
+        self.assertEqual(worker.run_once(self.root)["status"], "executed")
+        self.assertEqual(self.records()[0][1], 10000)
+        self.assertGreater(len(self.records()[0][3]), 28)
+        self.clock.return_value += SECOND
+        quote(self.root, "89")
+        self.assertEqual(worker.run_once(self.root)["last_receipt"]["phase"], "stop")
+        self.assertEqual(self.records()[-1][1], 0)
+
+    def test_nonzero_low_digits_survive_until_stop(self):
+        self.spec["lot_size"] = "0.0010000000000001"
+        self.arm()
+        quote(self.root, "100.0000000000000001")
+        self.assertEqual(worker.run_once(self.root)["status"], "executed")
+        value = self.records()[0][3]
+        self.assertGreater(len(value.rstrip("0")), 28)
+        self.assertEqual(
+            worker._basis(value), Decimal("0.10000000000001000010000000000001")
+        )
+        self.clock.return_value += SECOND
+        quote(self.root, "90.0000000000000001")
+        self.assertEqual(worker.run_once(self.root)["status"], "executed")
+        self.assertEqual(len(self.records()), 1)
+        self.clock.return_value += SECOND
+        quote(self.root, "90.0000000000000000")
+        self.assertEqual(worker.run_once(self.root)["last_receipt"]["phase"], "stop")
+
+    def test_basis_bound_does_not_relax_external_money_contract(self):
+        for raw in ("-1", "1e2", "0", "0." + "2" * 56, "01", "nan", "1."):
+            with self.subTest(raw=raw), self.assertRaises(Refused):
+                worker._basis(raw)
+        self.assertEqual(worker._basis("0." + "1" * 55), Decimal("0." + "1" * 55))
+        with self.assertRaises(worker.Halt):
+            worker.money("0." + "1" * 55)
+
+    def _other_window(self):
+        state = load(self.root / worker.EXECUTION_STATE)
+        _, path, _, _ = worker._paper_authority(self.root, state)
+        with worker._ledger(path) as db:
+            for i, (before, after) in enumerate(((0, 10), (10, 0)), 1):
+                t = worker.execution.Target(
+                    i, "a" * 64, "SYN.XNYS", str(i), after, "100", str(i)
+                )
+                worker.execution.journal(
+                    db, t, before, Decimal("100"), "Filled", 10, 17
+                )
+            db.commit()
+        return path
+
+    def test_flat_previous_account_window_rejected_by_bind(self):
+        _, broker = self._paper()
+        state = load(self.root / worker.EXECUTION_STATE)
+        path = self._other_window()
+        with self.assertRaises(Refused):
+            worker.bind(self.root, state["plan"]["spec"])
+        self.assertEqual(load(self.root / worker.EXECUTION_STATE), state)
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM executions").fetchone(), (2,)
+            )
+        broker.submit.assert_not_called()
+        self.gateway.assert_not_called()
+
+    def test_ledger_changed_after_binding_never_marks_pending(self):
+        view, broker = self._paper()
+        self.call("execution-start", confirm(view))
+        path = self._other_window()
+        result = worker.run_once(self.root)
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["last_receipt"]["status"], "blocked")
+        self.assertEqual(worker.run_once(self.root), result)
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM executions").fetchone(), (2,)
+            )
+        broker.submit.assert_not_called()
+        self.gateway.assert_not_called()
