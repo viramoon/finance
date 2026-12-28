@@ -585,6 +585,11 @@ def dispatch(root, action, request) -> dict:
     with locked(root):
         if action in ("execution", "execution-start", "execution-stop"):
             return execution_control(root, action, request)
+        if action == "feedback":
+            from .unified.feedback import report
+
+            check(request == {})
+            return report(root)
         if action == "studies":
             check(
                 isinstance(request, dict)

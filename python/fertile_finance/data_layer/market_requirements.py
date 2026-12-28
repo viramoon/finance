@@ -260,7 +260,15 @@ class Catalog:
         alias, series = choices[0]
         return feed, alias, series, info["version"]
 
-    def resolve(self, part: Part, rule: Rule, *, as_of_ns: int, now_ns: int) -> Binding:
+    def resolve(
+        self,
+        part: Part,
+        rule: Rule,
+        *,
+        as_of_ns: int,
+        now_ns: int,
+        data_only: bool = False,
+    ) -> Binding:
         asset, day, freq = part.asset, part.day, part.frequency
         if (
             freq not in ("1m", "1d")
@@ -336,7 +344,9 @@ class Catalog:
             not access.configured
             or access.synthetic
             or not access.permits(request, now_ns)
-            or not access.policy.allows_target("hosted_colab", at_ns=now_ns)
+            or not access.policy.allows_target(
+                "cross_device" if data_only else "hosted_colab", at_ns=now_ns
+            )
         ):
             raise Blocked("permission")
         return Binding(part, need, alias, series, access, definition, spec.volume)
@@ -348,7 +358,14 @@ class Catalog:
         return reference_session(b.need.day, b.need.symbol).closes
 
     def minute_input(
-        self, b: Binding, index: dict, publisher, cutoff: int, now_ns: int
+        self,
+        b: Binding,
+        index: dict,
+        publisher,
+        cutoff: int,
+        now_ns: int,
+        *,
+        data_only=False,
     ):
         """An existing dev projection binds a feed and version by Partition.key."""
         if b.series.source != "databento" or b.series.channel != "bars.1m":
@@ -379,7 +396,7 @@ class Catalog:
             )
             if env.dependencies != (pinned.ref,):
                 raise Blocked("identity_conflict")
-        rows = publisher.verify_dev_input(env.ref, now_ns)
+        rows = publisher.verify_dev_input(env.ref, now_ns, data_only=data_only)
         expected = (session.closes - session.opens) // MINUTE
         if len(rows) != expected:
             raise Blocked("partial_coverage")

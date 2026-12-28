@@ -2196,10 +2196,26 @@ class DriveResearchSnapshotPublisher:
                 raise RemoteSnapshotIntegrityError("Mismatched dev bar manifest")
             yield manifest
 
-    def verify_dev_input(self, ref: ObjectRef, now_ns: int):
+    @property
+    def development(self) -> ResearchSnapshotTransport:
+        """The dedicated development endpoint. No access to evaluation data."""
+        return self._dev_transport
+
+    def check_exchange(self, *targets: ResearchSnapshotTransport) -> None:
+        """Do not expose either publication root through a transfer channel."""
+        for target in targets:
+            assert_disjoint_targets(self._dev_transport, target)
+            assert_disjoint_targets(self._holdout_transport, target)
+
+    def verify_dev_input(self, ref: ObjectRef, now_ns: int, *, data_only: bool = False):
         """Read through the ordinary license, manifest and partition checks."""
         result = pull_research_partitions(
-            self._dev_transport, ref, execution_venue="hosted_colab", at_ns=now_ns
+            self._dev_transport,
+            ref,
+            execution_venue="research_node_cross_device"
+            if data_only
+            else "hosted_colab",
+            at_ns=now_ns,
         )
         if not result.rows:
             raise RemoteSnapshotIntegrityError("Pinned dev dataset is empty")

@@ -28,6 +28,8 @@ from ...data_layer.research_drive_snapshot import (
 from ...data_layer.task_demands import Blocked, Demand, cleanup, healthy
 from .policy_grant import ensure_no_self_authorization
 from .storage import Local
+from .data_request import DataPlan
+from .market_quality import delivery_cutoff, reserve, validate_rows
 
 
 REASONS = {
@@ -113,6 +115,7 @@ def legacy_market_status(summary: Mapping, progress: Mapping) -> dict:
 class Prepared:
     status: dict
     plan: StudyRequestV4 | None = None
+    dataset: ObjectRef | None = None
 
 
 def _code(error: Exception) -> str:
@@ -136,8 +139,10 @@ class MarketPreparer:
         private_dir: Path,
         health: Path,
         dev_cutoff_ns: int,
+        reserve_new_history: bool = False,
         factor_rule: Callable[[StudyRequestV4, Part], Rule] | None = None,
     ):
+        self.reserve_new_history = reserve_new_history is True
         self.catalog = catalog
         self.publisher = publisher
         self.journal = Local(private_dir)
@@ -185,8 +190,18 @@ class MarketPreparer:
         with self.journal.locked():
             return self._prepare(request, task, parts, time_ns())
 
+    def prepare_data(self, request: DataPlan) -> Prepared:
+        """Owner-only preparation. No compute identity, grants or workload in the wire format."""
+        parts = requirements([request.requirement])
+        with self.journal.locked():
+            return self._prepare(request, request.key, parts, time_ns())
+
     def _prepare(
-        self, request: StudyRequestV4, task: str, parts: tuple[Part, ...], now: int
+        self,
+        request: StudyRequestV4 | DataPlan,
+        task: str,
+        parts: tuple[Part, ...],
+        now: int,
     ) -> Prepared:
         frequencies = Counter(p.frequency for p in parts)
         count = len({p.asset for p in parts})
@@ -196,7 +211,13 @@ class MarketPreparer:
         def result(plan=None):
             return Prepared(_status(frequencies, count, verified, gaps), plan)
 
-        cutoff = min(self.dev_cutoff_ns, int(request.as_of_ns))
+        data_only = isinstance(request, DataPlan)
+        reserve_new = data_only and self.reserve_new_history
+        cutoff = (
+            self.dev_cutoff_ns
+            if isinstance(request, DataPlan)
+            else min(self.dev_cutoff_ns, int(request.as_of_ns))
+        )
         if request.expires_at <= now // SECOND or cutoff > now:
             self._clear(task)
             gaps["expired" if request.expires_at <= now // SECOND else "as_of"] = len(
@@ -206,13 +227,21 @@ class MarketPreparer:
         groups = defaultdict(list)
         for part in parts:
             try:
-                rule = self.factor_rule(request, part) if self.factor_rule else Rule()
-                b = self.catalog.resolve(part, rule, as_of_ns=cutoff, now_ns=now)
+                rule = (
+                    self.factor_rule(request, part)
+                    if self.factor_rule and isinstance(request, StudyRequestV4)
+                    else Rule()
+                )
+                b = self.catalog.resolve(
+                    part, rule, as_of_ns=cutoff, now_ns=now, data_only=data_only
+                )
                 if self.catalog.due(b) > cutoff:
                     raise Blocked("as_of")
                 groups[(b.series.identity, part.asset.kind, part.frequency)].append(b)
             except (ValueError, OSError) as error:
                 gaps[_code(error)] += 1
+        if data_only and len(groups) > 1:
+            gaps["identity_conflict"] += 1
         if gaps or len(groups) > 64:
             self._clear(task)
             if len(groups) > 64:
@@ -223,6 +252,8 @@ class MarketPreparer:
         for bindings in groups.values():
             policy = bindings[0].access.policy.to_dict()
             key = digest(encode([cutoff, policy, [b.fingerprint for b in bindings]]))
+            if data_only:
+                key = digest(encode(["data_only", key, reserve_new]))
             batches[key] = bindings
         # Keep the mapping even across retries while a partition is missing.
         try:
@@ -256,7 +287,7 @@ class MarketPreparer:
         imported = {}
         for key, bindings in batches.items():
             try:
-                ref = self._cached(key, now)
+                ref = self._cached(key, now, data_only=data_only)
             except (ValueError, OSError) as error:
                 gaps[_code(error)] += len(bindings)
                 continue
@@ -274,7 +305,7 @@ class MarketPreparer:
                     ):
                         index = self._minute_index()
                     reused = self.catalog.minute_input(
-                        b, index or {}, self.publisher, cutoff, now
+                        b, index or {}, self.publisher, cutoff, now, data_only=data_only
                     )
                     if reused is not None:
                         evidence, imported[b.fingerprint] = reused
@@ -287,7 +318,12 @@ class MarketPreparer:
                         interest = (b.series.identity, b.part.asset.id, b.part.day)
                         missing.setdefault(interest, []).append(b)
                         continue
-                    for _ in bar_rows(b, evidence, cutoff):
+                    bound = (
+                        delivery_cutoff(self.journal, b, evidence, cutoff, now)
+                        if reserve_new
+                        else cutoff
+                    )
+                    for _ in bar_rows(b, evidence, bound):
                         n += 1
                         if n > MAX_ROWS:
                             raise Blocked("limit")
@@ -310,10 +346,20 @@ class MarketPreparer:
                         return result()
                     if not healthy(self.health, b.need.source, checked // SECOND):
                         raise Blocked("deferred")
+                    if reserve_new:
+                        reserve(
+                            self.journal,
+                            b,
+                            checked,
+                            request.expires_at * SECOND,
+                            self.catalog.sources.base,
+                        )
                     self.catalog.queue(b, demand, checked, request.expires_at * SECOND)
                     gaps["missing"] += len(same)
                 except (SyncPending, ValueError, OSError) as error:
                     gaps[_code(error)] += len(same)
+            if data_only and set(gaps) - {"missing", "syncing", "deferred"}:
+                self._clear(task)
             return result()
 
         self._clear(task)
@@ -322,7 +368,13 @@ class MarketPreparer:
             for key, bindings in batches.items():
                 if key not in refs:
                     refs[key] = self._publish(
-                        key, bindings, cutoff, now, index or {}, imported
+                        key,
+                        bindings,
+                        cutoff,
+                        now,
+                        index or {},
+                        imported,
+                        data_only=data_only,
                     )
         except (SyncPending, ValueError, OSError) as error:
             gaps[_code(error)] += 1
@@ -330,13 +382,15 @@ class MarketPreparer:
         if time_ns() // SECOND >= request.expires_at:
             gaps["expired"] += 1
             return result()
+        if isinstance(request, DataPlan):
+            return Prepared(result().status, dataset=next(iter(refs.values())))
         data = request.to_canonical_dict()
         data["dataset_refs"] = [refs[key].to_dict() for key in batches]
         plan = StudyRequestV4.compile(encode(data), now_ts=time_ns() // SECOND)
         self.journal.put(f"frozen-{task}.json", encode({"key": plan.key}))
         return result(plan)
 
-    def _cached(self, key: str, now: int) -> ObjectRef | None:
+    def _cached(self, key: str, now: int, *, data_only=False) -> ObjectRef | None:
         raw = self.journal.get(f"snapshot-{key}.json")
         if raw is None:
             return None
@@ -347,7 +401,7 @@ class MarketPreparer:
             1,
         ):
             raise Blocked("identity_conflict")
-        self.publisher.verify_dev_input(ref, now)
+        self.publisher.verify_dev_input(ref, now, data_only=data_only)
         return ref
 
     def _publish(
@@ -358,13 +412,16 @@ class MarketPreparer:
         now: int,
         index: dict,
         imported: dict,
+        *,
+        data_only=False,
     ) -> ObjectRef:
         rows = []
+        stored_cutoff = cutoff
         dependencies = []
         for b in bindings:
             if b.fingerprint in imported:
                 reused = self.catalog.minute_input(
-                    b, index, self.publisher, cutoff, now
+                    b, index, self.publisher, cutoff, now, data_only=data_only
                 )
                 if reused is None or reused[1] != imported[b.fingerprint]:
                     raise Blocked("identity_conflict")
@@ -374,18 +431,40 @@ class MarketPreparer:
                 evidence = self.catalog.read(b, now)
             if evidence is None:
                 raise SyncPending()
-            for row in bar_rows(b, evidence, cutoff):
+            bound = (
+                delivery_cutoff(self.journal, b, evidence, cutoff, now)
+                if data_only and self.reserve_new_history
+                else cutoff
+            )
+            stored_cutoff = max(stored_cutoff, bound)
+            for row in bar_rows(b, evidence, bound):
+                if (
+                    not isinstance(row["exchange_ts_ns"], int)
+                    or row["exchange_ts_ns"] > cutoff
+                ):
+                    raise Blocked("as_of")
                 if len(rows) >= MAX_ROWS:
                     raise Blocked("limit")
                 rows.append(row)
         first = bindings[0]
+        proof = {}
+        if data_only:
+            proof = validate_rows(rows, bindings, stored_cutoff)
+            # Same manifest bytes after a crash between upload and receipt.
+            stamp = f"published-{key}.json"
+            prior = self.journal.get(stamp)
+            if prior is None:
+                self.journal.put(stamp, encode({"at": now}))
+            else:
+                now = document(prior)["at"]
         report = self.publisher.publish_dataset(
+            export_target="research_node_cross_device" if data_only else "hosted_colab",
             kind="dataset_bars",
             object_id=f"feeds/market/{key}",
             version=1,
             source=first.series.source,
             license_policy=first.access.policy,
-            dev_cutoff_ns=cutoff,
+            dev_cutoff_ns=stored_cutoff,
             frequency=first.part.frequency,
             rows=rows,
             created_at_ns=now,
@@ -394,6 +473,10 @@ class MarketPreparer:
         if not report.dev_manifest or report.holdout_manifest:
             raise Blocked("invalid")
         ref = report.dev_manifest.envelope.ref
+        self.publisher.verify_dev_input(ref, time_ns(), data_only=data_only)
+        if data_only:
+            from ..unified.cleaning import publish_cleaning
+
+            publish_cleaning(self.publisher.development, report.dev_manifest, **proof)
         self.journal.put(f"snapshot-{key}.json", encode(ref.to_dict()))
-        self.publisher.verify_dev_input(ref, time_ns())
         return ref

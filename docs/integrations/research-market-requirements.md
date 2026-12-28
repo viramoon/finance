@@ -47,3 +47,13 @@ outcome = sdk.submit(draft, market_preparer=preparer, mode="draft")
 ## 离线回归
 
 使用合成名录、短交易日、私有临时目录和本地 Drive 替身运行 `PYTHONPATH=python:tests python3 -B -m unittest test_research_market_inputs test_ingest_databento test_ingest_drive_colab`。测试不连接供应商或真实账户。
+
+## 纯数据计划
+
+研究者声明一个确切标的、自然日期区间和 `1d` 或 `1m`。开发镜像缺数时，使用 [统一 SDK](../unified-research.md) 的 `Workspace.data_requests`。它先检查获准开发区的完整对象，能复用就直接校验和导入，不能复用才提交。该入口没有模型、代码、路径、凭证、授权或计算目标。现有 v4 托管计划仍要求独立授权。
+
+- 请求在独立收件区的 `data-only/requests/<sha256>.json`。用 `DataPlan.encode()` 得到规范字节和键。协议为 `market-request.v1`，类型为 `data_only`，字段仅含 `instrument_id`、`start_date`、`end_date`、`frequency`、`priority`（0 到 9）、`created_at` 和 `expires_at`（UTC 秒，最长七天）。一个请求只对应一条可唯一确定口径的价格序列，不接收期权根或合约链。
+- 持有机串行调用 `runtime.research.data_only.process_requests`。收件、回执、开发、留出目标必须各自独立。按游标公平轮询，有效请求经原有名录、来源、开发边界、费用、归档和许可检查。只有实际缺口才写入采集需求，沿用原优先级和健康退让。单次最多处理 16 个请求（可设至 128），过期撤销该任务兴趣。重试沿用原来的数据口径。
+- 等待期间在独立回执区写 `data-only/progress/<sha256>.json`。终态为不可变的 `data-only/receipts/<sha256>.json`。回执 `market-receipt.v1` 只回传绑定键、状态、原因码、所需与核验交易日数。通过时附上对象引用、清单与清洗摘要。永久缺权、不可见、身份歧义或质量异常返回阻断原因。临时离线、采集退让与同步延迟可重试。
+- 发布前统一核对标的、原始分区证据、交易所日历（含半日市）、逐根时间、开高低收和成交量。任何缺口都不得补零、插值或静默删行。清洗输入行数指原生数据按既定规则投影出的标准行情行。发布后核对不可变对象、分区、清洗凭据并回读回执。研究端再按所声明区间逐根核对。
+- 默认仍按原始可见时间执行开发截止。持有方可单独授权 `reserve_new_history`。仅对日期处于开发期、本地和归档均无数据、预先登记的全新 Databento 补采分区，在登记有效期内允许按真实到达时间发布为开发观察数据。普通分钟发布器必须调用 `market_quality.reserved` 对同一持有机登记簿排重。已有或部分收录的分区不可重分类，原留出不可提升。到达时间晚于下一开盘的日线不能用于该开盘模拟，分钟线须用适用的逐时点验证。严禁把事后补采改写为历史已知。
