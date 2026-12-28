@@ -227,6 +227,9 @@ class Official(unittest.TestCase):
             self.assertNotEqual(row["details"]["formed_ns"], row["available_ns"])
 
     def test_authorize_before_request_and_repeat_without_changing_receipt(self):
+        from history_health import supervisor
+
+        supervisor(self)
         fixture = test_macro_archive.MacroHistory()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)

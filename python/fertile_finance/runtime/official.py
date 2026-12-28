@@ -7,10 +7,12 @@ from pathlib import Path
 import re
 from time import sleep, time_ns
 from urllib.parse import urlencode
+from urllib.error import HTTPError
 from urllib.request import build_opener, HTTPRedirectHandler, Request
 
 from ..core.macro_event import FIELDS
 from ..core.research_plan import digest, encode
+from ..data_layer.backfill import Deferred, ProviderError, dispatch
 from ..data_layer.history_storage import private
 from ..data_layer.macro_archive import MacroArchive
 from ..data_layer.macro_delivery import stage_events
@@ -42,6 +44,9 @@ def _fetch(request):
                 and int(response.headers.get("Content-Length", len(data))) == len(data)
             ):
                 return data
+    except HTTPError as exc:
+        exc.close()
+        raise ProviderError("Incomplete official response", exc.code) from None
     except Exception:
         pass
     raise ValueError("Incomplete official response")
@@ -172,7 +177,15 @@ def collect(archive, alias, path, *, fetch=_fetch, stage_only=False):
 
     def get(request):
         confirm()
-        raw = fetch(request)
+        if source in _URLS:  # Current publication calendar and announcement feed.
+            raw = fetch(request)
+        else:
+            try:
+                with dispatch(source):
+                    raw = fetch(request)
+            except Deferred as exc:
+                exc.sent = bool(hashes)
+                raise
         confirm()
         if not raw or len(raw) > _LIMIT:
             raise ValueError("Invalid official response size")
@@ -248,5 +261,7 @@ def main():
                 {k: result[k] for k in ("status", "rows", "checkpoint") if k in result}
             )
         )
+    except Deferred as exc:
+        print(json.dumps({"status": "deferred", "sent": exc.sent}))
     except Exception:
         parser.exit(1, "finance-official: source unavailable or refused\n")

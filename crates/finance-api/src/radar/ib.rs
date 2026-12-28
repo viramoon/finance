@@ -268,7 +268,7 @@ type Page = (
     String,
     bool,
     Option<Identity>,
-    Result<Minutes>,
+    Result<Option<Minutes>>,
     Option<Instant>,
 );
 type Fetch = (Job, Result<Option<minute_sync::Page>>);
@@ -363,13 +363,18 @@ async fn fetch(
     busy: Arc<AtomicBool>,
 ) -> Fetch {
     let result = async {
-        if busy.load(Ordering::Acquire) || !queue.background_ready() || !queue.healthy().await {
+        if busy.load(Ordering::Acquire) || !queue.background_ready() {
             return Ok(None);
         }
         if minute_sync::reference_kind(&job.symbol).is_none() {
             return Err(MarketError::InvalidRequest);
         }
-        let target = peer.radar_history_contract(&job.symbol, &job.venue).await?;
+        let target = {
+            let Some(_slot) = queue.try_slot().await else {
+                return Ok(None);
+            };
+            peer.radar_history_contract(&job.symbol, &job.venue).await?
+        };
         let identity = Identity::confirmed(&target).ok_or(MarketError::UnconfirmedContract)?;
         if !identity.matches(&job.venue, job.con_id) {
             return Err(MarketError::UnconfirmedContract);
@@ -378,7 +383,10 @@ async fn fetch(
             .await?;
         // Confirmation or the wire gate may have taken seconds. Yield the
         // lease without charging a failed attempt if pressure changed.
-        if !queue.healthy().await || busy.load(Ordering::Acquire) || !queue.background_ready() {
+        let Some(_slot) = queue.try_slot().await else {
+            return Ok(None);
+        };
+        if busy.load(Ordering::Acquire) || !queue.background_ready() {
             return Ok(None);
         }
         if peer
@@ -501,6 +509,7 @@ async fn session(
     lane: &HistoryLane,
 ) -> Result<()> {
     let queue = lane.queue.as_ref();
+    let signal = super::config::BackfillHealth::from_env();
     let gate = &lane.gate;
     let options = cfg.ib.as_ref().unwrap();
     let mut day = plans.borrow().day;
@@ -544,6 +553,12 @@ async fn session(
                     let (symbol,backfill,identity,result,sent)=done.map_err(|_|MarketError::Transport)?;
                     if let Some(at)=sent{attempted.sent(&symbol,backfill,at);}
                     current.remove(&symbol);
+                    let Some(result) = result.transpose() else {
+                        // Only an actual request starts the per-symbol cooldown.
+                        attempted.requested.remove(&symbol);
+                        page_at=Instant::now()+Duration::from_secs(2);
+                        continue;
+                    };
                     if let (Some(q),Some(contract),Err(error))=(queue,identity.as_ref(),&result)
                         && matches!(error,MarketError::NotEntitled|MarketError::UnconfirmedContract|MarketError::InvalidRequest|MarketError::ExpiredContract){
                         let _=q.tx.send(Command::Denied(day,symbol.clone(),contract.clone(),*error)).await;
@@ -740,6 +755,8 @@ async fn session(
             current.insert(name.clone());
             let admission=queue.cloned();
             let calendar=cfg.clone();
+            let health=signal.clone();
+            let pressure=busy.clone();
             pages.spawn(async move{
                 let mut identity=None;
                 let mut sent=None;
@@ -749,10 +766,16 @@ async fn session(
                     identity=Identity::confirmed(&contract);
                     gate.admit(admission.as_ref(),minute_sync::Request{day,symbol:name.clone(),identity:identity.clone(),attempt:None},None).await?;
                     if peer.pacing_notices().borrow().is_some_and(|t|t.elapsed()<Duration::from_secs(60)){return Err(MarketError::Pacing)}
+                    // The live index line is independent. Reconstructing its
+                    // closed minutes is replayable, even during market hours.
+                    let Some(_slot) = health.acquire().await else {return Ok(None)};
+                    if pressure.load(Ordering::Acquire) || admission.as_ref().is_some_and(|q| !q.can_dispatch()) {
+                        return Ok(None)
+                    }
                     let actual=Clock::at(Utc::now(),&calendar);
                     if actual.day!=day {return Err(MarketError::Timeout)}
                     sent=Some(Instant::now());
-                    history(&peer,&contract,&name,actual,false).await
+                    history(&peer,&contract,&name,actual,false).await.map(Some)
                 }.await;
                 (name,backfill,identity,result,sent)
             });

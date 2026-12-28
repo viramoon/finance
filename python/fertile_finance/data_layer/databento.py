@@ -7,7 +7,7 @@ from threading import Event, Thread
 from time import time_ns
 
 from ..core.source_events import classify, record
-from . import databento_feed as feed
+from . import backfill, databento_feed as feed
 from .databento_hot import HOT, L1, SECOND, HotCache, integer
 from .databento_l1 import book, latest
 from .databento_store import (
@@ -48,6 +48,29 @@ class _Guard:
         self.versions = {}
         self.stopped = Event()
         self.client = None
+        self.live_ns = 0
+        self.lagged = False
+
+    def observed(self, msg, now):
+        # Bars carry the open, trades and quotes carry the publisher receive time.
+        kind = str(msg.rtype)
+        if kind == "ohlcv-1m":
+            self.lagged = now - msg.ts_event > 120 * SECOND
+        elif kind in ("mbp-0", "mbp-1"):
+            self.lagged = now - msg.ts_recv > 60 * SECOND
+        elif kind == "system":
+            code = str(getattr(msg, "code", ""))
+            if code == "slow_reader_warning":
+                self.lagged = True
+            elif code == "heartbeat":
+                self.lagged = False
+        self.live_ns = now
+
+    def realtime(self):
+        if not self.live_ns or not 0 <= time_ns() - self.live_ns < 60 * SECOND:
+            raise backfill.Deferred("unavailable")
+        if self.lagged:
+            raise backfill.Deferred("realtime")
 
     def read(self, path: Path):
         revision = file_version(path.lstat())
@@ -321,7 +344,7 @@ def run(base: Path, config: Path, *, follow: bool = False, on_quote=None) -> dic
                     )
                     receiver = Thread(target=receive, daemon=True, name="equities-live")
                     receiver.start()
-                counts = _inputs(
+                counts: dict = _inputs(
                     base, cfg, history, selected, hot, cached, guard, follow
                 )
                 if hot:
@@ -346,12 +369,15 @@ def run(base: Path, config: Path, *, follow: bool = False, on_quote=None) -> dic
                                 credential,
                                 unmetered_only=cfg["unmetered_only"],
                                 authorize=guard.check,
+                                realtime=guard.realtime if receiver else None,
                             )
                             counts["bars"] += new
                             if new:
                                 counts["published"] += _publish(
                                     base, history, alias, guard
                                 )
+                    except backfill.Deferred as exc:
+                        counts["waiting"] = str(exc)
                     except Exception as exc:
                         record("databento", classify(exc))
                         if not follow:

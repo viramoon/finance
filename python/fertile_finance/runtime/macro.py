@@ -14,6 +14,7 @@ from zipfile import BadZipFile
 from ..core.atomic_file import create_new
 from ..core.research_plan import digest, encode
 from ..data_layer.history_storage import external, flush, private
+from ..data_layer.backfill import Deferred
 from ..data_layer.macro_archive import MacroArchive
 from ..data_layer.macro_seed import SeedError, audit_seed, document
 from ..domain.macro_events import evaluate_surprise
@@ -223,6 +224,9 @@ def main() -> int:
                 stream.write(encode(result) + b"\n")
         else:
             result = run(args, archive)
+    except Deferred as exc:
+        print(json.dumps({"status": "deferred", "sent": exc.sent}))
+        return 0
     except SeedError as exc:
         print(
             f"finance-macro: {exc.stage} member={exc.member} line={exc.line}",

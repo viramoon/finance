@@ -12,6 +12,7 @@ import warnings
 
 from ..core.epoch import EPOCH
 from ..core.source_events import observe, record
+from . import backfill
 from .databento_history import Historical, usd
 from .databento_hot import HOT, L1, SECOND, HotCache, quote, validate_dataset
 from .databento_store import (
@@ -133,7 +134,16 @@ def _next_request(db, secret: bytes, series: Series, start: date, now: int):
     priorities = defaultdict(int)
     for (day, _), priority in tasks.items():
         priorities[day] = max(priorities[day], priority)
-    days.sort(key=lambda s: (-priorities[str(s.day)], -s.opens))
+    # Count committed batches, not polls. Every fifth one visits the oldest
+    # unserved session even under a continuous stream of research requests.
+    batches = db.execute(
+        "SELECT count(*) FROM imports WHERE feed=? AND length(key)=64", (feed,)
+    ).fetchone()[0]
+    if batches % 5 == 4:
+        tasks.clear()
+        days.sort(key=lambda s: s.opens)
+    else:
+        days.sort(key=lambda s: (-priorities[str(s.day)], -s.opens))
     for session in days:
         day = str(session.day)
         completed = f"roster-{generation}:{day}"
@@ -199,36 +209,53 @@ def collect(
     *,
     unmetered_only: bool,
     authorize=None,
+    realtime=None,
 ):
     """No automatic purchases. Requires a subscription with provider-side hard cap."""
     if unmetered_only is not True:
         raise ValueError("metered equity downloads disabled")
+    backfill.check("databento")
     with store(base) as db:
         pending = _next_request(db, secret, series, start, time_ns())
     if not pending:
         return 0
     sdk()  # fail before the first request when the decoder is missing
     day, marker, request = pending
-    # Reserve before issuing the quote. A failed batch or crashed worker
-    # cannot starve later sessions or trigger a tight external retry loop.
-    with store(base) as db:
-        db.execute(
-            "INSERT OR REPLACE INTO deferred VALUES(?,?,?)",
-            (series.identity, marker, time_ns() + 900 * SECOND),
-        )
     client = Historical()
     with TemporaryDirectory(dir=base) as temp:
         path = Path(temp) / "session.dbn"
-        if authorize:
-            authorize()
-        with observe("databento"):
-            if Decimal(usd(client.cost(credential, request))) != 0:
-                raise ValueError("payment_required")
-        if authorize:
-            authorize()
-        with observe("databento") as facts, path.open("xb") as output:
-            client.download(credential, request, output)
-            facts["download_bytes"] = output.tell()
+        with backfill.dispatch("databento"):
+            # Reserve before the first outbound request. Keep the crash guard
+            # on vendor errors, but do not charge a host veto as a failure.
+            with store(base) as db:
+                db.execute(
+                    "INSERT OR REPLACE INTO deferred VALUES(?,?,?)",
+                    (series.identity, marker, time_ns() + 900 * SECOND),
+                )
+
+            def admit():
+                if authorize:
+                    authorize()
+                if realtime:
+                    realtime()
+                backfill.check("databento")
+
+            try:
+                admit()
+                with observe("databento"):
+                    if Decimal(usd(client.cost(credential, request))) != 0:
+                        raise ValueError("payment_required")
+                admit()
+                with observe("databento") as facts, path.open("xb") as output:
+                    client.download(credential, request, output)
+                    facts["download_bytes"] = output.tell()
+            except backfill.Deferred:
+                with store(base) as db:
+                    db.execute(
+                        "DELETE FROM deferred WHERE feed=? AND marker=?",
+                        (series.identity, marker),
+                    )
+                raise
         allowed = {s.replace(" ", ".") for s in str(request["symbol"]).split(",")}
 
         def validated():
@@ -333,6 +360,9 @@ def stream(
             )
         for msg in client:
             now = time_ns()
+            if guard:
+                # SDK system messages also prove liveness outside trading hours.
+                guard.observed(msg, now)
             kind = str(msg.rtype)
             if now - last >= SECOND:
                 flush()
@@ -384,6 +414,7 @@ def stream(
             flush(force=True)
         finally:
             if guard:
+                guard.live_ns = 0
                 guard.client = None
             record("databento", "disconnect")
             client.terminate()

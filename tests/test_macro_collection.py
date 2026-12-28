@@ -66,6 +66,9 @@ class Fixture(TestCase):
 
 class FredCollection(Fixture):
     def setUp(self):
+        from history_health import supervisor
+
+        self.signal = supervisor(self)
         super().setUp()
         self.fixture.grant["source"] = "fred"
         self.fixture.reset_config()
@@ -199,6 +202,20 @@ class FredCollection(Fixture):
     def test_paginated_limited_multi_period_revisions_replay_and_old_drive_import(self):
         self.snapshots[V3] = ["100.00", "102.500", "105.0", "107.0"]
         self.statuses = [429]
+        # Advance the shared cooldown clock with the existing mock sleep.
+        from fertile_finance.data_layer import backfill
+        from history_health import sample
+
+        now = int(backfill.time.time())
+        clock = self.enterContext(patch.object(backfill, "time"))
+        clock.time.return_value = now
+
+        def advance(seconds):
+            clock.time.return_value += seconds
+            observed = int(clock.time.return_value)
+            sample(self.signal, observed=observed, valid_until=observed + 30)
+
+        self.pause.side_effect = advance
         result = self.collect()
         self.assertEqual(result["verified_vintage"], V3)
         self.assertEqual(self.archive.verify("demo")["replicas"], 2)

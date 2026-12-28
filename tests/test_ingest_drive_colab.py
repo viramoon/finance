@@ -738,6 +738,9 @@ class Ingest(unittest.TestCase):
         c.close()
 
     def test_theta_http_no_report_never_confirms_an_empty_trading_day(self):
+        from history_health import supervisor
+
+        supervisor(self)
         terminal = HTTPClient(self.base, self.cfg, Event())
         with patch("http.client.HTTPConnection") as factory:
             response = (
