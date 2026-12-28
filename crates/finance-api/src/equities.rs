@@ -47,6 +47,7 @@ impl Writer {
             "LANG",
             "LD_LIBRARY_PATH",
             "FINANCE_SOURCE_OBSERVATIONS",
+            "FINANCE_BACKFILL_HEALTH",
         ] {
             if let Some(value) = std::env::var_os(name) {
                 cmd.env(name, value);

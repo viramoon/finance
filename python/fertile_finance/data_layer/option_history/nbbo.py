@@ -21,6 +21,7 @@ from ...core.research_plan import (
     verify,
 )
 from ..ingest_snapshots import RequestError
+from ..backfill import Deferred
 from .rows import EMPTY, at, count, fixed, identity
 from .store import check_managed_grants
 from .terminal import QuoteWindow, Terminal, fields, request
@@ -286,6 +287,8 @@ class NbboHistory:
                         raise PermissionError
             status = "gap" if not complete else "ready" if selected else "no_updates"
             return Read(status, key, span, bool(cached), sha)
+        except Deferred:
+            return Read("waiting", key)
         except RequestError as exc:
             return Read(
                 {

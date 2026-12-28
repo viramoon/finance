@@ -292,7 +292,10 @@ def attempt(db, cfg, terminal, job, today):
     try:
         path, params = request(job, today)
         require_space(terminal.base, cfg)
-        with terminal.rows(path, params) as (items, ns), db:
+        rows = terminal.rows
+        if kind in ("ordered", "ohlc_live") and job[0] == str(today):
+            rows = getattr(terminal, "live_rows", rows)
+        with rows(path, params) as (items, ns), db:
             if (
                 kind == "ordered"
                 and datetime.fromtimestamp(ns // SECOND, NY).date() != today
@@ -530,7 +533,7 @@ def next_job(db, now, turn, *, prioritize=False, background=True):
     ):
         return tuple(hot)
     demand = None
-    if prioritize and background:
+    if prioritize and background and turn % 5 != 4:
         # A split parent is never fetched twice. Its still-due children
         # inherit exactly the same priority and retain their own backoff.
         demand = db.execute(

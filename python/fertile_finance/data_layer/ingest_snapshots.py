@@ -17,6 +17,7 @@ from threading import Event
 from urllib.parse import urlencode
 import zlib
 
+from .backfill import dispatch
 from ..core.source_events import observe
 from ..core.market_protocol import DecimalText, U64Text
 from .history_archive import History, PublicationBudget
@@ -105,6 +106,7 @@ def ledger_path(path: Path):
 def _records(port: int, endpoint: str, params: dict):
     query = urlencode({**params, "format": "csv"})
     with (
+        dispatch("thetadata"),
         observe("thetadata") as facts,
         closing(http.client.HTTPConnection("127.0.0.1", port, timeout=90)) as client,
     ):

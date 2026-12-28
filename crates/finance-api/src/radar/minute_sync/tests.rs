@@ -1024,7 +1024,49 @@ fn bad_samples_suspend_only_background_and_recover_automatically() {
         write(&v);
         assert!(db.reserve(at).unwrap().is_none(), "{key}");
     }
+    let mut invalid = sample.clone();
+    invalid["realtime_ready"] = serde_json::Value::Null;
+    write(&invalid);
+    assert!(!db.health.available(now));
     write(&sample);
     assert!(!db.health.available(now + 30));
     assert_eq!(db.reserve(at).unwrap().unwrap().attempt, 1);
+}
+
+#[test]
+fn shared_slot_rechecks_published_health_after_pacing() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.path().join("backfill.json");
+    let signal = BackfillHealth(Some(path.clone()));
+    let now = clock("2025-11-28T16:00:00Z").utc.timestamp();
+    let publish = |ready: bool, realtime: bool| {
+        let data = serde_json::json!({
+            "schema":"production-backfill.v2","observed":now,"valid_until":now+30,
+            "cpu_bps":2500,"load_bps":3200,"memory":1_u64<<32,"swap":0,
+            "disk":1_u64<<32,"cache_disk":1_u64<<32,"io_ms":2,"clock_error":1,
+            "ibkr_ready":ready,"theta_ready":false,"databento_ready":false,
+            "realtime_ready":realtime
+        });
+        let temp = dir.path().join("incoming");
+        std::fs::write(&temp, data.to_string()).unwrap();
+        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::rename(temp, &path).unwrap();
+    };
+    assert!(!BackfillHealth(None).available(now));
+    assert!(signal.try_slot(now).is_none());
+    publish(true, true);
+    let lease = signal.try_slot(now).unwrap();
+    publish(true, true);
+    assert!(signal.try_slot(now).is_none());
+    drop(lease);
+    // A successful lookup is not a ticket for a later request or retry.
+    publish(true, false);
+    assert!(signal.try_slot(now).is_none());
+    publish(false, true);
+    assert!(signal.try_slot(now).is_none());
+    publish(true, true);
+    assert!(signal.try_slot(now + 30).is_none());
+    assert!(signal.try_slot(now + 29).is_some());
 }

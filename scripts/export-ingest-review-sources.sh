@@ -11,4 +11,7 @@ exec git -C "$root" archive --format=tar HEAD -- \
     tests/test_ingest_recovery.py \
     crates/finance-collector/src/radar/bars.rs \
     tests/test_ingest_references.py \
+    tests/test_historical_crypto.py \
+    tests/history_health.py \
+    tests/test_ingest_backfill.py \
     tests/test_market_ingest.py

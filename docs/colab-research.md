@@ -46,7 +46,7 @@ Path("manifest-" + sha256(data).hexdigest() + ".json").write_bytes(data)
 
 - 生产机需要 History 对相应来源的加密双副本授权，以及明文研究存放和托管执行的单独批准。`research-in`、`research-data`、`research-out` 是三个独立的普通 Drive remote，和 `history-drive`、`history-backup-drive` 使用五个不同的根。目录之间不得嵌套，不用快捷方式。宏观数据在独立 Drive 流程维护。IBKR 的 OPRA 仅供引擎内复查，不作为历史期权来源。
 - 专用 Colab 账号只能读研究数据、读写专用结果区。远端须已有可用的 Google 应用默认凭据，具备这两处 Drive API 访问权限。CLI 登录本身不保证 VM 具备 Drive 权限。控制端不传本地 OAuth、生产配置、账号、环境变量、交易或 crypt 密钥。研究包可读取该专用账号获准的全部资源，不能与生产或个人账号混用。
-- 总仓以独立用户环境调用 `fertile_finance.runtime.research.drive_colab.main(argv)`。参数为 `--root`、`--data-root`、`--drive-config`、`--history-config`、`--health`、`--colab-account-sha256`、`--approved-research-data` 和 `--follow`。期权另传 `--options-config`。账号摘要取 CLI 身份邮箱小写 UTF-8 的 SHA-256，不含换行。采集进程通过 `FINANCE_BACKFILL_HEALTH` 读取同一份私有信号。
+- 总仓以独立用户环境调用 `fertile_finance.runtime.research.drive_colab.main(argv)`。参数为 `--root`、`--data-root`、`--drive-config`、`--history-config`、`--health`、`--colab-account-sha256`、`--approved-research-data` 和 `--follow`。期权另传 `--options-config`。账号摘要取 CLI 身份邮箱小写 UTF-8 的 SHA-256，不含换行。采集进程通过 `FINANCE_BACKFILL_HEALTH` 读取[历史调度信号](integrations/history-dispatch.md)。生产监管器在研究关闭时仍采样。任务登记只改变缺口的处理顺序，实际请求还要复核来源和主机余量。
 - `--root` 为查询服务的研究根。`drive-colab` 子目录必须为本机持久盘、权限 0700、位于 Git 工作树外，禁止复制至网络挂载盘。运行中对该目录持有非阻塞独占锁。`colab-tasks-v1.sqlite` 的写入使用 `BEGIN IMMEDIATE`。仅允许单台生产机消费该输入目录，换机前须停旧机、核对账本和专用会话，不可在两台机器上同时启动。
 
 ## 数据与运行约定

@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 from ..core.atomic_file import create_new
 from ..core.macro_event import FIELDS, SECOND, day, decimal_value, eastern_next_day
 from ..core.research_plan import check_digest, digest, encode
+from .backfill import Deferred, ProviderError, dispatch
 from .history_storage import directory, file_version, flush, private
 from .macro_archive import MacroArchive, _commit
 from .macro_delivery import stage_events
@@ -100,18 +101,21 @@ def _request(endpoint: str, query: dict, key: str):
                 raise ValueError("unsafe or oversized response")
             return raw
         if response.status not in {408, 429, 500, 502, 503, 504}:
-            raise ValueError("FRED request rejected")
+            raise ProviderError("FRED request rejected", response.status)
         if wait is not None and (
             not re.fullmatch(r"[0-9]{1,3}", wait) or int(wait) > 300
         ):
-            raise ValueError("defer FRED request")
-        raise _Retry(int(wait or 0))
+            raise ProviderError("defer FRED request", response.status)
+        raise _Retry(int(wait or 0), response.status)
     finally:
         conn.close()
 
 
 class _Retry(Exception):
-    pass
+    def __init__(self, delay, status=None):
+        self.status = status
+        self.retry_after = delay
+        super().__init__(delay)
 
 
 class _Pages:
@@ -131,10 +135,14 @@ class _Pages:
             if self.calls:
                 sleep(60 / self.settings["requests_per_minute"])
             self.authorize()
-            self.calls += 1
             try:
-                raw = _request(endpoint, query, self.key)
+                with dispatch("fred"):
+                    self.calls += 1
+                    raw = _request(endpoint, query, self.key)
                 break
+            except Deferred as exc:
+                exc.sent = self.calls > 0
+                raise
             except (_Retry, HTTPException, OSError) as exc:
                 if attempt == self.settings["retries"]:
                     raise ValueError("FRED retries exhausted") from None

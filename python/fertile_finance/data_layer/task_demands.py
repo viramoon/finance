@@ -13,8 +13,9 @@ import re
 import sqlite3
 import stat
 
-from .history_partitions import MINUTE, document
-from .history_storage import external, private
+from .backfill import healthy as healthy
+from .history_partitions import MINUTE
+from .history_storage import external
 from .ingest_minutes import (
     MINUTES,
     ROOT,
@@ -31,7 +32,6 @@ from .option_history.store import MS, Settings, midnight, root_name
 
 MAILBOX = "option-demands-v1.sqlite"
 SECOND = 1_000_000_000
-GIB = 1 << 30
 MAX_FAILURES = 5
 
 
@@ -67,63 +67,6 @@ class Demand:
                 self.created_ms,
             ),
         )
-
-
-def healthy(path: Path, source: str, now: int, *, require_source: bool = True) -> bool:
-    """Fail closed per source without affecting the other provider or live work."""
-    try:
-        if path.lstat().st_mode & 0o777 != 0o600:
-            return False
-        raw = private(path)
-        if len(raw) > 4096:
-            return False
-        sample = document(raw)
-        numbers = {
-            "observed",
-            "valid_until",
-            "cpu_bps",
-            "load_bps",
-            "memory",
-            "swap",
-            "disk",
-            "cache_disk",
-            "io_ms",
-            "clock_error",
-        }
-        if (
-            sample.keys() != numbers | {"schema", "ibkr_ready", "theta_ready"}
-            or source not in ("ibkr", "thetadata", "databento")
-            or sample["schema"] != "production-backfill.v1"
-            or any(
-                type(sample[k]) is not int or not 0 <= sample[k] < 2**64
-                for k in numbers
-            )
-            or any(type(sample[k]) is not bool for k in ("ibkr_ready", "theta_ready"))
-        ):
-            return False
-        return (
-            (
-                not require_source
-                # This only registers local interest. The independent EQUS
-                # worker checks configuration and price before any request.
-                or source == "databento"
-                or sample["ibkr_ready" if source == "ibkr" else "theta_ready"]
-            )
-            and 0
-            < sample["observed"]
-            <= now
-            < sample["valid_until"]
-            <= sample["observed"] + 30
-            and sample["cpu_bps"] <= 7500
-            and sample["load_bps"] <= 8500
-            and sample["memory"] >= GIB
-            and sample["swap"] <= GIB // 2
-            and min(sample["disk"], sample["cache_disk"]) >= 2 * GIB
-            and sample["io_ms"] <= 50
-            and sample["clock_error"] <= 1
-        )
-    except (OSError, ValueError, RecursionError):
-        return False
 
 
 def has_table(db, name):

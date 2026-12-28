@@ -10,7 +10,7 @@
 sudo ./install.sh production
 ```
 
-- 正式发布通过锁文件携带 Databento SDK。生产机不现场装包、不拉源码。已有总仓用 IB 或 Theta 授权启动 `finance-api serve-radar`。未启动该宿主时，单放 EQUS 文件不会自行启动服务。
+- 正式发布通过锁文件携带 Databento SDK。生产机不现场装包、不拉源码。已有总仓用 IB 或 Theta 授权启动 `finance-api serve-radar`。支持三源独立运行的总仓可按持有者授权单独启动 EQUS 写者，无需开启 IBKR 或 ThetaData。避免同时为雷达配置相同的 EQUS 写者。
 - `automatic` 首次建立空的参考账本。后续只读核对许可，即使宿主持有目录锁也可执行。不下载股票名录，不从 2007 年排股票。旧库原地保留，先备份并为旧表约束迁移留足临时空间。
 - 雷达独占 `$FERTILE_DATA_ROOT/market-radar` 目录锁、私有 socket、Theta 逐笔和参考分钟。既有 checkpoint、archive 继续运行。不要并行开第二个宿主、删锁、杀进程或把 SQLite 直接上传网盘。以下独立命令仅用于离线验收、历史移交或诊断。
 - 宿主启动时若发现目录下的 `databento.json`（可用 `FINANCE_DATABENTO_FILE` 指定），以发行包的 `FINANCE_PYTHON` 启动独立 EQUS 写者。只持有 `databento.lock`，账本为 `databento-v1.sqlite`。异常退出等 60 秒再试，撤销授权或修改密钥触发停流，删除配置后不重启。冷启增加配置需走受控发布。服务账户私有目录 0700，授权、历史配置及密钥文件 0600，使用仓库外绝对路径，不接受链接。
@@ -73,6 +73,10 @@ scripts/finance-ingest --data-root "$FERTILE_DATA_ROOT" seed-future --approved \
 ## 启用实时与后台采集
 
 `theta.capture_trades` 独立启用 Options Pro。IB 行情线、历史配速和拒权记录与 Theta、Databento 彼此独立。没有股票扫描、动态池或盘后股票轮询。
+
+### 历史请求何时出站
+
+持有者仍在「采集与存储」设定来源、许可和范围。生产监管器独立采样，采集器在每次历史请求前复核。盘中有余量可补，盘后忙时也会暂停。未接入监管器的独立命令缺少有效的 `FINANCE_BACKFILL_HEALTH` 时只能处理本地资料和时效性工作。详见[调度条件、各源入口和验证方法](history-dispatch.md)。
 
 ### Drive 任务按需补数
 

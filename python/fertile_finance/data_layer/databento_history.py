@@ -11,6 +11,7 @@ from typing import BinaryIO
 from urllib.parse import urlencode
 
 from ..core.research_plan import exact
+from .backfill import ProviderError
 
 # Schema IDs and offsets follow the locked DBN v2/v3 metadata prefix.
 SCHEMAS = {"ohlcv-1m": 6, "trades": 4, "mbp-1": 1, "definition": 9, "statistics": 10}
@@ -47,7 +48,7 @@ def _response(key: bytes, request: dict, *, estimate: bool):
         )
         with conn.getresponse() as response:
             if response.status != 200 or response.headers.get_content_type() != accept:
-                raise ValueError("unconfirmed historical response")
+                raise ProviderError("unconfirmed historical response", response.status)
             yield response
             if response.length:
                 raise ValueError("incomplete historical response")

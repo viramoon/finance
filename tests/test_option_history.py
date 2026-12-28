@@ -711,6 +711,9 @@ class Case(unittest.TestCase):
         )
 
     def test_http_csv_retry_no_partial_rows_and_resume(self):
+        from history_health import supervisor
+
+        supervisor(self)
         out = StringIO()
         writer = csv.DictWriter(out, fieldnames=trade().keys())
         writer.writeheader()
@@ -1114,6 +1117,9 @@ class Case(unittest.TestCase):
             os.close(fd)
 
     def test_interrupted_slice_or_changed_grant_cannot_commit(self):
+        from history_health import supervisor
+
+        supervisor(self)
         from contextlib import nullcontext
         from unittest.mock import patch
         from fertile_finance.runtime import options

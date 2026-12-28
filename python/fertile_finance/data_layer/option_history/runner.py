@@ -6,13 +6,12 @@ from datetime import date, datetime, timedelta
 from hashlib import sha256
 import json
 import os
-from pathlib import Path
 from time import monotonic_ns, time_ns
 
 from ..history_partitions import sessions
 from ..ingest_minutes import NY
 from .analysis import merge_audit
-from ..task_demands import healthy
+from .. import backfill as admission
 from .collect import SECOND, attempt, next_job, plan, plan_demands, read_live
 from .project import publish
 from .restore import reconcile
@@ -235,7 +234,7 @@ def drain(
     emit,
     quote_demand: Callable[[Terminal], Read | None] | None = None,
 ):
-    signal = os.environ.get("FINANCE_BACKFILL_HEALTH")
+    signal = admission.signal_path()
     terminal = Terminal(base, cfg, stop)
     turn = 0
     failures = Counter()
@@ -258,7 +257,7 @@ def drain(
                 active = schedule(db, cfg, today, now)
                 last_plan = today
                 last_live = 0
-            available = not signal or healthy(Path(signal), "thetadata", now // SECOND)
+            available = admission.reason(signal, "thetadata", now // SECOND) is None
             if (
                 available
                 and follow
@@ -282,8 +281,9 @@ def drain(
             job = None
             if monotonic_ns() >= retry_after:
                 dispatch = time_ns()
-                if signal:
-                    available = healthy(Path(signal), "thetadata", dispatch // SECOND)
+                available = (
+                    admission.reason(signal, "thetadata", dispatch // SECOND) is None
+                )
                 prioritized = bool(
                     available and signal and plan_demands(db, cfg, base, dispatch)
                 )
@@ -310,6 +310,8 @@ def drain(
                 ):
                     read = quote_demand(terminal)
                     if read is not None:
+                        if read.status == "waiting":
+                            raise admission.Deferred("busy")
                         turn += 1
                         if read.status not in ("ready", "no_updates"):
                             failures[read.status] += 1
@@ -370,6 +372,11 @@ def drain(
                 turn % limit == 0 or outcome not in ("ok", "unreported", "split")
             ):
                 emit(dict(attempted=turn, live_added=updates, failures=dict(failures)))
+        except admission.Deferred as exc:
+            if not follow:
+                break
+            emit(dict(state="waiting", reason=str(exc), attempted=turn))
+            stop.wait(1)
         except StorageLow:
             if not follow:
                 raise
