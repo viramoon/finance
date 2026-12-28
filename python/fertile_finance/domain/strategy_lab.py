@@ -1,0 +1,430 @@
+"""Offline comparisons on one ordered stream of daily bars and close-time factors."""
+
+from bisect import bisect_left
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import date
+from decimal import Decimal, DecimalException, localcontext
+import re
+from statistics import mean, stdev
+
+from ..core.research_decimal import RESEARCH_CONTEXT
+
+_ZERO = Decimal(0)
+_ONE = Decimal(1)
+_NUMBER = re.compile(r"-?(?:0|[1-9][0-9]{0,17})(?:\.[0-9]{1,16})?")
+_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+
+
+def _decimal(value: object, field: str) -> Decimal:
+    if not isinstance(value, str) or not _NUMBER.fullmatch(value):
+        raise ValueError(f"{field}: expected exact decimal text")
+    return Decimal(value)
+
+
+def _text(value: Decimal | None) -> str | None:
+    if value is None:
+        return None
+    if not value:
+        return "0"
+    if abs(value.adjusted()) > 256:
+        raise ValueError("result exceeds the fixed-point output limit")
+    raw = format(value, "f")
+    return raw.rstrip("0").rstrip(".") if "." in raw else raw
+
+
+def _drawdowns(returns: Sequence[Decimal]) -> tuple[Decimal, Decimal, Decimal]:
+    wealth = peak = _ONE
+    depths = []
+    for value in returns:
+        wealth *= _ONE + value
+        peak = max(peak, wealth)
+        depths.append(_ONE - wealth / peak)
+    depths.sort()
+    return wealth, depths[-1], depths[(95 * len(depths) - 1) // 100]
+
+
+def _risk(returns: Sequence[Decimal], annual_periods: int) -> dict:
+    if not returns:
+        return dict(
+            total_return=None,
+            annual_return=None,
+            sharpe=None,
+            max_drawdown=None,
+            p95_drawdown=None,
+        )
+    wealth, maximum, p95 = _drawdowns(returns)
+    periods = Decimal(annual_periods)
+    deviation = stdev(returns) if len(returns) > 1 else None
+    sharpe = mean(returns) * periods.sqrt() / deviation if deviation else None
+    annual = wealth ** (periods / len(returns)) - _ONE
+    return dict(
+        total_return=_text(wealth - _ONE),
+        annual_return=_text(annual),
+        sharpe=_text(sharpe),
+        max_drawdown=_text(maximum),
+        p95_drawdown=_text(p95),
+    )
+
+
+def _dot(values: Sequence[Decimal], weights: Sequence[Decimal]) -> Decimal:
+    return sum((x * w for x, w in zip(values, weights, strict=True)), _ZERO)
+
+
+def _activation(name: str, value: Decimal) -> Decimal:
+    if name == "relu":
+        return max(_ZERO, value)
+    # Odd symmetry keeps the exponential bounded. Tiny inputs retain their
+    # leading digits even when subtracting exp(-2*x) from 1 would cancel.
+    if abs(value) < Decimal("1e-17"):
+        return value
+    if abs(value) >= 50:
+        return _ONE.copy_sign(value)
+    tail = (-2 * abs(value)).exp()
+    return ((_ONE - tail) / (_ONE + tail)).copy_sign(value)
+
+
+def _vector(raw: object, length: int, field: str) -> tuple[Decimal, ...]:
+    if not isinstance(raw, list) or len(raw) != length:
+        raise ValueError(f"{field}: invalid vector length")
+    return tuple(_decimal(x, field) for x in raw)
+
+
+@dataclass(frozen=True, slots=True)
+class _Rules:
+    mode: str
+    weights: tuple[Decimal, ...]
+    gates: tuple[Decimal, ...]
+    threshold: Decimal
+    activation: str
+    hidden_weights: tuple[tuple[Decimal, ...], ...]
+    bias: tuple[Decimal, ...]
+    output: tuple[Decimal, ...]
+    output_bias: Decimal
+    sizing: str
+    amount: Decimal
+    percent: Decimal
+    stop: Decimal
+    cash: Decimal
+    fee: Decimal
+
+    def score(self, x: tuple[Decimal, ...]) -> Decimal | None:
+        if self.mode == "sequential":
+            for value, minimum in zip(x, self.gates, strict=True):
+                if value < minimum:
+                    return None
+        if self.mode != "neural":
+            # Each input has at most 34 digits. Preserve a small residual
+            # between opposite large weights when comparing to the threshold.
+            with localcontext(RESEARCH_CONTEXT) as ctx:
+                ctx.prec = 72
+                return _dot(x, self.weights)
+        hidden = tuple(
+            _activation(self.activation, _dot(x, row) + bias)
+            for row, bias in zip(self.hidden_weights, self.bias, strict=True)
+        )
+        return _dot(hidden, self.output) + self.output_bias
+
+
+def _parse(config: dict, n_factors: int) -> _Rules:
+    if type(n_factors) is not int or not 1 <= n_factors <= 32:
+        raise ValueError("expected 1–32 factors")
+    if not isinstance(config, dict) or set(config) != {
+        "mode",
+        "weights",
+        "gates",
+        "threshold",
+        "neural",
+        "sizing",
+        "amount",
+        "percent",
+        "stop_loss",
+        "initial_cash",
+        "cost_bps",
+    }:
+        raise ValueError("invalid configuration keys")
+    if config["mode"] not in ("linear", "sequential", "neural"):
+        raise ValueError("invalid scoring mode")
+    if config["sizing"] not in ("fixed_amount", "fixed_percent", "kelly", "half_kelly"):
+        raise ValueError("invalid sizing mode")
+    net = config["neural"]
+    if not isinstance(net, dict) or set(net) != {
+        "weights",
+        "bias",
+        "output",
+        "output_bias",
+        "activation",
+    }:
+        raise ValueError("invalid neural configuration keys")
+    if net["activation"] not in ("relu", "tanh"):
+        raise ValueError("invalid activation")
+    matrix = net["weights"]
+    if not isinstance(matrix, list) or not 1 <= len(matrix) <= 64:
+        raise ValueError("expected 1–64 hidden neurons")
+    amount = _decimal(config["amount"], "amount")
+    percent = _decimal(config["percent"], "percent")
+    cost = _decimal(config["cost_bps"], "cost_bps")
+    cash = _decimal(config["initial_cash"], "initial_cash")
+    stop = _decimal(config["stop_loss"], "stop_loss")
+    if cash <= 0 or amount <= 0 or not 0 < percent <= 1:
+        raise ValueError("expected positive cash, amount and percent up to one")
+    if not 0 <= stop < 1 or not 0 <= cost <= 1000:
+        raise ValueError("expected stop in [0,1) and 0–1000 basis points")
+    return _Rules(
+        config["mode"],
+        _vector(config["weights"], n_factors, "weights"),
+        _vector(config["gates"], n_factors, "gates"),
+        _decimal(config["threshold"], "threshold"),
+        net["activation"],
+        tuple(_vector(row, n_factors, "neural.weights") for row in matrix),
+        _vector(net["bias"], len(matrix), "neural.bias"),
+        _vector(net["output"], len(matrix), "neural.output"),
+        _decimal(net["output_bias"], "neural.output_bias"),
+        config["sizing"],
+        amount,
+        percent,
+        stop,
+        cash,
+        cost / 10000,
+    )
+
+
+def validate_config(config: dict, n_factors: int) -> None:
+    """Validate even the inactive controls, so switching modes stays deterministic."""
+    with localcontext(RESEARCH_CONTEXT):
+        _parse(config, n_factors)
+
+
+@dataclass(frozen=True, slots=True)
+class _Bar:
+    day: str
+    opening: Decimal
+    low: Decimal
+    close: Decimal
+    factors: tuple[Decimal, ...]
+
+
+def _ohlc(row: dict, previous: str | None):
+    day = row["date"]
+    if not isinstance(day, str) or date.fromisoformat(day).isoformat() != day:
+        raise ValueError("expected YYYY-MM-DD")
+    if previous is not None and day <= previous:
+        raise ValueError("dates must increase strictly")
+    opening, high, low, close = (
+        _decimal(row[k], k) for k in ("open", "high", "low", "close")
+    )
+    if not 0 < low <= min(opening, close) <= max(opening, close) <= high:
+        raise ValueError("invalid OHLC")
+    return day, opening, high, low, close
+
+
+def _prepare(rows: list[dict]) -> tuple[tuple[str, ...], list[_Bar]]:
+    if not isinstance(rows, list) or not 9 <= len(rows) <= 100_000:
+        raise ValueError("expected 9–100000 ordered daily observations")
+    names: tuple[str, ...] = ()
+    bars = []
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {
+            "date",
+            "open",
+            "high",
+            "low",
+            "close",
+            "factors",
+        }:
+            raise ValueError("invalid observation fields")
+        day, opening, _, low, close = _ohlc(row, bars[-1].day if bars else None)
+        fields = row["factors"]
+        if not isinstance(fields, dict) or not 1 <= len(fields) <= 32:
+            raise ValueError("expected 1–32 factors")
+        if not names:
+            names = tuple(fields)
+            if not all(isinstance(k, str) and _ID.fullmatch(k) for k in names):
+                raise ValueError("invalid factor identifier")
+        elif tuple(fields) != names:
+            raise ValueError("factor names or order changed")
+        bars.append(
+            _Bar(day, opening, low, close, tuple(_decimal(fields[k], k) for k in names))
+        )
+    return names, bars
+
+
+def validate_rows(rows: list[dict]) -> tuple[str, ...]:
+    """Check all supplied factors and return their original order, without sorting."""
+    return _prepare(rows)[0]
+
+
+@dataclass(slots=True)
+class _Kelly:
+    wins: int = 0
+    losses: int = 0
+    gains: Decimal = _ZERO
+    pain: Decimal = _ZERO
+
+    def observe(self, change: Decimal) -> None:
+        if change > 0:
+            self.gains += change
+            self.wins += 1
+        elif change < 0:
+            self.pain -= change
+            self.losses += 1
+
+    def fraction(self) -> Decimal:
+        n = self.wins + self.losses
+        if n < 5 or not self.wins or not self.losses:
+            return _ZERO
+        # Binary payoff approximation, p - (1-p)/(mean gain / mean loss).
+        return max(_ZERO, (self.wins * (self.gains - self.pain)) / (n * self.gains))
+
+
+def _order(rules: _Rules, signal: _Bar, cash: Decimal, kelly: _Kelly):
+    score = rules.score(signal.factors)
+    if score is None or score <= rules.threshold:
+        return score, _ZERO
+    if rules.sizing == "fixed_amount":
+        return score, min(cash, rules.amount)
+    if rules.sizing == "fixed_percent":
+        return score, cash * rules.percent
+    fraction = kelly.fraction()
+    if rules.sizing == "half_kelly":
+        fraction /= 2
+    return score, cash * fraction
+
+
+def _period_return(rules: _Rules, fill: _Bar) -> tuple[Decimal, bool]:
+    # Cost is per side. The budget includes the opening commission and buys
+    # fractional units. The stop is fixed once relative to that same open.
+    with localcontext(RESEARCH_CONTEXT) as ctx:
+        ctx.prec = 96
+        stop = fill.opening * (_ONE - rules.stop)
+        hit = rules.stop > 0 and fill.low <= stop
+        exit_price = stop if hit else fill.close
+        basis = fill.opening * (_ONE + rules.fee)
+        pnl = exit_price * (_ONE - rules.fee) - basis
+    return pnl / basis, hit
+
+
+def _decision(rules: _Rules, bar: _Bar, cash: Decimal, history: _Kelly) -> dict:
+    score, budget = _order(rules, bar, cash, history)
+    return {
+        "as_of": bar.day,
+        "enter": budget > 0,
+        "score": _text(score),
+        "amount": _text(budget),
+        "percent": _text(budget / cash),
+        "stop_loss": _text(rules.stop),
+        "sizing": rules.sizing,
+    }
+
+
+def next_signal(
+    rows: list[dict], config: dict, *, training_periods: int, equity: str
+) -> dict:
+    """Replay only the frozen calibration prefix and size a hypothetical next open."""
+    try:
+        with localcontext(RESEARCH_CONTEXT):
+            names, bars = _prepare(rows)
+            rules = _parse(config, len(names))
+            cash = _decimal(equity, "equity")
+            if cash <= 0:
+                raise ValueError("expected positive equity")
+            if (
+                type(training_periods) is not int
+                or not 5 <= training_periods <= 7 * (len(bars) - 1) // 10
+            ):
+                raise ValueError("invalid frozen training period count")
+            history = _Kelly()
+            if rules.sizing in ("kelly", "half_kelly"):
+                for i in range(training_periods):
+                    score = rules.score(bars[i].factors)
+                    if score is not None and score > rules.threshold:
+                        history.observe(_period_return(rules, bars[i + 1])[0])
+            return _decision(rules, bars[-1], cash, history)
+    except DecimalException as exc:
+        raise ValueError("decimal arithmetic outside the supported range") from exc
+
+
+def _diagnostics(names: tuple[str, ...], bars: list[_Bar], split: int) -> list[dict]:
+    """Learn cut points once. Only future validation trades enter the table."""
+    result = []
+    raw = [bar.close / bar.opening - _ONE for bar in bars[split + 1 :]]
+    for index, name in enumerate(names):
+        training = sorted(bar.factors[index] for bar in bars[:split])
+        cuts = [training[(split * i - 1) // 5] for i in range(1, 5)]
+        buckets: list[list[Decimal]] = [[] for _ in range(5)]
+        top = []
+        for signal, change in zip(bars[split:-1], raw, strict=True):
+            group = bisect_left(cuts, signal.factors[index])
+            buckets[group].append(change)
+            top.append(change if group == 4 else _ZERO)
+        result.append(
+            {
+                "id": name,
+                "cutpoints": [_text(cut) for cut in cuts],
+                "p95_drawdown": _text(_drawdowns(top)[2]) if buckets[4] else None,
+                "quintiles": [
+                    {
+                        "bucket": i + 1,
+                        "count": len(bucket),
+                        "mean_return": _text(mean(bucket)) if bucket else None,
+                    }
+                    for i, bucket in enumerate(buckets)
+                ],
+            }
+        )
+    return result
+
+
+def _evaluate(rows: list[dict], config: dict, annual_periods: int) -> dict:
+    if type(annual_periods) is not int or not 1 <= annual_periods <= 366:
+        raise ValueError("expected 1–366 periods per year")
+    names, bars = _prepare(rows)
+    rules = _parse(config, len(names))
+    split = 7 * (len(bars) - 1) // 10
+    cash = rules.cash
+    history = _Kelly()
+    returns = []
+    trades = 0
+    validation_trades = 0
+    stops = 0
+    for i, signal in enumerate(bars[:-1]):
+        score, budget = _order(rules, signal, cash, history)
+        # Fix the entire order (including the commission budget) before the open.
+        change = _ZERO
+        if score is not None and score > rules.threshold:
+            fill = bars[i + 1]
+            net, hit = _period_return(rules, fill)
+            if budget > 0:
+                trades += 1
+                validation_trades += int(i >= split)
+                stops += int(hit)
+                change = budget / cash * net
+                cash *= _ONE + change
+                if cash <= 0:
+                    raise ValueError("equity exhausted")
+            # Observe counterfactual full-budget returns even during warmup.
+            # Validation outcomes never improve their own or subsequent sizing.
+            if i < split:
+                history.observe(net)
+        returns.append(change)
+
+    validation = {**_risk(returns[split:], annual_periods), "trades": validation_trades}
+    return {
+        "metrics": {**_risk(returns, annual_periods), "trades": trades},
+        "factors": _diagnostics(names, bars, split),
+        "validation_sharpe": validation["sharpe"] if validation_trades else None,
+        "validation_metrics": validation,
+        "training_periods": split,
+        "validation_periods": len(returns) - split,
+        "stops": stops,
+        "decision": _decision(rules, bars[-1], cash, history),
+    }
+
+
+def evaluate(rows: list[dict], config: dict, *, annual_periods: int = 252) -> dict:
+    """Evaluate one fixed configuration. The trailing development slice is not a holdout."""
+    try:
+        with localcontext(RESEARCH_CONTEXT):
+            return _evaluate(rows, config, annual_periods)
+    except DecimalException as exc:
+        raise ValueError("decimal arithmetic outside the supported range") from exc

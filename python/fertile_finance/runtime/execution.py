@@ -697,6 +697,7 @@ def paper(
     inspect_idle=False,
     intraday=False,
     approved=None,
+    expected_positions=None,
 ):
     _check_window(db, limits, approved)
     reconcile_pending(db, broker)
@@ -764,6 +765,13 @@ def paper(
         return 0
 
     holdings = _checked_positions(broker, limits)
+    if expected_positions is not None:
+        # A single-session owner must not adopt a manual or another strategy's position.
+        require(
+            {cid: holdings.get(cid, 0) for cid in limits.contracts.values()}
+            == expected_positions,
+            "unexpected_position",
+        )
     orders = []
     for t in todo:
         cid = limits.contracts[t.symbol]
