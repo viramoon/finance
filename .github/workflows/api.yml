@@ -1,7 +1,5 @@
 name: Finance API
 on:
-  push:
-    branches: [ha-runthrough]
   workflow_call:
     outputs:
       checked:

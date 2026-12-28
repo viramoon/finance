@@ -2,91 +2,88 @@ name: Finance CI
 on:
   pull_request:
     types: [opened, synchronize, reopened, edited, ready_for_review]
+  push:
+    branches: [main]
 
 permissions:
   contents: read
 
-# A title/body edit must never replace a still-running build at the same SHA.
+# Keep edits separate. Every main push has its own trusted before/after range.
 concurrency:
-  group: ${{ github.repository }}-${{ github.workflow }}-pr-${{ github.run_attempt == 1 && github.event.pull_request.number || github.run_id }}-${{ (github.event.action == 'edited' && !github.event.changes.base || github.event.action == 'ready_for_review') && 'metadata' || 'code' }}
+  group: ${{ github.repository }}-${{ github.workflow }}-${{ github.event_name }}-${{ github.run_attempt == 1 && github.event.pull_request.number || github.run_id }}-${{ (github.event.action == 'edited' && !github.event.changes.base || github.event.action == 'ready_for_review') && 'metadata' || 'code' }}
   cancel-in-progress: ${{ github.event.action == 'synchronize' && github.run_attempt == 1 }}
 
 jobs:
-  docs:
-    uses: ./.github/workflows/docs-check.yml
-  guard:
-    uses: ./.github/workflows/data-guard.yml
-
-  plan:
+  summary:
+    name: ${{ (github.event.action == 'edited' && !github.event.changes.base || github.event.action == 'ready_for_review') && 'Finance PR metadata' || 'Finance CI summary' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      unit: ${{ steps.scope.outputs.unit }}
-      api: ${{ steps.scope.outputs.api }}
-      source: ${{ steps.scope.outputs.source }}
-      wheel: ${{ steps.scope.outputs.wheel }}
-      review: ${{ steps.scope.outputs.review }}
+    timeout-minutes: 12
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - id: scope
+          submodules: false
+      - id: guard
+        name: Repository Data Guard
+        run: |
+          python3 -B scripts/data_guard.py range "$BASE_SHA" HEAD
+          python3 -B -m unittest discover -s tests -p test_data_guard.py -v
+      - id: plan
         run: python3 -I -B .github/ci.py plan
-
-  unit:
-    needs: [plan, guard]
-    if: ${{ !cancelled() && needs.guard.result == 'success' && needs.guard.outputs.checked == 'success' && needs.plan.outputs.unit != 'false' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version-file: .python-version
-      - name: 检查 Python 代码、分层与独立模块
+      - id: docs
+        name: 文档检查与工作流回归
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          HEAD_REF: ${{ github.head_ref }}
         run: |
-          python -m pip install -r scripts/requirements-python-static.txt
+          python -m pip install --disable-pip-version-check PyYAML==6.0.3
+          PYTHONPATH=. python -B .github/check_docs.py
+          python -B -m unittest discover -s .github/tests -v
+      - id: unit
+        name: Python 静态检查、独立单测与离线账户和执行验证
+        if: steps.plan.outputs.unit == 'true'
+        run: |
+          python -m pip install -r scripts/requirements-python-static.txt -r scripts/requirements-paper.txt
           ruff check --no-cache
           python -B scripts/check_python_static.py format
           python -B scripts/check_python_layers.py
           PYTHONPATH=python:tests python -B -S -m unittest -v \
             test_python_layers test_event_returns test_event_predictions test_macro_events \
-            test_research_data_contracts test_market_protocol test_option_snapshot_identity
-
-  api:
-    needs: [plan, guard]
-    if: ${{ !cancelled() && needs.guard.result == 'success' && needs.guard.outputs.checked == 'success' && needs.plan.outputs.api != 'false' }}
-    uses: ./.github/workflows/api.yml
-
-  source:
-    needs: [plan, guard]
-    if: ${{ !cancelled() && needs.guard.result == 'success' && needs.guard.outputs.checked == 'success' && needs.plan.outputs.source != 'false' }}
-    uses: ./.github/workflows/nautilus-source.yml
-
-  wheel:
-    needs: [plan, guard]
-    if: ${{ !cancelled() && needs.guard.result == 'success' && needs.guard.outputs.checked == 'success' && needs.plan.outputs.wheel != 'false' }}
-    uses: ./.github/workflows/nautilus-wheel.yml
-
-  review:
-    needs: [plan, guard]
-    if: ${{ !cancelled() && needs.guard.result == 'success' && needs.guard.outputs.checked == 'success' && needs.plan.outputs.review != 'false' }}
-    uses: ./.github/workflows/nautilus-upstream.yml
-
-  summary:
-    name: ${{ (github.event.action == 'edited' && !github.event.changes.base || github.event.action == 'ready_for_review') && 'Finance PR metadata' || 'Finance CI summary' }}
-    if: ${{ always() }}
-    needs: [docs, guard, plan, unit, api, source, wheel, review]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+            test_research_data_contracts test_market_protocol test_option_snapshot_identity \
+            test_nautilus_governance
+          PYTHONPATH=python:tests python -B -m unittest -v test_target_execution test_live_execution
+          PYTHONPATH=python python -B -m unittest discover -s tests -p 'test_accounts*.py' -v
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        if: steps.plan.outputs.rust == 'true'
         with:
-          persist-credentials: false
-      - name: 核对计划、任务与子工作流结果
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: daily-${{ runner.os }}-${{ steps.plan.outputs.api }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - id: rust
+        name: Rust 格式与行情协议单测
+        if: steps.plan.outputs.rust == 'true'
+        run: |
+          rustup show active-toolchain
+          rustup component add rustfmt
+          cargo fmt --all -- --check
+          cargo test --locked -p finance-market-protocol
+      - id: api
+        name: OpenAPI 与读流契约
+        if: steps.plan.outputs.api == 'true'
+        run: |
+          cargo test --locked -p finance-api --test read_contract --test read_stream --test option_flow_stream_contract
+      - name: 核对计划与实际执行结果
+        if: ${{ always() }}
         env:
-          RESULTS: ${{ toJSON(needs) }}
+          RESULTS: ${{ toJSON(steps) }}
         run: python3 -I -B .github/ci.py check

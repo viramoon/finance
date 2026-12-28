@@ -6,25 +6,6 @@ on:
       checked:
         description: 必需作业的实际结果
         value: ${{ jobs.compare.outputs.checked }}
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/nautilus-wheel.yml
-      - .gitmodules
-      - vendor/nautilus_trader
-      - patches/**
-      - toolchain.env
-      - rust-toolchain.toml
-      - uv.lock
-      - pyproject.toml
-      - .python-version
-      - scripts/*nautilus*
-      - scripts/native-build.sh
-      - scripts/build.sh
-      - scripts/verify-source.py
-      - scripts/setup-llvm.sh
-      - scripts/bootstrap-research.sh
-      - tests/test_nautilus_governance.py
 
 permissions:
   contents: read

@@ -1,5 +1,7 @@
 # 分钟历史的来源能力与分区计划
 
+新研究草稿可声明[逐标的行情需求](research-market-requirements.md)。在数据持有机核验覆盖和口径，齐备后按原有 v4 协议冻结引用。
+
 [ADR-0255](../adr/ADR-0255-minute-source-plan.md) · [采集与恢复](market-ingest.md) · [历史归档](../history-archive.md) · [研究数据契约](../research-data-contracts.md)
 
 ## 入口与边界
