@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from fertile_finance.domain.indicators import OPS
+from fertile_finance.domain.research_diagnostics import paired_segments
 from fertile_finance.domain.volume_anchor_panel import build_momentum
 from fertile_finance.runtime.lab_files import Refused, encode
 from fertile_finance.runtime.unified import (
@@ -77,6 +78,100 @@ class Research(unittest.TestCase):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         seed(self.root, n=121)
         self.ws = Workspace(self.root)
+
+    def test_fee_grid_replays_both_sides_and_preserves_the_reviewed_path(self):
+        request = combination()
+        r = self.ws.test(request)
+        controls = r.cost_table("每日入场对照")
+        self.assertEqual([x["cost_bps"] for x in controls], ["0", "7", "14"])
+        self.assertEqual(len(r.cost_table()), 4 * 3)
+        direct = r.compare("control", "每日入场对照")
+        for k in ("mean", "low", "high", "lag", "count", "extremes"):
+            self.assertEqual(controls[1][k], direct[k])
+        self.assertEqual(controls[1]["current_label"], "control")
+        self.assertEqual(
+            controls[1]["current_return"],
+            r.round["trials"][3]["result"]["validation_metrics"]["total_return"],
+        )
+        for i, row in enumerate(controls):
+            self.assertEqual(
+                row["prior_return"], r.metrics["cost_sensitivity"][2][i]["total_return"]
+            )
+        self.assertNotEqual(controls[0]["prior_return"], controls[2]["prior_return"])
+        self.assertEqual(
+            len(
+                next(
+                    x
+                    for x in r.round["exhibits"]
+                    if x["title"] == "不同成本下的同日收益差"
+                )["rows"]
+            ),
+            12,
+        )
+        # A trial's regular fee may differ. Both sides of a grid cell must be
+        # priced at that cell's fee, including the reference that specified 9.
+        comparison = r.cost_table("risk only")[1]
+        self.assertEqual(
+            comparison["prior_return"],
+            r.metrics["cost_sensitivity"][4][1]["total_return"],
+        )
+        self.assertNotEqual(
+            comparison["prior_return"],
+            r.round["trials"][4]["result"]["validation_metrics"]["total_return"],
+        )
+        r.metrics["cost_comparisons"].clear()
+        self.assertEqual(r.cost_table("每日入场对照"), controls)
+        with self.assertRaisesRegex(ValueError, "unknown cost comparison"):
+            r.cost_table("missing")
+        self.assertNotIn("focus", request.plan()["evaluation"])
+        with self.assertRaisesRegex(ValueError, "must name"):
+            replace(request.evaluate, focus="missing").spec()
+        with self.assertRaisesRegex(ValueError, "reserved strategy"):
+            replace(
+                request.evaluate, strategies=(strategy("每日入场对照", {"net": "1"}),)
+            ).spec()
+
+    def test_focus_is_declared_and_retained_by_name(self):
+        request = combination()
+        other = replace(
+            request,
+            evaluate=replace(request.evaluate, focus="risk only", costs=("9", "0")),
+        )
+        result = self.ws.test(other)
+        self.assertEqual(other.plan()["evaluation"]["focus"], "risk only")
+        compared = result.cost_table("control")
+        self.assertEqual([v["cost_bps"] for v in compared], ["0", "7", "9"])
+        self.assertTrue(all(v["current_label"] == "risk only" for v in compared))
+        self.assertEqual(
+            compared[2]["current_return"],
+            result.round["trials"][4]["result"]["validation_metrics"]["total_return"],
+        )
+
+    def test_signed_influence_is_stable_on_ties_and_never_drops_missing_days(self):
+        def path(values):
+            return [
+                dict(signal_date=str(i), date=str(i + 1), net_return=v, funded=True)
+                for i, v in enumerate(values)
+            ]
+
+        current = path(["0.12", "-0.12", "0.03", "0.01"])
+        baseline = path(["0"] * 4)
+        summary = paired_segments(current, baseline)
+        self.assertIsNone(summary["low"])
+        top = summary["extremes"]
+        self.assertEqual([v["date"] for v in top["largest"]], ["1", "2", "3", "4"])
+        self.assertEqual(top["largest"][1]["contribution"], "-0.03")
+        self.assertEqual(top["largest"][1]["difference"], "-0.12")
+        self.assertLess(Decimal(top["without"]["1"]), 0)
+        self.assertEqual(top["without"]["3"], "0.01")
+        self.assertIsNone(top["without"]["5"])
+        self.assertEqual(summary["count"], 4)
+        with self.assertRaisesRegex(ValueError, "signal dates"):
+            paired_segments(
+                current, [dict(baseline[0], signal_date="another"), *baseline[1:]]
+            )
+        with self.assertRaisesRegex(ValueError, "validation dates"):
+            paired_segments(current, [dict(baseline[0], date="another"), *baseline[1:]])
 
     def test_one_declaration_covers_costs_groups_curves_and_labels(self):
         r = self.ws.test(combination())

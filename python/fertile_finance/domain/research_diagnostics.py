@@ -2,6 +2,7 @@
 
 from bisect import bisect_left
 from decimal import Decimal, localcontext
+from heapq import nsmallest
 from statistics import mean, stdev
 
 from ..core.research_decimal import RESEARCH_CONTEXT
@@ -224,8 +225,84 @@ def _factor_stats(rows, name, split, horizons, annual_periods):
     return metrics, series
 
 
+def _extremes(days, deltas):
+    """Removal changes only the attribution sample, never the realized trading path."""
+    n = len(deltas)
+    ranked = nsmallest(5, range(n), key=lambda i: (-abs(deltas[i]), i))
+
+    def without(k):
+        if n <= k:
+            return None
+        omitted = set(ranked[:k])
+        return _text(mean(v for i, v in enumerate(deltas) if i not in omitted))
+
+    return dict(
+        largest=[
+            dict(
+                date=days[i]["date"],
+                signal_date=days[i].get("signal_date"),
+                difference=_text(deltas[i]),
+                contribution=_text(deltas[i] / n),
+            )
+            for i in ranked
+        ],
+        without={str(k): without(k) for k in (1, 3, 5)},
+    )
+
+
+def _fee_grid(rows, split, annual_periods, configs, panels, costs, focus):
+    """Reuse full engine stress runs, keeping only the current pair in memory."""
+    sensitivity: list[list[dict]] = [[] for _ in configs]
+    contrasts = []
+
+    def run(i, fee):
+        trace = []
+        result = evaluate(
+            panels[i],
+            {**configs[i], "cost_bps": fee},
+            annual_periods=annual_periods,
+            validation_split=split,
+            trace=trace,
+        )
+        sensitivity[i].append({"cost_bps": fee, **result["validation_metrics"]})
+        return [
+            dict(date=t.date, signal_date=rows[k]["date"], net_return=t.change)
+            for k, t in enumerate(trace[split:], split)
+        ]
+
+    for fee in costs:
+        current = run(focus, fee)
+        for j in range(len(configs)):
+            if j == focus:
+                continue
+            deltas = _daily_deltas(current, run(j, fee), 5)
+            center = mean(deltas)
+            contrasts.append(
+                dict(
+                    current=focus,
+                    prior=j,
+                    cost_bps=fee,
+                    current_return=sensitivity[focus][-1]["total_return"],
+                    prior_return=sensitivity[j][-1]["total_return"],
+                    **_interval(center, [v - center for v in deltas], 5),
+                    extremes=_extremes(current, deltas),
+                )
+            )
+    return sensitivity, contrasts
+
+
 def analyze(
-    rows, name, split, horizons, annual_periods, configs, traces, *, costs, panels
+    rows,
+    name,
+    split,
+    horizons,
+    annual_periods,
+    configs,
+    traces,
+    *,
+    costs,
+    panels,
+    focus=0,
 ):
     """Full local result. All fitted quantities precede validation decisions.
 
@@ -235,11 +312,17 @@ def analyze(
     """
     with localcontext(RESEARCH_CONTEXT):
         metrics, series = _factor_stats(rows, name, split, horizons, annual_periods)
-        sensitivity = []
+        if not (
+            len(configs) == len(panels) == len(traces) and 0 <= focus < len(configs)
+        ):
+            raise ValueError("invalid cost comparison grid")
+        sensitivity, contrasts = _fee_grid(
+            rows, split, annual_periods, configs, panels, costs, focus
+        )
         breakdown = []
         paths = []
         score_stats = []
-        for cfg, trace, panel in zip(configs, traces, panels, strict=True):
+        for trace in traces:
             training = sorted(t.score for t in trace[:split] if t.score is not None)
             cuts = quantiles(training) if len(training) >= 5 else []
             buckets = [[] for _ in range(5)]
@@ -276,20 +359,6 @@ def analyze(
                     returns=_distribution([t.change for t in active]),
                 )
             )
-            sensitivity.append(
-                [
-                    {
-                        "cost_bps": fee,
-                        **evaluate(
-                            panel,
-                            {**cfg, "cost_bps": fee},
-                            annual_periods=annual_periods,
-                            validation_split=split,
-                        )["validation_metrics"],
-                    }
-                    for fee in costs
-                ]
-            )
         series["strategies"] = paths
         series["daily"] = [
             daily_path(trace, split, rows[split]["date"]) for trace in traces
@@ -304,6 +373,7 @@ def analyze(
                 for j, prior in enumerate(series["daily"][:i])
             ],
             "cost_sensitivity": sensitivity,
+            "cost_comparisons": contrasts,
             "training_signals": split,
             "validation_periods": len(rows) - 1 - split,
         }, series
@@ -359,17 +429,23 @@ def spread_interval(pairs, horizon):
     return interval
 
 
-def paired_returns(current, prior, *, lag=5):
-    """Do not hide a changed validation window by silently taking its intersection."""
+def _daily_deltas(current, prior, lag):
     if type(lag) is not int or not 0 <= lag <= 365:
         raise ValueError("invalid HAC lag")
     if not current or [x["date"] for x in current] != [x["date"] for x in prior]:
         raise ValueError("paired returns require the same ordered validation dates")
+    if [x.get("signal_date") for x in current] != [x.get("signal_date") for x in prior]:
+        raise ValueError("different signal dates")
+    return [
+        Decimal(a["net_return"]) - Decimal(b["net_return"])
+        for a, b in zip(current, prior, strict=True)
+    ]
+
+
+def paired_returns(current, prior, *, lag=5):
+    """Do not hide a changed validation window by silently taking its intersection."""
     with localcontext(RESEARCH_CONTEXT):
-        deltas = [
-            Decimal(a["net_return"]) - Decimal(b["net_return"])
-            for a, b in zip(current, prior, strict=True)
-        ]
+        deltas = _daily_deltas(current, prior, lag)
         center = mean(deltas)
         interval = _interval(center, [v - center for v in deltas], lag)
         # Compare actual funding, not non-zero returns. A flat trade is still an entry.
@@ -429,6 +505,8 @@ def paired_segments(current, prior, *, segments=2, lag=5):
         )
 
     summary = contrast(current, prior)
+    with localcontext(RESEARCH_CONTEXT):
+        summary["extremes"] = _extremes(current, _daily_deltas(current, prior, lag))
     n = len(current)
     edges = [n * i // segments for i in range(segments + 1)]
     return {

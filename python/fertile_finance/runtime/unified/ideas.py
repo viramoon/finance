@@ -115,6 +115,9 @@ def strategy(label, weights, *, primary_factor=None, **options):
     )
 
 
+CONTROLS = ("高值入场（高于训练 P80）", "低值入场（低于训练 P20）", "每日入场对照")
+
+
 @dataclass(frozen=True)
 class Evaluation:
     factor: str
@@ -129,6 +132,7 @@ class Evaluation:
     strategies: tuple[Strategy, ...] = ()
     validation_start: str | None = None
     folds: int = 0
+    focus: str | None = None
 
     def spec(self):
         require(
@@ -148,8 +152,13 @@ class Evaluation:
         require(len(self.strategies) <= 6, "at most six named comparisons per idea")
         labels = [s.label for s in self.strategies]
         require(
-            len(set(labels + ["高值", "低值", "每日", "日期"])) == len(labels) + 4,
+            len(set(labels + ["高值", "低值", "每日", "日期"])) == len(labels) + 4
+            and set(labels).isdisjoint(CONTROLS),
             "duplicate or reserved strategy label",
+        )
+        require(
+            self.focus is None or self.focus in labels,
+            "cost comparison focus must name a declared strategy",
         )
         if self.validation_start is not None:
             day_ns(self.validation_start)
@@ -181,6 +190,7 @@ class Evaluation:
             ],
             validation_start=self.validation_start,
             folds=self.folds,
+            **({"focus": self.focus} if self.focus is not None else {}),
         )
 
 
@@ -490,9 +500,9 @@ def comparisons(rows, graph_plan, split) -> list[dict]:
         )
 
     result = [
-        control("高值入场（高于训练 P80）", weight="1", threshold=_text(cuts[-1])),
-        control("低值入场（低于训练 P20）", weight="-1", threshold=_text(-cuts[0])),
-        control("每日入场对照", weight="0", threshold="-1"),
+        control(CONTROLS[0], weight="1", threshold=_text(cuts[-1])),
+        control(CONTROLS[1], weight="-1", threshold=_text(-cuts[0])),
+        control(CONTROLS[2], weight="0", threshold="-1"),
     ]
     versions = {node["id"]: node["version"] for node in graph_plan["steps"]}
     for candidate in spec["strategies"]:
@@ -510,6 +520,44 @@ def comparisons(rows, graph_plan, split) -> list[dict]:
             )
         )
     return result
+
+
+def fee_report(metrics):
+    values = metrics["cost_comparisons"]
+    return exhibit(
+        title="不同成本下的同日收益差",
+        description=(
+            f"「{values[0]['current_label']}」减各对照，按同一单边费率重跑。列出日均净收益差、滞后 5 期的 HAC 近似 95% 区间和绝对日差最大的一天。"
+            "剔除 1、3、5 天后只重算日均差，不改变历史仓位。事后敏感性分析，未校正多次试验。"
+        ),
+        kind="table",
+        columns=[
+            ("对照", "text"),
+            ("单边费率", "bps"),
+            ("日均差", "percent"),
+            ("下限", "percent"),
+            ("上限", "percent"),
+            ("最大绝对差日期", "date"),
+            ("当日差", "percent"),
+            ("去 1 日", "percent"),
+            ("去 3 日", "percent"),
+            ("去 5 日", "percent"),
+        ],
+        rows=[
+            [
+                v["prior_label"],
+                v["cost_bps"],
+                v["mean"],
+                v["low"],
+                v["high"],
+                ex["largest"][0]["date"],
+                ex["largest"][0]["difference"],
+                *[ex["without"][k] for k in ("1", "3", "5")],
+            ]
+            for v in values
+            for ex in [v["extremes"]]
+        ],
+    )
 
 
 def reports(idea, queries, plan, metrics, series, rows):

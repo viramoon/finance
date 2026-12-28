@@ -205,8 +205,9 @@ def _plan(root, spec):
 def bind(root, spec, *, preview=False):
     with locked(root):
         plan = _plan(root, spec)
+        plan_sha256 = digest(plan)
         if preview:
-            return {"plan_sha256": digest(plan)}
+            return {"plan_sha256": plan_sha256}
         previous = optional(root / EXECUTION_STATE)
         if previous:
             check(
@@ -221,7 +222,7 @@ def bind(root, spec, *, preview=False):
             )
         state = dict(
             plan=plan,
-            plan_sha256=digest(plan),
+            plan_sha256=plan_sha256,
             bound_ns=time.time_ns(),
             binding_revision=token_hex(32),
             status="inactive",
@@ -233,7 +234,7 @@ def bind(root, spec, *, preview=False):
         if spec["channel"] == "paper":
             _, path, _, _ = _paper_authority(root, state)
         else:
-            path = root / ("simulate-" + state["plan_sha256"] + ".sqlite3")
+            path = root / ("simulate-" + plan_sha256 + ".sqlite3")
         # Never open a gateway or issue a fresh plan over a consumed ledger.
         if path.exists() or path.is_symlink():
             with _ledger(path) as db:

@@ -25,7 +25,15 @@ from .cleaning import read_cleaning
 from .evidence import cleaning_exhibits
 from .data import Query, Source, datasets, from_pin, local, require
 from .forms import factor_value, plain, reference, trial_spec
-from .ideas import Idea, comparisons, graph, reports, resolve_sources, split_at
+from .ideas import (
+    Idea,
+    comparisons,
+    fee_report,
+    graph,
+    reports,
+    resolve_sources,
+    split_at,
+)
 from .ledger import Ledger, read_studies, recoverable
 
 RESULT_FIELDS = (
@@ -125,6 +133,14 @@ class Result:
                 paths[label], controls[reference], segments=segments, lag=lag
             ),
         )
+
+    def cost_table(self, reference=None) -> list[dict]:
+        """Read the registered focal trial minus one or all controls, at each fee."""
+        grid = self.study.metrics(self.round["number"]).get("cost_comparisons")
+        require(grid, "no paired cost grid recorded for this round")
+        rows = [v for v in grid if reference is None or v["prior_label"] == reference]
+        require(rows, "unknown cost comparison reference")
+        return rows
 
     def recompute(self, idea):
         """Rebuild ephemeral intermediates from the identical declared graph and inputs."""
@@ -443,7 +459,9 @@ class Study:
             else 3
         )
         previous = other["daily"]
-        if [v["date"] for v in current[0]] != [v["date"] for v in previous[0]]:
+        if [(v.get("signal_date"), v["date"]) for v in current[0]] != [
+            (v.get("signal_date"), v["date"]) for v in previous[0]
+        ]:
             return {"available": False, "reason": "预热或验证日期不一致。"}
         return {
             "available": True,
@@ -792,6 +810,12 @@ class Workspace:
             display["models"] = summaries
             configs = [s["config"] for s in specs]
             split = display["trials"][0]["result"]["training_periods"]
+            labels = [s["label"] for s in specs]
+            focus = (
+                labels.index(e["focus"])
+                if "focus" in e
+                else (3 if e["strategies"] else 0)
+            )
             metrics, series = analyze(
                 rows,
                 e["factor"],
@@ -801,6 +825,7 @@ class Workspace:
                 configs,
                 traces,
                 costs=e["costs"],
+                focus=focus,
                 panels=[
                     select(rows, dict(factor_ids=[f["id"] for f in s["features"]]))
                     for s in specs
@@ -810,8 +835,8 @@ class Workspace:
                 metrics["walk_forward"] = _walk_forward(
                     rows, graph_plan, e["annual_periods"], split
                 )
-            metrics["labels"] = [s["label"] for s in specs]
-            for v in metrics["comparisons"]:
+            metrics["labels"] = labels
+            for v in metrics["comparisons"] + metrics["cost_comparisons"]:
                 v.update(
                     current_label=specs[v["current"]]["label"],
                     prior_label=specs[v["prior"]]["label"],
@@ -823,6 +848,9 @@ class Workspace:
                 idea, queries, graph_plan, metrics, series, rows
             )
             display["exhibits"].extend(cleaning_exhibits(queries))
+            # Preserve existing custom reports and round limits, even in older graphs.
+            if len(display["exhibits"]) + len(idea.evaluate.reports) < 24:
+                display["exhibits"].append(fee_report(metrics))
             for callback in idea.evaluate.reports:
                 from copy import deepcopy
 

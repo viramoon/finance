@@ -34,11 +34,13 @@ idea = Idea(
            indicator("risk", "volatility", "asset.close", period=10),
            indicator("net", "difference", "trend", "risk")],
     evaluate=Evaluation("net", horizons=(1, 5), folds=3, cost_bps="5",
+        focus="过滤", costs=("0", "5", "10"),
         strategies=(strategy("过滤", {"net":"1"}, stop_loss="0.02"),
                     strategy("原始", {"trend":"1"}, stop_loss="0.02"))),
 )
 r = ws.test(idea)
 print(r.round["data"], r.metrics["horizons"], r.compare("过滤", "原始", segments=3))
+print(r.cost_table("原始"))
 ```
 
 - [内置指标](../python/fertile_finance/domain/indicators.py)包括滞后、变化、收益、分位、波动、回撤、ATR、成交量加权、相关和线性组合。窗口以主源会话计。只有缺少相应原语时，才加 `Step("curve", fn, ["trend"], 3)`。纯函数只能读取所声明的当前及过去窗口，例如 `h["trend"][-1]`。自定义函数在可信的研究进程内运行，Python 进程不提供安全沙箱，禁止执行文档、下载物或模型提供的代码。
@@ -47,6 +49,14 @@ print(r.round["data"], r.metrics["horizons"], r.compare("过滤", "原始", segm
 - 默认前 70% 收益期校准。指定 `validation_start` 可固定首次验证结算日，`folds` 做扩展窗口复测。连续市场默认年化 365，股票 252。策略按信号日收盘生成决策，下一交易日开盘到收盘，遇止损按[回测约定](strategy-lab.md)退出。多期因子标签、收盘到收盘的预测和下一日开盘到收盘的策略收益分别解释。
 - 有策略时 `validation_start` 是首次结算日，否则为首个独立预测信号日。新轮次分别给 `first_signal`、适用时的 `first_settlement` 和 `first_target`。末尾未到期标签保留为空。分段日均差为当前减对照，使用 Bartlett HAC 近似 95% 区间，不含多重试验校正。已反复查看的开发样本只能作探索。
 - `r.series` 是本机派生路径。Web 曲线最多显示 120 个点，统计按完整路径计算。中间函数可能直接返回原始价格，`r.intermediate` 只留内存。重开后用 `ws.study(idea.id).result(1).recompute(idea)` 验证声明、输入和日期后重新计算。按轮次比较可用 `r.compare(label, previous_label, other=previous, segments=2)`。按名称匹配并检查输入版本、信号日、结算日，禁止静默缩短日期。
+
+### 同日费率对照与极端交易日
+
+`Evaluation.focus` 指定主方案名称。省略时选第一个自定义方案，没有自定义方案时选高值入场。一次 `ws.test(idea)` 复用成本敏感性试算，按每档单边基点对所有方案执行完整模拟，含止损、仓位、费用和资金路径。各方案原先单独设置的费用只在这组对照里统一。选定对照前写明证伪条件。
+
+- `r.cost_table()` 返回各档的主方案与全部对照。`r.cost_table("原始")` 只返回对该方案的比较。每行有双方的累计净收益、同日日均净收益差、样本数和滞后 5 期的 HAC 近似 95% 区间。方向始终是主方案减对照。样本过短时界限为空。旧轮次没有记录费率配对时需明确复测。
+- `row["extremes"]["largest"]` 按日差绝对值降序列出前五个结算日，同值按时间先后。每项保留信号日、带符号的日差及它对全段日均差的贡献。`row["extremes"]["without"]["3"]` 表示去除前三天后剩余日期的日均差。也能去除 1 天或 5 天。没有剩余观测时返回空值。`r.compare(...)` 对跨轮和模型调仓路径提供相同的极端日检查。
+- 剔除只改变统计样本，历史入场与资金路径保持原样。此诊断用于寻找反例，无法证明择时能力。查看 Web 的「不同成本下的同日收益差」即可复核。若自定义证据已用满 24 项，完整配对数据仍在本机 SDK 中。导出的摘要不含逐日价格和模型权重。
 
 ## 复核、修改和恢复
 
