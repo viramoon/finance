@@ -14,7 +14,7 @@ import shutil
 import sys
 from tempfile import NamedTemporaryFile
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ...core.epoch import unix_nanos
 from ...core.object_ref import (
@@ -149,6 +149,10 @@ DEFAULT_PAGE_LIMIT = 20
 _PUBLISHED_NOTICE = (
     "published 表示已登记到本地队列。投递、认领、计算、核验和释放均需单独举证。"
 )
+
+
+if TYPE_CHECKING:
+    from .market_inputs import MarketPreparer
 
 
 def _published_actions(venue: str | None) -> list[str]:
@@ -1740,6 +1744,7 @@ class ResearchAgentSDK:
         plan_or_json: StudyRequestV4 | Mapping[str, Any] | str | bytes | None = None,
         *,
         draft_id: str | None = None,
+        market_preparer: "MarketPreparer | None" = None,
         mode: str = "publish",
         submitter: str = "research_orchestrator",
         now_ts: int | None = None,
@@ -1779,6 +1784,23 @@ class ResearchAgentSDK:
             raise ValueError("Provide either plan_or_json or draft_id")
 
         ensure_no_self_authorization(raw_dict)
+        market_status = {}
+        if "market_requirements" in raw_dict:
+            if self._agent_role != "controller" or market_preparer is None:
+                raise ResearchAgentSDKError(
+                    "Only a trusted controller can prepare market requirements"
+                )
+            prepared = market_preparer.prepare(raw_dict)
+            if prepared.plan is None:
+                return self._response(
+                    command="submit",
+                    ok=False,
+                    status="market_" + prepared.status["state"],
+                    read_only=False,
+                    data=prepared.status,
+                )
+            market_status = {"market_coverage": prepared.status}
+            raw_dict = prepared.plan.to_canonical_dict()
         req = StudyRequestV4.compile(encode(raw_dict), now_ts=now)
 
         self._inbox_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1816,6 +1838,7 @@ class ResearchAgentSDK:
                 status="draft_staged",
                 read_only=False,
                 data={
+                    **market_status,
                     "digest": req.key,
                     "request_id": req.request_id,
                     "lifecycle_stage": "draft",
@@ -1912,6 +1935,7 @@ class ResearchAgentSDK:
                 "request_id": req.request_id,
                 "research_id": req.research_id,
                 "lifecycle_stage": "published",
+                **market_status,
                 "plan_object_ref": plan_ref.to_dict(),
                 "derived_grant_id": derived_grant_id,
             },

@@ -2162,6 +2162,49 @@ class DriveResearchSnapshotPublisher:
                 ),
             )
 
+    def dev_bar_manifests(self):
+        """Discover by authenticated lineage, independently of object-ID layout."""
+        transport = self._dev_transport
+        index = _catalog_index_relpath()
+        if not transport.exists(index):
+            return
+        data = decode(transport.get_bytes(index, max_bytes=16 * 1024 * 1024))
+        if (
+            not isinstance(data, dict)
+            or data.get("schema") != RESEARCH_SNAPSHOT_INDEX_SCHEMA
+            or not isinstance(data.get("datasets"), dict)
+        ):
+            raise RemoteSnapshotIntegrityError("Invalid remote snapshot index")
+        for entry in data["datasets"].values():
+            if (
+                not isinstance(entry, dict)
+                or entry.get("visibility_partition") != "dev"
+            ):
+                continue
+            ref = ObjectRef.from_dict(entry["ref"])
+            if ref.kind != "dataset_bars" or not ref.id.startswith("feeds/"):
+                continue
+            path = _check_clean_relpath(entry["manifest_relpath"])
+            manifest = PublishedSnapshotManifest.decode_and_verify(
+                transport.get_bytes(path, max_bytes=32 * 1024 * 1024)
+            )
+            if (
+                manifest.envelope.ref != ref
+                or manifest.manifest_digest != entry["manifest_digest"]
+                or manifest.envelope.visibility_partition != "dev"
+            ):
+                raise RemoteSnapshotIntegrityError("Mismatched dev bar manifest")
+            yield manifest
+
+    def verify_dev_input(self, ref: ObjectRef, now_ns: int):
+        """Read through the ordinary license, manifest and partition checks."""
+        result = pull_research_partitions(
+            self._dev_transport, ref, execution_venue="hosted_colab", at_ns=now_ns
+        )
+        if not result.rows:
+            raise RemoteSnapshotIntegrityError("Pinned dev dataset is empty")
+        return result.rows
+
     def publish_dataset(
         self,
         *,

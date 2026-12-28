@@ -53,6 +53,8 @@ sequenceDiagram
 
 ## 研究输入、分发与审核
 
+新研究草稿可声明[逐标的行情需求](integrations/research-market-requirements.md)。在数据持有机核验覆盖和口径，齐备后按原有 v4 协议冻结引用。
+
 |模块与入口|数据、权限和消费者|验证及恢复|
 |---|---|---|
 |需配置 · [历史拉取](historical-pull.md)、`data_layer/historical_{pull,catalog,crypto,equity,factors,records,research}`|按来源分代的历史 catalog，`convert_research_csv,session_calendar,replay_session` 负责中立转换、日历和冻结回放。FRED 版本和 French 日频按截止筛选。`research_catalog` 的 `dataset.json` 是经核准的日线数据集，`research_snapshot` 另编译研究快照|`historical_catalog`、`fred_vintages`、`replay_session`。同观测日仍多版时先按可见性解决，不覆盖旧代。时间、拆股与来源证据不全先隔离|
