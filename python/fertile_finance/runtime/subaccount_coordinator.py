@@ -2271,19 +2271,13 @@ class SubAccountCoordinator:
             entity_enabled = bool(ent_row["execution_enabled"])
             ledger = self.risk_engine._load_entity_ledger_tx(db, aid)
 
-            # Update marks from fresh quotes so MTM & risk evaluations have current marks.
+            # Each symbol has its own clock. Do not restamp the entire
+            # portfolio with the current leg's quote during reservation.
             for sym, q in parsed_quotes.items():
-                db.execute(
-                    """
-                    INSERT INTO instrument_marks (
-                        account_id, instrument_symbol, mark_price, observed_ns
-                    ) VALUES (?, ?, ?, ?)
-                    ON CONFLICT(account_id, instrument_symbol) DO UPDATE SET
-                        mark_price = excluded.mark_price,
-                        observed_ns = MAX(instrument_marks.observed_ns, excluded.observed_ns)
-                    """,
-                    (aid, sym, fmt(q.mid_price) or "0", q.observed_ns),
-                )
+                if q.observed_ns <= ts:
+                    self.risk_engine._record_mark_tx(
+                        db, aid, sym, q.mid_price, q.observed_ns
+                    )
 
             active_reservations = self.risk_engine._load_active_reservations_tx(db, aid)
             active_parent_rows = db.execute(
@@ -2621,7 +2615,6 @@ class SubAccountCoordinator:
                         now_ns=ts,
                         multiplier=mult,
                         estimated_fee=leg.intent.estimated_fee,
-                        mark_prices={k: q.mid_price for k, q in parsed_quotes.items()},
                     )
                 )
                 if not decision.allowed or decision.reservation is None:
@@ -2741,7 +2734,7 @@ class SubAccountCoordinator:
                 ],
                 initial_quote=quote,
                 adapter=adapter,
-                now_ns=ts,
+                now_ns=now_ns,
             )
             if pre_send_err is not None:
                 for _, res in approved_legs:
@@ -2936,7 +2929,7 @@ class SubAccountCoordinator:
         approved_legs: Sequence[tuple[int, OrderReservationRecord]],
         initial_quote: QuoteSnapshot,
         adapter: BrokerVenueAdapter | None,
-        now_ns: int,
+        now_ns: int | None,
     ) -> str | None:
         if adapter is None:
             return "venue_adapter_missing"
@@ -2949,15 +2942,16 @@ class SubAccountCoordinator:
             return "read_only_market_gateway_required"
 
         live_quote = adapter.current_quote(parent_order.symbol)
-        if live_quote is not None:
-            if (
-                live_quote.bid != initial_quote.bid
-                or live_quote.ask != initial_quote.ask
-                or live_quote.observed_ns != initial_quote.observed_ns
-            ):
-                return "quote_changed_before_send"
+        if live_quote is None:
+            return "missing_quote_before_send"
+        if live_quote != initial_quote:
+            return "quote_changed_before_send"
 
         with self.risk_engine._immediate_tx() as db:
+            # A fresh production clock after the read and lock wait. The
+            # explicit clock remains deterministic for isolated replays.
+            if now_ns is None:
+                now_ns = time.time_ns()
             ent = self.risk_engine._require_entity_row_tx(db, account_id)
             if not bool(ent["execution_enabled"]):
                 return "entity_execution_disabled_before_send"
@@ -3011,6 +3005,12 @@ class SubAccountCoordinator:
                 if child_prof is None:
                     return "missing_child_risk_profile"
                 max_quote_age = min(max_quote_age, child_prof.max_quote_age_ns)
+                if (
+                    not 0
+                    <= now_ns - res.signal_ns
+                    <= min(parent_prof.max_signal_age_ns, child_prof.max_signal_age_ns)
+                ):
+                    return "stale_signal_before_send"
 
                 fences = self.risk_engine._matching_active_fences_tx(
                     db, account_id, res.sub_account_id
@@ -3039,6 +3039,11 @@ class SubAccountCoordinator:
                 or now_ns - initial_quote.observed_ns > max_quote_age
             ):
                 return "stale_quote_before_send"
+            ledger = self.risk_engine._load_entity_ledger_tx(db, account_id)
+            if not self.risk_engine._all_open_positions_freshly_marked_tx(
+                db, account_id, ledger, now_ns, max_quote_age
+            ):
+                return "unknown_or_stale_position_mark"
 
         return None
 

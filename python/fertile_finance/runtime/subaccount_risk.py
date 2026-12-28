@@ -1707,6 +1707,31 @@ class SubAccountRiskEngine:
                     filtered.append(f)
             return tuple(filtered)
 
+    @staticmethod
+    def _record_mark_tx(
+        db: sqlite3.Connection,
+        account_id: str,
+        symbol: str,
+        price: Decimal,
+        observed_ns: int,
+    ) -> bool:
+        """Keep the price paired with its own observation, even on late delivery."""
+        return (
+            db.execute(
+                """
+            INSERT INTO instrument_marks (
+                account_id, instrument_symbol, mark_price, observed_ns
+            ) VALUES (?, ?, ?, ?)
+            ON CONFLICT(account_id, instrument_symbol) DO UPDATE SET
+                mark_price = excluded.mark_price,
+                observed_ns = excluded.observed_ns
+            WHERE excluded.observed_ns >= instrument_marks.observed_ns
+            """,
+                (account_id, symbol, fmt(price), observed_ns),
+            ).rowcount
+            == 1
+        )
+
     def update_marks(
         self,
         account_id: str,
@@ -1729,20 +1754,12 @@ class SubAccountRiskEngine:
 
         with self._immediate_tx() as db:
             self._require_entity_row_tx(db, aid)
+            changed = False
             for sym, px in parsed.items():
-                db.execute(
-                    """
-                    INSERT INTO instrument_marks (
-                        account_id, instrument_symbol, mark_price, observed_ns
-                    ) VALUES (?, ?, ?, ?)
-                    ON CONFLICT(account_id, instrument_symbol) DO UPDATE SET
-                        mark_price = excluded.mark_price,
-                        observed_ns = excluded.observed_ns
-                    """,
-                    (aid, sym, fmt(px) or "0", obs),
-                )
+                changed |= self._record_mark_tx(db, aid, sym, px, obs)
             ledger = self._load_entity_ledger_tx(db, aid)
-            self._refresh_equity_peaks_and_day_tx(db, aid, ledger, obs)
+            if changed:
+                self._refresh_equity_peaks_and_day_tx(db, aid, ledger, obs)
             return ledger
 
     def evaluate_and_reserve(self, request: PreOrderRequest) -> PreOrderDecision:
@@ -1819,20 +1836,6 @@ class SubAccountRiskEngine:
             ).fetchone()
             parent_prof = self._get_bound_entity_profile_tx(db, aid)
             child_prof = self._get_bound_sub_profile_tx(db, aid, sid)
-
-            if extra_marks:
-                for m_sym, m_px in extra_marks.items():
-                    db.execute(
-                        """
-                        INSERT INTO instrument_marks (
-                            account_id, instrument_symbol, mark_price, observed_ns
-                        ) VALUES (?, ?, ?, ?)
-                        ON CONFLICT(account_id, instrument_symbol) DO UPDATE SET
-                            mark_price = excluded.mark_price,
-                            observed_ns = excluded.observed_ns
-                        """,
-                        (aid, m_sym, fmt(m_px) or "0", quote_ns),
-                    )
 
             ledger = self._load_entity_ledger_tx(db, aid)
             sub = ledger.sub_accounts[sid]
@@ -1968,6 +1971,11 @@ class SubAccountRiskEngine:
                 return block("stale_or_invalid_quote")
             if signal_ns > now or now - signal_ns > effective_signal_cap_ns:
                 return block("stale_or_invalid_signal")
+            if extra_marks:
+                for m_sym, m_px in extra_marks.items():
+                    self._record_mark_tx(db, aid, m_sym, m_px, quote_ns)
+                ledger = self._load_entity_ledger_tx(db, aid)
+                sub = ledger.sub_accounts[sid]
             if not self._all_open_positions_freshly_marked_tx(
                 db, aid, ledger, now, effective_quote_cap_ns
             ):
@@ -2289,17 +2297,7 @@ class SubAccountRiskEngine:
                     tid,
                 ),
             )
-            db.execute(
-                """
-                INSERT INTO instrument_marks (
-                    account_id, instrument_symbol, mark_price, observed_ns
-                ) VALUES (?, ?, ?, ?)
-                ON CONFLICT(account_id, instrument_symbol) DO UPDATE SET
-                    mark_price = excluded.mark_price,
-                    observed_ns = MAX(instrument_marks.observed_ns, excluded.observed_ns)
-                """,
-                (res.account_id, res.symbol, fmt(f_px) or "0", now),
-            )
+            self._record_mark_tx(db, res.account_id, res.symbol, f_px, now)
             sub = ledger.sub_accounts[res.sub_account_id]
             self._persist_subaccount_state_and_lots_tx(db, res.account_id, sub, now)
             reloaded = self._load_entity_ledger_tx(db, res.account_id)

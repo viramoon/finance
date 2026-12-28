@@ -187,6 +187,13 @@ async fn listen(
     let url = format!("ws://127.0.0.1:{}/v1/events", options.stream_port);
     let threshold = positive_price(&options.premium).expect("validated premium");
     let mut tape = Tape::default();
+    let mut quotes = match super::quote_stream::Stream::open(&cfg) {
+        Ok(quotes) => quotes,
+        Err(_) => {
+            eprintln!("Private option quote service unavailable");
+            None
+        }
+    };
     let mut id = 0u32;
     let mut attempts = 0;
     loop {
@@ -228,7 +235,11 @@ async fn listen(
             let _ = tx.send(Event::Theta(FeedState::Offline)).await;
             continue;
         };
-        id = id.wrapping_add(2);
+        id = id.wrapping_add(1);
+        let trade_id = id;
+        if let Some(q) = &mut quotes {
+            q.reset();
+        }
         if socket.send(request(id, true)).await.is_err() {
             emit(Source::Thetadata, Outcome::Network, Some(started), facts);
             continue;
@@ -244,7 +255,7 @@ async fn listen(
         let mut last = Instant::now();
         let mut stopping = false;
         let mut status = FeedState::Offline;
-        loop {
+        'connection: loop {
             tokio::select! {
                 biased;
                 _=stop.changed()=>{stopping=true;break}
@@ -259,6 +270,13 @@ async fn listen(
                         day=now.day;next_session=super::session::next(day,&cfg);
                     }
                     exp=zero.borrow().clone();
+                    if subscribed && let Some(q)=&mut quotes {
+                        for message in q.poll(now,&cfg,&mut id) {
+                            if !matches!(timeout(Duration::from_millis(100),socket.send(message)).await, Ok(Ok(()))) {
+                                break 'connection;
+                            }
+                        }
+                    }
                 }
                 message=socket.next()=>{
                     let Some(Ok(message))=message else{break};
@@ -266,6 +284,9 @@ async fn listen(
                     if !(message.is_text()||message.is_binary()){continue}
                     let rules=FlowRules{day,now_ms:now.ms,threshold,multipliers:&options.multipliers,zero:&exp,next_session};
                     let bytes=message.into_data();
+                    if subscribed && let Some(q)=&mut quotes
+                        && bytes.windows(12).any(|v|v==b"REQ_RESPONSE")
+                        && q.response(&bytes,Clock::at(Utc::now(),&cfg)){continue;}
                     let before=recording.as_ref().map(|r|(r.recorder.rejected,r.recorder.prints.len()));
                     let state=if subscribed {
                         let sink=recording.as_mut().map(|r|(&mut r.recorder,Utc::now().timestamp_nanos_opt().expect("current time")));
@@ -286,7 +307,10 @@ async fn listen(
                         FrameState::Disconnected if !subscribed=>continue,
                         FrameState::Disconnected=>break,
                         FrameState::Refused=>{status=FeedState::Refused;attempts=6;break}
-                        FrameState::Subscribed(n) if n==id && !subscribed=>{
+                        FrameState::Quote => {
+                            if let Some(q)=&mut quotes {q.observe(&bytes,Clock::at(Utc::now(),&cfg));}
+                        }
+                        FrameState::Subscribed(n) if n==trade_id && !subscribed=>{
                             emit(Source::Thetadata,Outcome::Success,Some(started),Facts{retry: facts.retry,..Default::default()});
                             subscribed=true;
                             attempts=0;
@@ -301,6 +325,9 @@ async fn listen(
                     if batch.alerts.len()>=1000&&!flush(&tx,day,&mut batch).await{return}
                 }
             }
+        }
+        if let Some(q) = &mut quotes {
+            q.reset();
         }
         if !stopping {
             if subscribed {
@@ -340,7 +367,8 @@ async fn listen(
         }
         let _ = tx.send(Event::Theta(status)).await;
         let _ = timeout(Duration::from_secs(2), async {
-            let _ = socket.send(request(id.wrapping_add(1), false)).await;
+            id = id.wrapping_add(1);
+            let _ = socket.send(request(id, false)).await;
             let _ = socket.close(None).await;
         })
         .await;

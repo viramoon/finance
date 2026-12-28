@@ -1677,5 +1677,105 @@ class SubAccountCoordinatorAndReconcileTests(unittest.TestCase):
                 self.assertEqual(ledger.sub_accounts["sub_a"].reserved_cash, D("0"))
 
 
+class QuoteVerificationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.now = time.time_ns()
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.coord = self.enterContext(
+            SubAccountCoordinator(default_subaccounts_db_path(root))
+        )
+        self.broker = IsolatedBrokerTestDouble(
+            account_id="paper_agg", environment="paper"
+        )
+        self.coord.register_entity_account(
+            "paper_agg", environment="paper", currency="USD", verified_capital="100000"
+        )
+        self.coord.attach_venue_adapter("paper_agg", self.broker)
+        self.coord.register_sub_account(
+            "paper_agg",
+            "sub_a",
+            allocated_capital="50000",
+            strategy_id="strat.a",
+            strategy_version="1.0.0",
+            strategy_digest=DIGEST_A,
+            now_ns=self.now,
+        )
+        self.coord.bind_entity_risk_profile("paper_agg", _parent_profile())
+        self.coord.bind_subaccount_risk_profile(
+            "paper_agg", "sub_a", _child_profile("child", "50000")
+        )
+        self.coord.set_entity_execution_mode("paper_agg", "execution_enabled")
+        self.coord.set_subaccount_execution_mode(
+            "paper_agg", "sub_a", "execution_enabled"
+        )
+
+    def cycle(self, now, symbol, *quotes):
+        return self.coord.coordinate_cycle(
+            "paper_agg",
+            [
+                SubAccountTargetIntent(
+                    sub_account_id="sub_a",
+                    symbol=symbol,
+                    target_shares=2,
+                    signal_ts_ns=now,
+                )
+            ],
+            {q.symbol: q for q in quotes},
+            now_ns=now,
+        )
+
+    def test_each_position_keeps_its_quote_clock(self) -> None:
+        first = _quote(SYM_A, "10", self.now)
+        self.broker.set_quote(first)
+        (order,) = self.cycle(self.now + 1, SYM_A, first).parent_orders
+        self.coord.handle_broker_fill(
+            "paper_agg",
+            BrokerFillFact(
+                broker_fill_id="fill-clock",
+                symbol=SYM_A,
+                side="buy",
+                filled_quantity=2,
+                fill_price="10",
+                broker_fee="0",
+                at_ms=self.now // 10**6,
+                tracking_id=order.parent_tracking_id,
+            ),
+            now_ns=self.now + 2,
+        )
+        now = self.now + 5 * 10**9
+        second = _quote(SYM_B, "20", now)
+        self.broker.set_quote(second)
+        report = self.cycle(now, SYM_B, first, second)
+        self.assertEqual(report.outcomes[0].reason, "unknown_or_stale_position_mark")
+        self.assertEqual(report.submitted_broker_order_count, 0)
+        self.assertEqual(len(self.broker.submitted_orders), 1)
+        self.assertEqual(
+            self.cycle(
+                now + 1, SYM_B, _quote(SYM_A, "10", now), second
+            ).submitted_broker_order_count,
+            1,
+        )
+
+    def test_reread_requires_both_sizes_and_present_quote(self) -> None:
+        initial = _quote(SYM_A, "10", self.now)
+        for index, reason in enumerate(
+            ("missing_quote_before_send", "quote_changed_before_send"), 1
+        ):
+            if index == 2:
+                self.broker.set_quote(
+                    QuoteSnapshot(
+                        SYM_A, initial.bid, initial.ask, initial.bid_size, 1, self.now
+                    )
+                )
+            report = self.cycle(self.now + index, SYM_A, initial)
+            self.assertEqual(report.outcomes[0].reason, reason)
+            self.assertEqual(report.submitted_broker_order_count, 0)
+            self.assertEqual(
+                self.coord.risk_engine.inspect_scope_state("paper_agg").reserved_cash,
+                D("0"),
+            )
+        self.assertEqual(self.broker.submitted_orders, ())
+
+
 if __name__ == "__main__":
     unittest.main()

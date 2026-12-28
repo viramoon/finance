@@ -1,5 +1,7 @@
 # Finance 模块地图与故障入口
 
+[本机下单前报价](adr/ADR-0300-private-pretrade-quotes.md)由 `runtime/pretrade_quotes.py`、`finance-api/src/radar/quote_stream.rs` 负责。核对本机双边报价运行 `test_pretrade_execution.py` 和 `cargo test --locked -p finance-api --lib quote_stream`。
+
 当前行情分工见 [ADR-0298](adr/ADR-0298-three-source-l1.md)。Theta 独占期权，IB 仅参考，Databento 独占股票和 ETF。生产机沿用总仓安装脚本。
 
 [四仓与部署](https://github.com/viramoon/fertile/blob/main/docs/agent-map.md) · [操作手册](../RUNBOOK.md) · [数学索引](math-index.md) · [研究样例和数据字典](study-evidence.md) · [许可](data-guard.md) · [架构](architecture.md)
