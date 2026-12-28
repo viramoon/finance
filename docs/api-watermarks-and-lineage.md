@@ -38,7 +38,7 @@
   - `research_snapshot_at`（RFC3339 UTC）：来自 `publish_watermarks.sqlite3` 或 `dev` 目标目录 `research-dataset-index.v1.json` / `research-dataset-manifest.v1.json` 的 `dev` 快照时间；
   - `next_retry_at`（RFC3339 UTC）：由 `due_ms`、`pause_until` 或 `next_ns` 推导的最近重试调度时刻（限制在 `[2000-01-01Z, now + 366d]`）；
   - `backlog_by_cause`（`slug -> count`，最多 32 项）：通过 `normalize_cause_slug` / `valid_cause_slug` 归一化为小写 ASCII 封闭 token，自动将含路径（`/`、`..`）或敏感词（`password`、`api_token`、`client_secret` 等）的异常原因折叠为 `"other"`；
-  - `sample_gap_symbols`（最多 32 项）：通过 `sanitize_gap_symbols` / `valid_gap_symbol` 去重并保留可操作的大写标的、期权根或 `VX-YYYYMMDD` 合约，显式过滤 `DU<digits>` / `U<digits>` 账户样式。
+  - `sample_gap_symbols`（最多 32 项）通过 `sanitize_gap_symbols` / `valid_gap_symbol` 去重并保留可操作的大写标的、期权根。IB 水位还保留[清单内的定月期货](../crates/finance-ib/src/market/reference.rs)，包括以数字开头的 `6E-YYYYMMDD`。所有来源均过滤账户样式。
 
 ---
 
@@ -50,7 +50,7 @@
 
 - **查询参数**（`RadarWatermarksQuery`，未知参数一律返回 `400`）：
   - `source`（可选）：`ib`（别名 `ibkr`）| `options`（别名 `theta`）| `tape`（别名 `flow`）| `events`（别名 `macro`）；
-  - `symbol`（可选）：合法标的或期权根，用于定向下钻；
+  - `symbol`（可选）用于下钻合法标的或期权根。查询定月期货时使用实际到期日，指定 `source=ib` 或省略来源。查询只读本地账本，不改变授权、订阅或采集清单；
   - `start` / `end`（可选，`YYYY-MM-DD`，跨度 `< 93` 天）：下钻日期窗口；
   - `limit`（可选，`1..=200`，默认 `50`）：返回的分区与回执下钻记录上限。
 - **响应结构**（`RadarWatermarksResponse`）：
@@ -73,7 +73,7 @@
 
 - **许可门禁**：同时校验 `ib.access`（核对 `handoff.ib_license`）与 `theta.access`（核对 `option_owner.license`）；任一许可 `display_live == false` 时返回 `403 market_read_forbidden`，源未连接时返回 `503 market_read_source_unavailable`。
 - **查询参数**（`OptionOverlayQuery`）：
-  - `symbol`（必填）：标的根代码（拒绝 `VX-*` 与非法符号）；
+  - `symbol`（必填）使用标的根代码，拒绝定月期货、`VX-*` 与非法符号；
   - `session_date`（必填，`YYYY-MM-DD`）；
   - `minute`（可选）：美东（ET）分钟起点（如 `570` 代表 `09:30–09:31 ET`），缺省取该交易日最后已闭合分钟；
   - `bar_close_ns`（可选）：柱窗口内的显式 UTC 纳秒截止点（若超出该柱闭合时刻 `computed_bar_close_ns` 立即以 `400` 拒绝，防止调用方越界偷看未来分钟）；

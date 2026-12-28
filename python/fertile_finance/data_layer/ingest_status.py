@@ -13,6 +13,8 @@ from time import time_ns
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from ..core.historical_types import future_spec
+
 MINUTE = 60_000_000_000
 NY = ZoneInfo("America/New_York")
 MINUTES = "minutes-v1.sqlite"
@@ -99,7 +101,7 @@ def valid_gap_symbol(symbol: str) -> bool:
     return (
         isinstance(symbol, str)
         and 1 <= len(symbol) <= 24
-        and bool(_GAP_SYMBOL_RE.fullmatch(symbol))
+        and (bool(_GAP_SYMBOL_RE.fullmatch(symbol)) or future_spec(symbol) is not None)
         and not symbol.endswith((".", "-"))
         and ".." not in symbol
         and not _IB_ACCOUNT_RE.fullmatch(symbol)
@@ -107,7 +109,10 @@ def valid_gap_symbol(symbol: str) -> bool:
 
 
 def sanitize_gap_symbols(
-    candidates: Iterable[str], *, limit: int = MAX_SAMPLE_GAP_SYMBOLS
+    candidates: Iterable[str],
+    *,
+    limit: int = MAX_SAMPLE_GAP_SYMBOLS,
+    allow_futures: bool = True,
 ) -> list[str]:
     """Filter, deduplicate, and bound actionable gap tickers/option roots."""
     max_items = min(max(0, int(limit)), MAX_SAMPLE_GAP_SYMBOLS)
@@ -124,6 +129,8 @@ def sanitize_gap_symbols(
         if ":" in token:
             token = token.split(":", 1)[0]
         if not valid_gap_symbol(token) or token in seen:
+            continue
+        if not allow_futures and future_spec(token) is not None:
             continue
         seen.add(token)
         out.append(token)
@@ -482,7 +489,7 @@ def _format_source_record(
     snapshot_at = format_observed_rfc3339(research_snapshot_ns, now_ns=now_ns)
     retry_at = format_retry_rfc3339(next_retry_ns, now_ns=now_ns)
     backlog = _finalize_backlog(backlog_counts)
-    symbols = sanitize_gap_symbols(gap_symbols, limit=MAX_SAMPLE_GAP_SYMBOLS)
+    symbols = sanitize_gap_symbols(gap_symbols, allow_futures=product == "ib")
 
     optional_fields: tuple[tuple[str, Any], ...] = (
         ("latest_data_at", latest_at),
