@@ -330,7 +330,8 @@ class PortfolioWindowMetrics:
     mean_turnover: Decimal
     total_fee_cost: Decimal
     rank_ic: Decimal | None
-    period_net_returns: tuple[Decimal, ...]
+    period_net_returns: tuple[Decimal | None, ...]
+    unpriced_at_ns: int | None = None
 
     def metric_for_objective(self, objective: str) -> Decimal:
         if objective == "net_sharpe":
@@ -346,18 +347,24 @@ class PortfolioWindowMetrics:
         raise FactorCombinationError(f"Unsupported objective {objective!r}")
 
     def to_dict(self, *, include_series: bool = False) -> dict[str, Any]:
+        def full_window(value: Decimal | None) -> str | None:
+            # Keep prefix diagnostics in memory, but never advertise partial
+            # P&L or a zero placeholder as a full-window objective.
+            return _wire_str(value) if self.unpriced_at_ns is None else None
+
         payload: dict[str, Any] = {
             "evaluated_periods": self.evaluated_periods,
-            "net_return": _wire_str(self.net_return),
-            "gross_return": _wire_str(self.gross_return),
-            "mean_period_net_return": _wire_str(self.mean_period_net_return),
-            "annualized_volatility": _wire_str(self.annualized_volatility),
-            "net_sharpe": _wire_str(self.net_sharpe),
-            "max_drawdown": _wire_str(self.max_drawdown),
-            "calmar_drawdown": _wire_str(self.calmar_drawdown),
+            "unpriced_at_ns": self.unpriced_at_ns,
+            "net_return": full_window(self.net_return),
+            "gross_return": full_window(self.gross_return),
+            "mean_period_net_return": full_window(self.mean_period_net_return),
+            "annualized_volatility": full_window(self.annualized_volatility),
+            "net_sharpe": full_window(self.net_sharpe),
+            "max_drawdown": full_window(self.max_drawdown),
+            "calmar_drawdown": full_window(self.calmar_drawdown),
             "mean_turnover": _wire_str(self.mean_turnover),
             "total_fee_cost": _wire_str(self.total_fee_cost),
-            "rank_ic": _wire_str(self.rank_ic),
+            "rank_ic": full_window(self.rank_ic),
         }
         if include_series:
             payload["period_net_returns"] = [
@@ -768,8 +775,12 @@ class CombinationTrialResult:
             "strategy_params": self.strategy_params.to_dict(),
             "train_metrics": self.train_metrics.to_dict(),
             "val_metrics": self.val_metrics.to_dict(),
-            "train_objective_value": _wire_str(self.train_objective_value),
-            "val_objective_value": _wire_str(self.val_objective_value),
+            "train_objective_value": _wire_str(self.train_objective_value)
+            if self.train_metrics.unpriced_at_ns is None
+            else None,
+            "val_objective_value": _wire_str(self.val_objective_value)
+            if self.val_metrics.unpriced_at_ns is None
+            else None,
             "active_factor_count": self.active_factor_count,
             "active_max_pairwise_corr": _wire_str(self.active_max_pairwise_corr),
             "constraints_satisfied": self.constraints_satisfied,
@@ -904,6 +915,7 @@ def _evaluate_exact_decimal_portfolio(
     strategy_params: CombinationStrategyParams,
     cost_model: CombinationCostModel,
     long_only_assets: bool,
+    window_end_ns: int | None = None,
 ) -> PortfolioWindowMetrics:
     """Evaluate post-cost portfolio returns, turnover, Sharpe, drawdown, and Rank-IC strictly in Decimal."""
     if not bar_indices:
@@ -928,32 +940,20 @@ def _evaluate_exact_decimal_portfolio(
 
     current_pos: dict[str, Decimal] = {aid: _ZERO for aid in panel.asset_ids}
 
+    end_ns = panel.as_of_ns if window_end_ns is None else window_end_ns
+    unpriced = None
     with localcontext(RESEARCH_CONTEXT):
         for step_offset, t_idx in enumerate(bar_indices):
-            if t_idx + 1 >= panel.num_bars:
+            if t_idx + 1 >= panel.num_bars or panel.timestamps_ns[t_idx + 1] > end_ns:
                 break
-
-            # Compute asset 1-bar simple forward returns r_{t -> t+1}:
-            asset_rets: dict[str, Decimal] = {}
+            # Select only from current information. Future label coverage
+            # must never renormalize the intended allocation.
             valid_scores: dict[str, Decimal] = {}
             for aid in panel.asset_ids:
                 c0 = panel.close_prices[aid][t_idx]
-                c1 = panel.close_prices[aid][t_idx + 1]
-                if isinstance(c0, Decimal) and isinstance(c1, Decimal) and c0 > _ZERO:
-                    asset_rets[aid] = (c1 / c0) - _ONE
-                    sc = composite_scores[aid][t_idx]
-                    if sc is not None:
-                        valid_scores[aid] = sc
-
-            if not asset_rets:
-                continue
-
-            if panel.num_assets >= 2 and len(valid_scores) >= 2:
-                xs = [valid_scores[aid] for aid in sorted(valid_scores)]
-                ys = [asset_rets[aid] for aid in sorted(valid_scores)]
-                ric = rank_correlation(xs, ys)
-                if ric is not None:
-                    bar_rics.append(ric)
+                score = composite_scores[aid][t_idx]
+                if isinstance(c0, Decimal) and c0 > _ZERO and score is not None:
+                    valid_scores[aid] = score
 
             # Rebalance on schedule (step_offset % rebalance_horizon == 0), otherwise hold drifted positions:
             if step_offset % strategy_params.rebalance_horizon == 0:
@@ -1020,9 +1020,27 @@ def _evaluate_exact_decimal_portfolio(
                 _ZERO,
             )
             fee_cost = step_turnover * fee_rate + short_exposure * borrow_per_bar
+            turnovers.append(step_turnover)
+            total_fees += fee_cost
+            asset_rets: dict[str, Decimal] = {}
+            for aid in panel.asset_ids:
+                c0, c1 = panel.close_prices[aid][t_idx : t_idx + 2]
+                if isinstance(c0, Decimal) and isinstance(c1, Decimal) and c0 > _ZERO:
+                    asset_rets[aid] = c1 / c0 - _ONE
+            paired = sorted(valid_scores.keys() & asset_rets.keys())
+            if len(paired) >= 2:
+                ric = rank_correlation(
+                    [valid_scores[a] for a in paired], [asset_rets[a] for a in paired]
+                )
+                if ric is not None:
+                    bar_rics.append(ric)
+            if any(w != _ZERO and aid not in asset_rets for aid, w in exec_pos.items()):
+                # The trade and fees are known; P&L and all subsequent
+                # drift-dependent allocations are not. End this path here.
+                unpriced = panel.timestamps_ns[t_idx]
+                break
             gross_ret = sum(
-                (exec_pos[aid] * asset_rets.get(aid, _ZERO) for aid in panel.asset_ids),
-                _ZERO,
+                (exec_pos[aid] * value for aid, value in asset_rets.items()), _ZERO
             )
             net_ret = (_ONE + gross_ret) * (
                 _ONE - min(Decimal("0.9999"), fee_cost)
@@ -1030,8 +1048,6 @@ def _evaluate_exact_decimal_portfolio(
 
             period_grosses.append(gross_ret)
             period_nets.append(net_ret)
-            turnovers.append(step_turnover)
-            total_fees += fee_cost
 
             # Drift asset weights through realized asset return to next bar open/close:
             denom = _ONE + gross_ret
@@ -1054,10 +1070,13 @@ def _evaluate_exact_decimal_portfolio(
                 net_sharpe=_ZERO,
                 max_drawdown=_ZERO,
                 calmar_drawdown=_ZERO,
-                mean_turnover=_ZERO,
-                total_fee_cost=_ZERO,
+                mean_turnover=sum(turnovers, _ZERO) / len(turnovers)
+                if turnovers
+                else _ZERO,
+                total_fee_cost=total_fees,
                 rank_ic=None,
-                period_net_returns=(),
+                period_net_returns=(None,) if unpriced is not None else (),
+                unpriced_at_ns=unpriced,
             )
 
         eq_net = _ONE
@@ -1115,7 +1134,9 @@ def _evaluate_exact_decimal_portfolio(
             mean_turnover=_quantize_wire(mean_to) or _ZERO,
             total_fee_cost=_quantize_wire(total_fees) or _ZERO,
             rank_ic=mean_ric,
-            period_net_returns=tuple(_quantize_wire(r) or _ZERO for r in period_nets),
+            period_net_returns=tuple(_quantize_wire(r) or _ZERO for r in period_nets)
+            + ((None,) if unpriced is not None else ()),
+            unpriced_at_ns=unpriced,
         )
 
 
@@ -1431,14 +1452,21 @@ def _build_multiple_testing_audit(
     spec: FactorCombinationSearchSpec,
 ) -> dict[str, Any]:
     """Run Holm step-down bootstrap adjustment, CSCV PBO across even folds, and Deflated Sharpe audit."""
-    base_rets = equal_weight_baseline.val_metrics.period_net_returns
+
+    def complete_returns(trial: CombinationTrialResult) -> tuple[Decimal, ...]:
+        # Never compact a gap out of a paired bootstrap or a CSCV fold.
+        if trial.val_metrics.unpriced_at_ns is not None:
+            return ()
+        return tuple(r for r in trial.val_metrics.period_net_returns if r is not None)
+
+    base_rets = complete_returns(equal_weight_baseline)
     n_periods = len(base_rets)
 
     # 1. Excess return moving-block bootstrap + Holm step-down familywise error adjustment:
     p_values_by_idx: dict[int, Decimal | None] = {}
     bootstrap_by_idx: dict[int, dict[str, Any]] = {}
     for tr in trials:
-        cand_rets = tr.val_metrics.period_net_returns
+        cand_rets = complete_returns(tr)
         paired_len = min(len(cand_rets), len(base_rets))
         if paired_len >= 4:
             excess_series = [cand_rets[i] - base_rets[i] for i in range(paired_len)]
@@ -1489,7 +1517,7 @@ def _build_multiple_testing_audit(
         by_trial_scores: dict[int, list[Decimal | None]] = {}
         with localcontext(RESEARCH_CONTEXT):
             for tr in trials:
-                c_rets = tr.val_metrics.period_net_returns
+                c_rets = complete_returns(tr)
                 f_scores: list[Decimal | None] = []
                 for f_i in range(even_folds):
                     seg = c_rets[f_i * fold_len : (f_i + 1) * fold_len]
@@ -1510,7 +1538,11 @@ def _build_multiple_testing_audit(
 
     # 3. Exact Decimal multiple-testing Sharpe haircut / deflation diagnostic:
     with localcontext(RESEARCH_CONTEXT):
-        sharpes = [tr.val_metrics.net_sharpe for tr in trials]
+        sharpes = [
+            tr.val_metrics.net_sharpe
+            for tr in trials
+            if tr.val_metrics.unpriced_at_ns is None
+        ]
         m_trials = len(sharpes)
         mean_sr = sum(sharpes, _ZERO) / Decimal(max(1, m_trials))
         if m_trials >= 2:
@@ -1621,6 +1653,7 @@ def run_factor_combination_search(
             panel,
             comp,
             bar_indices=train_bars,
+            window_end_ns=spec.train_window.end_ns,
             strategy_params=sp,
             cost_model=spec.cost_model,
             long_only_assets=False,
@@ -1629,6 +1662,7 @@ def run_factor_combination_search(
             panel,
             comp,
             bar_indices=val_bars,
+            window_end_ns=spec.val_window.end_ns,
             strategy_params=sp,
             cost_model=spec.cost_model,
             long_only_assets=False,
@@ -1640,6 +1674,18 @@ def run_factor_combination_search(
             constraints=spec.constraints,
             corr_submatrix=corr_submatrix,
         )
+        for name, metrics in (("train", tr_m), ("validation", va_m)):
+            if metrics.unpriced_at_ns is not None:
+                ok = False
+                violations = (
+                    *violations,
+                    ConstraintViolation(
+                        f"{name}_pricing",
+                        "complete",
+                        str(metrics.unpriced_at_ns),
+                        "A held position could not be valued within the evaluation window",
+                    ),
+                )
         active_cnt = sum(1 for w in weights if abs(w) > Decimal("1e-9"))
         return CombinationTrialResult(
             trial_id=trial_id,
@@ -1703,7 +1749,11 @@ def run_factor_combination_search(
 
     best_single = max(
         single_baselines,
-        key=lambda b: (_rank_key(b.train_objective_value), -abs(b.trial_index)),
+        key=lambda b: (
+            b.train_metrics.unpriced_at_ns is None,
+            _rank_key(b.train_objective_value),
+            -abs(b.trial_index),
+        ),
     )
 
     # Execute replayable candidate search via `domain/research_search.py` or projected coordinate descent:
@@ -1778,8 +1828,12 @@ def run_factor_combination_search(
                         sp,
                     )
                     evaluated_trials.append(tr_res)
-                    scores_so_far[slot] = _normalize_score_for_research_search(
-                        tr_res.train_objective_value, direction=direction
+                    scores_so_far[slot] = (
+                        None
+                        if tr_res.train_metrics.unpriced_at_ns is not None
+                        else _normalize_score_for_research_search(
+                            tr_res.train_objective_value, direction=direction
+                        )
                     )
     else:
         # Projected coordinate_descent starting from correlation-screened projected equal-weight:
@@ -1907,8 +1961,16 @@ def run_factor_combination_search(
     )
 
     if selected is not None:
-        vs_eq = selected.val_objective_value - eq_baseline.val_objective_value
-        vs_single = selected.val_objective_value - best_single.val_objective_value
+        vs_eq = (
+            selected.val_objective_value - eq_baseline.val_objective_value
+            if eq_baseline.val_metrics.unpriced_at_ns is None
+            else None
+        )
+        vs_single = (
+            selected.val_objective_value - best_single.val_objective_value
+            if best_single.val_metrics.unpriced_at_ns is None
+            else None
+        )
         rationale = {
             "status": "feasible_candidate_selected",
             "selected_trial_id": selected.trial_id,
@@ -1977,7 +2039,7 @@ def run_factor_combination_search(
                             "instrument_id": aid,
                             "listing_root": aid.split(".", 1)[0],
                             "exchange_ts_ns": ts_ns,
-                            "first_available_ts_ns": ts_ns,
+                            "first_available_ts_ns": panel.as_of_ns,
                             "recorded_ts_ns": panel.as_of_ns,
                             "factor_value": val.quantize(
                                 Decimal("0.0000000001"), rounding=ROUND_HALF_EVEN
@@ -1989,6 +2051,7 @@ def run_factor_combination_search(
             "emitted_factor_id": spec.emitted_factor_id,
             "emitted_factor_version": str(spec.emitted_factor_version),
             "factor_refs": [r.to_dict() for r in panel.factor_refs],
+            "first_available_ts_ns": panel.as_of_ns,
             "weights": [_wire_str(w) for w in selected.weights],
             "strategy_params": selected.strategy_params.to_dict(),
             "timestamps_ns": list(panel.timestamps_ns),

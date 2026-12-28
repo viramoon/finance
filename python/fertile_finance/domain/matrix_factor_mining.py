@@ -1,5 +1,6 @@
 """Batch Factor DAG mining and point-in-time evaluation kernel over 3D research panels."""
 
+from bisect import bisect_left
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal, ROUND_HALF_EVEN, localcontext
@@ -628,6 +629,7 @@ class MatrixFactorMiningConfig:
     license_policy: LicensePolicy | None = None
     source_tag: str = "matrix_factor_miner"
     decision_axis: str | None = None
+    evaluation_start_ns: int | None = None
 
     def __post_init__(self) -> None:
         if self.requested_backend not in REQUESTED_BACKENDS:
@@ -689,6 +691,8 @@ class MatrixFactorMiningConfig:
                 self.license_policy, LicensePolicy, MatrixFactorMiningError
             )
         check_object_id(self.source_tag, field_name="source_tag")
+        if self.evaluation_start_ns is not None:
+            unix_nanos(self.evaluation_start_ns)
         if self.decision_axis not in (None, "time_series", "cross_section"):
             raise MatrixFactorMiningError("Invalid decision qualification axis")
 
@@ -705,11 +709,13 @@ class QuantileGroupSummary:
     mean_net_return: Decimal | None
     mean_turnover: Decimal | None
     total_fee_fraction: Decimal | None
+    unpriced_periods: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "quantile_index": self.quantile_index,
             "periods": self.periods,
+            "unpriced_periods": self.unpriced_periods,
             "cumulative_gross_return": _wire_str(self.cumulative_gross_return),
             "cumulative_net_return": _wire_str(self.cumulative_net_return),
             "mean_gross_return": _wire_str(self.mean_gross_return),
@@ -770,10 +776,12 @@ class TimeSeriesEventMetrics:
     total_fee_fraction: Decimal | None
     time_series_sharpe: Decimal | None
     time_series_rank_corr: Decimal | None
+    unpriced_periods: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "active_signals": self.active_signals,
+            "unpriced_periods": self.unpriced_periods,
             "evaluated_periods": self.evaluated_periods,
             "directional_hit_rate": _wire_str(self.directional_hit_rate),
             "mean_gross_return": _wire_str(self.mean_gross_return),
@@ -1711,6 +1719,8 @@ def _evaluate_cross_sectional_portfolios(
     q_net: list[list[Decimal]] = [[] for _ in range(eff_q)]
     q_turn: list[list[Decimal]] = [[] for _ in range(eff_q)]
     q_fee: list[list[Decimal]] = [[] for _ in range(eff_q)]
+    unpriced = [0] * eff_q
+    bm_unpriced = False
     bm_gross: list[Decimal] = []
     bm_net: list[Decimal] = []
     ls_gross: list[Decimal] = []
@@ -1718,19 +1728,24 @@ def _evaluate_cross_sectional_portfolios(
 
     step = max(1, horizon)
     for t in range(start_bar, t_len - horizon, step):
-        fwd: dict[str, Decimal] = {}
+        # Freeze the investable set and quantiles before reading the label.
+        current: dict[str, Decimal] = {}
         scores_t: dict[str, Decimal] = {}
-        with localcontext(RESEARCH_CONTEXT):
-            for aid in asset_ids:
-                c0 = close_prices[aid][t]
-                c1 = close_prices[aid][t + horizon]
-                if c0 is not None and c1 is not None and c0 > _ZERO:
-                    fwd[aid] = c1 / c0 - _ONE
-                    sc = panel_values[aid][t]
-                    if sc is not None:
-                        scores_t[aid] = sc
-
+        for aid in asset_ids:
+            c0 = close_prices[aid][t]
+            if c0 is not None and c0 > _ZERO:
+                current[aid] = c0
+                sc = panel_values[aid][t]
+                if sc is not None:
+                    scores_t[aid] = sc
         groups = _quantile_groups(scores_t, eff_q)
+        bm_target = _equal_weights(tuple(current))
+        fwd: dict[str, Decimal] = {}
+        with localcontext(RESEARCH_CONTEXT):
+            for aid, start_price in current.items():
+                c1 = close_prices[aid][t + horizon]
+                if c1 is not None:
+                    fwd[aid] = c1 / start_price - _ONE
         period_q_gross: list[Decimal | None] = []
         period_q_net: list[Decimal | None] = []
         period_q_fee: list[Decimal | None] = []
@@ -1738,6 +1753,8 @@ def _evaluate_cross_sectional_portfolios(
             g, n_ret, turn, fee, drifted = _step_portfolio(
                 groups[qi], prior_q[qi], fwd, cost_bps
             )
+            if g is None or n_ret is None:
+                unpriced[qi] += 1
             prior_q[qi] = drifted
             period_q_gross.append(g)
             period_q_net.append(n_ret)
@@ -1751,8 +1768,8 @@ def _evaluate_cross_sectional_portfolios(
             if fee is not None:
                 q_fee[qi].append(fee)
 
-        bm_target = _equal_weights(tuple(fwd.keys()))
         bg, bn, _, _, bm_drifted = _step_portfolio(bm_target, prior_bm, fwd, cost_bps)
+        bm_unpriced |= bg is None or bn is None
         prior_bm = bm_drifted
         if bg is not None:
             bm_gross.append(bg)
@@ -1768,9 +1785,10 @@ def _evaluate_cross_sectional_portfolios(
             with localcontext(RESEARCH_CONTEXT):
                 sp_g = period_q_gross[-1] - period_q_gross[0]
                 ls_gross.append(sp_g)
-                fee_top = period_q_fee[-1] or _ZERO
-                fee_bot = period_q_fee[0] or _ZERO
-                ls_net.append(sp_g - fee_top - fee_bot)
+                fee_top = period_q_fee[-1]
+                fee_bot = period_q_fee[0]
+                if fee_top is not None and fee_bot is not None:
+                    ls_net.append(sp_g - fee_top - fee_bot)
 
     summaries: list[QuantileGroupSummary] = []
     with localcontext(RESEARCH_CONTEXT):
@@ -1779,16 +1797,21 @@ def _evaluate_cross_sectional_portfolios(
                 QuantileGroupSummary(
                     quantile_index=qi + 1,
                     periods=len(q_net[qi]),
-                    cumulative_gross_return=_compound_returns(q_gross[qi]),
-                    cumulative_net_return=_compound_returns(q_net[qi]),
+                    unpriced_periods=unpriced[qi],
+                    cumulative_gross_return=None
+                    if unpriced[qi]
+                    else _compound_returns(q_gross[qi]),
+                    cumulative_net_return=None
+                    if unpriced[qi]
+                    else _compound_returns(q_net[qi]),
                     mean_gross_return=mean(q_gross[qi]) if q_gross[qi] else None,
                     mean_net_return=mean(q_net[qi]) if q_net[qi] else None,
                     mean_turnover=mean(q_turn[qi]) if q_turn[qi] else None,
                     total_fee_fraction=(sum(q_fee[qi], _ZERO) if q_fee[qi] else None),
                 )
             )
-        bm_cum_g = _compound_returns(bm_gross)
-        bm_cum_n = _compound_returns(bm_net)
+        bm_cum_g = None if bm_unpriced else _compound_returns(bm_gross)
+        bm_cum_n = None if bm_unpriced else _compound_returns(bm_net)
         top_cum_n = summaries[-1].cumulative_net_return
         top_excess = (
             top_cum_n - bm_cum_n
@@ -1828,6 +1851,8 @@ def _evaluate_time_series_events(
     per_bar_net: dict[int, list[Decimal]] = {}
     hits = 0
     active_signals = 0
+    priced_signals = 0
+    unpriced = 0
 
     step = max(1, horizon)
     with localcontext(RESEARCH_CONTEXT):
@@ -1836,15 +1861,11 @@ def _evaluate_time_series_events(
             for t in range(start_bar, t_len - horizon, step):
                 sc = panel_values[aid][t]
                 c0 = close_prices[aid][t]
-                c1 = close_prices[aid][t + horizon]
-                if c0 is None or c1 is None or c0 <= _ZERO:
+                if c0 is None or c0 <= _ZERO:
                     continue
-                fwd_ret = (c1 - c0) / c0
                 if sc is None:
                     pos = _ZERO
                 else:
-                    paired_scores.append(sc)
-                    paired_fwd.append(fwd_ret)
                     pos = (
                         _ONE if sc > _ZERO else (Decimal("-1") if sc < _ZERO else _ZERO)
                     )
@@ -1856,24 +1877,34 @@ def _evaluate_time_series_events(
                     raise MatrixFactorMiningError(
                         "Modeled transaction cost exhausts time-series equity"
                     )
+                turn_list.append(turnover)
+                fee_list.append(fee)
+                active_signals += int(pos != _ZERO)
+                c1 = close_prices[aid][t + horizon]
+                if c1 is None and pos != _ZERO:
+                    unpriced += 1
+                    continue
+                fwd_ret = (c1 - c0) / c0 if c1 is not None else _ZERO
+                if sc is not None and c1 is not None:
+                    paired_scores.append(sc)
+                    paired_fwd.append(fwd_ret)
                 gross = pos * fwd_ret
                 net = gross if fee == _ZERO else (_ONE + gross) * (_ONE - fee) - _ONE
 
                 # Event directional hit follows docs/math-index.md exact net profit N > 0:
                 if pos != _ZERO:
-                    active_signals += 1
+                    assert c1 is not None
+                    priced_signals += 1
                     exact_net_pnl = pos * (c1 - c0) - c0 * cost_bps / _TEN_THOUSAND
                     if exact_net_pnl > _ZERO:
                         hits += 1
 
                 gross_list.append(gross)
                 net_list.append(net)
-                turn_list.append(turnover)
-                fee_list.append(fee)
                 per_bar_net.setdefault(t, []).append(net)
 
         hit_rate = (
-            Decimal(hits) / Decimal(active_signals) if active_signals > 0 else None
+            Decimal(hits) / Decimal(priced_signals) if priced_signals > 0 else None
         )
         ts_sharpe: Decimal | None = None
         if len(net_list) >= 2:
@@ -1892,8 +1923,9 @@ def _evaluate_time_series_events(
             directional_hit_rate=hit_rate,
             mean_gross_return=mean(gross_list) if gross_list else None,
             mean_net_return=mean(net_list) if net_list else None,
-            cumulative_gross_return=_compound_returns(gross_list),
-            cumulative_net_return=_compound_returns(net_list),
+            unpriced_periods=unpriced,
+            cumulative_gross_return=None if unpriced else _compound_returns(gross_list),
+            cumulative_net_return=None if unpriced else _compound_returns(net_list),
             mean_turnover=mean(turn_list) if turn_list else None,
             total_fee_fraction=sum(fee_list, _ZERO) if fee_list else None,
             time_series_sharpe=ts_sharpe,
@@ -1902,14 +1934,19 @@ def _evaluate_time_series_events(
         return (metrics, bar_means)
 
 
-def _derive_regime_labels(panel: MatrixPanelInput) -> tuple[str, ...]:
+def _derive_regime_labels(
+    panel: MatrixPanelInput, start_ns: int | None
+) -> tuple[str, ...]:
     """Derive deterministic 'low_vol' / 'high_vol' bar labels when explicit regimes are omitted."""
     if panel.regime_labels is not None:
         return panel.regime_labels
     t_len = panel.num_bars
     abs_rets: list[Decimal] = [_ZERO] * t_len
+    first = 1 + (
+        bisect_left(panel.timestamps_ns, start_ns) if start_ns is not None else 0
+    )
     with localcontext(RESEARCH_CONTEXT):
-        for t in range(1, t_len):
+        for t in range(first, t_len):
             vals: list[Decimal] = []
             for aid in panel.asset_ids:
                 c0 = panel.close_prices[aid][t - 1]
@@ -1917,7 +1954,7 @@ def _derive_regime_labels(panel: MatrixPanelInput) -> tuple[str, ...]:
                 if c0 is not None and c1 is not None and c0 > _ZERO:
                     vals.append(abs((c1 - c0) / c0))
             abs_rets[t] = mean(vals) if vals else _ZERO
-        sorted_abs = sorted(abs_rets[1:])
+        sorted_abs = sorted(abs_rets[first:])
         median_vol = sorted_abs[len(sorted_abs) // 2] if sorted_abs else _ZERO
     return tuple(
         "high_vol" if abs_rets[t] > median_vol else "low_vol" for t in range(t_len)
@@ -2393,6 +2430,34 @@ def _evaluate_single_candidate(
     # HARD RULE: Single-asset (N == 1) or small cross-section (N < min_cross_section)
     # MUST NEVER fabricate cross_sectional_ic!
     h = config.label_horizon_bars
+    # The panel is right-bounded by its caller. Historical features before
+    # the scoring window may warm the DAG, but cannot enter its statistics.
+    start_bar = instance.warmup_bars
+    if config.evaluation_start_ns is not None:
+        start_bar = max(
+            start_bar, bisect_left(panel.timestamps_ns, config.evaluation_start_ns)
+        )
+        post_warmup_indices = list(range(start_bar, t_len - h))
+        if not post_warmup_indices:
+            return (
+                None,
+                FactorCandidateFailure(
+                    candidate_id=spec.candidate_id,
+                    failure_code="insufficient_warmup",
+                    message="No complete label horizon within evaluation window",
+                    definition_ref=def_ref,
+                ),
+                extra_bytes,
+            )
+        post_warmup_bars = len(post_warmup_indices)
+        eligible_obs = post_warmup_bars * n_assets
+        scored_obs = sum(
+            panel_values[aid][t] is not None
+            for t in post_warmup_indices
+            for aid in panel.asset_ids
+        )
+        with localcontext(RESEARCH_CONTEXT):
+            coverage_ratio = Decimal(scored_obs) / Decimal(eligible_obs)
     cost_dec = config.cost_bps
     assert isinstance(cost_dec, Decimal)
 
@@ -2401,7 +2466,7 @@ def _evaluate_single_candidate(
             panel_values=panel_values,
             close_prices=panel.close_prices,
             asset_ids=panel.asset_ids,
-            start_bar=instance.warmup_bars,
+            start_bar=start_bar,
             t_len=t_len,
             horizon=h,
             cost_bps=cost_dec,
@@ -2443,12 +2508,22 @@ def _evaluate_single_candidate(
             extra_bytes,
         )
 
-    if n_assets < config.min_cross_section:
+    # A sparse *current* cross-section may require the time-series
+    # policy. Missing future prices and constant future returns cannot
+    # change this policy, even if no IC is estimable in the whole window.
+    if n_assets < config.min_cross_section or not any(
+        sum(
+            panel_values[a][t] is not None and panel.close_prices[a][t] is not None
+            for a in panel.asset_ids
+        )
+        >= config.min_cross_section
+        for t in range(start_bar, t_len - h)
+    ):
         ts_metrics, bar_net_map = _evaluate_time_series_events(
             panel_values=panel_values,
             close_prices=panel.close_prices,
             asset_ids=panel.asset_ids,
-            start_bar=instance.warmup_bars,
+            start_bar=start_bar,
             t_len=t_len,
             horizon=h,
             cost_bps=cost_dec,
@@ -2495,7 +2570,7 @@ def _evaluate_single_candidate(
     rank_ics: list[Decimal] = []
     rank_ic_by_bar: dict[int, Decimal] = {}
     with localcontext(RESEARCH_CONTEXT):
-        for t_idx in range(instance.warmup_bars, t_len - h):
+        for t_idx in range(start_bar, t_len - h):
             x_scores: list[Decimal] = []
             y_rets: list[Decimal] = []
             for aid in panel.asset_ids:
@@ -2514,54 +2589,6 @@ def _evaluate_single_candidate(
             if r_ic is not None:
                 rank_ics.append(r_ic)
                 rank_ic_by_bar[t_idx] = r_ic
-
-    if not rank_ics and not pearson_ics:
-        # Active paired cross-section never reached min_cross_section -> refuse cross-sectional IC!
-        ts_metrics, bar_net_map = _evaluate_time_series_events(
-            panel_values=panel_values,
-            close_prices=panel.close_prices,
-            asset_ids=panel.asset_ids,
-            start_bar=instance.warmup_bars,
-            t_len=t_len,
-            horizon=h,
-            cost_bps=cost_dec,
-        )
-        stability = _compute_stability_metrics(
-            metric_by_bar=bar_net_map,
-            metric_kind="time_series_net_return",
-            post_warmup_bars=post_warmup_indices,
-            regime_labels=regime_labels,
-            sub_window_count=config.sub_window_count,
-        )
-        return (
-            FactorCandidateEvaluation(
-                candidate_id=spec.candidate_id,
-                candidate_definition=cand_def,
-                parameter_instance=instance,
-                observation_snapshot=snapshot,
-                panel_values=MappingProxyType(panel_values),
-                evaluation_mode="small_cross_section_time_series",
-                ic_applicability="insufficient_cross_section",
-                coverage_ratio=coverage_ratio,
-                scored_observations=scored_obs,
-                eligible_observations=eligible_obs,
-                warmup_bars=instance.warmup_bars,
-                post_warmup_bars=post_warmup_bars,
-                valid_ic_sessions=0,
-                cross_sectional_ic=None,
-                cross_sectional_rank_ic=None,
-                cross_sectional_icir=None,
-                cross_sectional_rank_icir=None,
-                mean_turnover=ts_metrics.mean_turnover,
-                portfolio_metrics=None,
-                time_series_metrics=ts_metrics,
-                stability_metrics=stability,
-                spotcheck_max_abs_diff=spot_diff,
-                spotcheck_cells=spot_cells,
-            ),
-            None,
-            extra_bytes,
-        )
 
     with localcontext(RESEARCH_CONTEXT):
         cs_ic = mean(pearson_ics) if pearson_ics else None
@@ -2583,7 +2610,7 @@ def _evaluate_single_candidate(
         panel_values=panel_values,
         close_prices=panel.close_prices,
         asset_ids=panel.asset_ids,
-        start_bar=instance.warmup_bars,
+        start_bar=start_bar,
         t_len=t_len,
         horizon=h,
         quantile_count=config.quantile_count,
@@ -2702,7 +2729,7 @@ def execute_factor_mining_shard(
         display_allowed=True,
         derive_allowed=True,
     )
-    regime_labels = _derive_regime_labels(panel)
+    regime_labels = _derive_regime_labels(panel, cfg.evaluation_start_ns)
 
     was_tracing = tracemalloc.is_tracing()
     if not was_tracing:

@@ -1,8 +1,9 @@
 """Deterministic small-model training, pure-binary safetensors checkpointing, and candidate factor emission."""
 
+from bisect import bisect_left, bisect_right
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_EVEN, localcontext
 from hashlib import sha256
 import importlib
@@ -55,6 +56,7 @@ from .model_artifact import (
 from .research_factors import (
     FactorDefinition,
     FactorObservation,
+    FactorSnapshot,
     PointInTimeFactor,
     UniverseMembership,
 )
@@ -2120,6 +2122,7 @@ def _serialize_training_checkpoint(
     best_val_loss: float,
     history: Sequence[EpochMetricsRecord],
     seed: int,
+    sample_digest: str,
 ) -> bytes:
     tensors: dict[str, SafetensorTensor] = {}
     for name in sorted(net.params):
@@ -2163,6 +2166,7 @@ def _serialize_training_checkpoint(
     meta = {
         "architecture_id": net.architecture_id,
         "completed_epoch": str(completed_epoch),
+        "sample_digest": sample_digest,
         "tensor_dtype": net.tensor_dtype,
     }
     return serialize_safetensors(tensors, meta)
@@ -2252,6 +2256,112 @@ def _build_model_card_markdown(
     return "\n".join(lines) + "\n"
 
 
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def _visible_datetime(ts_ns: int) -> datetime:
+    # The PIT API uses datetime. Never round a nanosecond vintage backwards.
+    return _EPOCH + timedelta(microseconds=(ts_ns + 999) // 1000)
+
+
+class _NoMatureValidationSamples(MatrixDeepLearningError):
+    """The visible validation prefix has no complete sequence and label pair."""
+
+
+class _NeuralReplayFactor(PointInTimeFactor):
+    """Serve the final vintage or fit an independent, strictly historical vintage."""
+
+    _panel: DeepLearningPanelInput
+    _spec: DeepLearningTrainingSpec
+
+    def __init__(
+        self,
+        definition: FactorDefinition,
+        observations: Sequence[FactorObservation],
+        members: Sequence[UniverseMembership],
+        panel: DeepLearningPanelInput,
+        spec: DeepLearningTrainingSpec,
+    ) -> None:
+        super().__init__(definition, observations, members)
+        object.__setattr__(self, "_panel", panel)
+        object.__setattr__(self, "_spec", spec)
+
+    def snapshot(self, decision_ts: datetime) -> FactorSnapshot:
+        visible = super().snapshot(decision_ts)
+        panel, spec = self._panel, self._spec
+        if visible.decision_ts >= _visible_datetime(panel.as_of_ns):
+            return visible
+
+        # A historical decision cannot use the final early-stopping epoch,
+        # checkpoint or fitted parameters. Refit only on explicit replay.
+        cutoff = (visible.decision_ts - _EPOCH) // timedelta(microseconds=1) * 1000
+        n = bisect_right(panel.timestamps_ns, cutoff)
+        start = bisect_left(panel.timestamps_ns, spec.val_window.start_ns)
+        lag = spec.label_spec.entry_latency_bars + spec.label_spec.horizon_bars
+        if n <= start + lag:
+            if 0 < n <= self.definition.warmup_sessions:
+                return replace(
+                    visible,
+                    rows=tuple(
+                        replace(row, missing_reason="insufficient_warmup")
+                        for row in visible.rows
+                    ),
+                )
+            return visible
+
+        def prefix[T](series: Mapping[str, Sequence[T]]) -> dict[str, Sequence[T]]:
+            return {aid: vals[:n] for aid, vals in series.items()}
+
+        validation_end = min(spec.val_window.end_ns, panel.timestamps_ns[n - 1])
+        earlier = replace(
+            panel,
+            timestamps_ns=panel.timestamps_ns[:n],
+            as_of_ns=panel.timestamps_ns[n - 1],
+            features=tuple(
+                replace(
+                    f,
+                    values_by_asset=prefix(f.values_by_asset),
+                    first_available_ts_by_asset=(
+                        prefix(f.first_available_ts_by_asset)
+                        if f.first_available_ts_by_asset is not None
+                        else None
+                    ),
+                )
+                for f in panel.features
+            ),
+            close_prices=prefix(panel.close_prices)
+            if panel.close_prices is not None
+            else None,
+            explicit_labels_by_asset=(
+                {
+                    aid: (*vals[: n - lag], *([None] * lag))
+                    for aid, vals in panel.explicit_labels_by_asset.items()
+                }
+                if panel.explicit_labels_by_asset is not None
+                else None
+            ),
+        )
+        replay = replace(
+            spec,
+            val_window=TimeWindow(
+                start_ns=spec.val_window.start_ns,
+                end_ns=validation_end,
+                bar_count=bisect_right(panel.timestamps_ns, validation_end) - start,
+            ),
+            checkpoint_dir=None,
+            resume_from_checkpoint=None,
+            stop_after_epoch=None,
+        )
+        try:
+            historical = train_and_emit_deep_learning_factor(earlier, replay)
+        except _NoMatureValidationSamples:
+            return visible
+        assert historical.pit_factor is not None
+        # The prefix model is frozen at the last observable bar. Query its
+        # actual vintage, without replaying this or any later model again.
+        return historical.pit_factor.snapshot(visible.decision_ts)
+
+
 def train_and_emit_deep_learning_factor(
     panel: DeepLearningPanelInput,
     spec: DeepLearningTrainingSpec,
@@ -2316,7 +2426,7 @@ def train_and_emit_deep_learning_factor(
         )
         in_val = (
             spec.val_window.start_ns <= ts <= spec.val_window.end_ns
-            and mat_ts <= panel.as_of_ns
+            and mat_ts <= spec.val_window.end_ns
         )
         if not in_train and not in_val:
             continue
@@ -2344,8 +2454,8 @@ def train_and_emit_deep_learning_factor(
             "Insufficient non-leaking training samples after warmup and label purge"
         )
     if not val_samples:
-        raise MatrixDeepLearningError(
-            "Insufficient validation samples within as_of_ns cutoff"
+        raise _NoMatureValidationSamples(
+            "Insufficient validation samples within validation window"
         )
 
     t0_ns = time.perf_counter_ns()
@@ -2375,6 +2485,37 @@ def train_and_emit_deep_learning_factor(
         best_params = net.clone_params()
         history: list[EpochMetricsRecord] = []
 
+        sample_digest = ""
+        if spec.checkpoint_dir is not None or spec.resume_from_checkpoint is not None:
+            # A checkpoint includes validation-guided early stopping and
+            # optimizer state. Reusing a later vintage backdates both.
+            fingerprint = sha256(
+                encode(
+                    {
+                        "as_of_ns": panel.as_of_ns,
+                        "train": spec.train_window.to_dict(),
+                        "validation": spec.val_window.to_dict(),
+                        "labels": spec.label_spec.to_dict(),
+                        "assets": list(panel.asset_ids),
+                        "features": [ref.to_dict() for ref in panel.feature_refs],
+                        "datasets": [ref.to_dict() for ref in panel.dataset_refs],
+                        "seed": spec.seed,
+                        "sequence_length": seq_len,
+                    }
+                )
+            )
+            # Hash the actual effective samples (including the target) in
+            # network input order, without making a copy of the training set.
+            for samples in (train_samples, val_samples):
+                fingerprint.update(struct.pack(">Q", len(samples)))
+                for t, a, sequence, target in samples:
+                    fingerprint.update(
+                        struct.pack(">QQd", panel.timestamps_ns[t], a, target)
+                    )
+                    for row in sequence:
+                        fingerprint.update(struct.pack(f">{len(row)}d", *row))
+            sample_digest = fingerprint.hexdigest()
+
         if spec.resume_from_checkpoint is not None:
             ckpt_tensors, ckpt_meta, _ = load_safetensors_file(
                 spec.resume_from_checkpoint
@@ -2382,6 +2523,10 @@ def train_and_emit_deep_learning_factor(
             if ckpt_meta.get("architecture_id") != canonical_arch:
                 raise MatrixDeepLearningError(
                     "Checkpoint architecture_id does not match spec.architecture_id"
+                )
+            if ckpt_meta.get("sample_digest") != sample_digest:
+                raise MatrixDeepLearningError(
+                    "Checkpoint windows or samples differ from this training run"
                 )
             net.load_params(
                 {name: ckpt_tensors[f"model_{name}"].values for name in net.params}
@@ -2543,6 +2688,7 @@ def train_and_emit_deep_learning_factor(
                     best_val_loss=best_val_loss,
                     history=history,
                     seed=spec.seed,
+                    sample_digest=sample_digest,
                 )
                 spec.checkpoint_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
                 ep_path = spec.checkpoint_dir / f"epoch_{epoch:04d}.safetensors"
@@ -2729,7 +2875,8 @@ def train_and_emit_deep_learning_factor(
     panel_rows: list[dict[str, Any]] = []
     pit_obs: list[FactorObservation] = []
     pit_members: list[UniverseMembership] = []
-    first_dt = datetime.fromtimestamp(panel.timestamps_ns[0] / 1_000_000_000, tz=UTC)
+    first_dt = _visible_datetime(panel.timestamps_ns[0])
+    freeze_dt = _visible_datetime(panel.as_of_ns)
     for aid in panel.asset_ids:
         pit_members.append(
             UniverseMembership(
@@ -2742,12 +2889,12 @@ def train_and_emit_deep_learning_factor(
         )
         for t_idx, ts_ns in enumerate(panel.timestamps_ns):
             val = frozen_panel[aid][t_idx]
-            dt = datetime.fromtimestamp(ts_ns / 1_000_000_000, tz=UTC)
+            dt = _visible_datetime(ts_ns)
             pit_obs.append(
                 FactorObservation(
                     asset_id=aid,
                     observation_ts=dt,
-                    first_available_ts=dt,
+                    first_available_ts=freeze_dt,
                     value=val,
                     history_sessions=t_idx + 1,
                 )
@@ -2759,7 +2906,7 @@ def train_and_emit_deep_learning_factor(
                         "instrument_id": aid,
                         "listing_root": aid.split(".", 1)[0],
                         "exchange_ts_ns": ts_ns,
-                        "first_available_ts_ns": ts_ns,
+                        "first_available_ts_ns": panel.as_of_ns,
                         "recorded_ts_ns": panel.as_of_ns,
                         "factor_value": val.quantize(
                             Decimal("0.0000000001"), rounding=ROUND_HALF_EVEN
@@ -2775,7 +2922,7 @@ def train_and_emit_deep_learning_factor(
             and spec.emitted_factor_version.count(".") == 2
             else f"{spec.emitted_factor_version}.0.0"
         ),
-        definition=f"Frozen {short_alias} candidate neural factor ({weights_sha256[:19]})",
+        definition=f"Frozen {short_alias} candidate neural factor",
         parameters={
             "architecture": short_alias,
             "sequence_length": seq_len,
@@ -2784,7 +2931,7 @@ def train_and_emit_deep_learning_factor(
         unit="score",
         asset_scope=("equity",),
         data_version=panel.dataset_refs[0].version_key,
-        availability_rule="first_available_ts_ns <= bar_ts_ns",
+        availability_rule="model_freeze_ns <= decision_ts_ns",
         missing_policy="exclude",
         warmup_sessions=warmup_bars,
         license=(
@@ -2793,7 +2940,7 @@ def train_and_emit_deep_learning_factor(
             else "research-derived-v1"
         ),
     )
-    pit_factor = PointInTimeFactor(pit_def, pit_obs, pit_members)
+    pit_factor = _NeuralReplayFactor(pit_def, pit_obs, pit_members, panel, spec)
 
     # Compute exact-Decimal validation IC / Rank-IC / ICIR / turnover metrics:
     best_rec = next(r for r in history if r.epoch == best_epoch)
@@ -2802,6 +2949,7 @@ def train_and_emit_deep_learning_factor(
         frozen_panel=frozen_panel,
         labels_by_asset=labels_by_asset,
         val_window=spec.val_window,
+        maturity_bars=lat + hor,
     )
 
     eval_summary = EvaluationSummary(
@@ -2830,6 +2978,7 @@ def train_and_emit_deep_learning_factor(
         "weights_sha256": weights_sha256,
         "feature_refs": [r.to_dict() for r in panel.feature_refs],
         "timestamps_ns": list(panel.timestamps_ns),
+        "first_available_ts_ns": panel.as_of_ns,
         "values": {
             aid: [_wire_str(v) for v in frozen_panel[aid]] for aid in panel.asset_ids
         },
@@ -2983,11 +3132,14 @@ def _evaluate_validation_metrics(
     frozen_panel: Mapping[str, tuple[Decimal | None, ...]],
     labels_by_asset: Mapping[str, tuple[Decimal | None, ...]],
     val_window: TimeWindow,
+    maturity_bars: int,
 ) -> tuple[Decimal, Decimal, Decimal, Decimal | None, Decimal]:
     val_bars = [
         idx
         for idx, ts in enumerate(panel.timestamps_ns)
         if val_window.start_ns <= ts <= val_window.end_ns
+        and idx + maturity_bars < panel.num_bars
+        and panel.timestamps_ns[idx + maturity_bars] <= val_window.end_ns
     ]
     with localcontext(RESEARCH_CONTEXT):
         # Turnover estimate across validation bars using L1-normalized scores:

@@ -16,7 +16,7 @@ from ...core.study_v4 import (
 )
 from ...domain.matrix_factor_mining import MatrixPanelInput
 
-PIT_POLICY = "decision-close.v6"
+PIT_POLICY = "decision-close.v7"
 MINUTE_NS = 60 * 10**9
 SDK_PANEL_SOURCES = frozenset(
     {"matrix_factor_miner", "research_dl_trainer", "research_combo_optimizer"}

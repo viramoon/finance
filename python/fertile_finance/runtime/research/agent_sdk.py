@@ -100,6 +100,7 @@ from ...domain.matrix_factor_correlation import (
     query_correlation_submatrix,
 )
 from ...domain.matrix_factor_mining import (
+    FactorCandidateEvaluation,
     FactorMiningCandidateSpec,
     MatrixFactorMiningConfig,
     run_batch_factor_mining,
@@ -1623,7 +1624,9 @@ class ResearchAgentSDK:
             queue = self._load_queue()
             if request_id_or_digest is None:
                 completed = [
-                    rec
+                    dict(
+                        rec, pit_recompute_required=rec.get("pit_policy") != PIT_POLICY
+                    )
                     for rec in queue.values()
                     if rec.get("lifecycle_stage") == "verified_complete"
                 ]
@@ -1731,7 +1734,9 @@ class ResearchAgentSDK:
                 },
                 pagination=page_meta,
                 next_actions=[
-                    "Call reuse(request_id, next_task_type=...) to build a follow-up study referencing emitted ObjectRefs."
+                    "Legacy evidence is audit-only. Recompute with a new study version before reuse."
+                    if rec.get("pit_policy") != PIT_POLICY
+                    else "Call reuse(request_id, next_task_type=...) to build a follow-up study referencing emitted ObjectRefs."
                 ],
             )
 
@@ -2581,9 +2586,22 @@ class ResearchAgentSDK:
         return report.dev_manifest.envelope
 
     def _pull_dev_bars_panel(
-        self, req: StudyRequestV4, dataset_ref: ObjectRef
+        self,
+        req: StudyRequestV4,
+        dataset_ref: ObjectRef,
+        *,
+        through_ns: int | None = None,
     ) -> DecisionPanel:
         cutoff_ns = parse_utc_nanos_str(req.as_of_ns, field_name="as_of_ns")
+        # Keep the request's license and publication clock. Limit the input
+        # grid separately, including its timestamps and listing universe.
+        end_ns = (
+            min(cutoff_ns, int(req.windows.validation.end_ns))
+            if req.task_type != "factor_correlation"
+            else cutoff_ns
+        )
+        if through_ns is not None:
+            end_ns = min(end_ns, through_ns)
         venue = (
             "hosted_colab"
             if req.execution_venue == "hosted_colab"
@@ -2598,18 +2616,18 @@ class ResearchAgentSDK:
             dataset_ref,
             execution_venue=venue,
             at_ns=cutoff_ns,
-            end_ns=cutoff_ns,
+            end_ns=end_ns,
         )
         if not pulled.rows:
             raise MissingStudyInputError(
-                f"Dataset {dataset_ref.canonical_uri} contains zero PIT rows <= as_of_ns"
+                f"Dataset {dataset_ref.canonical_uri} contains zero PIT rows through the evaluation window"
             )
 
         clock = decision_clock(req)
         grid = decision_grid(
             pulled.rows,
             clock=clock,
-            freeze_ns=cutoff_ns,
+            freeze_ns=end_ns,
             frequency=pulled.frequency,
             delay_ns=decision_delay(req),
         )
@@ -2692,7 +2710,7 @@ class ResearchAgentSDK:
             factor_ref,
             execution_venue=venue,
             at_ns=cutoff_ns,
-            end_ns=cutoff_ns,
+            end_ns=timestamps_ns[-1],
         )
         ts_idx = {ts: i for i, ts in enumerate(timestamps_ns)}
         t_len = len(timestamps_ns)
@@ -2709,7 +2727,7 @@ class ResearchAgentSDK:
         grid = decision_grid(
             pulled.rows,
             clock="public" if PIT_POLICY in env.topics else clock,
-            freeze_ns=cutoff_ns,
+            freeze_ns=timestamps_ns[-1],
         )
         for (aid, ts), row in grid.cells.items():
             if (
@@ -2825,6 +2843,7 @@ class ResearchAgentSDK:
                 label_horizon_bars=max(1, req.windows.label_horizon_bars),
                 min_cross_section=2,
                 decision_axis=axis,
+                evaluation_start_ns=int(req.windows.validation.start_ns),
                 quantile_count=min(3, max(2, len(assets))),
                 cost_bps=cost_total,
                 spotcheck_seed=req.matrix_mode.verification_policy.deterministic_seed,
@@ -2843,11 +2862,51 @@ class ResearchAgentSDK:
             (ephemeral_dir / "mining_shards.tmp").write_bytes(
                 b"ephemeral-shard-scratch"
             )
+            # No capital, turnover, or labels carry across the purge interval.
+            # A prefix can still initialize causal DAG lookbacks.
+            train_panel = self._pull_dev_bars_panel(
+                req, ds_ref, through_ns=int(req.windows.train.end_ns)
+            )
+            train_report = run_batch_factor_mining(
+                train_panel,
+                cand_specs,
+                replace(
+                    mining_cfg,
+                    evaluation_start_ns=int(req.windows.train.start_ns),
+                    quantile_count=min(3, max(2, len(train_panel.asset_ids))),
+                ),
+            )
+            training = {ev.candidate_id: ev for ev in train_report.evaluations}
             report = run_batch_factor_mining(panel, cand_specs, mining_cfg)
             if not report.evaluations:
                 raise StudyV4Error(
                     f"All factor_mining candidates failed: {[f.to_dict() for f in report.failures]}"
                 )
+
+            def window_metrics(
+                ev: FactorCandidateEvaluation | None,
+            ) -> dict[str, Any] | None:
+                if ev is None:
+                    return None
+                data = ev.to_dict()
+                return {
+                    k: data[k]
+                    for k in (
+                        "evaluation_mode",
+                        "scored_observations",
+                        "eligible_observations",
+                        "coverage_ratio",
+                        "valid_ic_sessions",
+                        "cross_sectional_ic",
+                        "cross_sectional_rank_ic",
+                        "cross_sectional_icir",
+                        "cross_sectional_rank_icir",
+                        "mean_turnover",
+                        "portfolio_metrics",
+                        "time_series_metrics",
+                        "stability_metrics",
+                    )
+                }
 
             emitted_panels: list[Envelope] = []
             trials_out: list[dict[str, Any]] = []
@@ -2887,6 +2946,8 @@ class ResearchAgentSDK:
                         "candidate_id": ev.candidate_id,
                         "emitted_factor_ref": pub_env.ref.to_dict(),
                         "factor_axis": axis,
+                        "training": window_metrics(training.get(ev.candidate_id)),
+                        "validation": window_metrics(ev),
                         "evaluation_mode": ev.evaluation_mode,
                         "cross_sectional_rank_ic": format_exact_decimal(
                             ev.cross_sectional_rank_ic
@@ -2925,13 +2986,22 @@ class ResearchAgentSDK:
                 "0"
                 if req.matrix_mode.verification_policy.mode == "exact_decimal"
                 else (
-                    format_exact_decimal(report.aggregate_receipt.max_abs_diff) or "0"
+                    format_exact_decimal(
+                        max(
+                            train_report.aggregate_receipt.max_abs_diff,
+                            report.aggregate_receipt.max_abs_diff,
+                        )
+                    )
+                    or "0"
                 )
             )
             return (
                 [*emitted_defs, *emitted_panels],
                 trials_out,
-                {"failures": [f.to_dict() for f in report.failures]},
+                {
+                    "failures": [f.to_dict() for f in report.failures],
+                    "training_failures": [f.to_dict() for f in train_report.failures],
+                },
                 md,
                 {
                     "max_abs_error": max_err,
@@ -3214,7 +3284,6 @@ class ResearchAgentSDK:
                     dict(
                         row,
                         listing_root=row["instrument_id"],
-                        first_available_ts_ns=cutoff_ns,
                     )
                     for row in dl_res.factor_panel_rows
                 ],
@@ -3452,7 +3521,6 @@ class ResearchAgentSDK:
                 dict(
                     row,
                     listing_root=row["instrument_id"],
-                    first_available_ts_ns=cutoff_ns,
                 )
                 for row in manifest.emitted_panel_rows
             ],
@@ -3465,8 +3533,8 @@ class ResearchAgentSDK:
             f"# Constrained Multi-Factor Combination Report: `{req.research_id}`\n\n"
             f"- **Selected Trial**: `{sel.trial_id}` (`{manifest.objective}={format_exact_decimal(sel.val_objective_value)}`)\n"
             f"- **Weights**: `{json.dumps(sel.weights_by_factor_id(), sort_keys=True)}`\n"
-            f"- **Baselines**: equal_weight=`{format_exact_decimal(manifest.equal_weight_baseline.val_objective_value)}`, "
-            f"best_single=`{format_exact_decimal(manifest.best_single_factor_baseline.val_objective_value)}`\n"
+            f"- **Baselines**: equal_weight=`{manifest.equal_weight_baseline.to_dict()['val_objective_value']}`, "
+            f"best_single=`{manifest.best_single_factor_baseline.to_dict()['val_objective_value']}`\n"
             f"- **Optimality Scope**: {manifest.optimality_scope['statement']}\n"
             f"- **Emitted Candidate Panel**: `{pub_combo_env.ref.canonical_uri}` (`trading_enabled=false`)\n"
         )

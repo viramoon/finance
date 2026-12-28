@@ -333,4 +333,26 @@ git diff --check
 
 原始 `sample` 保留复权依据与公司行动版本供审计。模板与执行只让 `raw_unadjusted`，或有明确修订版本的 `point_in_time_split`、`point_in_time_total_return` 进入计算。IBKR 历史 TRADES 等供应商按后续拆股调整的 `split_adjusted` 不能直接生成当年决策。同格混入这种可见修订时整格停用，不回捞好价。没有可算价格时明确报错。后到的修订不追改早期决定。数据提供方须按决策时点另行重建并核实公司行动，不能改标签冒充已审定版本。
 
-未带 `decision-close.v6` 的旧版 SDK 面板（含 v5）停止采样及复用。对旧队列用 `results` 查看 `pit_recompute_required`，先用 `lineage(direction="reverse")` 盘点下游，再从原始不可变引用用新研究 ID、请求 ID 和版本逐层重跑。保留旧回执和原始证据。复验运行 `PYTHONPATH=python python -B -m unittest discover -s tests -p test_sdk_decision_clock.py`。
+未带 `decision-close.v7` 的旧版 SDK 面板（含 v6）停止采样及复用。对旧队列用 `results` 查看 `pit_recompute_required`，先用 `lineage(direction="reverse")` 盘点下游，再从原始不可变引用用新研究 ID、请求 ID 和版本逐层重跑。保留旧回执和原始证据。复验运行 `PYTHONPATH=python python -B -m unittest discover -s tests -p test_sdk_decision_clock.py`。
+
+### 训练、验证与历史回放（#324）
+
+`as_of_ns` 是授权检查和最终产物冻结的上界。训练和验证有各自的首尾决策时刻，均包含端点。SDK 分开计算两段，每段从空仓开始。窗口开始前的可见历史仅用于因果算子的预热和资格判断。隔离段的记录不单独计分。挖掘和神经训练都要求决策及其标签成熟时刻落在同一段内。神经标签的成熟时刻按进场延迟加预测步长计算。组合按相邻两根柱计收益，最后一根柱仅可作结算端点。验证段用于选优或早停，不能充当独立留出集。
+
+例如在 24 根柱上，以序号 0 至 12 训练、15 至 19 验证、23 冻结。五步价格变化的首个评分在序号 5。一步标签的训练决策最多有 7 个，验证决策最多有 4 个。序号 19 的决策不能用序号 20 的价格评价。可在 `results(request_id)["data"]["trials"]` 中核对挖掘候选的 `training` 和 `validation`。顶层原有 IC、覆盖率和换手字段对应验证段。训练段未通过时 `training` 为 `null`，可查 `summary.training_failures`。新产出的可见 DAG 历史保留至验证末端。
+
+**缺价处理**
+
+- 当期价格与分数先确定成员、分位、目标仓位、换手及费用。下一期缺价不会提前换入其他标的。IC 仅统计能配对的观测，`valid_ic_sessions` 是可计算的时点数。
+- 分位组和时序事件以 `unpriced_periods` 标记无法核算的净收益期数，包括漂移未知导致的费用缺口。累计回报置空，均值只针对可计量的样本。时序命中率仅用有结算价的活跃信号。
+- 组合遇到持仓无法估值时保留已发生费用和换手，在首个缺口处终止。该期决策时刻记为 `unpriced_at_ns`，期收益序列有 `null`。内存中的数值诊断仅对已计量的前缀有效，`evaluated_periods` 给出长度。对外整窗回报、风险和目标值置空，候选因 `train_pricing` 或 `validation_pricing` 失去选优资格，缺价片段不用于配对检验。
+
+**冻结与重算**
+
+神经与组合选优的最终候选行保留原始 `exchange_ts_ns`，`first_available_ts_ns` 统一为本次 `as_of_ns`。原始预测矩阵仅供离线诊断。查询神经因子的 `pit_factor.snapshot(t)` 时，若 t 早于最终冻结且已有成熟验证样本，会在内存中按 t 之前及当时可见的输入独立训练，冻结到最后一个可见决策时刻。无成熟样本时不提供预测。每次提前查询都需要一次拟合，既不读取最终断点也不产生新文件。续训断点绑定窗口、冻结时刻、输入引用与实际样本摘要，缺少摘要或摘要不匹配时拒绝续训。
+
+`decision-close.v7` 仅改变 SDK 衍生产物与历史回执的复用资格。旧版原始行情仍按原授权读取，无需改写。旧队列保留审计证据。可用以下命令在离线合成数据上核对端点、缺价、旧缓存、历史快照和断点。
+
+```bash
+PYTHONPATH=python python3 -B -S -m unittest discover -s tests -p test_sdk_evaluation_windows.py
+```
