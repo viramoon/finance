@@ -50,6 +50,8 @@ print(r.cost_table("原始"))
 - 有策略时 `validation_start` 是首次结算日，否则为首个独立预测信号日。新轮次分别给 `first_signal`、适用时的 `first_settlement` 和 `first_target`。末尾未到期标签保留为空。分段日均差为当前减对照，使用 Bartlett HAC 近似 95% 区间，不含多重试验校正。已反复查看的开发样本只能作探索。
 - `r.series` 是本机派生路径。Web 曲线最多显示 120 个点，统计按完整路径计算。中间函数可能直接返回原始价格，`r.intermediate` 只留内存。重开后用 `ws.study(idea.id).result(1).recompute(idea)` 验证声明、输入和日期后重新计算。按轮次比较可用 `r.compare(label, previous_label, other=previous, segments=2)`。按名称匹配并检查输入版本、信号日、结算日，禁止静默缩短日期。
 
+自动跨轮对照见 `r.metrics["paired"]`。先核对主输入、可见时钟、信号和结算日，再配对三个固定对照。每个命名方案按名称和有序输入因子分别匹配，允许调整设置或变更方案排列。新增、移除或输入顺序不同的方案列在 `skipped` 和 Web 表格说明中。可用 `current_index` 和 `prior_index` 定位两轮的原试验。可配对只表示日历与对应关系已核对，仍须检查参数、因子版本和本轮改动。
+
 ### 同日费率对照与极端交易日
 
 `Evaluation.focus` 指定主方案名称。省略时选第一个自定义方案，没有自定义方案时选高值入场。一次 `ws.test(idea)` 复用成本敏感性试算，按每档单边基点对所有方案执行完整模拟，含止损、仓位、费用和资金路径。各方案原先单独设置的费用只在这组对照里统一。选定对照前写明证伪条件。
