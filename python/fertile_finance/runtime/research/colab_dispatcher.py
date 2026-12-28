@@ -75,6 +75,7 @@ from ...data_layer.research_drive_snapshot import (
     ensure_sanitized_publisher_config,
 )
 from .execution_trace import SessionTrace
+from . import neural_shard as neural
 from .storage import Local
 from .shard_compute import ColumnProgram, Computation, SCALE, bind, remote
 from .colab_bootstrap import (
@@ -642,7 +643,7 @@ class ShardExecutionReceipt:
     bootstrap_receipt: dict[str, Any] | None
     pull_context_audit: dict[str, Any] | None
     completed_at: int
-    computation: Computation | None = None
+    computation: Computation | neural.Training | None = None
     purpose: str = "legacy"
 
     def __post_init__(self) -> None:
@@ -662,7 +663,7 @@ class ShardExecutionReceipt:
                 check_decimal_str(self.rank_ic, field_name="rank_ic", signed=True)
             check_decimal_str(self.net_return, field_name="net_return", signed=True)
             check_decimal_str(self.turnover, field_name="turnover", signed=False)
-        elif self.purpose not in ("validation", "column_sum") or any(
+        elif self.purpose not in ("validation", "column_sum", neural.PURPOSE) or any(
             x is not None
             for x in (
                 self.primary_metric_value,
@@ -674,7 +675,11 @@ class ShardExecutionReceipt:
             raise ColabDispatcherError(
                 "computation and validation receipts cannot carry strategy scores"
             )
-        if (self.purpose == "column_sum") != (self.computation is not None):
+        if (self.purpose == "column_sum") != isinstance(
+            self.computation, Computation
+        ) or (self.purpose == neural.PURPOSE) != isinstance(
+            self.computation, neural.Training
+        ):
             raise ColabDispatcherError("missing or unexpected computation")
         if self.computation and (
             self.computation.attempt
@@ -683,7 +688,13 @@ class ShardExecutionReceipt:
             or self.output_digest != "sha256:" + self.computation.output_sha256
             or (self.computation.engine == "remote_gpu")
             != (self.vram_receipt["allocated_tier"] != "CPU")
-            or self.computation.engine == "local_cpu"
+            or (
+                self.computation.engine == "local_cpu"
+                and (
+                    self.purpose != neural.PURPOSE
+                    or self.vram_receipt.get("simulated") is not True
+                )
+            )
         ):
             raise ColabDispatcherError("wrong computation binding")
         check_decimal_str(self.max_abs_error, field_name="max_abs_error", signed=False)
@@ -777,7 +788,9 @@ class ShardExecutionReceipt:
             ),
             completed_at=int(m["completed_at"]),
             purpose=m.get("purpose", "legacy"),
-            computation=Computation(**m["computation"])
+            computation=(
+                neural.Training if m.get("purpose") == neural.PURPOSE else Computation
+            )(**m["computation"])
             if m.get("computation") is not None
             else None,
         )
@@ -840,6 +853,8 @@ class ShardLeaseArbitrator:
                 != (
                     "validation"
                     if self.scope.endswith("validation/v1/")
+                    else neural.PURPOSE
+                    if isinstance(rec.computation, neural.Training)
                     else "column_sum"
                 )
                 or rel != self.scope + rec.storage_relpath()
@@ -1070,20 +1085,37 @@ class DispatchReport:
     engines: tuple[str, ...]
     outputs: tuple[str, ...]
     scale: int = SCALE
+    training: dict | None = None
 
     def validate_against(self, request: StudyRequestV4) -> None:
         if self.plan_digest != request.key or not self.completed_shards:
             raise ColabDispatcherError("wrong report plan")
         if Decimal(self.compute_units_charged) > request.budget.max_cu_decimal:
             raise ColabDispatcherError("compute estimate exceeded budget")
-        if self.purpose == "column_sum":
+        if self.purpose == neural.PURPOSE:
+            if (
+                not self.program
+                or not self.training
+                or self.observations < 8
+                or self.total_units is not None
+                or self.rejected
+                or self.completed_shards != request.matrix_mode.max_parallel_shards
+            ):
+                raise ColabDispatcherError("incomplete neural training")
+            check_digest(self.training["model_sha256"])
+        elif self.training is not None:
+            raise ColabDispatcherError("unexpected neural training")
+        elif self.purpose == "column_sum":
             if not self.program or self.observations < 1 or self.total_units is None:
                 raise ColabDispatcherError("missing computation")
         elif self.observations or self.total_units is not None:
             raise ColabDispatcherError("unexpected validation observations")
 
     def to_dict(self):
-        return {"schema": "dispatch-report.v1", **asdict(self)}
+        body = asdict(self)
+        if self.training is None:
+            del body["training"]
+        return {"schema": "dispatch-report.v1", **body}
 
 
 def deduplicate_and_merge_shard_receipts(
@@ -1179,11 +1211,13 @@ def deduplicate_and_merge_shard_receipts(
     values = [r.computation for r in ordered_winners if r.computation is not None]
     if len({r.program for r in values}) > 1:
         raise ShardDivergenceConflictError("mixed programs")
+    training = [v for v in values if isinstance(v, neural.Training)]
+    columns = [v for v in values if isinstance(v, Computation)]
     usage = [r.vram_receipt for r in ordered_winners]
     tiers = [str(r["allocated_tier"]) for r in usage]
     report = DispatchReport(
         request.key,
-        "column_sum" if values else "validation",
+        neural.PURPOSE if training else "column_sum" if columns else "validation",
         len(ordered_winners),
         next((t for t in tiers if t in GPU_TIERS), "CPU"),
         next(
@@ -1200,11 +1234,12 @@ def deduplicate_and_merge_shard_receipts(
         ),
         max(int(r["wall_seconds"]) for r in usage),
         values[0].program if values else None,
-        sum(r.observations for r in values),
-        sum(r.rejected for r in values),
-        sum(r.total_units for r in values) if values else None,
+        training[0].observations if training else sum(r.observations for r in columns),
+        sum(r.rejected for r in columns),
+        sum(r.total_units for r in columns) if columns else None,
         tuple(r.engine for r in values),
         tuple(r.output_digest for r in ordered_winners),
+        training=neural.selection(request, training) if training else None,
     )
     report.validate_against(request)
     return canonical_winners, dedup_count, report
@@ -1295,7 +1330,7 @@ class ParallelColabDispatcher:
         pip_installer: PipInstallerFn | None = None,
         custom_smoke_runner: SmokeRunnerFn | None = None,
         shard_step_kernel: ShardStepKernelFn | None = None,
-        program: ColumnProgram | None = None,
+        program: ColumnProgram | neural.NeuralProgram | None = None,
         validation_only: bool = False,
         dispatcher_config: Mapping[str, Any] | None = None,
         injected_env: Mapping[str, str] | None = None,
@@ -1540,6 +1575,9 @@ class ParallelColabDispatcher:
             ).fetchone()
             return bool(row and row[0] == 1)
 
+    def _pull_input(self, context, ref, **kwargs):
+        return context.pull_dev_partitions(self.dev_data_transport, ref, **kwargs)
+
     def _check_computation(
         self, receipt: ShardExecutionReceipt, *, record: bool = False
     ) -> None:
@@ -1562,9 +1600,13 @@ class ParallelColabDispatcher:
             or session.stopped_at is None
         ):
             raise ColabDispatcherError("missing matching released computation session")
+        if isinstance(calc, neural.Training):
+            neural.check_models(self, calc)
         proof = encode(
             dict(
-                schema="verified-column.v1",
+                schema="verified-neural.v1"
+                if isinstance(calc, neural.Training)
+                else "verified-column.v1",
                 account=self.account_digest,
                 attempt=calc.attempt,
                 receipt=receipt.receipt_digest,
@@ -1678,7 +1720,13 @@ class ParallelColabDispatcher:
 
             trace = SessionTrace(
                 current="node_start",
-                purpose="validation" if self.validation_only else "column_sum",
+                purpose=(
+                    "validation"
+                    if self.validation_only
+                    else neural.PURPOSE
+                    if isinstance(self.program, neural.NeuralProgram)
+                    else "column_sum"
+                ),
                 simulated=self.simulation,
             )
             terminal_state = "stopped"
@@ -1722,18 +1770,34 @@ class ParallelColabDispatcher:
                     now_ts=now_ts,
                 )
 
+                probe = self._probe_for_session(session_name, tier_plan.allocated_tier)
+                packages = self.required_packages
+                if (
+                    isinstance(self.program, neural.NeuralProgram)
+                    and not self.simulation
+                ):
+                    if tier_plan.allocated_tier != "CPU":
+                        packages = (*packages, "torch")
+                    probe = neural.probe_session(
+                        self.program,
+                        self.colab_cli,
+                        session_name,
+                        session_scratch,
+                        tier_plan.allocated_tier,
+                        min(request.budget.max_wall_seconds, 120),
+                        packages,
+                        self.wheel_manifest,
+                    )
                 bootstrap_rec: ColabBootstrapReceipt = run_two_stage_bootstrap(
                     expected_tier=tier_plan.allocated_tier,
-                    required_packages=self.required_packages,
+                    required_packages=packages,
                     wheel_manifest=self.wheel_manifest,
                     wheel_cache_transport=self.wheel_cache_transport,
                     wheel_root_folder_id=self.wheel_root_folder_id,
                     required_vram_mb=tier_plan.estimated_vram_mb
                     if tier_plan.allocated_tier != "CPU"
                     else 0,
-                    simulated_probe=self._probe_for_session(
-                        session_name, tier_plan.allocated_tier
-                    ),
+                    simulated_probe=probe,
                     pip_installer=self.pip_installer,
                     custom_smoke_runner=self.custom_smoke_runner,
                     staging_parent_dir=session_scratch,
@@ -1763,9 +1827,15 @@ class ParallelColabDispatcher:
                 pulled_part_ids: list[str] = []
                 bytes_pulled = 0
                 for ref in shard.required_refs:
-                    pull_res = pull_ctx.pull_dev_partitions(
-                        self.dev_data_transport,
+                    pull_res = self._pull_input(
+                        pull_ctx,
                         ref,
+                        columns=neural.COLUMNS
+                        if isinstance(self.program, neural.NeuralProgram)
+                        else None,
+                        symbols=(self.program.instrument,)
+                        if isinstance(self.program, neural.NeuralProgram)
+                        else None,
                         at_ns=cutoff_ns,
                         start_ns=train_start_ns if ref.kind in DATASET_KINDS else None,
                         end_ns=val_end_ns if ref.kind in DATASET_KINDS else None,
@@ -1800,28 +1870,45 @@ class ParallelColabDispatcher:
                 if self.program is not None:
                     if prior_ckpt is not None:
                         raise ColabDispatcherError("unexpected validation checkpoint")
-                    work = bind(
-                        self.program,
-                        pulled_by_slot[self.program.ref.identity_slot],
-                        experiment=shard.experiment_id,
-                        index=shard.shard_index,
-                        shards=shard.total_shards,
-                    )
-                    trace.program = self.program.key
-                    trace.inputs = work.key
-                    if self._is_policy_revoked_threadsafe():
-                        raise ColabDispatcherError("policy revoked before compute")
-                    calculation = remote(
-                        work,
+                    pulled = pulled_by_slot[self.program.ref.identity_slot]
+                    args: dict[str, Any] = dict(
                         cli=self.colab_cli,
                         session=session_name,
                         scratch=session_scratch,
                         timeout=request.budget.max_wall_seconds,
                         gpu=tier_plan.allocated_tier != "CPU",
                     )
+                    trace.program = self.program.key
+                    models = []
+                    if self._is_policy_revoked_threadsafe():
+                        raise ColabDispatcherError("policy revoked before compute")
+                    if isinstance(self.program, neural.NeuralProgram):
+                        neural_work = neural.bind(self.program, pulled, shard)
+                        trace.inputs = neural_work.key
+                        calculation, models = neural.execute(neural_work, **args)
+                    else:
+                        work = bind(
+                            self.program,
+                            pulled,
+                            experiment=shard.experiment_id,
+                            index=shard.shard_index,
+                            shards=shard.total_shards,
+                        )
+                        trace.inputs = work.key
+                        calculation = remote(work, **args)
                     trace.engine = calculation.engine
                     if self._is_policy_revoked_threadsafe():
                         raise ColabDispatcherError("policy revoked after compute")
+                    for model in models:
+                        check = getattr(self.colab_cli, "confirm_neural_output", None)
+                        if check is not None:
+                            check()
+                        body = encode(model)
+                        _put_and_verify_readback(
+                            self.research_out,
+                            neural.model_path(self.scope, digest(body)),
+                            body,
+                        )
                 else:
                     # Execute remote verification script via Colab CLI (`exec`) with zero secrets/Holdout.
                     worker_script = session_scratch / f"run_{shard.shard_id}.py"
@@ -2132,6 +2219,19 @@ class ParallelColabDispatcher:
                 shard_receipts={},
                 result_manifest=None,
             )
+        if isinstance(self.program, neural.NeuralProgram):
+            if len(shards) != request.matrix_mode.max_parallel_shards or (
+                request.execution_venue == "local_worker" and not self.simulation
+            ):
+                raise ColabDispatcherError("unsupported neural route or shard limit")
+            from ...data_layer.research_drive_snapshot import _resolve_pinned_manifest
+
+            manifest = _resolve_pinned_manifest(
+                self.dev_data_transport, self.program.ref
+            )
+            self.program.verify_manifest(manifest)
+            if manifest.envelope != envelopes[self.program.ref.identity_slot]:
+                raise ColabDispatcherError("inconsistent neural input provenance")
         # 3. PolicyGrantLedger Auto-Grant (or manual study-grant.v2 fallback).
         approved, derivation_id, missing_items = self._authorize_plan(
             request, envelopes, now_ts=now
@@ -2243,7 +2343,7 @@ class ParallelColabDispatcher:
                 self.research_out,
                 f"{self.scope}reports/{request.key}.json",
                 encode({**final_manifest.to_dict(), "simulated": self.simulation}),
-                immutable=False,
+                immutable=final_manifest.purpose == neural.PURPOSE,
             )
             if derivation_id is not None and self.policy_ledger is not None:
                 try:

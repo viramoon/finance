@@ -2,11 +2,8 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 from decimal import Decimal
-import fcntl
 from hashlib import sha256
-import json
 import os
 from pathlib import Path
 import re
@@ -15,89 +12,25 @@ import time
 from secrets import token_hex
 
 from ..domain.strategy_lab import evaluate, next_signal, validate_config, validate_rows
-from .strategy_library import _private, _read, _write, LibraryError
+from .unified import bindings
+from .unified.ledger import read_studies
+from .strategy_library import _read, LibraryError
+from .lab_files import (
+    Refused,
+    check,
+    encode,
+    digest,
+    decode,
+    locked,
+    load,
+    optional,
+    store,
+)
 
 ENGINE = "strategy-lab.v1.0"
 MAX_PANEL = 64 * 1024**2
 HASH = re.compile("[0-9a-f]{64}")
 REGIME = "regime-sma200-vol-state"
-
-
-class Refused(Exception):
-    """Only fixed codes may be returned through the web process."""
-
-
-def check(ok, reason="invalid_request"):
-    if not ok:
-        raise Refused(reason)
-
-
-def encode(value):
-    return (
-        json.dumps(
-            value,
-            ensure_ascii=False,
-            allow_nan=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        + "\n"
-    ).encode()
-
-
-def digest(value):
-    return sha256(encode(value)).hexdigest()
-
-
-def decode(raw):
-    def pairs(items):
-        obj = dict(items)
-        check(len(obj) == len(items))
-        return obj
-
-    def bad_number(_):
-        raise Refused("invalid_request")
-
-    return json.loads(
-        raw, object_pairs_hook=pairs, parse_float=bad_number, parse_constant=bad_number
-    )
-
-
-@contextmanager
-def locked(root):
-    _private(root, directory=True)
-    fd = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(fd)
-
-
-def load(path, limit=4 * 1024**2):
-    return decode(_read(path, limit))
-
-
-def optional(path):
-    try:
-        return load(path)
-    except FileNotFoundError:
-        return None
-
-
-def store(root, name, value, *, replace=False):
-    path = root / name
-    check(path.resolve() == path and root in path.parents, "unavailable")
-    folder = root
-    for part in path.relative_to(root).parts[:-1]:
-        folder = folder / part
-        folder.mkdir(exist_ok=True, mode=0o700)
-        _private(folder, directory=True)
-    raw = encode(value)
-    if not replace and path.exists():
-        check(_read(path, len(raw)) == raw, "conflict")
-    else:
-        _write(path, raw, replace=replace)
 
 
 def check_config(strategy, config):
@@ -165,10 +98,18 @@ class Lab:
         self.panel = {}
         self.enabled = False
         self.scope = None
+        self.adjustments = {}
+        self.models = []
+        self.venue = "local_worker"
         if self.binding and self.binding["catalog"] == digest(self.book):
             key = self.binding["panel"]
             check(HASH.fullmatch(key), "unavailable")
-            self.panel = load(root / "panels" / f"{key}.json", MAX_PANEL)
+            if "query" in self.binding:
+                self.panel, self.adjustments, self.models, self.venue = bindings.render(
+                    root, self.binding
+                )
+            else:
+                self.panel = load(root / "panels" / f"{key}.json", MAX_PANEL)
             check(
                 digest(self.panel) == key
                 and self.panel["partition"] == "development"
@@ -232,18 +173,21 @@ class Lab:
             self.book,
             strategies=strategies,
             dataset=data,
+            scope=self.scope,
             can_activate=self.enabled,
             factors=[
                 dict(f, gate_only=f["id"] == REGIME) for f in self.book["factors"]
             ],
         )
 
-    def _evaluate(self, strategy, config):
+    def _evaluate(self, strategy, config, *, trace=None):
         check_config(strategy, config)
         outcome = evaluate(
             select(self.panel["rows"], strategy),
             config,
             annual_periods=self.panel["annual_periods"],
+            adjustments=self.adjustments.get(strategy["id"]),
+            trace=trace,
         )
         return dict(
             engine=ENGINE,
@@ -323,8 +267,23 @@ class Lab:
             "status": "active" if on else "inactive",
         }
 
+    def extension(self):
+        if "query" in self.binding:
+            return bindings.extension(self.root, self.binding)
+        return optional(self.root / "next.json")
+
     def current_rows(self):
         rows = self.panel["rows"]
+        self.current_adjustments = self.adjustments
+        if "query" in self.binding:
+            value = self.extension()
+            if value is None:
+                return rows
+            panel, self.current_adjustments, _, _ = bindings.render(
+                self.root, self.binding, extension=value
+            )
+            check(panel["rows"][: len(rows)] == rows, "conflict")
+            return panel["rows"]
         extension = optional(self.root / "next.json")
         if extension is not None:
             check(
@@ -361,6 +320,7 @@ class Lab:
             run["config"],
             training_periods=run["training_periods"],
             equity=request["equity"],
+            adjustments=self.current_adjustments.get(strategy["id"]),
         )
         return {
             "strategy_id": strategy["id"],
@@ -402,6 +362,12 @@ class Lab:
         if action == "catalog":
             check(not request)
             return self.catalog()
+        if action == "backtest" and "scope" in request:
+            request = dict(request)
+            check(
+                self.scope is not None and request.pop("scope") == self.scope,
+                "conflict",
+            )
         fields = {
             "backtest": {"config"},
             "activate": {"run_id", "confirm"},
@@ -445,7 +411,10 @@ def reviewed_signal(lab, spec):
         ),
         None,
     )
-    check(strategy is not None and lab._ready(strategy), "conflict")
+    if strategy is None or not lab._ready(strategy):
+        raise Refused("conflict")
+    if "query" in lab.binding:
+        check(lab.enabled, "forbidden")
     run = lab._run(strategy, spec["run_id"])
     check(
         run["validation_sharpe"] is not None
@@ -459,10 +428,11 @@ def reviewed_signal(lab, spec):
         run["config"],
         training_periods=run["training_periods"],
         equity=spec["equity"],
+        adjustments=lab.current_adjustments.get(strategy["id"]),
     )
     return dict(
         scope=lab.scope,
-        extension=digest(optional(lab.root / "next.json")),
+        extension=digest(lab.extension()),
         decision=decision,
         reference=rows[-1]["close"],
         cost_bps=run["config"]["cost_bps"],
@@ -477,6 +447,14 @@ def execution_current(root, plan):
         binding.get("instrument") == spec["instrument"]
         and spec["channel"] in ("simulate", "paper")
     )
+    if "query" in binding:
+        check(binding["local_signals"] is True, "forbidden")
+        bindings.verify(root, binding)
+        extension = bindings.extension(root, binding)
+        if extension is not None:
+            bindings.render(root, binding, extension=extension)
+    else:
+        extension = optional(root / "next.json")
     if spec["channel"] == "paper":
         policy = load(root / "execution-policy.json", 65536)
         risk = {
@@ -506,7 +484,7 @@ def execution_current(root, plan):
     check(
         digest([ENGINE, binding]) == signal["scope"]
         and binding["catalog"] == digest(load(root / "catalog.json"))
-        and digest(optional(root / "next.json")) == signal["extension"]
+        and digest(extension) == signal["extension"]
         and digest(load(root / "strategies/backtests" / (spec["run_id"] + ".json")))
         == spec["run_id"],
         "conflict",
@@ -603,10 +581,39 @@ def execution_control(root, action, request):
     return view
 
 
-def dispatch(root, action, request):
+def dispatch(root, action, request) -> dict:
     with locked(root):
         if action in ("execution", "execution-start", "execution-stop"):
             return execution_control(root, action, request)
+        if action == "studies":
+            check(
+                isinstance(request, dict)
+                and (
+                    not request
+                    or (
+                        set(request) == {"cursor"}
+                        and isinstance(request["cursor"], str)
+                    )
+                )
+            )
+            # Revoked data invalidates replay without hiding archived reviews.
+            scope = None
+            models = []
+            if (root / "catalog.json").exists():
+                try:
+                    lab = Lab(root)
+                    scope = lab.scope
+                    models = lab.models
+                except (
+                    Refused,
+                    ValueError,
+                    OSError,
+                    KeyError,
+                    TypeError,
+                    ArithmeticError,
+                ):
+                    pass
+            return read_studies(root, scope, models, cursor=request.get("cursor"))
         return Lab(root).handle(action, request)
 
 

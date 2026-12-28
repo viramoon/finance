@@ -1,0 +1,926 @@
+"""Researcher entry point. A Python process with an explicit private workspace only."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from decimal import localcontext
+from pathlib import Path
+from types import MappingProxyType
+
+from ...core.research_decimal import RESEARCH_CONTEXT
+from ...domain.research_diagnostics import (
+    analyze,
+    describe_trace,
+    daily_path,
+    paired_segments,
+    horizon_groups,
+    paired_returns,
+)
+from ...domain.strategy_lab import evaluate
+from ..lab_files import decode, digest, encode, locked, optional, store
+from ..strategy_lab import Lab, select, projection, check_config
+from ..strategy_library import _private
+from . import bindings, predictions, requests
+from .cleaning import read_cleaning
+from .evidence import cleaning_exhibits
+from .data import Query, Source, datasets, from_pin, local, require
+from .forms import factor_value, plain, reference, trial_spec
+from .ideas import Idea, comparisons, graph, reports, resolve_sources, split_at
+from .ledger import Ledger, read_studies, recoverable
+
+RESULT_FIELDS = (
+    "strategy_id",
+    "version",
+    "config",
+    "metrics",
+    "factors",
+    "validation_sharpe",
+    "validation_metrics",
+    "training_periods",
+    "validation_periods",
+)
+
+
+def sample(q, annual):
+    require(type(annual) is int and 1 <= annual <= 366, "invalid annualization")
+    r = q.request
+    return dict(
+        domain=r.domain,
+        instrument=r.instrument,
+        frequency=r.frequency or "event",
+        version=q.ref.version_key,
+        digest=q.ref.hex_digest,
+        start=r.start,
+        end=r.end,
+        annual_periods=annual,
+        as_of=r.as_of,
+        fields=list(q.fields),
+        clock=r.clock,
+    )
+
+
+def _details(hypothesis, method, change, expected):
+    return dict(
+        hypothesis=plain(hypothesis),
+        method=plain(method),
+        change=plain(change),
+        expected=plain(expected),
+    )
+
+
+@dataclass(frozen=True)
+class _Registered:
+    params: dict
+    scope: str
+
+    def spec(self):
+        return {**self.params, "scope": self.scope}
+
+
+@dataclass
+class Result:
+    round: dict
+    metrics: dict
+    series: dict
+    study: Study
+    intent: str
+    intermediate: dict | None = None
+
+    def _paths(self):
+        # Reopen the verified paths even when caller-owned dictionaries were edited.
+        selected = self.study.result(self.round["number"])
+        labels = selected.metrics.get("labels", [])
+        paths = dict(zip(labels, selected.series.get("daily", []), strict=True))
+        paths.update(selected.series.get("effects", {}))
+        return selected.round["data"], paths
+
+    def compare(self, label, reference, *, other=None, segments=2, lag=5) -> dict:
+        """Compare two named trials or forecast roles on exactly matching dates."""
+        data, paths = self._paths()
+        prior, controls = other._paths() if other is not None else (data, paths)
+        require(
+            all(
+                data[k] == prior[k]
+                for k in (
+                    "domain",
+                    "instrument",
+                    "frequency",
+                    "version",
+                    "digest",
+                    "clock",
+                    "as_of",
+                    "annual_periods",
+                )
+            ),
+            "comparison requires the same data release and visibility clock",
+        )
+        require(
+            label in paths and reference in controls,
+            "unknown strategy or model effect label",
+        )
+        return dict(
+            current_label=label,
+            prior_label=reference,
+            **paired_segments(
+                paths[label], controls[reference], segments=segments, lag=lag
+            ),
+        )
+
+    def recompute(self, idea):
+        """Rebuild ephemeral intermediates from the identical declared graph and inputs."""
+        plan, _ = self.study._ledger.retained(self.round["number"])
+        require(
+            self.study.id == idea.id and plan.get("graph") == idea.plan(),
+            "changed calculation",
+        )
+        queries = resolve_sources(self.study.workspace.transport, idea)
+        require(
+            plan["inputs"] == {k: q.pin() for k, q in queries.items()}, "inputs changed"
+        )
+        forecasts, _ = predictions.resolve(
+            self.study.workspace, idea, queries[plan["graph"]["primary"]]
+        )
+        rows, values, _ = graph(queries, idea, forecasts)
+        require(
+            [r["date"] for r in rows] == self.series.get("dates"),
+            "changed intermediate calendar",
+        )
+        self.intermediate = values
+        return values
+
+    def review(self, **kwargs):
+        self.round = self.study._ledger.review(intent=self.intent, **kwargs)
+        return self.round
+
+
+def _trial(spec, rows, annual, scope, lab=None, validation_split=None):
+    trace = []
+    strategy = dict(spec["strategy"], factor_ids=[f["id"] for f in spec["features"]])
+    projected = select(rows, strategy)
+    primary = spec["primary_factor"]
+    if lab is not None and spec["registered"]:
+        run = lab._evaluate(strategy, spec["config"], trace=trace)
+    else:
+        value = evaluate(
+            projected,
+            spec["config"],
+            annual_periods=annual,
+            trace=trace,
+            validation_split=validation_split,
+        )
+        run = dict(
+            scope=scope,
+            config=spec["config"],
+            strategy_id=strategy["id"],
+            version=strategy["version"],
+            **value,
+        )
+    result = {"run_id": digest(run), **{k: run[k] for k in RESULT_FIELDS}}
+    split = run["training_periods"]
+    summary, path = describe_trace(trace, split)
+    refs = [reference(f["id"], f["version"]) for f in spec["features"]]
+    trial = dict(
+        label=spec["label"],
+        result=result,
+        factors=refs,
+        path_digest=digest(path),
+        **summary,
+        horizon_days=spec["horizon_days"],
+        horizon_groups=horizon_groups(projected, primary, split, spec["horizon_days"]),
+        primary_factor=next(f for f in refs if f["id"] == primary),
+        replayable=bool(lab is not None and spec["registered"]),
+    )
+    return trial, trace
+
+
+def _compare(
+    q, annual, specs, panels, scope, lab, validation_split=None
+) -> tuple[dict, list]:
+    require(
+        len(panels) == len(specs) <= 32 and all(panels),
+        "empty comparison or too many trials",
+    )
+    common = max(p[0]["date"] for p in panels)
+    cropped = [[r for r in p if r["date"] >= common] for p in panels]
+    dates = [r["date"] for r in cropped[0]]
+    require(
+        len(dates) >= 9 and all([r["date"] for r in p] == dates for p in cropped),
+        "comparison requires identical sessions after common warmup",
+    )
+    if lab and lab.panel["rows"][0]["date"] != common:
+        # A different split cannot be presented as the original strategy,
+        # even when identifiers and every visible parameter are identical.
+        require(not lab.models, "custom warmup changed model alignment")
+        lab = None
+        scope = digest([scope, common])
+    trials = []
+    traces = []
+    for s, p in zip(specs, cropped, strict=True):
+        item, trace = _trial(s, p, annual, scope, lab, validation_split)
+        traces.append(trace)
+        trials.append(item)
+    split = trials[0]["result"]["training_periods"]
+    data = {
+        **sample(q, annual),
+        "start": dates[0],
+        "end": dates[-1],
+        "validation_start": dates[split + 1],
+        "first_signal": dates[split],
+        "first_settlement": dates[split + 1],
+    }
+    return dict(
+        data=data,
+        scope=scope,
+        trials=trials,
+        models=lab.models if lab else [],
+        venue=lab.venue if lab else "local_worker",
+    ), traces
+
+
+def _custom_panel(bars, trial):
+    rows = []
+    history = []
+    for bar in bars:
+        history.append(MappingProxyType(bar))
+        # Slice and freeze the prefix, including its final signal close.
+        prefix = tuple(history)
+        fs = {}
+        for f in trial.features:
+            with localcontext(RESEARCH_CONTEXT):
+                v = f.compute(prefix)
+                fs[f.id] = None if v is None else factor_value(v)
+        if None in fs.values():
+            require(
+                not rows, "an interior missing signal would change next-open alignment"
+            )
+            continue
+        rows.append(
+            {
+                **{k: bar[k] for k in ("date", "open", "high", "low", "close")},
+                "factors": fs,
+            }
+        )
+    require(rows, "no valid observations")
+    return rows
+
+
+class Run:
+    def __init__(self, study, key, q, trials, plan):
+        self.study = study
+        self.key = key
+        self.query = q
+        self.trials = trials
+        self.plan = decode(encode(plan))
+
+    def run(self, *, exhibits=None):
+        ledger = self.study._ledger
+        try:
+            ws = self.study.workspace
+            specs = [t.spec() for t in self.trials]
+            require(
+                digest(specs) == digest(self.plan["trials"]),
+                "trial changed since registration",
+            )
+            q = self.query.recheck()
+            require(
+                digest(q.pin()) == digest(self.plan["query"]),
+                "query changed since registration",
+            )
+            registered = any(s["registered"] for s in specs)
+            annual = self.plan["sample"]["annual_periods"]
+            lab = None
+            if registered:
+                with locked(ws.root):
+                    lab = Lab(ws.root)
+                    require(
+                        lab.binding.get("query") == q.pin()
+                        and lab.panel["annual_periods"] == annual
+                        and all(
+                            lab.scope == s["scope"] for s in specs if s["registered"]
+                        ),
+                        "catalog, data scope or annualization changed",
+                    )
+            scope = lab.scope if lab else digest(self.plan)
+            bars = (
+                q.bars()
+                if not registered or any(not s["registered"] for s in specs)
+                else []
+            )
+            metrics = {}
+            series = None
+            if specs:
+                panels = []
+                for t in self.trials:
+                    if isinstance(t, _Registered):
+                        if lab is None:
+                            raise ValueError("missing catalog")
+                        panels.append(lab.panel["rows"])
+                    else:
+                        panels.append(_custom_panel(bars, t))
+                display, traces = _compare(q, annual, specs, panels, scope, lab)
+                series = {
+                    "daily": [
+                        daily_path(
+                            trace,
+                            t["result"]["training_periods"],
+                            display["data"]["first_signal"],
+                        )
+                        for t, trace in zip(display["trials"], traces, strict=True)
+                    ]
+                }
+                metrics = {"labels": [t["label"] for t in display["trials"]]}
+            else:
+                require(exhibits, "bespoke analysis requires at least one exhibit")
+                display = dict(
+                    data={
+                        **sample(q, annual),
+                        "start": bars[0]["date"],
+                        "end": bars[-1]["date"],
+                        "validation_start": bars[0]["date"],
+                    },
+                    scope=scope,
+                    trials=[],
+                    models=[],
+                    venue="local_worker",
+                )
+            display["exhibits"] = [
+                *(exhibits or []),
+                *cleaning_exhibits({"primary": q}),
+            ]
+            return ledger.finish(self.key, display, metrics, series=series)
+        except Exception as exc:
+            ledger.failed(self.key, exc)
+            raise
+
+    def review(self, **kwargs):
+        return self.study._ledger.review(intent=self.key, **kwargs)
+
+
+class Study:
+    def __init__(self, workspace, id, **kwargs):
+        self.workspace = workspace
+        self._ledger = Ledger(workspace.root, id, **kwargs)
+        self.id = id
+
+    def rounds(self):
+        return self._ledger.rounds()
+
+    def snapshot(self):
+        return self._ledger.snapshot()
+
+    def pending(self):
+        return self._ledger.pending()
+
+    def status(self):
+        return next(
+            (v for v in self.workspace.recoverable() if v["id"] == self.id), None
+        )
+
+    def result(self, number=None):
+        """Reopen a completed trial, including one waiting for its first review."""
+        rows = self.rounds()
+        number = len(rows) if number is None else number
+        require(type(number) is int and 1 <= number <= len(rows), "unknown round")
+        state = self.status()
+        _, key = self._ledger.retained(number)
+        intent = (
+            state["intent"]
+            if state and state["state"] == "review" and number == len(rows)
+            else ""
+        )
+        return Result(
+            rows[number - 1],
+            self.metrics(number),
+            self.series(number) if key else {},
+            self,
+            intent,
+        )
+
+    def abort(self, **kwargs):
+        return self._ledger.abort(**kwargs)
+
+    def review(self, **kwargs):
+        return self._ledger.review(**kwargs)
+
+    def metrics(self, number):
+        return self._ledger.metrics(number)
+
+    def series(self, number):
+        plan, key = self._ledger.retained(number)
+        require(key is not None, "no retained results for this round")
+        for pin in plan["inputs"].values() if "inputs" in plan else [plan["query"]]:
+            from_pin(self.workspace.transport, pin)
+        return self._ledger.series(key)
+
+    def _paired(self, plan, series):
+        prior = len(self.rounds())
+        if prior == 0:
+            return None
+        p, key = self._ledger.retained(prior)
+        if not key or "inputs" not in p or "graph" not in p:
+            return {"available": False, "reason": "前一轮缺少可配对的完整因子试验。"}
+        if (
+            p["inputs"][p["graph"]["primary"]]
+            != plan["inputs"][plan["graph"]["primary"]]
+        ):
+            return {
+                "available": False,
+                "reason": "两轮的主数据版本、时钟或输入范围不同。",
+            }
+        try:
+            other = self.series(prior)
+        except (FileNotFoundError, ValueError):
+            return {"available": False, "reason": "前一轮的输入或派生序列已不可用。"}
+        current = series["daily"]
+        # Always compare the same three standard controls. Named variants are paired
+        # only when the labels and input order agree.
+        a_rules = plan["graph"]["evaluation"].get("strategies", [])
+        b_rules = p["graph"]["evaluation"].get("strategies", [])
+        shared = (
+            3 + len(a_rules)
+            if [(v["label"], v["factors"]) for v in a_rules]
+            == [(v["label"], v["factors"]) for v in b_rules]
+            else 3
+        )
+        previous = other["daily"]
+        if [v["date"] for v in current[0]] != [v["date"] for v in previous[0]]:
+            return {"available": False, "reason": "预热或验证日期不一致。"}
+        return {
+            "available": True,
+            "prior": prior,
+            "comparison": [
+                dict(label=label, **paired_returns(a, b))
+                for label, a, b in zip(
+                    (["高值", "低值", "每日"] + [s["label"] for s in a_rules])[:shared],
+                    current[:shared],
+                    previous[:shared],
+                    strict=True,
+                )
+            ],
+        }
+
+    def _prepare(self, q, trials, annual, details, resume):
+        specs = [t.spec() for t in trials]
+        require(
+            len(specs) <= 32 and len({s["label"] for s in specs}) == len(specs),
+            "distinct labels required",
+        )
+        plan = dict(
+            schema="research-comparison.v1",
+            query=q.pin(),
+            sample=sample(q, annual),
+            trials=specs,
+        )
+        key = self._ledger.register(plan, details, resume=resume)
+        return Run(self, key, q, list(trials), plan)
+
+    def register(
+        self, q, *, hypothesis, method, change, expected, annual_periods=None, trials=()
+    ):
+        if annual_periods is None:
+            if any(isinstance(t, _Registered) for t in trials):
+                with locked(self.workspace.root):
+                    annual_periods = Lab(self.workspace.root).panel["annual_periods"]
+            else:
+                facts = {}
+                q.sessions(facts=facts)
+                annual_periods = facts["annual_periods"]
+        return self._prepare(
+            q,
+            trials,
+            annual_periods,
+            _details(hypothesis, method, change, expected),
+            False,
+        )
+
+    def resume(self, q, *, trials=()):
+        pending = self.pending()
+        if not pending:
+            raise ValueError("nothing to resume")
+        return self._prepare(
+            q, trials, pending["plan"]["sample"]["annual_periods"], {}, True
+        )
+
+
+def _walk_forward(rows, graph_plan, annual, split):
+    folds = graph_plan["evaluation"]["folds"]
+    if not folds:
+        return []
+    periods = len(rows) - 1 - split
+    require(periods >= folds * 3, "need at least three outcomes per fold")
+    result = []
+    for i in range(folds):
+        start = split + i * periods // folds
+        end = split + (i + 1) * periods // folds
+        section = rows[: end + 1]
+        specs = comparisons(section, graph_plan, start)
+        values = []
+        for spec in specs:
+            factors = [f["id"] for f in spec["features"]]
+            panel = select(section, dict(factor_ids=factors))
+            metrics = evaluate(
+                panel, spec["config"], annual_periods=annual, validation_split=start
+            )
+            values.append(dict(label=spec["label"], **metrics["validation_metrics"]))
+        result.append(
+            dict(
+                training_periods=start,
+                start=rows[start + 1]["date"],
+                end=rows[end]["date"],
+                strategies=values,
+                thresholds=[s["config"]["threshold"] for s in specs],
+            )
+        )
+    return result
+
+
+class Workspace:
+    """One private development workspace; never a whole Drive mount."""
+
+    def __init__(self, root: Path, *, transport=None):
+        self.root = Path(root)
+        _private(self.root, directory=True)
+        self._transport = transport
+
+    @property
+    def transport(self):
+        return self._transport if self._transport is not None else local(self.root)
+
+    def datasets(self):
+        return datasets(self.transport)
+
+    def mirror(self, transport, sources, **options):
+        """Operator import; does not consult or write history, archives or holdout."""
+        from .mirror import mirror
+
+        require(self._transport is None, "destination must use the local mirror")
+        return mirror(self.root, transport, sources, **options)
+
+    def source(self, domain, instrument, *, start=None, end=None, **options):
+        """Resolve one exact domain. Do not guess a version, instrument or visibility clock."""
+        fields = [
+            entry
+            for entry in self.datasets()
+            if entry["domain"] == domain
+            and all(
+                options.get(name) is None or entry[name] == options[name]
+                for name in ("kind", "version", "digest")
+            )
+            and (not entry["instruments"] or instrument.upper() in entry["instruments"])
+        ]
+        require(len(fields) == 1, "missing or ambiguous domain, instrument or version")
+        d = fields[0]
+        resolved = dict(
+            kind=d["kind"],
+            version=d["version"],
+            digest=d["digest"],
+            frequency=d["frequency"],
+        )
+        resolved.update({k: v for k, v in options.items() if v is not None})
+        source = Source(
+            domain, instrument, start or d["start"], end or d["end"], **resolved
+        )
+        q = Query(self.transport, source)
+        report = read_cleaning(self.transport, q.manifest)
+        return replace(source, cleaning_sha256=digest(report)) if report else source
+
+    def audit(self, source, **checks) -> dict:
+        from .evidence import audit
+
+        return audit(Query(self.transport, source), **checks)
+
+    def query(self, domain, **kwargs):
+        if isinstance(domain, Source):
+            require(not kwargs, "a resolved Source already specifies its slice")
+            return Query(self.transport, domain)
+        return Query(self.transport, Source(domain, **kwargs))
+
+    def _prepare_binding(
+        self,
+        q,
+        *,
+        strategies,
+        annual_periods=None,
+        models=None,
+        allow_signals=False,
+        approved_recipes=(),
+    ):
+        if annual_periods is None:
+            facts = {}
+            q.sessions(facts=facts)
+            annual_periods = facts["annual_periods"]
+        book = projection(self.root)
+        current = optional(self.root / "execution.json")
+        require(
+            not current
+            or (
+                not current["held"]
+                and current["status"]
+                not in ("armed", "waiting", "executed", "reconcile_required")
+            ),
+            "close the old execution plan safely first",
+        )
+        require(
+            optional(self.root / "next.json") is None,
+            "retire the legacy extension before switching sources",
+        )
+        b = bindings.binding(
+            self.root,
+            book,
+            q,
+            strategies,
+            annual_periods,
+            models or {},
+            allow_signals,
+            approved_recipes,
+        )
+        panel, overlay, _, _ = bindings.render(self.root, b)
+        for s in book["strategies"]:
+            if s["id"] in strategies:
+                check_config(s, s["config"])
+                evaluate(
+                    select(panel["rows"], s),
+                    s["config"],
+                    annual_periods=annual_periods,
+                    adjustments=overlay.get(s["id"]),
+                )
+        return b
+
+    def _query(self, source):
+        if isinstance(source, Source):
+            return Query(self.transport, source)
+        return source
+
+    def bind(
+        self,
+        q,
+        *,
+        strategies,
+        annual_periods=None,
+        models=None,
+        allow_signals=False,
+        approved_recipes=(),
+    ):
+        """Operator only. Rebinding never inherits an old selection or execution grant."""
+        with locked(self.root):
+            b = self._prepare_binding(
+                self._query(q),
+                strategies=strategies,
+                annual_periods=annual_periods,
+                models=models,
+                allow_signals=allow_signals,
+                approved_recipes=approved_recipes,
+            )
+            store(self.root, "binding.json", b, replace=True)
+            return b["panel"]
+
+    def extend(self, q):
+        with locked(self.root):
+            lab = Lab(self.root)
+            require(lab.panel and "query" in lab.binding, "no current domain binding")
+            return bindings.extend(self.root, lab.binding, self._query(q))
+
+    def stage_binding(self, source, **options):
+        """Prepare a reviewable source + catalog + model selection. Writes no active state."""
+        with locked(self.root):
+            return requests.stage(self, self._query(source), "bind", options)
+
+    def stage_extension(self, source):
+        with locked(self.root):
+            return requests.stage(self, self._query(source), "extend", {})
+
+    def apply_binding(self, action, approved_sha256):
+        """Recompute the approved request under lock. Reject a changed catalog or prior state."""
+        with locked(self.root):
+            return requests.apply(self, action, approved_sha256)
+
+    def recoverable(self):
+        return recoverable(self.root)
+
+    def active_query(self):
+        with locked(self.root):
+            lab = Lab(self.root)
+            require(lab.panel and "query" in lab.binding, "no current domain binding")
+            return from_pin(self.transport, lab.binding["query"])
+
+    def study(self, id, **kwargs):
+        return Study(self, id, **kwargs)
+
+    def studies(self):
+        with locked(self.root):
+            lab = Lab(self.root) if (self.root / "catalog.json").exists() else None
+            return read_studies(
+                self.root,
+                lab.scope if lab else None,
+                lab.models if lab else [],
+                paged=False,
+            )
+
+    def trial(
+        self,
+        strategy_id,
+        *,
+        label=None,
+        config=None,
+        horizon_days=1,
+        primary_factor=None,
+    ):
+        with locked(self.root):
+            lab = Lab(self.root)
+            strategy = next(
+                (s for s in lab.book["strategies"] if s["id"] == strategy_id), None
+            )
+            if not strategy or not lab._ready(strategy) or "query" not in lab.binding:
+                raise ValueError("strategy must be bound to a reviewed data domain")
+            factors = [
+                reference(i, lab.panel["factor_versions"][i])
+                for i in strategy["factor_ids"]
+            ]
+            spec = trial_spec(
+                label or strategy_id,
+                factors,
+                strategy["config"] if config is None else config,
+                horizon_days,
+                primary_factor,
+                reference(strategy_id, strategy["version"]),
+            )
+            if not lab.scope:
+                raise ValueError("no active data binding")
+            return _Registered(spec, lab.scope)
+
+    def test(self, idea: Idea):
+        """Record before reading observations, execute locally, return all diagnostics."""
+        graph_plan = idea.plan()
+        study = self.study(
+            idea.id, title=idea.title, question=idea.question, documents=idea.documents
+        )
+        queries = resolve_sources(self.transport, idea)
+        main = queries[graph_plan["primary"]]
+        e = dict(graph_plan["evaluation"])
+        if e["annual_periods"] is None:
+            facts = {}
+            main.sessions(facts=facts)
+            e["annual_periods"] = facts["annual_periods"]
+        plan = dict(
+            schema="research-idea.v1",
+            inputs={name: q.pin() for name, q in queries.items()},
+            graph=graph_plan,
+            sample=sample(main, e["annual_periods"]),
+        )
+        ledger = study._ledger
+        key = ledger.register(
+            plan,
+            _details(idea.hypothesis, idea.method_text(), idea.change, idea.expected),
+            resume=bool(study.pending()),
+        )
+        try:
+            forecasts, summaries = predictions.resolve(self, idea, main)
+            rows, intermediate, coverage = graph(queries, idea, forecasts)
+            with localcontext(RESEARCH_CONTEXT):
+                split = split_at(rows, e)
+                specs = comparisons(rows, graph_plan, split)
+            scope = digest(plan)
+            display, traces = _compare(
+                main,
+                e["annual_periods"],
+                specs,
+                [rows] * len(specs),
+                scope,
+                None,
+                split,
+            )
+            display["models"] = summaries
+            configs = [s["config"] for s in specs]
+            split = display["trials"][0]["result"]["training_periods"]
+            metrics, series = analyze(
+                rows,
+                e["factor"],
+                split,
+                e["horizons"],
+                e["annual_periods"],
+                configs,
+                traces,
+                costs=e["costs"],
+                panels=[
+                    select(rows, dict(factor_ids=[f["id"] for f in s["features"]]))
+                    for s in specs
+                ],
+            )
+            with localcontext(RESEARCH_CONTEXT):
+                metrics["walk_forward"] = _walk_forward(
+                    rows, graph_plan, e["annual_periods"], split
+                )
+            metrics["labels"] = [s["label"] for s in specs]
+            for v in metrics["comparisons"]:
+                v.update(
+                    current_label=specs[v["current"]]["label"],
+                    prior_label=specs[v["prior"]]["label"],
+                )
+            metrics["coverage"] = coverage
+            metrics["paired"] = study._paired(plan, series)
+            series["dates"] = [r["date"] for r in rows]
+            display["exhibits"] = reports(
+                idea, queries, graph_plan, metrics, series, rows
+            )
+            display["exhibits"].extend(cleaning_exhibits(queries))
+            for callback in idea.evaluate.reports:
+                from copy import deepcopy
+
+                display["exhibits"].append(
+                    callback(
+                        deepcopy(metrics),
+                        deepcopy({**series, "intermediate": intermediate}),
+                    )
+                )
+            require(
+                digest(graph_plan) == digest(idea.plan()),
+                "a calculation mutated its declared parameters",
+            )
+            for q in queries.values():
+                q.recheck()
+            result = ledger.finish(key, display, metrics, series=series)
+            return Result(result, metrics, series, study, key, intermediate)
+        except Exception as exc:
+            ledger.failed(key, exc)
+            raise
+
+    def forecast(
+        self, study_id, number, target, *, name=None, version="1", component="forecast"
+    ):
+        """Use the future-blind output of a reviewed forecast or its matching baseline in an Idea."""
+        return predictions.declare(
+            self,
+            study_id,
+            number,
+            target,
+            name=name,
+            version=version,
+            component=component,
+        )
+
+    def plan_neural(
+        self,
+        source,
+        *,
+        id,
+        title,
+        question,
+        hypothesis,
+        method,
+        change,
+        expected,
+        documents=None,
+        **options,
+    ):
+        """Register a forecast, its benchmark and evaluation before any fitting."""
+        from .neural import prepare
+
+        study = self.study(id, title=title, question=question, documents=documents)
+        return prepare(
+            self,
+            study,
+            source,
+            _details(hypothesis, method, change, expected),
+            sample,
+            **options,
+        )
+
+    def test_neural(self, key):
+        """Fit a local plan or consume an operator-verified model. Never dispatch a job."""
+        from .neural import run
+
+        return Result(*run(self, key))
+
+    def replay_neural(
+        self, id, number, *, hypothesis, change, expected, method, **options
+    ):
+        """Vary risk/cost assumptions, keep data, model and prediction benchmark fixed."""
+        from .neural import replay
+
+        return Result(
+            *replay(
+                self,
+                self.study(id),
+                number,
+                _details(hypothesis, method, change, expected),
+                **options,
+            )
+        )
+
+    def export_round(self, id, number) -> dict:
+        """Stage one reviewed summary locally; this does not transfer any files."""
+        from .exchange import export_round
+
+        return export_round(self, id, number)
+
+    def receive_round(self, approved_sha256):
+        """Operator-only exact digest import; no trading, activation or scheduling."""
+        from .exchange import receive
+
+        return receive(self, approved_sha256)
+
+    def propose(self, id, number, **choice) -> dict:
+        """Compile a reviewed recipe without changing the operator's catalog."""
+        from .recipes import propose
+
+        return propose(self, id, number, **choice)

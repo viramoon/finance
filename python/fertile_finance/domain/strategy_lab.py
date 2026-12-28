@@ -277,8 +277,61 @@ class _Kelly:
         return max(_ZERO, (self.wins * (self.gains - self.pain)) / (n * self.gains))
 
 
-def _order(rules: _Rules, signal: _Bar, cash: Decimal, kelly: _Kelly):
-    score = rules.score(signal.factors)
+@dataclass(frozen=True, slots=True)
+class Adjustment:
+    """Causal inference at the close, in addition to the strategy's own controls."""
+
+    score_delta: Decimal = _ZERO
+    risk_scale: Decimal = _ONE
+    permitted: bool = True
+
+    def __post_init__(self):
+        if (
+            not isinstance(self.score_delta, Decimal)
+            or not self.score_delta.is_finite()
+            or not isinstance(self.risk_scale, Decimal)
+            or not self.risk_scale.is_finite()
+            or not _ZERO <= self.risk_scale <= _ONE
+            or type(self.permitted) is not bool
+        ):
+            raise ValueError("invalid close-time risk adjustment")
+
+
+@dataclass(frozen=True, slots=True)
+class Period:
+    date: str
+    passed_gates: bool
+    passed_score: bool
+    funded: bool
+    stopped: bool
+    change: Decimal
+    exposure: Decimal
+    score: Decimal | None
+
+
+def _adjustments(series, bars):
+    if series is None:
+        return (Adjustment(),) * len(bars)
+    if len(series) != len(bars) or not all(isinstance(a, Adjustment) for a in series):
+        raise ValueError("risk adjustment dates must match the complete path")
+    return series
+
+
+def _score(rules, bar, adjustment):
+    if not adjustment.permitted:
+        return None
+    score = rules.score(bar.factors)
+    if score is not None and adjustment.score_delta:
+        with localcontext(RESEARCH_CONTEXT) as ctx:
+            ctx.prec = 72
+            return score + adjustment.score_delta
+    return score
+
+
+def _order(
+    rules: _Rules, signal: _Bar, cash: Decimal, kelly: _Kelly, adjustment: Adjustment
+):
+    score = _score(rules, signal, adjustment)
     if score is None or score <= rules.threshold:
         return score, _ZERO
     if rules.sizing == "fixed_amount":
@@ -304,8 +357,11 @@ def _period_return(rules: _Rules, fill: _Bar) -> tuple[Decimal, bool]:
     return pnl / basis, hit
 
 
-def _decision(rules: _Rules, bar: _Bar, cash: Decimal, history: _Kelly) -> dict:
-    score, budget = _order(rules, bar, cash, history)
+def _decision(
+    rules: _Rules, bar: _Bar, cash: Decimal, history: _Kelly, adjustment: Adjustment
+) -> dict:
+    score, budget = _order(rules, bar, cash, history, adjustment)
+    budget *= adjustment.risk_scale
     return {
         "as_of": bar.day,
         "enter": budget > 0,
@@ -318,7 +374,12 @@ def _decision(rules: _Rules, bar: _Bar, cash: Decimal, history: _Kelly) -> dict:
 
 
 def next_signal(
-    rows: list[dict], config: dict, *, training_periods: int, equity: str
+    rows: list[dict],
+    config: dict,
+    *,
+    training_periods: int,
+    equity: str,
+    adjustments: Sequence[Adjustment] | None = None,
 ) -> dict:
     """Replay only the frozen calibration prefix and size a hypothetical next open."""
     try:
@@ -333,13 +394,14 @@ def next_signal(
                 or not 5 <= training_periods <= 7 * (len(bars) - 1) // 10
             ):
                 raise ValueError("invalid frozen training period count")
+            overlay = _adjustments(adjustments, bars)
             history = _Kelly()
             if rules.sizing in ("kelly", "half_kelly"):
                 for i in range(training_periods):
-                    score = rules.score(bars[i].factors)
+                    score = _score(rules, bars[i], overlay[i])
                     if score is not None and score > rules.threshold:
                         history.observe(_period_return(rules, bars[i + 1])[0])
-            return _decision(rules, bars[-1], cash, history)
+            return _decision(rules, bars[-1], cash, history, overlay[-1])
     except DecimalException as exc:
         raise ValueError("decimal arithmetic outside the supported range") from exc
 
@@ -375,12 +437,22 @@ def _diagnostics(names: tuple[str, ...], bars: list[_Bar], split: int) -> list[d
     return result
 
 
-def _evaluate(rows: list[dict], config: dict, annual_periods: int) -> dict:
+def _evaluate(
+    rows: list[dict],
+    config: dict,
+    annual_periods: int,
+    adjustments=None,
+    trace=None,
+    validation_split=None,
+) -> dict:
     if type(annual_periods) is not int or not 1 <= annual_periods <= 366:
         raise ValueError("expected 1–366 periods per year")
     names, bars = _prepare(rows)
     rules = _parse(config, len(names))
-    split = 7 * (len(bars) - 1) // 10
+    overlay = _adjustments(adjustments, bars)
+    split = 7 * (len(bars) - 1) // 10 if validation_split is None else validation_split
+    if type(split) is not int or not 5 <= split <= len(bars) - 2:
+        raise ValueError("insufficient training or validation observations")
     cash = rules.cash
     history = _Kelly()
     returns = []
@@ -388,7 +460,10 @@ def _evaluate(rows: list[dict], config: dict, annual_periods: int) -> dict:
     validation_trades = 0
     stops = 0
     for i, signal in enumerate(bars[:-1]):
-        score, budget = _order(rules, signal, cash, history)
+        score, budget = _order(rules, signal, cash, history, overlay[i])
+        budget *= overlay[i].risk_scale
+        exposure = budget / cash
+        hit = False
         # Fix the entire order (including the commission budget) before the open.
         change = _ZERO
         if score is not None and score > rules.threshold:
@@ -398,7 +473,7 @@ def _evaluate(rows: list[dict], config: dict, annual_periods: int) -> dict:
                 trades += 1
                 validation_trades += int(i >= split)
                 stops += int(hit)
-                change = budget / cash * net
+                change = exposure * net
                 cash *= _ONE + change
                 if cash <= 0:
                     raise ValueError("equity exhausted")
@@ -407,6 +482,19 @@ def _evaluate(rows: list[dict], config: dict, annual_periods: int) -> dict:
             if i < split:
                 history.observe(net)
         returns.append(change)
+        if trace is not None:
+            trace.append(
+                Period(
+                    bars[i + 1].day,
+                    score is not None,
+                    score is not None and score > rules.threshold,
+                    budget > 0,
+                    hit and budget > 0,
+                    change,
+                    exposure,
+                    score,
+                )
+            )
 
     validation = {**_risk(returns[split:], annual_periods), "trades": validation_trades}
     return {
@@ -417,14 +505,24 @@ def _evaluate(rows: list[dict], config: dict, annual_periods: int) -> dict:
         "training_periods": split,
         "validation_periods": len(returns) - split,
         "stops": stops,
-        "decision": _decision(rules, bars[-1], cash, history),
+        "decision": _decision(rules, bars[-1], cash, history, overlay[-1]),
     }
 
 
-def evaluate(rows: list[dict], config: dict, *, annual_periods: int = 252) -> dict:
+def evaluate(
+    rows: list[dict],
+    config: dict,
+    *,
+    annual_periods: int = 252,
+    adjustments: Sequence[Adjustment] | None = None,
+    trace: list[Period] | None = None,
+    validation_split: int | None = None,
+) -> dict:
     """Evaluate one fixed configuration. The trailing development slice is not a holdout."""
     try:
         with localcontext(RESEARCH_CONTEXT):
-            return _evaluate(rows, config, annual_periods)
+            return _evaluate(
+                rows, config, annual_periods, adjustments, trace, validation_split
+            )
     except DecimalException as exc:
         raise ValueError("decimal arithmetic outside the supported range") from exc
