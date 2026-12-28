@@ -72,8 +72,9 @@ PYTHONPATH=python:tests python3 -B -S -m unittest test_strategy_lab test_strateg
 | `max_shares`、`max_order_usd`、`max_deviation_bps` | 持仓单位上限整数、单笔报价金额上限字符串、价格偏离与价差基点上限整数。BTC 按交易单位和 USDT 报价记账，无美元兑换假设 |
 | `max_signal_age_seconds`、`max_session_buys`、`max_session_buy_usd` | 原信号收盘到可入场的秒数上限、当日买入次数上限、当日买入总额上限。前两项是整数，金额是十进制字符串 |
 
-4. Paper 另需整数 `contract_id`、`account_sha256`、`data_root_sha256` 和 `quote_sha256`。前两个摘要分别针对本机独占的 Paper 账户名与 `FERTILE_DATA_ROOT` 绝对路径的 UTF-8 字节，不含换行。第三个摘要针对已核准的本地 EQUS.MINI 非展示使用许可文件 `$FERTILE_LAB_ROOT/execution-grant.json` 的原始字节。按[已有 Paper 规则](target-execution.md)指定专用 Gateway、独立单账户和客户端。禁止并行启动同一账户的其他执行写者。账户环境仅传给负责授权和执行的本机进程。Web 管理侧只读取 `FERTILE_ENABLE_ACCOUNTS` 开关。Paper 的绑定、启动和消费均要求该值为 1，缺失时仍可停止。
-5. 用 `plan` 预览计划 SHA-256。Paper 由本机授权者按现有 `Limits` 格式独立批准 `$FERTILE_LAB_ROOT/execution-policy.json`。其中 `plan_sha256` 为预览值，`contracts` 只允许该标的对应的单一合约编号，另外六个 `max_*` 风控字段与绑定输入完全相同。若面板、参数、授权或时间窗变化，须重新核验。命令不会申请授权。
+4. 绑定和写待确认回执前分别持锁检查执行账本。旧计划、重复偏移、未决预约或其他窗口绑定会拒绝本次请求。即使此前已平仓，也不可把非空的专用账本跨窗口复用。冲突在开始本次预约前发现时，显示绑定拒绝或阻塞，不声称已有本次提交。已有待确认标记或持仓时仍需对账。行情和交易单位各保持原来的 28 位输入上限，账本内每单位基价按两者的精确乘积读取，上限为 56 位，以便重启后核对止损。
+5. Paper 另需整数 `contract_id`、`account_sha256`、`data_root_sha256` 和 `quote_sha256`。前两个摘要分别针对本机独占的 Paper 账户名与 `FERTILE_DATA_ROOT` 绝对路径的 UTF-8 字节，不含换行。第三个摘要针对已核准的本地 EQUS.MINI 非展示使用许可文件 `$FERTILE_LAB_ROOT/execution-grant.json` 的原始字节。按[已有 Paper 规则](target-execution.md)指定专用 Gateway、独立单账户和客户端。禁止并行启动同一账户的其他执行写者。账户环境仅传给负责授权和执行的本机进程。Web 管理侧只读取 `FERTILE_ENABLE_ACCOUNTS` 开关。Paper 的绑定、启动和消费均要求该值为 1，缺失时仍可停止。
+6. 用 `plan` 预览计划 SHA-256。Paper 由本机授权者按现有 `Limits` 格式独立批准 `$FERTILE_LAB_ROOT/execution-policy.json`。其中 `plan_sha256` 为预览值，`contracts` 只允许该标的对应的单一合约编号，另外六个 `max_*` 风控字段与绑定输入完全相同。若面板、参数、授权或时间窗变化，须重新核验。命令不会申请授权。
 
 ```sh
 "$WEB_STRATEGY_LAB_PYTHON" -I -B -m fertile_finance.runtime.strategy_lab_execution plan --input "$PRIVATE_MAPPING"
