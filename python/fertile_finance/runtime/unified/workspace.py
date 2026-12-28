@@ -448,32 +448,43 @@ class Study:
         except (FileNotFoundError, ValueError):
             return {"available": False, "reason": "前一轮的输入或派生序列已不可用。"}
         current = series["daily"]
-        # Always compare the same three standard controls. Named variants are paired
-        # only when the labels and input order agree.
-        a_rules = plan["graph"]["evaluation"].get("strategies", [])
-        b_rules = p["graph"]["evaluation"].get("strategies", [])
-        shared = (
-            3 + len(a_rules)
-            if [(v["label"], v["factors"]) for v in a_rules]
-            == [(v["label"], v["factors"]) for v in b_rules]
-            else 3
-        )
         previous = other["daily"]
         if [(v.get("signal_date"), v["date"]) for v in current[0]] != [
             (v.get("signal_date"), v["date"]) for v in previous[0]
         ]:
             return {"available": False, "reason": "预热或验证日期不一致。"}
+
+        # Match controls by role. Pair each named strategy independently, preserving
+        # the declared order of its inputs, even when other strategies are replaced.
+        matches = [(i, i, label) for i, label in enumerate(("高值", "低值", "每日"))]
+        a_rules = plan["graph"]["evaluation"].get("strategies", [])
+        b_rules = p["graph"]["evaluation"].get("strategies", [])
+        prior_by_label = {
+            v["label"]: (i, v["factors"]) for i, v in enumerate(b_rules, 3)
+        }
+        skipped = []
+        for i, rule in enumerate(a_rules, 3):
+            label = rule["label"]
+            old = prior_by_label.pop(label, None)
+            if old is None:
+                skipped.append(dict(label=label, reason="本轮新增"))
+            elif rule["factors"] != old[1]:
+                skipped.append(dict(label=label, reason="输入因子或顺序已变"))
+            else:
+                matches.append((i, old[0], label))
+        skipped.extend(dict(label=label, reason="本轮移除") for label in prior_by_label)
         return {
             "available": True,
             "prior": prior,
+            "skipped": skipped,
             "comparison": [
-                dict(label=label, **paired_returns(a, b))
-                for label, a, b in zip(
-                    (["高值", "低值", "每日"] + [s["label"] for s in a_rules])[:shared],
-                    current[:shared],
-                    previous[:shared],
-                    strict=True,
+                dict(
+                    label=label,
+                    current_index=i,
+                    prior_index=j,
+                    **paired_returns(current[i], previous[j]),
                 )
+                for i, j, label in matches
             ],
         }
 

@@ -959,9 +959,12 @@ def reports(idea, queries, plan, metrics, series, rows):
     )
     pair = metrics.get("paired")
     if pair and pair.get("available"):
+        matched = [(labels[v["current_index"]], v) for v in pair["comparison"]]
+        skipped = "、".join(f"「{v['label']}」{v['reason']}" for v in pair["skipped"])
+        note = f" 未配对的方案有{skipped}。" if skipped else ""
         add(
             "同日配对复核",
-            f"本轮减第 {pair['prior']} 轮，逐日扣费收益差的日均值。Bartlett HAC 近似 95% 区间，滞后 5 期。只比较主数据、时钟与验证日期一致的轮次。",
+            f"本轮减第 {pair['prior']} 轮，逐日扣费收益差的日均值。Bartlett HAC 近似 95% 区间，滞后 5 期。只比较主数据、时钟与验证日期一致的轮次。{note}",
             "table",
             [
                 ("方向", "text"),
@@ -972,9 +975,7 @@ def reports(idea, queries, plan, metrics, series, rows):
             ],
             [
                 [label, v["count"], v["mean"], v["low"], v["high"]]
-                for label, v in zip(
-                    labels[: len(pair["comparison"])], pair["comparison"], strict=True
-                )
+                for label, v in matched
             ],
         )
         groups = [
@@ -1002,9 +1003,7 @@ def reports(idea, queries, plan, metrics, series, rows):
                     detail["contribution"],
                     "、".join(d["date"] for d in detail["examples"]) or "—",
                 ]
-                for label, v in zip(
-                    labels[: len(pair["comparison"])], pair["comparison"], strict=True
-                )
+                for label, v in matched
                 for k, title in groups
                 for detail in [v["entries"][k]]
             ],

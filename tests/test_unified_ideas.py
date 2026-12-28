@@ -173,6 +173,63 @@ class Research(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "validation dates"):
             paired_segments(current, [dict(baseline[0], date="another"), *baseline[1:]])
 
+    def test_cross_round_pairing_tracks_labels_not_plan_positions(self):
+        base = combination()
+        original = self.ws.test(base)
+        original.review(**DECISION)
+        left, right = base.evaluate.strategies
+        new = strategy("new rule", {"trend": "1"})
+        second = self.ws.test(
+            replace(
+                base,
+                change="Insert a control and reorder",
+                evaluate=replace(base.evaluate, strategies=(right, new, left)),
+            )
+        )
+        pair = second.metrics["paired"]
+        self.assertTrue(pair["available"])
+        self.assertEqual(pair["skipped"], [{"label": "new rule", "reason": "本轮新增"}])
+        self.assertEqual(
+            [x["label"] for x in pair["comparison"]],
+            ["高值", "低值", "每日", "risk only", "control"],
+        )
+        for v in pair["comparison"][3:]:
+            direct = second.compare(v["label"], v["label"], other=original)
+            self.assertEqual(v["mean"], "0")
+            self.assertEqual(v["entries"], direct["entries"])
+            self.assertNotEqual(v["current_index"], v["prior_index"])
+        report = {x["title"]: x for x in second.round["exhibits"]}
+        self.assertIn("new rule", report["同日配对复核"]["description"])
+        self.assertEqual(
+            [v[0] for v in report["同日配对复核"]["rows"]][-2:],
+            ["risk only", "control"],
+        )
+        self.assertEqual(
+            [v[0] for v in report["入场分歧"]["rows"]][-8:],
+            ["risk only"] * 4 + ["control"] * 4,
+        )
+        second.review(**DECISION)
+        reordered = strategy("risk only", {"risk": "-0.5", "trend": "1"})
+        third = self.ws.test(
+            replace(
+                base,
+                change="Remove a control and change ordered inputs",
+                evaluate=replace(base.evaluate, strategies=(reordered, left)),
+            )
+        )
+        latest = third.metrics["paired"]
+        self.assertEqual(
+            [v["label"] for v in latest["comparison"]],
+            ["高值", "低值", "每日", "control"],
+        )
+        self.assertEqual(
+            latest["skipped"],
+            [
+                dict(label="risk only", reason="输入因子或顺序已变"),
+                dict(label="new rule", reason="本轮移除"),
+            ],
+        )
+
     def test_one_declaration_covers_costs_groups_curves_and_labels(self):
         r = self.ws.test(combination())
         metrics, series = r.metrics, r.series
