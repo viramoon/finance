@@ -1,12 +1,10 @@
 """IBKR transport for coordinated parents, using the original dedicated IOC gateway."""
 
-from datetime import datetime, timezone
 from decimal import Decimal
-from importlib import import_module
 import time
-from zoneinfo import ZoneInfo
 
 from . import execution, paper_gateway, pretrade_quotes
+from .ibkr_reports import milliseconds
 from .execution_checks import Halt, FINAL_STATUSES, require
 from .subaccount_coordinator import (
     BrokerDisconnectError,
@@ -18,19 +16,10 @@ from .subaccount_coordinator import (
 
 def _fill_ms(value):
     # Never replace the execution clock with a receipt or polling timestamp.
-    parts = value.split()
-    if len(parts) == 1:
-        dt = datetime.strptime(value, "%Y%m%d-%H:%M:%S").replace(tzinfo=timezone.utc)
-    else:
-        day, clock, zone = parts
-        require(
-            zone in ("UTC", "US/Eastern", "America/New_York"), "invalid_execution_time"
-        )
-        dt = datetime.strptime(day + " " + clock, "%Y%m%d %H:%M:%S").replace(
-            tzinfo=ZoneInfo(zone)
-        )
-    delta = dt - datetime(1970, 1, 1, tzinfo=timezone.utc)
-    return (delta.days * 86400 + delta.seconds) * 1000
+    try:
+        return milliseconds(value)
+    except (KeyError, TypeError, ValueError, OSError):
+        raise Halt("invalid_execution_time") from None
 
 
 class _Gateway(paper_gateway.Gateway):
@@ -38,7 +27,6 @@ class _Gateway(paper_gateway.Gateway):
 
     def __init__(self, authority):
         self.authority = authority
-        self.reports = {}
         self.fees = {}
         self.expected_positions = None
         self.attempted = False
@@ -58,103 +46,85 @@ class _Gateway(paper_gateway.Gateway):
         )
         self.attempted = True
 
-    def _collect(self, records, key, value):
+    def fee_report(self, report):
+        key = report.execId
+        value = report.currency, str(report.commissionAndFees)
         with self.cv:
             if (
                 not key
-                or records.setdefault(key, value) != value
-                or len(records) > 10000
+                or self.fees.setdefault(key, value) != value
+                or len(self.fees) > 10000
             ):
                 self._fail("inconsistent_fill")
             self._notify()
 
-    def execution_report(self, contract, report):
-        self._collect(
-            self.reports,
-            report.execId,
-            (
-                report.orderRef,
-                report.acctNumber,
-                report.clientId,
-                report.orderId,
-                contract.conId,
-                report.side,
-                report.shares,
-                str(report.price),
-                report.time,
-                report.permId,
-                report.pendingPriceRevision,
-            ),
-        )
-
-    def fee_report(self, report):
-        self._collect(
-            self.fees, report.execId, (report.currency, str(report.commissionAndFees))
-        )
-
     def fills(self, ref, cid, side, filled, *, recovery=False):
-        if recovery:
-            query = import_module("ibapi.execution").ExecutionFilter()
-            query.acctCode = self.account
-            query.clientId = self.client_id
-            self.request_id += 1
-            self.client.reqExecutions(self.request_id, query)
-            self._wait(lambda: ("executions", self.request_id) in self.done)
-
         def ready():
-            rows = [(k, v) for k, v in self.reports.items() if v[0] == ref]
-            return sum(v[6] for k, v in rows) >= filled and all(
-                k in self.fees for k, v in rows
+            rows = self.reports.rows(ref)
+            return sum(x.quantity for x in rows) >= filled and all(
+                not x.pending and x.key in self.fees for x in rows
             )
 
+        if not self.queried_executions:
+            try:
+                self._wait(ready, timeout=2)
+            except Halt as exc:
+                if str(exc) != "gateway_timeout":
+                    raise
+                self.load_executions()
+        with self.cv:
+            # An ended snapshot with fewer shares cannot establish settlement.
+            require(
+                sum(x.quantity for x in self.reports.rows(ref)) >= filled,
+                "inconsistent_fill",
+            )
         self._wait(ready)
         with self.cv:
-            rows = [(k, v) for k, v in self.reports.items() if v[0] == ref]
-            require(sum(v[6] for k, v in rows) == filled, "inconsistent_fill")
-            facts = []
-            ids = set()
-            for key, entry in rows:
-                (
-                    _,
-                    account,
-                    client,
-                    oid,
-                    contract,
-                    direction,
-                    qty,
-                    price,
-                    stamp,
-                    perm,
-                    revised,
-                ) = entry
-                currency, fee = self.fees[key]
+            rows = self.reports.rows(ref)
+            order = None
+            if not recovery:
+                order = next(oid for oid, sent in self.sent.items() if sent[0] == ref)
+                terminal = self.orders[order]
                 require(
-                    account == self.account
-                    and client == self.client_id
-                    and contract == cid
-                    and direction == ("BOT" if side == "buy" else "SLD")
-                    and not revised
-                    and currency == "USD"
-                    and type(perm) is int
-                    and 0 < perm < 2**63 - 1
-                    and qty > 0
-                    and qty == int(qty)
-                    and (
-                        recovery
-                        or (
-                            oid in self.sent
-                            and self.sent[oid][0] == ref
-                            and self.permanent.get(oid, perm) == perm
-                        )
-                    ),
-                    "order_mismatch",
+                    terminal is None
+                    or (terminal[0] in FINAL_STATUSES and terminal[1] == filled),
+                    "inconsistent_fill",
                 )
-                ids.add(perm)
-                facts.append(
-                    (key, int(qty), Decimal(price), _fill_ms(stamp), Decimal(fee))
+            require(self._current(), "session_changed")
+            perm = self.permanent.get(order)
+            if ref in self.completed:
+                completed_perm = self.completed[ref][0][-1]
+                if completed_perm not in (None, 0, 2**63 - 1):
+                    require(perm in (None, completed_perm), "order_mismatch")
+                    perm = completed_perm
+            self.reports.validate(
+                rows,
+                self.account,
+                self.client_id,
+                cid,
+                side.upper(),
+                filled,
+                order=order,
+                perm=perm,
+            )
+            average = self.averages.get(order)
+            if average is not None:
+                # TWS rounds the displayed average. Ledger prices always come
+                # from the individual, corrected executions.
+                value = sum(x.price * x.quantity for x in rows)
+                require(
+                    abs(value - average * filled) <= Decimal("0.0001") * filled,
+                    "inconsistent_fill",
                 )
-            require(len(ids) <= 1, "order_mismatch")
-            return next(iter(ids), None), sorted(facts, key=lambda row: row[3])
+            facts = []
+            for x in rows:
+                currency, fee = self.fees[x.key]
+                require(currency == "USD", "order_mismatch")
+                # The holder supplies the separate writable gateway. Its
+                # operator timezone can differ from the host's read-only feed.
+                stamp = _fill_ms(x.stamp)
+                facts.append((x.key, int(x.quantity), x.price, stamp, Decimal(fee)))
+            return rows[0].perm if rows else None, sorted(facts, key=lambda row: row[3])
 
 
 def snapshot(symbol, quote):
@@ -254,6 +224,7 @@ class AccountBroker:
         perm, facts = gateway.fills(ref, cid, parent.side, filled, recovery=recovery)
         # Zero-fill cancellation has no execution ID. Use the persisted IB orderRef.
         oid = f"ib-{perm}" if perm is not None else ref
+        confirmed = []
         for key, qty, price, stamp, fee in facts:
             require(
                 price.is_finite()
@@ -269,32 +240,51 @@ class AccountBroker:
                 parent.created_ns // 10**9 <= stamp // 1000 <= time.time_ns() // 10**9,
                 "invalid_execution_time",
             )
-            receipt = self.coordinator.handle_broker_fill(
-                self.account_id,
+            confirmed.append(
                 BrokerFillFact(
                     key, parent.symbol, parent.side, qty, price, stamp, fee, ref, oid
-                ),
+                )
+            )
+        if recovery and parent.filled_quantity:
+            # A revision of an already posted execution needs reconciliation.
+            # Never book its replacement on top of the old cash/fee movements.
+            with self.coordinator.risk_engine._immediate_tx() as db:
+                posted = db.execute(
+                    "SELECT broker_fill_id FROM coordinated_fill_receipts "
+                    "WHERE account_id=? AND parent_tracking_id=?",
+                    (self.account_id, ref),
+                ).fetchall()
+            require(
+                {row[0] for row in posted}
+                <= {fact.broker_fill_id for fact in confirmed},
+                "reconcile_required",
+            )
+        for fact in confirmed:
+            receipt = self.coordinator.handle_broker_fill(
+                self.account_id,
+                fact,
                 check_fee_reserve=True,
             )
             if receipt.fee_over_reserve:
                 self.failures[ref] = "reconcile_required"
-        if status != "Filled":
+        if filled < parent.total_quantity:
             self.coordinator.handle_order_cancelled(
                 self.account_id, ref, broker_cumulative_filled=int(filled)
             )
         return oid
 
     def recover(self):
-        """Query completed orders and actual fills before any new reservation."""
+        """Return the affected children after reconciling prior reservations."""
         pending = self.coordinator.list_parent_orders(self.account_id, active_only=True)
         if not pending:
-            return
+            return set()
         for parent in pending:
             require(parent.environment == self.environment, "route_unavailable")
             self.validate_instrument(parent.symbol, self.authority)
         self.authority.check()
         with execution.quiet_sdk(), _Gateway(self.authority) as gateway:
             gateway.check_open_orders()
+            gateway.load_executions()
             for parent in pending:
                 status, filled = gateway.reconcile(
                     parent.parent_tracking_id,
@@ -303,6 +293,7 @@ class AccountBroker:
                 )
                 self._settle(gateway, parent, status, filled, recovery=True)
             self._positions(gateway)
+        return {leg.sub_account_id for parent in pending for leg in parent.children}
 
     def submit_order(self, order):
         gateway = None

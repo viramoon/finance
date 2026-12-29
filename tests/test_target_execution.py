@@ -948,6 +948,9 @@ class PaperAdapterTests(unittest.TestCase):
                     self.wrapper.openOrder(8, None, None, None)
                 self.wrapper.openOrderEnd()
 
+            def reqExecutions(self, req, query):
+                self.wrapper.execDetailsEnd(req)
+
             def reqCompletedOrders(self, api_only):
                 for record in fixture.completed:
                     self.wrapper.completedOrder(*record)
@@ -1806,6 +1809,31 @@ class PaperAdapterTests(unittest.TestCase):
             2,
             Book(Decimal("9.99"), ask, lambda: None).guard(3, ask, lambda: None),
         )
+
+    def test_order_without_final_status_requires_full_matching_execution(self):
+        with paper_gateway.Gateway(ACCOUNT) as gw:
+
+            def fill(message):
+                self.messages.append(message)
+                report = SimpleNamespace(
+                    execId="synthetic.test.01.01",
+                    orderRef=message.order.orderRef,
+                    acctNumber=ACCOUNT,
+                    clientId=gw.client_id,
+                    orderId=message.orderId,
+                    permId=456,
+                    shares=Decimal(3),
+                    cumQty=Decimal(3),
+                    side="BOT",
+                    price=Decimal(10),
+                    time="20251128-15:30:00",
+                    pendingPriceRevision=False,
+                )
+                gw.client.wrapper.execDetails(-1, SimpleNamespace(conId=37), report)
+
+            with patch.object(gw.client, "placeOrderProtoBuf", fill):
+                self.assertEqual(self._send_to_fixture(gw), ("Filled", 3))
+            self.assertEqual(len(self.messages), 1)
 
     def test_order_ids_never_rewind_and_conflicting_open_order_blocks(self):
         with paper_gateway.Gateway(ACCOUNT) as gw:

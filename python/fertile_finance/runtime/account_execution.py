@@ -15,7 +15,12 @@ from ..domain.subaccount_ledger import LEDGER_CONTEXT
 from . import account_signals, execution, paper_gateway, pretrade_quotes
 from .account_authority import Authority, supervisor_alive
 from .account_gateway import AccountBroker, snapshot
-from .account_strategies import FAILURES, _receipt as validated_receipt, resolve
+from .account_strategies import (
+    FAILURES,
+    _receipt as validated_receipt,
+    order_result,
+    resolve,
+)
 from .execution_checks import Halt, require
 from .lab_files import decode, locked, optional, store
 from .strategy_library import _private
@@ -44,6 +49,7 @@ def _receipt(channel, row):
         held=None,
         target=None,
         stop_price=None,
+        last_order=None,
     )
 
 
@@ -77,6 +83,17 @@ def _stop(stop):
     return format(stop, "f") if stop and stop > 0 else None
 
 
+def _terminal_order(parent, child):
+    requested, filled = child.requested_quantity, child.filled_quantity
+    return dict(
+        status=order_result(requested, filled),
+        side=parent.side,
+        requested=requested,
+        filled=filled,
+        at_ns=str(parent.updated_ns),
+    )
+
+
 class Worker:
     """One channel, multiple observed entities and at most one explicitly armed entity."""
 
@@ -95,6 +112,7 @@ class Worker:
         self.books = {}
         self.blocked_quotes = {}
         self.uncertain = False
+        self.last_orders = {}
         # Remember a consumed quote failure across supervisor restarts. A receipt
         # can only explain an already rejected signal, never authorize a retry.
         try:
@@ -249,6 +267,45 @@ class Worker:
         self.plans[sid] = ref, chosen, target, sub, quote
         return target.intent(sub, quote, held)
 
+    def _last_orders(self, alias, receipts):
+        # Recover the most recent terminal allocation on startup or a binding
+        # change. Subsequent signal ticks reuse it without scanning the journal.
+        missing = set()
+        for sid, result in receipts.items():
+            ref = tuple(result[k] for k in REF)
+            saved = self.last_orders.get((alias, sid))
+            if saved is None or saved[0] != ref:
+                self.last_orders[alias, sid] = ref, None
+                missing.add(sid)
+            else:
+                result["last_order"] = saved[1]
+        if not missing:
+            return
+        with self.coordinator.risk_engine._immediate_tx() as db:
+            rows = db.execute(
+                """SELECT * FROM coordinated_parent_orders
+                   WHERE account_id=? AND environment=? AND status IN ('filled','cancelled')
+                   ORDER BY rowid DESC""",
+                (alias, self.channel),
+            )
+            for row in rows:
+                parent = self.coordinator._row_to_parent_order(row)
+                for child in parent.children:
+                    sid = child.sub_account_id
+                    if sid not in missing:
+                        continue
+                    ref, _ = self.last_orders[alias, sid]
+                    if (
+                        child.binding_revision == ref[3]
+                        and child.strategy_version_ref == f"{ref[0]}@v{ref[1]}"
+                    ):
+                        order = _terminal_order(parent, child)
+                        self.last_orders[alias, sid] = ref, order
+                        receipts[sid]["last_order"] = order
+                        missing.remove(sid)
+                if not missing:
+                    break
+
     def _entity(self, alias, bindings, receipts):
         broker = (
             self.broker if self.broker and self.broker.account_id == alias else None
@@ -261,7 +318,8 @@ class Worker:
             pending = True
         elif broker and any(_enabled(row) for row in bindings):
             try:
-                broker.recover()
+                for sid in broker.recover():
+                    self.last_orders.pop((alias, sid), None)
                 if "reconcile_required" in broker.failures.values():
                     self.uncertain = True
             except ERRORS:
@@ -344,10 +402,15 @@ class Worker:
                     result.update(held=None, stop_price=None)
             elif outcome.outcome == "submitted":
                 parent = self.coordinator.get_parent_order(outcome.parent_tracking_id)
-                if parent.status == "filled":
-                    result.update(status="filled")
-                elif parent.status == "cancelled":
-                    result.update(status="submitted", reason="ioc_remainder_cancelled")
+                if parent.status in ("filled", "cancelled"):
+                    child = next(
+                        leg for leg in parent.children if leg.sub_account_id == sid
+                    )
+                    order = _terminal_order(parent, child)
+                    self.last_orders[alias, sid] = tuple(result[k] for k in REF), order
+                    result.update(status=order["status"], last_order=order)
+                    if order["status"] != "filled":
+                        result["reason"] = "ioc_remainder_cancelled"
                 else:
                     result.update(status="submitted")
             elif outcome.outcome in ("blocked", "deferred"):
@@ -378,6 +441,7 @@ class Worker:
                     r["sub_account_id"]: _receipt(self.channel, r) for r in batch
                 }
                 self._entity(alias, batch, receipts)
+                self._last_orders(alias, receipts)
                 page.extend(receipts.values())
         if self.authority is None:
             supervisor_alive(self.fd)
