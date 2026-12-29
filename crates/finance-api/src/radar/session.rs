@@ -25,6 +25,17 @@ impl Clock {
     pub fn minute(self) -> u16 {
         (self.ms / 60000) as u16
     }
+    /// First calendar day ahead is visible only during a live CMES overnight session.
+    pub fn trade_date_limit(self, future: bool) -> NaiveDate {
+        if future
+            && self.minute() >= 18 * 60
+            && let Some(next) = self.day.succ_opt()
+            && futures_close(next) > OPEN
+        {
+            return next;
+        }
+        self.day
+    }
     pub fn regular(self) -> bool {
         (OPEN..self.close).contains(&self.minute())
     }

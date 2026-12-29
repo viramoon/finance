@@ -54,7 +54,9 @@ sudo ./install.sh production
 
 实时必选 ohlcv-1m，可选 trades 及 mbp-1、tbbo 二选一。全市场实时范围不授予全市场细粒度落盘权限。保留供应商原生 side。启用 live 后可通过私有 `databento-l1.sock` 调用 `data_layer.databento.latest(base, history.series["mini"], "TEST", "tbbo", max_age_ms=5000)`。最多保留十万条各标的各流的最新值。重连清空，接收或事件过期、系列不符均无可用值。研究回放通过 `equity_dataset` 固定产品，旧 IB 拆股调整数据只读。
 
-`hot` 默认关闭。至多 32 只白名单、5 个近期交易日、16 GiB。写入目录 `databento-hot-v1` 为本机列式缓存。授权文件的 files 项可为 mini 加 `schema`，允许 ohlcv-1s、mbp-1、tbbo、trades。超窗清理，超预算按访问顺序回收非保护项，空间不足拒写。不得在 History 注册 bars.1s 或把热层推入研究快照。MINI 近 12 个月 L1 的计划边界不扩大本地窗口。
+实时分钟写入先校验价格和数量，单帧失败回滚身份写入。封存遇到已退市、定义冲突或上市记录不唯一的分区时，将原因记入本机 `archive_review`，其余标的继续封存。修订对应定义后该分区重新进入核验，未通过时继续保留本机原始数据。
+
+`hot` 默认关闭。至多 32 只白名单、5 个近期交易日、16 GiB。写入目录 `databento-hot-v1` 为本机列式缓存。授权文件的 files 项可为 mini 加 `schema`，允许 ohlcv-1s、mbp-1、tbbo、trades。超窗清理，超预算按访问顺序回收非保护项，空间不足拒写。不得在 History 注册 bars.1s 或把热层推入研究快照。MINI 近 12 个月 L1 的计划边界不扩大本地窗口。同一标的、会话和类型内按事件时间归并秒柱，逐笔与盘口额外按序号区分。同一键内容冲突时拒绝读取。主动再次提交文件时重查热块是否驻留，已回收的数据仍须符合当前窗口、保护项和预算。
 
 ## 指数和按到期日指定的波动率期货
 

@@ -8,10 +8,12 @@ import hashlib
 import json
 from unittest.mock import patch
 
+from fertile_finance.core.portfolio_contracts import UniverseSnapshot
 from fertile_finance.core.research_errors import ResearchError
 from fertile_finance.data_layer.replay_session import (
     DailyQuote,
     FrozenSeries,
+    MembershipBinding,
     RatePoint,
     ReplaySession,
     research_interval,
@@ -267,6 +269,61 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(result.fills[0]["fill_date"], replay.end)
             self.assertEqual(replay.data["input_manifest"]["visibility"], "public")
             network.assert_not_called()
+
+    def test_membership_binds_warmup_dates_members_and_clocks_after_restore_and_rates(
+        self,
+    ):
+        first, half, last = self.rows
+        warmup = UniverseSnapshot(first.session, first.close_ns - 1, ("a", "b"))
+        entry = UniverseSnapshot(half.session, first.close_ns, ("a",))
+        original = (warmup, entry)
+        binding = MembershipBinding.from_snapshots("approved@1.0.0", original)
+        session = ReplaySession(
+            (self.base,),
+            half.session,
+            last.session,
+            history_start=first.session,
+            membership=binding,
+        )
+        restored = ReplaySession(
+            (self.base,),
+            half.session,
+            last.session,
+            expected=session.manifest,
+            history_start=first.session,
+            membership=binding,
+        )
+        rf = FrozenSeries(
+            "risk_free",
+            "RF",
+            "rate",
+            "synthetic.rf",
+            1,
+            (
+                RatePoint(
+                    first.session, first.close_ns, first.close_ns, Decimal("0.001")
+                ),
+            ),
+            price_basis="daily",
+            corporate_actions="none",
+        )
+        for bound in (restored, restored.with_rates(rf)):
+            self.assertEqual(bound.checked_universe(original), original)
+            mutable = ["b", "a"]
+            checked = bound.checked_universe((entry, replace(warmup, members=mutable)))
+            mutable.clear()
+            self.assertEqual(checked[1].members, ("b", "a"))
+            for changed in (
+                (entry,),
+                (replace(warmup, members=()), entry),
+                (warmup, replace(entry, members=())),
+                (warmup, replace(entry, date=last.session)),
+                (warmup, replace(entry, available_ts=entry.available_ts - 1)),
+            ):
+                with self.assertRaises(ResearchError) as error:
+                    bound.checked_universe(changed)
+                self.assertEqual(error.exception.code, "binding_mismatch")
+                self.assertIs(self.bind().checked_universe(changed), changed)
 
     def test_rate_clock_index_gaps_and_freeze_cutoff(self):
         first, half, last = self.rows

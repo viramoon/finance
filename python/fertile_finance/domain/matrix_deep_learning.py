@@ -1,7 +1,7 @@
 """Deterministic small-model training, pure-binary safetensors checkpointing, and candidate factor emission."""
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, ROUND_HALF_EVEN, localcontext
 from hashlib import sha256
@@ -2107,8 +2107,44 @@ def _torch_graph_forward(
 # ---------------------------------------------------------------------------
 
 
+def _training_identity(
+    panel: DeepLearningPanelInput, spec: DeepLearningTrainingSpec, backend: str
+) -> str:
+    # No checkpoint transport or interruption settings enter the training state.
+    mutable = {
+        "checkpoint_dir",
+        "checkpoint_every_epochs",
+        "stop_after_epoch",
+        "resume_from_checkpoint",
+        "weights_relpath",
+    }
+
+    def canonical(value: Any) -> Any:
+        if isinstance(value, Decimal):
+            return str(value)
+        if isinstance(value, ObjectRef):
+            return value.to_dict()
+        if is_dataclass(value):
+            return {f.name: canonical(getattr(value, f.name)) for f in fields(value)}
+        if isinstance(value, Mapping):
+            return {k: canonical(v) for k, v in value.items()}
+        if isinstance(value, (tuple, list)):
+            return [canonical(v) for v in value]
+        return value
+
+    bound = {
+        f.name: canonical(getattr(spec, f.name))
+        for f in fields(spec)
+        if f.name not in mutable
+    }
+    return format_sha256_digest(
+        encode({"backend": backend, "spec": bound, "panel": canonical(panel)})
+    ).removeprefix("sha256:")
+
+
 def _serialize_training_checkpoint(
     *,
+    training_identity: str,
     net: _DeclarativeSmallNet,
     best_params: Mapping[str, Sequence[float]],
     opt_m: Mapping[str, Sequence[float]],
@@ -2163,6 +2199,7 @@ def _serialize_training_checkpoint(
     meta = {
         "architecture_id": net.architecture_id,
         "completed_epoch": str(completed_epoch),
+        "training_identity": training_identity,
         "tensor_dtype": net.tensor_dtype,
     }
     return serialize_safetensors(tensors, meta)
@@ -2375,6 +2412,12 @@ def train_and_emit_deep_learning_factor(
         best_params = net.clone_params()
         history: list[EpochMetricsRecord] = []
 
+        training_identity = (
+            _training_identity(panel, spec, actual_backend)
+            if spec.resume_from_checkpoint is not None
+            or spec.checkpoint_dir is not None
+            else ""
+        )
         if spec.resume_from_checkpoint is not None:
             ckpt_tensors, ckpt_meta, _ = load_safetensors_file(
                 spec.resume_from_checkpoint
@@ -2382,6 +2425,13 @@ def train_and_emit_deep_learning_factor(
             if ckpt_meta.get("architecture_id") != canonical_arch:
                 raise MatrixDeepLearningError(
                     "Checkpoint architecture_id does not match spec.architecture_id"
+                )
+            if (
+                ckpt_meta.get("training_identity") != training_identity
+                or ckpt_tensors["state_counters"].values[4] != spec.seed
+            ):
+                raise MatrixDeepLearningError(
+                    "Checkpoint training inputs or configuration changed"
                 )
             net.load_params(
                 {name: ckpt_tensors[f"model_{name}"].values for name in net.params}
@@ -2532,6 +2582,7 @@ def train_and_emit_deep_learning_factor(
                 or wait_epochs >= spec.early_stopping_patience
             ):
                 ckpt_bytes = _serialize_training_checkpoint(
+                    training_identity=training_identity,
                     net=net,
                     best_params=best_params,
                     opt_m=opt_m,
@@ -2730,6 +2781,13 @@ def train_and_emit_deep_learning_factor(
     pit_obs: list[FactorObservation] = []
     pit_members: list[UniverseMembership] = []
     first_dt = datetime.fromtimestamp(panel.timestamps_ns[0] / 1_000_000_000, tz=UTC)
+    # Round the freeze clock upward when converting nanoseconds to datetime.
+    whole, frac = divmod(panel.as_of_ns, 1_000_000_000)
+    from datetime import timedelta
+
+    frozen_at = datetime.fromtimestamp(whole, tz=UTC) + timedelta(
+        microseconds=(frac + 999) // 1000
+    )
     for aid in panel.asset_ids:
         pit_members.append(
             UniverseMembership(
@@ -2747,7 +2805,7 @@ def train_and_emit_deep_learning_factor(
                 FactorObservation(
                     asset_id=aid,
                     observation_ts=dt,
-                    first_available_ts=dt,
+                    first_available_ts=dt if val is None else max(dt, frozen_at),
                     value=val,
                     history_sessions=t_idx + 1,
                 )
@@ -2759,7 +2817,7 @@ def train_and_emit_deep_learning_factor(
                         "instrument_id": aid,
                         "listing_root": aid.split(".", 1)[0],
                         "exchange_ts_ns": ts_ns,
-                        "first_available_ts_ns": ts_ns,
+                        "first_available_ts_ns": panel.as_of_ns,
                         "recorded_ts_ns": panel.as_of_ns,
                         "factor_value": val.quantize(
                             Decimal("0.0000000001"), rounding=ROUND_HALF_EVEN

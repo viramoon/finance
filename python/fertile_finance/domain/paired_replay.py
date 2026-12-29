@@ -355,6 +355,8 @@ def _simulate(spec: Strategy, mode: str, parent: Variant | None = None, freeze=F
         if parent
         else {}
     )
+    unresolved = set()
+    blocked_day = parent.path.blocked_on if parent else None
     if freeze:
         assert parent is not None
         # A stopped plan has known absences. A blocked plan has no evidence of later orders.
@@ -371,6 +373,8 @@ def _simulate(spec: Strategy, mode: str, parent: Variant | None = None, freeze=F
                     for e in record.entries
                     if e.key in fixed
                 )
+                if record.day == blocked_day and len(frozen) != len(record.entries):
+                    unresolved.add(record.day)
                 current[record.day] = (
                     Day(record.day, frozen)
                     if frozen
@@ -391,6 +395,8 @@ def _simulate(spec: Strategy, mode: str, parent: Variant | None = None, freeze=F
         sizing: Sizing | LockedQuantity = d.size
         if freeze:
             if d.key not in fixed:
+                if s.day == blocked_day:
+                    unresolved.add(s.day)
                 selected[-1] = replace(s, reason="no_original_quantity")
                 continue
             sizing = fixed[d.key]
@@ -404,6 +410,14 @@ def _simulate(spec: Strategy, mode: str, parent: Variant | None = None, freeze=F
         current[s.day] = Day(
             s.day, tuple(sorted((*day.entries, entry), key=lambda e: e.entry_ns))
         )
+    for day_key in unresolved:
+        day = current[day_key]
+        if not day.gap:
+            current[day_key] = (
+                replace(day, tail_gap="unknown_original_plan")
+                if day.entries
+                else Day(day_key, gap="unknown_original_plan")
+            )
     parent_sha = parent.identity if parent else None
     run_id = digest(encode([SCHEMA, mode, spec.identity, parent_sha]))
     history = replace(

@@ -242,9 +242,8 @@ impl State {
         };
         let ib = init(cfg.ib.is_some());
         let theta = init(cfg.theta_stream().is_some());
-        let positions =
-            init(!cfg.references_only && cfg.ib.as_ref().is_some_and(|c| c.protect_positions));
-        let history = init(cfg.local.is_some() && (!cfg.references_only || cfg.ib.is_none()));
+        let positions = init(cfg.positions_enabled());
+        let history = init(cfg.local_history_enabled());
         let bars = init(cfg.ib.is_some() || cfg.local.is_some());
         let backfill_plan = journal.recent(day, "backfill")?;
         let attempts = journal.entries::<Attempt>(day, "attempt")?;

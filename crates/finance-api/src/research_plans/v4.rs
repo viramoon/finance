@@ -4,7 +4,6 @@
 //! contracts, sharded matrix execution, tolerance spot-checking, and GPU tier policies.
 
 use super::{Problem, Result, StudyPreview, StudyProgress, evidence::parse_nanos, hash_ok};
-use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use sha2::{Digest, Sha256};
 use std::{
@@ -563,7 +562,7 @@ fn valid_semver(s: &str) -> bool {
         .split_once('-')
         .map_or((s, None), |(left, right)| (left, Some(right)));
     let parts: Vec<&str> = core.split('.').collect();
-    if parts.len() != 3 || core == "0.0.0" {
+    if parts.len() != 3 || s == "0.0.0" {
         return false;
     }
     let part_ok = parts.iter().all(|p| {
@@ -605,11 +604,11 @@ fn valid_revision_tag(s: &str) -> bool {
     }
     parts[1..]
         .iter()
-        .all(|p| !p.is_empty() && p.len() <= 9 && p.bytes().all(|b| b.is_ascii_digit()))
+        .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn valid_pinned_version_str(s: &str) -> bool {
-    if s.is_empty() || s.len() > 64 {
+    if s.is_empty() {
         return false;
     }
     let lowered = s.trim().to_ascii_lowercase();
@@ -679,7 +678,12 @@ fn valid_ident_key(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
 }
 
-fn parse_exact_decimal(text: &str, signed: bool) -> Option<Decimal> {
+// V4 accepts up to 18 integer and 16 fractional digits. The signed
+// coefficient fits i128, even for values outside rust_decimal's mantissa.
+// Only compare these units. Canonical bytes retain the original text.
+const SCALE: i128 = 10_i128.pow(16);
+
+fn parse_exact_decimal(text: &str, signed: bool) -> Option<i128> {
     if text.is_empty() || text.len() > 36 {
         return None;
     }
@@ -717,7 +721,14 @@ fn parse_exact_decimal(text: &str, signed: bool) -> Option<Decimal> {
     {
         return None;
     }
-    Decimal::from_str_exact(text).ok()
+    let whole = whole.parse::<i128>().ok()?;
+    let fraction = if frac.is_empty() {
+        0
+    } else {
+        frac.parse::<i128>().ok()? * 10_i128.pow(16 - frac.len() as u32)
+    };
+    let value = whole * SCALE + fraction;
+    Some(if text.starts_with('-') { -value } else { value })
 }
 
 fn has_unsafe_token(s: &str) -> bool {
@@ -866,22 +877,19 @@ impl V4Request {
         ) else {
             return false;
         };
-        let one = Decimal::ONE;
+        let one = SCALE;
         match vp.mode.as_str() {
             "exact_decimal" => {
-                m.compute_dtype == "decimal_exact"
-                    && abs_tol.is_zero()
-                    && rel_tol.is_zero()
-                    && frac == one
+                m.compute_dtype == "decimal_exact" && abs_tol == 0 && rel_tol == 0 && frac == one
             }
             "seeded_cpu_spotcheck" => {
-                let max_abs = Decimal::new(1, 2); // 0.01
-                let max_rel = Decimal::new(5, 2); // 0.05
-                abs_tol > Decimal::ZERO
+                let max_abs = SCALE / 100; // 0.01
+                let max_rel = 5 * SCALE / 100; // 0.05
+                abs_tol > 0
                     && abs_tol <= max_abs
-                    && rel_tol > Decimal::ZERO
+                    && rel_tol > 0
                     && rel_tol <= max_rel
-                    && frac > Decimal::ZERO
+                    && frac > 0
                     && frac <= one
             }
             _ => false,
@@ -898,10 +906,10 @@ impl V4Request {
         ) else {
             return false;
         };
-        if comm > Decimal::from(1_000)
-            || slip > Decimal::from(1_000)
-            || borrow > Decimal::from(10_000)
-            || min_notional > Decimal::from(1_000_000_000)
+        if comm > 1_000 * SCALE
+            || slip > 1_000 * SCALE
+            || borrow > 10_000 * SCALE
+            || min_notional > 1_000_000_000 * SCALE
         {
             return false;
         }
@@ -958,18 +966,17 @@ impl V4Request {
         ) else {
             return false;
         };
-        if turnover <= Decimal::ZERO
-            || turnover > Decimal::from(100)
-            || corr <= Decimal::ZERO
-            || corr > Decimal::ONE
-            || min_w < -Decimal::ONE
-            || min_w > Decimal::ONE
-            || (c.long_only && min_w < Decimal::ZERO)
-            || max_w <= Decimal::ZERO
-            || max_w > Decimal::ONE
+        if turnover <= 0
+            || turnover > 100 * SCALE
+            || corr <= 0
+            || corr > SCALE
+            || !(-SCALE..=SCALE).contains(&min_w)
+            || (c.long_only && min_w < 0)
+            || max_w <= 0
+            || max_w > SCALE
             || min_w > max_w
-            || cov <= Decimal::ZERO
-            || cov > Decimal::ONE
+            || cov <= 0
+            || cov > SCALE
         {
             return false;
         }
@@ -999,7 +1006,7 @@ impl V4Request {
             let Some(w) = parse_exact_decimal(v, true) else {
                 return false;
             };
-            if !w.is_zero() {
+            if w != 0 {
                 has_nonzero = true;
             }
         }
@@ -1012,8 +1019,8 @@ impl V4Request {
             return false;
         };
         if !(30..=86_400).contains(&b.max_wall_seconds)
-            || max_cu <= Decimal::ZERO
-            || max_cu > Decimal::from(100_000)
+            || max_cu <= 0
+            || max_cu > 100_000 * SCALE
             || !(1..=128).contains(&b.max_attempts)
             || b.priority > 9
             || !(1..=1_i64 << 40).contains(&b.expires_at)
@@ -1236,6 +1243,9 @@ pub(super) fn valid_summary(p: &StudyProgress, r: &V4Request, expected_digest: &
 
 impl MatrixFinding {
     fn valid(&self, r: &V4Request, expected_digest: &str) -> bool {
+        let Some(primary) = parse_exact_decimal(&self.primary_metric_value, true) else {
+            return false;
+        };
         if self.schema != RESULT_SCHEMA_V4
             || self.task_type != r.task_type
             || self.request_digest != expected_digest
@@ -1245,7 +1255,7 @@ impl MatrixFinding {
             || self.verification_mode != r.matrix_mode.verification_policy.mode
             || !self.verification_passed
             || self.primary_metric_name != r.objective.primary_metric
-            || parse_exact_decimal(&self.primary_metric_value, true).is_none()
+            || self.peak_vram_mb > 1_048_576
             || self.emitted_refs.is_empty()
             || self.emitted_refs.len() > 64
             || !self
@@ -1262,6 +1272,14 @@ impl MatrixFinding {
         {
             return false;
         }
+        let named_value = match self.primary_metric_name.as_str() {
+            "rank_ic" => self.rank_ic.as_deref(),
+            "net_return" => self.net_return.as_deref(),
+            _ => Some(self.primary_metric_value.as_str()),
+        };
+        if named_value.and_then(|v| parse_exact_decimal(v, true)) != Some(primary) {
+            return false;
+        }
         // Single-asset panels (N == 1) must never fabricate cross-sectional rank_ic.
         if r.matrix_mode.tensor_shape[1] == 1 && self.rank_ic.is_some() {
             return false;
@@ -1270,7 +1288,7 @@ impl MatrixFinding {
             let Some(val) = parse_exact_decimal(ic, true) else {
                 return false;
             };
-            if val.abs() > Decimal::ONE {
+            if val.abs() > SCALE {
                 return false;
             }
         }
@@ -1301,11 +1319,15 @@ impl MatrixFinding {
 
         match self.allocated_tier.as_str() {
             "CPU" => {
-                matches!(r.compute.as_str(), "cpu" | "data_local")
-                    || (r.compute == "prefer_gpu" && r.cpu_fallback)
+                self.peak_vram_mb == 0
+                    && self.execution_verification == "cpu_exact"
+                    && (matches!(r.compute.as_str(), "cpu" | "data_local")
+                        || (r.compute == "prefer_gpu" && r.cpu_fallback))
             }
             tier if GPU_TIERS.contains(&tier) => {
-                matches!(r.compute.as_str(), "prefer_gpu" | "gpu_only") && self.peak_vram_mb > 0
+                matches!(r.compute.as_str(), "prefer_gpu" | "gpu_only")
+                    && self.peak_vram_mb > 0
+                    && self.execution_verification != "cpu_exact"
             }
             _ => false,
         }
@@ -1826,4 +1848,29 @@ pub fn synthetic_v4_pair(
         return None;
     }
     Some((compiled_req, preview, finding))
+}
+
+#[cfg(test)]
+mod validation_tests {
+    use super::*;
+
+    #[test]
+    fn v4_primary_metric_device_label_and_peak_must_agree() {
+        let (req, preview, mut result) = synthetic_v4_pair("factor_mining", 4_102_444_800).unwrap();
+        result.primary_metric_value = "0.0415000".into();
+        assert!(result.valid(&req, &preview.digest));
+        result.peak_vram_mb = 2048;
+        assert!(!result.valid(&req, &preview.digest));
+        result.peak_vram_mb = 0;
+        result.primary_metric_value = "9999".into();
+        assert!(!result.valid(&req, &preview.digest));
+        result.rank_ic = None;
+        assert!(!result.valid(&req, &preview.digest));
+        result.rank_ic = Some("9999".into());
+        assert!(!result.valid(&req, &preview.digest));
+        let (gpu, preview, mut finding) =
+            synthetic_v4_pair("factor_correlation", 4_102_444_800).unwrap();
+        finding.execution_verification = "cpu_exact".into();
+        assert!(!finding.valid(&gpu, &preview.digest));
+    }
 }

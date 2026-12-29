@@ -1555,6 +1555,57 @@ class Case(unittest.TestCase):
             self.db.execute("SELECT COUNT(inclusive) FROM pairs").fetchone()[0], 0
         )
 
+    def test_acceptance_uses_raw_evidence_even_when_display_rounds_up(self):
+        from fertile_finance.data_layer.option_history.acceptance import check
+
+        pair = "strict_inclusive"
+        for issue, denominator in (
+            ("coverage", "other"),
+            ("reverse_coverage", "base"),
+            ("agreement", "signed"),
+            ("weighted", "premium"),
+        ):
+            for delta in (0, -1, 1, -300_000_000):
+                c = dict(
+                    pair=pair,
+                    base=300_000_000,
+                    other=300_000_000,
+                    matched=270_000_000,
+                    signed=300_000_000,
+                    agreed=270_000_000,
+                    premium="300000000",
+                    agreed_premium="270000000",
+                    coverage="0.9",
+                    agreement="0.9",
+                    weighted="0.9",
+                    max_weight="0.1",
+                    effective="20",
+                    quote_rate="1",
+                )
+                c[denominator] = 300_000_000 + delta
+                report = dict(
+                    comparisons=[c],
+                    trades=300_000_000,
+                    signed=300_000_000,
+                    rejected=0,
+                    conflicts=0,
+                    source_conflicts=0,
+                    interruptions=0,
+                    sources=[
+                        dict(kind=k, ready=1, total=1, empty=0) for k in pair.split("_")
+                    ],
+                )
+                self.db.execute(
+                    "INSERT OR REPLACE INTO reports VALUES(?,?,?)",
+                    (DAY, SYN, json.dumps(report)),
+                )
+                out = check(self.db, SYN, D0, D0, pair, coverage="0.9")
+                with self.subTest(issue=issue, delta=delta):
+                    self.assertEqual(out["passed"], delta in (0, -1))
+                    self.assertEqual(
+                        issue in out["sessions"][0]["issues"], not out["passed"]
+                    )
+
     def test_partial_ordered_rechecked_once_and_both_coverage_directions_required(self):
         from fertile_finance.data_layer.option_history.acceptance import check
 

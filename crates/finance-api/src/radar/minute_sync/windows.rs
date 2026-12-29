@@ -16,11 +16,7 @@ pub(super) fn first_due(end: Clock) -> i64 {
 }
 
 pub(super) fn day_limit(now: Clock) -> NaiveDate {
-    if now.minute() >= 18 * 60 {
-        now.day.succ_opt().unwrap_or(now.day)
-    } else {
-        now.day
-    }
+    now.trade_date_limit(true)
 }
 
 pub(super) fn close(day: NaiveDate, symbol: &str, cfg: &Config) -> u16 {

@@ -421,6 +421,12 @@ async fn radar_watermarks_and_coverage_drill_down_from_gaps_to_partition_receipt
             )
             .unwrap();
         }
+        db.execute_batch(
+            "CREATE TABLE published_sessions AS
+            SELECT kind,object_id,manifest_digest,'MSFT' AS symbol,'2025-11-26' AS day
+            FROM publish_watermarks WHERE visibility_partition='dev' AND kind='dataset_bars';",
+        )
+        .unwrap();
         // An independent dev product cannot advance the IBKR snapshot watermark.
         db.execute(
             "INSERT INTO publish_watermarks SELECT kind, 'feeds/thetadata/synthetic', 'dev',
@@ -496,6 +502,75 @@ async fn radar_watermarks_and_coverage_drill_down_from_gaps_to_partition_receipt
     assert_eq!(parts[0]["settled_sparse"], true);
     assert_eq!(parts[0]["settled_sparse_detail"]["confirmations"], 2);
     assert_eq!(parts[0]["settled_sparse_detail"]["observed_minutes"], 2);
+
+    let (_, report) = get_json(
+        &app,
+        "/api/v1/market/radar/watermarks?source=options&symbol=SPY",
+    )
+    .await;
+    let detail = &report["partitions"][0];
+    assert_eq!(detail["state"], "done");
+    assert_eq!(detail["gap_class"], "regular_bar");
+    assert_eq!(
+        detail["archive_replicas_verified"], false,
+        "restored tape is independent"
+    );
+    let db = Connection::open(&opt_path).unwrap();
+    db.execute_batch("CREATE TABLE cold_study(day,root,digest);")
+        .unwrap();
+    db.execute(
+        "INSERT INTO cold_study VALUES ('2025-11-26','SPY',?)",
+        ["a".repeat(64)],
+    )
+    .unwrap();
+    let (_, report) = get_json(
+        &app,
+        "/api/v1/market/radar/watermarks?source=options&symbol=SPY",
+    )
+    .await;
+    let detail = &report["partitions"][0];
+    assert_eq!(detail["state"], "archived");
+    assert_eq!(detail["receipt_sha256"], "a".repeat(64));
+    assert_eq!(detail["archive_replicas_verified"], true);
+    let (status, report) = get_json(&app, "/api/v1/market/radar/coverage?symbol=SPY&expiry=2025-12-19&strike=500&right=C&start=2025-11-26&end=2025-11-26").await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["days"][0]["state"], "pending");
+    assert!(
+        report["days"][0]["minutes"]
+            .as_str()
+            .unwrap()
+            .bytes()
+            .all(|b| b == b'w')
+    );
+    let (status, report) = get_json(
+        &app,
+        "/api/v1/market/radar/prints?root=SPY&session_date=2025-11-26&unusual=true",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["pending"], true);
+    let tape = Connection::open(&tape_path).unwrap();
+    tape.execute_batch(
+        "UPDATE tape_days SET conflicts=1 WHERE day='2025-11-26';
+             INSERT INTO tape_series(day,symbol,trades,unpaired,corrections,first_ms,last_ms)
+             VALUES ('2025-11-26','SYN',1,0,0,0,0);
+             INSERT INTO print_conflicts VALUES ('2025-11-26','SYN','C',0,'{}');",
+    )
+    .unwrap();
+    let (_, report) = get_json(
+        &app,
+        "/api/v1/market/radar/watermarks?source=tape&start=2025-11-26&end=2025-11-26",
+    )
+    .await;
+    assert_eq!(report["partitions"][0]["symbol"], "SPY");
+    assert_eq!(report["partitions"][0]["state"], "archived");
+    assert_eq!(report["partitions"][1]["state"], "conflict");
+    assert!(
+        !report["sources"][0]["sample_gap_symbols"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("SPY"))
+    );
 
     // Verify additive watermarks & per-day receipt on /api/v1/market/radar/coverage
     let (cov_status, cov_body) = get_json(
@@ -662,13 +737,17 @@ async fn radar_option_overlay_enforces_license_and_blocks_future_quotes_and_t_pl
     }
     fs::set_permissions(&opt_path, fs::Permissions::from_mode(0o600)).unwrap();
 
+    let mut config = radar_config(true);
+    config
+        .theta
+        .as_mut()
+        .unwrap()
+        .multipliers
+        .insert("TEST1".into(), 50);
     let mut sources = MarketReadSources::default();
-    let owner = Owner::attach(
-        &mut sources,
-        Some(radar_config(true)),
-        data_root.clone(),
-        || Ok(synthetic_ib_config()),
-    )
+    let owner = Owner::attach(&mut sources, Some(config), data_root.clone(), || {
+        Ok(synthetic_ib_config())
+    })
     .unwrap()
     .unwrap();
     let sock_app = radar_router(
@@ -720,6 +799,45 @@ async fn radar_option_overlay_enforces_license_and_blocks_future_quotes_and_t_pl
             assert!(ots <= bar_570_close_ns);
         }
     }
+
+    let overlay_url = "/api/v1/market/radar/option-overlay?session_date=2025-11-26&minute=570";
+    for delta in [60_000_000_000, 50_000_000_000, 1] {
+        let cutoff = bar_570_close_ns - delta;
+        let (status, before) = get_json(
+            &sock_app,
+            &format!("{overlay_url}&symbol=SPY&bar_close_ns={cutoff}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(before["underlying_bar"].is_null());
+        if delta > 1 {
+            assert!(before["skew_summary"]["reference_spot"].is_null());
+        } else {
+            // A Greek published by now may independently supply a spot.
+            assert_eq!(before["skew_summary"]["reference_spot"], "500.5");
+        }
+    }
+    overlay_evidence(&sock_app, &opt_path, overlay_url, bar_570_close_ns).await;
+    let study = Connection::open(&opt_path).unwrap();
+    study
+        .execute_batch("CREATE TABLE cold_study(day,root,digest);")
+        .unwrap();
+    study
+        .execute(
+            "INSERT INTO cold_study VALUES ('2025-11-26','SPY',?)",
+            ["a".repeat(64)],
+        )
+        .unwrap();
+    let url = format!("{overlay_url}&symbol=SPY");
+    assert_eq!(
+        get_json(&sock_app, &url).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    study.execute("DELETE FROM cold_study", []).unwrap();
+    assert_eq!(
+        get_json(&sock_app, &url).await.1["activity_summary"],
+        overlay["activity_summary"]
+    );
 
     // Attempt to pass bar_close_ns beyond the bar close -> rejected 400!
     let (bad_status, _) = get_json(
@@ -774,6 +892,103 @@ async fn radar_option_overlay_enforces_license_and_blocks_future_quotes_and_t_pl
         denied_body["error"]["code"],
         "market_read_source_unavailable"
     );
+}
+
+async fn overlay_evidence(app: &Router, path: &Path, url: &str, close_ns: i64) {
+    let db = Connection::open(path).unwrap();
+    let print = json!({"price":"2","size":"3","side":"buy","bid":"1","ask":"2",
+        "available_ns":(close_ns-50_000_000_000).to_string()});
+    let mut late = print.clone();
+    late["available_ns"] = (close_ns + 1).to_string().into();
+    let mut opposite = print.clone();
+    opposite["side"] = "sell".into();
+    let mut different = print.clone();
+    different["price"] = "1".into();
+    for root in ["TEST1", "TEST2"] {
+        db.execute("INSERT INTO pairs(day,root,ms,expiry,strike,right,seq,exchange,condition,disputed,live,ordered,strict,inclusive)
+            VALUES ('2025-11-26',?1,34201000,'2025-12-19',500000,'C',1,1,0,0,?2,?3,NULL,NULL),
+                   ('2025-11-26',?1,34201000,'2025-12-19',500000,'C',2,1,40,0,?2,NULL,NULL,NULL),
+                   ('2025-11-26',?1,34201000,'2025-12-19',500000,'C',3,1,0,1,?2,NULL,NULL,NULL),
+                   ('2025-11-26',?1,34201000,'2025-12-19',500000,'C',4,1,0,0,NULL,NULL,?2,NULL),
+                   ('2025-11-26',?1,34201000,'2025-12-19',500000,'C',5,1,0,0,?2,?5,NULL,NULL),
+                   ('2025-11-26',?1,34201000,'2025-12-19',500000,'C',6,1,0,0,NULL,NULL,?2,?4),
+                   ('2025-11-26',?1,34201000,'2025-12-19',500000,'P',7,1,0,0,NULL,NULL,?4,?4)",
+            params![root,print.to_string(),late.to_string(),opposite.to_string(),different.to_string()]).unwrap();
+        for minute in [570, 571] {
+            let (status, result) = get_json(
+                app,
+                &format!(
+                    "{}&symbol={root}",
+                    url.replace("minute=570", &format!("minute={minute}"))
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{result}");
+            let summary = &result["activity_summary"];
+            assert_eq!(summary["call_volume"], "9");
+            assert_eq!(summary["put_volume"], "3");
+            assert_eq!(summary["net_signed_volume"], "0");
+            assert_eq!(
+                summary["call_premium"],
+                if root == "TEST1" { "900" } else { "0" }
+            );
+            assert_eq!(
+                summary["put_premium"],
+                if root == "TEST1" { "300" } else { "0" }
+            );
+            assert_eq!(result["chain"][0]["trade_count"], 3);
+        }
+    }
+
+    // Insert in reverse sequence order. The quote and OI clocks are independent.
+    db.execute(
+        "WITH RECURSIVE dates(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM dates WHERE n<26),
+                   strikes(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM strikes WHERE x<1000)
+                INSERT INTO contracts(day,root,expiry,strike,right,oi,oi_ns)
+                SELECT date('2025-10-30','+'||n||' day'),'MSFT','2025-12-19',x*1000,'C',n,?1+n
+                FROM dates CROSS JOIN strikes",
+        [close_ns - 1000],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO contracts(day,root,expiry,strike,right,oi,oi_ns)
+                   VALUES ('2025-11-26','MSFT','2025-12-19',1000,'C',999,?1)",
+        [close_ns + 1],
+    )
+    .unwrap();
+    for (offset, delay, iv) in [(1, 1, "0.2"), (2, 2, "0.3"), (3, -1, "0.4")] {
+        let body = json!({"available_ns": (close_ns-delay).to_string(), "iv":iv});
+        db.execute(
+            "INSERT INTO greeks(day,root,expiry,strike,right,ms,body)
+                    VALUES ('2025-11-26','MSFT','2025-12-19',1000,'C',?1,?2)",
+            params![34_200_000 + offset, body.to_string()],
+        )
+        .unwrap();
+    }
+    let mut prior = 0;
+    for n in [24_999, 25_000, 25_001] {
+        db.execute(
+            "WITH RECURSIVE seq(i) AS (VALUES(?1) UNION ALL SELECT i-1 FROM seq WHERE i>?2)
+            INSERT INTO pairs(day,root,ms,expiry,strike,right,seq,exchange,condition,live)
+            SELECT '2025-11-26','MSFT',34201000,'2025-12-19',1000,'C',i,1,0,?3 FROM seq",
+            params![n, prior + 1, print.to_string()],
+        )
+        .unwrap();
+        prior = n;
+        let limit = if n == 25_000 { 64 } else { 1 };
+        let (status, result) =
+            get_json(app, &format!("{url}&symbol=MSFT&max_contracts={limit}")).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        let summary = &result["activity_summary"];
+        assert_eq!(summary["total_volume"], (n * 3).to_string());
+        assert_eq!(summary["call_premium"], (n * 600).to_string());
+        assert_eq!(summary["total_visible_oi"], "26000");
+        assert_eq!(summary["excluded_future_oi"], 1);
+        assert_eq!(result["chain"][0]["iv"], "0.3");
+        assert_eq!(result["chain"].as_array().unwrap().len(), limit);
+    }
+    let (_, result) = get_json(app, &format!("{url}&symbol=MSFT&expiry=2025-12-12")).await;
+    assert_eq!(result["activity_summary"]["visible_contracts"], 0);
 }
 
 #[tokio::test]
@@ -945,6 +1160,69 @@ async fn factor_screener_serves_exact_decimals_filters_universes_and_rejects_flo
     let (st_lat, err_lat) = get_json(&app, "/api/v1/factors/screener?version=latest").await;
     assert_eq!(st_lat, StatusCode::BAD_REQUEST);
     assert_eq!(err_lat["error"]["code"], "mutable_version_forbidden");
+
+    let mut tied = valid_snapshot.clone();
+    tied["items"][1] = tied["items"][0].clone();
+    tied["items"][1]["object_ref"]["kind"] = json!("factor_definition");
+    tied["items"][1]["object_ref"]["digest"] = json!(format!("sha256:{}", "4".repeat(64)));
+    for _ in 0..2 {
+        tied["items"].as_array_mut().unwrap().reverse();
+        write_private_json(&snap_path, &tied);
+        for limit in [1, 2, 100] {
+            let base = format!(
+                "/api/v1/factors/screener?universe=us_liquid_500&version=1.0.0&limit={limit}"
+            );
+            let (status, first) = get_json(&app, &base).await;
+            assert_eq!(status, StatusCode::OK);
+            let mut items = first["items"].as_array().unwrap().clone();
+            if limit == 1 {
+                let cursor = first["next_cursor"].as_str().unwrap();
+                assert_eq!(cursor, "1@alpha/rev_5d@1.0.0@factor_definition");
+                let (status, next) = get_json(&app, &format!("{base}&after={cursor}")).await;
+                assert_eq!(status, StatusCode::OK);
+                assert!(next["next_cursor"].is_null());
+                items.extend_from_slice(next["items"].as_array().unwrap());
+            }
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0]["object_ref"]["kind"], "factor_definition");
+            assert_eq!(items[1]["object_ref"]["kind"], "factor_panel");
+        }
+    }
+
+    let tiny = format!("0.{}1", "0".repeat(31));
+    let negative = format!("-{tiny}");
+    let excess = format!("1.{}1", "0".repeat(31));
+    let mut precise = valid_snapshot.clone();
+    let huge = format!("{}.{}", "9".repeat(48), "1".repeat(32));
+    precise["items"][0]["turnover"] = json!(&huge);
+    precise["items"][1]["turnover"] = json!("0");
+    precise["items"][0]["max_pairwise_corr"] = json!("1.0000");
+    precise["items"][1]["max_pairwise_corr"] = json!("-1");
+    write_private_json(&snap_path, &precise);
+    let (status, page) = get_json(&app, "/api/v1/factors/screener").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["items"][0]["turnover"], huge);
+    let (status, legacy) =
+        get_json(&app, "/api/v1/factors/screener?after=1@alpha/rev_5d@1.0.0").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(legacy["items"].as_array().unwrap().len(), 1);
+    for (path, value) in [
+        ("/turnover", negative.clone()),
+        ("/max_pairwise_corr", excess.clone()),
+        ("/max_pairwise_corr", format!("-{excess}")),
+        ("/universes/0/rows/0/traded_value", negative.clone()),
+        ("/universes/0/rows/0/percentile", negative),
+        ("/universes/0/rows/0/percentile", format!("10{tiny}")),
+        ("/coverage_ratio", excess),
+        ("/turnover", "9".repeat(49)),
+    ] {
+        let mut bad = valid_snapshot.clone();
+        *bad["items"][0].pointer_mut(path).unwrap() = json!(value);
+        write_private_json(&snap_path, &bad);
+        let (status, error) = get_json(&app, "/api/v1/factors/screener").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(error["error"]["code"], "factor_screener_invalid");
+    }
 
     // Raw JSON float in snapshot file is rejected 500
     let mut bad_float = valid_snapshot.clone();
@@ -1171,8 +1449,37 @@ async fn research_catalog_and_lineage_traverse_active_pointer_metadata_dependenc
 
     let app = router(AppState {
         data_root,
-        research_root,
+        research_root: research_root.clone(),
     });
+
+    let sheet_path=research_root.join("releases/rel_20261226_v1/objects/library_source/notes@reversal_note/r3/compat-record.v1.json");
+    std::fs::create_dir_all(sheet_path.parent().unwrap()).unwrap();
+    let mut sheet_doc = json!({"new_ref":sheet_ref,"adapter_kind":"legacy_sheet_export","old_refs":["sheet:legacy:gid=0@42"],
+        "diagnostics":{"title":"Macro Regime Checklist","observed_revision":42,"file_id":"private"}});
+    write_private_json(&sheet_path, &sheet_doc);
+    let endpoint = "/api/v1/research/lineage?kind=library_source&id=notes/reversal_note&version=r3";
+    let (status, sheet) = get_json(&app, endpoint).await;
+    assert_eq!(status, StatusCode::OK, "{sheet}");
+    let metadata = &sheet["root"]["metadata"];
+    assert_eq!(metadata["title"], "Macro Regime Checklist");
+    assert_eq!(metadata["source_reference"]["revision"], "42");
+    assert!(!metadata.to_string().contains("private"));
+    sheet_doc["details"] = json!({"title":"Legacy details"});
+    sheet_doc["metadata"] = json!({"title":"Explicit metadata"});
+    write_private_json(&sheet_path, &sheet_doc);
+    assert_eq!(
+        get_json(&app, endpoint).await.1["root"]["metadata"]["title"],
+        "Explicit metadata"
+    );
+    let previous=research_root.join("releases/rel_20261226_v1/objects/library_source/notes__reversal_note/r3/compat-record.v1.json");
+    std::fs::create_dir_all(previous.parent().unwrap()).unwrap();
+    std::fs::rename(&sheet_path, &previous).unwrap();
+    sheet_doc.as_object_mut().unwrap().remove("metadata");
+    write_private_json(&previous, &sheet_doc);
+    assert_eq!(
+        get_json(&app, endpoint).await.1["root"]["metadata"]["title"],
+        "Legacy details"
+    );
 
     // 1. Catalog query with pagination & category filter
     let (st_cat, cat_p1) =
@@ -1284,6 +1591,48 @@ async fn research_catalog_and_lineage_traverse_active_pointer_metadata_dependenc
     )
     .await;
     assert_eq!(st_conflict, StatusCode::CONFLICT);
+
+    // A stale digest of the same slot must not consume the live path.
+    let mut stale = dag_ref.clone();
+    stale["digest"] = json!(format!("sha256:{}", "1".repeat(64)));
+    for deps in [
+        vec![panel_ref.clone(), corr_ref.clone()],
+        vec![corr_ref.clone(), panel_ref.clone()],
+    ] {
+        let mut graph = lineage_doc.clone();
+        graph["catalog_manifest"]["entries"] = json!([
+            mk_env(&study2_ref, deps, vec![], vec![]),
+            mk_env(&panel_ref, vec![stale.clone()], vec![], vec![]),
+            mk_env(&corr_ref, vec![dag_ref.clone()], vec![], vec![]),
+            mk_env(&dag_ref, vec![bars_ref.clone()], vec![], vec![]),
+            mk_env(&bars_ref, vec![], vec![], vec![]),
+        ]);
+        graph["catalog_manifest"]["count"] = json!(5);
+        graph["object_metadata"] = json!({});
+        graph["old_to_new_map"] = json!({});
+        write_private_json(
+            &research_root.join("releases/rel_20261226_v1/catalog/lineage-index.v1.json"),
+            &graph,
+        );
+        let (status, result) = get_json(
+            &app,
+            "/api/v1/research/lineage?kind=study_run&id=studies/combo_opt_v2&version=1",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["forward_dependencies"].as_array().unwrap().len(), 5);
+        assert_eq!(result["edges"].as_array().unwrap().len(), 5);
+        assert_eq!(result["integrity"]["dangling_refs_count"], 1);
+        let refs = result["forward_dependencies"].as_array().unwrap();
+        assert!(
+            refs.iter()
+                .any(|n| n["object_ref"] == stale && n["envelope"].is_null())
+        );
+        assert!(
+            refs.iter()
+                .any(|n| n["object_ref"] == bars_ref && n["envelope"].is_object())
+        );
+    }
 }
 
 #[tokio::test]
@@ -1386,6 +1735,27 @@ async fn research_capacity_returns_unconfigured_defaults_and_validates_colab_and
     assert_eq!(cap["nodes"][1]["node_id"], "workstation-24h-a");
     assert_eq!(cap["nodes"][1]["verification_mode"], "hardware_verified");
     assert_eq!(cap["nodes"][1]["vram_mb"], 23040);
+
+    let mut nodes: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&nodes_path).unwrap()).unwrap();
+    let mut smaller = json!({
+        "index": 1, "model_name": "NVIDIA T4", "total_vram_mb": 15360, "free_vram_mb": 14000
+    });
+    let primary = nodes[0]["gpu_devices"][0].clone();
+    for devices in [json!([smaller, primary]), json!([primary, smaller]), {
+        smaller["total_vram_mb"] = json!(23040);
+        json!([primary, smaller])
+    }] {
+        nodes[0]["gpu_devices"] = devices;
+        write_private_json(&nodes_path, &nodes);
+        let (status, cap) = get_json(&app, "/api/v1/research/capacity").await;
+        assert_eq!(status, StatusCode::OK, "{cap}");
+        let node = &cap["nodes"][1];
+        assert_eq!(node["gpu_tier"], "L4");
+        assert_eq!(node["gpu_model"], "NVIDIA L4");
+        assert_eq!(node["vram_mb"], 23040);
+        assert_eq!(node["free_vram_mb"], 22000);
+    }
 
     // 3. Simulated node forging hardware_verified MUST be rejected 500!
     write_private_json(

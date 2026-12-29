@@ -80,6 +80,8 @@ api:
 
 ## 静态参考合约
 
+`radar-evidence` 按写入当日的 `references_only` 标记读取能力。静态模式只计算获准且尚未到期的核心参考合约，按应采集的行数计入分母，掉线仍计缺口。扫描榜、持仓保护和本地日线关闭，Theta 的 `history_only` 不要求实时流。无 IB 的本地历史仍可独立启用。旧记录缺少模式时保留旧口径与原始计数，跨口径区间返回 `mixed_modes=true`，须分开核验。日内重启改变口径时 `same_config=false`。
+
 - 实时按 core 与 locked 的并集确认，历史按 full_market.references 指定每个合约的起点。历史队列默认间隔 1500 ms，最多 3 个在途请求。必须校验 Gateway、合约身份及实际许可。未授权或不匹配时留缺口，不用 ETF 替代指数。
 - 支持 CBOE 的 SPX、XSP、VIX、VVIX、RUT，NASDAQ 的 NDX，DJI 的 INDU，以及 NYSE、NASD 各自的 TICK、TRIN、AD、VOL（例如 TICK-NYSE）。TICK 允许负数和零。AD/VOL 的 BidPrice、AskPrice、BidSize 表示上涨、下跌、持平家数或量，分别返回 advancing、declining、unchanged，接收这些分量即更新活性。
 - 期货用 ROOT-YYYYMMDD 写实际到期日。交易所与乘数取自 [reference.rs](../../crates/finance-ib/src/market/reference.rs)。CFE 的 VX 对应 VIX ×1000，VXM 对应 VXM ×100。CME 支持 ES、NQ、RTY、SOFR、6E，CBOT 支持 YM、ZN、ZB，COMEX 支持 GC，NYMEX 支持 CL。到期后须人工审批下个合约。

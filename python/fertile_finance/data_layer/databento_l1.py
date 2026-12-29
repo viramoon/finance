@@ -73,13 +73,18 @@ def book(base: Path, series: Series, guard):
     def update(symbol, schema, values):
         key = symbol, schema
         with lock:
-            prior = rows.get(key)
-            if prior and (values["ts_event"], values["sequence"]) < (
-                prior[1]["ts_event"],
-                prior[1]["sequence"],
-            ):
+            received = time_ns()
+            if values["ts_event"] > received:
                 return
-            rows[key] = (time_ns(), values.copy())
+            prior = rows.get(key)
+            # After clock rollback the stored receipt is no longer current.
+            if prior and prior[0] <= received:
+                if (values["ts_event"], values["sequence"]) < (
+                    prior[1]["ts_event"],
+                    prior[1]["sequence"],
+                ):
+                    return
+            rows[key] = (received, values.copy())
             rows.move_to_end(key)
             if len(rows) > 100000:
                 rows.popitem(last=False)

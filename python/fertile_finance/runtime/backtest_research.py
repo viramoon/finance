@@ -23,7 +23,7 @@ from .backtest_review import (
     review_payload,
 )
 from ..core.epoch import require_bar_timestamps, unix_nanos
-from ..core.research_decimal import EXACT_RESEARCH_CONTEXT
+from ..core.research_decimal import EXACT_RESEARCH_CONTEXT, RESEARCH_CONTEXT
 from ..data_layer.research_catalog import CENT, ResearchError, iso_date
 from ..data_layer.replay_session import research_interval
 from ..domain.research_windows import (
@@ -147,18 +147,19 @@ class DailySma(Strategy):
             )
             return
         px = (tick.ask_price if side == OrderSide.BUY else tick.bid_price).as_decimal()
-        if side == OrderSide.BUY:
-            required_cash = px * size + COMMISSION
-            if required_cash > self.cash:
-                self.block(
-                    decision.ts_event,
-                    tick.ts_event,
-                    size,
-                    volume,
-                    "insufficient_cash",
-                    cash_shortfall=required_cash - self.cash,
-                )
-                return
+        with localcontext(EXACT_RESEARCH_CONTEXT, prec=80):
+            # quantity is signed: a sale can cost more than its proceeds.
+            shortfall = px * quantity + COMMISSION - self.cash
+        if shortfall > 0:
+            self.block(
+                decision.ts_event,
+                tick.ts_event,
+                size,
+                volume,
+                "insufficient_cash",
+                cash_shortfall=shortfall,
+            )
+            return
         order = self.order_factory.market(
             self.instrument,
             side,
@@ -203,8 +204,27 @@ class DailySma(Strategy):
                     "Invalid target from the strategy evaluator",
                 )
             day = self.days[bar.ts_event]
-            self.equity[day] = self.cash + self.shares_held * close
+            with localcontext(EXACT_RESEARCH_CONTEXT, prec=80):
+                self.equity[day] = self.cash + self.shares_held * close
             self.intent = decision
+
+    def record_pending_intent(self):
+        if self.intent is None:
+            return
+        decision, self.intent = self.intent, None
+        size = abs(int(decision.target_shares) - self.shares_held)
+        if size:
+            self.review_blocked.append(
+                blocked_order(
+                    instrument_id=str(self.instrument),
+                    signal_session=self.days[decision.ts_event],
+                    execution_session=None,
+                    reason="run_ended",
+                    status="blocked",
+                    requested_quantity=size,
+                    filled_quantity=0,
+                )
+            )
 
     def on_order_filled(self, event):
         plan = self.orders[event.client_order_id]
@@ -232,8 +252,9 @@ class DailySma(Strategy):
         plan.filled = int(quantity)
         change = plan.filled if plan.side == OrderSide.BUY else -plan.filled
         self.shares_held += change
-        self.traded_notional[self.days[event.ts_event]] = quantity * price
-        self.cash -= change * price + fee
+        with localcontext(EXACT_RESEARCH_CONTEXT, prec=80):
+            self.traded_notional[self.days[event.ts_event]] = quantity * price
+            self.cash -= change * price + fee
         if self.cash < 0 or self.shares_held not in (0, self.shares):
             raise ResearchError(
                 "execution_audit_failed", "Simulated position or cash is inconsistent"
@@ -359,12 +380,18 @@ def simulate(instrument, bars, days, fast, slow, shares, *, backend=None):
                 "execution_audit_failed",
                 "An engine order did not produce exactly its audited fill",
             )
+        strategy.record_pending_intent()
         return result, strategy
     finally:
         engine.dispose()
 
 
 def run_research(root, request, *, backend=None):
+    with localcontext(RESEARCH_CONTEXT):
+        return _run_research(root, request, backend=backend)
+
+
+def _run_research(root, request, *, backend=None):
     def request_day(value):
         try:
             instant = datetime.fromisoformat(value)
@@ -410,7 +437,9 @@ def run_research(root, request, *, backend=None):
     ending_equity = strategy.equity[days[bars[-1].ts_event]]
     actual_start, actual_end = days[bars[0].ts_event], days[bars[-1].ts_event]
     turnover = {
-        day: strategy.traded_notional.get(day, Decimal(0)) / strategy.equity[prior]
+        day: strategy.traded_notional[day] / strategy.equity[prior]
+        if day in strategy.traded_notional
+        else Decimal(0)
         for prior, day in pairwise(sorted(strategy.equity))
     }
     report = {
@@ -431,7 +460,10 @@ def run_research(root, request, *, backend=None):
         "execution": "signal_at_close_next_session_close",
         "metrics": metrics(strategy.equity),
         "windows": daily_coverage_windows(
-            strategy.equity, actual_end, turnover=turnover
+            {day: value for day, value in strategy.equity.items() if value > 0},
+            actual_end,
+            turnover=turnover,
+            longest_through_end=True,
         ),
         "audit": {
             "fills": len(strategy.fill_ids),

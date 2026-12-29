@@ -133,6 +133,15 @@ def lane(event: dict) -> str:
     kind, details = event["kind"], event["details"]
     if details.get("category") == "news":
         return "news"
+    if (
+        event.get("source") in {"bea-calendar", "bls-calendar"}
+        and event.get("measure") == "schedule"
+        and event.get("series") == event.get("period") == event.get("release_id")
+        and details.get("status") in {"TENTATIVE", "CONFIRMED", "CANCELLED"}
+        and "review_schema" not in details
+        and kind in {"capture", "schedule_moved", "withdrawn"}
+    ):
+        return "calendar"
     if kind in ("survey", "nowcast", "bound", "retrospective"):
         return kind
     if (

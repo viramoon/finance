@@ -12,6 +12,7 @@ from .databento_hot import HOT, L1, SECOND, HotCache, integer
 from .databento_l1 import book, latest
 from .databento_store import (
     MINI,
+    ListingConflict,
     START,
     actions,
     cancel,
@@ -178,13 +179,13 @@ def _fine(rows, schema: str, hot: HotCache):
             raise ValueError("unapproved hot symbol")
         group = groups.setdefault((day, symbol), [])
         group.append({"schema": schema, **row, "symbol": symbol})
-        count += 1
         if len(group) >= 4096:
-            hot.write(symbol, schema, day, group)
+            if hot.write(symbol, schema, day, group):
+                count += len(group)
             group.clear()
     for (day, symbol), batch in groups.items():
-        if batch:
-            hot.write(symbol, schema, day, batch)
+        if batch and hot.write(symbol, schema, day, batch):
+            count += len(batch)
     return count
 
 
@@ -224,10 +225,15 @@ def _inputs(base, cfg, history, selected, hot, cached, guard, follow):
                 continue
             with store(base) as db:
                 version = "file:" + schema + ":" + file_digest(path)
-                if db.execute(
-                    "SELECT 1 FROM imports WHERE feed=? AND key=?",
-                    (series.identity, version),
-                ).fetchone():
+                # The immutable import ledger cannot prove that a hot chunk still
+                # resides locally. An explicit submission must recheck admission.
+                if (
+                    schema not in HOT
+                    and db.execute(
+                        "SELECT 1 FROM imports WHERE feed=? AND key=?",
+                        (series.identity, version),
+                    ).fetchone()
+                ):
                     cached[key] = rev
                     continue
                 with _rows(path, series, schema) as rows:
@@ -240,9 +246,10 @@ def _inputs(base, cfg, history, selected, hot, cached, guard, follow):
                 if version != "file:" + schema + ":" + file_digest(path):
                     raise ValueError("equity input changed during ingestion")
                 guard.check()
-                db.execute(
-                    "INSERT INTO imports VALUES(?,?)", (series.identity, version)
-                )
+                if schema not in HOT:
+                    db.execute(
+                        "INSERT INTO imports VALUES(?,?)", (series.identity, version)
+                    )
             cached[key] = rev
         except Exception as exc:
             if not follow:
@@ -257,7 +264,8 @@ def _publish(base: Path, history: History, alias: str, guard: _Guard):
         db.execute("DELETE FROM interest WHERE expires<=?", (time_ns(),))
         pending = list(
             db.execute(
-                """SELECT day,symbol FROM received WHERE feed=? AND actual=expected AND archive IS NULL
+                """SELECT day,symbol FROM received r WHERE feed=? AND actual=expected AND archive IS NULL
+               AND NOT EXISTS (SELECT 1 FROM archive_review a WHERE (a.feed,a.day,a.symbol)=(r.feed,r.day,r.symbol))
                ORDER BY day DESC,symbol LIMIT 100""",
                 (series.identity,),
             )
@@ -266,15 +274,24 @@ def _publish(base: Path, history: History, alias: str, guard: _Guard):
             db.execute(
                 """SELECT day,symbol FROM interest JOIN received USING(feed,day,symbol)
                WHERE feed=? AND actual=expected AND archive IS NULL
-               ORDER BY priority DESC LIMIT 100""",
+               AND NOT EXISTS (SELECT 1 FROM archive_review a WHERE (a.feed,a.day,a.symbol)=(received.feed,received.day,received.symbol))
+               GROUP BY day,symbol ORDER BY max(priority) DESC, day DESC,symbol LIMIT 100""",
                 (series.identity,),
             )
         )
     count = 0
     for day, symbol in dict.fromkeys(urgent + pending):
         guard.check()
-        if resolve(base, history, alias, symbol, date.fromisoformat(day)):
-            count += 1
+        try:
+            if resolve(base, history, alias, symbol, date.fromisoformat(day)):
+                count += 1
+        except ListingConflict as exc:
+            with store(base) as db:
+                db.execute(
+                    "INSERT OR REPLACE INTO archive_review VALUES(?,?,?,?)",
+                    (series.identity, day, symbol, str(exc)),
+                )
+            record("databento", "data_anomaly")
         if count >= 100:
             break
     return count

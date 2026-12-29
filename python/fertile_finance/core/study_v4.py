@@ -276,6 +276,10 @@ def parse_pinned_object_ref(
         raise StudyV4Error(
             f"{field_name} kind {ref.kind!r} not in allowed kinds {tuple(allowed_kinds)}"
         )
+    # Match the URI representation without rewriting stored envelope bytes.
+    version = ref.version_key
+    if _POS_INT_DIGITS_RE.fullmatch(version) and int(version) <= 2**31 - 1:
+        return ObjectRef(ref.kind, ref.id, int(version), ref.digest)
     return ref
 
 
@@ -1527,7 +1531,7 @@ class MatrixResultManifestV4:
 
         if self.primary_metric_name != request.objective.primary_metric:
             raise StudyV4Error("primary_metric_name mismatch")
-        check_decimal_str(
+        _, primary = check_decimal_str(
             self.primary_metric_value, field_name="primary_metric_value", signed=True
         )
         if request.matrix_mode.tensor_shape[1] == 1 and self.rank_ic is not None:
@@ -1536,10 +1540,18 @@ class MatrixResultManifestV4:
             _, ic_val = check_decimal_str(
                 self.rank_ic, field_name="rank_ic", signed=True
             )
-            if abs(ic_val) > Decimal(1):
+            if ic_val.copy_abs() > Decimal(1):
                 raise StudyV4Error("rank_ic out of [-1, 1] bounds")
         if self.net_return is not None:
             check_decimal_str(self.net_return, field_name="net_return", signed=True)
+        if self.primary_metric_name in ("rank_ic", "net_return"):
+            field = (
+                self.rank_ic
+                if self.primary_metric_name == "rank_ic"
+                else self.net_return
+            )
+            if field is None or Decimal(field) != primary:
+                raise StudyV4Error("primary_metric_value differs from its named metric")
         if self.turnover is not None:
             check_decimal_str(self.turnover, field_name="turnover", signed=False)
         if not 1 <= len(self.emitted_refs) <= 64:
@@ -1564,7 +1576,14 @@ class MatrixResultManifestV4:
         ):
             raise StudyV4Error("Invalid execution_verification label")
 
+        if (
+            type(self.peak_vram_mb) is not int
+            or not 0 <= self.peak_vram_mb <= 1_048_576
+        ):
+            raise StudyV4Error("Invalid peak_vram_mb")
         if self.allocated_tier == "CPU":
+            if self.peak_vram_mb or self.execution_verification != "cpu_exact":
+                raise StudyV4Error("CPU requires zero peak_vram_mb and cpu_exact")
             if request.compute == "gpu_only" or (
                 request.compute == "prefer_gpu" and not request.cpu_fallback
             ):
@@ -1574,6 +1593,7 @@ class MatrixResultManifestV4:
         elif self.allocated_tier in GPU_TIERS:
             if (
                 request.compute not in ("prefer_gpu", "gpu_only")
+                or self.execution_verification == "cpu_exact"
                 or self.peak_vram_mb <= 0
             ):
                 raise StudyV4Error(

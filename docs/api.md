@@ -44,7 +44,7 @@ FERTILE_PROFILE=cloudbox cargo run --locked -p finance-api
 
 ## 行情与作业
 
-GET /api/v1/market/status 从 bar collector 持久状态读取各标的水位和新鲜度。没有状态文件时返回明确的缺失状态，collector 停止后会反映过期。可用性和精度验证见 [行情目录](../catalog/README.md)。Binance 的 profile 状态和 IBKR 的私有查询见 [第三批读契约](#第三批读契约)。
+GET /api/v1/market/status 从 bar collector 持久状态读取各标的水位和新鲜度。心跳以完整时差落在 [0, 11 秒) 为有效，闭合柱以 [0, max_age_seconds) 为新鲜，整数秒仅用于展示。未来心跳为 expired，未来闭合柱为 stale。本机顶档缓存也在接收时丢弃未来事件，不阻塞后续有效报价。没有状态文件时返回明确的缺失状态，collector 停止后会反映过期。可用性和精度验证见 [行情目录](../catalog/README.md)。Binance 的 profile 状态和 IBKR 的私有查询见 [第三批读契约](#第三批读契约)。
 
 IBKR 顶档订阅与权限验收由 `finance-ib` 的 Rust 接口和私有 CLI 提供。共享行情所有者通过 `finance_collector::line_budget::LineHandle` 提供行情线预算、确认的期权链与覆盖，在核对许可后接入第三批查询。Nasdaq TotalView 的页面焦点由所有者在进程内控制。[IBKR 顶档权限](integrations/ib.md#美股-l1-和-opra-权限验收) · [行情线预算](integrations/ib-line-budget.md) · [场所深度](integrations/ib.md#nasdaq-totalview-场所深度)
 

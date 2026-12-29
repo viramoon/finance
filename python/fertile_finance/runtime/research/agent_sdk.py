@@ -7,6 +7,8 @@ from dataclasses import replace
 from decimal import Decimal
 from hashlib import sha256
 import json
+import math
+import fcntl
 import os
 from pathlib import Path
 import re
@@ -247,6 +249,46 @@ def _contains_holdout_token(text: str) -> bool:
     return any(seg.lower() == "holdout" for seg in re.split(r"[/._:-]", text) if seg)
 
 
+def _pinned_bars(req: StudyRequestV4) -> ObjectRef:
+    refs = [ref for ref in req.dataset_refs if ref.kind == "dataset_bars"]
+    if not refs and req.universe_ref.kind == "dataset_bars":
+        return req.universe_ref
+    if len(refs) != 1:
+        raise StudyV4Error("Specify a single pinned bars dataset")
+    return refs[0]
+
+
+def _kernel_requirements(req: StudyRequestV4) -> None:
+    if req.task_type in ("factor_correlation", "factor_combination_search"):
+        _pinned_bars(req)
+    supported = {
+        "factor_mining": {"rank_ic", "ic_ir", "net_return"},
+        "factor_correlation": {"matrix_reconstruction"},
+        "deep_learning_factor": {"validation_huber_loss"},
+        "factor_combination_search": {"net_return", "net_sharpe"},
+    }
+    if req.objective.primary_metric not in supported[req.task_type]:
+        raise StudyV4Error("Unsupported primary metric for task")
+    if req.task_type == "deep_learning_factor":
+        if not req.dataset_refs:
+            raise StudyV4Error("The neural kernel requires a dataset")
+        normalize_neural_architecture(
+            req.search_space.architecture_id or "mlp_tabular_v1"
+        )
+    if req.task_type == "factor_mining":
+        templates = dict(req.search_space.param_grid).get("dag_template", ())
+        if set(templates) - {"cs_rank_pct_change", "winsorized_ema_spread"}:
+            raise StudyV4Error("Unsupported mining DAG template")
+    if req.task_type == "factor_combination_search":
+        n = len(req.factor_refs)
+        if (
+            not Decimal(req.constraints.min_single_weight) * n
+            <= 1
+            <= Decimal(req.constraints.max_single_weight) * n
+        ):
+            raise StudyV4Error("Factor weight bounds cannot sum to one")
+
+
 class ResearchAgentSDK:
     """Unified read-only exploration and controlled research.v4 queue SDK for Agents."""
 
@@ -397,10 +439,40 @@ class ResearchAgentSDK:
     def _save_catalog(self, catalog: CatalogIndex) -> None:
         _atomic_write_json(self._catalog_path, catalog.to_manifest_dict())
 
+    @contextmanager
+    def _workspace_lock(self):
+        # Only hold this across a short metadata transaction, never a kernel.
+        fd = os.open(self._root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
+    def _settle(self, rec, receipt=None, *, now=None):
+        grant = rec.get("derived_grant_id")
+        if grant and not rec.get("settled"):
+            with closing(PolicyGrantLedger(self._policy_ledger_path)) as ledger:
+                ledger.settle_charge(
+                    grant,
+                    actual_gpu_seconds=receipt.wall_seconds
+                    if receipt and receipt.allocated_tier != "CPU"
+                    else 0,
+                    actual_compute_units=receipt.compute_units_charged
+                    if receipt
+                    else "0",
+                    now_ts=now,
+                )
+            rec["settled"] = True
+        if receipt:
+            rec["wall_seconds"] = receipt.wall_seconds
+            rec["compute_units_charged"] = receipt.compute_units_charged
+
     def _sync_dev_snapshots_into_catalog(self) -> None:
-        cat = self._load_catalog()
-        if len(cat) > 0 or self._catalog_path.is_file():
-            self._save_catalog(cat)
+        with self._workspace_lock():
+            cat = self._load_catalog()
+            if len(cat) > 0 or self._catalog_path.is_file():
+                self._save_catalog(cat)
 
     def register_envelope(self, envelope: Envelope) -> Envelope:
         """Register a verified dev Envelope into the workspace CatalogIndex."""
@@ -412,10 +484,11 @@ class ResearchAgentSDK:
             raise HoldoutContaminationError(
                 "Holdout objects can never be registered into the Agent dev catalog"
             )
-        cat = self._load_catalog()
-        reg = cat.register(envelope)
-        self._save_catalog(cat)
-        return reg
+        with self._workspace_lock():
+            cat = self._load_catalog()
+            reg = cat.register(envelope)
+            self._save_catalog(cat)
+            return reg
 
     def _load_queue(self) -> dict[str, dict[str, Any]]:
         if not self._queue_path.is_file():
@@ -1536,6 +1609,7 @@ class ResearchAgentSDK:
                 req = StudyRequestV4.compile(encode(raw_dict), now_ts=now)
                 cat = self._load_catalog()
                 cat_map = {e.ref.identity_slot: e for e in cat.all_envelopes()}
+                _kernel_requirements(req)
                 validate_v4_submission_context(
                     req, catalog_envelopes=cat_map, now_ts=now
                 )
@@ -1803,144 +1877,161 @@ class ResearchAgentSDK:
             raw_dict = prepared.plan.to_canonical_dict()
         req = StudyRequestV4.compile(encode(raw_dict), now_ts=now)
 
-        self._inbox_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        draft_filename = f"{req.request_id}_v{req.version}_{req.key[:12]}.json"
-        draft_path = self._inbox_dir / draft_filename
-        if not draft_path.exists():
-            draft_path.write_bytes(req.canonical_bytes())
+        with self._workspace_lock():
+            self._inbox_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            draft_filename = f"{req.request_id}_v{req.version}_{req.key[:12]}.json"
+            draft_path = self._inbox_dir / draft_filename
+            if not draft_path.exists():
+                _atomic_write_json(draft_path, req.to_canonical_dict())
 
-        queue = self._load_queue()
-        existing = queue.get(req.key)
+            queue = self._load_queue()
+            existing = queue.get(req.key)
 
-        if mode == "draft":
-            if existing is None:
-                queue[req.key] = {
-                    "digest": req.key,
-                    "request_id": req.request_id,
-                    "research_id": req.research_id,
-                    "version": req.version,
-                    "task_type": req.task_type,
-                    "lifecycle_stage": "draft",
-                    "submitter": submitter,
-                    "draft_relpath": f"inbox/drafts/{draft_filename}",
-                    "canonical_plan": req.to_canonical_dict(),
-                    "attempts_used": 0,
-                    "max_attempts": req.limit,
-                    "completed_shards": 0,
-                    "total_shards": req.matrix_mode.max_parallel_shards,
-                    "controls": [],
-                    "result_manifest": None,
-                }
-                self._save_queue(queue)
-            return self._response(
-                command="submit",
-                ok=True,
-                status="draft_staged",
-                read_only=False,
-                data={
-                    **market_status,
-                    "digest": req.key,
-                    "request_id": req.request_id,
-                    "lifecycle_stage": "draft",
-                    "draft_relpath": f"inbox/drafts/{draft_filename}",
-                },
-                next_actions=[
-                    f"Trusted receiver should call submit(draft_id={req.request_id!r}, mode='publish')."
-                ],
-            )
-
-        # Trusted receiver/publisher validation, registration & publication:
-        cat = self._load_catalog()
-        cat_map = {e.ref.identity_slot: e for e in cat.all_envelopes()}
-        validate_v4_submission_context(req, catalog_envelopes=cat_map, now_ts=now)
-
-        check_study_clock(req, cat)
-        derived_grant_id: str | None = None
-        if self._policy_grant_path is not None and self._policy_grant_path.is_file():
-            pol = PolicyGrantV1.from_dict(
-                decode_strict_json(self._policy_grant_path.read_bytes())
-            )
-            with closing(PolicyGrantLedger(self._policy_ledger_path)) as ledger:
-                auth_res = ledger.evaluate_and_derive(
-                    pol,
-                    req,
-                    purpose="publish",
-                    submitter=submitter,
-                    catalog_envelopes=cat_map,
-                    now_ts=now,
+            if existing and existing["lifecycle_stage"] != "draft":
+                return self._response(
+                    command="submit",
+                    ok=True,
+                    status=existing["lifecycle_stage"],
+                    read_only=False,
+                    data=self._summarize_queue_record(existing),
                 )
-                if not auth_res.approved:
-                    raise PolicyGrantError(
-                        "Policy grant denied: " + ", ".join(auth_res.missing_items),
-                        missing_items=auth_res.missing_items,
+            if mode == "draft":
+                if existing is None:
+                    queue[req.key] = {
+                        "digest": req.key,
+                        "request_id": req.request_id,
+                        "research_id": req.research_id,
+                        "version": req.version,
+                        "task_type": req.task_type,
+                        "lifecycle_stage": "draft",
+                        "submitter": submitter,
+                        "draft_relpath": f"inbox/drafts/{draft_filename}",
+                        "canonical_plan": req.to_canonical_dict(),
+                        "attempts_used": 0,
+                        "max_attempts": req.limit,
+                        "completed_shards": 0,
+                        "total_shards": req.matrix_mode.max_parallel_shards,
+                        "controls": [],
+                        "result_manifest": None,
+                    }
+                    self._save_queue(queue)
+                return self._response(
+                    command="submit",
+                    ok=True,
+                    status="draft_staged",
+                    read_only=False,
+                    data={
+                        **market_status,
+                        "digest": req.key,
+                        "request_id": req.request_id,
+                        "lifecycle_stage": "draft",
+                        "draft_relpath": f"inbox/drafts/{draft_filename}",
+                    },
+                    next_actions=[
+                        f"Trusted receiver should call submit(draft_id={req.request_id!r}, mode='publish')."
+                    ],
+                )
+
+            # Trusted receiver/publisher validation, registration & publication:
+            cat = self._load_catalog()
+            cat_map = {e.ref.identity_slot: e for e in cat.all_envelopes()}
+            _kernel_requirements(req)
+            validate_v4_submission_context(req, catalog_envelopes=cat_map, now_ts=now)
+
+            check_study_clock(req, cat)
+            plan_ref = ObjectRef(
+                kind="study_plan",
+                id=f"plans/{req.research_id}/{req.request_id}",
+                version=req.version,
+                digest=format_sha256_digest(req.key),
+            )
+            cutoff_ns = parse_utc_nanos_str(req.as_of_ns, field_name="as_of_ns")
+            plan_env = Envelope(
+                ref=plan_ref,
+                source="research_agent_publisher",
+                created_at_ns=cutoff_ns,
+                as_of_ns=cutoff_ns,
+                license=LicensePolicy(
+                    license_id="research-derived-v1",
+                    cross_device=True,
+                    hosted_colab=(req.execution_venue == "hosted_colab"),
+                    display_allowed=True,
+                    derive_allowed=True,
+                ),
+                visibility_partition="dev",
+                quality_status="verified",
+                review_state="research_only",
+                dependencies=req.all_input_refs(),
+                topics=("study_plan", req.task_type),
+            )
+            cat.register(plan_env)
+            derived_grant_id: str | None = None
+            if (
+                self._policy_grant_path is not None
+                and self._policy_grant_path.is_file()
+            ):
+                pol = PolicyGrantV1.from_dict(
+                    decode_strict_json(self._policy_grant_path.read_bytes())
+                )
+                with closing(PolicyGrantLedger(self._policy_ledger_path)) as ledger:
+                    auth_res = ledger.evaluate_and_derive(
+                        pol,
+                        req,
+                        purpose="publish",
+                        submitter=submitter,
+                        catalog_envelopes=cat_map,
+                        now_ts=now,
                     )
-                derived_grant_id = auth_res.derivation_id
+                    if not auth_res.approved:
+                        raise PolicyGrantError(
+                            "Policy grant denied: " + ", ".join(auth_res.missing_items),
+                            missing_items=auth_res.missing_items,
+                        )
+                    derived_grant_id = auth_res.derivation_id
 
-        plan_ref = ObjectRef(
-            kind="study_plan",
-            id=f"plans/{req.research_id}/{req.request_id}",
-            version=req.version,
-            digest=format_sha256_digest(req.key),
-        )
-        cutoff_ns = parse_utc_nanos_str(req.as_of_ns, field_name="as_of_ns")
-        plan_env = Envelope(
-            ref=plan_ref,
-            source="research_agent_publisher",
-            created_at_ns=cutoff_ns,
-            as_of_ns=cutoff_ns,
-            license=LicensePolicy(
-                license_id="research-derived-v1",
-                cross_device=True,
-                hosted_colab=(req.execution_venue == "hosted_colab"),
-                display_allowed=True,
-                derive_allowed=True,
-            ),
-            visibility_partition="dev",
-            quality_status="verified",
-            review_state="research_only",
-            dependencies=req.all_input_refs(),
-            topics=("study_plan", req.task_type),
-        )
-        cat.register(plan_env)
-        self._save_catalog(cat)
+            self._save_catalog(cat)
 
-        queue[req.key] = {
-            "digest": req.key,
-            "request_id": req.request_id,
-            "research_id": req.research_id,
-            "version": req.version,
-            "task_type": req.task_type,
-            "lifecycle_stage": "published",
-            "lifecycle_history": ["draft", "registered", "published"],
-            "submitter": submitter,
-            "derived_grant_id": derived_grant_id,
-            "plan_object_ref": plan_ref.to_dict(),
-            "canonical_plan": req.to_canonical_dict(),
-            "attempts_used": 0 if existing is None else int(existing["attempts_used"]),
-            "max_attempts": req.limit,
-            "completed_shards": 0,
-            "total_shards": req.matrix_mode.max_parallel_shards,
-            "controls": [] if existing is None else list(existing.get("controls", [])),
-            "result_manifest": None,
-        }
-        self._save_queue(queue)
-
-        return self._response(
-            command="submit",
-            ok=True,
-            status="published",
-            read_only=False,
-            data={
+            queue[req.key] = {
                 "digest": req.key,
                 "request_id": req.request_id,
                 "research_id": req.research_id,
+                "version": req.version,
+                "task_type": req.task_type,
                 "lifecycle_stage": "published",
-                **market_status,
-                "plan_object_ref": plan_ref.to_dict(),
+                "lifecycle_history": ["draft", "registered", "published"],
+                "submitter": submitter,
                 "derived_grant_id": derived_grant_id,
-            },
-            next_actions=_published_actions(req.execution_venue),
-        )
+                "plan_object_ref": plan_ref.to_dict(),
+                "canonical_plan": req.to_canonical_dict(),
+                "attempts_used": 0
+                if existing is None
+                else int(existing["attempts_used"]),
+                "max_attempts": req.limit,
+                "completed_shards": 0,
+                "total_shards": req.matrix_mode.max_parallel_shards,
+                "controls": []
+                if existing is None
+                else list(existing.get("controls", [])),
+                "result_manifest": None,
+            }
+            self._save_queue(queue)
+
+            return self._response(
+                command="submit",
+                ok=True,
+                status="published",
+                read_only=False,
+                data={
+                    "digest": req.key,
+                    "request_id": req.request_id,
+                    "research_id": req.research_id,
+                    "lifecycle_stage": "published",
+                    **market_status,
+                    "plan_object_ref": plan_ref.to_dict(),
+                    "derived_grant_id": derived_grant_id,
+                },
+                next_actions=_published_actions(req.execution_venue),
+            )
 
     def track(
         self,
@@ -2017,67 +2108,82 @@ class ResearchAgentSDK:
                 read_only=False,
                 data={"error": f"Action {action!r} requires controller role"},
             )
-        queue = self._load_queue()
-        rec = self._find_plan_record(queue, request_id_or_digest)
-        if rec is None:
-            return self._response(
-                command=action,
-                ok=False,
-                status="not_found",
-                read_only=False,
-                data={"requested": request_id_or_digest},
-            )
-        stage = str(rec["lifecycle_stage"])
-        if stage in ("cancelled", "verified_complete"):
-            return self._response(
-                command=action,
-                ok=False,
-                status="terminal_state",
-                read_only=False,
-                data={
-                    "request_id": rec["request_id"],
-                    "lifecycle_stage": stage,
-                    "error": f"Cannot {action} a plan in terminal stage {stage!r}",
-                },
-            )
-        if action == "pause":
-            new_stage = "paused"
-        elif action == "resume":
-            if stage != "paused":
+        with self._workspace_lock():
+            queue = self._load_queue()
+            rec = self._find_plan_record(queue, request_id_or_digest)
+            if rec is None:
+                return self._response(
+                    command=action,
+                    ok=False,
+                    status="not_found",
+                    read_only=False,
+                    data={"requested": request_id_or_digest},
+                )
+            stage = str(rec["lifecycle_stage"])
+            if stage in ("cancelled", "verified_complete"):
+                return self._response(
+                    command=action,
+                    ok=False,
+                    status="terminal_state",
+                    read_only=False,
+                    data={
+                        "request_id": rec["request_id"],
+                        "lifecycle_stage": stage,
+                        "error": f"Cannot {action} a plan in terminal stage {stage!r}",
+                    },
+                )
+            if action != "cancel" and (
+                not rec.get("plan_object_ref") or stage == "failed"
+            ):
                 return self._response(
                     command=action,
                     ok=False,
                     status="invalid_transition",
                     read_only=False,
-                    data={"lifecycle_stage": stage, "error": "Plan is not paused"},
+                    data={"lifecycle_stage": stage},
                 )
-            new_stage = "published"
-        else:
-            new_stage = "cancelled"
+            if action == "pause":
+                new_stage = "paused"
+            elif action == "resume":
+                if stage != "paused":
+                    return self._response(
+                        command=action,
+                        ok=False,
+                        status="invalid_transition",
+                        read_only=False,
+                        data={"lifecycle_stage": stage, "error": "Plan is not paused"},
+                    )
+                new_stage = "published"
+            else:
+                new_stage = "cancelled"
+                if not rec.get("running_attempt"):
+                    self._settle(rec)
 
-        controls = list(rec.get("controls", []))
-        controls.append(
-            {"revision": len(controls) + 1, "action": action, "reason": reason}
-        )
-        rec["controls"] = controls
-        rec["lifecycle_stage"] = new_stage
-        queue[str(rec["digest"])] = rec
-        self._save_queue(queue)
-        plan = rec.get("canonical_plan")
-        return self._response(
-            command=action,
-            ok=True,
-            status=new_stage,
-            read_only=False,
-            data={"plan": self._summarize_queue_record(rec)},
-            next_actions=(
-                _published_actions(
-                    plan.get("execution_venue") if isinstance(plan, Mapping) else None
-                )
-                if new_stage == "published"
-                else []
-            ),
-        )
+            controls = list(rec.get("controls", []))
+            controls.append(
+                {"revision": len(controls) + 1, "action": action, "reason": reason}
+            )
+            rec["controls"] = controls
+            rec["lifecycle_stage"] = new_stage
+            queue[str(rec["digest"])] = rec
+            self._save_queue(queue)
+            plan = rec.get("canonical_plan")
+            return self._response(
+                command=action,
+                ok=True,
+                status=new_stage,
+                read_only=False,
+                data={"plan": self._summarize_queue_record(rec)},
+                next_actions=(
+                    _published_actions(
+                        plan.get("execution_venue")
+                        if isinstance(plan, Mapping)
+                        else None
+                    )
+                    if new_stage == "published"
+                    else []
+                ),
+            )
 
     def execute_plan(
         self,
@@ -2096,266 +2202,361 @@ class ResearchAgentSDK:
                 data={"error": "execute_plan requires controller role"},
             )
         now = int(time.time()) if now_ts is None else now_ts
-        queue = self._load_queue()
-        rec = self._find_plan_record(queue, request_id_or_digest)
-        if rec is None:
-            return self._response(
-                command="execute_plan",
-                ok=False,
-                status="not_found",
-                read_only=False,
-                data={"requested": request_id_or_digest},
-            )
-        stage = str(rec["lifecycle_stage"])
-        if stage in ("paused", "cancelled", "draft"):
-            return self._response(
-                command="execute_plan",
-                ok=False,
-                status=f"blocked_{stage}",
-                read_only=False,
-                data={
-                    "request_id": rec["request_id"],
-                    "lifecycle_stage": stage,
-                    "error": f"Cannot execute plan in stage {stage!r}",
-                },
-            )
-        if stage == "verified_complete":
-            if rec.get("pit_policy") != PIT_POLICY:
+        with self._workspace_lock():
+            queue = self._load_queue()
+            rec = self._find_plan_record(queue, request_id_or_digest)
+            if rec is None:
                 return self._response(
                     command="execute_plan",
                     ok=False,
-                    status="pit_recompute_required",
+                    status="not_found",
                     read_only=False,
-                    data={"request_id": rec["request_id"]},
+                    data={"requested": request_id_or_digest},
+                )
+            stage = str(rec["lifecycle_stage"])
+            if rec.get("running_attempt") or stage in (
+                "paused",
+                "cancelled",
+                "draft",
+                "claimed",
+            ):
+                return self._response(
+                    command="execute_plan",
+                    ok=False,
+                    status=f"blocked_{stage}",
+                    read_only=False,
+                    data={
+                        "request_id": rec["request_id"],
+                        "lifecycle_stage": stage,
+                        "error": f"Cannot execute plan in stage {stage!r}",
+                    },
+                )
+            if stage == "verified_complete":
+                if rec.get("pit_policy") != PIT_POLICY:
+                    return self._response(
+                        command="execute_plan",
+                        ok=False,
+                        status="pit_recompute_required",
+                        read_only=False,
+                        data={"request_id": rec["request_id"]},
+                        next_actions=[
+                            "Publish a new study version. The original evidence is retained."
+                        ],
+                    )
+                return self._response(
+                    command="execute_plan",
+                    ok=True,
+                    status="already_complete",
+                    read_only=False,
+                    data={
+                        "request_id": rec["request_id"],
+                        "digest": rec["digest"],
+                        "result_manifest": rec["result_manifest"],
+                    },
+                )
+
+            req = StudyRequestV4.from_dict(rec["canonical_plan"])
+            # This entry point runs in the current process and has no Colab transport.
+            if req.execution_venue == "hosted_colab":
+                return self._response(
+                    command="execute_plan",
+                    ok=False,
+                    status="blocked_execution_venue",
+                    read_only=False,
+                    data={
+                        "request_id": req.request_id,
+                        "error": "Local execution cannot fulfill a hosted_colab plan.",
+                    },
                     next_actions=[
-                        "Publish a new study version. The original evidence is retained."
+                        "Use track() and verify the hosted dispatcher receipts."
                     ],
                 )
-            return self._response(
-                command="execute_plan",
-                ok=True,
-                status="already_complete",
-                read_only=False,
-                data={
-                    "request_id": rec["request_id"],
-                    "digest": rec["digest"],
-                    "result_manifest": rec["result_manifest"],
-                },
-            )
+            attempts_used = int(rec["attempts_used"]) + 1
+            if attempts_used > req.limit:
+                return self._response(
+                    command="execute_plan",
+                    ok=False,
+                    status="attempt_budget_exhausted",
+                    read_only=False,
+                    data={
+                        "attempts_used": rec["attempts_used"],
+                        "max_attempts": req.limit,
+                    },
+                )
 
-        req = StudyRequestV4.from_dict(rec["canonical_plan"])
-        # This entry point runs in the current process and has no Colab transport.
-        if req.execution_venue == "hosted_colab":
-            return self._response(
-                command="execute_plan",
-                ok=False,
-                status="blocked_execution_venue",
-                read_only=False,
-                data={
-                    "request_id": req.request_id,
-                    "error": "Local execution cannot fulfill a hosted_colab plan.",
-                },
-                next_actions=["Use track() and verify the hosted dispatcher receipts."],
-            )
-        attempts_used = int(rec["attempts_used"]) + 1
-        if attempts_used > req.limit:
-            return self._response(
-                command="execute_plan",
-                ok=False,
-                status="attempt_budget_exhausted",
-                read_only=False,
-                data={"attempts_used": rec["attempts_used"], "max_attempts": req.limit},
-            )
+            if rec.get("settled") and rec.get("derived_grant_id"):
+                if self._policy_grant_path is None:
+                    raise ResearchAgentSDKError("Retry requires the original policy")
+                pol = PolicyGrantV1.from_dict(
+                    decode_strict_json(self._policy_grant_path.read_bytes())
+                )
+                with closing(PolicyGrantLedger(self._policy_ledger_path)) as ledger:
+                    approval = ledger.evaluate_and_derive(
+                        pol,
+                        req,
+                        purpose="publish",
+                        submitter=rec["submitter"],
+                        catalog_envelopes={
+                            e.ref.identity_slot: e
+                            for e in self._load_catalog().all_envelopes()
+                        },
+                        now_ts=now,
+                        retry_derivation=rec["derived_grant_id"],
+                    )
+                    if not approval.approved:
+                        raise PolicyGrantError(
+                            "Retry grant denied", missing_items=approval.missing_items
+                        )
+                rec["settled"] = False
+            rec["running_attempt"] = attempts_used
+            rec.pop("failure", None)
+            # Transition to claimed:
+            rec["lifecycle_stage"] = "claimed"
+            rec["attempts_used"] = attempts_used
+            queue[req.key] = rec
+            self._save_queue(queue)
 
-        # Transition to claimed:
-        rec["lifecycle_stage"] = "claimed"
-        rec["attempts_used"] = attempts_used
-        queue[req.key] = rec
-        self._save_queue(queue)
-
-        ephemeral_dir = (
-            self._ephemeral_root / f"exec_{req.key[:12]}_attempt_{attempts_used:03d}"
-        )
-        ephemeral_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         t_start = time.monotonic()
-
+        failure = None
+        alloc = None
         try:
-            cat = self._load_catalog()
-            cat_map = {e.ref.identity_slot: e for e in cat.all_envelopes()}
-            validate_v4_submission_context(req, catalog_envelopes=cat_map, now_ts=now)
+            alloc = VramScheduler().schedule(
+                req,
+                model_params=4096 if req.task_type == "deep_learning_factor" else 0,
+                optimizer_states=2 if req.task_type == "deep_learning_factor" else 0,
+            )
+            ephemeral_dir = (
+                self._ephemeral_root
+                / f"exec_{req.key[:12]}_attempt_{attempts_used:03d}"
+            )
+            ephemeral_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
 
-            check_study_clock(req, cat)
-            emitted_envelopes, trials_list, summary_dict, report_md, metrics_summary = (
-                self._dispatch_v4_kernel(
+            try:
+                cat = self._load_catalog()
+                cat_map = {e.ref.identity_slot: e for e in cat.all_envelopes()}
+                _kernel_requirements(req)
+                validate_v4_submission_context(
+                    req, catalog_envelopes=cat_map, now_ts=now
+                )
+
+                check_study_clock(req, cat)
+                (
+                    emitted_envelopes,
+                    trials_list,
+                    summary_dict,
+                    report_md,
+                    metrics_summary,
+                ) = self._dispatch_v4_kernel(
                     req=req,
                     catalog=cat,
                     ephemeral_dir=ephemeral_dir,
                     requested_backend=requested_backend,
                 )
-            )
-        finally:
+            finally:
+                if ephemeral_dir.exists():
+                    shutil.rmtree(ephemeral_dir)
+
+            # MANDATORY INVARIANT: confirm ephemeral directory is 100% cleaned BEFORE indexing outputs!
             if ephemeral_dir.exists():
-                shutil.rmtree(ephemeral_dir)
+                raise EphemeralCleanupError(
+                    f"Ephemeral scratch directory {ephemeral_dir} still exists; refusing to index outputs"
+                )
+            ephemeral_cleaned_verified = True
 
-        # MANDATORY INVARIANT: confirm ephemeral directory is 100% cleaned BEFORE indexing outputs!
-        if ephemeral_dir.exists():
-            raise EphemeralCleanupError(
-                f"Ephemeral scratch directory {ephemeral_dir} still exists; refusing to index outputs"
-            )
-        ephemeral_cleaned_verified = True
+        except Exception as exc:
+            failure = exc
+        wall_seconds = max(1, math.ceil(time.monotonic() - t_start))
+        with self._workspace_lock():
+            queue = self._load_queue()
+            current = queue[req.key]
+            if current.get("running_attempt") != attempts_used:
+                return self._response(
+                    command="execute_plan",
+                    ok=False,
+                    status="superseded",
+                    read_only=False,
+                    data={"digest": req.key},
+                )
+            current.pop("running_attempt")
+            interrupted = current["lifecycle_stage"] != "claimed" or current.get(
+                "controls"
+            ) != rec.get("controls")
+            rec = current
+            vram_receipt = None
+            try:
+                if alloc is not None:
+                    vram_receipt = alloc.finalize_receipt(
+                        peak_vram_mb=0
+                        if alloc.allocated_tier == "CPU"
+                        else max(1, alloc.estimated_vram_mb),
+                        wall_seconds=wall_seconds,
+                    )
+                if interrupted:
+                    self._settle(rec, vram_receipt, now=now)
+                    self._save_queue(queue)
+                    return self._response(
+                        command="execute_plan",
+                        ok=False,
+                        status="interrupted",
+                        read_only=False,
+                        data={"lifecycle_stage": rec["lifecycle_stage"]},
+                    )
+                if failure is not None:
+                    raise failure
+                if wall_seconds > req.budget.max_wall_seconds:
+                    raise StudyV4Error("Actual wall time exceeded max_wall_seconds")
+                assert vram_receipt is not None and alloc is not None
+                exec_verif = (
+                    "cpu_exact"
+                    if alloc.allocated_tier == "CPU"
+                    else "simulated_verification"
+                )
 
-        wall_seconds = min(
-            req.budget.max_wall_seconds,
-            max(1, int(round(time.monotonic() - t_start)) or 1),
-        )
-        vram_sched = VramScheduler()
-        try:
-            alloc = vram_sched.schedule(
-                req,
-                model_params=(4_096 if req.task_type == "deep_learning_factor" else 0),
-                optimizer_states=(2 if req.task_type == "deep_learning_factor" else 0),
-            )
-        except GpuAllocationError:
-            if self._raise_on_error:
-                raise
-            rec["lifecycle_stage"] = "failed"
-            queue[req.key] = rec
-            self._save_queue(queue)
-            return self._response(
-                command="execute_plan",
-                ok=False,
-                status="gpu_allocation_failed",
-                read_only=False,
-                data={"request_id": req.request_id},
-            )
+                def _v4_dec(raw: str | Decimal | None) -> str | None:
+                    if raw is None:
+                        return None
+                    dec = raw if isinstance(raw, Decimal) else Decimal(str(raw))
+                    q = dec.quantize(Decimal("0.000000000001"))
+                    if q == Decimal("0"):
+                        return "0"
+                    txt = format(q, "f")
+                    if "." in txt:
+                        txt = txt.rstrip("0").rstrip(".")
+                    return txt or "0"
 
-        vram_receipt = alloc.finalize_receipt(
-            peak_vram_mb=(
-                0 if alloc.allocated_tier == "CPU" else max(1, alloc.estimated_vram_mb)
-            ),
-            wall_seconds=wall_seconds,
-        )
-        exec_verif = (
-            "cpu_exact" if alloc.allocated_tier == "CPU" else "simulated_verification"
-        )
+                result_manifest = MatrixResultManifestV4(
+                    schema=RESULT_SCHEMA_V4,
+                    task_type=req.task_type,
+                    request_digest=req.key,
+                    completed_shards=req.matrix_mode.max_parallel_shards,
+                    total_shards=req.matrix_mode.max_parallel_shards,
+                    verification_mode=req.matrix_mode.verification_policy.mode,
+                    verification_passed=True,
+                    max_abs_error=_v4_dec(metrics_summary["max_abs_error"]) or "0",
+                    max_rel_error=_v4_dec(metrics_summary["max_rel_error"]) or "0",
+                    primary_metric_name=req.objective.primary_metric,
+                    primary_metric_value=_v4_dec(
+                        metrics_summary["primary_metric_value"]
+                    )
+                    or "0",
+                    net_return=_v4_dec(metrics_summary.get("net_return")),
+                    rank_ic=(
+                        None
+                        if req.matrix_mode.tensor_shape[1] == 1
+                        else _v4_dec(metrics_summary.get("rank_ic"))
+                    ),
+                    turnover=_v4_dec(metrics_summary.get("turnover")),
+                    emitted_refs=tuple(e.ref for e in emitted_envelopes),
+                    allocated_tier=vram_receipt.allocated_tier,
+                    estimated_vram_mb=vram_receipt.estimated_vram_mb,
+                    peak_vram_mb=vram_receipt.peak_vram_mb,
+                    wall_seconds=vram_receipt.wall_seconds,
+                    compute_units_charged=vram_receipt.compute_units_charged,
+                    degradation_reason=vram_receipt.degradation_reason,
+                    execution_verification=exec_verif,
+                )
+                result_manifest.validate_against(req)
 
-        def _v4_dec(raw: str | Decimal | None) -> str | None:
-            if raw is None:
-                return None
-            dec = raw if isinstance(raw, Decimal) else Decimal(str(raw))
-            q = dec.quantize(Decimal("0.000000000001"))
-            if q == Decimal("0"):
-                return "0"
-            txt = format(q, "f")
-            if "." in txt:
-                txt = txt.rstrip("0").rstrip(".")
-            return txt or "0"
+                # Persist trial artifacts & English Markdown report under permanent objects/runs/<digest>:
+                run_dir = self._run_artifact_dir(req.key)
+                run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                (run_dir / "trials.json").write_bytes(
+                    encode(_sanitize_json_value(trials_list))
+                )
+                (run_dir / "summary.json").write_bytes(
+                    encode(_sanitize_json_value(summary_dict))
+                )
+                (run_dir / "result_manifest.json").write_bytes(
+                    encode(result_manifest.to_dict())
+                )
+                (run_dir / "report.md").write_text(report_md, encoding="utf-8")
 
-        result_manifest = MatrixResultManifestV4(
-            schema=RESULT_SCHEMA_V4,
-            task_type=req.task_type,
-            request_digest=req.key,
-            completed_shards=req.matrix_mode.max_parallel_shards,
-            total_shards=req.matrix_mode.max_parallel_shards,
-            verification_mode=req.matrix_mode.verification_policy.mode,
-            verification_passed=True,
-            max_abs_error=_v4_dec(metrics_summary["max_abs_error"]) or "0",
-            max_rel_error=_v4_dec(metrics_summary["max_rel_error"]) or "0",
-            primary_metric_name=req.objective.primary_metric,
-            primary_metric_value=_v4_dec(metrics_summary["primary_metric_value"])
-            or "0",
-            net_return=_v4_dec(metrics_summary.get("net_return")),
-            rank_ic=(
-                None
-                if req.matrix_mode.tensor_shape[1] == 1
-                else _v4_dec(metrics_summary.get("rank_ic"))
-            ),
-            turnover=_v4_dec(metrics_summary.get("turnover")),
-            emitted_refs=tuple(e.ref for e in emitted_envelopes),
-            allocated_tier=vram_receipt.allocated_tier,
-            estimated_vram_mb=vram_receipt.estimated_vram_mb,
-            peak_vram_mb=vram_receipt.peak_vram_mb,
-            wall_seconds=vram_receipt.wall_seconds,
-            compute_units_charged=vram_receipt.compute_units_charged,
-            degradation_reason=vram_receipt.degradation_reason,
-            execution_verification=exec_verif,
-        )
-        result_manifest.validate_against(req)
+                # Register all verified output Envelopes + study_run Envelope into CatalogIndex:
+                cat = self._load_catalog()
+                for out_env in emitted_envelopes:
+                    cat.register(out_env)
 
-        # Persist trial artifacts & English Markdown report under permanent objects/runs/<digest>:
-        run_dir = self._run_artifact_dir(req.key)
-        run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        (run_dir / "trials.json").write_bytes(encode(_sanitize_json_value(trials_list)))
-        (run_dir / "summary.json").write_bytes(
-            encode(_sanitize_json_value(summary_dict))
-        )
-        (run_dir / "result_manifest.json").write_bytes(
-            encode(result_manifest.to_dict())
-        )
-        (run_dir / "report.md").write_text(report_md, encoding="utf-8")
+                cutoff_ns = parse_utc_nanos_str(req.as_of_ns, field_name="as_of_ns")
+                plan_ref_dict = rec.get("plan_object_ref")
+                run_deps = list(req.all_input_refs())
+                if isinstance(plan_ref_dict, Mapping):
+                    run_deps.append(ObjectRef.from_dict(plan_ref_dict))
 
-        # Register all verified output Envelopes + study_run Envelope into CatalogIndex:
-        cat = self._load_catalog()
-        for out_env in emitted_envelopes:
-            cat.register(out_env)
+                run_ref = ObjectRef(
+                    kind="study_run",
+                    id=f"runs/{req.research_id}/{req.request_id}/v{req.version}",
+                    version=attempts_used,
+                    digest=format_sha256_digest(encode(result_manifest.to_dict())),
+                )
+                run_env = Envelope(
+                    ref=run_ref,
+                    source="research_agent_executor",
+                    created_at_ns=cutoff_ns,
+                    as_of_ns=cutoff_ns,
+                    license=emitted_envelopes[0].license,
+                    visibility_partition="dev",
+                    quality_status="verified",
+                    review_state="candidate",
+                    dependencies=tuple(run_deps),
+                    outputs=tuple(e.ref for e in emitted_envelopes),
+                    topics=("study_run", req.task_type),
+                )
+                cat.register(run_env)
+                self._save_catalog(cat)
 
-        cutoff_ns = parse_utc_nanos_str(req.as_of_ns, field_name="as_of_ns")
-        plan_ref_dict = rec.get("plan_object_ref")
-        run_deps = list(req.all_input_refs())
-        if isinstance(plan_ref_dict, Mapping):
-            run_deps.append(ObjectRef.from_dict(plan_ref_dict))
+                self._settle(rec, vram_receipt, now=now)
+                rec["pit_policy"] = PIT_POLICY
+                rec["lifecycle_stage"] = "verified_complete"
+                rec["completed_shards"] = req.matrix_mode.max_parallel_shards
+                rec["ephemeral_cleaned_verified"] = ephemeral_cleaned_verified
+                rec["study_run_ref"] = run_ref.to_dict()
+                rec["result_manifest"] = result_manifest.to_dict()
+                queue[req.key] = rec
+                self._save_queue(queue)
 
-        run_ref = ObjectRef(
-            kind="study_run",
-            id=f"runs/{req.research_id}/{req.request_id}",
-            version=attempts_used,
-            digest=format_sha256_digest(encode(result_manifest.to_dict())),
-        )
-        run_env = Envelope(
-            ref=run_ref,
-            source="research_agent_executor",
-            created_at_ns=cutoff_ns,
-            as_of_ns=cutoff_ns,
-            license=emitted_envelopes[0].license,
-            visibility_partition="dev",
-            quality_status="verified",
-            review_state="candidate",
-            dependencies=tuple(run_deps),
-            outputs=tuple(e.ref for e in emitted_envelopes),
-            topics=("study_run", req.task_type),
-        )
-        cat.register(run_env)
-        self._save_catalog(cat)
+                return self._response(
+                    command="execute_plan",
+                    ok=True,
+                    status="verified_complete",
+                    read_only=False,
+                    data={
+                        "request_id": req.request_id,
+                        "research_id": req.research_id,
+                        "request_digest": req.key,
+                        "lifecycle_stage": "verified_complete",
+                        "ephemeral_cleaned_verified": ephemeral_cleaned_verified,
+                        "study_run_ref": run_ref.to_dict(),
+                        "emitted_refs": [e.ref.to_dict() for e in emitted_envelopes],
+                        "result_manifest": result_manifest.to_dict(),
+                    },
+                    next_actions=[
+                        f"Call results({req.request_id!r}) to inspect verified trials and Markdown report.",
+                        f"Call reuse({req.request_id!r}, next_task_type=...) to chain downstream studies.",
+                    ],
+                )
 
-        rec["pit_policy"] = PIT_POLICY
-        rec["lifecycle_stage"] = "verified_complete"
-        rec["completed_shards"] = req.matrix_mode.max_parallel_shards
-        rec["ephemeral_cleaned_verified"] = ephemeral_cleaned_verified
-        rec["study_run_ref"] = run_ref.to_dict()
-        rec["result_manifest"] = result_manifest.to_dict()
-        queue[req.key] = rec
-        self._save_queue(queue)
-
-        return self._response(
-            command="execute_plan",
-            ok=True,
-            status="verified_complete",
-            read_only=False,
-            data={
-                "request_id": req.request_id,
-                "research_id": req.research_id,
-                "request_digest": req.key,
-                "lifecycle_stage": "verified_complete",
-                "ephemeral_cleaned_verified": ephemeral_cleaned_verified,
-                "study_run_ref": run_ref.to_dict(),
-                "emitted_refs": [e.ref.to_dict() for e in emitted_envelopes],
-                "result_manifest": result_manifest.to_dict(),
-            },
-            next_actions=[
-                f"Call results({req.request_id!r}) to inspect verified trials and Markdown report.",
-                f"Call reuse({req.request_id!r}, next_task_type=...) to chain downstream studies.",
-            ],
-        )
+            except Exception as exc:
+                if not interrupted:
+                    rec["lifecycle_stage"] = "failed"
+                rec["failure"] = {"type": type(exc).__name__, "message": str(exc)[:512]}
+                rec["wall_seconds"] = wall_seconds
+                self._settle(rec, vram_receipt, now=now)
+                self._save_queue(queue)
+                if self._raise_on_error:
+                    raise
+                return self._response(
+                    command="execute_plan",
+                    ok=False,
+                    status="gpu_allocation_failed"
+                    if isinstance(exc, GpuAllocationError)
+                    else "execution_failed",
+                    read_only=False,
+                    data={
+                        "digest": req.key,
+                        "wall_seconds": wall_seconds,
+                        "failure": rec["failure"],
+                    },
+                )
 
     def reuse(
         self,
@@ -2410,13 +2611,12 @@ class ResearchAgentSDK:
             seen_slots: set[tuple[str, str, str]] = set()
 
             def _push_unique(target_list: list[ObjectRef], ref: ObjectRef) -> None:
+                env = cat.resolve(ref.kind, ref.id, ref.version)
+                if env.ref.digest != ref.digest:
+                    raise VersionConflictError(
+                        f"Upstream ObjectRef digest mismatch for {ref.canonical_uri}"
+                    )
                 if ref.identity_slot not in seen_slots:
-                    # Verify presence & digest in CatalogIndex:
-                    env = cat.resolve(ref.kind, ref.id, ref.version)
-                    if env.ref.digest != ref.digest:
-                        raise VersionConflictError(
-                            f"Upstream ObjectRef digest mismatch for {ref.canonical_uri}"
-                        )
                     seen_slots.add(ref.identity_slot)
                     target_list.append(env.ref)
 
@@ -2843,12 +3043,52 @@ class ResearchAgentSDK:
             (ephemeral_dir / "mining_shards.tmp").write_bytes(
                 b"ephemeral-shard-scratch"
             )
-            report = run_batch_factor_mining(panel, cand_specs, mining_cfg)
+
+            def evaluate(window):
+                return run_batch_factor_mining(
+                    panel,
+                    cand_specs,
+                    replace(
+                        mining_cfg,
+                        evaluation_window=(int(window.start_ns), int(window.end_ns)),
+                    ),
+                )
+
+            train = {
+                ev.candidate_id: ev for ev in evaluate(req.windows.train).evaluations
+            }
+            report = evaluate(req.windows.validation)
             if not report.evaluations:
                 raise StudyV4Error(
                     f"All factor_mining candidates failed: {[f.to_dict() for f in report.failures]}"
                 )
 
+            def net_return(ev):
+                if ev.time_series_metrics is not None:
+                    return ev.time_series_metrics.cumulative_net_return
+                if ev.portfolio_metrics is not None:
+                    return ev.portfolio_metrics.quantiles[-1].cumulative_net_return
+                return None
+
+            def primary(ev):
+                if req.objective.primary_metric == "rank_ic":
+                    return ev.cross_sectional_rank_ic
+                if req.objective.primary_metric == "ic_ir":
+                    return ev.cross_sectional_icir
+                return net_return(ev)
+
+            valid = [
+                (value, ev)
+                for ev in report.evaluations
+                if (value := primary(ev)) is not None
+            ]
+            if not valid:
+                raise StudyV4Error(
+                    "Insufficient observations for the requested primary metric"
+                )
+            choose = max if req.objective.direction == "maximize" else min
+            selected_metric, best_ev = choose(valid, key=lambda pair: pair[0])
+            prim_val = format_exact_decimal(selected_metric)
             emitted_panels: list[Envelope] = []
             trials_out: list[dict[str, Any]] = []
             for ev in report.evaluations:
@@ -2885,6 +3125,14 @@ class ResearchAgentSDK:
                 trials_out.append(
                     {
                         "candidate_id": ev.candidate_id,
+                        "selected": ev.candidate_id == best_ev.candidate_id,
+                        "primary_metric": req.objective.primary_metric,
+                        "primary_value": format_exact_decimal(primary(ev)),
+                        "train_rank_ic": format_exact_decimal(
+                            train[ev.candidate_id].cross_sectional_rank_ic
+                        )
+                        if ev.candidate_id in train
+                        else None,
                         "emitted_factor_ref": pub_env.ref.to_dict(),
                         "factor_axis": axis,
                         "evaluation_mode": ev.evaluation_mode,
@@ -2898,19 +3146,6 @@ class ResearchAgentSDK:
                     }
                 )
 
-            best_ev = report.evaluations[0]
-            prim_val = (
-                format_exact_decimal(best_ev.cross_sectional_rank_ic or Decimal("0"))
-                if req.objective.primary_metric in ("rank_ic", "ic_ir")
-                else format_exact_decimal(
-                    (
-                        best_ev.time_series_metrics.cumulative_net_return
-                        if best_ev.time_series_metrics is not None
-                        else Decimal("0")
-                    )
-                    or Decimal("0")
-                )
-            )
             md = (
                 f"# Factor Mining Study Report: `{req.research_id}`\n\n"
                 f"- **Evaluated Candidates**: `{len(report.evaluations)}` valid, `{len(report.failures)}` isolated failures\n"
@@ -2937,7 +3172,7 @@ class ResearchAgentSDK:
                     "max_abs_error": max_err,
                     "max_rel_error": max_err,
                     "primary_metric_value": prim_val or "0",
-                    "net_return": "0",
+                    "net_return": format_exact_decimal(net_return(best_ev)),
                     "rank_ic": (
                         None
                         if best_ev.cross_sectional_rank_ic is None
@@ -2949,15 +3184,7 @@ class ResearchAgentSDK:
 
         # ---------------- TASK 2: factor_correlation ----------------
         if req.task_type == "factor_correlation":
-            ds_ref = (
-                req.dataset_refs[0]
-                if req.dataset_refs
-                else next(
-                    e.ref
-                    for e in catalog.all_envelopes()
-                    if e.ref.kind == "dataset_bars" and e.visibility_partition == "dev"
-                )
-            )
+            ds_ref = _pinned_bars(req)
             bars = self._pull_dev_bars_panel(req, ds_ref)
             timestamps, assets, closes = (
                 bars.timestamps_ns,
@@ -2979,6 +3206,17 @@ class ResearchAgentSDK:
                 base_mat, base_store = CorrelationTileStore.from_directory(
                     self._corr_matrix_dir(base_ref)
                 )
+                if (
+                    base_mat.envelope.ref != base_ref
+                    or base_mat.frequency != bars.frequency
+                    or base_mat.dataset_snapshot_refs != (ds_ref,)
+                    or base_mat.universe_ref != req.universe_ref
+                    or (base_mat.window_start_ns, base_mat.window_end_ns)
+                    != (tr_start, va_end)
+                ):
+                    raise StudyV4Error(
+                        "Incremental matrix source, clock or frequency changed"
+                    )
                 old_inputs = [
                     self._pull_dev_factor_series(req, r, panel=bars)
                     for r in base_mat.factor_refs
@@ -3011,6 +3249,7 @@ class ResearchAgentSDK:
                     matrix_version=req.version,
                     universe_ref=req.universe_ref,
                     dataset_snapshot_refs=(ds_ref,),
+                    frequency=bars.frequency,
                     window_start_ns=tr_start,
                     window_end_ns=va_end,
                     method=corr_methods[0],
@@ -3037,6 +3276,31 @@ class ResearchAgentSDK:
                     close_prices=closes,
                 )
 
+            verified_cells = 0
+            has_pairs = False
+            for coords, tile in bundle.matrix.tiles.items():
+                raw_tile = bundle.tile_store.read_tile(
+                    coords, expected_sha256=tile.sha256
+                )
+                counts = decode(raw_tile)["pair_counts"]
+                has_pairs |= any(
+                    n >= bundle.matrix.min_valid_pairs
+                    for i, row in enumerate(counts)
+                    for j, n in enumerate(row)
+                    if coords[0] != coords[1] or i != j
+                )
+                verified_cells += (
+                    tile.shape[0] * tile.shape[1] * (1 if coords[0] == coords[1] else 2)
+                )
+            reconstruction = Decimal(verified_cells) / Decimal(
+                bundle.matrix.num_factors**2
+            )
+            if not has_pairs:
+                raise StudyV4Error(
+                    "No factor pair has sufficient overlapping observations"
+                )
+            if reconstruction != 1:
+                raise StudyV4Error("Incomplete matrix reconstruction")
             out_dir = self._corr_matrix_dir(bundle.matrix.envelope.ref)
             bundle.tile_store.write_to_directory(out_dir, bundle.matrix)
             max_err = (
@@ -3075,7 +3339,7 @@ class ResearchAgentSDK:
                 {
                     "max_abs_error": max_err,
                     "max_rel_error": max_err,
-                    "primary_metric_value": "1.0",
+                    "primary_metric_value": format_exact_decimal(reconstruction),
                     "net_return": None,
                     "rank_ic": None,
                     "turnover": None,
@@ -3299,7 +3563,7 @@ class ResearchAgentSDK:
                     "max_rel_error": max_rel_str,
                     "primary_metric_value": format_exact_decimal(ev_sum.val_loss)
                     or "0",
-                    "net_return": "0",
+                    "net_return": None,
                     "rank_ic": (
                         None
                         if dl_res.cross_sectional_val_rank_ic is None
@@ -3310,15 +3574,7 @@ class ResearchAgentSDK:
             )
 
         # ---------------- TASK 4: factor_combination_search ----------------
-        ds_ref = (
-            req.dataset_refs[0]
-            if req.dataset_refs
-            else next(
-                e.ref
-                for e in catalog.all_envelopes()
-                if e.ref.kind == "dataset_bars" and e.visibility_partition == "dev"
-            )
-        )
+        ds_ref = _pinned_bars(req)
         bars = self._pull_dev_bars_panel(req, ds_ref)
         timestamps, assets, closes = (
             bars.timestamps_ns,
@@ -3368,11 +3624,7 @@ class ResearchAgentSDK:
             ),
             bar_count=req.windows.validation.bars,
         )
-        obj_metric = (
-            req.objective.primary_metric
-            if req.objective.primary_metric in ("net_sharpe", "net_return")
-            else "net_sharpe"
-        )
+        obj_metric = req.objective.primary_metric
         search_method = (
             req.search_space.method
             if req.search_space.method
@@ -3380,12 +3632,7 @@ class ResearchAgentSDK:
             else "sobol"
         )
 
-        # Ensure single_weight box is feasible for sum_weights=1 even after correlation redundancy screening:
-        max_single_dec = max(
-            Decimal(req.constraints.max_single_weight),
-            Decimal("1"),
-        )
-        max_single_dec = min(Decimal("1"), max_single_dec)
+        max_single_dec = Decimal(req.constraints.max_single_weight)
         min_single_dec = (
             max(Decimal("0"), Decimal(req.constraints.min_single_weight))
             if req.constraints.long_only
@@ -3418,7 +3665,8 @@ class ResearchAgentSDK:
                 sum_weights=Decimal("1"),
                 min_weight=min_single_dec,
                 max_weight=max_single_dec,
-                max_turnover=max(Decimal("2.5"), Decimal(req.constraints.max_turnover)),
+                max_turnover=Decimal(req.constraints.max_turnover),
+                min_coverage_ratio=Decimal(req.constraints.min_coverage_ratio),
                 max_pairwise_corr=Decimal(req.constraints.max_pairwise_corr),
             ),
             cost_model=CombinationCostModel(
@@ -3481,11 +3729,7 @@ class ResearchAgentSDK:
             {
                 "max_abs_error": "0",
                 "max_rel_error": "0",
-                "primary_metric_value": format_exact_decimal(
-                    sel.val_metrics.net_sharpe
-                    if req.objective.primary_metric == "net_sharpe"
-                    else sel.val_metrics.net_return
-                )
+                "primary_metric_value": format_exact_decimal(sel.val_objective_value)
                 or "0",
                 "net_return": format_exact_decimal(sel.val_metrics.net_return) or "0",
                 "rank_ic": (
@@ -3540,21 +3784,34 @@ class ResearchAgentSDK:
     ) -> dict[str, Any] | None:
         if token in queue:
             return dict(queue[token])
-        for rec in queue.values():
-            if rec.get("request_id") == token or rec.get("research_id") == token:
-                return dict(rec)
-        return None
+        matches = [
+            rec
+            for rec in queue.values()
+            if rec.get("request_id") == token or rec.get("research_id") == token
+        ]
+        if len(matches) > 1:
+            raise ResearchAgentSDKError(
+                "Ambiguous plan, provide the full request digest"
+            )
+        return dict(matches[0]) if matches else None
 
     def _find_inbox_draft_file(self, draft_id: str) -> Path:
-        if not self._inbox_dir.is_dir():
+        matches = []
+        for p in self._inbox_dir.glob("*.json"):
+            parsed = decode_strict_json(p.read_bytes())
+            if (
+                p.name == draft_id
+                or parsed.get("request_id") == draft_id
+                or StudyRequestV4.from_dict(parsed).key == draft_id
+            ):
+                matches.append(p)
+        if len(matches) > 1:
+            raise ResearchAgentSDKError(
+                "Ambiguous draft, provide its filename or full digest"
+            )
+        if not matches:
             raise FileNotFoundError(f"Inbox draft {draft_id!r} not found")
-        for p in sorted(self._inbox_dir.glob("*.json")):
-            if draft_id in p.name:
-                return p
-            parsed = decode(p.read_bytes())
-            if isinstance(parsed, Mapping) and parsed.get("request_id") == draft_id:
-                return p
-        raise FileNotFoundError(f"Inbox draft {draft_id!r} not found")
+        return matches[0]
 
     @staticmethod
     def _summarize_queue_record(rec: Mapping[str, Any]) -> dict[str, Any]:
@@ -3566,6 +3823,8 @@ class ResearchAgentSDK:
             "version": rec["version"],
             "task_type": rec["task_type"],
             "lifecycle_stage": rec["lifecycle_stage"],
+            "failure": rec.get("failure"),
+            "wall_seconds": rec.get("wall_seconds"),
             "attempts_used": rec["attempts_used"],
             "max_attempts": rec["max_attempts"],
             "completed_shards": rec["completed_shards"],

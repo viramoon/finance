@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from decimal import Decimal, localcontext
 from importlib import import_module
@@ -61,6 +62,30 @@ class CryptoFundingSimulationModule:
         self._mark: Decimal | None = None
         self._rate: Decimal | None = None
         self.adjust_account: Callable[[Decimal], None] | None = None
+
+    @contextmanager
+    def _checkpoint(self, *, include_fills: bool):
+        before = (
+            self.now_ns,
+            self.next_funding_ns,
+            self._last_funding_ns,
+            self._mark,
+            self._rate,
+            self.account.cash,
+        )
+        with self.slot.posting_checkpoint(include_fills=include_fills):
+            try:
+                yield
+            except BaseException:
+                (
+                    self.now_ns,
+                    self.next_funding_ns,
+                    self._last_funding_ns,
+                    self._mark,
+                    self._rate,
+                    self.account.cash,
+                ) = before
+                raise
 
     def _next_hour(self, ts: int) -> int:
         return (ts // self._period + 1) * self._period
@@ -210,17 +235,29 @@ class Web3Backtest:
         if self._native:
             raise Web3RiskError("engine_owns_backtest_clock")
 
-    def advance_to(self, timestamp_ns: int) -> None:
+    @contextmanager
+    def _batch(self, fill_slot: str | None = None):
         self._offline()
+        with ExitStack() as stack:
+            for sid, module in self.modules.items():
+                stack.enter_context(module._checkpoint(include_fills=sid == fill_slot))
+            yield
+
+    def _advance(self, ts: int, *, inclusive: bool) -> None:
         for module in self.modules.values():
-            module.process(timestamp_ns)
+            module._advance(ts, inclusive=inclusive)
+
+    def advance_to(self, timestamp_ns: int) -> None:
+        with self._batch():
+            self._advance(timestamp_ns, inclusive=True)
 
     def update_mark(self, slot_id: str, mark_price: Decimal, observed_ns: int) -> None:
-        self._offline()
-        self.modules[slot_id].update_context(
-            observed_ns, mark_price=_positive(mark_price)
-        )
-        self.advance_to(observed_ns)
+        """Leave this timestamp open for sibling marks and a same-time rate frame."""
+        with self._batch():
+            self._advance(observed_ns, inclusive=False)
+            self.modules[slot_id].update_context(
+                observed_ns, mark_price=_positive(mark_price)
+            )
 
     def record_fill(
         self,
@@ -233,16 +270,17 @@ class Web3Backtest:
         maker: bool = False,
         fee: Decimal | None = None,
     ) -> None:
-        self._offline()
-        self.modules[slot_id].record_fill(
-            side,
-            qty,
-            price,
-            observed_ns=observed_ns,
-            maker=maker,
-            fee=fee,
-        )
-        self.advance_to(observed_ns)
+        with self._batch(fill_slot=slot_id):
+            # Settle every slot on the pre-fill inventory before accepting a fill.
+            self._advance(observed_ns, inclusive=True)
+            self.modules[slot_id].record_fill(
+                side,
+                qty,
+                price,
+                observed_ns=observed_ns,
+                maker=maker,
+                fee=fee,
+            )
 
     def replay(
         self,
@@ -253,15 +291,17 @@ class Web3Backtest:
         self._offline()
         for ts, events in groupby(frames, key=lambda event: event.observed_ns):
             batch = tuple(events)
-            for frame in batch:
-                for module in self.modules.values():
-                    slot = module.slot
-                    if (
-                        frame.venue_product == slot.venue_product
-                        and frame.instrument_id == slot.spec.instrument_id
-                    ):
-                        module.observe(frame)
-            self.advance_to(ts)
+            with self._batch():
+                self._advance(ts, inclusive=False)
+                for frame in batch:
+                    for module in self.modules.values():
+                        slot = module.slot
+                        if (
+                            frame.venue_product == slot.venue_product
+                            and frame.instrument_id == slot.spec.instrument_id
+                        ):
+                            module.observe(frame)
+                self._advance(ts, inclusive=True)
             if on_frame is not None:
                 for frame in batch:
                     on_frame(frame)

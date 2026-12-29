@@ -53,6 +53,7 @@ from fertile_finance.data_layer.task_demands import (
     option_bounds,
 )
 from fertile_finance.runtime.research import hosted_task
+from fertile_finance.runtime.research.execution_receipts import records
 from fertile_finance.runtime.research.drive_colab import Controller, clock
 from fertile_finance.runtime.research.machine import DriveColab
 from fertile_finance.runtime.research.storage import Local
@@ -995,7 +996,18 @@ class Ingest(unittest.TestCase):
         partial = self.submit(
             task_id="partial", symbols=["AAA", "SYN"], allow_partial_symbols=True
         )
-        c.poll()
+        save = self.tasks.save
+        snapshots = []
+
+        def capture(*args, **kwargs):
+            save(*args, **kwargs)
+            row = self.tasks.status(partial.sha)
+            snapshots.append((row["required"], row["verified"], row["excluded"]))
+            list(records(self.local.root / "colab-tasks-v1.sqlite", "synthetic"))
+
+        with patch.object(self.tasks, "save", side_effect=capture):
+            c.poll()
+        self.assertIn((1, 1, 1), snapshots)
         c.close()
         receipt = document(self.outbox.items["receipt-" + task.sha + ".json"])
         self.assertEqual(
@@ -1167,6 +1179,74 @@ class Ingest(unittest.TestCase):
         calls = (self.root / "calls").read_text().splitlines()
         self.assertEqual(calls.count("new"), 2)
         self.assertEqual(calls.count("stop"), 2)
+
+    def test_reap_retries_keep_worker_outcome_across_restart(self):
+        self.setup_cli()
+        self.job()
+        for error, reason, state in (
+            (TimeoutError, "timeout", "FAILED"),
+            (InterruptedError, "cancelled", "CANCELLED"),
+        ):
+            for step in ("recover", "_result"):
+                task = self.submit(task_id=reason + "-" + step.strip("_"))
+                c = self.owner()
+                with patch.object(DriveColab, "_exec", side_effect=error):
+                    c.poll()
+                    c.executor.shutdown(wait=True)
+                for _ in range(2):
+                    target = c.machine if step == "recover" else c
+                    with patch.object(target, step, side_effect=OSError("temporary")):
+                        c.close()
+                    self.assertEqual(
+                        self.tasks.status(task.sha)["state"], "RUNNING_COLAB"
+                    )
+                    self.assertEqual(self.tasks.outcome(task.sha), reason)
+                    c = self.owner()
+                c.close()
+                row = self.tasks.status(task.sha)
+                self.assertEqual((row["state"], row["reason"]), (state, reason))
+                receipt = document(self.outbox.items["receipt-" + task.sha + ".json"])
+                self.assertEqual((receipt["state"], receipt["reason"]), (state, reason))
+                self.assertIsNone(self.tasks.active())
+        calls = (self.root / "calls").read_text().splitlines()
+        self.assertEqual(calls.count("new"), 4)
+        self.assertEqual(calls.count("stop"), 4)
+
+    def test_each_committed_partition_has_consistent_export_before_progress(self):
+        self.job("AAA")
+        task = self.submit(symbols=["AAA", "SYN"])
+        c = self.owner()
+        self.addCleanup(c.executor.shutdown)
+        path = self.local.root / "colab-tasks-v1.sqlite"
+        observed = []
+        save = self.tasks.save
+
+        def check(*args, **kwargs):
+            save(*args, **kwargs)
+            (row,) = records(path, "synthetic")
+            count = self.tasks.db.execute(
+                "SELECT COUNT(*) FROM parts WHERE task=? AND state='verified'",
+                (task.sha,),
+            ).fetchone()[0]
+            self.assertEqual(row["verified_count"], count)
+            observed.append(count)
+
+        with patch.object(self.tasks, "save", side_effect=check):
+            c.poll()
+            self.assertIn(1, observed)
+            self.job("SYN")
+            self.sample()
+            with patch.object(self.tasks, "progress", side_effect=InterruptedError):
+                c.poll()
+        self.assertIn(2, observed)
+        self.assertEqual(next(records(path, "synthetic"))["verified_count"], 2)
+        self.tasks.finish(task, "CANCELLED", "cancelled", clock())
+        with self.tasks.db as db:
+            db.execute(
+                "UPDATE task_status SET verified=1 WHERE manifest_sha256=?", (task.sha,)
+            )
+        with self.assertRaisesRegex(ValueError, "partition count mismatch"):
+            list(records(path, "synthetic"))
 
     def test_unavailable_source_is_not_partial_and_tampered_pool_is_not_executed(self):
         self.setup_cli()

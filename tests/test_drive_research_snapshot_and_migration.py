@@ -15,6 +15,7 @@ import unittest
 
 from fertile_finance.core.object_ref import (
     CatalogIndex,
+    format_sha256_digest,
     LicensePolicy,
     MutableVersionError,
     ObjectRef,
@@ -234,6 +235,82 @@ class _SimulatedRcloneDriveBackend:
 
 
 class DriveResearchSnapshotTests(unittest.TestCase):
+    def test_recover_manifest_before_watermark_and_serialize_distinct_objects(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def publisher():
+                return DriveResearchSnapshotPublisher(
+                    dev_transport=LocalDirectoryTransport(root / "dev"),
+                    holdout_transport=LocalDirectoryTransport(root / "hold"),
+                    state_dir=root / "state",
+                )
+
+            def commit(writer, name, version):
+                return writer.publish_dataset(
+                    kind="dataset_bars",
+                    object_id="feeds/" + name,
+                    version=version,
+                    source="ibkr_verified",
+                    license_policy=_make_license(hosted_colab=True),
+                    dev_cutoff_ns=BASE_NS + 2 * DAY_NS,
+                    rows=[_make_bar("AAPL", 0)],
+                    frequency="1d",
+                    created_at_ns=BASE_NS + 3 * DAY_NS + version,
+                ).dev_manifest
+
+            first = publisher()
+            with patch.object(
+                first, "_record_watermark", side_effect=OSError("offline")
+            ):
+                with self.assertRaises(OSError):
+                    commit(first, "seed", 1)
+            one = commit(publisher(), "seed", 1)
+            self.assertEqual(one, commit(publisher(), "seed", 1))
+            two = commit(publisher(), "seed", 2)
+            self.assertEqual(two, commit(publisher(), "seed", 2))
+            assert one is not None and two is not None
+            self.assertEqual(two.previous_manifest_digest, one.manifest_digest)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = [
+                    pool.submit(commit, publisher(), name, 1)
+                    for name in ("alpha", "beta")
+                ]
+                for future in results:
+                    future.result()
+            self.assertCountEqual(
+                [m.envelope.ref.id for m in first.dev_bar_manifests()],
+                ["feeds/seed", "feeds/seed", "feeds/alpha", "feeds/beta"],
+            )
+
+    def test_decimal_and_reference_round_trip(self):
+        from decimal import localcontext
+        from fertile_finance.core.object_ref import storage_object_id
+        from fertile_finance.data_layer.research_drive_snapshot import (
+            build_factor_panel_columns,
+            encode_columnar_partition,
+            decode_columnar_partition,
+        )
+
+        self.assertNotEqual(storage_object_id("a/b__c"), storage_object_id("a__b/c"))
+        self.assertNotEqual(storage_object_id("a_/b"), storage_object_id("a___b"))
+        columns = [c for c in build_factor_panel_columns() if c.name == "factor_value"]
+        rows = [{"factor_value": Decimal("1234567890123456789.1234567890")}]
+        with localcontext() as ctx:
+            ctx.prec = 10
+            for parquet in (True, False):
+                data, fmt, *_ = encode_columnar_partition(
+                    rows, columns, prefer_parquet=parquet
+                )
+                self.assertEqual(
+                    decode_columnar_partition(data, columns, partition_format=fmt), rows
+                )
+        ref = ObjectRef("dataset_bars", "a/b", "1", "sha256:" + "0" * 64)
+        self.assertEqual({ref, ObjectRef(ref.kind, ref.id, 1, ref.digest)}, {ref})
+
     def test_physical_dev_holdout_isolation_and_zero_holdout_bytes_in_dev(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -830,6 +907,13 @@ class DriveResearchSnapshotTests(unittest.TestCase):
             self.assertEqual(gap_codes, ["bar", "bar", "bar", "settled_sparse"])
             self.assertIsNone(extracted_bars[3].close_px)
 
+            with closing(sqlite3.connect(minutes_db)) as db, db:
+                db.execute("ALTER TABLE jobs ADD COLUMN asset TEXT DEFAULT 'stock'")
+                db.execute(
+                    "INSERT INTO jobs SELECT day,'ES','CME',source,state,cause,expected,actual,updated_ns,daily,bars,'future' FROM jobs"
+                )
+            self.assertEqual(extract_minutes_ledger_bars(minutes_db), extracted_bars)
+
             # 2. Synthetic options-v1.sqlite + PIT option records (chain, quote, trade, T+1 OI).
             options_db = root / "options-v1.sqlite"
             with closing(sqlite3.connect(options_db)) as db, db:
@@ -1228,6 +1312,119 @@ def _populate_legacy_drive_batches(base: Path) -> tuple[Path, Path]:
 
 
 class DriveLibraryMigrationTests(unittest.TestCase):
+    def test_paths_are_injective_and_verifier_checks_catalog_membership(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            staged = root / "staged"
+            inputs = [root / x for x in ("a/batch_2", "b/batch", "c/batch")]
+            for i, source in enumerate(inputs):
+                source.mkdir(parents=True)
+                (source / "input.txt").write_text(str(i))
+            for rel in ("a/b__c.csv", "a__b/c.csv"):
+                _write_csv_file(
+                    inputs[0] / rel,
+                    ["session", "ticker", "px_open", "px_close", "vol"],
+                    [["2023-10-02", "SYN", "1", "2", "5"]],
+                )
+            release, report = stage_isolated_migration(inputs, staged)
+            self.assertTrue(report["sha256_verified"])
+            folder = staged / "releases" / release
+            self.assertEqual(
+                sorted(
+                    f.read_text() for f in (folder / "originals").rglob("input.txt")
+                ),
+                ["0", "1", "2"],
+            )
+            objects = list((folder / "objects").rglob("compat-record.v1.json"))
+            self.assertEqual(len(objects), 2)
+            checksums = folder / "checksums.v1.json"
+            values = json.loads(checksums.read_bytes())
+            values["files"].pop(objects[0].relative_to(folder).as_posix())
+            checksums.write_text(json.dumps(values))
+            self.assertFalse(verify_staged_release(staged, release_id=release)[0])
+
+    def test_inline_cards_bind_complete_source_file_and_explicit_locator(self):
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            for name in ("manifest.json", "zzz.json"):
+                root = base / name.removesuffix(".json")
+                _write_csv_file(
+                    root / "tables/test.csv",
+                    ["session", "ticker", "px_open", "px_close", "vol"],
+                    [["2023-10-02", "SYN", "1", "2", "5"]],
+                )
+                manifest = dict(
+                    schema="library-sources.v2",
+                    sources=[dict(input="tables/test.csv", views=[dict(id="alias")])],
+                    cards=[
+                        dict(research_id=id_, hypothesis="test", tables=["alias"])
+                        for id_ in ("a", "b")
+                    ],
+                )
+                source = root / name
+                source.write_text(json.dumps(manifest, indent=2))
+                scan = scan_legacy_drive_roots([root])
+                cards = [r for r in scan.records if r.adapter_kind == "legacy_card"]
+                self.assertEqual(len(cards), 2)
+                self.assertNotIn(name, scan.old_to_new_map)
+                for i, card in enumerate(cards):
+                    self.assertEqual(
+                        card.source_sha256_by_path,
+                        {name: format_sha256_digest(source.read_bytes())},
+                    )
+                    self.assertEqual(
+                        card.envelope.dependencies[0].id, "legacy_csv/tables/test"
+                    )
+                    self.assertEqual(
+                        scan.old_to_new_map[f"{name}#card-{i}"]["new_ref"],
+                        card.envelope.ref.to_dict(),
+                    )
+                _, report = stage_isolated_migration([root], base / "staged")
+                self.assertTrue(report["sha256_verified"])
+
+    def test_conflicting_factor_evidence_blocks_switch_in_either_order(self):
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root, _ = _populate_legacy_drive_batches(base)
+            original = root / "factors/rev_mom-evidence.v1.json"
+            extra = original.with_name("aaa-evidence.v1.json")
+            extra.write_bytes(original.read_bytes())
+            self.assertFalse(scan_legacy_drive_roots([root]).conflicts)
+            staged = base / "staged"
+            stage_isolated_migration([root], staged, release_id="valid")
+            switch_active_pointer(staged, release_id="valid")
+            doc = json.loads(original.read_bytes())
+            doc.update(status="failed", ic_mean="-0.50")
+            for prefix in ("aaa", "zzz"):
+                extra = extra.rename(original.with_name(prefix + "-evidence.v1.json"))
+                extra.write_text(json.dumps(doc))
+                release, report = stage_isolated_migration([root], staged)
+                self.assertEqual(report["conflicts"][0]["role"], "evidence")
+                self.assertFalse(verify_staged_release(staged, release_id=release)[0])
+                switched = switch_active_pointer(staged, release_id=release)
+                self.assertEqual(switched["active_release_id"], "valid")
+                self.assertEqual(switched["status"], "failed_rolled_back")
+
+    def test_switch_retry_preserves_previous_distinct_release(self):
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root, _ = _populate_legacy_drive_batches(base)
+            staged = base / "staged"
+            for name, previous in (("first", None), ("second", "first")):
+                stage_isolated_migration([root], staged, release_id=name)
+                for _ in range(2):
+                    switched = switch_active_pointer(staged, release_id=name)
+                    self.assertEqual(switched["previous_release_id"], previous)
+            self.assertEqual(
+                rollback_active_pointer(staged)["active_release_id"], "first"
+            )
+            self.assertEqual(
+                rollback_active_pointer(staged, to_release_id="second")[
+                    "active_release_id"
+                ],
+                "second",
+            )
+
     def test_safe_yaml_parser_preserves_exact_decimal_strings(self) -> None:
         parsed = parse_safe_yaml_or_json(
             b"schema: test.v1\nthreshold: 0.0125\ncount: 42\nflags: [true, false]\n"

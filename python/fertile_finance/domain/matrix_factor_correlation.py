@@ -1,7 +1,7 @@
 """Sharded block-tiled 2D factor correlation matrix computation, incremental append, and redundancy screening."""
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, ROUND_HALF_EVEN, localcontext
 from hashlib import sha256
 import importlib
@@ -335,6 +335,7 @@ class _AlignedFactorVectors:
 
     factor_refs: tuple[ObjectRef, ...]
     vectors: tuple[tuple[Decimal | None, ...], ...]
+    observations: tuple[str, ...]
     bar_slices: tuple[tuple[int, int], ...]  # (start_idx, end_idx) per bar in window
 
 
@@ -387,6 +388,22 @@ def _align_factor_vectors(
                 )
     assert asset_ids is not None
 
+    # Commit raw ordered observations, including the clock and dependent prices.
+    # Hash one column at a time so appending does not duplicate the full matrix.
+    def column_digest(column):
+        return format_sha256_digest(
+            encode([None if v is None else str(v) for v in column])
+        )
+
+    observations = (
+        format_sha256_digest(encode([list(ts_tuple), list(asset_ids)])),
+        *(
+            format_sha256_digest(
+                encode([column_digest(inp.values_by_asset[a]) for a in asset_ids])
+            )
+            for inp in inputs
+        ),
+    )
     in_window_bars = [
         idx for idx, ts in enumerate(ts_tuple) if window_start_ns <= ts <= window_end_ns
     ]
@@ -417,6 +434,12 @@ def _align_factor_vectors(
             raise MatrixCorrelationKernelError(
                 "close_prices asset keys must match factor panel asset keys"
             )
+        observations = (
+            format_sha256_digest(
+                encode([column_digest(close_prices[a]) for a in asset_ids])
+            ),
+            *observations,
+        )
         parsed_closes: dict[str, tuple[Decimal | None, ...]] = {}
         for aid in asset_ids:
             c_seq = close_prices[aid]
@@ -493,12 +516,14 @@ def _align_factor_vectors(
         ]
         filtered = tuple(tuple(vec[s] for s in keep_indices) for vec in raw_vecs)
         return _AlignedFactorVectors(
+            observations=observations,
             factor_refs=tuple(inp.factor_ref for inp in inputs),
             vectors=filtered,
             bar_slices=(),
         )
 
     return _AlignedFactorVectors(
+        observations=observations,
         factor_refs=tuple(inp.factor_ref for inp in inputs),
         vectors=tuple(tuple(v) for v in raw_vecs),
         bar_slices=tuple(bar_slices),
@@ -1500,6 +1525,32 @@ def execute_correlation_shard(
     return _execute_aligned_correlation_shard(shard_plan, aligned, config)
 
 
+def _matrix_digest(
+    config: MatrixCorrelationConfig,
+    factor_refs: tuple[ObjectRef, ...],
+    observations: tuple[str, ...],
+    desc_by_coords: Mapping[tuple[int, int], CorrelationTileDescriptor],
+) -> str:
+    matrix_commitment = {
+        "observations": list(observations),
+        "matrix_id": config.matrix_id,
+        "matrix_version": str(config.matrix_version),
+        "factor_refs": [r.to_dict() for r in factor_refs],
+        "universe_ref": config.universe_ref.to_dict(),
+        "window_start_ns": config.window_start_ns,
+        "window_end_ns": config.window_end_ns,
+        "frequency": config.frequency,
+        "target": config.target,
+        "method": config.method,
+        "missing_pair_rule": config.missing_pair_rule,
+        "min_valid_pairs": config.min_valid_pairs,
+        "dataset_snapshot_refs": [r.to_dict() for r in config.dataset_snapshot_refs],
+        "block_size": config.block_size,
+        "tiles": [desc_by_coords[c].to_dict() for c in sorted(desc_by_coords)],
+    }
+    return format_sha256_digest(encode(matrix_commitment))
+
+
 def _verify_and_merge_tiles(
     *,
     aligned: _AlignedFactorVectors,
@@ -1623,27 +1674,13 @@ def _verify_and_merge_tiles(
         display_allowed=True,
         derive_allowed=True,
     )
-    matrix_commitment = {
-        "matrix_id": config.matrix_id,
-        "matrix_version": str(config.matrix_version),
-        "factor_refs": [r.to_dict() for r in aligned.factor_refs],
-        "universe_ref": config.universe_ref.to_dict(),
-        "window_start_ns": config.window_start_ns,
-        "window_end_ns": config.window_end_ns,
-        "frequency": config.frequency,
-        "target": config.target,
-        "method": config.method,
-        "missing_pair_rule": config.missing_pair_rule,
-        "min_valid_pairs": config.min_valid_pairs,
-        "dataset_snapshot_refs": [r.to_dict() for r in config.dataset_snapshot_refs],
-        "block_size": config.block_size,
-        "tiles": [desc_by_coords[c].to_dict() for c in sorted(desc_by_coords)],
-    }
     matrix_ref = ObjectRef(
         kind="factor_corr_matrix",
         id=config.matrix_id,
         version=config.matrix_version,
-        digest=format_sha256_digest(encode(matrix_commitment)),
+        digest=_matrix_digest(
+            config, aligned.factor_refs, aligned.observations, desc_by_coords
+        ),
     )
     env = Envelope(
         ref=matrix_ref,
@@ -1841,6 +1878,16 @@ def append_factors_to_correlation_matrix(
     )
 
     old_count = previous_matrix.num_factors
+    expected = _matrix_digest(
+        replace(cfg, matrix_version=previous_matrix.envelope.ref.version),
+        previous_matrix.factor_refs,
+        aligned.observations[: -len(new_inputs)],
+        previous_matrix.tiles,
+    )
+    if expected != previous_matrix.envelope.ref.digest:
+        raise IncrementalAppendError(
+            "Historical observations or grid changed, or legacy matrix requires a full rebuild"
+        )
     full_old_blocks = old_count // previous_matrix.block_size
     reused_tiles: dict[tuple[int, int], tuple[CorrelationTileDescriptor, bytes]] = {}
     for i in range(full_old_blocks):
@@ -2092,7 +2139,7 @@ def screen_redundant_factors(
         ordered_candidates = tuple(
             sorted(
                 candidates,
-                key=lambda r: (-parsed_priorities[r], pos_by_ref[r]),
+                key=lambda r: (parsed_priorities[r].copy_negate(), pos_by_ref[r]),
             )
         )
     else:
@@ -2133,7 +2180,7 @@ def screen_redundant_factors(
             if corr_val is None:
                 unverified_against_retained.append((ret_ref, p_cnt))
                 continue
-            abs_c = abs(corr_val)
+            abs_c = corr_val.copy_abs()
             if abs_c > threshold:
                 exceeding.append(
                     CorrelatedPeerEvidence(
@@ -2146,7 +2193,10 @@ def screen_redundant_factors(
 
         if exceeding:
             exceeding.sort(
-                key=lambda ev: (-ev.abs_correlation, ev.retained_ref.sort_key())
+                key=lambda ev: (
+                    ev.abs_correlation.copy_negate(),
+                    ev.retained_ref.sort_key(),
+                )
             )
             dom = exceeding[0]
             pruned_refs.append(cand_ref)

@@ -349,6 +349,14 @@ impl Snapshot {
                 return false;
             }
         }
+        let mut identities = BTreeMap::new();
+        for (key, factor) in &factors {
+            let version = match &factor.details {
+                FactorDetails::Factor { data_version, .. } => Some(data_version),
+                _ => None,
+            };
+            identities.insert(*key, (version, &factor.access));
+        }
         let mut reports = BTreeSet::new();
         self.evaluations.iter().all(|report| {
             let key = (report.factor_id.as_str(), report.version.as_str());
@@ -360,6 +368,11 @@ impl Snapshot {
                 && FACTOR_ID.is_match(&report.evaluation_id)
                 && reports.insert((key, report.evaluation_id.as_str()))
                 && report.valid_peer_permissions()
+                && report.peer_factors.iter().all(|peer| {
+                    let key = (peer.factor_id.as_str(), peer.version.as_str());
+                    let identity = (Some(&peer.data_version), &peer.access);
+                    *identities.entry(key).or_insert(identity) == identity
+                })
         })
     }
 }

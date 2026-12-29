@@ -36,7 +36,7 @@ Key safety guarantees:
 """
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from decimal import Decimal, localcontext
 import hashlib
 import json
@@ -64,14 +64,15 @@ from ..domain.subaccount_ledger import (
     validate_account_alias,
     validate_environment,
     validate_ref,
+    validate_strategy_ref,
     validate_symbol,
 )
 from .subaccount_risk import (
-    ACTIVE_RESERVATION_STATUSES,
     LiveExecutionGrant,
     OrderReservationRecord,
     PreOrderRequest,
     ProfilePreviewResult,
+    RiskError,
     RiskProfile,
     StopFenceSnapshot,
     SubAccountRiskEngine,
@@ -103,7 +104,7 @@ PARENT_ACTIVE_STATUSES = frozenset(
     }
 )
 _HEX64 = re.compile(r"[0-9a-f]{64}", re.ASCII)
-_STRATEGY_ID = re.compile(r"[a-z][a-z0-9_.-]{0,95}", re.ASCII)
+_STRATEGY_ID = re.compile(r"[a-z][a-z0-9_.-]{0,78}", re.ASCII)
 _STRATEGY_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,31}", re.ASCII)
 
 SUBACCOUNTS_PRIVATE_DIR = "private-subaccounts"
@@ -179,7 +180,7 @@ def _validate_strategy_version(
 
 
 def _format_strategy_ref(strategy_id: str, strategy_version: str) -> str:
-    return f"{strategy_id}@v{strategy_version}"
+    return validate_strategy_ref(f"{strategy_id}@v{strategy_version}")
 
 
 @dataclass(frozen=True, init=False)
@@ -473,6 +474,7 @@ class IsolatedBrokerTestDouble:
         self._submitted_orders: list[BrokerOrderRequest] = []
         self._open_orders: dict[str, BrokerOpenOrderFact] = {}
         self._recent_fills: list[BrokerFillFact] = []
+        self._confirmed_drops: set[str] = set()
         self._next_order_seq = 1
         self.fail_next_submit_disconnect = False
         self.drop_on_disconnect = False
@@ -522,7 +524,9 @@ class IsolatedBrokerTestDouble:
             raise BrokerOrderRejectedError(reason)
         if self.fail_next_submit_disconnect:
             self.fail_next_submit_disconnect = False
-            if not self.drop_on_disconnect:
+            if self.drop_on_disconnect:
+                self._confirmed_drops.add(order.tracking_id)
+            else:
                 oid = f"{self._environment}-ord-{self._next_order_seq}"
                 self._next_order_seq += 1
                 self._submitted_orders.append(order)
@@ -550,6 +554,9 @@ class IsolatedBrokerTestDouble:
             tracking_id=order.tracking_id,
         )
         return oid
+
+    def confirmed_not_received(self, tracking_id: str) -> bool:
+        return tracking_id in self._confirmed_drops
 
     def inject_broker_fill(self, fill: BrokerFillFact) -> BrokerFillFact:
         self._recent_fills.append(fill)
@@ -970,6 +977,13 @@ CREATE TABLE IF NOT EXISTS coordinated_fill_receipts (
     FOREIGN KEY (account_id) REFERENCES entity_accounts(account_id)
 );
 
+CREATE TABLE IF NOT EXISTS coordinator_conflicts (
+    account_id TEXT NOT NULL,
+    recorded_ns INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    evidence TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS symbol_quarantine_fences (
     account_id TEXT NOT NULL,
     instrument_symbol TEXT NOT NULL,
@@ -980,6 +994,14 @@ CREATE TABLE IF NOT EXISTS symbol_quarantine_fences (
     cleared_by TEXT,
     PRIMARY KEY (account_id, instrument_symbol),
     FOREIGN KEY (account_id) REFERENCES entity_accounts(account_id)
+);
+
+CREATE TABLE IF NOT EXISTS signal_watermarks (
+    account_id TEXT NOT NULL,
+    sub_account_id TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    consumed_ns INTEGER NOT NULL,
+    PRIMARY KEY(account_id, sub_account_id, symbol)
 );
 
 CREATE TABLE IF NOT EXISTS coordinator_cycle_decisions (
@@ -1178,17 +1200,17 @@ class SubAccountCoordinator:
                 "read_only_market_gateway_required",
                 "Live entity requires ReadOnlyApi=yes market gateway",
             )
-        ledger = self.risk_engine.register_entity_account(
-            account_id,
-            environment=environment,
-            currency=currency,
-            verified_capital=verified_capital,
-            execution_enabled=False,
-            now_ns=ts,
-        )
-        venue_label = venue or f"ibkr_{ledger.environment}"
+        venue_label = f"ibkr_{environment}" if venue is None else venue
         validate_ref(venue_label, field="venue")
         with self.risk_engine._immediate_tx() as db:
+            ledger = self.risk_engine.register_entity_account(
+                account_id,
+                environment=environment,
+                currency=currency,
+                verified_capital=verified_capital,
+                execution_enabled=False,
+                now_ns=ts,
+            )
             db.execute(
                 """
                 INSERT INTO entity_connection_status (
@@ -1296,16 +1318,16 @@ class SubAccountCoordinator:
             v_sdig = _validate_hex64(strategy_digest, field="strategy_digest")
             s_ref = _format_strategy_ref(v_sid, v_sver)
 
-        ledger = self.risk_engine.register_sub_account(
-            account_id,
-            sub_account_id,
-            allocated_capital=allocated_capital,
-            strategy_version_ref=s_ref,
-            execution_enabled=False,
-            now_ns=ts,
-        )
-        mode = "signal_only" if v_sid is not None else "disabled"
         with self.risk_engine._immediate_tx() as db:
+            ledger = self.risk_engine.register_sub_account(
+                account_id,
+                sub_account_id,
+                allocated_capital=allocated_capital,
+                strategy_version_ref=s_ref,
+                execution_enabled=False,
+                now_ns=ts,
+            )
+            mode = "signal_only" if v_sid is not None else "disabled"
             db.execute(
                 """
                 INSERT INTO subaccount_strategy_bindings (
@@ -2009,12 +2031,21 @@ class SubAccountCoordinator:
                     for sym, qty in sorted(current_positions.items())
                     if qty != ZERO
                 }
-                legacy_ref = old_ref or b_row["legacy_strategy_ref"] or "legacy"
+                if (
+                    existing_legacy
+                    and legacy_positions
+                    and existing_legacy != legacy_positions
+                ):
+                    raise CoordinatorError("mixed_legacy_ownership", sid)
+                legacy_ref = None
+                if legacy_positions:
+                    legacy_ref = (
+                        b_row["legacy_strategy_ref"] if existing_legacy else old_ref
+                    ) or "legacy"
             else:
                 # transfer_to_new_binding: residual positions become active holdings of new binding
                 legacy_positions = {}
                 legacy_ref = None
-                _ = existing_legacy
 
             new_rev = int(b_row["binding_revision"]) + 1
             prev_signal_ns = int(b_row["last_consumed_signal_ns"])
@@ -2206,6 +2237,25 @@ class SubAccountCoordinator:
 
     # --- Coordination Cycle, Same-Symbol Netting & Conflict Deferral ---
 
+    @staticmethod
+    def _last_signal(db, binding, symbol):
+        # last_consumed_signal_ns on the binding is the switch cutoff.
+        # Preserve the conservative cutoff on upgrade from a shared watermark.
+        row = db.execute(
+            "SELECT consumed_ns FROM signal_watermarks WHERE account_id=? AND sub_account_id=? AND symbol=?",
+            (binding["account_id"], binding["sub_account_id"], symbol),
+        ).fetchone()
+        return max(binding["last_consumed_signal_ns"], row[0] if row else 0)
+
+    @staticmethod
+    def _consume_signal(db, account_id, intent):
+        db.execute(
+            """INSERT INTO signal_watermarks VALUES (?,?,?,?)
+               ON CONFLICT(account_id,sub_account_id,symbol) DO UPDATE
+               SET consumed_ns=MAX(consumed_ns, excluded.consumed_ns)""",
+            (account_id, intent.sub_account_id, intent.symbol, intent.signal_ts_ns),
+        )
+
     def coordinate_cycle(
         self,
         account_id: str,
@@ -2273,11 +2323,15 @@ class SubAccountCoordinator:
 
             # Each symbol has its own clock. Do not restamp the entire
             # portfolio with the current leg's quote during reservation.
+            changed = False
             for sym, q in parsed_quotes.items():
                 if q.observed_ns <= ts:
-                    self.risk_engine._record_mark_tx(
+                    changed |= self.risk_engine._record_mark_tx(
                         db, aid, sym, q.mid_price, q.observed_ns
                     )
+            if changed:
+                ledger = self.risk_engine._load_entity_ledger_tx(db, aid)
+                self.risk_engine._refresh_equity_peaks_and_day_tx(db, aid, ledger, ts)
 
             active_reservations = self.risk_engine._load_active_reservations_tx(db, aid)
             active_parent_rows = db.execute(
@@ -2339,7 +2393,7 @@ class SubAccountCoordinator:
                 if b_row is not None:
                     switch_state = str(b_row["switch_state"])
                     exec_mode = str(b_row["execution_mode"])
-                    last_sig_ns = int(b_row["last_consumed_signal_ns"])
+                    last_sig_ns = self._last_signal(db, b_row, sym)
                     binding_rev = int(b_row["binding_revision"])
                     if b_row["strategy_id"] is not None:
                         strat_ref = _format_strategy_ref(
@@ -2418,6 +2472,11 @@ class SubAccountCoordinator:
                         )
                     return item
 
+                if intent.signal_ts_ns > ts:
+                    outcomes.append(
+                        record_non_submit("blocked", "stale_or_invalid_signal")
+                    )
+                    continue
                 if intent.signal_ts_ns <= last_sig_ns:
                     outcomes.append(
                         record_non_submit(
@@ -2481,14 +2540,26 @@ class SubAccountCoordinator:
                     continue
 
                 if delta == 0:
-                    db.execute(
-                        """
-                        UPDATE subaccount_strategy_bindings
-                           SET last_consumed_signal_ns = ?, updated_ns = ?
-                         WHERE account_id = ? AND sub_account_id = ?
-                        """,
-                        (intent.signal_ts_ns, ts, aid, sid),
+                    parent_profile = self.risk_engine._get_bound_entity_profile_tx(
+                        db, aid
                     )
+                    child_profile = self.risk_engine._get_bound_sub_profile_tx(
+                        db, aid, sid
+                    )
+                    if (
+                        not parent_profile
+                        or not child_profile
+                        or ts - intent.signal_ts_ns
+                        > min(
+                            parent_profile.max_signal_age_ns,
+                            child_profile.max_signal_age_ns,
+                        )
+                    ):
+                        outcomes.append(
+                            record_non_submit("blocked", "stale_or_invalid_signal")
+                        )
+                        continue
+                    self._consume_signal(db, aid, intent)
                     outcomes.append(record_non_submit("noop", "already_at_target"))
                     continue
 
@@ -2576,150 +2647,186 @@ class SubAccountCoordinator:
             mult = legs[0].intent.multiplier
             approved_legs: list[tuple[_CandidateLeg, OrderReservationRecord]] = []
 
-            for leg in legs:
-                if leg.intent.multiplier != mult:
-                    with self.risk_engine._immediate_tx() as db:
-                        item = CycleIntentOutcome(
+            # Commit all child reservations, signal clocks and parent together.
+            # Release the lock before any caller hook or broker I/O.
+            with self.risk_engine._immediate_tx() as db:
+                for leg in legs:
+                    sid = leg.intent.sub_account_id
+                    binding = db.execute(
+                        "SELECT * FROM subaccount_strategy_bindings WHERE account_id=? AND sub_account_id=?",
+                        (aid, sid),
+                    ).fetchone()
+                    # Stage 1 is a snapshot. Recheck against this write transaction
+                    # before locking any funds, including orders from other workers.
+                    reason = None
+                    if leg.intent.multiplier != mult:
+                        reason = "instrument_multiplier_mismatch"
+                    elif (
+                        binding is None
+                        or binding["binding_revision"] != leg.binding_revision
+                        or binding["switch_state"] != "steady"
+                    ):
+                        reason = "binding_changed_before_reservation"
+                    elif self._last_signal(db, binding, sym) >= leg.intent.signal_ts_ns:
+                        reason = "pre_switch_or_replayed_signal_timestamp"
+                    elif any(
+                        item.symbol == sym and item.sub_account_id == sid
+                        for item in self.risk_engine._load_active_reservations_tx(
+                            db, aid
+                        )
+                    ):
+                        reason = "in_flight_order_exists"
+                    elif (
+                        self.risk_engine._load_entity_ledger_tx(db, aid)
+                        .sub_accounts[sid]
+                        .position_quantity(sym)
+                        != leg.held_shares
+                    ):
+                        reason = "position_changed_before_reservation"
+                    if reason:
+                        with self.risk_engine._immediate_tx() as db:
+                            item = CycleIntentOutcome(
+                                sub_account_id=leg.intent.sub_account_id,
+                                symbol=sym,
+                                signal_ts_ns=leg.intent.signal_ts_ns,
+                                target_shares=leg.intent.target_shares,
+                                held_shares=leg.held_shares,
+                                delta_shares=leg.delta_shares,
+                                outcome="blocked",
+                                reason=reason,
+                            )
+                            self._insert_cycle_decision_tx(
+                                db, cid, aid, item, leg.intent.reference_price, ts
+                            )
+                            outcomes.append(item)
+                        continue
+
+                    child_digest = hashlib.sha256(
+                        f"{cid}:{aid}:{leg.intent.sub_account_id}:{sym}:{side}:{leg.intent.signal_ts_ns}".encode(
+                            "utf-8"
+                        )
+                    ).hexdigest()[:28]
+                    child_tid = f"c-{child_digest}"
+                    decision = self.risk_engine.evaluate_and_reserve(
+                        PreOrderRequest(
+                            tracking_id=child_tid,
+                            account_id=aid,
                             sub_account_id=leg.intent.sub_account_id,
                             symbol=sym,
+                            side=side,
+                            quantity=abs(leg.delta_shares),
+                            limit_price=limit_px,
+                            quote_ts_ns=quote.observed_ns,
                             signal_ts_ns=leg.intent.signal_ts_ns,
-                            target_shares=leg.intent.target_shares,
-                            held_shares=leg.held_shares,
-                            delta_shares=leg.delta_shares,
-                            outcome="blocked",
-                            reason="instrument_multiplier_mismatch",
+                            now_ns=ts,
+                            multiplier=mult,
+                            estimated_fee=leg.intent.estimated_fee,
                         )
-                        self._insert_cycle_decision_tx(
-                            db, cid, aid, item, leg.intent.reference_price, ts
-                        )
-                        outcomes.append(item)
+                    )
+                    if not decision.allowed or decision.reservation is None:
+                        with self.risk_engine._immediate_tx() as db:
+                            item = CycleIntentOutcome(
+                                sub_account_id=leg.intent.sub_account_id,
+                                symbol=sym,
+                                signal_ts_ns=leg.intent.signal_ts_ns,
+                                target_shares=leg.intent.target_shares,
+                                held_shares=leg.held_shares,
+                                delta_shares=leg.delta_shares,
+                                outcome="blocked",
+                                reason=decision.reason,
+                                child_tracking_id=child_tid,
+                            )
+                            self._insert_cycle_decision_tx(
+                                db, cid, aid, item, leg.intent.reference_price, ts
+                            )
+                            db.execute(
+                                """
+                                UPDATE subaccount_strategy_bindings
+                                   SET block_reason = ?, updated_ns = ?
+                                 WHERE account_id = ? AND sub_account_id = ?
+                                """,
+                                (decision.reason, ts, aid, leg.intent.sub_account_id),
+                            )
+                            outcomes.append(item)
+                    else:
+                        approved_legs.append((leg, decision.reservation))
+                        self._consume_signal(db, aid, leg.intent)
+
+                if not approved_legs:
                     continue
 
-                child_digest = hashlib.sha256(
-                    f"{cid}:{aid}:{leg.intent.sub_account_id}:{sym}:{side}:{leg.intent.signal_ts_ns}".encode(
-                        "utf-8"
-                    )
-                ).hexdigest()[:28]
-                child_tid = f"c-{child_digest}"
-                decision = self.risk_engine.evaluate_and_reserve(
-                    PreOrderRequest(
-                        tracking_id=child_tid,
-                        account_id=aid,
-                        sub_account_id=leg.intent.sub_account_id,
-                        symbol=sym,
-                        side=side,
-                        quantity=abs(leg.delta_shares),
-                        limit_price=limit_px,
-                        quote_ts_ns=quote.observed_ns,
-                        signal_ts_ns=leg.intent.signal_ts_ns,
-                        now_ns=ts,
-                        multiplier=mult,
-                        estimated_fee=leg.intent.estimated_fee,
-                    )
-                )
-                if not decision.allowed or decision.reservation is None:
-                    with self.risk_engine._immediate_tx() as db:
-                        item = CycleIntentOutcome(
-                            sub_account_id=leg.intent.sub_account_id,
-                            symbol=sym,
-                            signal_ts_ns=leg.intent.signal_ts_ns,
-                            target_shares=leg.intent.target_shares,
-                            held_shares=leg.held_shares,
-                            delta_shares=leg.delta_shares,
-                            outcome="blocked",
-                            reason=decision.reason,
-                            child_tracking_id=child_tid,
-                        )
-                        self._insert_cycle_decision_tx(
-                            db, cid, aid, item, leg.intent.reference_price, ts
-                        )
-                        db.execute(
-                            """
-                            UPDATE subaccount_strategy_bindings
-                               SET block_reason = ?, updated_ns = ?
-                             WHERE account_id = ? AND sub_account_id = ?
-                            """,
-                            (decision.reason, ts, aid, leg.intent.sub_account_id),
-                        )
-                        outcomes.append(item)
-                else:
-                    approved_legs.append((leg, decision.reservation))
-
-            if not approved_legs:
-                continue
-
-            total_qty = sum(res.quantity for _, res in approved_legs)
-            parent_hash = hashlib.sha256(
-                (
-                    f"{cid}:{aid}:{sym}:{side}:{total_qty}:"
-                    + ",".join(res.tracking_id for _, res in approved_legs)
-                ).encode("utf-8")
-            ).hexdigest()[:28]
-            parent_tid = f"p-{parent_hash}"
-
-            child_order_legs = tuple(
-                ChildOrderLeg(
-                    sub_account_id=leg.intent.sub_account_id,
-                    child_tracking_id=res.tracking_id,
-                    requested_quantity=res.quantity,
-                    filled_quantity=0,
-                    apportioned_fee=ZERO,
-                    priority=leg.intent.priority,
-                    strategy_version_ref=leg.strategy_ref,
-                    binding_revision=leg.binding_revision,
-                )
-                for leg, res in approved_legs
-            )
-
-            parent_order = CoordinatedParentOrder(
-                parent_tracking_id=parent_tid,
-                account_id=aid,
-                environment=environment,
-                cycle_id=cid,
-                symbol=sym,
-                side=side,
-                total_quantity=total_qty,
-                filled_quantity=0,
-                limit_price=limit_px,
-                multiplier=mult,
-                status="reserved",
-                broker_order_id=None,
-                children=child_order_legs,
-                total_broker_fee=ZERO,
-                fee_remainder_log=(),
-                created_ns=ts,
-                updated_ns=ts,
-            )
-
-            # Persist durable parent_tracking_id BEFORE calling venue adapter!
-            with self.risk_engine._immediate_tx() as db:
-                db.execute(
-                    """
-                    INSERT INTO coordinated_parent_orders (
-                        parent_tracking_id, account_id, environment, cycle_id,
-                        instrument_symbol, side, total_quantity, filled_quantity,
-                        limit_price, multiplier, status, broker_order_id,
-                        children_json, total_broker_fee, fee_remainder_log_json,
-                        created_ns, updated_ns
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'reserved', NULL, ?, '0', '[]', ?, ?)
-                    """,
+                total_qty = sum(res.quantity for _, res in approved_legs)
+                parent_hash = hashlib.sha256(
                     (
-                        parent_tid,
-                        aid,
-                        environment,
-                        cid,
-                        sym,
-                        side,
-                        total_qty,
-                        fmt(limit_px) or "0",
-                        fmt(mult) or "1",
-                        _canonical_json(
-                            {"children": [c.to_dict() for c in child_order_legs]}
-                        ),
-                        ts,
-                        ts,
-                    ),
+                        f"{cid}:{aid}:{sym}:{side}:{total_qty}:"
+                        + ",".join(res.tracking_id for _, res in approved_legs)
+                    ).encode("utf-8")
+                ).hexdigest()[:28]
+                parent_tid = f"p-{parent_hash}"
+
+                child_order_legs = tuple(
+                    ChildOrderLeg(
+                        sub_account_id=leg.intent.sub_account_id,
+                        child_tracking_id=res.tracking_id,
+                        requested_quantity=res.quantity,
+                        filled_quantity=0,
+                        apportioned_fee=ZERO,
+                        priority=leg.intent.priority,
+                        strategy_version_ref=leg.strategy_ref,
+                        binding_revision=leg.binding_revision,
+                    )
+                    for leg, res in approved_legs
                 )
+
+                parent_order = CoordinatedParentOrder(
+                    parent_tracking_id=parent_tid,
+                    account_id=aid,
+                    environment=environment,
+                    cycle_id=cid,
+                    symbol=sym,
+                    side=side,
+                    total_quantity=total_qty,
+                    filled_quantity=0,
+                    limit_price=limit_px,
+                    multiplier=mult,
+                    status="reserved",
+                    broker_order_id=None,
+                    children=child_order_legs,
+                    total_broker_fee=ZERO,
+                    fee_remainder_log=(),
+                    created_ns=ts,
+                    updated_ns=ts,
+                )
+
+                # Persist durable parent_tracking_id BEFORE calling venue adapter!
+                with self.risk_engine._immediate_tx() as db:
+                    db.execute(
+                        """
+                        INSERT INTO coordinated_parent_orders (
+                            parent_tracking_id, account_id, environment, cycle_id,
+                            instrument_symbol, side, total_quantity, filled_quantity,
+                            limit_price, multiplier, status, broker_order_id,
+                            children_json, total_broker_fee, fee_remainder_log_json,
+                            created_ns, updated_ns
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'reserved', NULL, ?, '0', '[]', ?, ?)
+                        """,
+                        (
+                            parent_tid,
+                            aid,
+                            environment,
+                            cid,
+                            sym,
+                            side,
+                            total_qty,
+                            fmt(limit_px) or "0",
+                            fmt(mult) or "1",
+                            _canonical_json(
+                                {"children": [c.to_dict() for c in child_order_legs]}
+                            ),
+                            ts,
+                            ts,
+                        ),
+                    )
 
             if pre_send_hook is not None:
                 pre_send_hook(parent_order)
@@ -2737,19 +2844,14 @@ class SubAccountCoordinator:
                 now_ns=now_ns,
             )
             if pre_send_err is not None:
-                for _, res in approved_legs:
-                    self.risk_engine.release_reservation(
-                        res.tracking_id, terminal_status="not_sent", now_ns=ts
-                    )
+                self.handle_order_cancelled(
+                    aid,
+                    parent_tid,
+                    broker_cumulative_filled=0,
+                    terminal_status="not_sent",
+                    now_ns=ts,
+                )
                 with self.risk_engine._immediate_tx() as db:
-                    db.execute(
-                        """
-                        UPDATE coordinated_parent_orders
-                           SET status = 'not_sent', updated_ns = ?
-                         WHERE parent_tracking_id = ?
-                        """,
-                        (ts, parent_tid),
-                    )
                     for leg, res in approved_legs:
                         item = CycleIntentOutcome(
                             sub_account_id=leg.intent.sub_account_id,
@@ -2785,19 +2887,14 @@ class SubAccountCoordinator:
                     )
                 )
             except BrokerOrderRejectedError as exc:
-                for _, res in approved_legs:
-                    self.risk_engine.release_reservation(
-                        res.tracking_id, terminal_status="rejected", now_ns=ts
-                    )
+                self.handle_order_cancelled(
+                    aid,
+                    parent_tid,
+                    broker_cumulative_filled=0,
+                    terminal_status="rejected",
+                    now_ns=ts,
+                )
                 with self.risk_engine._immediate_tx() as db:
-                    db.execute(
-                        """
-                        UPDATE coordinated_parent_orders
-                           SET status = 'rejected', updated_ns = ?
-                         WHERE parent_tracking_id = ?
-                        """,
-                        (ts, parent_tid),
-                    )
                     for leg, res in approved_legs:
                         item = CycleIntentOutcome(
                             sub_account_id=leg.intent.sub_account_id,
@@ -2824,26 +2921,24 @@ class SubAccountCoordinator:
                         """
                         UPDATE coordinated_parent_orders
                            SET status = 'uncertain_disconnected', updated_ns = ?
-                         WHERE parent_tracking_id = ?
+                         WHERE parent_tracking_id = ? AND status='reserved'
                         """,
                         (ts, parent_tid),
                     )
+                    filled = self.get_parent_order(parent_tid).status == "filled"
+                    if filled:
+                        submitted_count += 1
                     for leg, res in approved_legs:
-                        db.execute(
-                            """
-                            UPDATE subaccount_strategy_bindings
-                               SET last_consumed_signal_ns = ?,
-                                   block_reason = 'uncertain_disconnected_reconcile_first',
-                                   updated_ns = ?
-                             WHERE account_id = ? AND sub_account_id = ?
-                            """,
-                            (
-                                leg.intent.signal_ts_ns,
-                                ts,
-                                aid,
-                                leg.intent.sub_account_id,
-                            ),
-                        )
+                        if not filled:
+                            db.execute(
+                                """
+                                UPDATE subaccount_strategy_bindings
+                                   SET block_reason = 'uncertain_disconnected_reconcile_first',
+                                       updated_ns = ?
+                                 WHERE account_id = ? AND sub_account_id = ?
+                                """,
+                                (ts, aid, leg.intent.sub_account_id),
+                            )
                         item = CycleIntentOutcome(
                             sub_account_id=leg.intent.sub_account_id,
                             symbol=sym,
@@ -2851,8 +2946,10 @@ class SubAccountCoordinator:
                             target_shares=leg.intent.target_shares,
                             held_shares=leg.held_shares,
                             delta_shares=leg.delta_shares,
-                            outcome="deferred",
-                            reason="broker_disconnected_reconcile_required",
+                            outcome="submitted" if filled else "deferred",
+                            reason="ok"
+                            if filled
+                            else "broker_disconnected_reconcile_required",
                             parent_tracking_id=parent_tid,
                             child_tracking_id=res.tracking_id,
                         )
@@ -2865,35 +2962,9 @@ class SubAccountCoordinator:
 
             # Submission acknowledged!
             submitted_count += 1
-            for _, res in approved_legs:
-                self.risk_engine.mark_order_submitted(res.tracking_id, now_ns=ts)
             with self.risk_engine._immediate_tx() as db:
-                db.execute(
-                    """
-                    UPDATE coordinated_parent_orders
-                       SET status = 'submitted_open',
-                           broker_order_id = ?,
-                           updated_ns = ?
-                     WHERE parent_tracking_id = ?
-                    """,
-                    (broker_oid, ts, parent_tid),
-                )
+                acknowledged = self._acknowledge_tx(db, parent_tid, broker_oid, ts)
                 for leg, res in approved_legs:
-                    db.execute(
-                        """
-                        UPDATE subaccount_strategy_bindings
-                           SET last_consumed_signal_ns = ?,
-                               block_reason = NULL,
-                               updated_ns = ?
-                         WHERE account_id = ? AND sub_account_id = ?
-                        """,
-                        (
-                            leg.intent.signal_ts_ns,
-                            ts,
-                            aid,
-                            leg.intent.sub_account_id,
-                        ),
-                    )
                     item = CycleIntentOutcome(
                         sub_account_id=leg.intent.sub_account_id,
                         symbol=sym,
@@ -2901,8 +2972,8 @@ class SubAccountCoordinator:
                         target_shares=leg.intent.target_shares,
                         held_shares=leg.held_shares,
                         delta_shares=leg.delta_shares,
-                        outcome="submitted",
-                        reason="ok",
+                        outcome="submitted" if acknowledged else "deferred",
+                        reason="ok" if acknowledged else "conflicting_order_ack",
                         parent_tracking_id=parent_tid,
                         child_tracking_id=res.tracking_id,
                     )
@@ -2972,6 +3043,14 @@ class SubAccountCoordinator:
             parent_prof = self.risk_engine._get_bound_entity_profile_tx(db, account_id)
             if parent_prof is None:
                 return "missing_parent_risk_profile"
+            with localcontext(LEDGER_CONTEXT):
+                total_notional = (
+                    parent_order.limit_price
+                    * parent_order.multiplier
+                    * parent_order.total_quantity
+                )
+                if total_notional > parent_prof.max_order_notional:
+                    return "parent_max_order_notional_exceeded"
             max_quote_age = parent_prof.max_quote_age_ns
 
             if parent_order.environment == "live":
@@ -3015,8 +3094,28 @@ class SubAccountCoordinator:
                 fences = self.risk_engine._matching_active_fences_tx(
                     db, account_id, res.sub_account_id
                 )
+                current = self.risk_engine._require_reservation_tx(db, res.tracking_id)
+                if current.status != "reserved":
+                    return "reservation_changed_before_send"
                 if fences:
-                    return f"stop_new_orders_{fences[0].scope}"
+                    held = (
+                        self.risk_engine._load_entity_ledger_tx(db, account_id)
+                        .sub_accounts[res.sub_account_id]
+                        .position_quantity(res.symbol)
+                    )
+                    pending_sells = sum(
+                        other.remaining_quantity
+                        for other in self.risk_engine._load_active_reservations_tx(
+                            db, account_id
+                        )
+                        if other.sub_account_id == res.sub_account_id
+                        and other.symbol == res.symbol
+                        and other.side == "sell"
+                    )
+                    reducing = res.side == "sell" and 0 < pending_sells <= held
+                    for fence in fences:
+                        if not (reducing and fence.allow_close_only):
+                            return f"stop_new_orders_{fence.scope}"
 
                 b_row = db.execute(
                     """
@@ -3104,6 +3203,36 @@ class SubAccountCoordinator:
             else exact_int(now_ns, field="now_ns", min_value=1)
         )
 
+        # One writer owns the receipt, parent, all children and attribution.
+        # On a contradictory callback roll back *only* settlement, then commit
+        # the conflict before notifying the caller.
+        with self.risk_engine._immediate_tx() as db, localcontext(LEDGER_CONTEXT):
+            try:
+                with self.risk_engine._immediate_tx():
+                    return self._settle_fill(aid, fill, quarantine_scope, ts)
+            except (CoordinatorError, LedgerError, RiskError) as exc:
+                self._record_conflict(db, aid, ts, exc.code, [fill])
+                error = exc
+        raise error
+
+    @staticmethod
+    def _record_conflict(db, aid, ts, reason, facts):
+        evidence = json.dumps(
+            [asdict(fact) for fact in facts], default=str, sort_keys=True
+        )
+        db.execute(
+            "INSERT INTO coordinator_conflicts VALUES (?, ?, ?, ?)",
+            (aid, ts, reason, evidence),
+        )
+        db.execute(
+            """UPDATE entity_accounts SET reconciliation_clean = 0,
+                   reconciliation_reason = ?, updated_ns = ? WHERE account_id = ?""",
+            (reason, ts, aid),
+        )
+
+    def _settle_fill(
+        self, aid: str, fill: BrokerFillFact, quarantine_scope: str, ts: int
+    ) -> FillSettlementReceipt:
         # 1. Check duplicate broker_fill_id idempotency.
         with self.risk_engine._immediate_tx() as db:
             ent = self.risk_engine._require_entity_row_tx(db, aid)
@@ -3116,22 +3245,23 @@ class SubAccountCoordinator:
                 (aid, fill.broker_fill_id),
             ).fetchone()
             if existing is not None:
+                saved = json.loads(existing["apportionment_json"])
                 if (
-                    str(existing["instrument_symbol"]) != fill.symbol
+                    saved.get("tracking_id", existing["parent_tracking_id"])
+                    != fill.tracking_id
+                    or saved.get("broker_order_id") != fill.broker_order_id
+                    or existing["at_ms"] != fill.at_ms
+                    or (
+                        None
+                        if existing["broker_fee"] is None
+                        else exact_decimal(existing["broker_fee"])
+                    )
+                    != fill.broker_fee
+                    or str(existing["instrument_symbol"]) != fill.symbol
                     or str(existing["side"]) != fill.side
                     or int(existing["filled_quantity"]) != fill.filled_quantity
                     or exact_decimal(existing["fill_price"]) != fill.fill_price
                 ):
-                    db.execute(
-                        """
-                        UPDATE entity_accounts
-                           SET reconciliation_clean = 0,
-                               reconciliation_reason = 'conflicting_duplicate_fill_callback',
-                               updated_ns = ?
-                         WHERE account_id = ?
-                        """,
-                        (ts, aid),
-                    )
                     raise CoordinatorError(
                         "conflicting_duplicate_fill_callback", fill.broker_fill_id
                     )
@@ -3247,7 +3377,7 @@ class SubAccountCoordinator:
                         instrument_symbol, side, filled_quantity, fill_price,
                         broker_fee, fee_quantum, at_ms, attribution_source,
                         apportionment_json, recorded_ns
-                    ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, NULL, ?, 'external_unassigned', '{"allocations":[]}', ?)
+                    ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, NULL, ?, 'external_unassigned', ?, ?)
                     """,
                     (
                         aid,
@@ -3258,6 +3388,13 @@ class SubAccountCoordinator:
                         fmt(fill.fill_price) or "0",
                         fmt(fill.broker_fee),
                         fill.at_ms,
+                        _canonical_json(
+                            {
+                                "allocations": [],
+                                "tracking_id": fill.tracking_id,
+                                "broker_order_id": fill.broker_order_id,
+                            }
+                        ),
                         ts,
                     ),
                 )
@@ -3279,21 +3416,26 @@ class SubAccountCoordinator:
         # 3. Known parent_tracking_id -> validate symbol/side, apportion whole shares & exact-cent/sub-cent fees!
         parent = self._row_to_parent_order(parent_row)
         if parent.symbol != fill.symbol or parent.side != fill.side:
-            with self.risk_engine._immediate_tx() as db:
-                db.execute(
-                    """
-                    UPDATE entity_accounts
-                       SET reconciliation_clean = 0,
-                           reconciliation_reason = 'parent_fill_instrument_or_side_mismatch',
-                           updated_ns = ?
-                     WHERE account_id = ?
-                    """,
-                    (ts, aid),
-                )
-            raise CoordinatorError(
-                "parent_fill_mismatch",
-                f"{parent.parent_tracking_id}: expected {parent.side} {parent.symbol}",
+            raise CoordinatorError("parent_fill_mismatch", parent.parent_tracking_id)
+        if (
+            parent.status
+            not in {
+                "reserved",
+                "uncertain_disconnected",
+                "submitted_open",
+                "partially_filled",
+            }
+            or (
+                fill.broker_order_id
+                and parent.broker_order_id
+                and parent.broker_order_id != fill.broker_order_id
             )
+            or (fill.side == "buy" and fill.fill_price > parent.limit_price)
+            or (fill.side == "sell" and fill.fill_price < parent.limit_price)
+        ):
+            raise CoordinatorError("parent_fill_mismatch", parent.parent_tracking_id)
+        if fill.filled_quantity > parent.remaining_quantity:
+            raise CoordinatorError("overfill_rejected", parent.parent_tracking_id)
 
         active_legs = [
             (c.sub_account_id, c.remaining_quantity, c.priority)
@@ -3324,7 +3466,12 @@ class SubAccountCoordinator:
                 continue
             got_fee = fee_split[child.sub_account_id]
             rem_u = rem_units_map[child.sub_account_id]
-            child_fill_id = f"{fill.broker_fill_id}-{idx}"
+            child_fill_id = (
+                "leg-"
+                + hashlib.sha256(
+                    f"{fill.broker_fill_id}:{idx}".encode("ascii")
+                ).hexdigest()
+            )
 
             ledger_before = self.risk_engine.load_entity_ledger(aid)
             realized_before = ledger_before.sub_accounts[
@@ -3411,6 +3558,8 @@ class SubAccountCoordinator:
         }
         new_rem_log = (*parent.fee_remainder_log, rem_entry)
         apportionment_payload = {
+            "tracking_id": fill.tracking_id,
+            "broker_order_id": fill.broker_order_id,
             "allocations": [
                 {
                     "apportioned_fee": fmt(a.apportioned_fee) or "0",
@@ -3420,7 +3569,7 @@ class SubAccountCoordinator:
                     "sub_account_id": a.sub_account_id,
                 }
                 for a in child_allocs
-            ]
+            ],
         }
 
         with self.risk_engine._immediate_tx() as db:
@@ -3431,6 +3580,7 @@ class SubAccountCoordinator:
                        status = ?,
                        children_json = ?,
                        total_broker_fee = ?,
+                       broker_order_id = COALESCE(broker_order_id, ?),
                        fee_remainder_log_json = ?,
                        updated_ns = ?
                  WHERE parent_tracking_id = ?
@@ -3442,6 +3592,7 @@ class SubAccountCoordinator:
                         {"children": [c.to_dict() for c in updated_children]}
                     ),
                     fmt(new_total_fee) or "0",
+                    fill.broker_order_id,
                     _canonical_json({"entries": list(new_rem_log)}),
                     ts,
                     parent.parent_tracking_id,
@@ -3474,6 +3625,8 @@ class SubAccountCoordinator:
             )
             # Advance any sub-account in 'pausing_old_binding' whose last in-flight order just completed.
             for child in updated_children:
+                if new_status == "filled":
+                    self._clear_disconnect_tx(db, aid, child.sub_account_id, ts)
                 if not self._active_subaccount_reservations_tx(
                     db, aid, child.sub_account_id
                 ):
@@ -3502,6 +3655,50 @@ class SubAccountCoordinator:
             allocations=tuple(child_allocs),
         )
 
+    @staticmethod
+    def _clear_disconnect_tx(db, aid, sid, ts):
+        # Only clear a transport warning after every reservation in this
+        # sleeve has been accepted, filled, or confirmed not outstanding.
+        db.execute(
+            """UPDATE subaccount_strategy_bindings SET block_reason=NULL, updated_ns=?
+               WHERE account_id=? AND sub_account_id=?
+               AND block_reason='uncertain_disconnected_reconcile_first'
+               AND NOT EXISTS (
+                   SELECT 1 FROM order_reservations
+                   WHERE account_id=? AND sub_account_id=? AND status='reserved'
+               )""",
+            (ts, aid, sid, aid, sid),
+        )
+
+    def _acknowledge_tx(self, db, ptid, broker_oid, ts):
+        """Record transport identity without undoing a fill or cancellation."""
+        parent = self.get_parent_order(ptid)
+        try:
+            validate_ref(broker_oid, field="broker_order_id")
+        except LedgerError:
+            self._record_conflict(
+                db, parent.account_id, ts, "conflicting_order_ack", [parent]
+            )
+            return False
+        if parent.broker_order_id and broker_oid != parent.broker_order_id:
+            self._record_conflict(
+                db, parent.account_id, ts, "conflicting_order_ack", [parent]
+            )
+            return False
+        for child in parent.children:
+            res = self.risk_engine._require_reservation_tx(db, child.child_tracking_id)
+            if res.status == "reserved":
+                self.risk_engine.mark_order_submitted(res.tracking_id, now_ns=ts)
+            self._clear_disconnect_tx(db, parent.account_id, child.sub_account_id, ts)
+        db.execute(
+            """UPDATE coordinated_parent_orders SET broker_order_id=?,
+               status=CASE WHEN status IN ('reserved','uncertain_disconnected')
+                           THEN 'submitted_open' ELSE status END, updated_ns=?
+               WHERE parent_tracking_id=?""",
+            (broker_oid, ts, ptid),
+        )
+        return True
+
     def handle_order_cancelled(
         self,
         account_id: str,
@@ -3521,72 +3718,56 @@ class SubAccountCoordinator:
             if now_ns is None
             else exact_int(now_ns, field="now_ns", min_value=1)
         )
-        parent = self.get_parent_order(ptid)
-        if parent.account_id != aid:
-            raise CoordinatorError("parent_account_mismatch", ptid)
-        if parent.status == "filled":
-            return parent
-
-        if broker_cumulative_filled is not None:
-            cum = exact_int(
+        cum = (
+            None
+            if broker_cumulative_filled is None
+            else exact_int(
                 broker_cumulative_filled,
                 field="broker_cumulative_filled",
                 min_value=0,
             )
-            if cum != parent.filled_quantity:
-                with self.risk_engine._immediate_tx() as db:
-                    db.execute(
-                        """
-                        UPDATE entity_accounts
-                           SET reconciliation_clean = 0,
-                               reconciliation_reason = 'cancel_race_unsettled_fills',
-                               updated_ns = ?
-                         WHERE account_id = ?
-                        """,
-                        (ts, aid),
-                    )
-                raise CoordinatorError(
-                    "cancel_race_unsettled_fills",
-                    f"{ptid}: broker filled {cum} != local settled {parent.filled_quantity}",
-                )
-
-        for child in parent.children:
-            if child.remaining_quantity > 0:
-                with self.risk_engine._immediate_tx() as db:
-                    res = self.risk_engine._require_reservation_tx(
-                        db, child.child_tracking_id
-                    )
-                    res_status = res.status
-                if res_status in ACTIVE_RESERVATION_STATUSES:
-                    self.risk_engine.release_reservation(
-                        child.child_tracking_id,
-                        terminal_status=terminal_status,
-                        now_ns=ts,
-                    )
-
+        )
         with self.risk_engine._immediate_tx() as db:
-            db.execute(
-                """
-                UPDATE coordinated_parent_orders
-                   SET status = ?, updated_ns = ?
-                 WHERE parent_tracking_id = ?
-                """,
-                (terminal_status, ts, ptid),
-            )
-            for child in parent.children:
-                if not self._active_subaccount_reservations_tx(
-                    db, aid, child.sub_account_id
-                ):
-                    db.execute(
-                        """
-                        UPDATE subaccount_strategy_bindings
-                           SET switch_state = 'awaiting_handoff', updated_ns = ?
-                         WHERE account_id = ? AND sub_account_id = ?
-                           AND switch_state = 'pausing_old_binding'
-                        """,
-                        (ts, aid, child.sub_account_id),
-                    )
-        return self.get_parent_order(ptid)
+            parent = self.get_parent_order(ptid)
+            if parent.account_id != aid:
+                raise CoordinatorError("parent_account_mismatch", ptid)
+            if parent.status in {"filled", "not_sent", "rejected", "cancelled"} and (
+                cum is None or cum == parent.filled_quantity
+            ):
+                return parent
+            if cum is None or cum != parent.filled_quantity:
+                self._record_conflict(
+                    db, aid, ts, "cancel_race_unsettled_fills", [parent]
+                )
+            else:
+                # A rejected remainder cannot invalidate settled shares. Record
+                # cancellation of the remainder and retain all accrued usage.
+                if cum:
+                    terminal_status = "cancelled"
+                for child in parent.children:
+                    if child.remaining_quantity:
+                        self.risk_engine.release_reservation(
+                            child.child_tracking_id,
+                            terminal_status=terminal_status,
+                            now_ns=ts,
+                        )
+                    self._clear_disconnect_tx(db, aid, child.sub_account_id, ts)
+                    if not self._active_subaccount_reservations_tx(
+                        db, aid, child.sub_account_id
+                    ):
+                        db.execute(
+                            """UPDATE subaccount_strategy_bindings
+                               SET switch_state='awaiting_handoff',updated_ns=?
+                               WHERE account_id=? AND sub_account_id=?
+                               AND switch_state='pausing_old_binding'""",
+                            (ts, aid, child.sub_account_id),
+                        )
+                db.execute(
+                    "UPDATE coordinated_parent_orders SET status=?,updated_ns=? WHERE parent_tracking_id=?",
+                    (terminal_status, ts, ptid),
+                )
+                return self.get_parent_order(ptid)
+        raise CoordinatorError("cancel_race_unsettled_fills", ptid)
 
     def reconcile_open_orders(
         self,
@@ -3631,6 +3812,7 @@ class SubAccountCoordinator:
                 known_parents[p.parent_tracking_id] = p
 
         broker_open_by_tid: dict[str, BrokerOpenOrderFact] = {}
+        conflicts: set[str] = set()
         quarantined_open = 0
         for fact in open_facts:
             if fact.tracking_id is None or fact.tracking_id not in known_parents:
@@ -3664,67 +3846,67 @@ class SubAccountCoordinator:
                             (ts, aid),
                         )
             else:
-                broker_open_by_tid[fact.tracking_id] = fact
+                tid = fact.tracking_id
+                parent = known_parents[tid]
+                if (
+                    tid in broker_open_by_tid
+                    or tid in conflicts
+                    or parent.status
+                    not in {
+                        "reserved",
+                        "uncertain_disconnected",
+                        "submitted_open",
+                        "partially_filled",
+                    }
+                    or parent.symbol != fact.symbol
+                    or parent.side != fact.side
+                    or parent.total_quantity != fact.quantity
+                    or parent.filled_quantity != fact.filled_quantity
+                    or parent.limit_price != fact.limit_price
+                    or (
+                        parent.broker_order_id
+                        and parent.broker_order_id != fact.broker_order_id
+                    )
+                ):
+                    conflicts.add(tid)
+                    evidence = [fact]
+                    if tid in broker_open_by_tid:
+                        evidence.append(broker_open_by_tid.pop(tid))
+                    with self.risk_engine._immediate_tx() as db:
+                        self._record_conflict(
+                            db, aid, ts, "conflicting_open_order", evidence
+                        )
+                else:
+                    broker_open_by_tid[tid] = fact
 
         confirmed_open = 0
         released_unaccepted = 0
+        confirmed_absence = getattr(adapter, "confirmed_not_received", None)
         for ptid, parent in sorted(known_parents.items()):
-            refreshed = self.get_parent_order(ptid)
-            if refreshed.status == "uncertain_disconnected":
-                if ptid in broker_open_by_tid:
-                    b_fact = broker_open_by_tid[ptid]
-                    for child in refreshed.children:
-                        with self.risk_engine._immediate_tx() as db:
-                            res = self.risk_engine._require_reservation_tx(
-                                db, child.child_tracking_id
-                            )
-                            res_status = res.status
-                        if res_status == "reserved":
-                            self.risk_engine.mark_order_submitted(
-                                child.child_tracking_id, now_ns=ts
-                            )
-                    with self.risk_engine._immediate_tx() as db:
-                        db.execute(
-                            """
-                            UPDATE coordinated_parent_orders
-                               SET status = 'submitted_open',
-                                   broker_order_id = ?,
-                                   updated_ns = ?
-                             WHERE parent_tracking_id = ?
-                            """,
-                            (b_fact.broker_order_id, ts, ptid),
-                        )
-                        for child in refreshed.children:
-                            db.execute(
-                                """
-                                UPDATE subaccount_strategy_bindings
-                                   SET block_reason = NULL, updated_ns = ?
-                                 WHERE account_id = ? AND sub_account_id = ?
-                                   AND block_reason = 'uncertain_disconnected_reconcile_first'
-                                """,
-                                (ts, aid, child.sub_account_id),
-                            )
-                    confirmed_open += 1
-                elif refreshed.filled_quantity == 0:
-                    # Confirmed absent from both recent fills and open orders -> release as not_sent!
+            if ptid in conflicts:
+                continue
+            fact = broker_open_by_tid.get(ptid)
+            if fact is not None:
+                with self.risk_engine._immediate_tx() as db:
+                    # A callback may have advanced the ledger during the query.
+                    if self.get_parent_order(ptid) != parent:
+                        continue
+                    if self._acknowledge_tx(db, ptid, fact.broker_order_id, ts):
+                        confirmed_open += 1
+            elif (
+                parent.status in {"reserved", "uncertain_disconnected"}
+                and not parent.filled_quantity
+            ):
+                # The absence of recent facts does not prove non-delivery.
+                if confirmed_absence and confirmed_absence(ptid) is True:
                     self.handle_order_cancelled(
-                        aid, ptid, terminal_status="not_sent", now_ns=ts
+                        aid,
+                        ptid,
+                        terminal_status="not_sent",
+                        broker_cumulative_filled=0,
+                        now_ns=ts,
                     )
-                    with self.risk_engine._immediate_tx() as db:
-                        for child in refreshed.children:
-                            db.execute(
-                                """
-                                UPDATE subaccount_strategy_bindings
-                                   SET block_reason = NULL, updated_ns = ?
-                                 WHERE account_id = ? AND sub_account_id = ?
-                                   AND block_reason = 'uncertain_disconnected_reconcile_first'
-                                """,
-                                (ts, aid, child.sub_account_id),
-                            )
                     released_unaccepted += 1
-            elif refreshed.status in {"submitted_open", "partially_filled"}:
-                if ptid in broker_open_by_tid:
-                    confirmed_open += 1
 
         with self.risk_engine._immediate_tx() as db:
             q_syms = tuple(
@@ -3809,14 +3991,14 @@ class SubAccountCoordinator:
         quote_known: bool = True,
     ) -> None:
         aid = validate_account_alias(account_id)
-        if venue_bucket not in ATTRIBUTION_VENUES:
+        if venue_bucket not in {"backtest", "simulation"}:
             raise CoordinatorError("invalid_venue_bucket", venue_bucket)
         sid = (
             None
             if sub_account_id is None
             else validate_account_alias(sub_account_id, field="sub_account_id")
         )
-        sref = validate_ref(strategy_version_ref, field="strategy_version_ref")
+        sref = validate_strategy_ref(strategy_version_ref)
         sym = validate_symbol(symbol)
         eref = validate_ref(event_ref, field="event_ref")
         ts = exact_int(at_ns, field="at_ns", min_value=1)
@@ -3839,8 +4021,6 @@ class SubAccountCoordinator:
             else exact_decimal(realized_pnl, field="realized_pnl")
         )
         q_ok = exact_bool(quote_known, field="quote_known")
-        if venue_bucket == "signal_hypothetical" and pnl_dec is not None:
-            raise CoordinatorError("hypothetical_signal_cannot_have_realized_pnl", eref)
         with self.risk_engine._immediate_tx() as db:
             self.risk_engine._require_entity_row_tx(db, aid)
             db.execute(

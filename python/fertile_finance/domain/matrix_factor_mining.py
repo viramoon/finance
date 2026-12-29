@@ -1,7 +1,7 @@
 """Batch Factor DAG mining and point-in-time evaluation kernel over 3D research panels."""
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, replace, fields, is_dataclass
 from decimal import Decimal, ROUND_HALF_EVEN, localcontext
 from hashlib import sha256
 import importlib
@@ -36,9 +36,11 @@ from ..core.research_dataset import (
     format_exact_decimal,
     parse_exact_decimal,
     validate_pit_equity_slice,
+    visible_ts_ns,
 )
 from ..core.research_decimal import RESEARCH_CONTEXT
 from ..core.research_plan import check_int, encode
+from .event_returns import net_amount
 from .factor_dag import (
     CROSS_SECTIONAL_OPERATORS,
     TIME_SERIES_OPERATORS,
@@ -551,9 +553,20 @@ class MatrixPanelInput:
         }
         vis_buf: dict[str, list[int | None]] = {aid: [None] * t_len for aid in assets}
 
+        disclosed = {
+            (r.instrument_id, r.revision_id): visible_ts_ns(
+                r.first_available_ts_ns, r.recorded_ts_ns, clock
+            )
+            for r in revisions
+        }
         for bar in validated:
             ti = ts_idx[bar.exchange_ts_ns]
-            vis_buf[bar.instrument_id][ti] = bar.first_available_ts_ns
+            known = visible_ts_ns(bar.first_available_ts_ns, bar.recorded_ts_ns, clock)
+            if bar.adjustment_basis != "raw_unadjusted":
+                known = max(
+                    known, disclosed[bar.instrument_id, bar.corporate_action_revision]
+                )
+            vis_buf[bar.instrument_id][ti] = known
             for cname in col_names:
                 val = getattr(bar, cname)
                 assert val is None or isinstance(val, Decimal)
@@ -628,6 +641,7 @@ class MatrixFactorMiningConfig:
     license_policy: LicensePolicy | None = None
     source_tag: str = "matrix_factor_miner"
     decision_axis: str | None = None
+    evaluation_window: tuple[int, int] | None = None
 
     def __post_init__(self) -> None:
         if self.requested_backend not in REQUESTED_BACKENDS:
@@ -976,6 +990,7 @@ class FactorMiningShardPlan:
 
     shard_index: int
     total_shards: int
+    plan_digest: str
     candidate_batches: tuple[tuple[FactorMiningCandidateSpec, ...], ...]
 
 
@@ -984,6 +999,11 @@ class FactorMiningShardResult:
     """Output of executing one deterministic factor mining shard."""
 
     shard_index: int
+    total_shards: int
+    plan_digest: str
+    config_digest: str
+    panel_digest: str
+    expected_ids: tuple[str, ...]
     evaluations: tuple[FactorCandidateEvaluation, ...]
     failures: tuple[FactorCandidateFailure, ...]
     backend_receipt: BackendExecutionReceipt
@@ -1201,20 +1221,15 @@ def _eval_node_numpy(
                     win_vol = np_mod.lib.stride_tricks.sliding_window_view(
                         svol, window_shape=w, axis=0
                     )
-                    m_a = np_mod.isfinite(win_a)
-                    m_vol = np_mod.isfinite(win_vol)
-                    c_a = m_a.sum(axis=2)
-                    c_vol = m_vol.sum(axis=2)
-                    if missing_policy == "skip_missing_min_obs":
-                        ok = (
-                            (c_a >= max(min_valid_obs, 1))
-                            & (c_vol >= max(min_valid_obs, 1))
-                            & (c_a == c_vol)
-                        )
-                    else:
-                        ok = (c_a == w) & (c_vol == w)
-                    sum_amt = np_mod.where(m_a, win_a, 0.0).sum(axis=2)
-                    sum_vol = np_mod.where(m_vol, win_vol, 0.0).sum(axis=2)
+                    paired = np_mod.isfinite(win_a) & np_mod.isfinite(win_vol)
+                    needed = (
+                        max(1, min_valid_obs)
+                        if missing_policy == "skip_missing_min_obs"
+                        else w
+                    )
+                    ok = paired.sum(axis=2) >= needed
+                    sum_amt = np_mod.where(paired, win_a, 0.0).sum(axis=2)
+                    sum_vol = np_mod.where(paired, win_vol, 0.0).sum(axis=2)
                     valid_vol = ok & (sum_vol > 0.0)
                     vwap = np_mod.where(
                         valid_vol,
@@ -1689,6 +1704,8 @@ def _compound_returns(series: Sequence[Decimal]) -> Decimal | None:
         growth = _ONE
         for r in series:
             growth *= _ONE + r
+            if growth <= _ZERO:
+                break
         return growth - _ONE
 
 
@@ -1724,8 +1741,9 @@ def _evaluate_cross_sectional_portfolios(
             for aid in asset_ids:
                 c0 = close_prices[aid][t]
                 c1 = close_prices[aid][t + horizon]
-                if c0 is not None and c1 is not None and c0 > _ZERO:
-                    fwd[aid] = c1 / c0 - _ONE
+                if c0 is not None and c0 > _ZERO:
+                    if c1 is not None:
+                        fwd[aid] = c1 / c0 - _ONE
                     sc = panel_values[aid][t]
                     if sc is not None:
                         scores_t[aid] = sc
@@ -1751,7 +1769,9 @@ def _evaluate_cross_sectional_portfolios(
             if fee is not None:
                 q_fee[qi].append(fee)
 
-        bm_target = _equal_weights(tuple(fwd.keys()))
+        bm_target = _equal_weights(
+            tuple(a for a in asset_ids if close_prices[a][t] is not None)
+        )
         bg, bn, _, _, bm_drifted = _step_portfolio(bm_target, prior_bm, fwd, cost_bps)
         prior_bm = bm_drifted
         if bg is not None:
@@ -1819,13 +1839,10 @@ def _evaluate_time_series_events(
     cost_bps: Decimal,
 ) -> tuple[TimeSeriesEventMetrics, dict[int, Decimal]]:
     """Compute exact-Decimal directional & net-return metrics for N==1 or N < min_cross_section."""
-    gross_list: list[Decimal] = []
-    net_list: list[Decimal] = []
-    turn_list: list[Decimal] = []
-    fee_list: list[Decimal] = []
+    periods: dict[int, list[tuple[Decimal, Decimal, Decimal, Decimal]]] = {}
     paired_scores: list[Decimal] = []
     paired_fwd: list[Decimal] = []
-    per_bar_net: dict[int, list[Decimal]] = {}
+
     hits = 0
     active_signals = 0
 
@@ -1862,15 +1879,22 @@ def _evaluate_time_series_events(
                 # Event directional hit follows docs/math-index.md exact net profit N > 0:
                 if pos != _ZERO:
                     active_signals += 1
-                    exact_net_pnl = pos * (c1 - c0) - c0 * cost_bps / _TEN_THOUSAND
-                    if exact_net_pnl > _ZERO:
+                    if net_amount(c0, c1, int(pos), cost_bps) > _ZERO:
                         hits += 1
-
-                gross_list.append(gross)
-                net_list.append(net)
-                turn_list.append(turnover)
-                fee_list.append(fee)
-                per_bar_net.setdefault(t, []).append(net)
+                periods.setdefault(t, []).append((gross, net, turnover, fee))
+        gross_list, net_list, turn_list, fee_list = [], [], [], []
+        bar_means = {}
+        for t, samples in sorted(periods.items()):
+            gross, net, turnover, fee = (
+                mean(col) for col in zip(*samples, strict=True)
+            )
+            gross_list.append(gross)
+            net_list.append(net)
+            turn_list.append(turnover)
+            fee_list.append(fee)
+            bar_means[t] = net
+            if net <= -_ONE:
+                break
 
         hit_rate = (
             Decimal(hits) / Decimal(active_signals) if active_signals > 0 else None
@@ -1885,7 +1909,6 @@ def _evaluate_time_series_events(
             if len(paired_scores) >= 2
             else None
         )
-        bar_means = {t: mean(vals) for t, vals in sorted(per_bar_net.items())}
         metrics = TimeSeriesEventMetrics(
             active_signals=active_signals,
             evaluated_periods=len(net_list),
@@ -2344,6 +2367,16 @@ def _evaluate_single_candidate(
         spec.snapshot_id
         or f"{cand_def.envelope.ref.id}/panel_{spec.candidate_id.replace('/', '_')}"
     )
+    if spec.snapshot_id is None:
+        try:
+            check_object_id(snap_id)
+        except ObjectContractError:
+            snap_id = (
+                "panels/"
+                + sha256(
+                    encode([cand_def.envelope.ref.id, spec.candidate_id])
+                ).hexdigest()
+            )
     snapshot_commitment = {
         "definition_ref": cand_def.envelope.ref.to_dict(),
         "parameter_instance_digest": instance.instance_digest,
@@ -2393,6 +2426,31 @@ def _evaluate_single_candidate(
     # HARD RULE: Single-asset (N == 1) or small cross-section (N < min_cross_section)
     # MUST NEVER fabricate cross_sectional_ic!
     h = config.label_horizon_bars
+    eval_start = instance.warmup_bars
+    if config.evaluation_window is not None:
+        left, right = config.evaluation_window
+        post_warmup_indices = [
+            i for i in post_warmup_indices if left <= panel.timestamps_ns[i] <= right
+        ]
+        if len(post_warmup_indices) <= h:
+            return (
+                None,
+                FactorCandidateFailure(
+                    candidate_id=spec.candidate_id,
+                    failure_code="empty_valid_observations",
+                    message="No complete labels in evaluation window",
+                    definition_ref=def_ref,
+                ),
+                extra_bytes,
+            )
+        eval_start, t_len = post_warmup_indices[0], post_warmup_indices[-1] + 1
+        post_warmup_bars = len(post_warmup_indices)
+        scored_obs = sum(
+            panel_values[a][i] is not None
+            for a in panel.asset_ids
+            for i in post_warmup_indices
+        )
+        eligible_obs = post_warmup_bars * n_assets
     cost_dec = config.cost_bps
     assert isinstance(cost_dec, Decimal)
 
@@ -2401,7 +2459,7 @@ def _evaluate_single_candidate(
             panel_values=panel_values,
             close_prices=panel.close_prices,
             asset_ids=panel.asset_ids,
-            start_bar=instance.warmup_bars,
+            start_bar=eval_start,
             t_len=t_len,
             horizon=h,
             cost_bps=cost_dec,
@@ -2448,7 +2506,7 @@ def _evaluate_single_candidate(
             panel_values=panel_values,
             close_prices=panel.close_prices,
             asset_ids=panel.asset_ids,
-            start_bar=instance.warmup_bars,
+            start_bar=eval_start,
             t_len=t_len,
             horizon=h,
             cost_bps=cost_dec,
@@ -2495,7 +2553,7 @@ def _evaluate_single_candidate(
     rank_ics: list[Decimal] = []
     rank_ic_by_bar: dict[int, Decimal] = {}
     with localcontext(RESEARCH_CONTEXT):
-        for t_idx in range(instance.warmup_bars, t_len - h):
+        for t_idx in range(eval_start, t_len - h):
             x_scores: list[Decimal] = []
             y_rets: list[Decimal] = []
             for aid in panel.asset_ids:
@@ -2521,7 +2579,7 @@ def _evaluate_single_candidate(
             panel_values=panel_values,
             close_prices=panel.close_prices,
             asset_ids=panel.asset_ids,
-            start_bar=instance.warmup_bars,
+            start_bar=eval_start,
             t_len=t_len,
             horizon=h,
             cost_bps=cost_dec,
@@ -2583,7 +2641,7 @@ def _evaluate_single_candidate(
         panel_values=panel_values,
         close_prices=panel.close_prices,
         asset_ids=panel.asset_ids,
-        start_bar=instance.warmup_bars,
+        start_bar=eval_start,
         t_len=t_len,
         horizon=h,
         quantile_count=config.quantile_count,
@@ -2632,6 +2690,30 @@ def _evaluate_single_candidate(
 # ---------------------------------------------------------------------------
 
 
+def _mining_identity(obj: Any) -> str:
+    """Deterministic identity for nested dataclasses, including tuple-keyed source maps."""
+
+    def canonical(value: Any) -> Any:
+        if isinstance(value, ObjectRef):
+            return value.to_dict()
+        if isinstance(value, Decimal):
+            return {"decimal": str(value)}
+        if is_dataclass(value):
+            return {f.name: canonical(getattr(value, f.name)) for f in fields(value)}
+        if isinstance(value, Mapping):
+            return sorted(
+                [[canonical(k), canonical(v)] for k, v in value.items()],
+                key=lambda kv: encode(kv[0]),
+            )
+        if isinstance(value, (list, tuple)):
+            return [canonical(v) for v in value]
+        if value is None or isinstance(value, (str, int, bool)):
+            return value
+        return {"unsupported": type(value).__name__}
+
+    return format_sha256_digest(encode(canonical(obj)))
+
+
 def plan_factor_mining_shards(
     candidates: Sequence[FactorMiningCandidateSpec],
     *,
@@ -2669,8 +2751,10 @@ def plan_factor_mining_shards(
     for b_idx, batch in enumerate(batches):
         buckets[b_idx % eff_shards].append(batch)
 
+    plan_digest = _mining_identity(buckets)
     return tuple(
         FactorMiningShardPlan(
+            plan_digest=plan_digest,
             shard_index=s_idx,
             total_shards=eff_shards,
             candidate_batches=tuple(buckets[s_idx]),
@@ -2768,6 +2852,13 @@ def execute_factor_mining_shard(
         **operators.fields(),
     )
     return FactorMiningShardResult(
+        total_shards=shard_plan.total_shards,
+        plan_digest=shard_plan.plan_digest,
+        config_digest=_mining_identity(cfg),
+        panel_digest=_mining_identity(panel),
+        expected_ids=tuple(
+            c.candidate_id for b in shard_plan.candidate_batches for c in b
+        ),
         shard_index=shard_plan.shard_index,
         evaluations=tuple(evals),
         failures=tuple(failures),
@@ -2792,8 +2883,20 @@ def merge_factor_mining_shards(
     fail_by_id: dict[str, FactorCandidateFailure] = {}
     receipts: list[BackendExecutionReceipt] = []
 
+    panel_digest = _mining_identity(panel)
+    if {r.shard_index for r in results} != set(range(len(results))):
+        raise MatrixFactorMiningError("Missing or duplicate mining shard")
     for res in sorted(results, key=lambda r: r.shard_index):
         require_instance(res, FactorMiningShardResult, MatrixFactorMiningError)
+        if (
+            res.total_shards != len(results)
+            or res.plan_digest != results[0].plan_digest
+            or res.config_digest != results[0].config_digest
+            or res.panel_digest != panel_digest
+            or set(res.expected_ids)
+            != {x.candidate_id for x in (*res.evaluations, *res.failures)}
+        ):
+            raise MatrixFactorMiningError("Incomplete or mismatched mining shard")
         if res.shard_index in seen_shards:
             raise MatrixFactorMiningError(f"Duplicate shard_index {res.shard_index}")
         seen_shards.add(res.shard_index)
@@ -2813,6 +2916,10 @@ def merge_factor_mining_shards(
 
     if ordered_candidate_ids is not None:
         id_order = list(ordered_candidate_ids)
+        if len(id_order) != len(set(id_order)) or set(id_order) != (
+            set(eval_by_id) | set(fail_by_id)
+        ):
+            raise MatrixFactorMiningError("Expected each candidate exactly once")
     else:
         id_order = sorted(set(eval_by_id) | set(fail_by_id))
 

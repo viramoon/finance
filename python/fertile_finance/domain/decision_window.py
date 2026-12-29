@@ -22,14 +22,20 @@ def decision_history(
     at = visible_time(anchor, visibility)
     last: dict[str, dict] = {}
     current: dict[str, dict] = {}
+    incomplete = False
     for i, row in enumerate(events, 1):
         if i > MAX_MARKS:
             raise ValueError("Select a shorter reviewable policy series")
         if any(row[key] != anchor[key] for key in ("source", "series")):
             raise ValueError("Expected one policy source and series")
-        if lane(row) != "observation" or visible_time(row, visibility) > at:
+        if lane(row) != "observation":
             continue
         when = nanos(row["available_ns"])
+        if visible_time(row, visibility) > at:
+            # Use only the fact that a co-published leg is missing, never
+            # its value or a later recorded timestamp in the projection.
+            incomplete |= when == published
+            continue
         metric = row["measure"]
         if when > published:
             # A later decision was already observable at this delayed intake.
@@ -48,6 +54,8 @@ def decision_history(
             raise ValueError("Project a smaller policy series")
     if current.get(anchor["measure"]) != anchor:
         raise ValueError("The anchor is not part of this policy announcement")
+    if incomplete:
+        return []
     return [last[k] for k in sorted(current) if k in last] + [
         current[k] for k in sorted(current)
     ]
@@ -57,7 +65,8 @@ def decision_signal(events: list[dict], visibility: str, at: int) -> int | str:
     """Rate cuts map to +1, hikes to -1. Each paired change must agree."""
     if not events or len(events) > 64:
         raise ValueError("Expected a bounded policy release")
-    anchor = events[-1]
+    # Input order is canonical by measure, not by archive arrival.
+    anchor = max(events, key=lambda event: visible_time(event, visibility))
     if (
         visible_time(anchor, visibility) != at
         or decision_history(events, anchor, visibility) != events

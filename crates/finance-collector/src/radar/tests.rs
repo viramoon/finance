@@ -233,7 +233,7 @@ fn trade(ms: u32, seq: i64, venue: u16, condition: u16, price: &str) -> String {
 }
 fn quote(ms: u32, bid: &str, ask: &str) -> String {
     format!(
-        r#"{{"header":{{"type":"QUOTE","status":"CONNECTED"}},{CONTRACT},"quote":{{"date":20261216,"ms_of_day":{ms},"bid":{bid},"ask":{ask}}}}}"#
+        r#"{{"header":{{"type":"QUOTE","status":"CONNECTED"}},{CONTRACT},"quote":{{"date":20261216,"ms_of_day":{ms},"bid":{bid},"ask":{ask},"bid_size":4,"ask_size":7}}}}"#
     )
 }
 fn ingest(tape: &mut Tape, line: &str, out: &mut Batch) -> FrameState {
@@ -555,4 +555,31 @@ fn direction_coverage_counts_small_prints_quiet_books_and_deduplicates() {
         (4, 3, 2, 1)
     );
     assert!(b.alerts.is_empty());
+}
+
+#[test]
+fn thin_and_nonfirm_updates_clear_the_book_without_losing_trades() {
+    let valid = quote(36000000, "2.2", "2.3");
+    for invalid in [
+        valid.replace(r#""bid_size":4"#, r#""bid_size":0"#),
+        valid.replace(r#""ask_size":7"#, r#""ask_size":0"#),
+        valid.replace(r#""ask_size":7"#, r#""ask_condition":21,"ask_size":7"#),
+        valid.replace(r#""bid_size":4"#, r#""bid_condition":20,"bid_size":4"#),
+        valid.replace(r#","ask_size":7"#, ""),
+        quote(36000000, "2.3", "2.3"),
+        quote(36000000, "2.4", "2.3"),
+    ] {
+        let mut tape = Tape::default();
+        let mut batch = Batch::default();
+        ingest(&mut tape, &valid, &mut batch);
+        ingest(&mut tape, &invalid, &mut batch);
+        ingest(&mut tape, &quote(35999999, "2.2", "2.3"), &mut batch);
+        ingest(&mut tape, &trade(36000010, 1, 1, 18, "2.3"), &mut batch);
+        ingest(&mut tape, &trade(36000210, 2, 2, 18, "2.3"), &mut batch);
+        assert!(batch.alerts.is_empty());
+        let pulse = &batch.pulses["SYNTH"];
+        assert_eq!(pulse.trades, 2);
+        assert_eq!(pulse.fresh_books, 0);
+        assert_eq!(pulse.signed_trades, 0);
+    }
 }

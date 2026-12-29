@@ -170,7 +170,7 @@ def _historical_item(repo_root: Path, permissions):
     }
 
 
-def _evaluation_item(item: FactorReadEvaluation, registered, permissions):
+def _evaluation_item(item: FactorReadEvaluation, registered, permissions, definitions):
     evaluation_id, report = item.evaluation_id, item.report
     if not isinstance(evaluation_id, str) or not _FACTOR_ID.fullmatch(evaluation_id):
         raise ValueError("Invalid evaluation_id")
@@ -186,6 +186,8 @@ def _evaluation_item(item: FactorReadEvaluation, registered, permissions):
         name = "@".join(peer_key)
         if name in peers:
             raise ValueError("Duplicate evaluation peer")
+        if definitions.setdefault(peer_key, peer) != peer:
+            raise ValueError("Conflicting evaluation peer definition")
         peers[name] = {
             "factor_id": peer.factor_id,
             "version": peer.version,
@@ -364,9 +366,10 @@ def publish_factor_read_snapshot(
             raise ValueError("Historical registration conflicts with a factor version")
         factor_items[key] = historical
 
+    definitions = {key: entry.definition for key, entry in registered.items()}
     evaluation_items = {}
     for entry in evaluations:
-        item = _evaluation_item(entry, registered, permissions)
+        item = _evaluation_item(entry, registered, permissions, definitions)
         key = item["factor_id"], item["version"], item["evaluation_id"]
         if key in evaluation_items:
             raise ValueError("Duplicate evaluation ID for a factor version")
@@ -383,6 +386,27 @@ def publish_factor_read_snapshot(
             _preserve_reviewed(
                 path, prior_digest, as_of, permissions, factor_items, evaluation_items
             )
+        # Retained main records still expose all definition fields. A peer
+        # cited only by old reports retains just its data version and access.
+        for key in definitions.keys() - registered.keys():
+            if key in factor_items:
+                previous = factor_items[key]
+                details = _factor_item(
+                    RegisteredFactor(definitions[key]), previous["access"]
+                )["details"]
+                if (previous["details"] | {"history": []}) != details:
+                    raise ValueError("Conflicting evaluation peer definition")
+
+        identities = {
+            key: (item["details"].get("data_version"), item["access"])
+            for key, item in factor_items.items()
+        }
+        for evaluation in evaluation_items.values():
+            for peer in evaluation["peer_factors"]:
+                key = peer["factor_id"], peer["version"]
+                identity = peer["data_version"], peer["access"]
+                if identities.setdefault(key, identity) != identity:
+                    raise ValueError("Conflicting evaluation peer metadata")
         expected = _replace(path, as_of, factor_items, evaluation_items, authorize)
         os.fsync(fd)
         # A second approved writer may publish immediately after unlock.

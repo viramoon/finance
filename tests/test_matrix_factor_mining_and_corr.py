@@ -14,6 +14,7 @@ from fertile_finance.core.object_ref import (
     format_sha256_digest,
 )
 from fertile_finance.core.research_dataset import (
+    CorporateActionRevision,
     EquityBarRecord,
     PitUniverseMembershipEntry,
     PrecisionViolationError,
@@ -139,6 +140,19 @@ def _build_synthetic_bars_panel(
         universe_ref=universe_ref,
         bars=bars,
         memberships=memberships,
+        revisions=tuple(
+            CorporateActionRevision(
+                "rev0",
+                aid,
+                "split",
+                "2024-01-01",
+                Decimal(1),
+                Decimal(1),
+                BASE_NS,
+                BASE_NS,
+            )
+            for aid in asset_ids
+        ),
         decision_cutoff_ns=cutoff_ns,
         holdout_boundary_ns=cutoff_ns + 30 * DAY_NS,
     )
@@ -196,6 +210,109 @@ def _make_factor_def(
 
 
 class BatchMatrixFactorMiningTests(unittest.TestCase):
+    def test_joint_vwap_rows_and_exact_threshold(self):
+        from fertile_finance.domain.factor_dag import _eval_dag_node
+        from fertile_finance.domain.matrix_factor_mining import _eval_node_numpy
+        from decimal import localcontext
+
+        try:
+            import numpy as np
+        except ImportError:
+            np = None
+        for minimum, vol, expected in (
+            (1, [None, 9, 1], 1),
+            (2, [None, 9, 1], None),
+            (2, [1, 9, 1], 1),
+        ):
+            from typing import Any
+
+            args: dict[str, Any] = dict(
+                node=DagNode("vwap", "vwap_ratio", ("p", "a", "v"), {"window": 3}),
+                resolved_params={"window": 3},
+                t_len=3,
+                missing_policy="skip_missing_min_obs",
+                min_valid_obs=minimum,
+            )
+            data = {"p": [100] * 3, "a": [100, None, 100], "v": vol}
+            result = _eval_dag_node(
+                **args,
+                tensors={
+                    k: {"A": [None if x is None else Decimal(x) for x in col]}
+                    for k, col in data.items()
+                },
+                asset_ids=("A",),
+            )
+            self.assertEqual(result["A"][-1], expected)
+            if np is not None:
+                value = _eval_node_numpy(
+                    np,
+                    **args,
+                    tensors={
+                        k: np.array(col, dtype=float)[:, None]
+                        for k, col in data.items()
+                    },
+                    n_assets=1,
+                    block_shape=(3, 1),
+                    np_dtype=np.float64,
+                )[-1, 0]
+                self.assertEqual(None if np.isnan(value) else value, expected)
+        for prec in (6, 28, 34):
+            with localcontext(prec=prec):
+                result = _eval_dag_node(
+                    node=DagNode("ratio", "safe_div", ("a", "b")),
+                    resolved_params={"eps": Decimal(1)},
+                    tensors={
+                        "a": {"A": [Decimal(1)] * 2},
+                        "b": {
+                            "A": [
+                                Decimal("1.00000000000000000000000000001"),
+                                Decimal(1),
+                            ]
+                        },
+                    },
+                    asset_ids=("A",),
+                    t_len=2,
+                    missing_policy="propagate_null",
+                    min_valid_obs=1,
+                )
+                self.assertIsNotNone(result["A"][0])
+                self.assertIsNone(result["A"][1])
+
+    def test_equal_time_is_one_period_and_insolvency_stops_compounding(self):
+        from fertile_finance.domain.matrix_factor_mining import (
+            _evaluate_time_series_events,
+        )
+
+        boundary, _ = _evaluate_time_series_events(
+            panel_values={"A": (Decimal(1), None)},
+            close_prices={
+                "A": (Decimal("99.9999999999999999"), Decimal("100.9999999999999999"))
+            },
+            asset_ids=("A",),
+            start_bar=0,
+            t_len=2,
+            horizon=1,
+            cost_bps=Decimal("100.0000000000000001"),
+        )
+        self.assertEqual(boundary.directional_hit_rate, Decimal(1))
+        for prices, signal, expected in (
+            ({"A": (100, 110), "B": (100, 110)}, 1, "0.1"),
+            ({"A": (100, 110), "B": (100, 90)}, 1, "0"),
+            ({"A": (100, 600, 3600)}, -1, "-5"),
+        ):
+            n = len(prices["A"])
+            metrics, _ = _evaluate_time_series_events(
+                panel_values={a: (Decimal(signal),) * n for a in prices},
+                close_prices={a: tuple(map(Decimal, v)) for a, v in prices.items()},
+                asset_ids=tuple(prices),
+                start_bar=0,
+                t_len=n,
+                horizon=1,
+                cost_bps=Decimal(0),
+            )
+            self.assertEqual(metrics.evaluated_periods, 1)
+            self.assertEqual(metrics.cumulative_net_return, Decimal(expected))
+
     def test_sharded_batch_dag_mining_parity_exact_cost_and_candidate_state(
         self,
     ) -> None:
@@ -233,6 +350,30 @@ class BatchMatrixFactorMiningTests(unittest.TestCase):
             ),
             review_state="approved",  # Must STILL output candidate / independent_recomputed!
         )
+
+        invalid = _make_factor_def(
+            factor_id="alpha/bad",
+            dataset_ref=dataset_ref,
+            inputs=def_mom.inputs,
+            nodes=(
+                DagNode(
+                    "bad",
+                    "rolling_std",
+                    ("close_px",),
+                    {"window": 2, "ddof": Decimal("0.5")},
+                ),
+            ),
+            output_node="bad",
+        )
+        isolated = run_batch_factor_mining(
+            panel,
+            (
+                FactorMiningCandidateSpec("x" * 59, def_mom),
+                FactorMiningCandidateSpec("bad", invalid),
+            ),
+        )
+        self.assertEqual([f.candidate_id for f in isolated.failures], ["bad"])
+        self.assertEqual(isolated.evaluations[0].candidate_id, "x" * 59)
 
         # Candidate 2: vwap_ratio + ema + decay_linear + winsorize + neutralize + cs_rank
         def_vwap_neut = _make_factor_def(
@@ -356,6 +497,24 @@ class BatchMatrixFactorMiningTests(unittest.TestCase):
         )
         cfg_dec_3 = replace(cfg_dec_1, num_shards=2, candidate_batch_size=1)
 
+        from fertile_finance.domain.matrix_factor_mining import (
+            plan_factor_mining_shards,
+            execute_factor_mining_shard,
+            merge_factor_mining_shards,
+            MatrixFactorMiningError,
+        )
+
+        plans = plan_factor_mining_shards(
+            candidates, candidate_batch_size=1, num_shards=2
+        )
+        shards = [execute_factor_mining_shard(panel, p, cfg_dec_3) for p in plans]
+        for invalid, ids in (
+            (shards[:1], None),
+            (shards, ["dup", "dup"]),
+            ([shards[0], replace(shards[1], panel_digest="mismatch")], None),
+        ):
+            with self.assertRaises(MatrixFactorMiningError):
+                merge_factor_mining_shards(panel, invalid, ordered_candidate_ids=ids)
         rep_1 = run_batch_factor_mining(panel, candidates, cfg_dec_1)
         rep_3 = run_batch_factor_mining(panel, candidates, cfg_dec_3)
 
@@ -945,6 +1104,21 @@ class ShardedMatrixCorrelationTests(unittest.TestCase):
         )
         self.assertEqual(len(base_bundle.matrix.tiles), 6)
 
+        mutated = replace(
+            base_inputs[0],
+            values_by_asset={
+                a: tuple(reversed(v)) for a, v in base_inputs[0].values_by_asset.items()
+            },
+        )
+        with self.assertRaises(IncrementalAppendError):
+            append_factors_to_correlation_matrix(
+                base_bundle.matrix,
+                base_bundle.tile_store,
+                existing_factor_inputs=(mutated, *base_inputs[1:]),
+                appended_factor_inputs=added_inputs,
+                new_version=2,
+                timestamps_ns=timestamps,
+            )
         appended_bundle = append_factors_to_correlation_matrix(
             base_bundle.matrix,
             base_bundle.tile_store,

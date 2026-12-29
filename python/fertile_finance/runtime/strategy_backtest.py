@@ -716,12 +716,14 @@ class _ConfiguredStrategy(_PortfolioStrategy):
             name for name, rules in self.signals.sleeves.items() if rules.cash_only
         }
 
-        def rejection(quantities, *, review_key=None):
+        def rejection(quantities, *, review_key=None, cash_recipe=None):
             fills, orders = self._project_fills(quantities, closes)
             balances = {name: self.sleeves[name].cash for name in cash_only}
             for key, fill in fills.items():
                 if key[1] in cash_only:
                     balances[key[1]] += fill.cash_delta
+            if cash_recipe is not None:
+                return "sleeve_cash" if balances[cash_recipe] < 0 else None
             if any(cash < 0 for cash in balances.values()):
                 if (
                     review_key is not None
@@ -849,9 +851,39 @@ class _ConfiguredStrategy(_PortfolioStrategy):
         full = accepted | tier
         if rejection(full) is None:
             return full
+        # Apply independent cash constraints before sharing account margin.
+        # Keep other sleeves in the pricing trial so internal crosses and
+        # rounded fees are charged exactly as in the proposed batch.
+        for recipe in sorted({key[1] for key in tier}):
+            if not self.signals.sleeves[recipe].cash_only:
+                continue
+            buys = {
+                key: quantity
+                for key, quantity in tier.items()
+                if key[1] == recipe and quantity > accepted.get(key, 0)
+            }
+            if not buys or rejection(full, cash_recipe=recipe) is None:
+                continue
+            fixed = accepted | {
+                key: qty for key, qty in tier.items() if key not in buys
+            }
+            full = self._scale_margin_tier(
+                fixed, buys, prices, lambda batch: rejection(batch, cash_recipe=recipe)
+            )
+            for key in buys:
+                tier[key] = full.get(key, accepted.get(key, 0))
+        if rejection(full) is None:
+            return full
+        return self._scale_margin_tier(accepted, tier, prices, rejection)
+
+    def _scale_margin_tier(self, accepted, tier, prices, rejection):
         deltas = {
-            key: quantity - accepted.get(key, 0) for key, quantity in tier.items()
+            key: quantity - accepted.get(key, 0)
+            for key, quantity in tier.items()
+            if quantity != accepted.get(key, 0)
         }
+        if not deltas:
+            return accepted
         claims = {key: abs(quantity) for key, quantity in deltas.items()}
         uses = {key: prices[key[0]] for key in claims}
         total = sum((claims[key] * price for key, price in uses.items()), Fraction())
@@ -891,17 +923,33 @@ class _ConfiguredStrategy(_PortfolioStrategy):
             if not self.settings.enforce_volume:
                 break
 
-            changed = False
+            constrained = {}
             for instrument, order in orders.items():
                 requested = abs(order.quantity)
                 available = int(self.inputs.bars[day][instrument].volume.as_decimal())
                 allowed = clip_volume(requested, available)
                 if requested == allowed:
                     continue
-                changed = True
+                constrained[instrument] = allowed
                 earlier = volume_requests.get(instrument)
                 if earlier is None or requested > earlier[0]:
                     volume_requests[instrument] = requested, allowed
+            if not constrained:
+                break
+            # First settle reduced sale proceeds. A cash-constrained buyer
+            # can free capacity for any other original claim, even a claim
+            # that received zero shares in a previous allocation round.
+            sales = {
+                instrument: allowed
+                for instrument, allowed in constrained.items()
+                if orders[instrument].quantity < 0
+            }
+            if sales:
+                for key in tuple(omitted):
+                    if candidates[key].quantity > 0:
+                        capped[key] = candidates[key]
+                        omitted.remove(key)
+            for instrument, allowed in (sales or constrained).items():
                 external = {
                     key: fill.external
                     for key, fill in fills.items()
@@ -934,8 +982,6 @@ class _ConfiguredStrategy(_PortfolioStrategy):
                         capped[key] = replace(capped[key], quantity=capped_quantity)
                     else:
                         del capped[key]
-            if not changed:
-                break
         for instrument, (requested, limit) in sorted(volume_requests.items()):
             filled = abs(orders[instrument].quantity) if instrument in orders else 0
             self.volume_audit.append(

@@ -41,6 +41,7 @@ import time
 from typing import Any, Protocol, runtime_checkable
 
 from ...core.object_ref import (
+    storage_object_id,
     Envelope,
     ObjectRef,
     VersionConflictError,
@@ -79,13 +80,13 @@ from . import neural_shard as neural
 from .storage import Local
 from .shard_compute import ColumnProgram, Computation, SCALE, bind, remote
 from .colab_bootstrap import (
-    ColabBootstrapReceipt,
     HostProbeReport,
     LockedWheelManifest,
     PipInstallerFn,
     ScopedDevPullContext,
     SmokeRunnerFn,
     run_two_stage_bootstrap,
+    run_session_bootstrap,
 )
 from .colab_reaper import (
     ColabCliTransport,
@@ -899,6 +900,7 @@ class ShardLeaseArbitrator:
         lease_ttl_seconds: int = 180,
         plan_expires_at: int,
         now_ts: int,
+        held_lease_id: str | None = None,
     ) -> LeaseArbitrationOutcome:
         """Read-Verify-Write short lease arbitration executed BEFORE `colab new` starts billing."""
         check_int(lease_ttl_seconds, low=15, high=3_600)
@@ -930,7 +932,10 @@ class ShardLeaseArbitrator:
                 # A dispatcher ID survives redeliveries and restarts. It does not
                 # authorize a second allocation while the first lease is live.
                 if (
-                    claimant_kind == "research_node_24h"
+                    (
+                        claimant_kind == "research_node_24h"
+                        or winner.lease_id == held_lease_id
+                    )
                     and winner.claimant_kind == claimant_kind
                     and winner.claimant_id == claimant_id
                 ):
@@ -1440,15 +1445,21 @@ class ParallelColabDispatcher:
             if ref.identity_slot in resolved:
                 continue
             if ref.kind in SNAPSHOT_ALLOWED_KINDS:
-                safe_id = ref.id.replace("/", "__")
+                safe_id = storage_object_id(ref.id)
                 rel = f"datasets/{ref.kind}/{safe_id}/{ref.version_key}/research-dataset-manifest.v1.json"
+                if not self.dev_data_transport.exists(rel) and safe_id.startswith(
+                    "ID-"
+                ):
+                    legacy = ref.id.replace("/", "__")
+                    rel = f"datasets/{ref.kind}/{legacy}/{ref.version_key}/research-dataset-manifest.v1.json"
                 if self.dev_data_transport.exists(rel):
                     m = PublishedSnapshotManifest.decode_and_verify(
                         self.dev_data_transport.get_bytes(
                             rel, max_bytes=16 * 1024 * 1024
                         )
                     )
-                    resolved[ref.identity_slot] = m.envelope
+                    if m.envelope.ref == ref:
+                        resolved[ref.identity_slot] = m.envelope
         return resolved
 
     def _check_licenses_and_route(
@@ -1514,11 +1525,29 @@ class ParallelColabDispatcher:
         purpose = "gpu" if needs_gpu else "research"
 
         if self.policy_grant is not None and self.policy_ledger is not None:
+            # A previous process may have stopped or reaped a session before
+            # its policy charge could settle. Never release an unconfirmed VM.
+            for name in self.policy_ledger.pending_colab_sessions(
+                self.policy_grant.policy_id
+            ):
+                prior = self.session_ledger.get_session(name)
+                if (
+                    prior is not None
+                    and prior.stopped_at is not None
+                    and prior.actual_cu is not None
+                ):
+                    self.policy_ledger.settle_colab_session(
+                        name,
+                        gpu_seconds=None,
+                        compute_units=prior.actual_cu,
+                        now_ts=prior.stopped_at,
+                    )
             eval_res = self.policy_ledger.evaluate_and_derive(
                 self.policy_grant,
                 request,
                 purpose=purpose,
                 catalog_envelopes=envelopes,
+                colab_per_session=True,
                 now_ts=now_ts,
             )
             if eval_res.approved:
@@ -1633,8 +1662,10 @@ class ParallelColabDispatcher:
         tier_stock_shared: dict[str, bool],
         tier_lock: threading.RLock,
         allocated_counter: list[int],
-        now_ts: int,
-    ) -> ShardExecutionReceipt:
+        lease: ShardLeaseRecord,
+        derivation_id: str | None,
+        clock: Callable[[], int],
+    ) -> ShardExecutionReceipt | LeaseArbitrationOutcome:
         """Allocate Colab session, bootstrap, pull `dev` partitions, checkpoint, and teardown in `finally`."""
         if self.program is not None:
             # No remote receipt was visible at claim time. Local evidence of a
@@ -1662,11 +1693,38 @@ class ParallelColabDispatcher:
         max_attempts = min(
             request.budget.max_attempts, max(2, len(GPU_TIER_CATALOG) + 3)
         )
-        attempt_no = 0
+        attempt_no = sum(
+            rec.plan_digest == request.key
+            and rec.shard_id == shard.shard_id
+            and rec.stop_reason != "allocation_denied"
+            for rec in self.session_ledger.list_sessions()
+        )
         last_err: Exception | None = None
 
         while attempt_no < max_attempts:
             attempt_no += 1
+            self.colab_cli.verify_version_and_account(self.account_digest)
+            pre_sessions, _ = self.colab_cli.checked_sessions()
+            # A queue or retry may outlive our lease. Only this exact claim
+            # (never another worker with the same dispatcher ID) is reusable.
+            decision = self.arbitrator.try_claim_shard(
+                shard,
+                claimant_kind="colab_dispatcher",
+                claimant_id=self.dispatcher_id,
+                lease_ttl_seconds=self.lease_ttl_seconds,
+                plan_expires_at=request.expires_at,
+                now_ts=clock(),
+                held_lease_id=lease.lease_id,
+            )
+            if not decision.acquired:
+                return decision
+            assert decision.winning_lease is not None
+            lease = decision.winning_lease
+            now_ts = clock()
+            if now_ts >= lease.expires_at or (
+                self.policy_grant is not None and now_ts >= self.policy_grant.expires_at
+            ):
+                raise ColabDispatcherError("expired allocation authorization")
             # Re-check production health guard before every new `colab new`!
             health = self.health_signal.check_health(now_ts=now_ts)
             if health.should_pause_new_allocations:
@@ -1682,10 +1740,7 @@ class ParallelColabDispatcher:
 
             session_name = f"research-{secrets.token_hex(8)}"
             session_scratch = self.scratch_root / session_name
-            session_scratch.mkdir(parents=True, mode=0o700, exist_ok=True)
 
-            self.colab_cli.verify_version_and_account(self.account_digest)
-            pre_sessions, _ = self.colab_cli.checked_sessions()
             lease_exp = min(
                 request.expires_at,
                 now_ts + max(self.lease_ttl_seconds, request.budget.max_wall_seconds),
@@ -1698,10 +1753,42 @@ class ParallelColabDispatcher:
                 allocated_tier=tier_plan.allocated_tier,
                 estimated_vram_mb=tier_plan.estimated_vram_mb,
                 reserved_cu=tier_plan.projected_compute_units,
+                plan_cu_limit=request.budget.max_cu_decimal,
+                max_attempts=max_attempts,
                 lease_expires_at=lease_exp,
                 pre_existing_endpoints=tuple(pre_sessions.keys()),
                 now_ts=now_ts,
             )
+
+            if derivation_id is not None:
+                assert self.policy_ledger is not None and self.policy_grant is not None
+                try:
+                    # Use a worker-local connection. Policy and budget checks
+                    # serialize all sibling reservations before creating a VM.
+                    with closing(
+                        PolicyGrantLedger(self.policy_ledger.db_path)
+                    ) as ledger:
+                        ledger.reserve_colab_session(
+                            self.policy_grant,
+                            request,
+                            derivation_id,
+                            session_name=session_name,
+                            shard_id=shard.shard_id,
+                            gpu_seconds=request.budget.max_wall_seconds
+                            if tier_plan.allocated_tier in GPU_TIERS
+                            else 0,
+                            compute_units=tier_plan.projected_compute_units,
+                            now_ts=now_ts,
+                        )
+                except Exception:
+                    self.session_ledger.mark_terminal(
+                        session_name,
+                        lifecycle_state="failed",
+                        actual_cu="0",
+                        stop_reason="allocation_denied",
+                        now_ts=clock(),
+                    )
+                    raise
 
             pull_ctx = ScopedDevPullContext(
                 context_id=f"ctx-{session_name}",
@@ -1713,11 +1800,6 @@ class ParallelColabDispatcher:
                 visibility_partition="dev",
                 read_only=True,
             )
-            # Materialize temporary pull context metadata into scratch to prove wipe-on-finally.
-            ctx_scratch_file = session_scratch / ".fertile_pull_ctx.json"
-            ctx_scratch_file.write_bytes(encode(pull_ctx.to_redacted_dict()))
-            os.chmod(ctx_scratch_file, 0o600)
-
             trace = SessionTrace(
                 current="node_start",
                 purpose=(
@@ -1731,7 +1813,23 @@ class ParallelColabDispatcher:
             )
             terminal_state = "stopped"
             stop_reason = "normal_completion"
-            settled_cu: str | None = None
+            attempt_plan = tier_plan
+            launched = False
+            wall_sec = 0
+            settled_cu = "0"
+
+            def charge_failed_session() -> None:
+                nonlocal wall_sec, settled_cu
+                if launched and not wall_sec:
+                    wall_sec = max(
+                        1,
+                        (time.time_ns() // 1_000_000 - trace.started_ms + 999) // 1000,
+                    )
+                    settled_cu = attempt_plan.finalize_receipt(
+                        peak_vram_mb=0,
+                        wall_seconds=wall_sec,
+                    ).compute_units_charged
+
             teardown_done = False
             accepted: ShardExecutionReceipt | None = None
 
@@ -1740,34 +1838,42 @@ class ParallelColabDispatcher:
                 if not teardown_done:
                     terminal_state = "aborted_init"
                     stop_reason = "bootstrap_init_failed"
+                    charge_failed_session()
                     trace.begin("release")
                     teardown_colab_session(
                         cli=self.colab_cli,
                         ledger=self.session_ledger,
                         session_name=session_name,
                         terminal_state="aborted_init",
-                        actual_cu="0",
+                        actual_cu=settled_cu,
                         stop_reason=stop_reason,
                         scratch_dir=session_scratch,
                         wipe_callbacks=(pull_ctx.wipe,),
-                        now_ts=now_ts,
+                        now_ts=clock(),
                     )
                     teardown_done = True
 
             try:
+                session_scratch.mkdir(parents=True, mode=0o700, exist_ok=True)
+                # Materialize temporary pull context metadata into scratch to prove wipe-on-finally.
+                ctx_scratch_file = session_scratch / ".fertile_pull_ctx.json"
+                ctx_scratch_file.write_bytes(encode(pull_ctx.to_redacted_dict()))
+                os.chmod(ctx_scratch_file, 0o600)
+
                 srv_session = self.colab_cli.create_session(
                     session_name,
                     device=tier_plan.allocated_tier,
                     pre_existing_endpoints=tuple(pre_sessions.keys()),
                     timeout=min(120, request.budget.max_wall_seconds),
                 )
+                launched = True
                 with tier_lock:
                     allocated_counter[0] += 1
                 self.session_ledger.bind_endpoint_and_state(
                     session_name,
                     endpoint=srv_session.endpoint,
                     lifecycle_state="bootstrapping",
-                    now_ts=now_ts,
+                    now_ts=clock(),
                 )
 
                 probe = self._probe_for_session(session_name, tier_plan.allocated_tier)
@@ -1788,7 +1894,7 @@ class ParallelColabDispatcher:
                         packages,
                         self.wheel_manifest,
                     )
-                bootstrap_rec: ColabBootstrapReceipt = run_two_stage_bootstrap(
+                bootstrap_options: dict[str, Any] = dict(
                     expected_tier=tier_plan.allocated_tier,
                     required_packages=packages,
                     wheel_manifest=self.wheel_manifest,
@@ -1797,18 +1903,35 @@ class ParallelColabDispatcher:
                     required_vram_mb=tier_plan.estimated_vram_mb
                     if tier_plan.allocated_tier != "CPU"
                     else 0,
-                    simulated_probe=probe,
-                    pip_installer=self.pip_installer,
-                    custom_smoke_runner=self.custom_smoke_runner,
                     staging_parent_dir=session_scratch,
                     on_init_failure_destroy=_destroy_immediately_on_init_fail,
                 )
+                if not self.simulation and not isinstance(
+                    self.program, neural.NeuralProgram
+                ):
+                    bootstrap_rec = run_session_bootstrap(
+                        cli=self.colab_cli,
+                        session=session_name,
+                        endpoint=srv_session.endpoint,
+                        timeout=min(300, request.budget.max_wall_seconds),
+                        **bootstrap_options,
+                    )
+                else:
+                    # Neural computations already use their own pinned remote probe.
+                    if probe is None:
+                        raise ColabDispatcherError("missing session probe")
+                    bootstrap_rec = run_two_stage_bootstrap(
+                        simulated_probe=probe,
+                        pip_installer=self.pip_installer,
+                        custom_smoke_runner=self.custom_smoke_runner,
+                        **bootstrap_options,
+                    )
 
                 self.session_ledger.bind_endpoint_and_state(
                     session_name,
                     endpoint=srv_session.endpoint,
                     lifecycle_state="running",
-                    now_ts=now_ts,
+                    now_ts=clock(),
                 )
 
                 trace.environment = bootstrap_rec.environment_digest
@@ -1839,7 +1962,7 @@ class ParallelColabDispatcher:
                         at_ns=cutoff_ns,
                         start_ns=train_start_ns if ref.kind in DATASET_KINDS else None,
                         end_ns=val_end_ns if ref.kind in DATASET_KINDS else None,
-                        now_ts=now_ts,
+                        now_ts=clock(),
                     )
                     pulled_by_slot[ref.identity_slot] = pull_res
                     pulled_part_ids.extend(pull_res.pulled_partition_ids)
@@ -1971,7 +2094,7 @@ class ParallelColabDispatcher:
                                 total_steps=shard.total_steps,
                                 partial_metric_sum=_format_dec(metric_sum),
                                 partial_observation_count=obs_total,
-                                saved_at=now_ts,
+                                saved_at=clock(),
                                 state_digest=state_sha,
                             )
                         )
@@ -2031,7 +2154,7 @@ class ParallelColabDispatcher:
                     },
                     bootstrap_receipt=bootstrap_rec.to_dict(),
                     pull_context_audit=pull_audit,
-                    completed_at=now_ts,
+                    completed_at=clock(),
                 )
                 trace.begin("return")
                 self.arbitrator.commit_shard_receipt(receipt)
@@ -2042,7 +2165,6 @@ class ParallelColabDispatcher:
             except ColabTierStockoutError as exc:
                 terminal_state = "failed"
                 stop_reason = f"tier_stockout:{tier_plan.allocated_tier}"
-                settled_cu = "0"
                 last_err = exc
                 with tier_lock:
                     tier_stock_shared[tier_plan.allocated_tier] = False
@@ -2053,7 +2175,6 @@ class ParallelColabDispatcher:
             except ColabRuntimeOomError as exc:
                 terminal_state = "failed"
                 stop_reason = f"runtime_oom:{tier_plan.allocated_tier}"
-                settled_cu = "0"
                 last_err = exc
                 tier_plan = self.vram_scheduler.handle_runtime_oom(request, tier_plan)
                 continue
@@ -2061,7 +2182,6 @@ class ParallelColabDispatcher:
             except ColabPreemptedError as exc:
                 terminal_state = "failed"
                 stop_reason = "runtime_preempted"
-                settled_cu = "0"
                 last_err = exc
                 continue
 
@@ -2069,12 +2189,11 @@ class ParallelColabDispatcher:
                 if terminal_state == "stopped":
                     terminal_state = "failed"
                     stop_reason = "abnormal_exit"
-                if settled_cu is None:
-                    settled_cu = "0"
                 raise
 
             finally:
                 if not teardown_done:
+                    charge_failed_session()
                     trace.begin("release")
                     teardown_colab_session(
                         cli=self.colab_cli,
@@ -2085,8 +2204,21 @@ class ParallelColabDispatcher:
                         stop_reason=stop_reason,
                         scratch_dir=session_scratch,
                         wipe_callbacks=(pull_ctx.wipe,),
-                        now_ts=now_ts,
+                        now_ts=clock(),
                     )
+                if derivation_id is not None:
+                    assert self.policy_ledger is not None
+                    with closing(
+                        PolicyGrantLedger(self.policy_ledger.db_path)
+                    ) as ledger:
+                        ledger.settle_colab_session(
+                            session_name,
+                            gpu_seconds=wall_sec
+                            if attempt_plan.allocated_tier in GPU_TIERS
+                            else 0,
+                            compute_units=settled_cu,
+                            now_ts=clock(),
+                        )
                 trace.save_session(
                     self.session_ledger.db_path,
                     request.key,
@@ -2130,7 +2262,12 @@ class ParallelColabDispatcher:
         now_ts: int | None = None,
     ) -> DispatchPlanOutcome:
         """Evaluate, arbitrate short leases, dispatch parallel Colab sessions, and merge shards."""
-        now = int(time.time()) if now_ts is None else now_ts
+        started = int(time.time())
+        now = started if now_ts is None else now_ts
+
+        def clock() -> int:
+            return now + max(0, int(time.time()) - started)
+
         request = self._hosted_request(raw_or_compiled, now)
 
         # 1. Production Health Guard (pauses new Colab allocations without killing active teardown!).
@@ -2253,7 +2390,7 @@ class ParallelColabDispatcher:
             )
 
         # 4. Read-Verify-Write Short Lease Arbitration BEFORE calling `colab new`!
-        claimed_shards: list[MatrixShardSpec] = []
+        claimed_shards: list[tuple[MatrixShardSpec, ShardLeaseRecord]] = []
         skipped_for_24h: list[str] = []
         failover_shards: list[str] = []
 
@@ -2267,7 +2404,8 @@ class ParallelColabDispatcher:
                 now_ts=now,
             )
             if decision.acquired:
-                claimed_shards.append(shard)
+                assert decision.winning_lease is not None
+                claimed_shards.append((shard, decision.winning_lease))
                 if decision.failover_from_claimant:
                     failover_shards.append(shard.shard_id)
             elif decision.status in (
@@ -2293,37 +2431,36 @@ class ParallelColabDispatcher:
                     self.session_ledger.max_concurrent_sessions,
                 ),
             )
+
+            def execute(shard, lease):
+                result = self._execute_single_shard(
+                    request,
+                    shard,
+                    tier_stock_shared=tier_stock_shared,
+                    tier_lock=tier_lock,
+                    allocated_counter=allocated_counter,
+                    clock=clock,
+                    lease=lease,
+                    derivation_id=derivation_id,
+                )
+                if isinstance(result, LeaseArbitrationOutcome) and result.status in (
+                    "claimed_by_24h_node",
+                    "lost_tie_break_to_24h_node",
+                ):
+                    with tier_lock:
+                        skipped_for_24h.append(shard.shard_id)
+
             if max_workers == 1:
-                for shard in claimed_shards:
-                    self._execute_single_shard(
-                        request,
-                        shard,
-                        tier_stock_shared=tier_stock_shared,
-                        tier_lock=tier_lock,
-                        allocated_counter=allocated_counter,
-                        now_ts=now,
-                    )
+                for shard, lease in claimed_shards:
+                    execute(shard, lease)
             else:
-                errors: list[BaseException] = []
                 with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                    futures = {
-                        pool.submit(
-                            self._execute_single_shard,
-                            request,
-                            shard,
-                            tier_stock_shared=tier_stock_shared,
-                            tier_lock=tier_lock,
-                            allocated_counter=allocated_counter,
-                            now_ts=now,
-                        ): shard
-                        for shard in claimed_shards
-                    }
+                    futures = [
+                        pool.submit(execute, shard, lease)
+                        for shard, lease in claimed_shards
+                    ]
                     for fut in as_completed(futures):
-                        exc = fut.exception()
-                        if exc is not None:
-                            errors.append(exc)
-                if errors:
-                    raise errors[0]
+                        fut.result()
 
         # 6. Idempotent Deduplication & Deterministic Merge across all arrived shard receipts.
         all_receipts = self.arbitrator.list_committed_shard_receipts(request.key)
@@ -2345,21 +2482,7 @@ class ParallelColabDispatcher:
                 encode({**final_manifest.to_dict(), "simulated": self.simulation}),
                 immutable=final_manifest.purpose == neural.PURPOSE,
             )
-            if derivation_id is not None and self.policy_ledger is not None:
-                try:
-                    self.policy_ledger.settle_charge(
-                        derivation_id,
-                        actual_gpu_seconds=(
-                            final_manifest.wall_seconds
-                            if final_manifest.allocated_tier != "CPU"
-                            else 0
-                        ),
-                        actual_compute_units=final_manifest.compute_units_charged,
-                        now_ts=now,
-                    )
-                except PolicyGrantError:
-                    # Already settled on an earlier pass (idempotent re-merge).
-                    pass
+            # Sessions are charged once at teardown. Merge is read-only for accounting.
             # Legacy simulated lease checks report their lifecycle only.
             final_status = (
                 ("verified_complete" if self.simulation else "validation_complete")
@@ -2374,7 +2497,7 @@ class ParallelColabDispatcher:
             final_status = "in_progress"
 
         self.reaper.reap_once(
-            now_ts=now,
+            now_ts=clock(),
             research_out_transport=self.research_out,
         )
 

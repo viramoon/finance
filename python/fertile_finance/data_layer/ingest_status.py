@@ -3,6 +3,7 @@
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import closing, contextmanager
 from datetime import UTC, date, datetime, timedelta
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -172,17 +173,6 @@ def format_retry_rfc3339(ts_ns: int | None, *, now_ns: int) -> str | None:
     return _ns_to_rfc3339_utc(val)
 
 
-def _day_close_fallback_ns(day_text: str | None) -> int | None:
-    if not isinstance(day_text, str) or not day_text:
-        return None
-    try:
-        d = date.fromisoformat(day_text)
-    except ValueError:
-        return None
-    close_local = datetime(d.year, d.month, d.day, 16, 0, tzinfo=NY)
-    return int(close_local.astimezone(UTC).timestamp() * 1_000_000_000)
-
-
 @contextmanager
 def _open_ro_sqlite(path: Path):
     if path.is_symlink():
@@ -215,7 +205,7 @@ def _has_table(db: sqlite3.Connection, table_name: str) -> bool:
 
 def _read_safe_json_file(path: Path) -> Any | None:
     try:
-        if not path.exists() or path.is_symlink():
+        if not path.exists() or path.is_symlink() or path.resolve() != path.absolute():
             return None
         info = path.lstat()
         if (
@@ -264,11 +254,16 @@ def _read_verified_archive_watermarks(
         with _open_ro_sqlite(db_path) as db:
             if not _has_table(db, "cache"):
                 return watermarks
-            for row in db.execute(
-                "SELECT key, series, day, receipt, touched FROM cache"
-            ):
+            mapping = {}
+            if _has_table(db, "history_series"):
+                for binding in db.execute(
+                    "SELECT identity,source,product,channel FROM history_series"
+                ):
+                    mapping[binding["identity"]] = ".".join(binding[1:])
+            for row in db.execute("SELECT key, series, receipt FROM cache"):
                 src = _classify_history_series_to_source(
-                    str(row["series"] or ""), str(row["key"] or "")
+                    str(mapping.get(row["series"], row["series"]) or ""),
+                    str(row["key"] or ""),
                 )
                 if src is None:
                     continue
@@ -287,13 +282,7 @@ def _read_verified_archive_watermarks(
                             ts_ns = int(parsed["available"])
                     except (UnicodeDecodeError, ValueError):
                         ts_ns = None
-                if receipts_only and ts_ns is None:
-                    # A cache access or an inferred close is not an observed receipt.
-                    continue
-                if ts_ns is None and isinstance(row["touched"], int):
-                    ts_ns = int(row["touched"])
-                if ts_ns is None:
-                    ts_ns = _day_close_fallback_ns(row["day"])
+                # Cache touches and exchange close times do not prove archival.
                 if ts_ns is not None and ts_ns > watermarks.get(src, 0):
                     watermarks[src] = ts_ns
     except (OSError, sqlite3.Error, ValueError):
@@ -382,6 +371,34 @@ def _read_research_snapshot_watermarks(
                 if not isinstance(entry, Mapping):
                     continue
                 env = entry.get("envelope", entry)
+                if "manifest_relpath" in entry:
+                    rel = entry["manifest_relpath"]
+                    if (
+                        entry.get("visibility_partition") != "dev"
+                        or not isinstance(rel, str)
+                        or Path(rel).is_absolute()
+                        or ".." in Path(rel).parts
+                    ):
+                        continue
+                    doc = _read_safe_json_file(research_dev_root / rel)
+                    if (
+                        not isinstance(doc, dict)
+                        or doc.get("manifest_schema") != "research-dataset-manifest.v1"
+                    ):
+                        continue
+                    declared = doc.pop("manifest_digest", None)
+                    canonical = json.dumps(
+                        doc, sort_keys=True, separators=(",", ":")
+                    ).encode("ascii")
+                    env = doc.get("envelope")
+                    if (
+                        not isinstance(env, Mapping)
+                        or env.get("ref") != entry.get("ref")
+                        or env.get("visibility_partition") != "dev"
+                        or declared != entry.get("manifest_digest")
+                        or declared != "sha256:" + sha256(canonical).hexdigest()
+                    ):
+                        continue
                 if not isinstance(env, Mapping):
                     continue
                 ref = env.get("ref", entry.get("ref", {}))
@@ -406,31 +423,6 @@ def _read_research_snapshot_watermarks(
                 )
                 if isinstance(raw_ts, int):
                     _record_kind_watermark(watermarks, kind, vis, raw_ts)
-
-        datasets_dir = research_dev_root / "datasets"
-        if datasets_dir.is_dir() and not datasets_dir.is_symlink():
-            for kind_name in ("dataset_bars", "dataset_options", "dataset_macro"):
-                kind_dir = datasets_dir / kind_name
-                if not kind_dir.is_dir() or kind_dir.is_symlink():
-                    continue
-                for manifest_path in sorted(
-                    kind_dir.rglob("research-dataset-manifest.v1.json")
-                ):
-                    doc = _read_safe_json_file(manifest_path)
-                    if not isinstance(doc, Mapping):
-                        continue
-                    env = doc.get("envelope")
-                    if not isinstance(env, Mapping):
-                        continue
-                    ref = env.get("ref", {})
-                    if isinstance(ref, Mapping) and str(ref.get("id", "")).startswith(
-                        "feeds/"
-                    ):
-                        continue
-                    vis = str(env.get("visibility_partition", ""))
-                    raw_ts = env.get("created_at_ns", env.get("as_of_ns"))
-                    if isinstance(raw_ts, int):
-                        _record_kind_watermark(watermarks, kind_name, vis, raw_ts)
 
     return watermarks
 
@@ -568,15 +560,9 @@ def _summarize_ib(
             )
         ]
 
-    latest_ns = (
-        int(row["latest_ns"])
-        if row["latest_ns"] is not None
-        else _day_close_fallback_ns(row["last_day"])
-    )
+    latest_ns = int(row["latest_ns"]) if row["latest_ns"] is not None else None
     ledger_archive_ns = (
-        int(row["archived_ns"])
-        if row["archived_ns"] is not None
-        else _day_close_fallback_ns(row["archived_day"])
+        int(row["archived_ns"]) if row["archived_ns"] is not None else None
     )
     archive_candidates = [
         ts for ts in (verified_archive_hint_ns, ledger_archive_ns) if ts is not None
@@ -636,8 +622,14 @@ def _summarize_options(
     backlog_counts: dict[str, int] = {}
     gap_candidates: list[str] = []
 
+    option_license = None
     if opt_path.exists():
         with _open_ro_sqlite(opt_path) as db:
+            if _has_table(db, "option_owner"):
+                owner = db.execute(
+                    "SELECT license FROM option_owner WHERE id=1"
+                ).fetchone()
+                option_license = owner[0] if owner else None
             if _has_table(db, "work"):
                 row = db.execute(
                     """SELECT
@@ -659,10 +651,6 @@ def _summarize_options(
                 blocked += int(row["blocked"] or 0)
                 if row["latest_ns"] is not None:
                     latest_candidates.append(int(row["latest_ns"]))
-                elif last_day is not None:
-                    fb = _day_close_fallback_ns(last_day)
-                    if fb is not None:
-                        latest_candidates.append(fb)
                 if row["next_retry_ns"] is not None:
                     retry_candidates.append(int(row["next_retry_ns"]))
 
@@ -695,21 +683,19 @@ def _summarize_options(
                     latest_candidates.append(int(bar_ts))
 
             if _has_table(db, "cold_study"):
-                cold_cnt = db.execute("SELECT count(*) FROM cold_study").fetchone()[0]
-                archived = max(archived, int(cold_cnt or 0))
-            if _has_table(db, "restored"):
-                restored_cnt, restored_day = db.execute(
-                    "SELECT count(*), max(day) FROM restored"
-                ).fetchone()
-                if restored_cnt:
-                    archived = max(archived, int(restored_cnt))
-                    fb = _day_close_fallback_ns(restored_day)
-                    if fb is not None:
-                        archive_candidates.append(fb)
+                archived = db.execute(
+                    "SELECT count(*) FROM cold_study WHERE length(digest)=64 AND digest NOT GLOB '*[^a-f0-9]*'"
+                ).fetchone()[0]
 
     if daily_path.exists():
         with _open_ro_sqlite(daily_path) as db:
-            if _has_table(db, "snapshots"):
+            granted = option_license is None or (
+                _has_table(db, "owner")
+                and db.execute(
+                    "SELECT 1 FROM owner WHERE id=1 AND license=?", (option_license,)
+                ).fetchone()
+            )
+            if granted and _has_table(db, "snapshots"):
                 s_row = db.execute(
                     """SELECT
                            min(day) AS first_day,
@@ -718,17 +704,17 @@ def _summarize_options(
                            sum(state = 'pending') AS snap_pending,
                            sum(chain_receipt IS NOT NULL OR oi_receipt IS NOT NULL) AS snap_archived,
                            max(coalesce(oi_ns, chain_ns)) AS latest_ns,
-                           max(CASE WHEN chain_receipt IS NOT NULL OR oi_receipt IS NOT NULL
-                                    THEN coalesce(oi_ns, chain_ns) END) AS archived_ns,
+                           max(CASE WHEN oi_receipt IS NOT NULL THEN oi_ns
+                                    WHEN chain_receipt IS NOT NULL THEN chain_ns END) AS archived_ns,
                            min(CASE WHEN state = 'pending' AND next_ns > 0 THEN next_ns END) AS next_ns
                        FROM snapshots"""
                 ).fetchone()
-                if first_day is None and s_row["first_day"] is not None:
-                    first_day = s_row["first_day"]
-                    last_day = s_row["last_day"]
-                    completed = int(s_row["snap_done"] or 0)
+                if s_row["first_day"] is not None:
+                    first_day = min(first_day or s_row["first_day"], s_row["first_day"])
+                    last_day = max(last_day or s_row["last_day"], s_row["last_day"])
+                    completed += int(s_row["snap_done"] or 0)
                 pending += int(s_row["snap_pending"] or 0)
-                archived = max(archived, int(s_row["snap_archived"] or 0))
+                archived += int(s_row["snap_archived"] or 0)
                 if s_row["latest_ns"] is not None:
                     latest_candidates.append(int(s_row["latest_ns"]))
                 if s_row["archived_ns"] is not None:
@@ -739,7 +725,7 @@ def _summarize_options(
                     "SELECT root FROM snapshots WHERE state = 'pending' ORDER BY day DESC, root ASC LIMIT 64"
                 ):
                     gap_candidates.append(str(p_row["root"]))
-            if _has_table(db, "directory_retry"):
+            if granted and _has_table(db, "directory_retry"):
                 d_next = db.execute(
                     "SELECT min(next_ns) FROM directory_retry WHERE next_ns > 0"
                 ).fetchone()[0]
@@ -824,21 +810,15 @@ def _summarize_tape(
             """SELECT DISTINCT s.symbol
                FROM tape_series s
                JOIN tape_days d USING(day)
-               WHERE s.archive IS NULL OR d.interruptions > 0 OR d.conflicts > 0
+               WHERE s.archive IS NULL OR d.interruptions > 0
                ORDER BY s.day DESC, s.symbol ASC
                LIMIT 64"""
         ):
             gap_candidates.append(str(s_row["symbol"]))
 
-    latest_ns = (
-        int(day_row["latest_ns"])
-        if day_row["latest_ns"] is not None
-        else _day_close_fallback_ns(row["last_day"])
-    )
+    latest_ns = int(day_row["latest_ns"]) if day_row["latest_ns"] is not None else None
     ledger_arch_ns = (
-        int(arch_row["archived_ns"])
-        if arch_row["archived_ns"] is not None
-        else _day_close_fallback_ns(arch_row["archived_day"])
+        int(arch_row["archived_ns"]) if arch_row["archived_ns"] is not None else None
     )
     archive_candidates = [
         ts for ts in (verified_archive_hint_ns, ledger_arch_ns) if ts is not None

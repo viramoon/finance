@@ -200,3 +200,64 @@ fn globex_midnight_keeps_its_line_and_baseline_but_new_session_starts_clean() {
     quote(&mut state, evening, s, CumulativeVolume, "200");
     assert_eq!(row(&mut state, evening, s).l1.unwrap().volume_delta, None);
 }
+
+#[test]
+fn trial_counts_only_approved_core_minutes_including_eligible_lines_without_quotes() {
+    let dir = tempdir().unwrap();
+    let now = Clock::at("2024-12-16T14:30:00Z".parse().unwrap(), &settings());
+    let (mut state, _rx) = start(dir.path(), now);
+    let symbols = ["ES-20300315", "TICK-NYSE", "VOL-NASD"];
+    for symbol in symbols {
+        state
+            .handle(now, Line(now.day, symbol.into(), LineEvent::Open))
+            .unwrap();
+    }
+    let raw: Config = serde_json::from_value(serde_json::to_value(settings()).unwrap()).unwrap();
+    assert!(!raw.references_only);
+    for i in 0..390 {
+        let sample = Clock::at(now.utc + chrono::Duration::seconds(i * 60 + 20), &raw);
+        for symbol in symbols {
+            quote(&mut state, sample, symbol, LastPrice, "12.25");
+        }
+        state.handle(sample, Tick).unwrap();
+    }
+    state.flush().unwrap();
+    let report = evidence(&raw, dir.path(), now.day, now.day).unwrap();
+    assert_eq!(report["references_only"], true);
+    assert_eq!(report["history"], false);
+    assert_eq!(report["positions"], false);
+    assert_eq!(report["boards"], serde_json::json!([]));
+    let day = &report["sessions"][0];
+    assert_eq!(day["same_config"], true);
+    assert_eq!(day["references_only"], true);
+    let counts = &day["evidence"]["minutes"];
+    assert_eq!(counts["observed"], 390);
+    assert_eq!(counts["core_slots"], 780);
+    assert_eq!(counts["live_core_slots"], 780);
+    assert_eq!(counts["live_slots"], 1170);
+
+    let dir = tempdir().unwrap();
+    let mut config = settings();
+    config.core.insert("ES-20230317".to_owned());
+    let journal = Journal::open(dir.path(), &config).unwrap();
+    let mut state = State::new(
+        now,
+        Arc::new(config.clone()),
+        journal,
+        watch::channel(Targets::default()).0,
+        watch::channel(Arc::default()).0,
+    )
+    .unwrap();
+    state.handle(now, Broker(FeedState::Connected)).unwrap();
+    let sample = Clock::at(now.utc + chrono::Duration::seconds(20), &config);
+    state
+        .handle(now, Line(now.day, "TICK-NYSE".to_owned(), LineEvent::Open))
+        .unwrap();
+    quote(&mut state, sample, "TICK-NYSE", LastPrice, "12.25");
+    state.handle(sample, Tick).unwrap();
+    state.flush().unwrap();
+    let report = evidence(&config, dir.path(), now.day, now.day).unwrap();
+    let counts = &report["sessions"][0]["evidence"]["minutes"];
+    assert_eq!(counts["core_slots"], 2);
+    assert_eq!(counts["live_core_slots"], 1);
+}

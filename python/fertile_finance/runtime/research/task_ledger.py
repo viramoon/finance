@@ -51,6 +51,9 @@ CREATE INDEX IF NOT EXISTS pending_parts ON parts(task,source,checked,symbol,day
 CREATE TABLE IF NOT EXISTS active_session(
     id INTEGER PRIMARY KEY CHECK(id=1),task TEXT NOT NULL UNIQUE,name TEXT NOT NULL,
     claim BLOB NOT NULL,started INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS session_outcome(
+    task TEXT PRIMARY KEY, reason TEXT NOT NULL CHECK(reason IN ('timeout','cancelled','failed'))
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS receipts(
     task TEXT PRIMARY KEY,body BLOB NOT NULL,cleaned INTEGER NOT NULL DEFAULT 0,
     sent INTEGER NOT NULL DEFAULT 0
@@ -243,6 +246,22 @@ class Ledger:
     def active(self):
         return self.db.execute("SELECT * FROM active_session WHERE id=1").fetchone()
 
+    def remember_outcome(self, task, reason):
+        # Keep the worker outcome separate from transient recovery diagnostics.
+        with self.write() as db:
+            if self.status(task.sha)["state"] != "RUNNING_COLAB":
+                raise ValueError("missing active task")
+            db.execute(
+                "INSERT OR IGNORE INTO session_outcome(task,reason) VALUES(?,?)",
+                (task.sha, reason),
+            )
+
+    def outcome(self, key):
+        row = self.db.execute(
+            "SELECT reason FROM session_outcome WHERE task=?", (key,)
+        ).fetchone()
+        return row[0] if row else self.status(key)["reason"]
+
     def tasks(self):
         return self.db.execute("""SELECT t.*,s.state FROM tasks t JOIN task_status s USING(manifest_sha256)
             WHERE s.report='' AND s.state!='RUNNING_COLAB'
@@ -254,6 +273,12 @@ class Ledger:
         with self.write() as db:
             if self.status(task.sha)["state"] in TERMINAL:
                 raise ValueError("closed task")
+            prior = db.execute(
+                "SELECT state FROM parts WHERE task=? AND source=? AND symbol=? AND day=?",
+                (task.sha, need.source, need.symbol, str(need.day)),
+            ).fetchone()
+            if prior is None:
+                raise ValueError("unknown partition")
             if phase == "excluded":
                 db.execute(
                     """UPDATE parts SET state='excluded',evidence=NULL
@@ -274,6 +299,22 @@ class Ledger:
                     need.symbol,
                     str(need.day),
                 ),
+            )
+
+            # Readers may export the very next committed snapshot, even when
+            # polling is interrupted before progress(). A symbol exclusion
+            # affects every day; normal verification only changes one row.
+            if phase == "excluded" or prior[0] == "excluded":
+                self._counts(task.sha)
+            else:
+                delta = int(phase == "verified") - int(prior[0] == "verified")
+                db.execute(
+                    "UPDATE task_status SET verified=verified+? WHERE manifest_sha256=?",
+                    (delta, task.sha),
+                )
+            db.execute(
+                "UPDATE task_status SET updated=? WHERE manifest_sha256=?",
+                (now, task.sha),
             )
 
     def progress(self, task, now, reason="none"):
@@ -380,4 +421,5 @@ class Ledger:
                     != 1
                 ):
                     raise ValueError("unconfirmed release")
+                db.execute("DELETE FROM session_outcome WHERE task=?", (task.sha,))
             self._finish(task, state, reason, now, result)

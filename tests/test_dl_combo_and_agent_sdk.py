@@ -264,7 +264,23 @@ class TestMatrixDeepLearningAndSafetensors(unittest.TestCase):
                 # Verify candidate PointInTimeFactor registration & causal snapshot query:
                 assert res.pit_factor is not None
                 decision_dt = datetime.fromtimestamp(ts[28] / 1_000_000_000, tz=UTC)
-                pit_snap = res.pit_factor.snapshot(decision_dt)
+                # Day 28 precedes model selection on day 33. The frozen scores cannot exist yet.
+                self.assertTrue(
+                    all(
+                        r.value is None
+                        for r in res.pit_factor.snapshot(decision_dt).rows
+                    )
+                )
+                assert res.factor_panel_rows is not None
+                self.assertTrue(
+                    all(
+                        row["first_available_ts_ns"] >= val_w.end_ns
+                        for row in res.factor_panel_rows
+                    )
+                )
+                pit_snap = res.pit_factor.snapshot(
+                    datetime.fromtimestamp(panel.as_of_ns / 1_000_000_000, tz=UTC)
+                )
                 self.assertEqual(len(pit_snap.rows), len(panel.asset_ids))
                 self.assertTrue(all(r.value is not None for r in pit_snap.rows))
 
@@ -361,6 +377,25 @@ class TestMatrixDeepLearningAndSafetensors(unittest.TestCase):
                 checkpoint_dir=ckpt_part,
                 resume_from_checkpoint=preempted.latest_checkpoint_path,
             )
+            from dataclasses import replace
+            from fertile_finance.domain.matrix_deep_learning import (
+                MatrixDeepLearningError,
+            )
+
+            for other, changed in (
+                (panel, replace(resume_spec, seed=99)),
+                (panel, replace(resume_spec, batch_size=11)),
+                (replace(panel, features=panel.features[::-1]), resume_spec),
+                (
+                    replace(
+                        panel,
+                        dataset_refs=(replace(panel.dataset_refs[0], version=123),),
+                    ),
+                    resume_spec,
+                ),
+            ):
+                with self.assertRaisesRegex(MatrixDeepLearningError, "Checkpoint"):
+                    train_and_emit_deep_learning_factor(other, changed)
             resumed = train_and_emit_deep_learning_factor(panel, resume_spec)
             self.assertFalse(resumed.preempted)
             self.assertEqual(resumed.completed_epochs, 8)
@@ -625,6 +660,42 @@ class TestMatrixFactorCombinationAndHoldoutAudit(unittest.TestCase):
         )
         return (dev_panel, holdout_panel, dev_ts)
 
+    def test_exhausted_capital_stops_before_second_loss(self):
+        from dataclasses import replace
+        from fertile_finance.domain.matrix_factor_combination import (
+            CombinationStrategyParams,
+            _evaluate_exact_decimal_portfolio,
+        )
+
+        panel, *_ = self._build_combination_fixtures()
+        scores = {
+            a: (Decimal(-4 if a == "AAPL" else 0),) * panel.num_bars
+            for a in panel.asset_ids
+        }
+        for price, stopped in (
+            ("600", True),
+            ("300", True),
+            ("299.9999", False),
+            ("190", False),
+        ):
+            paths = {a: (Decimal(100),) * panel.num_bars for a in panel.asset_ids}
+            paths["AAPL"] = (Decimal(100), Decimal(price), Decimal(price)) + paths[
+                "AAPL"
+            ][3:]
+            metrics = _evaluate_exact_decimal_portfolio(
+                replace(panel, close_prices=paths),
+                scores,
+                bar_indices=(0, 1, 2),
+                strategy_params=CombinationStrategyParams(),
+                cost_model=CombinationCostModel(commission_bps="0", slippage_bps="0"),
+                long_only_assets=False,
+            )
+            self.assertEqual(metrics.liquidated, stopped)
+            self.assertLess(metrics.net_return, 0)
+            if stopped:
+                self.assertEqual(metrics.evaluated_periods, 1)
+                self.assertEqual(metrics.net_return, (1 - Decimal(price) / 100) / 2)
+
     def test_sobol_grid_bayes_constrained_combination_and_audit(self) -> None:
         dev_panel, holdout_panel, dev_ts = self._build_combination_fixtures()
         train_w = TimeWindow(start_ns=dev_ts[0], end_ns=dev_ts[15], bar_count=16)
@@ -783,6 +854,22 @@ class TestMatrixFactorCombinationAndHoldoutAudit(unittest.TestCase):
                 purpose="holdout",
                 expires_at_ns=reveal_ns + 10 * DAY_NS,
             )
+            from dataclasses import replace
+            from fertile_finance.domain.matrix_factor_combination import (
+                FactorCombinationError,
+            )
+
+            with self.assertRaises(FactorCombinationError):
+                evaluate_frozen_selection_on_holdout(
+                    manifest,
+                    replace(
+                        holdout_panel, factor_inputs=holdout_panel.factor_inputs[::-1]
+                    ),
+                    authorization=eval_auth,
+                    reveal_ledger_path=ledger_path,
+                    revealed_at_ns=reveal_ns,
+                )
+            self.assertFalse(ledger_path.exists())
             rec1 = evaluate_frozen_selection_on_holdout(
                 manifest,
                 holdout_panel,
@@ -813,7 +900,7 @@ class TestResearchAgentSDKAndFourTaskTwoStudyReuse(unittest.TestCase):
     """End-to-end tests for unified ResearchAgentSDK, CLI, zero-mutation read-only commands, and 2-Study reuse."""
 
     def _seed_workspace_dev_and_holdout(
-        self, workspace_root: Path, holdout_root: Path
+        self, workspace_root: Path, holdout_root: Path, *, dev_bars: int = 24
     ) -> tuple[ObjectRef, int]:
         dev_transport = LocalDirectoryTransport(
             workspace_root / "dev_snapshots", create=True
@@ -834,9 +921,7 @@ class TestResearchAgentSDKAndFourTaskTwoStudyReuse(unittest.TestCase):
             expires_at_ns=4_102_444_800_000_000_000,
         )
 
-        # 24 dev bars + 6 holdout bars across 4 equities:
-        dev_bars = 24
-        total_bars = 30
+        total_bars = dev_bars + 6
         dev_cutoff_ns = BASE_TS_NS + (dev_bars - 1) * DAY_NS
         records: list[EquityBarRecord] = []
         assets = ("AAPL", "MSFT", "NVDA", "GOOG")
@@ -883,9 +968,164 @@ class TestResearchAgentSDKAndFourTaskTwoStudyReuse(unittest.TestCase):
             topics=("equities",),
         )
         assert pub.dev_manifest is not None and pub.holdout_manifest is not None
-        self.assertEqual(pub.dev_rows_published, 24 * 4)
+        self.assertEqual(pub.dev_rows_published, dev_bars * 4)
         self.assertEqual(pub.holdout_rows_published, 6 * 4)
         return (pub.dev_manifest.envelope.ref, dev_cutoff_ns)
+
+    def test_infeasible_bounds_and_signal_coverage_do_not_publish(self):
+        from fertile_finance.core.study_v4 import StudyV4Error
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._seed_workspace_dev_and_holdout(root, root / "holdout")
+            sdk = ResearchAgentSDK(root)
+            now = 1_735_689_600
+            mine = sdk.template(
+                "factor_mining", research_id="study-a", request_id="req-a"
+            )["data"]["plan"]
+            mine["objective"]["primary_metric"] = "ic_ir"
+            sdk.submit(mine, now_ts=now)
+            run = sdk.execute_plan("req-a", now_ts=now)
+            self.assertTrue(run["ok"], run)
+            trials = sdk.results("req-a")["data"]["trials"]
+            selected = [v for v in trials if v["selected"]]
+            self.assertEqual(len(selected), 1)
+            self.assertEqual(
+                Decimal(selected[0]["primary_value"]),
+                max(
+                    Decimal(v["primary_value"])
+                    for v in trials
+                    if v["primary_value"] is not None
+                ),
+            )
+            follow = sdk.reuse(
+                "req-a",
+                next_task_type="factor_combination_search",
+                research_id="study-b",
+                request_id="req-b",
+            )["data"]["plan"]
+            follow["constraints"].update(max_single_weight="0.20", max_turnover="0.01")
+            self.assertFalse(sdk.validate(follow, now_ts=now)["ok"])
+            with self.assertRaises(StudyV4Error):
+                sdk.submit(follow, now_ts=now)
+            self.assertFalse(sdk.track("req-b")["ok"])
+            follow["constraints"].update(
+                max_single_weight="0.70", max_turnover="1.50", min_coverage_ratio="1"
+            )
+            sdk.submit(follow, now_ts=now)
+            self.assertEqual(
+                sdk.execute_plan("req-b", now_ts=now)["status"], "execution_failed"
+            )
+            self.assertFalse(sdk.results("req-b")["ok"])
+            self.assertFalse(sdk.track("req-b")["data"]["plan"]["emitted_refs"])
+
+    def test_lifecycle_identity_and_concurrent_control(self):
+        from unittest.mock import patch
+        from fertile_finance.runtime.research.agent_sdk import ResearchAgentSDKError
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._seed_workspace_dev_and_holdout(root, root / "isolated_synthetic")
+            sdk = ResearchAgentSDK(root)
+            other = ResearchAgentSDK(root)
+            now = 1_735_689_600
+
+            def plan(name):
+                return sdk.template(
+                    "factor_mining", research_id="study-1-pipeline", request_id=name
+                )["data"]["plan"]
+
+            p = plan("req-a")
+            other_p = plan("req-a-extra")
+            for raw in (other_p, p):
+                sdk.submit(raw, mode="draft", now_ts=now)
+            self.assertFalse(sdk.pause("req-a")["ok"])
+            published = sdk.submit(draft_id="req-a", now_ts=now)["data"]
+            self.assertEqual(published["request_id"], "req-a")
+            original = sdk._dispatch_v4_kernel
+
+            def interleaved(**kwargs):
+                self.assertTrue(other.cancel("req-a")["ok"])
+                other.submit(plan("req-other"), mode="draft", now_ts=now)
+                return original(**kwargs)
+
+            with patch.object(sdk, "_dispatch_v4_kernel", side_effect=interleaved):
+                self.assertFalse(sdk.execute_plan("req-a", now_ts=now)["ok"])
+            self.assertTrue(sdk.track("req-other")["ok"])
+            self.assertEqual(sdk.submit(p, now_ts=now)["status"], "cancelled")
+            first = sdk.submit(draft_id="req-a-extra", now_ts=now)["data"]["digest"]
+            second = sdk.submit(dict(other_p, version=2), now_ts=now)["data"]["digest"]
+            with self.assertRaisesRegex(ResearchAgentSDKError, "Ambiguous"):
+                sdk.cancel("req-a-extra")
+            for token in (first, second):
+                result = sdk.execute_plan(token, now_ts=now)
+                self.assertTrue(result["ok"], result)
+                self.assertTrue(sdk.results(token)["ok"])
+            self.assertEqual(
+                sdk.submit(other_p, now_ts=now)["status"], "verified_complete"
+            )
+            self.assertTrue(sdk.results(first)["ok"])
+
+    def test_lifecycle_wall_limit_and_settlement(self):
+        from unittest.mock import patch
+        from test_research_v4_policy_and_vram import _sample_policy, NOW_TS
+        from fertile_finance.runtime.research.policy_grant import PolicyGrantLedger
+        from contextlib import closing
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._seed_workspace_dev_and_holdout(root, root / "isolated_synthetic")
+            policy = _sample_policy(max_concurrent_sessions=1)
+            path = root / "policy.json"
+            path.write_text(json.dumps(policy.to_dict()))
+            sdk = ResearchAgentSDK(root, policy_grant_path=path)
+
+            def usage():
+                with closing(PolicyGrantLedger(sdk._policy_ledger_path)) as ledger:
+                    return ledger.rolling_usage(policy.policy_id, now_ts=NOW_TS)
+
+            for i, elapsed in enumerate((None, 90, 30)):
+                p = sdk.template(
+                    "factor_mining",
+                    request_id=f"req-wall-{i}",
+                    research_id=f"study-wall-{i}",
+                )["data"]["plan"]
+                p["budget"]["max_wall_seconds"] = 30
+                pub = sdk.submit(p, now_ts=NOW_TS)
+                self.assertTrue(pub["ok"], pub)
+                self.assertEqual(usage()[2], 1)
+                if elapsed is None:
+                    self.assertTrue(sdk.cancel(p["request_id"])["ok"])
+                    with closing(PolicyGrantLedger(sdk._policy_ledger_path)) as ledger:
+                        ledger.settle_charge(
+                            pub["data"]["derived_grant_id"],
+                            actual_gpu_seconds=0,
+                            actual_compute_units="0",
+                            now_ts=NOW_TS,
+                        )
+                    self.assertEqual(usage(), (0, Decimal(0), 0))
+                    continue
+                with patch("fertile_finance.runtime.research.agent_sdk.time") as clock:
+                    clock.monotonic.side_effect = (0, elapsed)
+                    result = sdk.execute_plan(p["request_id"], now_ts=NOW_TS)
+                self.assertEqual(result["ok"], elapsed <= 30, result)
+                row = sdk.track(p["request_id"])["data"]["plan"]
+                self.assertEqual(row["wall_seconds"], elapsed)
+                self.assertEqual(usage()[2], 0)
+                if elapsed > 30:
+                    self.assertEqual(row["lifecycle_stage"], "failed")
+                    self.assertGreater(usage()[1], Decimal("0.0008"))
+                    if row["max_attempts"] > 1:
+                        spent = usage()[1]
+                        with patch(
+                            "fertile_finance.runtime.research.agent_sdk.time"
+                        ) as clock:
+                            clock.monotonic.side_effect = (0, 30)
+                            self.assertTrue(
+                                sdk.execute_plan(p["request_id"], now_ts=NOW_TS)["ok"]
+                            )
+                        self.assertGreater(usage()[1], spent)
+                        self.assertEqual(usage()[2], 0)
 
     def test_read_only_zero_mutation_holdout_denial_and_cli_roundtrip(self) -> None:
         with TemporaryDirectory() as tmpdir:
@@ -1113,7 +1353,8 @@ class TestResearchAgentSDKAndFourTaskTwoStudyReuse(unittest.TestCase):
         with TemporaryDirectory() as tmpdir:
             ws = Path(tmpdir) / "workspace"
             holdout = Path(tmpdir) / "isolated_holdout"
-            self._seed_workspace_dev_and_holdout(ws, holdout)
+            # Include the five-bar warm-up in the 85% coverage denominator.
+            self._seed_workspace_dev_and_holdout(ws, holdout, dev_bars=72)
 
             inbox_agent = ResearchAgentSDK(ws, agent_role="drive_inbox_only")
             controller = ResearchAgentSDK(ws, agent_role="controller")
@@ -1154,6 +1395,22 @@ class TestResearchAgentSDKAndFourTaskTwoStudyReuse(unittest.TestCase):
                 if r["kind"] == "factor_panel"
             ]
             self.assertGreaterEqual(len(mined_panel_refs), 2)
+            from dataclasses import replace
+            from fertile_finance.core.object_ref import VersionConflictError
+            from copy import deepcopy
+
+            f = mined_panel_refs[0]
+            bad = replace(f, digest="sha256:" + "b" * 64)
+            for extras in ((f, bad), (bad, f)):
+                with self.assertRaises(VersionConflictError):
+                    controller.reuse(
+                        "req-s1-mining",
+                        next_task_type="factor_correlation",
+                        additional_factor_refs=extras,
+                    )
+            unknown = deepcopy(t1_plan)
+            unknown["search_space"]["param_grid"]["dag_template"] = ["not_a_template"]
+            self.assertFalse(controller.validate(unknown, now_ts=now_ts)["ok"])
 
             # --- STUDY 1 STEP 2a: Task 2 (`factor_correlation`) over mined DAG factors ---
             t2a_plan = controller.reuse(
@@ -1177,6 +1434,13 @@ class TestResearchAgentSDKAndFourTaskTwoStudyReuse(unittest.TestCase):
                 research_id="study-1-pipeline",
                 request_id="req-s1-dl-tcn",
             )["data"]["plan"]
+            self.assertFalse(
+                controller.validate(dict(t3_plan, dataset_refs=[]), now_ts=now_ts)["ok"]
+            )
+            for arch in ("ridge_linear_v1", "elastic_net_v1"):
+                plan = deepcopy(t3_plan)
+                plan["search_space"]["architecture_id"] = arch
+                self.assertFalse(controller.validate(plan, now_ts=now_ts)["ok"])
             t3_plan["search_space"]["param_grid"] = {
                 "epochs": ["10"],
                 "hidden_dim": ["12"],
@@ -1248,6 +1512,17 @@ class TestResearchAgentSDKAndFourTaskTwoStudyReuse(unittest.TestCase):
                 dl_emitted["factor_panel"].to_dict(), study2_plan["factor_refs"]
             )
 
+            self.assertEqual(study2_plan["constraints"]["max_single_weight"], "0.20")
+            self.assertEqual(study2_plan["constraints"]["max_turnover"], "0.45")
+            # Give this synthetic long/short test a feasible, explicitly submitted budget.
+            study2_plan["constraints"].update(
+                max_single_weight="0.70", max_turnover="1.50"
+            )
+            blocked = dict(
+                study2_plan,
+                constraints=dict(study2_plan["constraints"], max_single_weight="0.01"),
+            )
+            self.assertFalse(controller.validate(blocked, now_ts=now_ts)["ok"])
             self.assertTrue(controller.validate(study2_plan, now_ts=now_ts)["ok"])
             self.assertTrue(
                 controller.submit(study2_plan, mode="publish", now_ts=now_ts)["ok"]

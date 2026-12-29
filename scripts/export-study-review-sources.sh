@@ -14,4 +14,6 @@ exec git -C "$root" archive --format=tar HEAD -- \
     tests/test_matrix_benchmark.py \
     tests/test_event_returns.py \
     tests/test_paper_replay.py \
+    tests/research_v4_readback.json \
+    tests/test_strategy_lab.py \
     tests/test_research_search.py

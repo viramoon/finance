@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 
 from ..core.portfolio_contracts import DataGap
 from ..core.research_decimal import EXACT_RESEARCH_CONTEXT
-from ..data_layer.research_catalog import ResearchError
+from ..core.research_errors import ResearchError
 from .strategy_allocation import Claim, Limit, allocate
 from .strategy_indicators import IndicatorEvaluator, RustIndicatorEvaluator
 from .strategy_plan import BUNDLE_PLAN_VERSION, CASH_RISK, SHORT_ALLOCATOR, plan_decimal
@@ -293,7 +293,7 @@ class BundleSignalEvaluator:
             for key in recipe["filters"]
         )
 
-    def _entry_targets(self, sleeve, state, session, equity):
+    def _entry_targets(self, sleeve, state, session, equity, *, recipe_id):
         recipe = sleeve.recipe
         exit_module = self.modules[recipe["exit"]]
         entry = self.modules[recipe["entry"]]
@@ -311,6 +311,10 @@ class BundleSignalEvaluator:
                 )
             if exits:
                 targets[key], reasons[key] = 0, "recipe_exit"
+            if key not in session.members:
+                targets[key], reasons[key] = 0, "universe_exit"
+            elif not exits:
+                targets[key] += session.pending_reductions.get((key, recipe_id), 0)
         if equity is None:
             return targets, reasons
         parameters = entry["params"]
@@ -371,18 +375,21 @@ class BundleSignalEvaluator:
             key=values.__getitem__,
             reverse=not short,
         )
-        eligible = [
-            key
-            for key in ranked
-            if state.shares.get(key) or self._filter_allows(recipe, bars[key])
-        ]
+        eligible = []
+        for key in ranked:
+            if state.shares.get(key):
+                eligible.append(key)
+            elif key in state.exited and not self.reentry:
+                self.filter_counts["held_or_no_reentry"] += 1
+            elif self._filter_allows(recipe, bars[key]):
+                eligible.append(key)
+            else:
+                self.filter_counts["filter_blocked"] += 1
         if self.capture_observations:
             self.factor_ranks.update(
                 ((instrument, recipe_id), rank)
                 for rank, instrument in enumerate(eligible, start=1)
             )
-        if len(ranked) > len(eligible):
-            self.filter_counts["filter_blocked"] += len(ranked) - len(eligible)
         selected = set(eligible[: parameters["top_n"]])
         if len(eligible) > len(selected):
             self.filter_counts["outside_rank"] += len(eligible) - len(selected)
@@ -550,7 +557,7 @@ class BundleSignalEvaluator:
                 recipe_reasons = dict.fromkeys(state.shares, "sleeve_gross_limit")
             elif sleeve.recipe["type"] == "entry_exit":
                 target, recipe_reasons = self._entry_targets(
-                    sleeve, state, session, equity
+                    sleeve, state, session, equity, recipe_id=recipe
                 )
             else:
                 target, recipe_reasons = self._weight_targets(

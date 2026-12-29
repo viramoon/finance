@@ -1,6 +1,9 @@
 //! Per-source ingest, dual-replica archive, and Drive `dev` research snapshot watermarks,
 //! gap-to-partition receipt drilldown, and point-in-time underlying + option overlay read views.
 
+mod option_days;
+use option_days::summarize_options_source;
+
 use super::{
     ApiError, Config, ErrorBody, ReadSources, invalid,
     model::Minutes,
@@ -46,6 +49,9 @@ const DEFAULT_DRILLDOWN_LIMIT: u16 = 50;
 const MAX_DRILLDOWN_LIMIT: u16 = 200;
 const DEFAULT_OVERLAY_CONTRACTS: u16 = 64;
 const MAX_OVERLAY_CONTRACTS: u16 = 200;
+// Bound work independently of the returned chain. A partial aggregate is not a watermark.
+const MAX_OVERLAY_INPUT_ROWS: usize = 500_000;
+const MAX_OVERLAY_UNIQUE_CONTRACTS: usize = 50_000;
 const MAX_SNAPSHOT_JSON_BYTES: u64 = 4 * 1024 * 1024;
 
 static EXACT_DECIMAL_RE: LazyLock<Regex> =
@@ -460,52 +466,101 @@ fn eastern_minute_utc(day: NaiveDate, minute_from_midnight: u16) -> Result<DateT
     Ok(base_utc + (base_utc.naive_utc() - shifted))
 }
 
-fn session_close_ns(day: NaiveDate, cfg: &Config) -> Option<i64> {
-    let close_min = session::close(day, cfg);
-    let end_min = if close_min > 0 { close_min } else { 960 };
-    eastern_minute_utc(day, end_min)
-        .ok()
-        .and_then(|dt| dt.timestamp_nanos_opt())
-}
-
 #[derive(Default, Clone)]
-struct ResearchSnapshotState {
-    /// Latest publication timestamp (`updated_at_ns` or `created_at_ns`) per source.
+pub(super) struct ResearchSnapshotState {
     published_at_ns: BTreeMap<WatermarkSource, i64>,
-    /// Maximum visible data `first_available_ts_ns` / `as_of_ns` published to `dev` per source.
-    covered_until_ns: BTreeMap<WatermarkSource, i64>,
+    sessions: BTreeSet<(WatermarkSource, String, NaiveDate)>,
 }
 
 impl ResearchSnapshotState {
-    fn record(&mut self, kind: &str, visibility: &str, published_ns: i64, covered_ns: i64) {
-        if visibility != "dev" || published_ns <= 0 {
-            return;
-        }
-        let targets: &[WatermarkSource] = match kind {
+    fn targets(kind: &str) -> &'static [WatermarkSource] {
+        match kind {
             "dataset_bars" => &[WatermarkSource::Ib],
             "dataset_options" => &[WatermarkSource::Options, WatermarkSource::Tape],
             "dataset_macro" => &[WatermarkSource::Events],
-            _ => return,
-        };
-        for &src in targets {
-            let entry = self.published_at_ns.entry(src).or_insert(0);
-            if published_ns > *entry {
-                *entry = published_ns;
-            }
-            if covered_ns > 0 {
-                let cov = self.covered_until_ns.entry(src).or_insert(0);
-                if covered_ns > *cov {
-                    *cov = covered_ns;
-                }
+            _ => &[],
+        }
+    }
+
+    fn record(&mut self, kind: &str, visibility: &str, published_ns: i64) {
+        if visibility == "dev" && published_ns > 0 {
+            for &src in Self::targets(kind) {
+                let latest = self.published_at_ns.entry(src).or_insert(0);
+                *latest = (*latest).max(published_ns);
             }
         }
     }
 
-    fn covers_day(&self, source: WatermarkSource, day: NaiveDate, cfg: &Config) -> bool {
-        let Some(&cutoff_ns) = self.covered_until_ns.get(&source) else {
-            return false;
+    fn add_session(&mut self, kind: &str, symbol: &str, day: NaiveDate) {
+        for &src in Self::targets(kind) {
+            if valid_gap_symbol(symbol, src) {
+                self.sessions.insert((src, symbol.to_owned(), day));
+            }
+        }
+    }
+
+    pub(super) fn covers_day(&self, source: WatermarkSource, symbol: &str, day: NaiveDate) -> bool {
+        self.sessions.contains(&(source, symbol.to_owned(), day))
+    }
+
+    fn read_manifest(
+        &mut self,
+        base: &Path,
+        index: &Path,
+        entry: &serde_json::Value,
+    ) -> Option<()> {
+        use sha2::{Digest, Sha256};
+        let rel = Path::new(entry.get("manifest_relpath")?.as_str()?);
+        if !rel
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+            || entry.get("visibility_partition")? != "dev"
+        {
+            return None;
+        }
+        let mut doc = read_json_bounded(base, &index.parent()?.join(rel))?;
+        let digest = doc.as_object_mut()?.remove("manifest_digest")?;
+        doc.sort_all_objects();
+        if digest != *entry.get("manifest_digest")?
+            || digest
+                != format!(
+                    "sha256:{:x}",
+                    Sha256::digest(serde_json::to_vec(&doc).ok()?)
+                )
+            || doc.get("manifest_schema")? != "research-dataset-manifest.v1"
+            || doc.pointer("/envelope/ref")? != entry.get("ref")?
+            || doc.pointer("/envelope/visibility_partition")? != "dev"
+        {
+            return None;
+        }
+        let kind = entry.pointer("/ref/kind")?.as_str()?;
+        let published = doc.pointer("/envelope/created_at_ns")?.as_i64()?;
+        self.record(kind, "dev", published);
+        let local_day = |stamp| {
+            option_market_time(DateTime::from_timestamp_nanos(stamp))
+                .ok()
+                .map(|dt| dt.date())
         };
-        session_close_ns(day, cfg).is_some_and(|close_ns| close_ns <= cutoff_ns)
+        for partition in doc.get("partitions")?.as_array()? {
+            if partition.get("visibility_partition")? != "dev" {
+                continue;
+            }
+            let day = local_day(partition.get("start_ts_ns")?.as_i64()?)?;
+            // A range spanning several days does not prove a particular symbol traded on each.
+            if Some(day) != local_day(partition.get("end_ts_ns")?.as_i64()?) {
+                continue;
+            }
+            let id = partition.get("partition_id")?.as_str()?;
+            for root in doc
+                .get("partition_details")?
+                .get(id)?
+                .get("listing_roots")?
+                .as_array()?
+            {
+                self.add_session(kind, root.as_str()?, day);
+            }
+        }
+        Some(())
     }
 }
 
@@ -550,10 +605,25 @@ fn load_research_snapshot_state(data_root: &Path, research_root: &Path) -> Resea
                     r.get::<_, Option<i64>>(3),
                 ) {
                     let pub_ns = upd.or(cov).unwrap_or(0);
-                    let cov_ns = cov.or(upd).unwrap_or(0);
-                    out.record(&kind, &vis, pub_ns, cov_ns);
+                    out.record(&kind, &vis, pub_ns);
                 }
             }
+            if let Ok(mut stmt) = db.prepare(
+                "SELECT s.kind,s.symbol,s.day FROM published_sessions s
+                 JOIN publish_watermarks w USING(kind,object_id,manifest_digest)
+                 WHERE w.visibility_partition='dev' AND w.object_id NOT LIKE 'feeds/%'
+                       AND w.updated_at_ns>0")
+                && let Ok(mut rows) = stmt.query([]) {
+                while let Ok(Some(r)) = rows.next() {
+                    if let (Ok(kind), Ok(symbol), Ok(day)) = (
+                        r.get::<_,String>(0), r.get::<_,String>(1), r.get::<_,String>(2))
+                        && let Ok(day) = day.parse() {
+                        out.add_session(&kind, &symbol, day);
+                    }
+                }
+            }
+            // The local checkpoint is authoritative even when no dev rows remain.
+            return out;
         }
     }
 
@@ -587,6 +657,10 @@ fn load_research_snapshot_state(data_root: &Path, research_root: &Path) -> Resea
                 {
                     continue;
                 }
+                if entry.get("manifest_relpath").is_some() {
+                    out.read_manifest(base, rel, entry);
+                    continue;
+                }
                 let kind = env
                     .pointer("/ref/kind")
                     .or_else(|| entry.get("kind"))
@@ -603,12 +677,7 @@ fn load_research_snapshot_state(data_root: &Path, research_root: &Path) -> Resea
                     .or_else(|| env.get("as_of_ns"))
                     .and_then(serde_json::Value::as_i64)
                     .unwrap_or(0);
-                let cov_ns = env
-                    .get("window_end_ns")
-                    .or_else(|| env.get("as_of_ns"))
-                    .and_then(serde_json::Value::as_i64)
-                    .unwrap_or(pub_ns);
-                out.record(kind, vis, pub_ns, cov_ns);
+                out.record(kind, vis, pub_ns);
             }
         }
     }
@@ -628,7 +697,13 @@ fn load_archive_cache_watermarks(data_root: &Path) -> BTreeMap<WatermarkSource, 
         if !read_store::has_table(&db, "cache").unwrap_or(false) {
             continue;
         }
-        let Ok(mut stmt) = db.prepare("SELECT key, series, receipt, touched FROM cache") else {
+        let query = if read_store::has_table(&db, "history_series").unwrap_or(false) {
+            "SELECT c.key, coalesce(h.source||'.'||h.product||'.'||h.channel,c.series), c.receipt
+             FROM cache c LEFT JOIN history_series h ON c.series=h.identity"
+        } else {
+            "SELECT key,series,receipt FROM cache"
+        };
+        let Ok(mut stmt) = db.prepare(query) else {
             continue;
         };
         let Ok(mut rows) = stmt.query([]) else {
@@ -674,8 +749,7 @@ fn load_archive_cache_watermarks(data_root: &Path) -> BTreeMap<WatermarkSource, 
                     serde_json::from_slice::<serde_json::Value>(body).ok()
                 })
                 .and_then(|v| v.get("available").and_then(serde_json::Value::as_i64));
-            let touched_ns = r.get::<_, i64>(3).ok();
-            if let Some(ts) = receipt_ns.or(touched_ns)
+            if let Some(ts) = receipt_ns
                 && ts > *out.get(&source).unwrap_or(&0)
             {
                 out.insert(source, ts);
@@ -760,7 +834,7 @@ pub(crate) fn load_ib_day_receipt(
         partition_key,
         receipt_sha256,
         archive_replicas_verified: archive_verified,
-        research_snapshot_published: archive_verified && research_covered,
+        research_snapshot_published: research_covered,
         attempt_count: u32::try_from(tries.max(0)).unwrap_or(u32::MAX),
         due_ms,
         failure_cause,
@@ -775,99 +849,78 @@ pub(crate) fn load_option_day_receipt(
     day: NaiveDate,
     research_covered: bool,
 ) -> Option<DayPartitionReceipt> {
-    let date_str = day.to_string();
-    let row = db
-        .query_row(
-            "SELECT count(*), coalesce(sum(attempts), 0),
-                    min(CASE WHEN state IN ('waiting', 'retry') AND next_ns > 0 THEN next_ns END),
-                    sum(state = 'blocked'), sum(state = 'retry'), sum(state = 'empty'),
-                    sum(state IN ('done', 'empty'))
-             FROM work
-             WHERE day = ?1 AND root = ?2 AND state NOT IN ('split', 'expired')",
-            params![date_str, symbol],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, Option<i64>>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, i64>(6)?,
-                ))
-            },
-        )
-        .ok()?;
-    let (total, attempts, min_next_ns, blocked_cnt, retry_cnt, empty_cnt, settled_cnt) = row;
-    let restored = if read_store::has_table(db, "restored").unwrap_or(false) {
+    option_receipt(db, symbol, day, research_covered).map(|(_, rec)| rec)
+}
+
+fn option_receipt(
+    db: &Connection,
+    symbol: &str,
+    day: NaiveDate,
+    research_covered: bool,
+) -> Option<(String, DayPartitionReceipt)> {
+    let day_text = day.to_string();
+    let args = params![day_text, symbol];
+    let cold = options::detail_cold(db, &day_text, symbol).ok()?;
+    let digest = if cold {
         db.query_row(
-            "SELECT partition_key, digest FROM restored WHERE day = ?1 AND root = ?2",
-            params![date_str, symbol],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            "SELECT digest FROM cold_study WHERE day=? AND root=?",
+            args,
+            |r| r.get::<_, Option<String>>(0),
         )
-        .optional()
-        .ok()
-        .flatten()
+        .ok()?
+        .filter(|s| HEX64_RE.is_match(s))
     } else {
         None
     };
-    if total == 0 && restored.is_none() {
-        return None;
-    }
-    let reason = db
+    // Match coverage's priority. A zero retry clock means immediately eligible,
+    // not that a pending task has already completed.
+    let work = db
         .query_row(
-            "SELECT reason FROM work
-             WHERE day = ?1 AND root = ?2 AND state IN ('blocked', 'retry', 'paused') AND reason IS NOT NULL
-             ORDER BY CASE state WHEN 'blocked' THEN 0 WHEN 'retry' THEN 1 ELSE 2 END
-             LIMIT 1",
-            params![date_str, symbol],
-            |r| r.get::<_, String>(0),
+            "SELECT state, reason, sum(attempts) OVER (),
+            min(CASE WHEN state IN ('waiting','retry') AND next_ns>0 THEN next_ns END) OVER ()
+         FROM work WHERE day=? AND root=? AND state NOT IN ('split','expired')
+         ORDER BY CASE state WHEN 'blocked' THEN 0 WHEN 'retry' THEN 1 WHEN 'paused' THEN 2
+              WHEN 'running' THEN 3 WHEN 'waiting' THEN 4 WHEN 'done' THEN 5 ELSE 6 END,
+              kind,lo,hi LIMIT 1",
+            args,
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                ))
+            },
         )
         .optional()
-        .ok()
-        .flatten();
-
-    let (partition_key, receipt_sha256, archive_verified) = if let Some((pk, dg)) = restored {
-        let clean_sha = dg.strip_prefix("sha256:").unwrap_or(&dg);
-        if HEX64_RE.is_match(clean_sha) {
-            (
-                sanitize_partition_key(&pk),
-                Some(clean_sha.to_owned()),
-                true,
-            )
-        } else {
-            (sanitize_partition_key(&pk), None, false)
-        }
+        .ok()?;
+    let (mut state, reason, attempts, next) = if let Some(work) = work {
+        work
+    } else if cold {
+        ("archived".into(), None, 0, None)
     } else {
-        (
-            sanitize_partition_key(&format!("thetadata/option.1m/{symbol}/{day}")),
-            None,
-            false,
-        )
+        return None;
     };
-
-    let failure_cause = reason.as_deref().map(normalize_cause_slug).or_else(|| {
-        if blocked_cnt > 0 {
-            Some("blocked".to_owned())
-        } else if retry_cnt > 0 {
-            Some("retry".to_owned())
-        } else {
-            None
-        }
-    });
-    let is_settled_empty = total > 0 && settled_cnt == total && empty_cnt > 0;
-    Some(DayPartitionReceipt {
-        partition_key,
-        receipt_sha256,
-        archive_replicas_verified: archive_verified,
-        research_snapshot_published: research_covered
-            && (archive_verified || (total > 0 && settled_cnt == total)),
+    let mut cause = reason.as_deref().map(normalize_cause_slug);
+    if cold {
+        state = "archived".into();
+        cause = Some("detail_released".into());
+    } else if matches!(state.as_str(), "done" | "empty") {
+        cause = None;
+    }
+    let channel = if cold { "ingest.rows" } else { "option.1m" };
+    let receipt = DayPartitionReceipt {
+        partition_key: sanitize_partition_key(&format!("thetadata/{channel}/{symbol}/{day}")),
+        archive_replicas_verified: digest.is_some(),
+        receipt_sha256: digest,
+        research_snapshot_published: research_covered,
         attempt_count: u32::try_from(attempts.max(0)).unwrap_or(u32::MAX),
-        due_ms: min_next_ns.map(|ns| ns / 1_000_000),
-        failure_cause,
-        settled_sparse: is_settled_empty,
+        due_ms: next.map(|ns| ns / 1_000_000),
+        failure_cause: cause,
+        settled_sparse: state == "empty",
         settled_sparse_detail: None,
-    })
+    };
+    Some((state, receipt))
 }
 
 pub(super) fn summarize_single_source_for_coverage(
@@ -876,7 +929,7 @@ pub(super) fn summarize_single_source_for_coverage(
     cfg: &Config,
     source: WatermarkSource,
     now: Clock,
-) -> Option<(RadarSourceWatermark, bool)> {
+) -> Option<(RadarSourceWatermark, ResearchSnapshotState)> {
     let snap_state = load_research_snapshot_state(data_root, research_root);
     let archive_cache = load_archive_cache_watermarks(data_root);
     let mut drilldowns = Vec::new();
@@ -909,8 +962,7 @@ pub(super) fn summarize_single_source_for_coverage(
         .ok()??,
         _ => return None,
     };
-    let has_snap = snap_state.covered_until_ns.contains_key(&source);
-    Some((wm, has_snap))
+    Some((wm, snap_state))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -954,7 +1006,7 @@ fn summarize_ib_source(
         archived,
         latest_ns,
         archived_ns,
-        archived_day,
+        _archived_day,
         min_due_ms,
         pend_start,
         pend_end,
@@ -1093,8 +1145,7 @@ fn summarize_ib_source(
                 classify_session_gap(&state, cause.as_deref(), false)
             );
             let gap_class_snake = camel_to_snake(&gap_class);
-            let research_pub =
-                archive_verified && snap_state.covers_day(WatermarkSource::Ib, session_date, cfg);
+            let research_pub = snap_state.covers_day(WatermarkSource::Ib, &symbol, session_date);
             drilldowns.push(PartitionReceiptDrilldown {
                 source: WatermarkSource::Ib,
                 session_date,
@@ -1127,13 +1178,8 @@ fn summarize_ib_source(
         (Some(f), Some(l)) if f <= l => (Some(f), Some(l)),
         _ => (None, None),
     };
-    let latest_resolved_ns = latest_ns.or_else(|| norm_last.and_then(|d| session_close_ns(d, cfg)));
-    let ledger_arch_ns = archived_ns.or_else(|| {
-        archived_day
-            .as_deref()
-            .and_then(|s| s.parse::<NaiveDate>().ok())
-            .and_then(|d| session_close_ns(d, cfg))
-    });
+    let latest_resolved_ns = latest_ns;
+    let ledger_arch_ns = archived_ns;
     let verified_arch_ns = [archive_hint_ns, ledger_arch_ns]
         .into_iter()
         .flatten()
@@ -1184,7 +1230,7 @@ fn summarize_ib_source(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn summarize_options_source(
+fn summarize_intraday_source(
     data_root: &Path,
     cfg: &Config,
     now: Clock,
@@ -1245,22 +1291,12 @@ fn summarize_options_source(
     )?;
 
     let mut archived_count: i64 = 0;
-    let mut restored_day: Option<String> = None;
     if read_store::has_table(&db, "cold_study").unwrap_or(false) {
         archived_count =
-            archived_count.max(db.query_row("SELECT count(*) FROM cold_study", [], |r| {
+            archived_count.max(db.query_row("SELECT count(*) FROM cold_study WHERE length(digest)=64 AND digest NOT GLOB '*[^a-f0-9]*'", [], |r| {
                 r.get::<_, i64>(0)
             })?);
     }
-    if read_store::has_table(&db, "restored").unwrap_or(false) {
-        let (cnt, max_d): (i64, Option<String>) =
-            db.query_row("SELECT count(*), max(day) FROM restored", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?;
-        archived_count = archived_count.max(cnt);
-        restored_day = max_d;
-    }
-
     let bar_latest_ns = if read_store::has_table(&db, "option_bars").unwrap_or(false) {
         db.query_row("SELECT max(available_ns) FROM option_bars", [], |r| {
             r.get::<_, Option<i64>>(0)
@@ -1329,22 +1365,17 @@ fn summarize_options_source(
             let Ok(session_date) = day_s.parse::<NaiveDate>() else {
                 continue;
             };
-            let research_cov = snap_state.covers_day(WatermarkSource::Options, session_date, cfg);
-            if let Some(rec) = load_option_day_receipt(&db, &root_sym, session_date, research_cov) {
-                let state = if rec.failure_cause.as_deref() == Some("blocked")
-                    || rec.failure_cause.as_deref() == Some("not_entitled")
-                {
-                    "blocked"
-                } else if rec.due_ms.is_some() {
-                    "retry"
-                } else if rec.settled_sparse {
-                    "empty"
-                } else {
-                    "done"
+            let research_cov =
+                snap_state.covers_day(WatermarkSource::Options, &root_sym, session_date);
+            if let Some((state, rec)) = option_receipt(&db, &root_sym, session_date, research_cov) {
+                let class_state = match state.as_str() {
+                    "done" => "complete",
+                    "empty" => "checked",
+                    other => other,
                 };
                 let gap_class = camel_to_snake(&format!(
                     "{:?}",
-                    classify_session_gap(state, rec.failure_cause.as_deref(), true)
+                    classify_session_gap(class_state, rec.failure_cause.as_deref(), true)
                 ));
                 drilldowns.push(PartitionReceiptDrilldown {
                     source: WatermarkSource::Options,
@@ -1376,19 +1407,8 @@ fn summarize_options_source(
         (Some(f), Some(l)) if f <= l => (Some(f), Some(l)),
         _ => (None, None),
     };
-    let latest_resolved_ns = [latest_ns, bar_latest_ns]
-        .into_iter()
-        .flatten()
-        .max()
-        .or_else(|| norm_last.and_then(|d| session_close_ns(d, cfg)));
-    let restored_arch_ns = restored_day
-        .as_deref()
-        .and_then(|s| s.parse::<NaiveDate>().ok())
-        .and_then(|d| session_close_ns(d, cfg));
-    let verified_arch_ns = [archive_hint_ns, restored_arch_ns]
-        .into_iter()
-        .flatten()
-        .max();
+    let latest_resolved_ns = [latest_ns, bar_latest_ns].into_iter().flatten().max();
+    let verified_arch_ns = archive_hint_ns;
     let next_retry_due_ms = min_next_ns.map(|ns| ns / 1_000_000);
     let pending_u64 = clamp_safe_u64(pending);
     let pending_backfill_window = match (
@@ -1499,7 +1519,7 @@ fn summarize_tape_source(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
 
-    let (arch_ns, arch_day): (Option<i64>, Option<String>) = db.query_row(
+    let (arch_ns, _arch_day): (Option<i64>, Option<String>) = db.query_row(
         "SELECT max(d.last_ns), max(s.day)
          FROM tape_series s JOIN tape_days d USING(day)
          WHERE s.archive IS NOT NULL",
@@ -1526,7 +1546,7 @@ fn summarize_tape_source(
         let mut stmt = db.prepare(
             "SELECT DISTINCT s.symbol
              FROM tape_series s JOIN tape_days d USING(day)
-             WHERE s.archive IS NULL OR d.interruptions > 0 OR d.conflicts > 0
+             WHERE s.archive IS NULL OR d.interruptions > 0 OR EXISTS(SELECT 1 FROM print_conflicts c WHERE c.day=s.day AND c.symbol=s.symbol)
              ORDER BY s.day DESC, s.symbol ASC
              LIMIT 128",
         )?;
@@ -1541,12 +1561,12 @@ fn summarize_tape_source(
         let start_s = start.map(|d| d.to_string());
         let end_s = end.map(|d| d.to_string());
         let mut stmt = db.prepare(
-            "SELECT s.day, s.symbol, s.archive, d.connections, d.interruptions, d.conflicts, d.sealed
+            "SELECT s.day, s.symbol, s.archive, d.connections, d.interruptions, EXISTS(SELECT 1 FROM print_conflicts c WHERE c.day=s.day AND c.symbol=s.symbol), d.sealed
              FROM tape_series s JOIN tape_days d USING(day)
              WHERE (?1 IS NULL OR s.symbol = ?1)
                AND (?2 IS NULL OR s.day >= ?2)
                AND (?3 IS NULL OR s.day <= ?3)
-               AND (?1 IS NOT NULL OR ?2 IS NOT NULL OR s.archive IS NULL OR d.interruptions > 0 OR d.conflicts > 0)
+               AND (?1 IS NOT NULL OR ?2 IS NOT NULL OR s.archive IS NULL OR d.interruptions > 0 OR EXISTS(SELECT 1 FROM print_conflicts c WHERE c.day=s.day AND c.symbol=s.symbol))
              ORDER BY s.day DESC, s.symbol ASC
              LIMIT ?4",
         )?;
@@ -1598,8 +1618,7 @@ fn summarize_tape_source(
                     "retryable_missing",
                 )
             };
-            let research_pub =
-                archive_verified && snap_state.covers_day(WatermarkSource::Tape, session_date, cfg);
+            let research_pub = snap_state.covers_day(WatermarkSource::Tape, &sym, session_date);
             drilldowns.push(PartitionReceiptDrilldown {
                 source: WatermarkSource::Tape,
                 session_date,
@@ -1629,13 +1648,8 @@ fn summarize_tape_source(
         (Some(f), Some(l)) if f <= l => (Some(f), Some(l)),
         _ => (None, None),
     };
-    let latest_resolved_ns = latest_ns.or_else(|| norm_last.and_then(|d| session_close_ns(d, cfg)));
-    let ledger_arch_ns = arch_ns.or_else(|| {
-        arch_day
-            .as_deref()
-            .and_then(|s| s.parse::<NaiveDate>().ok())
-            .and_then(|d| session_close_ns(d, cfg))
-    });
+    let latest_resolved_ns = latest_ns;
+    let ledger_arch_ns = arch_ns;
     let verified_arch_ns = [archive_hint_ns, ledger_arch_ns]
         .into_iter()
         .flatten()
@@ -1821,14 +1835,18 @@ pub(crate) async fn radar_watermarks(
     let q = parse(query)?;
     let ctx = extract_reader_context(ext_ctx, ext_sources)?;
     let now = Clock::at(Utc::now(), &ctx.config);
+    let last = now.trade_date_limit(
+        q.source.unwrap_or(WatermarkSource::Ib) == WatermarkSource::Ib
+            && q.symbol.as_deref().is_none_or(|s| future_spec(s).is_some()),
+    );
     let drilldown_limit = usize::from(q.limit.unwrap_or(DEFAULT_DRILLDOWN_LIMIT));
     if !(1..=usize::from(MAX_DRILLDOWN_LIMIT)).contains(&drilldown_limit)
         || q.symbol
             .as_deref()
             .is_some_and(|s| !valid_gap_symbol(s, q.source.unwrap_or(WatermarkSource::Ib)))
         || q.start
-            .is_some_and(|s| s < NaiveDate::from_ymd_opt(2007, 1, 1).unwrap() || s > now.day)
-        || q.end.is_some_and(|e| e > now.day)
+            .is_some_and(|s| s < NaiveDate::from_ymd_opt(2007, 1, 1).unwrap() || s > last)
+        || q.end.is_some_and(|e| e > last)
         || match (q.start, q.end) {
             (Some(s), Some(e)) => e < s || (e - s).num_days() >= 93,
             _ => false,
@@ -1900,6 +1918,12 @@ pub(crate) async fn radar_watermarks(
                 sources.push(wm);
             }
         }
+        partitions.retain(|p| {
+            p.session_date
+                <= now.trade_date_limit(
+                    p.source == WatermarkSource::Ib && future_spec(&p.symbol).is_some(),
+                )
+        });
         Ok(RadarWatermarksResponse {
             as_of: now.utc,
             sources,
@@ -1923,11 +1947,14 @@ struct ContractOverlayAcc {
     signed_volume: Decimal,
     trade_count: u64,
     visible_oi: Option<Decimal>,
+    oi_day: Option<NaiveDate>,
     oi_available_ts_ns: Option<i64>,
     iv: Option<Decimal>,
     gamma: Option<Decimal>,
     greek_spot: Option<Decimal>,
-    greek_ts_ns: Option<i64>,
+    greek_event_ns: Option<i64>,
+    last_bar_minute: Option<u16>,
+    last_print: Option<(u32, i64, i64, i64)>,
 }
 
 fn ratio_8dp(numer: Decimal, denom: Decimal) -> Option<RadarDecimalText> {
@@ -1939,6 +1966,89 @@ fn ratio_8dp(numer: Decimal, denom: Decimal) -> Option<RadarDecimalText> {
         .map(|d| RadarDecimalText::from_decimal(d.round_dp(8)))
 }
 
+fn count_overlay_row(remaining: &mut usize) -> Result<()> {
+    *remaining = remaining
+        .checked_sub(1)
+        .context("overlay input limit exceeded")?;
+    Ok(())
+}
+
+fn evidence_ns(
+    sample: &serde_json::Value,
+    event: i64,
+    midnight: i64,
+    quote_field: &str,
+) -> Result<i64> {
+    let available = sample["available_ns"]
+        .as_str()
+        .context("missing receipt")?
+        .parse::<i64>()?;
+    ensure!(available > 0, "invalid receipt");
+    let quote = if sample[quote_field].is_null() {
+        event
+    } else {
+        let ms = sample[quote_field]
+            .as_i64()
+            .context("invalid evidence time")?;
+        ensure!((0..86_400_000).contains(&ms), "invalid evidence time");
+        midnight + ms * 1_000_000
+    };
+    Ok(event.max(available).max(quote))
+}
+
+// Match option_history.analysis.assess, but only compare evidence already
+// visible at this cutoff. One print may have four distinct delivery times.
+struct OverlayPrint {
+    sample: serde_json::Value,
+    at: i64,
+    signed: bool,
+}
+
+fn visible_print(
+    row: &rusqlite::Row<'_>,
+    event: i64,
+    midnight: i64,
+    cutoff: i64,
+    excluded: &mut u64,
+) -> Result<Option<OverlayPrint>> {
+    if matches!(row.get::<_, i64>(4)?, 40..=44 | 117) || row.get::<_, bool>(5)? {
+        return Ok(None);
+    }
+    let mut variants = Vec::with_capacity(4);
+    for column in 6..=9 {
+        let Some(raw) = row.get::<_, Option<String>>(column)? else {
+            continue;
+        };
+        let sample: serde_json::Value = serde_json::from_str(&raw)?;
+        let at = evidence_ns(&sample, event, midnight, "quote_ms")?;
+        if at <= cutoff {
+            variants.push((column, sample, at));
+        }
+    }
+    let Some((column, best, at)) = variants.first() else {
+        *excluded += 1;
+        return Ok(None);
+    };
+    if variants.iter().any(|(_, v, _)| {
+        v["price"] != best["price"] || v["size"] != best["size"] || v["side"] == "correction"
+    }) {
+        return Ok(None);
+    }
+    let consistent = variants.iter().all(|(_, v, _)| v["side"] == best["side"])
+        && !variants.windows(2).any(|pair| {
+            let [(8, strict, _), (9, inclusive, _)] = pair else {
+                return false;
+            };
+            strict["bid"] != inclusive["bid"] || strict["ask"] != inclusive["ask"]
+        });
+    let signed = consistent && (*column <= 7 || variants.len() > 1);
+    Ok(Some(OverlayPrint {
+        sample: best.clone(),
+        at: *at,
+        signed,
+    }))
+}
+
 fn load_underlying_overlay_bar(
     db: &Connection,
     symbol: &str,
@@ -1946,6 +2056,14 @@ fn load_underlying_overlay_bar(
     bar_minute: u16,
     bar_close_ns: i64,
 ) -> Result<Option<UnderlyingOverlayBar>> {
+    let end_minute = bar_minute + 1;
+    if eastern_minute_utc(day, end_minute)?
+        .timestamp_nanos_opt()
+        .context("bar close")?
+        > bar_close_ns
+    {
+        return Ok(None);
+    }
     let row = db
         .query_row(
             "SELECT source, asset, state, cause, expected, actual, updated_ns,
@@ -1972,8 +2090,6 @@ fn load_underlying_overlay_bar(
     if source != "ibkr" {
         return Ok(None);
     }
-    let _ = bar_close_ns;
-    let end_minute = bar_minute.saturating_add(1);
     let gap_class = camel_to_snake(&format!(
         "{:?}",
         classify_session_gap(&state, cause.as_deref(), false)
@@ -2087,6 +2203,8 @@ pub(crate) async fn radar_option_overlay(
 
         let opt_db = options::open(&data_root, theta_policy.access_license_str())?;
 
+        ensure!(!options::detail_cold(&opt_db, &q.session_date.to_string(), &q.symbol)?,
+            "option detail needs hydration");
         let underlying_bar = load_underlying_overlay_bar(
             &ib_db,
             &q.symbol,
@@ -2101,50 +2219,32 @@ pub(crate) async fn radar_option_overlay(
             BTreeMap::new();
         let mut excluded_future_quotes: u64 = 0;
         let mut excluded_future_oi: u64 = 0;
+        let mut remaining = MAX_OVERLAY_INPUT_ROWS;
+        let multiplier = cfg.theta.as_ref().and_then(|t| t.multipliers.get(&q.symbol)).copied()
+            .or_else(|| (!q.symbol.bytes().any(|b| b.is_ascii_digit())).then_some(100));
 
         // 1. Point-in-time option prints & quote pairings: strictly quote_ts_ns <= bar_close_ns!
-        if read_store::has_table(&opt_db, "pairs").unwrap_or(false) {
+        if read_store::has_table(&opt_db, "pairs")? {
             let mut stmt = opt_db.prepare(
-                "SELECT ms, expiry, strike, right, coalesce(ordered, strict, live, inclusive)
+                "SELECT ms, expiry, strike, right, condition, disputed, live, ordered, strict, inclusive, seq, exchange
                  FROM pairs
-                 WHERE day = ?1 AND root = ?2 AND (?3 IS NULL OR expiry = ?3)
-                 ORDER BY ms ASC, id ASC
-                 LIMIT 25000",
+                 WHERE day = ?1 AND root = ?2 AND (?3 IS NULL OR expiry = ?3)",
             )?;
             let mut rows = stmt.query(params![day_str, q.symbol, expiry_filter])?;
             while let Some(r) = rows.next()? {
+                count_overlay_row(&mut remaining)?;
+                ensure!(contracts_map.len() <= MAX_OVERLAY_UNIQUE_CONTRACTS, "overlay contract limit exceeded");
                 let ms: u32 = r.get(0)?;
                 let exp_s: String = r.get(1)?;
                 let strike_mills: i64 = r.get(2)?;
                 let right: String = r.get(3)?;
-                let sample_raw: Option<String> = r.get(4)?;
-
-                let print_event_ns = session_midnight_ns + i64::from(ms) * 1_000_000;
-                let parsed_sample = sample_raw
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
-                let sample_avail_ns = parsed_sample
-                    .as_ref()
-                    .and_then(|v| v.get("available_ns"))
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .unwrap_or(print_event_ns);
-                let quote_ms_ns = parsed_sample
-                    .as_ref()
-                    .and_then(|v| v.get("quote_ms"))
-                    .and_then(serde_json::Value::as_u64)
-                    .map(|qms| session_midnight_ns + (qms as i64) * 1_000_000)
-                    .unwrap_or(print_event_ns);
-                let quote_ts_ns = print_event_ns.max(sample_avail_ns).max(quote_ms_ns);
-
-                if quote_ts_ns > effective_close_ns {
-                    excluded_future_quotes = excluded_future_quotes.saturating_add(1);
-                    continue;
-                }
+                let event = session_midnight_ns + i64::from(ms) * 1_000_000;
+                let Some(OverlayPrint { sample, at: quote_ts_ns, signed }) =
+                    visible_print(r, event, session_midnight_ns, effective_close_ns, &mut excluded_future_quotes)? else {continue};
                 let Ok(expiry) = exp_s.parse::<NaiveDate>() else {
                     continue;
                 };
-                if !matches!(right.as_str(), "C" | "P") || strike_mills <= 0 {
+                if expiry < q.session_date || !matches!(right.as_str(), "C" | "P") || strike_mills <= 0 {
                     continue;
                 }
                 let entry = contracts_map
@@ -2156,50 +2256,34 @@ pub(crate) async fn radar_option_overlay(
                         .quote_ts_ns
                         .map_or(quote_ts_ns, |prev| prev.max(quote_ts_ns)),
                 );
-                if let Some(sample) = parsed_sample {
-                    let price_dec = sample
-                        .get("price")
-                        .and_then(serde_json::Value::as_str)
-                        .and_then(|s| Decimal::from_str(s).ok());
-                    let size_dec = sample
-                        .get("size")
-                        .and_then(serde_json::Value::as_str)
-                        .and_then(|s| Decimal::from_str(s).ok())
-                        .unwrap_or(Decimal::ZERO);
-                    if let Some(p) = price_dec {
-                        entry.last_trade_price = Some(p);
-                        entry.premium += p * size_dec * Decimal::from(100);
-                    }
-                    entry.volume += size_dec;
-                    match sample
-                        .get("side")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("unknown")
-                    {
-                        "buy" | "ask" | "above_ask" => entry.signed_volume += size_dec,
-                        "sell" | "bid" | "below_bid" => entry.signed_volume -= size_dec,
+                let decimal = |key:&str| sample[key].as_str().and_then(|s| Decimal::from_str_exact(s).ok());
+                let price = decimal("price").context("invalid print price")?;
+                let size = decimal("size").context("invalid print size")?;
+                ensure!(price >= Decimal::ZERO && size > Decimal::ZERO, "invalid print");
+                let order = (ms, r.get(10)?, r.get(11)?, r.get(4)?);
+                if entry.last_print.is_none_or(|prev| order > prev) {
+                    entry.last_print = Some(order);
+                    entry.last_trade_price = Some(price);
+                    entry.bid = decimal("bid");
+                    entry.ask = decimal("ask");
+                }
+                if let Some(mult) = multiplier {
+                    let premium = price.checked_mul(size).and_then(|v| v.checked_mul(Decimal::from(mult))).context("premium overflow")?;
+                    entry.premium = entry.premium.checked_add(premium).context("premium overflow")?;
+                }
+                entry.volume += size;
+                if signed {
+                    match sample["side"].as_str() {
+                        Some("buy") => entry.signed_volume += size,
+                        Some("sell") => entry.signed_volume -= size,
                         _ => {}
-                    }
-                    if let Some(b) = sample
-                        .get("bid")
-                        .and_then(serde_json::Value::as_str)
-                        .and_then(|s| Decimal::from_str(s).ok())
-                    {
-                        entry.bid = Some(b);
-                    }
-                    if let Some(a) = sample
-                        .get("ask")
-                        .and_then(serde_json::Value::as_str)
-                        .and_then(|s| Decimal::from_str(s).ok())
-                    {
-                        entry.ask = Some(a);
                     }
                 }
             }
         }
 
         // 2. Supplement volume/price from closed option_bars strictly closing <= bar_close_ns
-        if read_store::has_table(&opt_db, "option_bars").unwrap_or(false) {
+        if read_store::has_table(&opt_db, "option_bars")? {
             let mut pairs_seeded: BTreeSet<(NaiveDate, i64, String)> = contracts_map
                 .iter()
                 .filter(|(_, acc)| acc.trade_count > 0)
@@ -2208,12 +2292,12 @@ pub(crate) async fn radar_option_overlay(
             let mut stmt = opt_db.prepare(
                 "SELECT expiry, strike, right, minute, close, volume, trades, available_ns
                  FROM option_bars
-                 WHERE day = ?1 AND root = ?2 AND (?3 IS NULL OR expiry = ?3)
-                 ORDER BY minute ASC
-                 LIMIT 25000",
+                 WHERE day = ?1 AND root = ?2 AND (?3 IS NULL OR expiry = ?3)",
             )?;
             let mut rows = stmt.query(params![day_str, q.symbol, expiry_filter])?;
             while let Some(r) = rows.next()? {
+                count_overlay_row(&mut remaining)?;
+                ensure!(contracts_map.len() <= MAX_OVERLAY_UNIQUE_CONTRACTS, "overlay contract limit exceeded");
                 let exp_s: String = r.get(0)?;
                 let strike_mills: i64 = r.get(1)?;
                 let right: String = r.get(2)?;
@@ -2233,7 +2317,7 @@ pub(crate) async fn radar_option_overlay(
                 let Ok(expiry) = exp_s.parse::<NaiveDate>() else {
                     continue;
                 };
-                if !matches!(right.as_str(), "C" | "P") || strike_mills <= 0 {
+                if expiry < q.session_date || !matches!(right.as_str(), "C" | "P") || strike_mills <= 0 {
                     continue;
                 }
                 let key = (expiry, strike_mills, right);
@@ -2246,7 +2330,8 @@ pub(crate) async fn radar_option_overlay(
                     entry.trade_count = entry
                         .trade_count
                         .saturating_add(u64::try_from(trades_i).unwrap_or(0));
-                    if let Some(c) = close_s.as_deref().and_then(|s| Decimal::from_str(s).ok()) {
+                    if entry.last_bar_minute.is_none_or(|prev| opt_min > prev) && let Some(c) = close_s.as_deref().and_then(|s| Decimal::from_str(s).ok()) {
+                        entry.last_bar_minute = Some(opt_min);
                         entry.last_trade_price = Some(c);
                     }
                     entry.quote_ts_ns = Some(
@@ -2260,32 +2345,25 @@ pub(crate) async fn radar_option_overlay(
         }
 
         // 3. Point-in-time Greeks / IV: strictly greek_ts_ns <= bar_close_ns!
-        if read_store::has_table(&opt_db, "greeks").unwrap_or(false) {
+        if read_store::has_table(&opt_db, "greeks")? {
             let mut stmt = opt_db.prepare(
                 "SELECT ms, expiry, strike, right, body
                  FROM greeks
-                 WHERE day = ?1 AND root = ?2 AND (?3 IS NULL OR expiry = ?3)
-                 ORDER BY ms ASC
-                 LIMIT 25000",
+                 WHERE day = ?1 AND root = ?2 AND (?3 IS NULL OR expiry = ?3)",
             )?;
             let mut rows = stmt.query(params![day_str, q.symbol, expiry_filter])?;
             while let Some(r) = rows.next()? {
+                count_overlay_row(&mut remaining)?;
+                ensure!(contracts_map.len() <= MAX_OVERLAY_UNIQUE_CONTRACTS, "overlay contract limit exceeded");
                 let ms: u32 = r.get(0)?;
                 let exp_s: String = r.get(1)?;
                 let strike_mills: i64 = r.get(2)?;
                 let right: String = r.get(3)?;
                 let body_raw: String = r.get(4)?;
 
-                let Ok(val) = serde_json::from_str::<serde_json::Value>(&body_raw) else {
-                    continue;
-                };
+                let val: serde_json::Value = serde_json::from_str(&body_raw)?;
                 let greek_event_ns = session_midnight_ns + i64::from(ms) * 1_000_000;
-                let avail_ns = val
-                    .get("available_ns")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .unwrap_or(greek_event_ns);
-                let greek_ts_ns = greek_event_ns.max(avail_ns);
+                let greek_ts_ns = evidence_ns(&val, greek_event_ns, session_midnight_ns, "spot_ms")?;
                 if greek_ts_ns > effective_close_ns {
                     excluded_future_quotes = excluded_future_quotes.saturating_add(1);
                     continue;
@@ -2293,14 +2371,14 @@ pub(crate) async fn radar_option_overlay(
                 let Ok(expiry) = exp_s.parse::<NaiveDate>() else {
                     continue;
                 };
-                if !matches!(right.as_str(), "C" | "P") || strike_mills <= 0 {
+                if expiry < q.session_date || !matches!(right.as_str(), "C" | "P") || strike_mills <= 0 {
                     continue;
                 }
                 let entry = contracts_map
                     .entry((expiry, strike_mills, right))
                     .or_default();
-                if entry.greek_ts_ns.is_none_or(|prev| greek_ts_ns >= prev) {
-                    entry.greek_ts_ns = Some(greek_ts_ns);
+                if entry.greek_event_ns.is_none_or(|prev| greek_event_ns > prev) {
+                    entry.greek_event_ns = Some(greek_event_ns);
                     entry.quote_ts_ns = Some(
                         entry
                             .quote_ts_ns
@@ -2323,17 +2401,17 @@ pub(crate) async fn radar_option_overlay(
         }
 
         // 4. Point-in-time Open Interest: strictly oi_available_ts_ns <= bar_close_ns (blocks T+1 OI lookahead!)
-        if read_store::has_table(&opt_db, "contracts").unwrap_or(false) {
+        if read_store::has_table(&opt_db, "contracts")? {
             let mut stmt = opt_db.prepare(
                 "SELECT day, expiry, strike, right, oi, oi_ns
                  FROM contracts
-                 WHERE root = ?1 AND day <= ?2 AND (?3 IS NULL OR expiry = ?3) AND expiry >= ?2
-                 ORDER BY day ASC
-                 LIMIT 25000",
+                 WHERE root = ?1 AND day <= ?2 AND (?3 IS NULL OR expiry = ?3) AND expiry >= ?2",
             )?;
             let mut rows = stmt.query(params![q.symbol, day_str, expiry_filter])?;
             while let Some(r) = rows.next()? {
-                let _row_day: String = r.get(0)?;
+                count_overlay_row(&mut remaining)?;
+                ensure!(contracts_map.len() <= MAX_OVERLAY_UNIQUE_CONTRACTS, "overlay contract limit exceeded");
+                let row_day: NaiveDate = r.get::<_,String>(0)?.parse()?;
                 let exp_s: String = r.get(1)?;
                 let strike_mills: i64 = r.get(2)?;
                 let right: String = r.get(3)?;
@@ -2356,23 +2434,25 @@ pub(crate) async fn radar_option_overlay(
                 let Ok(expiry) = exp_s.parse::<NaiveDate>() else {
                     continue;
                 };
-                if !matches!(right.as_str(), "C" | "P") || strike_mills <= 0 || oi_num < 0 {
+                if expiry < q.session_date || !matches!(right.as_str(), "C" | "P") || strike_mills <= 0 || oi_num < 0 {
                     continue;
                 }
                 let entry = contracts_map
                     .entry((expiry, strike_mills, right))
                     .or_default();
-                if entry.oi_available_ts_ns.is_none_or(|prev| avail_ns >= prev) {
+                if entry.oi_day.is_none_or(|prev| row_day > prev) {
+                    entry.oi_day = Some(row_day);
                     entry.visible_oi = Some(Decimal::from(oi_num));
                     entry.oi_available_ts_ns = Some(avail_ns);
                 }
             }
         }
 
+        ensure!(contracts_map.len() <= MAX_OVERLAY_UNIQUE_CONTRACTS, "overlay contract limit exceeded");
         let reference_spot_dec = underlying_bar
             .as_ref()
             .and_then(|b| Decimal::from_str(b.close.as_str()).ok())
-            .or_else(|| contracts_map.values().rev().find_map(|acc| acc.greek_spot));
+            .or_else(|| contracts_map.values().filter_map(|acc| Some((acc.greek_event_ns?, acc.greek_spot?))).max_by_key(|x| x.0).map(|x| x.1));
 
         let mut call_vol = Decimal::ZERO;
         let mut put_vol = Decimal::ZERO;
@@ -2554,6 +2634,150 @@ mod tests {
     use super::*;
     use crate::radar::tests::cfg;
     use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn overnight_limits_follow_cmes_open_and_skip_closed_days() {
+        for (time, expected) in [
+            ("2025-11-30T22:59:59Z", "2025-11-30"),
+            ("2025-11-30T23:01:03Z", "2025-12-01"),
+            ("2025-11-28T23:01:03Z", "2025-11-28"),
+            ("2025-12-24T23:01:03Z", "2025-12-24"),
+        ] {
+            let now = Clock::at(time.parse().unwrap(), &cfg());
+            assert_eq!(now.trade_date_limit(true).to_string(), expected);
+            assert_eq!(now.trade_date_limit(false), now.day);
+        }
+    }
+
+    #[test]
+    fn verified_archive_requires_mapped_receipt_and_not_touches() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        read_store::private_directory(root, Path::new("history-v1"), true).unwrap();
+        let path = root.join("history-v1/cache.sqlite3");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE cache(key,series,receipt,touched);
+             CREATE TABLE history_series(identity,source,product,channel);
+             INSERT INTO history_series VALUES ('1','thetadata','options','option.trade_quote'),
+                  ('2','thetadata','options','option.1m'), ('3','ibkr','underlying','bars.1m');
+             INSERT INTO cache VALUES ('a','1',CAST('{\"available\":10}' AS BLOB),100),
+                 ('b','2',CAST('{\"available\":11}' AS BLOB),101), ('c','3',X'00',102);",
+        )
+        .unwrap();
+        drop(db);
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        let times = load_archive_cache_watermarks(root);
+        assert_eq!(times.get(&WatermarkSource::Tape), Some(&10));
+        assert_eq!(times.get(&WatermarkSource::Options), Some(&11));
+        assert!(!times.contains_key(&WatermarkSource::Ib));
+    }
+
+    #[test]
+    fn snapshot_evidence_is_scoped_to_current_dev_symbol_and_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = root.join("publish_watermarks.sqlite3");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE publish_watermarks(kind,object_id,manifest_digest,visibility_partition,updated_at_ns,max_first_available_ts_ns);
+             CREATE TABLE published_sessions(kind,object_id,manifest_digest,symbol,day);
+             INSERT INTO publish_watermarks VALUES ('dataset_bars','bars','new','dev',10,11),
+                   ('dataset_options','options','old','holdout',12,13);
+             INSERT INTO published_sessions VALUES ('dataset_bars','bars','new','TEST','2025-11-26'),
+                  ('dataset_bars','bars','old','TEST','2025-11-28'),
+                  ('dataset_options','options','old','TEST','2025-11-26');"
+        ).unwrap();
+        drop(db);
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        let state = load_research_snapshot_state(root, root);
+        let day = "2025-11-26".parse().unwrap();
+        assert!(state.covers_day(WatermarkSource::Ib, "TEST", day));
+        assert!(!state.covers_day(WatermarkSource::Ib, "ALT", day));
+        assert!(!state.covers_day(WatermarkSource::Ib, "TEST", "2025-11-28".parse().unwrap()));
+        assert!(!state.covers_day(WatermarkSource::Options, "TEST", day));
+    }
+
+    #[test]
+    fn option_tasks_keep_state_without_guessing_from_due_times() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("../../../../sql/option-research.sql"))
+            .unwrap();
+        let day: NaiveDate = "2025-11-28".parse().unwrap();
+        for (idx, state, reason) in [
+            (1, "empty", None),
+            (2, "done", None),
+            (3, "waiting", None),
+            (4, "paused", Some("other")),
+            (5, "retry", Some("terminal")),
+            (6, "blocked", Some("parameters")),
+        ] {
+            db.execute("INSERT INTO work(day,root,kind,lo,hi,state,reason,next_ns) VALUES ('2025-11-28','TEST','ohlc',?1,?1+1,?2,?3,?4)",
+                params![idx,state,reason,if idx>3 {1200000000} else {0}]).unwrap();
+            let (observed, rec) = option_receipt(&db, "TEST", day, false).unwrap();
+            assert_eq!(observed, state);
+            assert_eq!(rec.failure_cause.as_deref(), reason);
+            assert_eq!(rec.settled_sparse, state == "empty");
+        }
+    }
+
+    #[test]
+    fn daily_watermarks_require_same_grant_and_include_pending_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        read_store::private_directory(root, Path::new("market-radar"), true).unwrap();
+        let path = root.join("market-radar/option-days-v1.sqlite");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE owner(id,license); INSERT INTO owner VALUES(1,'synthetic');
+            CREATE TABLE snapshots(day,root,state,chain_receipt,oi_receipt,chain_ns,oi_ns,next_ns);
+            CREATE TABLE directory_retry(day,next_ns);
+            INSERT INTO snapshots VALUES('2025-11-28','SPY','pending','old',NULL,1764340200000000000,NULL,1764543700000000000);").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        let now = Clock::at("2025-11-30T23:01:03Z".parse().unwrap(), &cfg());
+        let read = || {
+            let mut parts = Vec::new();
+            let result = summarize_options_source(
+                root,
+                &cfg(),
+                now,
+                None,
+                &Default::default(),
+                None,
+                None,
+                None,
+                10,
+                &mut parts,
+            )
+            .unwrap();
+            (result, parts)
+        };
+        let (wm, parts) = read();
+        let wm = wm.unwrap();
+        assert_eq!((wm.pending, wm.archived, wm.completed), (1, 1, 0));
+        assert_eq!(wm.next_retry_due_ms, Some(1764543700000));
+        assert_eq!(wm.latest_data_at.unwrap().timestamp(), 1764340200);
+        assert_eq!(wm.sample_gap_symbols, vec!["SPY"]);
+        assert_eq!(parts[0].state, "pending");
+        assert!(!parts[0].archive_replicas_verified);
+        db.execute_batch(
+            "UPDATE snapshots SET state='not_reported';
+            INSERT INTO directory_retry VALUES('2025-11-28',1764543770000000000);",
+        )
+        .unwrap();
+        let wm = read().0.unwrap();
+        assert_eq!((wm.pending, wm.completed), (0, 1));
+        assert_eq!(wm.next_retry_due_ms, Some(1764543770000));
+        db.execute("UPDATE owner SET license='different'", [])
+            .unwrap();
+        assert!(read().0.is_none());
+    }
+
+    #[test]
+    fn overlay_limit_does_not_accept_an_incomplete_result() {
+        let mut remaining = 1;
+        count_overlay_row(&mut remaining).unwrap();
+        assert!(count_overlay_row(&mut remaining).is_err());
+    }
 
     #[tokio::test]
     async fn dated_cme_gap_reaches_samples_and_filtered_partition_receipts() {
