@@ -92,7 +92,8 @@ pub(super) fn summary(s: &AccountSummary) -> bool {
         && s.period_start_ms.is_none_or(valid_time)
         && s.issues.iter().all(|v| code(v))
         && s.failure.as_deref().is_none_or(code)
-        && s.history.len() <= 400
+        && s.history.len() <= 1500
+        && super::subaccounts::returns::valid_returns(&s.history)
         && s.history.windows(2).all(|w| w[0].at_ms < w[1].at_ms)
         && s.history.iter().all(|v| {
             chrono::DateTime::from_timestamp_millis(v.at_ms)

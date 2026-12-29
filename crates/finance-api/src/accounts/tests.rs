@@ -96,6 +96,8 @@ async fn snapshots_cash_and_stable_pagination() {
     assert_eq!(summary["state"], "ready");
     assert_eq!(summary["equity"], "23.00000000000000000000000000001234");
     assert_eq!(summary["realized"], "101.8");
+    assert_eq!(summary["history"][0]["twr_return_pct"], "0");
+    assert!(summary["history"][0].get("net_cash_flow").is_none());
     assert_eq!(summary["exposures"][0]["name"], "option");
     assert_eq!(summary["exposures"][0]["value"], "400");
     assert_eq!(summary["positions"][0]["unrealized"], "100");
@@ -236,4 +238,54 @@ fn managed_configuration_switches_never_reuse_prior_permissions() {
     assert!(configuration_matches(&db, "").is_err());
     assert!(configuration_matches(&db, &"b".repeat(64)).is_err());
     assert!(configuration_matches(&db, "incomplete").is_err());
+}
+
+#[tokio::test]
+async fn production_worker_preserves_fifteen_hundred_equity_observations() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let run = Command::new("python3")
+        .current_dir(&repo)
+        .env(
+            "PYTHONPATH",
+            std::env::join_paths([repo.join("tests"), repo.join("python")]).unwrap(),
+        )
+        .args([
+            "-B",
+            "-c",
+            r#"
+from pathlib import Path
+import sys
+from test_accounts_ledger import AT, DAY, PLAN, checkpoint, store
+root = Path(sys.argv[1])
+start = AT - 1499 * DAY
+with store.writer(root) as db:
+    store.configure(db,[PLAN],30)
+    store.commit(db,PLAN,checkpoint(-1499*DAY, "1000"), root, AT)
+    db.executemany("INSERT INTO valuations VALUES(?,?,?,?,?)",
+        [(PLAN.name,start//DAY+i,start+i*DAY,str(1000+i),None) for i in range(1,1499)])
+    db.commit()
+    store.commit(db,PLAN,checkpoint(0, "2499"),root,AT)
+"#,
+        ])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let provider = app(&root, true);
+    let url = "/api/v1/accounts";
+    let data = read(&provider, url, StatusCode::OK).await;
+    let rows = data["accounts"][0]["history"].as_array().unwrap();
+    assert_eq!(rows.len(), 1500);
+    assert_eq!(rows[0]["twr_return_pct"], "0");
+    assert_eq!(rows[1499]["net_cash_flow"], "0");
+    assert_eq!(rows[1499]["twr_return_pct"], "149.9");
+    let db = Connection::open(root.join(FILE)).unwrap();
+    db.execute("UPDATE account_view SET payload=json_set(payload,'$.history[1499].twr_return_pct','149.900000000000000000000000000011')", []).unwrap();
+    read(&provider, url, StatusCode::SERVICE_UNAVAILABLE).await;
 }

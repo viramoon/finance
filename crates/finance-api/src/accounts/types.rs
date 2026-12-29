@@ -73,6 +73,12 @@ pub(crate) struct AccountDay {
     pub(super) at_ms: i64,
     pub(super) equity: Option<MoneyText>,
     pub(super) external: Option<MoneyText>,
+    /// External flows in this interval, positive for deposits. Absent if unverified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) net_cash_flow: Option<MoneyText>,
+    /// Geometrically linked return from the first valuation, in percent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) twr_return_pct: Option<MoneyText>,
     pub(super) pnl: Option<MoneyText>,
     pub(super) return_pct: Option<MoneyText>,
     pub(super) realized: Option<MoneyText>,

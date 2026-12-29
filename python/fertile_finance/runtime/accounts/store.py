@@ -28,6 +28,8 @@ from .inputs import annotations, encode, from_fill, from_movement, supplement, u
 from . import paper, report
 from .. import diagnostics
 
+HISTORY_LIMIT = 1500
+
 SCHEMA = """
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=FULL;
@@ -530,12 +532,12 @@ def _observations(db, plan, balance, fills, warnings):
     points = [
         (t, maybe(v), maybe(u))
         for t, v, u in db.execute(
-            "SELECT DISTINCT stamp,equity,unrealized FROM valuations WHERE id=? ORDER BY stamp DESC LIMIT 401",
-            (name,),
+            "SELECT DISTINCT stamp,equity,unrealized FROM valuations WHERE id=? ORDER BY stamp DESC LIMIT ?",
+            (name, HISTORY_LIMIT + 1),
         )
     ]
-    if len(points) > 400:
-        points = points[:400]
+    if len(points) > HISTORY_LIMIT:
+        points = points[:HISTORY_LIMIT]
         warnings.add("history_window")
     points.reverse()
     db.executemany(
@@ -789,7 +791,7 @@ def commit(db, plan, batch, root, now) -> dict:
         ).fetchone()
         summary["view_id"] = view[0] if view and view[0] else secrets.token_hex(16)
         body = _bounded_view(summary)
-        ensure(len(body) <= 1_500_000, "response_limit")
+        ensure(len(body) <= 3_000_000, "response_limit")
         changed = []
         if diagnostics.mode() != "normal":
             previous = {

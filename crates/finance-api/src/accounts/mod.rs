@@ -21,7 +21,7 @@ use utoipa::IntoParams;
 
 const DIR: &str = "private-accounts";
 const FILE: &str = "private-accounts/ledger.sqlite3";
-const MAX_BODY: i64 = 1_500_000;
+const MAX_BODY: i64 = 3_000_000;
 // The worker targets 480 kB per view and caps every view at MAX_BODY.
 const MAX_TOTAL: usize = 24 * MAX_BODY as usize;
 const MAX_AT: i64 = 4_102_444_800_000;

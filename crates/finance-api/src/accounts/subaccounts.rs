@@ -5,6 +5,9 @@
 //! All monetary amounts, share quantities, ratios, fees, PnL, and risk bounds
 //! use exact `MoneyText` or integer types — zero `f32`/`f64` across SQLite & JSON.
 
+mod attribution;
+use attribution::AttributionQuery;
+pub(super) mod returns;
 use super::{Enabled, guard, types::MoneyText, validate};
 use crate::{ApiError, AppState, ErrorBody, error, read_store};
 use axum::{
@@ -356,7 +359,7 @@ CREATE TABLE IF NOT EXISTS attribution_snapshots (
 
 // --- Exact 32-decimal-place BigInt Fixed-Point Arithmetic (Zero Float) ---
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct ScaledDec(BigInt);
 
 fn scale_factor() -> &'static BigInt {
@@ -959,6 +962,15 @@ pub struct AttributionBreakdownView {
 
 #[derive(Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
+pub struct DailyAttribution {
+    pub date: chrono::NaiveDate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_account_id: Option<String>,
+    pub attribution: AttributionBreakdownView,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct EntityAccountDetail {
     pub entity: EntityAccountView,
     pub open_orders: Vec<CoordinatedOrderView>,
@@ -966,6 +978,10 @@ pub struct EntityAccountDetail {
     pub recent_fills: Vec<ApportionedFillView>,
     pub risk_block_history: Vec<RiskBlockHistoryEntry>,
     pub attribution: AttributionBreakdownView,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub daily_attribution_series: Vec<DailyAttribution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_attribution_next_cursor: Option<String>,
 }
 
 // --- Control Request / Response DTOs ---
@@ -2318,192 +2334,12 @@ fn load_open_reservations(
     Ok(out)
 }
 
-fn load_attribution_breakdown(
-    db: &Connection,
-    entity: &EntityAccountView,
-) -> Result<AttributionBreakdownView, ApiError> {
-    let active_bucket = if entity.environment == "simulate" {
-        "simulation"
-    } else {
-        entity.environment.as_str()
-    };
-    let is_reconciled = entity.reconciliation.clean && !entity.reconciliation.external_quarantined;
-    let missing_pos_quote = entity.equity.is_none();
-
-    let has_table =
-        read_store::has_table(db, "attribution_snapshots").map_err(|_| unavailable())?;
-
-    let build_bucket = |bucket: &str| -> Result<AttributionBucketView, ApiError> {
-        let mut events = 0_u64;
-        let mut filled_events = 0_u64;
-        let mut shares_abs = 0_u64;
-        let mut fee_missing = false;
-        let mut quote_missing = false;
-        let mut pnl_missing = false;
-        let mut fees_sum = ScaledDec::zero();
-        let mut pnl_sum = ScaledDec::zero();
-
-        if has_table {
-            let mut stmt = db
-                .prepare(
-                    "SELECT filled_shares, fee, fee_known, quote_known, realized_pnl
-                       FROM attribution_snapshots
-                      WHERE account_id = ?1 AND venue_bucket = ?2
-                      ORDER BY record_id ASC",
-                )
-                .map_err(|_| unavailable())?;
-            let mut rows = stmt
-                .query(params![entity.account_id, bucket])
-                .map_err(|_| unavailable())?;
-            while let Some(r) = rows.next().map_err(|_| unavailable())? {
-                events += 1;
-                let sh: i64 = r.get(0).map_err(|_| unavailable())?;
-                let fee_s: Option<String> = r.get(1).map_err(|_| unavailable())?;
-                let f_ok = r.get::<_, i64>(2).map_err(|_| unavailable())? != 0;
-                let q_ok = r.get::<_, i64>(3).map_err(|_| unavailable())? != 0;
-                let pnl_s: Option<String> = r.get(4).map_err(|_| unavailable())?;
-                if sh != 0 {
-                    filled_events += 1;
-                    shares_abs = shares_abs.saturating_add(sh.unsigned_abs());
-                }
-                if !f_ok || (fee_s.is_none() && sh != 0) {
-                    fee_missing = true;
-                } else if let Some(fs) = fee_s {
-                    fees_sum = fees_sum.add(&ScaledDec::parse(&fs).map_err(|_| unavailable())?);
-                }
-                if !q_ok {
-                    quote_missing = true;
-                }
-                if bucket != "signal_hypothetical" {
-                    if let Some(ps) = pnl_s {
-                        pnl_sum = pnl_sum.add(&ScaledDec::parse(&ps).map_err(|_| unavailable())?);
-                    } else if sh != 0 {
-                        pnl_missing = true;
-                    }
-                }
-            }
-        }
-
-        if bucket == "signal_hypothetical" {
-            let mut reasons = Vec::new();
-            if quote_missing {
-                reasons.push("missing_quote".to_owned());
-            }
-            return Ok(AttributionBucketView {
-                venue_bucket: bucket.to_owned(),
-                counts_toward_realized_pnl: false,
-                completeness_status: if reasons.is_empty() {
-                    "hypothetical_unfilled".to_owned()
-                } else {
-                    "unknown".to_owned()
-                },
-                unknown_reasons: reasons,
-                event_count: events,
-                filled_event_count: 0,
-                total_filled_shares_abs: 0,
-                known_fees: None,
-                net_realized_pnl: None,
-                unrealized_pnl: None,
-            });
-        }
-
-        if bucket == active_bucket && missing_pos_quote {
-            quote_missing = true;
-        }
-        let mut reasons = Vec::new();
-        if fee_missing {
-            reasons.push("missing_fee".to_owned());
-        }
-        if quote_missing {
-            reasons.push("missing_quote".to_owned());
-        }
-        if pnl_missing {
-            reasons.push("missing_realized_pnl".to_owned());
-        }
-        if bucket == active_bucket && !is_reconciled {
-            reasons.push("unreconciled_state".to_owned());
-        }
-
-        let status = if !reasons.is_empty() {
-            "unknown".to_owned()
-        } else if events > 0 || bucket == active_bucket {
-            "complete".to_owned()
-        } else {
-            "empty".to_owned()
-        };
-
-        let known_fees = if fee_missing {
-            None
-        } else if events == 0 && bucket == active_bucket {
-            Some(
-                ScaledDec::from_money(&entity.fees_paid)
-                    .map_err(|_| unavailable())?
-                    .to_money_text()?,
-            )
-        } else {
-            Some(fees_sum.to_money_text()?)
-        };
-
-        let net_realized = if !reasons.is_empty() {
-            None
-        } else if events == 0 && bucket == active_bucket {
-            Some(
-                ScaledDec::from_money(&entity.realized_pnl)
-                    .map_err(|_| unavailable())?
-                    .to_money_text()?,
-            )
-        } else {
-            Some(pnl_sum.to_money_text()?)
-        };
-
-        let unrealized = if bucket == active_bucket {
-            if quote_missing || !is_reconciled {
-                None
-            } else {
-                entity
-                    .unrealized_pnl
-                    .as_ref()
-                    .map(|u| {
-                        ScaledDec::from_money(u)
-                            .map_err(|_| unavailable())?
-                            .to_money_text()
-                    })
-                    .transpose()?
-            }
-        } else if quote_missing {
-            None
-        } else {
-            Some(ScaledDec::zero().to_money_text()?)
-        };
-
-        Ok(AttributionBucketView {
-            venue_bucket: bucket.to_owned(),
-            counts_toward_realized_pnl: true,
-            completeness_status: status,
-            unknown_reasons: reasons,
-            event_count: events,
-            filled_event_count: filled_events,
-            total_filled_shares_abs: shares_abs,
-            known_fees,
-            net_realized_pnl: net_realized,
-            unrealized_pnl: unrealized,
-        })
-    };
-
-    Ok(AttributionBreakdownView {
-        signal_hypothetical: build_bucket("signal_hypothetical")?,
-        backtest: build_bucket("backtest")?,
-        simulation: build_bucket("simulation")?,
-        paper: build_bucket("paper")?,
-        live: build_bucket("live")?,
-    })
-}
-
 fn load_entity_detail_sync(
     root: &Path,
     enabled: bool,
     account_id: &str,
     current_ns: i64,
+    page: attribution::Page,
 ) -> Result<EntityAccountDetail, ApiError> {
     if !validate::alias(account_id) {
         return Err(bad_request("invalid_account_id", "Invalid account alias"));
@@ -2710,7 +2546,8 @@ fn load_entity_detail_sync(
         }
     }
 
-    let attribution = load_attribution_breakdown(&db, &entity)?;
+    let (attribution, daily_attribution_series, daily_attribution_next_cursor) =
+        attribution::load(&db, &entity, current_ns, page)?;
 
     Ok(EntityAccountDetail {
         entity,
@@ -2719,6 +2556,8 @@ fn load_entity_detail_sync(
         recent_fills,
         risk_block_history,
         attribution,
+        daily_attribution_series,
+        daily_attribution_next_cursor,
     })
 }
 
@@ -4528,7 +4367,7 @@ pub(crate) async fn subaccount_overview(
     get,
     path = "/api/v1/accounts/subaccounts/{account_id}",
     operation_id = "subaccount_entity_detail",
-    params(("account_id" = String, Path, description = "Neutral entity account alias")),
+    params(("account_id" = String, Path, description = "Neutral entity account alias"), AttributionQuery),
     responses(
         (status = 200, body = EntityAccountDetail),
         (status = 400, body = ErrorBody),
@@ -4542,11 +4381,14 @@ pub(crate) async fn subaccount_entity_detail(
     Extension(Enabled(enabled)): Extension<Enabled>,
     headers: HeaderMap,
     AxumPath(account_id): AxumPath<String>,
+    query: Result<Query<AttributionQuery>, QueryRejection>,
 ) -> Result<Json<EntityAccountDetail>, ApiError> {
     guard(&headers)?;
+    let Query(q) = query.map_err(|_| bad_request("invalid_query", "Invalid query parameters"))?;
+    let page = q.page()?;
     let ts = now_ns();
     tokio::task::spawn_blocking(move || {
-        load_entity_detail_sync(&state.data_root, enabled, &account_id, ts).map(Json)
+        load_entity_detail_sync(&state.data_root, enabled, &account_id, ts, page).map(Json)
     })
     .await
     .map_err(|_| unavailable())?
