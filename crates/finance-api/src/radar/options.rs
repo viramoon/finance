@@ -80,6 +80,52 @@ pub(super) fn open(dir: &Path, license: &str) -> Result<Connection> {
     ensure!(ok, "grant mismatch");
     Ok(db)
 }
+/// Session parameters only. The stored multiplier overrides are not evidence for a print.
+pub(super) struct StudySession {
+    pub(super) start: u16,
+    pub(super) extra: u16,
+    pub(super) legacy: bool,
+}
+
+pub(super) fn study_session(db: &Connection, symbol: &str) -> Result<StudySession> {
+    let raw: String = db.query_row(
+        "SELECT settings FROM option_owner WHERE id=1 AND version=1",
+        [],
+        |r| r.get(0),
+    )?;
+    // Settings.projection_version wraps the original JSON *string* exactly once.
+    // Decode the fixed-size payload itself, never recurse into a nested envelope.
+    let (payload, legacy) = match serde_json::from_str::<(String, String)>(&raw) {
+        Ok((tag, payload)) => {
+            ensure!(tag == "terms.v2", "unknown option projection");
+            (payload, false)
+        }
+        Err(_) => (raw, true),
+    };
+    type Fields = (
+        DecimalText,
+        BTreeMap<String, u32>,
+        u16,
+        BTreeMap<String, u16>,
+        u16,
+    );
+    let (premium, overrides, start, ends, slice) = serde_json::from_str::<Fields>(&payload)?;
+    ensure!(
+        premium.value() > Decimal::ZERO
+            && premium.value() <= Decimal::from(1_000_000_000_000_000u64)
+            && start <= finance_collector::radar::bars::OPEN
+            && (1..=1440).contains(&slice)
+            && ends.values().all(|&m| m <= 479)
+            && overrides.values().all(|m| (1..=1_000_000).contains(m)),
+        "invalid option projection"
+    );
+    Ok(StudySession {
+        start,
+        extra: ends.get(symbol).copied().unwrap_or_default(),
+        legacy,
+    })
+}
+
 /// A continuity checkpoint removed the raw study rows in the same transaction
 /// as this marker. A tape restore does not hydrate these rows.
 pub(super) fn detail_cold(db: &Connection, day: &str, root: &str) -> Result<bool> {

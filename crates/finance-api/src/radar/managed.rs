@@ -43,7 +43,7 @@ pub(super) struct Plan {
 }
 
 impl Plan {
-    fn decode(data: &[u8], digest: &str, at: i64, max: usize) -> Result<Self> {
+    pub(super) fn decode(data: &[u8], digest: &str, at: i64, max: usize) -> Result<Self> {
         ensure!(
             data.len() <= 1_048_576 && format!("{:x}", Sha256::digest(data)) == digest,
             "plan digest"
