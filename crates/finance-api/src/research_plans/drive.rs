@@ -50,6 +50,7 @@ impl Summary {
                 .iter()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
             && !account
+            && crate::read_values::display_text(&self.task_id, 64)
             && day(&self.start_date)
             && day(&self.end_date)
             && self.start_date <= self.end_date
@@ -64,6 +65,26 @@ impl Summary {
             )
             && (60..=86400).contains(&self.timeout_seconds)
     }
+}
+
+pub(super) fn valid_state(state: &str) -> bool {
+    matches!(
+        state,
+        "DISCOVERED"
+            | "CHECKING_DATA"
+            | "PULLING_DATABENTO"
+            | "PULLING_IBKR"
+            | "PULLING_THETADATA"
+            | "PULLING_BOTH"
+            | "SYNCING_CLOUD"
+            | "READY_FOR_COLAB"
+            | "RUNNING_COLAB"
+            | "COMPLETED"
+            | "BLOCKED"
+            | "FAILED"
+            | "CONFLICT"
+            | "CANCELLED"
+    )
 }
 
 fn entry(row: &Row<'_>) -> Result<StudyEntry> {
@@ -89,23 +110,7 @@ fn entry(row: &Row<'_>) -> Result<StudyEntry> {
         || excluded > summary.symbol_count + summary.option_count
         || (!summary.allow_partial_symbols && excluded > 0)
         || (!report.is_empty() && !hash_ok(&report))
-        || !matches!(
-            state.as_str(),
-            "DISCOVERED"
-                | "CHECKING_DATA"
-                | "PULLING_DATABENTO"
-                | "PULLING_IBKR"
-                | "PULLING_THETADATA"
-                | "PULLING_BOTH"
-                | "SYNCING_CLOUD"
-                | "READY_FOR_COLAB"
-                | "RUNNING_COLAB"
-                | "COMPLETED"
-                | "BLOCKED"
-                | "FAILED"
-                | "CONFLICT"
-                | "CANCELLED"
-        )
+        || !valid_state(&state)
         || (matches!(
             state.as_str(),
             "READY_FOR_COLAB" | "RUNNING_COLAB" | "COMPLETED"
@@ -152,6 +157,10 @@ fn entry(row: &Row<'_>) -> Result<StudyEntry> {
         lifecycle_stage: None,
     };
     let progress = StudyProgress {
+        frequency: Some(summary.frequency),
+        start_date: summary.start_date.parse().ok(),
+        end_date: summary.end_date.parse().ok(),
+        instrument_count: Some(summary.symbol_count + summary.option_count),
         revision: 0,
         synced_at,
         status: state.clone(),
@@ -173,6 +182,7 @@ fn entry(row: &Row<'_>) -> Result<StudyEntry> {
         paper: "unknown".into(),
         resource_trend: "unknown".into(),
         verdict: "unknown".into(),
+        ..Default::default()
     };
     Ok(StudyEntry {
         plan,
@@ -183,17 +193,21 @@ fn entry(row: &Row<'_>) -> Result<StudyEntry> {
         attempt_limit: 1,
         lifecycle_stage: None,
         progress: Some(progress),
+        ..Default::default()
     })
 }
 
-pub(super) fn read(root: &Path) -> Result<Vec<StudyEntry>> {
+pub(super) fn visit(
+    root: &Path,
+    accept: &mut impl FnMut(StudyEntry) -> Result<bool>,
+) -> Result<bool> {
     if !root.is_absolute() {
         return Err(Problem::Unavailable);
     }
     let Some(dir) = read_store::private_directory(root, Path::new(DIR), false)
         .map_err(|_| Problem::Unavailable)?
     else {
-        return Ok(vec![]);
+        return Ok(true);
     };
     match statat(&dir, NAME, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(st)
@@ -201,27 +215,125 @@ pub(super) fn read(root: &Path) -> Result<Vec<StudyEntry>> {
                 && st.st_uid == rustix::process::geteuid().as_raw()
                 && st.st_mode & 0o077 == 0
                 && st.st_nlink == 1 => {}
-        Err(rustix::io::Errno::NOENT) => return Ok(vec![]),
+        Err(rustix::io::Errno::NOENT) => return Ok(true),
         _ => return Err(Problem::Unavailable),
     }
     let db = read_store::open(root, &Path::new(DIR).join(NAME))
         .map_err(|_| Problem::Unavailable)?
         .ok_or(Problem::Unavailable)?;
     db.execute_batch("PRAGMA query_only=ON;PRAGMA trusted_schema=OFF;")?;
+    let db = db.unchecked_transaction()?;
     if !read_store::has_table(&db, "task_status")? {
-        return Ok(vec![]);
+        return Ok(true);
     }
+    let has_sources = read_store::has_table(&db, "task_source_status")?;
     let mut stmt=db.prepare("SELECT manifest_sha256,summary,priority,state,reason,updated,verified,required,excluded,attempts,report
         FROM task_status WHERE length(CAST(summary AS BLOB))<=2048 AND length(CAST(manifest_sha256 AS BLOB))=64
         AND length(CAST(state AS BLOB))<=32 AND length(CAST(reason AS BLOB))<=32 AND length(CAST(report AS BLOB))<=64
-        ORDER BY updated DESC,manifest_sha256 LIMIT 64")?;
+        ORDER BY updated DESC,manifest_sha256")?;
     let mut rows = stmt.query([])?;
-    let mut items = Vec::new();
     while let Some(row) = rows.next()? {
         // A single damaged projection is isolated from unrelated tasks.
-        if let Ok(view) = entry(row) {
-            items.push(view)
+        let Ok(mut view) = entry(row) else { continue };
+        view.bind_reference();
+        if has_sources && let Some(progress) = &mut view.progress {
+            progress.source_coverage = sources(&db, row).unwrap_or_default();
+        }
+        if !accept(view)? {
+            return Ok(false);
         }
     }
-    Ok(items)
+    Ok(true)
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SourceCoverage {
+    pub source: String,
+    pub required: u32,
+    pub verified: u32,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+}
+
+fn sources(db: &rusqlite::Connection, status: &Row<'_>) -> Result<Vec<SourceCoverage>> {
+    let key: String = status.get(0)?;
+    let mut stmt = db.prepare_cached(
+        "SELECT source, required, verified, failed, excluded, code
+         FROM task_source_status WHERE manifest_sha256=?1 ORDER BY source LIMIT 6",
+    )?;
+    let mut rows = stmt.query([key])?;
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let (mut totals, mut signed) = (0, 0);
+    while let Some(row) = rows.next()? {
+        let source: String = row.get(0)?;
+        let required: u32 = row.get(1)?;
+        let verified: u32 = row.get(2)?;
+        let failed: u32 = row.get(3)?;
+        let excluded: u32 = row.get(4)?;
+        let cause: Option<String> = row.get(5)?;
+        if !matches!(
+            source.as_str(),
+            "databento" | "ibkr_reference" | "thetadata" | "drive_macro" | "unmapped"
+        ) || !seen.insert(source.clone())
+            || required > 100_000
+            || verified > required
+            || failed > required - verified
+            || excluded > 100_000
+            || required + excluded == 0
+            || cause.as_deref().is_some_and(|value| {
+                !matches!(
+                    value,
+                    "permission"
+                        | "not_entitled"
+                        | "denied"
+                        | "parameters"
+                        | "oversized"
+                        | "contract"
+                        | "invalid"
+                        | "unlisted"
+                        | "outside_lifecycle"
+                        | "retry_exhausted"
+                        | "unreported"
+                        | "unconfigured"
+                        | "resources"
+                        | "offline"
+                        | "failed"
+                        | "timeout"
+                ) || failed + excluded == 0
+            })
+        {
+            return Err(Problem::Invalid);
+        }
+        totals += required;
+        signed += verified;
+        if source == "unmapped" {
+            continue;
+        }
+        let (state, code) = if failed > 0 {
+            ("blocked", cause.as_deref().unwrap_or("failed"))
+        } else if required == 0 {
+            ("blocked", cause.as_deref().unwrap_or("partial_symbols"))
+        } else if excluded > 0 {
+            ("partial", "partial_symbols")
+        } else if verified == required {
+            ("ready", "verified")
+        } else if verified > 0 {
+            ("partial", "syncing")
+        } else {
+            ("pending", "missing")
+        };
+        out.push(SourceCoverage {
+            source,
+            required,
+            verified,
+            state: state.to_owned(),
+            code: Some(code.to_owned()),
+        });
+    }
+    if totals != status.get::<_, u32>(7)? || signed != status.get::<_, u32>(6)? {
+        return Err(Problem::Invalid);
+    }
+    Ok(out)
 }

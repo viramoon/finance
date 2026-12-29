@@ -11,7 +11,7 @@ from tempfile import NamedTemporaryFile
 
 _TEXT = re.compile(r"-?(?:0|[1-9][0-9]{0,47})(?:\.[0-9]{1,32})?")
 _UNSAFE = re.compile(
-    r"(?i)(?:\b(?:du|u)[0-9]+|[/\\]|\.\.|\.pkl|\.pickle|\beval\s*\(|\bexec\s*\(|[\x00-\x1f\x7f])"
+    r"(?i)(?:(?:^|[^a-z])(?:du|u)[0-9]+|[/\\]|\.\.|\.pkl|\.pickle|\beval\s*\(|\bexec\s*\(|__import__|torch\.load|\.joblib|[\x00-\x1f\x7f])"
 )
 
 

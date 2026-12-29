@@ -358,6 +358,10 @@ impl CanonicalObjectRef {
             && allowed_kinds.contains(&self.kind.as_str())
             && valid_object_id(&self.id)
             && !contains_holdout_token(&self.id)
+            && self
+                .id
+                .split('/')
+                .all(|s| crate::read_values::display_text(s, 64) && !has_unsafe_token(s))
             && self.version.valid()
             && valid_prefixed_sha256(&self.digest)
     }
@@ -652,6 +656,9 @@ fn contains_holdout_token(id: &str) -> bool {
 }
 
 fn valid_research_id(s: &str) -> bool {
+    if !crate::read_values::display_text(s, 48) {
+        return false;
+    }
     let bytes = s.as_bytes();
     (1..=48).contains(&bytes.len())
         && bytes[0].is_ascii_lowercase()
@@ -661,6 +668,9 @@ fn valid_research_id(s: &str) -> bool {
 }
 
 fn valid_request_id(s: &str) -> bool {
+    if !crate::read_values::display_text(s, 64) {
+        return false;
+    }
     let bytes = s.as_bytes();
     (1..=64).contains(&bytes.len())
         && bytes[0].is_ascii_lowercase()
@@ -927,7 +937,7 @@ impl V4Request {
                     && (1..=64).contains(&vals.len())
                     && vals
                         .iter()
-                        .all(|v| !v.is_empty() && v.len() <= 128 && !has_unsafe_token(v))
+                        .all(|v| crate::read_values::display_text(v, 128) && !has_unsafe_token(v))
             })
         {
             return false;

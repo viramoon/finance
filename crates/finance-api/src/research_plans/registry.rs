@@ -8,6 +8,7 @@ mod fixtures;
 
 const DIR: &str = "research-v2";
 const DB: &str = "research-v2/requests.sqlite";
+#[cfg(test)]
 const CAPACITY: i64 = 64;
 const MAX_CHANGES: u32 = 128;
 
@@ -311,6 +312,7 @@ fn load(db: &Connection, key: &str) -> Result<StudyEntry> {
         plan,
         actions: Vec::new(),
         progress: None,
+        ..Default::default()
     };
     let mut rows = db.prepare(
         "SELECT revision,action,value,created FROM controls WHERE digest=?1 ORDER BY revision",
@@ -349,33 +351,38 @@ fn load(db: &Connection, key: &str) -> Result<StudyEntry> {
         }
         view.progress = Some(p);
     }
+    view.bind_reference();
     Ok(view)
 }
 
-pub(super) fn list(root: &Path) -> Result<StudyIndex> {
+pub(super) fn visit(
+    root: &Path,
+    accept: &mut impl FnMut(StudyEntry) -> Result<bool>,
+) -> Result<bool> {
     let Some(mut db) = open(root)? else {
-        return Ok(StudyIndex { items: vec![] });
+        return Ok(true);
     };
     let tx = db.transaction()?;
-    let mut rows =
-        tx.prepare("SELECT digest FROM requests ORDER BY created DESC, digest LIMIT ?1")?;
-    let mut items = Vec::new();
+    let mut rows = tx.prepare("SELECT digest FROM requests ORDER BY created DESC, digest")?;
+    let mut valid = false;
     let mut incompatible = 0;
-    for key in rows.query_map([CAPACITY + 1], |row| row.get::<_, String>(0))? {
-        if items.len() + incompatible >= CAPACITY as usize {
-            return Err(Problem::Unavailable);
-        }
+    for key in rows.query_map([], |row| row.get::<_, String>(0))? {
         match load(&tx, &key?) {
-            Ok(entry) => items.push(entry),
+            Ok(entry) => {
+                valid = true;
+                if !accept(entry)? {
+                    return Ok(false);
+                }
+            }
             Err(Problem::Invalid) => incompatible += 1,
             Err(other) => return Err(other),
         }
     }
     if incompatible != 0 {
         eprintln!("research list: {incompatible} incompatible V4 plans omitted");
-        if items.is_empty() {
+        if !valid {
             return Err(Problem::Unavailable);
         }
     }
-    Ok(StudyIndex { items })
+    Ok(true)
 }

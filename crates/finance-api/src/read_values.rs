@@ -28,7 +28,7 @@ pub(crate) fn within_unit(text: &str) -> bool {
 pub(crate) fn display_text(value: &str, max: usize) -> bool {
     static UNSAFE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r"(?i)(?:\b(?:du|u)[0-9]+|[/\\]|\.\.|\.pkl|\.pickle|\beval\s*\(|\bexec\s*\(|[\p{C}])",
+            r"(?i)(?:(?:^|[^a-z])(?:du|u)[0-9]+|[/\\]|\.\.|\.pkl|\.pickle|\beval\s*\(|\bexec\s*\(|__import__|torch\.load|\.joblib|[\p{C}])",
         )
         .unwrap()
     });

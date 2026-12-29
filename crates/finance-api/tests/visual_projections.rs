@@ -277,3 +277,130 @@ async fn dense_evaluations_keep_each_axis_and_cursor_after_verifying_the_index()
         StatusCode::OK
     );
 }
+
+#[tokio::test]
+#[ignore = "requires Python 3.12 via FINANCE_F8_TEST_PYTHON"]
+async fn python_drive_summary_and_labels_are_private_consistent_and_pageable() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let app = publish(
+        root,
+        "from test_ingest_plan_views import publish_drive_page\npublish_drive_page(root)",
+    );
+    let url = "/api/v1/research/plans";
+    for invalid in [
+        "?state=maybe",
+        "?schema=json",
+        "?study_id=u87",
+        "?study_id=..",
+        "?limit=0",
+        "?limit=65",
+        "?after=1",
+        "?dir=secret",
+        "?limit=2&limit=2",
+    ] {
+        assert_eq!(
+            get(&app, &format!("{url}{invalid}")).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let (status, first) = get(&app, url).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["items"].as_array().unwrap().len(), 64);
+    let cursor = first["next_cursor"].as_str().unwrap();
+    let (status, last) = get(&app, &format!("{url}?after={cursor}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(last["items"].as_array().unwrap().len(), 6);
+    assert!(last.get("next_cursor").is_none());
+    assert_eq!(
+        get(&app, &format!("{url}?after={cursor}&study_id=round-test"))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    let (status, labels) = get(
+        &app,
+        &format!("{url}?schema=colab-task.v1&study_id=round-test"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(labels["items"].as_array().unwrap().len(), 2);
+    assert_eq!(labels["items"][1]["plan"]["research_id"], "task-2");
+    let (status, filtered) = get(
+        &app,
+        &format!("{url}?schema=colab-task.v1&study_id=round-test&state=BLOCKED&limit=1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let row = &labels["items"][0];
+    assert_eq!(filtered, json!({"items":[row]}));
+    let canonical = row["plan"]["canonical"].as_str().unwrap();
+    let key = format!("{:x}", Sha256::digest(canonical));
+    assert_eq!(row["plan"]["digest"], key);
+    assert_eq!(
+        row["object_ref"],
+        json!({"kind":"study_plan","id":"task-69","version":"1","digest":format!("sha256:{key}")})
+    );
+    assert_eq!(row["title"], "合成测试");
+    assert_eq!(row["hypothesis_summary"], "研究说明，非交易指令。");
+    assert_eq!(row["round_number"], 70);
+    assert_eq!(row["parent_plan_digest"], "b".repeat(64));
+    assert!(canonical.is_ascii());
+    assert!(!filtered.to_string().contains("hidden"));
+    assert!(!filtered.to_string().contains("SPX"));
+    let summary: Value = serde_json::from_str(canonical).unwrap();
+    let p = &row["progress"];
+    assert_eq!(p["coverage"], "2/4/0");
+    assert_eq!(p["frequency"], "1m");
+    assert_eq!(p["instrument_count"], 4);
+    assert_eq!(p["start_date"], summary["start_date"]);
+    assert_eq!(p["end_date"], summary["end_date"]);
+    assert_eq!(
+        p["source_coverage"],
+        json!([
+            {"source":"databento","required":1,"verified":1,"state":"ready","code":"verified"},
+            {"source":"ibkr_reference","required":2,"verified":1,"state":"partial","code":"syncing"},
+            {"source":"thetadata","required":1,"verified":0,"state":"blocked","code":"not_entitled"}
+        ])
+    );
+    let db = rusqlite::Connection::open(root.join("drive-colab/colab-tasks-v1.sqlite")).unwrap();
+    db.execute(
+        "UPDATE task_source_status SET verified=99 WHERE source='thetadata'",
+        [],
+    )
+    .unwrap();
+    let meta = root.join("plan-metadata").join(format!("{key}.json"));
+    let valid: Value = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+    for (k, v) in [
+        ("title", json!("不可见 DU15")),
+        ("parent_plan_digest", json!(key)),
+        ("plan_digest", json!("b".repeat(64))),
+        ("round_number", json!(false)),
+        ("unknown", json!("/host")),
+    ] {
+        let mut bad = valid.clone();
+        bad[k] = v;
+        fs::write(&meta, bad.to_string()).unwrap();
+        let (status, view) = get(&app, &format!("{url}?state=BLOCKED")).await;
+        assert_eq!(status, StatusCode::OK);
+        let visible = &view["items"][0];
+        assert_eq!(visible["plan"], row["plan"]);
+        assert!(visible.get("title").is_none());
+        assert!(visible["progress"].get("source_coverage").is_none());
+    }
+    fs::remove_file(&meta).unwrap();
+    std::os::unix::fs::symlink(
+        root.join("plan-metadata")
+            .join(format!("{}.json", "a".repeat(64))),
+        &meta,
+    )
+    .unwrap();
+    assert_eq!(
+        get(&app, &format!("{url}?study_id=round-test")).await.1["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
