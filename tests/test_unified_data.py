@@ -159,3 +159,77 @@ class Sources(unittest.TestCase):
         f.write_bytes(pack(o))
         with self.assertRaisesRegex(ValueError, "non-development"):
             self.ws.datasets()
+
+    def test_partition_budget_is_exact_union_and_cache_is_verified(self):
+        from unittest.mock import patch
+
+        manifest = seed(self.root).dev_manifest
+        assert manifest is not None
+        remote = self.ws.transport
+        publish_cleaning(
+            remote,
+            manifest,
+            input_rows=362,
+            excluded={},
+            checks=["calendar"],
+            input_sha256="1" * 64,
+        )
+        full = self.ws.source("synthetic/asset", "SYNTH")
+        first = replace(full, end="2021-01-05")
+        middle = replace(full, start="2021-04-20", end="2021-04-22")
+        dest = Workspace(self.directory())
+        scan = self.ws.query(first).estimate()
+        self.assertEqual(scan["partitions"], 1)
+        self.assertLess(scan["first_transfer_bytes"], scan["full_object_bytes"])
+        cost = dest.estimate_mirror(remote, [first, first])
+        self.assertEqual(cost["transfer_bytes"], scan["bytes"])
+        with patch.object(remote, "get_bytes", wraps=remote.get_bytes) as get:
+            with self.assertRaisesRegex(ValueError, "budget"):
+                dest.mirror(remote, [first], max_bytes=cost["transfer_bytes"] - 1)
+            result = dest.mirror(remote, [first], max_bytes=cost["transfer_bytes"])
+            self.assertEqual(result[0]["verified_slice"]["rows"], 5)
+            self.assertEqual(result[0]["cleaning"]["output_rows"], 362)
+            self.assertEqual(dest.query(first).rows(), self.ws.query(first).rows())
+            self.assertTrue(dest.datasets()[0]["partial"])
+            self.assertEqual(dest.datasets()[0]["partitions"], 1)
+            with self.assertRaisesRegex(ValueError, "missing local partitions"):
+                dest.query(full)
+            self.assertEqual(dest.estimate_mirror(remote, [first])["transfer_bytes"], 0)
+            dest.mirror(remote, [first], max_bytes=0)
+            reads = [
+                args[0][0]
+                for args in get.call_args_list
+                if args[0][0].startswith("partitions/")
+            ]
+            self.assertEqual(reads, [manifest.partitions[0].relpath])
+        self.assertEqual(
+            dest.estimate_mirror(remote, [first, middle])["transfer_bytes"],
+            self.ws.query(middle).estimate()["bytes"],
+        )
+        dest.mirror(remote, [middle])
+        self.assertEqual(len(dest.query(first).rows()), 5)
+        self.assertEqual(dest.datasets()[0]["partitions"], 2)
+        dest.mirror(remote, [full])
+        self.assertFalse(dest.datasets()[0]["partial"])
+        self.assertEqual(len(dest.query(full).rows()), 362)
+        self.assertEqual(dest.estimate_mirror(remote, [full])["transfer_bytes"], 0)
+        cached = dest.root / "dev" / manifest.partitions[0].relpath
+        cached.write_bytes(b"?" * cached.stat().st_size)
+        with self.assertRaisesRegex(ValueError, "digest"):
+            dest.mirror(remote, [first], max_bytes=0)
+
+    def test_partial_cache_failure_never_advertises_missing_range(self):
+        manifest = seed(self.root).dev_manifest
+        assert manifest is not None
+        src = self.ws.source("synthetic/asset", "SYNTH")
+        first = replace(src, end="2021-01-05")
+        dest = Workspace(self.directory())
+        dest.mirror(self.ws.transport, [first], require_cleaning=False)
+        index = dest.root / "dev" / INDEX
+        saved = index.read_bytes()
+        part = self.root / "dev" / manifest.partitions[-1].relpath
+        part.write_bytes(b"x" * part.stat().st_size)
+        with self.assertRaisesRegex(ValueError, "digest"):
+            dest.mirror(self.ws.transport, [src], require_cleaning=False)
+        self.assertEqual(index.read_bytes(), saved)
+        self.assertEqual(len(dest.query(first).rows()), 5)

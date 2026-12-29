@@ -9,7 +9,7 @@ from .data import require, utc
 from .cleaning import read_cleaning
 
 
-def audit(q, *, require_cleaning=False, expected_cleaning=None):
+def audit(q, *, require_cleaning=False, expected_cleaning=None, observations=False):
     """Audit the selected slice. Keep publisher totals distinct from selected counts."""
     e = q.manifest.envelope
     report = read_cleaning(q.transport, q.manifest)
@@ -20,7 +20,11 @@ def audit(q, *, require_cleaning=False, expected_cleaning=None):
     )
     observed = []
     facts = {}
-    if q.ref.kind == "dataset_bars" and q.manifest.frequency == "1d":
+    if (
+        q.ref.kind == "dataset_bars"
+        and q.manifest.frequency == "1d"
+        and not observations
+    ):
         q.sessions(audit=observed, facts=facts)
         facts["checks"] = [
             "calendar",

@@ -21,6 +21,7 @@ from ...data_layer.research_drive_snapshot import (
     _extract_event_ts_ns,
     _extract_symbol_and_root,
     _resolve_pinned_manifest,
+    _manifest_relpath_for_ref,
     pull_research_partitions,
 )
 from ...domain.strategy_lab import _ohlc, _text
@@ -100,6 +101,11 @@ def entries(transport):
 
 
 def verified(transport, ref, entry):
+    require(
+        entry["manifest_relpath"]
+        == _manifest_relpath_for_ref(ref.kind, ref.id, ref.version),
+        "unexpected manifest location",
+    )
     manifest = _resolve_pinned_manifest(transport, ref)
     env = manifest.envelope
     now = time.time_ns()
@@ -134,6 +140,24 @@ def venue(transport):
     )
 
 
+def available_parts(manifest, entry):
+    """The local index commits a subset atomically. Never rewrite the signed manifest."""
+    ids = entry.get("local_partitions")
+    if "local_partitions" not in entry:
+        return manifest.partitions
+    require(
+        isinstance(ids, list)
+        and ids
+        and all(isinstance(x, str) for x in ids)
+        and ids == sorted(set(ids)),
+        "invalid local partition coverage",
+    )
+    wanted = set(ids)
+    result = [p for p in manifest.partitions if p.partition_id in wanted]
+    require(len(result) == len(ids), "unknown local partition")
+    return result
+
+
 def datasets(transport):
     out = []
     for ref, entry in entries(transport):
@@ -149,6 +173,7 @@ def datasets(transport):
         ):
             continue
         m = verified(transport, ref, entry)
+        parts = available_parts(m, entry)
         out.append(
             dict(
                 domain=ref.id,
@@ -157,14 +182,21 @@ def datasets(transport):
                 digest=ref.digest,
                 frequency=m.frequency,
                 fields=[c.name for c in m.columns],
-                rows=sum(p.row_count for p in m.partitions),
-                bytes=sum(p.size_bytes for p in m.partitions),
+                rows=sum(p.row_count for p in parts),
+                bytes=sum(p.size_bytes for p in parts),
+                partial=len(parts) != len(m.partitions),
+                partitions=len(parts),
+                object_partitions=len(m.partitions),
                 instruments=sorted(
-                    {s for d in m.partition_details.values() for s in d.symbols}
+                    {
+                        s
+                        for p in parts
+                        for s in m.partition_details[p.partition_id].symbols
+                    }
                 ),
                 as_of=utc(m.envelope.as_of_ns),
-                start=utc(min(p.start_ts_ns for p in m.partitions))[:10],
-                end=utc(max(p.end_ts_ns for p in m.partitions))[:10],
+                start=utc(min(p.start_ts_ns for p in parts))[:10],
+                end=utc(max(p.end_ts_ns for p in parts))[:10],
                 source=m.envelope.source,
                 topics=list(m.envelope.topics),
                 gaps=dict(m.gap_summary),
@@ -284,6 +316,13 @@ class Query:
             fields=self.fields,
         )
 
+        if "local_partitions" in entry:
+            available = {p.partition_id for p in available_parts(m, entry)}
+            require(
+                all(p.partition_id in available for p in self.partitions()),
+                "missing local partitions; mirror this slice first",
+            )
+
     def pin(self):
         kwargs = asdict(self.request)
         if self.request.cleaning_sha256 is None:
@@ -299,18 +338,25 @@ class Query:
         require(self.pin() == fresh.pin(), "manifest changed after resolution")
         return fresh
 
+    def partitions(self):
+        """Use the same time and listing-root pruning as pull_research_partitions."""
+        symbol = self.request.instrument.upper()
+        for p in self.manifest.partitions:
+            if p.end_ts_ns < self.start or self.end < p.start_ts_ns:
+                continue
+            detail = self.manifest.partition_details[p.partition_id]
+            roots = (
+                detail.listing_roots
+                if self.ref.kind in ("dataset_bars", "factor_panel")
+                else {s.split(".", 1)[0] for s in detail.symbols}
+            )
+            if not detail.symbols or symbol in detail.symbols or symbol in roots:
+                yield p
+
     def estimate(self) -> dict:
-        """Upper bounds before decompression. Large work is recommended, never submitted."""
+        """Compressed partition bytes before local cache hits, excluding metadata."""
         m = self.manifest
-        parts = []
-        for p in m.partitions:
-            symbols = m.partition_details[p.partition_id].symbols
-            if (
-                self.start <= p.end_ts_ns
-                and self.end >= p.start_ts_ns
-                and (not symbols or self.request.instrument.upper() in symbols)
-            ):
-                parts.append(p)
+        parts = list(self.partitions())
         rows = sum(p.row_count for p in parts)
         size = sum(p.size_bytes for p in parts)
         big = size > LARGE_BYTES or rows > LARGE_ROWS
@@ -320,6 +366,8 @@ class Query:
             rows=rows,
             row_basis="partition_scan_upper_bound",
             bytes=size,
+            first_transfer_bytes=size,
+            full_object_bytes=sum(p.size_bytes for p in m.partitions),
             partitions=len(parts),
             recommended_venue=("hosted_colab" if hosted else "narrow_slice")
             if big

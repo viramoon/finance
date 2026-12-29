@@ -585,6 +585,13 @@ class Workspace:
     def datasets(self):
         return datasets(self.transport)
 
+    def estimate_mirror(self, transport, sources):
+        """Estimate new partition bytes after deduplication and cache hits."""
+        from .mirror import estimate
+
+        require(self._transport is None, "destination must use the local mirror")
+        return estimate(self.root, transport, sources)
+
     def mirror(self, transport, sources, **options):
         """Operator import; does not consult or write history, archives or holdout."""
         from .mirror import mirror
