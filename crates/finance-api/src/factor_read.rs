@@ -1,5 +1,7 @@
 //! The read API serves an explicitly published F8 snapshot without running research code.
 
+mod series;
+use crate::research_index::ResearchObjectRef;
 use crate::{ApiError, AppState, ErrorBody, error, read_store};
 use axum::{
     Json, Router,
@@ -158,6 +160,8 @@ enum FactorDetails {
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 struct FactorReadItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    object_ref: Option<ResearchObjectRef>,
     factor_id: String,
     version: String,
     state: FactorState,
@@ -259,6 +263,10 @@ struct FactorWindowBounds {
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 struct FactorWindowSummary {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rolling_ic_series: Vec<series::FactorIcPoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    quantile_equity_series: Vec<series::FactorEquityPoint>,
     window: FactorWindowBounds,
     factor_coverage: Option<FactorDecimal>,
     scored_coverage: Option<FactorDecimal>,
@@ -274,6 +282,8 @@ struct FactorWindowSummary {
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 struct FactorEvaluationItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    object_ref: Option<ResearchObjectRef>,
     factor_id: String,
     version: String,
     data_version: String,
@@ -342,6 +352,7 @@ impl Snapshot {
         let mut factors = BTreeMap::new();
         for factor in &self.factors {
             if !factor.valid()
+                || !factor.valid_reference()
                 || factors
                     .insert((factor.factor_id.as_str(), factor.version.as_str()), factor)
                     .is_some()
@@ -373,6 +384,7 @@ impl Snapshot {
                     let identity = (Some(&peer.data_version), &peer.access);
                     *identities.entry(key).or_insert(identity) == identity
                 })
+                && report.valid_projection()
         })
     }
 }

@@ -13,6 +13,7 @@ import re
 from tempfile import NamedTemporaryFile
 
 from .factor_evaluation import FactorEvaluation
+from .factor_projection import evaluation_series, factor_reference, original_summary
 from .factor_approvals import RegisteredFactor, ResearchState
 from .research_factors import FactorDefinition, _FACTOR_ID, _FACTOR_VERSION
 
@@ -207,6 +208,7 @@ def _evaluation_item(item: FactorReadEvaluation, registered, permissions, defini
         windows.append(
             {
                 "window": _window_bounds(row.window),
+                **evaluation_series(row, _decimal_wire),
                 "factor_coverage": _decimal_wire(row.factor_coverage),
                 "scored_coverage": _decimal_wire(row.scored_coverage),
                 "ic": {
@@ -304,7 +306,10 @@ def _preserve_reviewed(path, prior_digest, as_of, permissions, factors, evaluati
             raise ValueError("Invalid previous factor record")
         seen.add(key)
         current = factors.setdefault(key, previous)
-        if current == previous:
+        if current == previous or (
+            "object_ref" not in previous
+            and {k: v for k, v in current.items() if k != "object_ref"} == previous
+        ):
             continue
         before, after = previous["details"], current["details"]
         if (
@@ -323,7 +328,10 @@ def _preserve_reviewed(path, prior_digest, as_of, permissions, factors, evaluati
             key in reports
             or factor not in seen
             or factors[factor]["details"]["data_version"] != row["data_version"]
-            or evaluations.setdefault(key, row) != row
+            or (
+                evaluations.setdefault(key, row) != row
+                and ("object_ref" in row or original_summary(evaluations[key]) != row)
+            )
         ):
             raise ValueError("Conflict in previous evaluation")
         for peer in row["peer_factors"]:
@@ -375,6 +383,8 @@ def publish_factor_read_snapshot(
             raise ValueError("Duplicate evaluation ID for a factor version")
         evaluation_items[key] = item
 
+    for record in (*factor_items.values(), *evaluation_items.values()):
+        record.update(factor_reference(record))
     path = data_root / SNAPSHOT_PATH
     if any(p.is_symlink() for p in (path, *path.parents)):
         raise ValueError("Use a real factor read directory")
