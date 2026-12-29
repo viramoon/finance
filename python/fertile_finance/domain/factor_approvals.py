@@ -1,11 +1,20 @@
 """Versioned factor approval decisions and their evidence requirements."""
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import UTC, date, datetime
+from decimal import Decimal
 from enum import StrEnum
 from threading import Lock
 
-from .factor_evaluation import FactorEvaluation
 from ..core.research_errors import ResearchError
+from .factor_evaluation import (
+    Distribution,
+    EvaluationWindow,
+    FactorEvaluation,
+    SessionEvaluation,
+    WindowEvaluation,
+)
 from .research_factors import FactorDefinition
 
 
@@ -39,6 +48,17 @@ class RegisteredFactor:
     definition: FactorDefinition
     state: ResearchState = ResearchState.RESEARCH
     history: tuple[ResearchTransition, ...] = ()
+    approval_horizon: int = 1
+
+    def __post_init__(self):
+        if (
+            type(self.approval_horizon) is not int
+            or not 1 <= self.approval_horizon < 2**32
+        ):
+            raise ResearchError(
+                "invalid_approval_horizon",
+                "Specify one positive integer approval horizon in sessions",
+            )
 
 
 class FactorResearchCatalog:
@@ -49,15 +69,21 @@ class FactorResearchCatalog:
         self._peers: dict[tuple[str, str], FactorDefinition] = {}
         self._lock = Lock()
 
-    def register(self, definition: FactorDefinition) -> RegisteredFactor:
+    def register(
+        self, definition: FactorDefinition, *, approval_horizon: int = 1
+    ) -> RegisteredFactor:
+        entry = RegisteredFactor(definition, approval_horizon=approval_horizon)
         key = (definition.factor_id, definition.version)
         with self._lock:
             existing = self._entries.get(key)
             if existing is not None:
-                if existing.definition != definition:
+                if (
+                    existing.definition != definition
+                    or existing.approval_horizon != approval_horizon
+                ):
                     raise ResearchError(
                         "factor_version_conflict",
-                        "Register changed factor metadata under a new version",
+                        "Register changed metadata or approval horizon under a new version",
                     )
                 return existing
             if self._peers.get(key, definition) != definition:
@@ -65,7 +91,6 @@ class FactorResearchCatalog:
                     "factor_version_conflict",
                     "Factor version conflicts with a reviewed peer definition",
                 )
-            entry = RegisteredFactor(definition)
             self._entries[key] = entry
             return entry
 
@@ -159,6 +184,83 @@ class FactorResearchCatalog:
         return entry.definition
 
 
+def _at_horizon[T](values: Mapping[int, T], horizon: int) -> T:
+    # A bool or Decimal key could otherwise compare equal to a session count.
+    if not isinstance(values, Mapping) or not any(
+        type(key) is int and key == horizon for key in values
+    ):
+        raise ResearchError(
+            "invalid_research_evidence", "Missing registered IC horizon"
+        )
+    return values[horizon]
+
+
+def _window_breadth(window: WindowEvaluation, horizon: int) -> int:
+    """Count pairs only at a defined IC whose forward mark is in this window."""
+    periods = window.periods
+    bounds = window.window
+    if not isinstance(periods, Sequence) or not isinstance(window.ic, Mapping):
+        raise ResearchError(
+            "invalid_research_evidence", "Invalid out-of-sample evaluation"
+        )
+    if horizon not in window.ic:
+        # Independently evaluated windows may have unrelated research horizons.
+        return 0
+    summary = _at_horizon(window.ic, horizon)
+    previous = None
+    observations = breadth = 0
+    for index, row in enumerate(periods):
+        if (
+            not isinstance(row, SessionEvaluation)
+            or type(row.session) is not date
+            or not isinstance(row.decision_ts, datetime)
+            or row.decision_ts.utcoffset() is None
+            or row.decision_ts.astimezone(UTC).date() != row.session
+            or (previous is None and row.session != bounds.start)
+            or (previous is not None and row.session <= previous)
+            or row.session > bounds.end
+        ):
+            raise ResearchError(
+                "invalid_research_evidence", "Invalid out-of-sample session calendar"
+            )
+        previous = row.session
+        ic = _at_horizon(row.ic, horizon)
+        pairs = _at_horizon(row.ic_pairs, horizon)
+        counts = (pairs, row.scored_count, row.available_count, row.eligible_count)
+        if (
+            any(type(n) is not int for n in counts)
+            or not 0 <= pairs <= row.scored_count
+            or not row.scored_count <= row.available_count <= row.eligible_count
+            or (index + horizon >= len(periods) and pairs != 0)
+        ):
+            raise ResearchError(
+                "invalid_research_evidence", "Invalid out-of-sample IC pair count"
+            )
+        if ic is None:
+            continue
+        if (
+            pairs < 2
+            or not isinstance(ic, Decimal)
+            or not ic.is_finite()
+            or ic.copy_abs() > 1
+        ):
+            raise ResearchError(
+                "invalid_research_evidence", "Invalid out-of-sample rank IC"
+            )
+        observations += 1
+        breadth = max(breadth, pairs)
+    if (
+        previous != bounds.end
+        or not isinstance(summary, Distribution)
+        or type(summary.count) is not int
+        or summary.count != observations
+    ):
+        raise ResearchError(
+            "invalid_research_evidence", "Inconsistent out-of-sample window"
+        )
+    return breadth
+
+
 def _require_out_of_sample_evidence(
     entry: RegisteredFactor,
     state: ResearchState,
@@ -167,21 +269,27 @@ def _require_out_of_sample_evidence(
     if (
         not isinstance(report, FactorEvaluation)
         or report.definition != entry.definition
+        or not isinstance(report.windows, Sequence)
     ):
         raise ResearchError(
             "invalid_research_evidence",
             "Supply an evaluation for this exact factor and data version",
         )
-    breadth = max(
-        (
-            period.ic_pairs.get(1, 0)
-            for window in report.windows
-            if window.window.phase == "out_of_sample"
-            for period in window.periods
-            if period.ic.get(1) is not None
-        ),
-        default=0,
-    )
+    breadth = 0
+    last_end = None
+    for window in report.windows:
+        if (
+            not isinstance(window, WindowEvaluation)
+            or not isinstance(window.window, EvaluationWindow)
+            or (last_end is not None and window.window.start <= last_end)
+        ):
+            raise ResearchError(
+                "invalid_research_evidence",
+                "Supply ordered, disjoint evaluation windows",
+            )
+        last_end = window.window.end
+        if window.window.phase == "out_of_sample":
+            breadth = max(breadth, _window_breadth(window, entry.approval_horizon))
     if not breadth:
         raise ResearchError(
             "invalid_research_evidence", "Supply a usable out-of-sample rank IC"

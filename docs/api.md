@@ -165,7 +165,7 @@ API 只读打开现有 `finance-state/decisions/decisions.sqlite3`。运维或�
 | `/market/watermarks` | `source`、`product` | `access` 和 F3 的 `watermarks`。`source_latest` 取最后一条已持久事件，`remote_verified` 在远端回执接入前为 `null`。 |
 | `/market/analytics` | `source`、`product`、`instrument_id`、`start`、`end`，可选 WAL 游标、点时截止和统计参数 | 成交量差及累计值、分价分布、足迹、逐笔均价、盘口深度与失衡、成交与报价配对统计。`as_of` 为查询的 UTC Unix 纳秒截止时刻。[成交与盘口指标](market-analytics.md) |
 | `/quality/gaps` | `source`、`product`，可选 `channel`、`instrument_id`、`from_ts`、`to_ts`、`offset`、`limit` | `access`、按报告写入顺序的 `items`、`next_offset`。返回与 `[from_ts, to_ts)` 相交的报告，报告自身仍保存含两端的 UTC 纳秒区间。 |
-| `/factors` | 可选 `factor_id`、`version`、`after`、`limit` | 因子定义、研究状态、状态迁移、历史研究登记以及许可。游标为 `factor_id@version`。 |
+| `/factors` | 可选 `factor_id`、`version`、`after`、`limit` | 因子定义、研究状态、状态迁移、历史研究登记以及许可。普通因子可带 `details.approval_horizon`，表示[首次登记的验收期限](factor-research.md#因子版本与状态)，缺省为 1 个交易会话。游标为 `factor_id@version`。 |
 | `/factors/{id}/evaluations` | 可选 `version`、`after`、`limit` | 评价报告摘要，含样本窗、IC/衰减、覆盖、费前费后及换手数据。游标为 `version@evaluation_id`。 |
 
 行情查询的 `as_of` 是 API 的 UTC 观察时间。事件时间与覆盖分别由 F1 时钟、持久和投影水位、质量报告说明。`position`、`generation`、`epoch`、`seq`、`revision` 与 UTC 纳秒时间在 JSON 和查询参数中均使用十进制字符串，`after` 默认 `"0"`。价格与数量沿用 F1 的精确十进制字符串。`offset` 默认 0，`limit` 默认 100、最大 500，`next_offset: null` 表示已到列表末尾。[F1 事件](market-protocol.md) · [F3 存储](market-wal.md)

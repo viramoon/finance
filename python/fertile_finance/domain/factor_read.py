@@ -117,6 +117,11 @@ def _factor_item(entry: RegisteredFactor, access):
             "availability_rule": definition.availability_rule,
             "missing_policy": definition.missing_policy,
             "warmup_sessions": str(definition.warmup_sessions),
+            **(
+                {"approval_horizon": entry.approval_horizon}
+                if entry.approval_horizon != 1
+                else {}
+            ),
             "history": [
                 {
                     "previous": change.previous.value,
@@ -405,9 +410,13 @@ def publish_factor_read_snapshot(
         for key in definitions.keys() - registered.keys():
             if key in factor_items:
                 previous = factor_items[key]
-                details = _factor_item(
-                    RegisteredFactor(definitions[key]), previous["access"]
-                )["details"]
+                # A peer declaration carries the definition only. Preserve the
+                # approval horizon of its separately registered main record.
+                peer = RegisteredFactor(
+                    definitions[key],
+                    approval_horizon=previous["details"].get("approval_horizon", 1),
+                )
+                details = _factor_item(peer, previous["access"])["details"]
                 if (previous["details"] | {"history": []}) != details:
                     raise ValueError("Conflicting evaluation peer definition")
 

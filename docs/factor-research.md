@@ -47,34 +47,44 @@ net_return   = (1 + gross_return) × (1 - fee_fraction) - 1
 
 ## 因子版本与状态
 
-`FactorResearchCatalog` 位于 `fertile_finance.research_catalog`。`register(definition)` 建立版本记录，同一 ID 和版本登记同一份定义可重试，定义发生变化时拒绝覆盖。调用 `transition(factor_id, version, state, reason=..., evidence_ref=..., report=...)` 按相邻状态迁移。`get(factor_id, version)` 可读取任一登记版本及其迁移记录。
+`FactorResearchCatalog` 位于 `fertile_finance.research_catalog`。本机审核人应在查看样本外结果前按[审批规则](../python/fertile_finance/domain/factor_approvals.py)调用 `register(definition, approval_horizon=7)`，给这个因子版本固定唯一的验收期限。单位是输入的交易会话，取值为 1 至 4,294,967,295 的整数。省略时沿用 1 会话，旧登记也按 1 会话重放。用 `get(factor_id, version).approval_horizon` 核对。重试须使用相同定义和期限，更换任一项都要另登记新版本。
+
+`transition(factor_id, version, state, reason=..., evidence_ref=..., report=...)` 只接受相邻状态迁移。迁移中不能指定新期限，退回研究或观察后也保留首次登记的期限。评价可以计算多种期限，审批只用预先指定的一种，不按结果挑选。
 
 | 迁移 | 所需证据 |
 | --- | --- |
 | `research` → `out_of_sample_validation` | 理由和冻结的研究协议引用。 |
-| `out_of_sample_validation` → `observe_only` | 理由、报告引用、同一因子和数据版本的评价报告，含至少一期可用的样本外 1 会话 IC。 |
-| `observe_only` → `backtest_selectable` | 理由、审核报告引用和同版本样本外评价，至少一期可用的样本外 1 会话 IC 须有超过九个配对资产。IC 曲线不会自动触发迁移。 |
+| `out_of_sample_validation` → `observe_only` | 理由、报告引用、同一因子定义及数据版本的评价报告。至少一个样本外截面有验收期限的有效秩 IC。 |
+| `observe_only` → `backtest_selectable` | 理由、审核报告引用和同版本样本外评价。至少一个截面在验收期限上同时有有效秩 IC 和超过九个配对资产。 |
 | 退回前一级 | 记录退回理由。退回 `observe_only` 立即停止新选用，历史引用和迁移记录保留。 |
 
-1 会话 IC 是[审批规则](../python/fertile_finance/domain/factor_approvals.py)中后两次晋级的证据要求。研究者可只评价 2、7、13、37 会话，在转入 `out_of_sample_validation` 时随协议引用传入 `report` 存档。持有者经单独发布审批即可在因子页查阅训练和验证序列。这些步骤都不要求补算 1 会话 IC。若再申请晋级，另交含该期限的合格评价，例如 `horizons=(1, 2, 7, 13, 37)`。登记、展示和观察不授予回测选用或交易权限。
+设验收期限为 `h`，从决策到收益终点至少要在同一样本外窗口内有 `h + 1` 个按序会话。审核核对会话边界、决策时点、该期限的逐期 `ic` 和同一截面的 `ic_pairs`。有效秩 IC 须为 [−1, 1] 内的有限 Decimal，至少两个配对，配对数不得超过可评分数。常量序列没有有效 IC。零值或负值仍是有效观测，研究结论由审核人独立判断。分组日收益、其他期限的配对数、跨窗拼接和窗口均值都不能替代同一截面的证据。例如选择 7 会话，1 会话有十对、7 会话只有九对且 IC 有效，只能获准观察。
 
-F7 的新选用入口可调用 `select_for_backtest(factor_id, version)`，只有 `backtest_selectable` 返回定义。目录随调用实例保存在内存中。需要跨进程保存记录的调用方持久化其版本、证据和迁移记录。历史复现继续读取原定义和报告引用。
+研究者仍可只评价 2、7、13、37 会话。转入 `out_of_sample_validation` 时可随协议引用传入 `report` 存档，持有者经单独发布审批即可在因子页查阅获准摘要、训练和验证序列。以上步骤均不要求报告包括验收期限。若登记了 7 会话，上述评价满足样本外条件即可申请后两次晋级。未指定期限的旧版本申请晋级仍须提交 1 会话证据。
+
+F7 的新选用入口可调用 `select_for_backtest(factor_id, version)`，只有 `backtest_selectable` 返回定义。目录随调用实例保存在内存中。跨进程复核使用下方的独立审批账本。历史复现继续读取原定义和报告引用。登记、计算完成或获得展示许可都不会自动晋级。任何研究状态均不授予交易权限。
 
 ## 跨进程保管独立审批
 
-使用 [DurableFactorCatalog](../python/fertile_finance/runtime/research/factor_store.py) 复用上表的领域校验。它在独立的 0700 目录保存 `factor-review.v1`，没有在线审批开关。持有审核根写权限的本机研究审核人须逐项核实证据，另存最新 head 作为恢复参照。reviewer 为本机审核角色代号，不能替代操作系统身份或授权。以下片段接在已有的 `definition`、`report` 准备步骤之后。使用全新目录，示例停在观察期。
+使用 [DurableFactorCatalog](../python/fertile_finance/runtime/research/factor_store.py) 复用上表的领域校验。它在独立的 0700 目录保存 `factor-review.v1`，没有在线审批开关。持有审核根写权限的本机研究审核人须逐项核实证据，另存最新 head 作为恢复参照。reviewer 为本机审核角色代号，不能替代操作系统身份或授权。以下片段使用全新目录，示例停在观察期。先准备 `factor` 及其定义，在独立核准的样本外评价环节再使用 `sessions` 和 `windows`。
 
 ```python
+from decimal import Decimal
 from fertile_finance.domain.factor_approvals import ResearchState
+from fertile_finance.factor_evaluation import evaluate_factor
 from fertile_finance.runtime.research.factor_store import DurableFactorCatalog, EMPTY
 
 store = DurableFactorCatalog(audit_root)
-head = store.register(definition, expected=EMPTY, reviewer="research")
+definition = factor.definition
+head = store.register(definition, expected=EMPTY, reviewer="research", approval_horizon=7)
 key = definition.factor_id, definition.version
 head = store.transition(
     *key, ResearchState.OUT_OF_SAMPLE_VALIDATION,
     expected=head, reviewer="protocol-review",
     reason="冻结方案及样本边界", evidence_ref="protocol-v1",
+)
+report = evaluate_factor(
+    factor, sessions, windows, cost_bps=Decimal("0.15"), horizons=(2, 7, 13, 37)
 )
 head = store.transition(
     *key, ResearchState.OBSERVE_ONLY,
@@ -82,8 +92,11 @@ head = store.transition(
     reason="独立核对同一版样本外截面", evidence_ref="evaluation-v1", report=report,
 )
 review = DurableFactorCatalog(audit_root).read(expected=head)
+assert review.catalog.get(*key).approval_horizon == 7
 assert review.catalog.get(*key).state == ResearchState.OBSERVE_ONLY
 ```
+
+审核账本的首次 `register` 动作存入非默认 `approval_horizon`。显式 1 和缺省都沿用原字节，旧登记及其摘要无须改写。恢复含自选期限的账本需使用支持该字段的审核程序。外部保管的 head 可核对这本账内登记和迁移的先后，无法证明其他账本、程序或人员此前未看过结果。审核人仍须在独立的受权环境核对事前协议、数据许可、留出揭示记录、交易日历及逐标的原始配对，按原版输入复算。缺少必要证据时停止审批。
 
 每项写入均在本机锁内比对前驱，先写评价及关联证据，再提交审核项。日志上限 10,000 项，每项最多 64 KiB。关联日线研究报告仍限 16 MiB。私有评价按原带类型编码保存，审核项的 `evaluation` 与读页的 `evaluation_id` 均为整份编码的 SHA-256。
 
@@ -134,11 +147,12 @@ python -B -m fertile_finance.runtime.research.distributed factors --root "$AUDIT
 python -B -m fertile_finance.runtime.research.distributed factors --root "$AUDIT" \
   --data-root "$FERTILE_DATA_ROOT" --approval "$APPROVAL"
 python -B -m unittest discover -s tests -p 'test_factor_store*.py'
+python -B -m unittest discover -s tests -p test_factor_approval_horizon.py
 ```
 
 用本地已构建的同版二进制核对[合成长窗](../tests/test_factor_store_dense.py)时，设置 `FINANCE_API_BIN` 为 `finance-api` 的绝对路径后再运行上述单测。测试在临时目录登记训练和验证各 1,537 个会话的报告，以新进程复核审批并发布，再通过隔离的环回 API 分页和按摘要查详情，逐点比对日期、IC 和净值。不设置该变量时只跳过 HTTP 验证。
 
-读回 API 时按 `factor_id,version` 查历史引用，核对 `/api/v1/research/plans` 的同一报告摘要。不得把同名、同窗口或最新计划当成一份证据。
+读回私有 `GET /api/v1/factors` 时按 `factor_id,version` 查历史引用。普通因子从 `details.approval_horizon` 读取冻结期限，字段缺省为 1。保留 `details` 中除 `history` 以外的全部字段核对 `object_ref` 摘要，不能在计算摘要前补写默认值。历史研究登记没有验收期限。该字段只描述审批规则，不携带留出得分、配对明细或曲线。关联日线研究时再核对 `/api/v1/research/plans` 的同一报告摘要。不得把同名、同窗口或最新计划当成一份证据。
 
 ## 月频动量
 

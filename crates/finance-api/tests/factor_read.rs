@@ -125,6 +125,77 @@ async fn factor_read_filters_pages_and_preserves_research_state_and_precision() 
 }
 
 #[tokio::test]
+async fn factor_read_binds_the_registered_horizon_independently_of_reports() {
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(dir.path());
+    let path = "/api/v1/factors?factor_id=synthetic.factor&version=2.0.0";
+    let mut data = snapshot();
+    let entry = &mut data["factors"][0];
+    entry["details"]["approval_horizon"] = json!(37);
+    let mut details = entry["details"].clone();
+    details.as_object_mut().unwrap().remove("history");
+    let material = json!({
+        "factor_id": entry["factor_id"], "version": entry["version"], "details": details,
+    });
+    let digest = Sha256::digest(serde_json::to_vec(&material).unwrap());
+    entry["object_ref"] = json!({
+        "kind": "factor_definition", "id": entry["factor_id"], "version": entry["version"],
+        "digest": format!("sha256:{digest:x}"),
+    });
+    write_snapshot(dir.path(), &data);
+    let (status, page) = get(&app, path).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["items"], json!([data["factors"][0]]));
+    // A separately approved report may contain only one-session IC.
+    let (status, page) = get(
+        &app,
+        "/api/v1/factors/synthetic.factor/evaluations?version=2.0.0",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["items"], json!([evaluation("fit", "2.0.0")]));
+
+    data["factors"][0]["details"]["approval_horizon"] = json!(7);
+    write_snapshot(dir.path(), &data);
+    assert_eq!(get(&app, path).await.0, StatusCode::INTERNAL_SERVER_ERROR);
+    for bad in [
+        Value::Null,
+        json!(0),
+        json!(-1),
+        json!(true),
+        json!("37"),
+        json!(u64::from(u32::MAX) + 1),
+    ] {
+        let mut malformed = snapshot();
+        malformed["factors"][0]["details"]["approval_horizon"] = bad;
+        write_snapshot(dir.path(), &malformed);
+        let (status, body) = get(&app, path).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body["error"]["code"], "factor_snapshot_invalid");
+        assert!(body.get("items").is_none());
+    }
+}
+
+#[test]
+fn approval_horizon_is_optional_only_for_normal_factor_details() {
+    let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+    let kinds = &spec["components"]["schemas"]["FactorDetails"]["oneOf"];
+    let horizon = &kinds[0]["properties"]["approval_horizon"];
+    assert_eq!(horizon["type"], "integer");
+    assert_eq!(horizon["minimum"], 1);
+    assert_eq!(horizon["maximum"], u32::MAX);
+    assert!(
+        !kinds[0]["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("approval_horizon"))
+    );
+    assert!(kinds[1]["properties"].get("approval_horizon").is_none());
+}
+
+#[tokio::test]
 async fn factor_read_without_snapshot_is_empty_and_never_writes() {
     let dir = tempfile::tempdir().unwrap();
     let app = app(dir.path());

@@ -31,6 +31,7 @@
 |`domain/research_factors.py::PointInTimeFactor`、`validate_factor_snapshot`|先按资产索引观测和成员版本。只读决策时点已公布的成员和得分。`observation_ts ≤ first_available_ts ≤ decision_ts`。未来目标期单存，预期形成后可先于实际值可见。预热不足、缺值和退市成分按冻结口径处理|建索引按历史排序。逐资产查可用记录，禁止跳过未知值找未来补齐。`test_factor_pit.py`、`test_research_factors.py`|
 |`domain/research_stats.py::rank_correlation`|取成对可用值，平均秩处理并列，用两倍秩的整数协方差除以方差乘积平方根。少于两对或任一常量返回 `None`|O(A log A)，`test_factor_evaluation.py`。同分组顺序与 IC 并列规则分开处理|
 |`domain/factor_evaluation.py::evaluate_factor`|对每窗每会话，标的当时得分与 1、5、20 个会话的前向简单收益做截面 Rank IC。禁止跨窗标签。冗余用同一时点本因子与同类得分的配对秩相关。报告有效对数、可评分覆盖及缺失|令同类数为 P，排序主项 O(T·(P+1)·A log A)，预先给定快照。`_quantile_weights` 按分数、资产代号排序，余数优先前组，人数不足留现金。`test_factor_evaluation.py`|
+|`domain/factor_horizons.py::evaluate_factor`、`domain/factor_approvals.py`|本地评价可自选多个正整数会话期限。`h` 会话收益用同窗第 `i` 与第 `i+h` 期价格配对。人工审批仅核对登记时固定的一个期限及该截面的有效配对数。|额外 H 个期限的排序主项 O(T·H·A log A)。`test_factor_horizons.py`、`test_factor_approval_horizon.py`|
 |`_portfolio_period`、`_drifted_weights`|等权组与当时有价格的合格成员等权基准分别从现金起算。换手 `Σ abs(目标权重−漂移后权重)`，费率 `换手×bp/10000`，费后 `(1+毛收益)(1−费率)−1`。单窗口末不虚构一次清仓|每期 O(A log A) 上界。缺持有资产的下一期价会中断收益及漂移链。费率耗尽权益拒绝。`test_factor_read.py` 复核读回|
 |`domain/research_metrics.py::daily_risk_free,excess_returns` 及 `research_stats.sharpe_ratio`|相邻收盘简单收益减区间起点已发布的最近利率。有效年化转日 `(1+r)^(1/252)−1`，日频原值直用。Sharpe 为日超额均值除以样本标准差再乘 √252|发布排序后顺序对齐。少于两点、缺值或零方差不报告。显式无 RF 与有 RF 但缺发布记录分开。`test_research_metrics.py`、`test_research_precision.py`|
 |`domain/research_windows.py::coverage_windows`、`domain/factor_analysis.py::analyze_factors`|按日历而非实际记录数核对覆盖，在完整窗口比较收益、回撤、超额和换手。French 因子时间序列回归按共同交易日对齐，统计库估计另列|窗口扫描按样本和窗口数增长。`statsmodels`、`scipy` 为锁定研究组，仅离线统计诊断。`test_research_windows.py`、`test_factor_analysis.py`|
@@ -89,7 +90,7 @@ PY
 - **实际日线模板**。`domain/daily_ridge.py::fit` 用滞后 n 根、1 根的收益预测下一根收益。特征及目标按每百万份离散、半数取偶并裁到 ±1,000,000。两列无截距岭回归，`(XᵀX+10000·样本数·I)⁻¹Xᵀy`，对角线正则是每样本 1 bp 的平方。按历史成员构造 T×A 的样本，主要成本为成员排序和逐项整型积。最终估值用原价格，以最大候选窗共同预热。CPU 重算与授权设备的整数积对照，`winner` 取验证段 1 期 Rank IC 较高者，平手取短窗。
 - **实际有界搜索**。`domain/research_search.freeze_round` 校验全部先前批次后再扩展。网格按序号等距，单点靠左取中。随机按种子无放回。Sobol 一维 Gray 码移位后离散去重。贝叶斯先以 Sobol 热身，再用一维指数核、相邻观测的条件矩与均值加两倍标准差，批内暂填均值。只接受有界的显式候选集，当前最多 12 个。普通排序 O(K log K)，贝叶斯逐次重估扫描候选，整轮重放成本随批次增长。`selection_diagnostics` 记录并列数、边界和试过的邻点，不能把未试的邻点插值当证据。
 - **合成审计**。`domain/research_search_audit.py` 在不接触最终留出的开发分区做滚动训练和验证，按成本、延迟、基准和成员变动重算。`domain/research_search_statistics.py::excess_diagnostics,holm,cscv` 用折内循环块共享重采样位置。B 次采样按 O(BKT) 量级，Holm 将升序的 p 值乘剩余比较数再取累计最大并截到 1。CSCV 在偶数 F 折枚举 `C(F,F/2)` 个分割，验胜者在互补半区的表现，低于或等于中位数计入 PBO。退化、同质、缺完整矩阵或有效块不足时按各自条件不给出估计。见 [搜索对照](research-search.md) 和 `test_research_search*.py`。这些诊断未自动加入真实事件报告。
-- **独立审批**。`factor_approvals.FactorResearchCatalog.transition` 只允许相邻状态迁移。后两次前进须提供同定义、同数据的样本外 1 期 IC。进入可回测还要求至少一次有定义的 IC 使用超过九个有效配对。新事件模板没有截面 IC，不能越过该条件。见 [评价和人工审核](factor-research.md)。
+- **独立审批**。`FactorResearchCatalog.register` 首次登记时固定唯一的 `approval_horizon`，缺省及旧登记为 1 个会话。后两次晋级须提供同定义、同数据的样本外证据。验收期限为 `h` 时，决策和第 `h` 个后续会话都须在同一窗口内。进入可回测还要求至少一个截面在该期限有有效 IC 且配对超过九个。单资产事件模板没有截面 IC，不能越过该条件。见[评价和人工审核](factor-research.md#因子版本与状态)。
 
 ## 对照与故障定位
 
