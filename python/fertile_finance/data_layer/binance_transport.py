@@ -19,6 +19,7 @@ import sys
 import time
 from typing import TYPE_CHECKING
 
+from .frame_queue import FrameBacklog, FrameQueue
 from ..core.source_events import observe, record
 
 if TYPE_CHECKING:
@@ -124,15 +125,7 @@ async def watch_stream(
 
     if "@depth" in url:
         raise FetchFailure()
-    queue = asyncio.Queue(maxsize=256)
-    overflow = False
-
-    def enqueue(raw: bytes) -> None:
-        nonlocal overflow
-        if len(raw) > MAX_WS_FRAME or queue.full():
-            overflow = True
-        elif not overflow:
-            queue.put_nowait((time.time_ns(), raw))
+    queue = FrameQueue(256, MAX_WS_FRAME, 30)
 
     config = WebSocketConfig(
         url=url,
@@ -145,7 +138,7 @@ async def watch_stream(
         try:
             async with asyncio.timeout(10):
                 socket = await WebSocketClient.connect(
-                    asyncio.get_running_loop(), config, enqueue
+                    asyncio.get_running_loop(), config, queue.enqueue
                 )
         except WebSocketClientError as error:
             # Nautilus v1.231 exposes upgrade failures as a string from TransportError.
@@ -171,12 +164,14 @@ async def watch_stream(
     requested = set()
     try:
         async with asyncio.TaskGroup() as snapshots:
-            while socket.is_active() and not overflow:
+            while socket.is_active():
                 try:
-                    received, raw = await asyncio.wait_for(queue.get(), timeout=0.25)
+                    received, raw = await queue.get()
                 except TimeoutError:
                     continue
-                if not socket.is_active() or overflow:
+                except FrameBacklog:
+                    break
+                if not socket.is_active():
                     break
                 data = json.loads(raw)["data"]
                 symbol = data["s"]
@@ -226,7 +221,7 @@ async def collect_market(
     symbols: tuple[str, ...],
     emit_frame: Callable[[dict], None],
 ) -> None:
-    params = (
+    params: dict[str, str | int] = (
         {"symbols": json.dumps(symbols, separators=(",", ":"))}
         if market.name == SPOT.name
         else {}

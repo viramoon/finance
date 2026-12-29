@@ -7,8 +7,13 @@ from http.client import HTTPException, HTTPSConnection
 import json
 import sys
 import time
+from typing import TYPE_CHECKING
 
+from .frame_queue import FrameBacklog, FrameQueue
 from ..core.source_events import observe, record, status_error
+
+if TYPE_CHECKING:
+    from nautilus_trader.core.nautilus_pyo3 import WebSocketClient
 
 _HOST = "api.hyperliquid.xyz"
 _COINS = ("BTC", "ETH", "SOL")
@@ -53,36 +58,44 @@ class _NautilusSession:
     channels = _LIVE_CHANNELS
 
     def __init__(self, transport_error):
-        self._messages = asyncio.Queue(maxsize=512)
-        self._overflow = False
-        self._client = None
+        self._messages = FrameQueue(512, _MAX_MESSAGE, 45)
+        self._client: WebSocketClient | None = None
         self._transport_error = transport_error
 
     def _on_message(self, data):
-        if self._messages.full() or len(data) > _MAX_MESSAGE:
-            self._overflow = True
-        elif not self._overflow:
-            self._messages.put_nowait((time.time_ns(), data))
+        self._messages.enqueue(data)
+
+    def _connected(self):
+        client = self._client
+        if client is None or client.is_closed() or client.is_reconnecting():
+            raise SessionLost("WebSocket closed")
+        return client
 
     async def send(self, payload):
         try:
-            await asyncio.wait_for(self._client.send_text(payload), timeout=_TIMEOUT)
+            await asyncio.wait_for(
+                self._connected().send_text(payload), timeout=_TIMEOUT
+            )
         except (self._transport_error, RuntimeError, OSError, TimeoutError):
             raise SessionLost("subscription write failed") from None
 
     async def receive(self):
         while True:
-            if self._overflow:
+            if self._messages.failed:
                 raise SessionLost("WebSocket receive queue exceeded limit")
-            if self._client.is_closed() or self._client.is_reconnecting():
-                raise SessionLost("WebSocket closed")
+            self._connected()
             try:
-                return await asyncio.wait_for(self._messages.get(), timeout=0.25)
+                item = await self._messages.get()
             except TimeoutError:
                 continue
+            except FrameBacklog:
+                raise SessionLost("WebSocket receive queue exceeded limit") from None
+            self._connected()
+            return item
 
     async def close(self):
-        await self._client.disconnect()
+        if self._client is not None:
+            await self._client.disconnect()
 
 
 async def _connect():

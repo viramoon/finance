@@ -175,16 +175,25 @@ class Progress:
                     "INSERT INTO trial_attempts SELECT ?,?,?,?,?,?,policy FROM trial_identity WHERE id=1",
                     (stamp, offset, self.plan, result, count, targets),
                 )
-            self.db.execute(
-                "INSERT OR REPLACE INTO trial_heartbeat VALUES(1,?,?,?,?,?,?)",
-                (stamp, state, offset, self.plan, self.verified, int(self.follow)),
-            )
+            self._write_heartbeat(state, offset, stamp, now)
+
+    def _write_heartbeat(self, state, offset, stamp, now):
+        self.db.execute(
+            "INSERT OR REPLACE INTO trial_heartbeat VALUES(1,?,?,?,?,?,?)",
+            (stamp, state, offset, self.plan, self.verified, int(self.follow)),
+        )
         self.state = state
         self.next_write = now + 15_000_000_000
 
 
 class Decisions(Progress):
     """Record short lived exits even when they fall between health samples."""
+
+    def stage_frame(self, offset: int, *, caught_up: bool):
+        # Share the checkpoint transaction. A nested 'with db' would commit
+        # the targets early. The caller advances self.offset on commit only.
+        state = "following" if caught_up else "rebuilding"
+        self._write_heartbeat(state, offset, time.time_ns(), time.monotonic_ns())
 
     def __enter__(self):
         return self

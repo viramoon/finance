@@ -1,7 +1,7 @@
 use std::{
     collections::{HashSet, VecDeque},
     fs::File,
-    io::BufReader,
+    io::{self, BufReader, Write},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -154,6 +154,21 @@ struct DisplayEvent {
     event: Event,
 }
 
+// Match the exact JSON quota without allocating a second copy of the event.
+#[derive(Default)]
+struct DisplayBytes(usize);
+
+impl Write for DisplayBytes {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 struct LiveQualityReport {
     expires: Instant,
     report: QualityReport,
@@ -201,6 +216,18 @@ impl MarketIngress {
         instrument: &Instrument,
         capability: &Capability,
     ) -> Result<PublishResult> {
+        self.publish_with_display(event, instrument, capability, |_| {})
+    }
+
+    /// Borrow the admitted event for an authorized live observer, without
+    /// cloning the payload or exposing record-only products.
+    pub(crate) fn publish_with_display(
+        &mut self,
+        event: Event,
+        instrument: &Instrument,
+        capability: &Capability,
+        display: impl FnOnce(&Event),
+    ) -> Result<PublishResult> {
         ensure!(
             event.source == self.policy.source
                 && event.product == self.policy.product
@@ -210,15 +237,18 @@ impl MarketIngress {
         event.validate_against(instrument, capability)?;
         self.source_latest = Some(SourceObservation::from(&event));
 
-        let result = if let Some(writer) = &mut self.writer {
-            PublishResult::Staged(writer.append(&event)?)
+        let (result, bytes) = if let Some(writer) = &mut self.writer {
+            let (position, bytes) = writer.append_with_size(&event)?;
+            (PublishResult::Staged(position), bytes)
         } else if self.policy.display_live {
-            PublishResult::DisplayOnly
+            let mut bytes = DisplayBytes::default();
+            serde_json::to_writer(&mut bytes, &event)?;
+            (PublishResult::DisplayOnly, bytes.0)
         } else {
-            PublishResult::Denied
+            return Ok(PublishResult::Denied);
         };
         if self.policy.display_live {
-            self.retain_display(event)?;
+            self.retain_display(event, bytes, display);
         }
         Ok(result)
     }
@@ -359,9 +389,8 @@ impl MarketIngress {
         }
     }
 
-    fn retain_display(&mut self, event: Event) -> Result<()> {
+    fn retain_display(&mut self, event: Event, bytes: usize, display: impl FnOnce(&Event)) {
         self.expire_display();
-        let bytes = serde_json::to_vec(&event)?.len();
         if bytes <= DISPLAY_BYTES {
             while self.display.len() >= DISPLAY_EVENTS || self.display_bytes + bytes > DISPLAY_BYTES
             {
@@ -373,8 +402,12 @@ impl MarketIngress {
                 event,
             });
             self.display_bytes += bytes;
+            let retained = self.display.back().expect("just retained display event");
+            display(&retained.event);
+        } else {
+            // The retention limit does not restrict immediate delivery.
+            display(&event);
         }
-        Ok(())
     }
 
     fn remove_display_front(&mut self) {
@@ -671,6 +704,42 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(temp.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn display_uses_the_exact_json_budget_and_observes_only_admitted_events() {
+        let (instrument, capability, event, mut policy) = fixture();
+        let bytes = serde_json::to_vec(&event).unwrap().len();
+        for (record, display) in [(true, true), (false, true), (true, false), (false, false)] {
+            let root = tempfile::tempdir().unwrap();
+            policy.record_local = record;
+            policy.display_live = display;
+            let mut ingress = MarketIngress::open(root.path(), policy.clone()).unwrap();
+            let mut observed = 0;
+            for _ in 0..=DISPLAY_EVENTS {
+                ingress
+                    .publish_with_display(event.clone(), &instrument, &capability, |accepted| {
+                        assert_eq!(accepted, &event);
+                        observed += 1;
+                    })
+                    .unwrap();
+            }
+            let mut rejected = event.clone();
+            rejected.license = "other".parse().unwrap();
+            let result = ingress.publish_with_display(rejected, &instrument, &capability, |_| {
+                panic!("rejected event reached display")
+            });
+            assert!(result.is_err());
+            assert_eq!(observed, if display { DISPLAY_EVENTS + 1 } else { 0 });
+            assert_eq!(
+                ingress.display_bytes,
+                if display { bytes * DISPLAY_EVENTS } else { 0 }
+            );
+            assert_eq!(
+                ingress.flush().unwrap(),
+                record.then_some(DISPLAY_EVENTS as u64 + 1)
+            );
+        }
     }
 
     #[test]

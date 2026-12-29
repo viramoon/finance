@@ -172,16 +172,19 @@ class CrossAccountStrategyBase:
             self.on_timer(now_ns)
 
     def on_marks(self, marks, now_ns):
-        _ns(now_ns)
+        if self._marks(marks, now_ns):
+            self.on_timer(now_ns)
+
+    def _marks(self, marks, observed_ns):
+        _ns(observed_ns)
         parsed = [(self._slot(sid), _positive(px)) for sid, px in marks.items()]
         changed = False
         for slot, px in parsed:
-            if self._mark_times.get(slot.slot_id, -1) <= now_ns:
+            if self._mark_times.get(slot.slot_id, -1) <= observed_ns:
                 slot.update_mark(px)
-                self._mark_times[slot.slot_id] = now_ns
+                self._mark_times[slot.slot_id] = observed_ns
                 changed = True
-        if changed:
-            self.on_timer(now_ns)
+        return changed
 
     def on_mark(self, slot_id, price, now_ns):
         self.on_marks({slot_id: price}, now_ns)
@@ -359,9 +362,12 @@ def nautilus_slot_strategy(
                     self.coordinator._rate(
                         slot_id, data.funding_rate, data.ts_init, data.next_funding_ns
                     )
-                    self.coordinator.on_mark(
-                        slot_id, data.mark.as_decimal(), data.ts_init
+                    self.coordinator._marks(
+                        {slot_id: data.mark.as_decimal()}, data.ts_init
                     )
+                    # Keep source ordering, but never rewind risk checks to
+                    # the time a queued update was originally received.
+                    self.coordinator.on_timer(self.clock.timestamp_ns())
 
         def _watch(self, event):
             self.coordinator.on_timer(self.clock.timestamp_ns())
@@ -413,18 +419,20 @@ def nautilus_slot_strategy(
         def on_mark_price(self, mark_price):
             if mark_price.instrument_id == instrument_id:
                 with localcontext(LEDGER_CONTEXT):
-                    self.coordinator.on_mark(
-                        slot_id, mark_price.value.as_decimal(), mark_price.ts_init
+                    self.coordinator._marks(
+                        {slot_id: mark_price.value.as_decimal()}, mark_price.ts_init
                     )
+                    self.coordinator.on_timer(self.clock.timestamp_ns())
 
         def on_funding_rate(self, funding_rate):
             if funding_rate.instrument_id == instrument_id:
-                self.coordinator.on_funding_rate(
+                self.coordinator._rate(
                     slot_id,
                     funding_rate.rate,
                     funding_rate.ts_init,
                     funding_rate.next_funding_ns,
                 )
+                self.coordinator.on_timer(self.clock.timestamp_ns())
 
         def on_order_filled(self, event):
             slot = self.coordinator.group.slots[slot_id]

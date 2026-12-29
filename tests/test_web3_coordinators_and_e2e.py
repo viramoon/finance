@@ -403,6 +403,49 @@ class CoordinatorTests(unittest.TestCase):
             self.assertTrue(s.snapshot()["fenced"])
             self.assertTrue(s.gate.pending(s.group))
 
+    def test_queued_native_updates_cannot_requote_on_expired_books(self):
+        class Actor:
+            def __init__(self, config):
+                self.clock = Mock()
+                self.clock.timestamp_ns.return_value = NOW + 101
+
+        class Update(SimpleNamespace):
+            pass
+
+        for callback in ("on_mark_price", "on_funding_rate", "on_data"):
+            with self.subTest(callback=callback):
+                s = self.start(age=100)
+                assert isinstance(s, TwoSidedQuoter)
+                bid, _ = s.quote(LADDER, NOW)
+                s.on_terminal(bid.order_id, "post_only", NOW + 1)
+                # The next event would normally place a replacement bid. This
+                # one sat in the native queue until both books had expired.
+                sid = "right" if callback == "on_data" else "left"
+                with patch(
+                    "fertile_finance.runtime.web3_strategy.import_module",
+                    return_value=SimpleNamespace(Strategy=Actor),
+                ):
+                    strategy = nautilus_slot_strategy(sid, "SYN", None)
+                strategy.bind(s)
+                strategy._binance_update = Update
+                price = SimpleNamespace(as_decimal=lambda: D(101))
+                update = Update(
+                    instrument_id="SYN",
+                    value=price,
+                    mark=price,
+                    rate=D("0.001"),
+                    funding_rate=D("0.001"),
+                    next_funding_ns=NOW + HOUR,
+                    ts_init=NOW + 2,
+                )
+                getattr(strategy, callback)(update)
+                self.assertEqual(len(self.channel.sent), 2)
+                self.assertTrue(s.supervisor.paused)
+                self.assertTrue(s.gate.is_fenced(s.group))
+                self.assertFalse(s.gate.pending(s.group))
+                if callback != "on_mark_price":
+                    self.assertEqual(s.funding[sid].observed_ns, NOW + 2)
+
     def test_partial_fill_retains_resting_quantity_and_async_inventory_reduction(self):
         s = self.start(cap=D(100))
         assert isinstance(s, TwoSidedQuoter)

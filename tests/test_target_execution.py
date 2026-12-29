@@ -8,6 +8,7 @@ from importlib.util import find_spec
 import json
 import os
 from pathlib import Path
+import queue
 import sqlite3
 import subprocess
 import sys
@@ -1322,6 +1323,173 @@ class PaperAdapterTests(unittest.TestCase):
             execution.run(root, policy, True, intraday=True)
         self.assertFalse(self.messages)
 
+    def _rebuilding_input(self):
+        from fertile_finance.runtime import trial
+
+        root = Path(self.enterContext(TemporaryDirectory()))
+        policy, path = self._trial_files(root)
+        db = self.enterContext(closing(sqlite3.connect(path)))
+        trial.setup(db, decisions=True)
+        stamp = db.execute("SELECT signal_ns FROM execution_targets").fetchone()[0]
+        trial.record_frame(db, 7, PLAN, stamp, "ib_minutes", True)
+        trial.Progress(db, PLAN, True).beat("rebuilding", 7)
+        return root, policy, db
+
+    def test_intraday_waits_for_catchup_and_only_submits_the_latest_frame(self):
+        from fertile_finance.runtime import trial
+
+        root, policy, db = self._rebuilding_input()
+        clock = Mock(wraps=time)
+        stamp = str(time.time_ns())
+
+        def advance(interval):
+            if clock.sleep.call_count > 1:
+                raise KeyboardInterrupt
+            self.assertLessEqual(interval, 0.05)
+            self.trade.connect.assert_not_called()
+            with db:
+                db.execute("UPDATE decision_checkpoint SET replay_offset=8")
+                db.execute(
+                    "INSERT INTO execution_targets VALUES (?,?,?,?,?,?,?)",
+                    (8, PLAN, SYMBOL, stamp, 5, "10.00", stamp),
+                )
+                trial.record_frame(db, 8, PLAN, stamp, "ib_minutes", True)
+                trial.Progress(db, PLAN, True).beat("following", 8)
+
+        clock.sleep.side_effect = advance
+        with (
+            patch.object(execution, "time", clock),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            execution.run(root, policy, True, intraday=True)
+        self.assertEqual(
+            [m.order.orderRef for m in self.messages], [execution.batch(db, 8)[0].key()]
+        )
+
+    def test_intraday_rebuilding_wait_is_bounded_even_with_fresh_heartbeat(self):
+        root, policy, _ = self._rebuilding_input()
+        clock = Mock(wraps=time)
+        clock.monotonic.side_effect = [1, 46]
+        clock.sleep.return_value = None
+        with (
+            patch.object(execution, "time", clock),
+            self.assertRaisesRegex(Halt, "inactive_decision"),
+        ):
+            execution.run(root, policy, True, intraday=True)
+        self.trade.connect.assert_not_called()
+        self.assertFalse(self.messages)
+
+    def test_intraday_heartbeat_must_certify_the_exact_checkpoint(self):
+        root, policy, db = self._rebuilding_input()
+        with db:
+            db.execute("UPDATE trial_heartbeat SET state='following',replay_offset=6")
+        with self.assertRaisesRegex(Halt, "inactive_decision"):
+            execution.run(root, policy, True, intraday=True)
+        self.assertFalse(self.messages)
+
+    def test_daily_follower_waits_across_fragmented_input_and_availability(self):
+        from fertile_finance.runtime import trial
+
+        root = Path(self.enterContext(TemporaryDirectory()))
+        policy, path = self._trial_files(root, empty=True)
+        db = self.enterContext(closing(sqlite3.connect(path)))
+        trial.setup(db, decisions=True)
+        progress = trial.Decisions(db, PLAN, True)
+        progress.beat("following", 7)
+        states = iter(("partial_input", "awaiting_time", "following", None))
+
+        def advance(_):
+            state = next(states)
+            if state is None:
+                raise KeyboardInterrupt
+            self.assertFalse(self.messages)
+            self.assertEqual(self.trade.connect.call_count, 1)
+            if state != "following":
+                progress.beat(state, 7)
+                return
+            stamp = str(time.time_ns())
+            with db:
+                db.execute("UPDATE decision_checkpoint SET replay_offset=8")
+                db.execute(
+                    "INSERT INTO execution_targets VALUES (?,?,?,?,?,?,?)",
+                    (8, PLAN, SYMBOL, stamp, 5, "10.00", stamp),
+                )
+                trial.record_frame(db, 8, PLAN, stamp, "other", True)
+                progress.stage_frame(8, caught_up=True)
+
+        with self.assertRaises(KeyboardInterrupt):
+            execution.run(root, policy, True, wait_for_input=advance)
+        self.assertEqual(
+            [m.order.orderRef for m in self.messages], [execution.batch(db, 8)[0].key()]
+        )
+
+    def test_changing_catchup_states_does_not_restart_the_deadline(self):
+        from fertile_finance.runtime import trial
+
+        root, policy, db = self._rebuilding_input()
+        progress = trial.Progress(db, PLAN, True)
+        states = iter(("partial_input", "awaiting_time", "following"))
+        clock = Mock(wraps=time)
+        clock.monotonic.side_effect = [0, 10, 25, 45]
+        with (
+            patch.object(execution, "time", clock),
+            self.assertRaisesRegex(Halt, "inactive_decision"),
+        ):
+            execution.run(
+                root,
+                policy,
+                True,
+                intraday=True,
+                wait_for_input=lambda _: progress.beat(next(states), 7),
+            )
+        self.trade.connect.assert_not_called()
+        self.assertFalse(self.messages)
+
+    def test_daily_paper_rejects_intermediate_frame_but_accepts_finished_replay(self):
+        root, policy, db = self._rebuilding_input()
+        with db:
+            db.execute("UPDATE trial_frames SET input_kind='replay',following=0")
+        for state, following, offset in [
+            ("rebuilding", 1, 7),
+            ("halted", 1, 7),
+            ("stopped", 1, 7),
+            ("partial_input", 1, 7),
+            ("awaiting_time", 1, 7),
+            ("following", 1, 6),
+            ("halted", 0, 7),
+            ("finished", 0, 6),
+        ]:
+            with db:
+                db.execute(
+                    "UPDATE trial_heartbeat SET state=?,following=?,replay_offset=?",
+                    (state, following, offset),
+                )
+            with (
+                self.subTest(state, following=following, offset=offset),
+                self.assertRaisesRegex(Halt, "inactive_decision"),
+            ):
+                execution.run(root, policy, False)
+        self.assertFalse(self.messages)
+        with db:
+            db.execute(
+                "UPDATE trial_heartbeat SET state='finished',following=0,replay_offset=7"
+            )
+        execution.run(root, policy, False)
+        self.assertEqual(len(self.messages), 1)
+
+    def test_rebuilding_does_not_defer_unconfirmed_order_reconciliation(self):
+        root, policy, _ = self._rebuilding_input()
+        _, name, _ = execution._paper_setup(policy, strict=True)
+        ledger = root / decision.STATE_DIRECTORY / (name + ".sqlite3")
+        with closing(sqlite3.connect(ledger)) as db, db:
+            execution.initialize(db)
+            t = execution.Target(2, PLAN, SYMBOL, "100", 5, "10", "100")
+            execution.journal(db, t, 2, Decimal("10.01"), "pending", None, 37)
+        wait = Mock(side_effect=AssertionError("pending order was not checked"))
+        with self.assertRaisesRegex(Halt, "order_unconfirmed"):
+            execution.run(root, policy, True, wait_for_input=wait)
+        self.assertFalse(self.messages)
+
     def test_intraday_closed_skip_is_durable_and_requires_minute_follow(self):
         from fertile_finance.runtime import trial
 
@@ -1985,6 +2153,62 @@ class PaperAdapterTests(unittest.TestCase):
             with self.assertRaisesRegex(Halt, "quote_changed"):
                 book.verify()
 
+    def test_queued_sdk_prices_age_before_the_decoder_runs(self):
+        sdk = paper_gateway.import_module("ibapi.client")
+        decoder = paper_gateway.import_module("ibapi.decoder")
+        incoming = paper_gateway.import_module("ibapi.message").IN
+        with (
+            paper_gateway.IBQuotes(ACCOUNT, {SYMBOL: 37}) as feed,
+            patch.object(time, "monotonic_ns", return_value=0) as clock,
+        ):
+
+            def delayed(client, request, *args):
+                client.wrapper.marketDataType(request, 1)
+                client.serverVersion_ = 219
+                client.decoder = decoder.Decoder(client.wrapper, 219)
+                for side, price in ((1, 10), (2, 11)):
+                    tick = decoder.TickPriceProto(
+                        reqId=request, tickType=side, price=price, size="1", attrMask=1
+                    )
+                    kind = sdk.PROTOBUF_MSG_ID + incoming.TICK_PRICE
+                    client.msg_queue.put(kind.to_bytes(4) + tick.SerializeToString())
+                clock.return_value = 3_000_000_001
+                # Run the pinned SDK's real queue/decoder/ack loop offline.
+                with (
+                    patch.object(client, "isConnected", return_value=False),
+                    patch.object(client, "disconnect"),
+                ):
+                    sdk.EClient.run(client)
+
+            with patch.object(paper_gateway._native()[1], "reqMktData", delayed):
+                book = feed.book(SYMBOL)
+            with self.assertRaisesRegex(Halt, "quote_changed"):
+                book.verify()
+
+    def test_sdk_inbox_overflow_fails_session_without_blocking_reader(self):
+        for limit in ("MAX_MESSAGES", "MAX_BYTES"):
+            with self.subTest(limit), paper_gateway.Gateway(ACCOUNT) as gw:
+                inbox = gw.client.msg_queue
+                setattr(inbox, limit, 1)
+                inbox.put(b"1")
+                with self.assertRaises(queue.Full):
+                    inbox.put(b"2")
+                self.assertEqual(inbox.qsize(), 1)
+                with self.assertRaisesRegex(Halt, "gateway_backlog"):
+                    gw.check_open_orders()
+
+    def test_sdk_skipped_decode_acknowledgement_invalidates_the_session(self):
+        with paper_gateway.Gateway(ACCOUNT) as gw:
+            inbox = gw.client.msg_queue
+            inbox.put(b"first")
+            inbox.put(b"second")
+            inbox.get()
+            # The pinned SDK skips msgLoopRec when it catches BadMessage.
+            with self.assertRaisesRegex(Halt, "invalid_gateway_message"):
+                inbox.get()
+            with self.assertRaisesRegex(Halt, "invalid_gateway_message"):
+                gw.check_open_orders()
+
     def _reservation(self, *, native=False):
         """Run a hook after the real pending COMMIT, before returning to the SDK."""
         root = Path(self.enterContext(TemporaryDirectory()))
@@ -2064,6 +2288,19 @@ class PaperAdapterTests(unittest.TestCase):
 
         self._assert_unsent("superseded", advance)
 
+    def test_daily_paper_rechecks_catchup_after_reservation(self):
+        from fertile_finance.runtime import trial
+
+        for state in ("rebuilding", "partial_input", "awaiting_time"):
+            with self.subTest(state):
+                self._reservation()
+                trial.setup(self.source, decisions=True)
+                progress = trial.Progress(self.source, PLAN, True)
+                progress.beat("following", 7)
+                self._assert_unsent(
+                    "inactive_decision", lambda: progress.beat(state, 7)
+                )
+
     def test_reservation_rechecks_file_and_retains_unsent_reference(self):
         self._reservation()
 
@@ -2125,6 +2362,33 @@ class PaperAdapterTests(unittest.TestCase):
         self._reservation()
         self._assert_unsent(
             "session_changed", self.gateway.client.wrapper.connectionClosed
+        )
+
+    def test_reservation_rejects_queued_account_update(self):
+        self._reservation()
+        self._assert_unsent(
+            "session_changed", lambda: self.gateway.client.msg_queue.put(b"update")
+        )
+
+    def test_reservation_rejects_partly_decoded_quote_even_if_queue_empty(self):
+        self._reservation(native=True)
+
+        def decoding():
+            assert isinstance(self.feed, paper_gateway.IBQuotes)
+            session = self.feed.session
+            assert session is not None
+            inbox = session.client.msg_queue
+            inbox.put(b"update")
+            inbox.get()
+            self.assertTrue(inbox.empty())
+
+        self._assert_unsent("quote_changed", decoding)
+
+    def test_reservation_rejects_dead_reader_with_socket_still_connected(self):
+        self._reservation()
+        self._assert_unsent(
+            "session_changed",
+            lambda: setattr(self.gateway.client, "reader", threading.Thread()),
         )
 
     def test_reservation_rechecks_order_id(self):

@@ -6,6 +6,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     fmt,
     path::Path,
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -14,6 +15,7 @@ use finance_market_protocol::{
     NonEmptyText, Reset, SchemaVersion, SettlementKind, SupplierSymbol, Token,
 };
 use serde::Deserialize;
+use tokio::time::Instant;
 
 use crate::{
     market_ingress::{
@@ -32,6 +34,7 @@ const RECORD_DEDUP_NS: u64 = 120_000_000_000;
 const DISPLAY_DEDUP_NS: u64 = 5_000_000_000;
 const MAX_TRADE_IDS: usize = 32_768;
 const RESTART_LOOKBACK: u64 = 65_536;
+const MAX_PIPE_LAG: Duration = Duration::from_secs(45);
 const CONTINUITY_UNKNOWN: &str = "continuity_unknown";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
@@ -219,6 +222,21 @@ impl fmt::Display for RejectedFrame {
 
 impl std::error::Error for RejectedFrame {}
 
+struct Connection {
+    receive_ts: u64,
+    started: Instant,
+}
+
+impl Connection {
+    // Compare elapsed times. The exchange clock is independent, and the
+    // transport clock may start at a synthetic epoch in an offline drill.
+    fn timely(&self, received: u64) -> bool {
+        received.checked_sub(self.receive_ts).is_some_and(|delta| {
+            self.started.elapsed().abs_diff(Duration::from_nanos(delta)) < MAX_PIPE_LAG
+        })
+    }
+}
+
 pub struct Hyperliquid {
     ingress: MarketIngress,
     policy: ProductPolicy,
@@ -226,7 +244,10 @@ pub struct Hyperliquid {
     assets: BTreeMap<Coin, Asset>,
     epoch_base: u64,
     session: u32,
-    connected_since: Option<u64>,
+    connection: Option<Connection>,
+    // All channels arrive through one ordered pipe. Preserve its last good
+    // time across reconnects. Historical replay has no real-time deadline.
+    live_watermark: Option<u64>,
     dedup_window: u64,
 }
 
@@ -284,8 +305,9 @@ impl Hyperliquid {
         capability.validate()?;
         let ingress = MarketIngress::open(data_root, policy.clone())?;
         // The high bits separate persisted epochs across WAL writer restarts.
+        let mut latest = receive_ts;
         let epoch_base = if let Some(generation) = ingress.writer_generation() {
-            restore_recent(data_root, &mut assets, receive_ts)?;
+            latest = restore_recent(data_root, &mut assets, receive_ts)?;
             generation
                 .checked_mul(1 << 32)
                 .context("Hyperliquid writer epoch exhausted")?
@@ -304,7 +326,8 @@ impl Hyperliquid {
             assets,
             epoch_base,
             session: 0,
-            connected_since: None,
+            connection: None,
+            live_watermark: (max_depth == 1).then_some(latest),
             dedup_window,
         })
     }
@@ -352,20 +375,44 @@ impl Hyperliquid {
 
     fn connect(&mut self, receive_ts: u64) -> Result<()> {
         ensure!(
-            self.connected_since.is_none(),
+            self.connection.is_none(),
             "duplicate Hyperliquid connected message"
         );
+        let connection = Connection {
+            receive_ts,
+            started: Instant::now(),
+        };
+        let receive_ts = self.control_time(receive_ts);
         if self.session == 0 {
             self.reset_streams(receive_ts, "subscription_started")?;
         }
-        self.connected_since = Some(receive_ts);
+        self.connection = Some(connection);
         Ok(())
     }
 
+    fn control_time(&mut self, received: u64) -> u64 {
+        let Some(last) = &mut self.live_watermark else {
+            return received;
+        };
+        // A rejected market frame may supply the disconnect timestamp.
+        // Never turn a bad clock into a new reset or recovery baseline.
+        if self
+            .connection
+            .as_ref()
+            .is_none_or(|session| session.timely(received))
+        {
+            *last = (*last).max(received);
+        }
+        *last
+    }
+
     pub fn disconnect(&mut self, receive_ts: u64) -> Result<()> {
-        let Some(started) = self.connected_since.take() else {
+        let Some(session) = &self.connection else {
             return Ok(());
         };
+        let started = session.receive_ts;
+        let receive_ts = self.control_time(receive_ts);
+        self.connection = None;
         let mut reports = Vec::new();
         for asset in self.assets.values_mut() {
             for channel in Channel::ALL {
@@ -436,15 +483,23 @@ impl Hyperliquid {
     }
 
     fn frame(&mut self, frame: &str, receive_ts: u64) -> Result<()> {
-        ensure!(
-            self.connected_since.is_some(),
-            "Hyperliquid frame outside a connected session"
-        );
+        let session = self
+            .connection
+            .as_ref()
+            .context("Hyperliquid frame outside a connected session")?;
+        if let Some(last) = self.live_watermark
+            && (receive_ts < last || !session.timely(receive_ts))
+        {
+            return Err(RejectedFrame.into());
+        }
         let epoch = self.epoch()?;
         // Validate an entire frame before touching the dedup cache, WAL or coverage state.
         let updates = self
             .prepare_updates(frame, receive_ts, epoch)
             .map_err(|_| RejectedFrame)?;
+        if let Some(last) = &mut self.live_watermark {
+            *last = receive_ts;
+        }
         for Update {
             coin,
             channel,
@@ -628,8 +683,9 @@ impl Hyperliquid {
     }
 }
 
-fn restore_recent(data_root: &Path, assets: &mut BTreeMap<Coin, Asset>, now: u64) -> Result<()> {
+fn restore_recent(data_root: &Path, assets: &mut BTreeMap<Coin, Asset>, now: u64) -> Result<u64> {
     let reader = WalReader::open(&wal_root(data_root), SOURCE, PRODUCT)?;
+    let mut latest = now;
     let cutoff = reader.durable_position();
     let mut cursor = cutoff.saturating_sub(RESTART_LOOKBACK);
     while cursor < cutoff {
@@ -641,6 +697,7 @@ fn restore_recent(data_root: &Path, assets: &mut BTreeMap<Coin, Asset>, now: u64
             .get();
         for record in page {
             let event = record.event;
+            latest = latest.max(event.receive_ts.get());
             let Some(asset) = assets
                 .values_mut()
                 .find(|asset| asset.instrument.instrument_id == event.instrument_id)
@@ -673,7 +730,7 @@ fn restore_recent(data_root: &Path, assets: &mut BTreeMap<Coin, Asset>, now: u64
             asset.streams[channel as usize].gap_from_ts = Some(received.saturating_add(1));
         }
     }
-    Ok(())
+    Ok(latest)
 }
 
 struct Update {
@@ -764,6 +821,141 @@ fn decode<'a, T: Deserialize<'a>>(body: &'a str, label: &str) -> Result<T> {
 #[cfg(test)]
 mod top_tests {
     use super::*;
+
+    const META: &str = r#"{"universe":[{"name":"BTC","szDecimals":5}]}"#;
+
+    fn clock_config() -> Config {
+        serde_json::from_str(
+            r#"{"coins":["BTC"],"policy":{
+            "source":"hyperliquid","product":"perp-public","license":"fixture",
+            "display_live":true,"record_local":false,"derive_non_display":false,
+            "backup_personal_drive":false}}"#,
+        )
+        .unwrap()
+    }
+
+    fn clock_feed(live: bool) -> Hyperliquid {
+        let open = if live {
+            Hyperliquid::open_live
+        } else {
+            Hyperliquid::open
+        };
+        open(Path::new("/unused"), clock_config(), META, 1).unwrap()
+    }
+
+    fn bbo(time: u64) -> String {
+        serde_json::json!({"channel":"bbo","data":{"coin":"BTC","time":time,
+            "bbo":[{"px":"12.1","sz":"1"},{"px":"12.3","sz":"3"}]}})
+        .to_string()
+    }
+
+    #[test]
+    fn live_preconnection_frame_cannot_close_a_pending_gap() {
+        let mut feed = clock_feed(true);
+        feed.connect(10).unwrap();
+        feed.frame(&bbo(1), 20).unwrap();
+        feed.disconnect(30).unwrap();
+        feed.connect(100).unwrap();
+        let reports = feed.ingress().quality().unwrap();
+        let before = feed.ingress().display_events().count();
+        assert!(feed.frame(&bbo(2), 99).unwrap_err().is::<RejectedFrame>());
+        assert_eq!(feed.ingress().display_events().count(), before);
+        assert_eq!(feed.ingress().quality().unwrap(), reports);
+        feed.frame(&bbo(2), 101).unwrap();
+        assert!(feed.ingress().quality().unwrap().iter().any(|r| r.outcome
+            == Some(RecoveryOutcome::BookRestoredFromSnapshot)
+            && r.to_ts.get() == 101));
+    }
+
+    #[test]
+    fn live_receive_clock_regression_cannot_publish_a_book_or_backdate_reset() {
+        let mut feed = clock_feed(true);
+        feed.connect(10).unwrap();
+        feed.frame(&bbo(1), 30).unwrap();
+        let before = feed.ingress().display_events().count();
+        assert!(feed.frame(&bbo(2), 20).unwrap_err().is::<RejectedFrame>());
+        assert_eq!(feed.ingress().display_events().count(), before);
+        feed.disconnect(20).unwrap();
+        assert_eq!(feed.ingress().display_events().count(), before + 3);
+        assert!(
+            feed.ingress()
+                .display_events()
+                .skip(before)
+                .all(|e| matches!(e.message, Message::Reset(_)) && e.receive_ts.get() >= 30)
+        );
+    }
+
+    #[test]
+    fn live_restart_cannot_backdate_the_committed_clock() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = clock_config();
+        cfg.policy.record_local = true;
+        let mut feed = Hyperliquid::open_live(temp.path(), cfg.clone(), META, 1).unwrap();
+        feed.connect(10).unwrap();
+        feed.frame(&bbo(1), 100).unwrap();
+        feed.ingress().flush().unwrap();
+        drop(feed);
+
+        let mut feed = Hyperliquid::open_live(temp.path(), cfg, META, 30).unwrap();
+        feed.connect(40).unwrap();
+        assert!(feed.frame(&bbo(2), 50).unwrap_err().is::<RejectedFrame>());
+        feed.frame(&bbo(2), 110).unwrap();
+        let reader = WalReader::open(&wal_root(temp.path()), SOURCE, PRODUCT).unwrap();
+        let records = reader.read_after(0, 32).unwrap();
+        assert!(
+            records
+                .windows(2)
+                .all(|rows| rows[0].event.receive_ts <= rows[1].event.receive_ts)
+        );
+        assert_eq!(records.last().unwrap().event.receive_ts.get(), 110);
+    }
+
+    #[test]
+    fn live_future_receipt_does_not_poison_the_next_session() {
+        let mut feed = clock_feed(true);
+        feed.connect(10).unwrap();
+        assert!(
+            feed.frame(&bbo(1), u64::MAX)
+                .unwrap_err()
+                .is::<RejectedFrame>()
+        );
+        feed.disconnect(u64::MAX).unwrap();
+        feed.connect(20).unwrap();
+        feed.frame(&bbo(1), 21).unwrap();
+        assert!(
+            feed.ingress()
+                .display_events()
+                .all(|e| e.receive_ts.get() <= 21)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_queue_age_uses_elapsed_time_and_replay_keeps_its_clock() {
+        let mut feed = clock_feed(true);
+        let mut replay = clock_feed(false);
+        for adapter in [&mut feed, &mut replay] {
+            adapter.connect(10).unwrap();
+        }
+        tokio::time::advance(std::time::Duration::from_secs(46)).await;
+        let delayed = 1_000_000_010;
+        assert!(
+            feed.frame(&bbo(1), delayed)
+                .unwrap_err()
+                .is::<RejectedFrame>()
+        );
+        assert!(
+            feed.ingress()
+                .display_events()
+                .all(|e| !matches!(e.message, Message::Snapshot(_)))
+        );
+        replay.frame(&bbo(1), delayed).unwrap();
+        feed.frame(&bbo(1), 46_000_000_010).unwrap();
+        assert!(
+            feed.ingress()
+                .display_events()
+                .any(|e| matches!(e.message, Message::Snapshot(_)))
+        );
+    }
 
     #[test]
     fn live_bbo_replaces_missing_sides_and_limits_legacy_input_to_top() {

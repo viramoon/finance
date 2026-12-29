@@ -212,6 +212,31 @@ class LiveTests(unittest.TestCase):
             self.channel.check_frame(source, 3)
 
     @unittest.skipUnless(find_spec("ibapi"), "needs locked SDK")
+    def test_approval_revoked_while_checking_last_quote_never_reaches_sdk(self):
+        self.enterContext(patch.object(fixtures, "ACCOUNT", ACCOUNT))
+        fixture = fixtures.PaperAdapterTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        self.enterContext(patch.dict(os.environ, self.env, clear=True))
+        sender = self.arm()
+        with (
+            self.channel.gateway(ACCOUNT) as gw,
+            patch.object(gw.client, "placeOrder") as send,
+        ):
+            gw.positions()
+            gw.prepare(SYMBOL, 37)
+            ask = Decimal("10.01")
+            book = Book(Decimal("9.99"), ask, lambda: None, sender.close)
+            aborted = []
+            reserve = book.guard(
+                3, ask, lambda: None, abort=lambda: aborted.append(True)
+            )
+            with self.assertRaisesRegex(Halt, "live_approval_required"):
+                gw.submit("synthetic", 37, 3, ask, 2, reserve)
+            send.assert_not_called()
+            self.assertEqual(aborted, [True])
+
+    @unittest.skipUnless(find_spec("ibapi"), "needs locked SDK")
     def test_two_independent_sdk_sessions_and_last_moment_revocation(self):
         # Reuse the Paper tests' SDK replacement, including real protobuf encoding.
         self.enterContext(patch.object(fixtures, "ACCOUNT", ACCOUNT))

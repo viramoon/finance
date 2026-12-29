@@ -4,12 +4,14 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from decimal import Decimal as D
+import json
 from pathlib import Path
 import sqlite3
 import stat
 from tempfile import TemporaryDirectory
 from threading import Barrier
 import unittest
+from unittest.mock import patch
 
 from fertile_finance.core.web3_types import (
     CryptoInstrumentSpec,
@@ -151,6 +153,21 @@ class Web3GateTests(unittest.TestCase):
         self.assertEqual(self.gate.pending(g), (bid,))
         self.assertEqual(g.slots["left"].position_qty, D(0))
 
+    def test_dispatch_rechecks_immutable_profile_and_member_binding(self):
+        g = self.register(group_of(slot("left")))
+        bid = order("bid", post_only=True)
+        self.gate.reserve_maker_quotes(g, [bid], NOW)
+        self.gate.check_dispatch(g, bid)
+        original = g.profile
+        g.profile = replace(original, max_quote_age_ns=original.max_quote_age_ns + 1)
+        with self.blocked("binding_changed"):
+            self.gate.check_dispatch(g, bid)
+        g.profile = original
+        account = g.slots["left"]
+        account.spec = replace(account.spec, tick_size=D("0.02"))
+        with self.blocked("binding_changed"):
+            self.gate.check_dispatch(g, bid)
+
     def test_failure_on_second_leg_leaves_only_append_only_audit(self):
         g = self.register(
             group_of(slot("left"), slot("right", BN), archetype="funding_arb")
@@ -201,6 +218,51 @@ class Web3GateTests(unittest.TestCase):
         with self.blocked("self_trade_prevention_blocked"):
             self.gate.reserve_hedge_leg(other, order("hit", "third", "sell", 98), NOW)
         self.assertEqual(self.gate.pending(other), ())
+
+    def test_stp_decodes_only_relevant_pending_orders_once(self):
+        g = self.register(group_of(slot("left")))
+        other = self.register(group_of(slot("other", BN), name="second"))
+        self.gate.reserve_maker_quotes(
+            other, [order("unrelated", "other", "sell", post_only=True)], NOW
+        )
+        self.gate.reserve_maker_quotes(g, [order("rest", post_only=True)], NOW)
+        with patch(
+            "fertile_finance.runtime.web3_execution_gate.json.loads", wraps=json.loads
+        ) as decode:
+            self.gate.reserve_maker_quotes(
+                g,
+                [
+                    order("bid", post_only=True),
+                    order("ask", side="sell", price=101, post_only=True),
+                ],
+                NOW,
+            )
+        self.assertEqual(
+            [json.loads(call.args[0])["order_id"] for call in decode.call_args_list],
+            ["rest"],
+        )
+
+    def test_stp_checks_best_price_across_groups_and_within_a_batch(self):
+        g = self.register(group_of(slot("left")))
+        other = self.register(group_of(slot("other"), name="second"))
+        for side, other_side, worse in (("buy", "sell", 99), ("sell", "buy", 101)):
+            with self.subTest(side=side):
+                best = order(f"best_{side}", side=side, post_only=True)
+                deep = order(f"deep_{side}", side=side, price=worse, post_only=True)
+                cross = order(f"cross_{side}", side=other_side, post_only=True)
+                with self.blocked("self_trade_prevention_blocked"):
+                    self.gate.reserve_maker_quotes(g, (best, deep, cross), NOW)
+                self.gate.reserve_maker_quotes(g, (best, deep), NOW)
+                with self.blocked("self_trade_prevention_blocked"):
+                    self.gate.reserve_maker_quotes(
+                        other, (replace(cross, slot_id="other"),), NOW
+                    )
+                self.gate.release(g, best.order_id, NOW)
+                self.gate.reserve_maker_quotes(
+                    other, (replace(cross, slot_id="other"),), NOW
+                )
+                self.gate.release(g, deep.order_id, NOW)
+                self.gate.release(other, cross.order_id, NOW)
 
     def test_one_side_fx_breaker_rejects_neutral_pair(self):
         g = self.register(

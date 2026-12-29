@@ -168,10 +168,12 @@ class NautilusSlotRouter:
         *,
         binance_probe=None,
         client_id_factory=ReplayClientId,
+        clock=None,
     ):
         self.group = group
         self.gate = gate
         self.transport = transport
+        self.clock = clock
         self.order_sequence = 0
         self.supervisor: DeadMansSwitchSupervisor | None = None
         identifiers = {}
@@ -244,6 +246,7 @@ class NautilusSlotRouter:
             _NautilusOrders(strategies, instruments),
             binance_probe=binance_probe,
             client_id_factory=_native("model.identifiers").ClientId,
+            clock=clock,
         )
         clients = {
             c.slot_id: _make_client(
@@ -286,28 +289,64 @@ class NautilusSlotRouter:
             self.gate.reserve_hedge_leg(self.group, orders[0], now_ns)
         else:
             raise Web3RiskError("invalid_batch")
+        dispatch_ns = now_ns
         for index, o in enumerate(orders):
+            # Renewal and durable reservation can consume the entire quote
+            # TTL. A previous send can synchronously trigger a disconnect.
+            try:
+                self.gate.check_dispatch(self.group, o)
+                if self.clock is not None:
+                    try:
+                        dispatch_ns = _ns(self.clock.timestamp_ns())
+                    except Exception:
+                        raise Web3RiskError("clock_unavailable") from None
+                if self.supervisor:
+                    self.supervisor.check_dispatch(o, dispatch_ns)
+                if dispatch_ns < now_ns or not (
+                    0
+                    <= dispatch_ns - o.observed_ns
+                    <= self.group.profile.max_quote_age_ns
+                ):
+                    raise Web3RiskError("stale_quote")
+            except Web3RiskError as exc:
+                # The current leg has not reached the transport yet. Never
+                # release an earlier leg just because this one was blocked.
+                for unsent in orders[index:]:
+                    self.gate.release(
+                        self.group, unsent.order_id, dispatch_ns, "not_sent"
+                    )
+                if self.supervisor:
+                    if not self.supervisor.paused:
+                        self.supervisor.disconnect(o.slot_id, dispatch_ns, exc.code)
+                else:
+                    self.gate.stop_new_orders(
+                        "group", self.group.group_id, "router", exc.code, dispatch_ns
+                    )
+                    self.cancel_all_quotes(dispatch_ns)
+                raise
             try:
                 self.transport.submit(o, client_id=self._client(o.slot_id))
             except Exception:
                 # The attempted leg may already have reached the venue. Never
                 # resend, or release it merely because the transport timed out.
                 self.gate.stop_new_orders(
-                    "group", self.group.group_id, "router", "send_unknown", now_ns
+                    "group", self.group.group_id, "router", "send_unknown", dispatch_ns
                 )
                 for unsent in orders[index + 1 :]:
-                    self.gate.release(self.group, unsent.order_id, now_ns, "not_sent")
-                self.cancel_all_quotes(now_ns)
+                    self.gate.release(
+                        self.group, unsent.order_id, dispatch_ns, "not_sent"
+                    )
+                self.cancel_all_quotes(dispatch_ns)
                 raise Web3RiskError("send_unknown") from None
         return orders
 
     def _pending(self, sid, order_id):
         self._client(sid)
-        for order in self.gate.pending(self.group):
-            if order.order_id == order_id:
-                self._check(sid, order)
-                return order
-        raise Web3RiskError("unknown_order")
+        order, terminal = self.gate.lookup_order(self.group, order_id)
+        if terminal is not None:
+            raise Web3RiskError("unknown_order")
+        self._check(sid, order)
+        return order
 
     def cancel_order_for_slot(self, slot_id, order_id, now_ns):
         _ns(now_ns)
@@ -339,6 +378,9 @@ class NautilusSlotRouter:
         _ns(now_ns)
         client = self._client(slot_id)
         pending = [o for o in self.gate.pending(self.group) if o.slot_id == slot_id]
+        return self._cancel_all(client, pending, now_ns)
+
+    def _cancel_all(self, client, pending, now_ns):
         if self.transport.cancel_all(client_id=client) is True:
             for o in pending:
                 self.gate.release(self.group, o.order_id, now_ns)
@@ -348,10 +390,14 @@ class NautilusSlotRouter:
     def cancel_all_quotes(self, now_ns):
         _ns(now_ns)
         failed = []
-        active = {o.slot_id for o in self.gate.pending(self.group) if o.post_only}
-        for sid in sorted(active):
+        pending = {}
+        for order in self.gate.pending(self.group):
+            pending.setdefault(order.slot_id, []).append(order)
+        for sid, orders in sorted(pending.items()):
+            if not any(o.post_only for o in orders):
+                continue
             try:
-                self.cancel_all_for_slot(sid, now_ns)
+                self._cancel_all(self._client(sid), orders, now_ns)
             except Exception:
                 failed.append(sid)
         if failed:
@@ -378,11 +424,14 @@ class DeadMansSwitchSupervisor:
         max_book_age_ns: int,
         interval_ns=10_000_000_000,
         window_ms=60_000,
+        cancel_retry_ns=1_000_000_000,
     ):
         if router.supervisor is not None:
             raise Web3RiskError("duplicate_supervisor")
         self.max_book_age_ns = exact_int(max_book_age_ns, min_value=1)
         self.interval_ns = exact_int(interval_ns, min_value=1)
+        self.cancel_retry_ns = exact_int(cancel_retry_ns, min_value=1)
+        self._last_cancel_ns: int | None = None
         self.window_ms = exact_int(window_ms, min_value=5_001, max_value=120_000)
         if self.window_ms * 1_000_000 <= self.interval_ns:
             raise Web3RiskError("unsafe_renewal_window")
@@ -423,23 +472,32 @@ class DeadMansSwitchSupervisor:
                     break
                 self.on_book(sid, frame.observed_ns, snapshot=frame.kind == "snapshot")
 
-    def disconnect(self, slot_id, now_ns, reason="disconnected"):
-        self.router._client(slot_id)
-        _ns(now_ns)
+    def _pause(self, now_ns):
         self.paused = True
         self._gap_at = max(self._gap_at, now_ns)
         self.books.clear()
         self.renewed.clear()
+
+    def disconnect(self, slot_id, now_ns, reason="disconnected"):
+        self.router._client(slot_id)
+        self._pause(_ns(now_ns))
         self.gate.stop_new_orders("slot", slot_id, "supervisor", reason, now_ns)
+        self._cancel_paused(now_ns)
+
+    def _cancel_paused(self, now_ns):
+        # An asynchronous cancel leaves reservations live until the venue ACK.
+        # A burst of data callbacks must not amplify into a burst of cancels.
+        last = self._last_cancel_ns
+        if last is not None and 0 <= now_ns - last < self.cancel_retry_ns:
+            return
+        self._last_cancel_ns = now_ns
         self.router.cancel_all_quotes(now_ns)
 
     def stop(self, now_ns):
-        _ns(now_ns)
-        self.paused = True
-        self.books.clear()
-        self.renewed.clear()
+        self._pause(_ns(now_ns))
         for sid in self.group.slots:
             self.gate.stop_new_orders("slot", sid, "supervisor", "stopped", now_ns)
+        self._last_cancel_ns = now_ns
         self.router.cancel_all_quotes(now_ns)
 
     def _stale(self, now_ns):
@@ -464,6 +522,7 @@ class DeadMansSwitchSupervisor:
             raise Web3RiskError("reconciliation_required")
         if self.gate.is_fenced(self.group):
             raise Web3RiskError("stop_new_orders")
+        self._last_cancel_ns = None
         self.paused = False
 
     def _renew(self, sid, now_ns):
@@ -494,6 +553,10 @@ class DeadMansSwitchSupervisor:
             ok = self.transport.renew(sid, endpoint, payload) is True
         except Exception:
             ok = False
+        # A disconnect callback during the round trip invalidated the lease
+        # and every book. Never re-arm it or renew another slot on this tick.
+        if self.paused:
+            raise Web3RiskError("stop_new_orders")
         if not ok:
             self.disconnect(sid, now_ns, "heartbeat_failed")
             raise Web3RiskError("heartbeat_failed")
@@ -501,16 +564,18 @@ class DeadMansSwitchSupervisor:
 
     def tick(self, now_ns):
         _ns(now_ns)
+        if self.paused:
+            self._cancel_paused(now_ns)
+            return False
         active = {o.slot_id for o in self.gate.pending(self.group) if o.post_only}
-        if self.paused or self.gate.is_fenced(self.group):
-            if not self.paused and active:
+        if self.gate.is_fenced(self.group):
+            if active:
+                self._pause(now_ns)
                 for sid in sorted(active):
                     self.gate.stop_new_orders(
                         "slot", sid, "supervisor", "fenced", now_ns
                     )
-                self.paused = True
-                self.books.clear()
-            self.router.cancel_all_quotes(now_ns)
+                self._cancel_paused(now_ns)
             return False
         stale = self._stale(now_ns)
         if stale is not None:
@@ -541,3 +606,16 @@ class DeadMansSwitchSupervisor:
             for o in orders:
                 if o.post_only:
                     self._renew(o.slot_id, now_ns)
+
+    def check_dispatch(self, order, now_ns):
+        if self.paused:
+            raise Web3RiskError("stop_new_orders")
+        if self._stale(now_ns) is not None:
+            raise Web3RiskError("stale_book")
+        if order.post_only and (
+            self.group.slots[order.slot_id].venue_product
+            != Web3VenueProduct.BINANCE_SPOT
+        ):
+            last = self.renewed.get(order.slot_id)
+            if last is None or not 0 <= now_ns - last < self.window_ms * 1_000_000:
+                raise Web3RiskError("heartbeat_timeout")

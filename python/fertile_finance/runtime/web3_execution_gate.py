@@ -7,8 +7,9 @@ explicitly arming each member and group again.
 
 from collections import defaultdict
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, fields, replace
 from decimal import Decimal, localcontext
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -18,7 +19,7 @@ from threading import RLock
 
 from ..core.web3_types import AccountSlotId, Web3RiskError
 from ..domain.accounting import fmt
-from ..domain.cross_account_group import StrategyAccountGroup
+from ..domain.cross_account_group import CrossAccountRiskProfile, StrategyAccountGroup
 from ..domain.subaccount_ledger import (
     LEDGER_CONTEXT,
     ZERO,
@@ -44,6 +45,7 @@ CREATE TABLE IF NOT EXISTS reservations (
   order_id TEXT PRIMARY KEY, group_id TEXT NOT NULL, market TEXT NOT NULL,
   ticket TEXT NOT NULL, created_ns INTEGER NOT NULL, terminal TEXT);
 CREATE INDEX IF NOT EXISTS active_orders ON reservations(group_id) WHERE terminal IS NULL;
+CREATE INDEX IF NOT EXISTS active_market_orders ON reservations(market) WHERE terminal IS NULL;
 CREATE TABLE IF NOT EXISTS fills (
   order_id TEXT, fill_id TEXT, facts TEXT NOT NULL, PRIMARY KEY(order_id,fill_id));
 CREATE TABLE IF NOT EXISTS web3_risk_audit_log (
@@ -101,12 +103,21 @@ def _market(slot):
     return _json([*slot.venue_product.market_key, slot.spec.instrument_id])
 
 
+@lru_cache(maxsize=128)
+def _profile_digest(profile: CrossAccountRiskProfile):
+    # The entire frozen profile is the key. Never cache authorization, group
+    # membership or a binding by its mutable group identifier.
+    return profile.digest
+
+
 def _binding(group):
-    return _json([group.archetype, sorted(group.slots), group.profile.digest])
+    return _json([group.archetype, sorted(group.slots), _profile_digest(group.profile)])
 
 
 def _slot_binding(slot):
-    return _json([slot.environment, asdict(slot.spec), slot.configured_leverage])
+    # CryptoInstrumentSpec contains only immutable scalar fields.
+    spec = {f.name: getattr(slot.spec, f.name) for f in fields(slot.spec)}
+    return _json([slot.environment, spec, slot.configured_leverage])
 
 
 class Web3ExecutionGate:
@@ -372,6 +383,7 @@ class Web3ExecutionGate:
                 self._check_batch(group, orders, now_ns, mode, since)
             except (LedgerError, Web3RiskError) as exc:
                 failure = Web3RiskError(exc.code)
+            tickets = [asdict(o) for o in orders]
             if failure is None:
                 self._db.executemany(
                     "INSERT INTO reservations VALUES(?,?,?,?,?,NULL)",
@@ -380,10 +392,10 @@ class Web3ExecutionGate:
                             o.order_id,
                             group.group_id,
                             _market(group.slots[o.slot_id]),
-                            _json(asdict(o)),
+                            _json(ticket),
                             now_ns,
                         )
-                        for o in orders
+                        for o, ticket in zip(orders, tickets, strict=True)
                     ],
                 )
             self._audit(
@@ -391,8 +403,8 @@ class Web3ExecutionGate:
                 now_ns,
                 mode,
                 failure.code if failure else "allowed",
-                orders=[asdict(o) for o in orders],
-                profile=group.profile.digest,
+                orders=tickets,
+                profile=_profile_digest(group.profile),
             )
         if failure is not None:
             raise failure
@@ -407,12 +419,9 @@ class Web3ExecutionGate:
         ):
             raise Web3RiskError("invalid_batch")
         existing = self.pending(group)
+        by_id = {o.order_id: o for o in existing}
         seen = set()
-        opposite = defaultdict(list)
-        for market, ticket in self._db.execute(
-            "SELECT market,ticket FROM reservations WHERE terminal IS NULL"
-        ):
-            opposite[market].append(Web3Order(**json.loads(ticket)))
+        markets = {}
         for order in orders:
             if (
                 order.order_id in seen
@@ -428,15 +437,26 @@ class Web3ExecutionGate:
                 raise Web3RiskError("stale_quote")
             slot = group.slots[order.slot_id]
             slot.spec.validate_price_and_qty(order.price, order.qty)
-            ladder = opposite[_market(slot)]
-            for resting in ladder:
-                if resting.side != order.side and (
-                    order.price >= resting.price
-                    if order.side == "buy"
-                    else order.price <= resting.price
+            market = _market(slot)
+            if market not in markets:
+                # STP spans every group on this market. Reuse the local
+                # exposure snapshot and include prior legs in the same batch.
+                best = markets[market] = {}
+                for ref, ticket in self._db.execute(
+                    "SELECT order_id,ticket FROM reservations WHERE market=? AND terminal IS NULL",
+                    (market,),
                 ):
-                    raise Web3RiskError("self_trade_prevention_blocked")
-            ladder.append(order)
+                    _update_best(
+                        best, by_id.get(ref) or Web3Order(**json.loads(ticket))
+                    )
+            best = markets[market]
+            buy = order.side == "buy"
+            opposite = best.get("sell" if buy else "buy")
+            if opposite is not None and (
+                order.price >= opposite if buy else order.price <= opposite
+            ):
+                raise Web3RiskError("self_trade_prevention_blocked")
+            _update_best(best, order)
         all_orders = existing + orders
         for sid in {o.slot_id for o in orders}:
             _check_margin(
@@ -502,6 +522,14 @@ class Web3ExecutionGate:
             if row is None:
                 raise Web3RiskError("unknown_order")
             return Web3Order(**json.loads(row[0])), row[1]
+
+    def check_dispatch(self, group, order):
+        """Reentrant callbacks may have canceled a later leg of the batch."""
+        with self._lock:
+            self._check_controls(group)
+            reserved, terminal = self.lookup_order(group, order.order_id)
+            if terminal is not None or reserved != order:
+                raise Web3RiskError("reservation_changed")
 
     def record_funding(
         self,
@@ -614,6 +642,11 @@ class Web3ExecutionGate:
                 (any(group.net_base_delta().values()), now_ns, group.group_id),
             )
             return True
+
+
+def _update_best(best, order):
+    improve = max if order.side == "buy" else min
+    best[order.side] = improve(order.price, best.get(order.side, order.price))
 
 
 def _reason(reason):

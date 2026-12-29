@@ -16,6 +16,7 @@ import time
 
 from . import diagnostics, targets, trial
 from .minute_inputs import MinuteInputs
+from .replay_wait import file_waiter
 from .strategy_library import checked_file, load_plan as load_minute_plan
 from ..domain.minute_strategy import Candle, MinuteEvaluator, MinutePlan
 from ..domain.accounting import token
@@ -150,7 +151,7 @@ def _commit(
     *,
     source: _ReplayFile,
     raw: bytes,
-    follow: bool,
+    progress: trial.Decisions,
 ):
     # Allocate only new frames. Rebuilding indicator history must neither
     # certify legacy targets nor hold a database write lock during allocation.
@@ -198,13 +199,19 @@ def _commit(
                 if isinstance(replay, _MinuteReplay)
                 else ("ib_minutes" if replay.minute_catalog is not None else "other")
             ),
-            follow,
+            progress.follow,
         )
         if sma:
             replay.certify(connection, checkpoint)
         # Evaluation and SQLite writes can both block. Fail inside the
         # transaction so no target from a displaced frame becomes visible.
         source.verify(checkpoint, raw)
+        if progress.follow:
+            progress.stage_frame(
+                checkpoint.offset,
+                caught_up=source.base + source.previous.st_size == checkpoint.offset,
+            )
+    progress.offset = checkpoint.offset
     return executable
 
 
@@ -534,6 +541,7 @@ def _consume(
     follow: bool,
     stopped: Callable[[], bool],
     history: tuple[Path, Path] | None = None,
+    wait_for_input: Callable[[float], None] | None = None,
 ) -> None:
     # Read-only, nonblocking open also lets us reject non-regular inputs such as FIFOs.
     with (
@@ -588,13 +596,16 @@ def _consume(
             )
             progress.offset = checkpoint.offset
             digest = source.prefix_hash()
+            partial = bytearray()
+            wait = wait_for_input or time.sleep
             while not stopped():
-                if follow and source.base + replay.tell() < checkpoint.offset:
+                cursor = source.base + replay.tell()
+                start = cursor - len(partial)
+                if follow and start < checkpoint.offset:
                     progress.beat("rebuilding", checkpoint.offset)
-                start = source.base + replay.tell()
-                source.check(start)
-                raw = replay.readline(_MAX_FRAME_BYTES + 1)
-                if len(raw) > _MAX_FRAME_BYTES:
+                source.check(cursor)
+                raw = replay.readline(_MAX_FRAME_BYTES + 1 - len(partial))
+                if len(partial) + len(raw) > _MAX_FRAME_BYTES:
                     raise DecisionError(
                         f"replay frame exceeds {_MAX_FRAME_BYTES} bytes at byte {start}"
                     )
@@ -610,13 +621,19 @@ def _consume(
                             )
                         progress.beat("finished", checkpoint.offset)
                         return
-                    replay.seek(start - source.base)
+                    # Retain only the unfinished line. Rewinding to the
+                    # start on each short write would reread a growing tail.
+                    partial.extend(raw)
                     progress.beat(
-                        "partial_input" if raw else "following", checkpoint.offset
+                        "partial_input" if partial else "following", checkpoint.offset
                     )
-                    time.sleep(_POLL_SECONDS)
+                    wait(_POLL_SECONDS)
                     continue
 
+                if partial:
+                    partial.extend(raw)
+                    raw = bytes(partial)
+                    partial.clear()
                 digest.update(raw)
                 consumed = _Checkpoint(source.base + replay.tell(), digest.hexdigest())
                 if start < checkpoint.offset < consumed.offset or (
@@ -634,7 +651,9 @@ def _consume(
                     while not stopped() and available > time.time_ns():
                         source.check(consumed.offset)
                         progress.beat("awaiting_time", checkpoint.offset)
-                        time.sleep(_POLL_SECONDS)
+                        remaining = available - time.time_ns()
+                        if remaining > 0:
+                            time.sleep(min(_POLL_SECONDS, remaining / 1_000_000_000))
                     if stopped():
                         return
                     source.check(consumed.offset)
@@ -657,7 +676,7 @@ def _consume(
                         decision,
                         source=source,
                         raw=raw,
-                        follow=follow,
+                        progress=progress,
                     )
                     checkpoint = consumed
                     sma = isinstance(adapter, _BarReplay)
@@ -665,9 +684,6 @@ def _consume(
                         diagnostics.decision(
                             adapter, frame, decision, sma, started, executable
                         )
-                    progress.offset = checkpoint.offset
-                    if follow:
-                        progress.beat("following", checkpoint.offset)
                 elif consumed == checkpoint and isinstance(adapter, _BarReplay):
                     # A legacy store can be certified only after rebuilding
                     # its complete committed prefix and checking its digest.
@@ -744,14 +760,16 @@ def main() -> int:
         history = (
             (args.history_config, args.history_window) if args.history_config else None
         )
-        _consume(
-            plan,
-            args.replay,
-            database,
-            follow=args.follow,
-            stopped=lambda: stopping,
-            history=history,
-        )
+        with file_waiter(args.replay if args.follow else None) as wait:
+            _consume(
+                plan,
+                args.replay,
+                database,
+                follow=args.follow,
+                stopped=lambda: stopping,
+                history=history,
+                wait_for_input=wait,
+            )
     except (ValueError, sqlite3.Error, OSError) as error:
         reason = str(error).split(" ", 1)[0]
         diagnostics.log(
