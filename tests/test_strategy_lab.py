@@ -337,3 +337,142 @@ class StrategyLabTests(unittest.TestCase):
             evaluate(self.sample[:-1], config())
         with self.assertRaises(ValueError):
             evaluate(self.sample, config(), annual_periods=True)
+
+
+class ResearchHoldingTests(unittest.TestCase):
+    def test_entry_and_exit_once_with_overnight_revaluation_and_split_purge(self):
+        from fertile_finance.domain.research_execution import compare
+
+        rows = series(100, 100, 100, 100, 100, 110, 90, 120, 300, 300)
+        trace = []
+        run = compare(
+            rows,
+            config(cost_bps="100", percent="0.5"),
+            holding_bars=3,
+            validation_split=5,
+            annual_periods=5,
+            trace=trace,
+        )
+        self.assertNotIn("decision", run)
+        self.assertEqual([i for i, p in enumerate(trace) if p.funded], [0, 5])
+        self.assertEqual([i for i, p in enumerate(trace) if p.closed], [2, 7])
+        self.assertEqual([i for i, p in enumerate(trace) if p.purged], [3, 4, 8, 9])
+        self.assertEqual(run["validation_metrics"]["trades"], 1)
+        self.assertEqual(trace[6].commission, 0)
+        self.assertEqual(trace[6].turnover, 0)
+        self.assertGreater(trace[5].commission, 0)
+        self.assertGreater(trace[7].commission, 0)
+        initial = Decimal(101)
+        with localcontext(RESEARCH_CONTEXT):
+            expected = (Decimal(120) * Decimal("0.99") / initial - 1) / 2
+            self.assertAlmostEqual(
+                Decimal(run["validation_metrics"]["total_return"]), expected, places=28
+            )
+            self.assertAlmostEqual(trace[7].trade_change, expected, places=28)
+            self.assertAlmostEqual(
+                trace[5].change, (Decimal(110) / initial - 1) / 2, places=28
+            )
+            expected_drop = 1 - (initial + 90) / (initial + 110)
+            self.assertAlmostEqual(
+                Decimal(run["validation_metrics"]["max_drawdown"]),
+                expected_drop,
+                places=28,
+            )
+
+    def test_gap_fill_and_mid_position_missing_signal_never_drop_a_bar(self):
+        from fertile_finance.domain.research_execution import compare
+
+        rows = series(*([100] * 11))
+        rows[6]["factors"]["one"] = None
+        rows[7].update(open="75", low="65", high="100", close="95")
+        with self.assertRaises(ValueError):
+            compare(
+                rows, config(), annual_periods=6, validation_split=5, holding_bars=3
+            )
+        trace = []
+        run = compare(
+            rows,
+            config(stop_loss="0.1"),
+            annual_periods=6,
+            validation_split=5,
+            holding_bars=3,
+            trace=trace,
+            sparse=True,
+        )
+        self.assertTrue(trace[6].held and trace[6].missing and trace[6].stopped)
+        self.assertEqual(trace[6].exit_reason, "gap")
+        self.assertEqual(trace[6].change, Decimal("-0.25"))
+        self.assertEqual(run["validation_metrics"]["total_return"], "-0.25")
+        self.assertTrue(trace[7].funded)
+        self.assertEqual(run["validation_periods"], 6)
+        self.assertEqual(
+            [sum(q["count"] for q in f["quintiles"]) for f in run["factors"]], [5, 5]
+        )
+        self.assertEqual([p.date for p in trace], [r["date"] for r in rows[1:]])
+        with self.assertRaises(ValueError):
+            evaluate(rows, config())
+
+    def test_frozen_kelly_and_training_prefix_agree_for_single_and_multi_bar(self):
+        from fertile_finance.domain.research_execution import compare
+
+        rows = series(*([115, 115, 99, 99] * 15))
+        for holding in (1, 2):
+            cfg = config(sizing="kelly", cost_bps="4")
+            trace = []
+            compare(
+                rows,
+                cfg,
+                annual_periods=252,
+                validation_split=40,
+                holding_bars=holding,
+                trace=trace,
+            )
+            training = []
+            compare(
+                rows[:41],
+                cfg,
+                annual_periods=252,
+                holding_bars=holding,
+                trace=training,
+                fitting=True,
+            )
+            self.assertEqual(training, trace[:40])
+            weights = [p.exposure for p in trace[40:] if p.funded]
+            self.assertGreater(len(weights), 1)
+            self.assertLess(max(weights) - min(weights), Decimal("1e-28"))
+            with self.assertRaises(ValueError):
+                compare(rows, cfg, annual_periods=252, holding_bars=True)
+
+    def test_all_rolling_targets_match_direct_window_computation(self):
+        from fertile_finance.domain.research_targets import labels
+
+        rows = series(99, 100, 96, 121, 112, 119, 109, 89, 87, 99, 120, 105, 111, 95)
+        with localcontext(RESEARCH_CONTEXT):
+            for horizon in (1, 2, 5, 11, 14, 100000):
+                windows = range(0, len(rows) - horizon)
+                expected = {
+                    k: [] for k in ("volatility", "adverse_excursion", "drawdown")
+                }
+                for i in windows:
+                    values = rows[i + 1 : i + horizon + 1]
+                    prev = peak = Decimal(values[0]["open"])
+                    adverse = max(
+                        Decimal(0), 1 - min(Decimal(v["low"]) for v in values) / prev
+                    )
+                    draw = squares = Decimal(0)
+                    for r in values:
+                        price = Decimal(r["close"])
+                        squares += (price / prev - 1) ** 2
+                        peak = max(peak, price)
+                        draw = max(draw, 1 - price / peak)
+                        prev = price
+                    expected["volatility"].append(squares.sqrt())
+                    expected["adverse_excursion"].append(adverse)
+                    expected["drawdown"].append(draw)
+                for name, values in expected.items():
+                    for (i, v), expected_value in zip(
+                        labels(rows, 0, horizon, name), values, strict=True
+                    ):
+                        self.assertAlmostEqual(
+                            v, expected_value, places=28, msg=str((horizon, name, i))
+                        )

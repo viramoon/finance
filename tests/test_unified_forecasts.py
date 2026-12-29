@@ -333,3 +333,257 @@ class Forecasts(unittest.TestCase):
         r.review(**REVIEW)
         with self.assertRaisesRegex(ValueError, "rejected"):
             self.ws.forecast("forecast", 1, "volatility")
+
+
+class ModelReadings(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        seed(self.root, n=241)
+        self.ws = Workspace(self.root)
+
+    def fitted(self, **changes):
+        params = {
+            **ARGS,
+            "target": nn.TARGETS,
+            "hidden_dims": (3, 5),
+            "epochs": 5,
+            "horizon": 3,
+            "purge_bars": 3,
+            **changes,
+        }
+        plan = self.ws.plan_neural(source(), **params)
+        return self.ws.test_neural(plan.key)
+
+    def test_epoch_losses_signed_impact_and_tied_calibration_have_real_sources(self):
+        from fertile_finance.runtime.strategy_lab import dispatch
+        from fertile_finance.runtime.unified.exchange import _model
+
+        r = self.fitted()
+        view = r.round["models"][0]
+        data = r.metrics["diagnostics"]
+        self.assertEqual(view["object_ref"]["kind"], "model_artifact")
+        self.assertEqual(view["object_ref"]["digest"], "sha256:" + view["digest"])
+        self.assertEqual(r.metrics["presentation"]["failures"], [])
+        self.assertEqual(len(r.metrics["candidate_scores"]), 2)
+        chosen = next(row for row in r.metrics["candidate_scores"] if row["selected"])
+        self.assertEqual(chosen["hidden_dim"], r.metrics["chosen"]["hidden_dim"])
+        self.assertEqual(
+            Decimal(chosen["validation_loss"]),
+            min(Decimal(v["validation_loss"]) for v in r.metrics["candidate_scores"]),
+        )
+        for name in ("loss_curve", "feature_importance", "calibration_bins"):
+            self.assertEqual(view[name], data[name])
+        raw = [Decimal(bar["close"]) for bar in self.ws.query(source()).bars()]
+        n = 86 + 3 + 30
+        for i, point in enumerate(data["loss_curve"], 1):
+            spec: dict = {**r.metrics["chosen"], "epochs": i}
+            fit = nn.train(raw[:n], **spec)["metrics"]
+            self.assertEqual(
+                point,
+                dict(
+                    epoch=i,
+                    train_loss=fit["training_huber_loss"],
+                    validation_loss=fit["validation_huber_loss"],
+                ),
+            )
+        self.assertEqual(len(data["loss_curve"]), 5)
+        self.assertEqual(
+            data["loss_curve"][-1]["validation_loss"], view["validation_loss"]
+        )
+        for target in nn.TARGETS:
+            bins = [b for b in data["calibration_bins"] if b["output"] == target]
+            self.assertLessEqual(len(bins), 20)
+            count = sum(b["count"] for b in bins)
+            self.assertEqual(count, len(raw) - n - 3)
+            with localcontext(RESEARCH_CONTEXT):
+                for name, key in (("observed", "actual"), ("predicted", "forecast")):
+                    raw_sum = sum(
+                        Decimal(row[key]) for row in r.series[target] if row["exit"]
+                    )
+                    total = sum(b["count"] * Decimal(b[name]) for b in bins)
+                    self.assertLess(abs(total - raw_sum), Decimal("1e-28"))
+        self.assertEqual(
+            [a["feature"] for a in data["feature_importance"]], view["inputs"]
+        )
+        delta = 0
+        model = load(self.root / "models" / view["id"] / view["version"] / "model.json")
+        idx = 2
+        for i in range(n, len(raw) - 3):
+            inputs = nn._features(nn._prices(raw[i - model["warmup"] + 1 : i + 1]))
+            features = nn._transform(inputs, model["normalization"]["inputs"])
+            features[idx] = 0
+            masked = nn._infer(model, features)
+            for head, target in enumerate(nn.TARGETS):
+                obs = r.series[target][i - n]
+                actual = int(Decimal(obs["actual"]) * nn.UNIT)
+                fitted = int(Decimal(obs["forecast"]) * nn.UNIT)
+                delta += abs(masked[head] - actual) - abs(fitted - actual)
+        with localcontext(RESEARCH_CONTEXT):
+            impact = Decimal(delta) / (nn.UNIT * 3 * (len(raw) - n - 3))
+        self.assertEqual(Decimal(data["feature_importance"][idx]["importance"]), impact)
+        _model(view)
+        self.assertNotIn("weights", str(view))
+        r.review(**REVIEW)
+        transfer = self.ws.export_round("forecast", 1)
+        remote = Path(self.enterContext(TemporaryDirectory())).resolve()
+        reader = Workspace(remote)
+        reader.mirror(
+            self.ws.transport,
+            [self.ws.source("synthetic/asset", "SYNTH")],
+            require_cleaning=False,
+        )
+        record = load(self.root / "study-outbox" / transfer["name"])
+        store(remote, "study-inbox/" + transfer["sha256"] + ".json", record)
+        reader.receive_round(transfer["sha256"])
+        received = dispatch(remote, "studies", {})["studies"][0]["rounds"][0]
+        self.assertEqual(received["models"][0], view)
+        self.assertFalse((remote / "models").exists())
+
+    def test_stale_or_forged_model_evidence_does_not_validate(self):
+        from copy import deepcopy
+        from fertile_finance.runtime.unified.exchange import _model
+
+        summary = self.fitted().round["models"][0]
+        for field, j, key, value in (
+            ("loss_curve", 0, "epoch", 0),
+            ("loss_curve", 1, "epoch", 1),
+            ("loss_curve", 1, "validation_loss", 1),
+            ("loss_curve", 1, "train_loss", "-1"),
+            ("loss_curve", -1, "validation_loss", "99"),
+            ("loss_curve", 1, "weight", "1"),
+            ("feature_importance", 0, "feature", "undeclared"),
+            ("feature_importance", 1, "feature", summary["inputs"][0]),
+            ("calibration_bins", 0, "count", True),
+            ("calibration_bins", 0, "output", "undeclared"),
+            ("calibration_bins", 0, "observed", "-2"),
+        ):
+            with (
+                self.subTest(field=field, key=key, value=value),
+                self.assertRaises(ValueError),
+            ):
+                changed = deepcopy(summary)
+                changed[field][j][key] = value
+                _model(changed)
+        for field in ("loss_curve", "feature_importance", "calibration_bins"):
+            summary.pop(field)
+        _model(summary)
+
+    def test_constant_observations_give_one_bin_per_head_no_implicit_weights(self):
+        from fertile_finance.domain.forecast_evaluation import explain
+
+        prices = [Decimal(75)] * 145
+        model = nn.train(
+            prices[:119],
+            train_bars=86,
+            validation_bars=30,
+            purge_bars=3,
+            horizon=3,
+            epochs=2,
+        )
+        self.assertEqual(explain(model, prices[:122]), {})
+        evidence = explain(model, prices)
+        self.assertEqual(len(evidence["calibration_bins"]), 3)
+        self.assertTrue(all(v["count"] == 23 for v in evidence["calibration_bins"]))
+        self.assertTrue(
+            all(v["importance"] == "0" for v in evidence["feature_importance"])
+        )
+
+    def test_frozen_metadata_survives_reuse_and_bound_read_only_views(self):
+        from fertile_finance.runtime.strategy_lab import dispatch
+
+        catalog(self.root)
+        r = self.fitted(target="volatility")
+        r.review(**REVIEW)
+        with patch.object(
+            nn, "fit_history", side_effect=AssertionError("unexpected refitting")
+        ):
+            again = self.ws.replay_neural(
+                "forecast",
+                1,
+                change="fee",
+                hypothesis="lower costs",
+                expected="more return",
+                method="remove fees",
+                cost_bps="0",
+                effects={"volatility": ("risk_cap", "0.02")},
+            )
+        self.assertEqual(again.metrics["diagnostics"], r.metrics["diagnostics"])
+        self.assertFalse(again.metrics["candidate_scores"])
+        info = r.metrics["model"]
+        self.ws.bind(
+            source(),
+            strategies=["anchor"],
+            models={
+                "anchor": {
+                    "ref": dict(id=info["id"], version=info["version"]),
+                    "outputs": {"volatility": ("risk_cap", "0.08")},
+                }
+            },
+        )
+        book = dispatch(self.root, "studies", {})
+        self.assertEqual(
+            book["models"][0]["calibration_bins"],
+            r.metrics["diagnostics"]["calibration_bins"],
+        )
+        self.assertFalse(load(self.root / "binding.json")["local_signals"])
+
+    def test_only_a_real_program_digest_is_automatically_linked(self):
+        from fertile_finance.core.study_v4 import StudyRequestV4
+
+        args = {**ARGS, "venue": "simulated_colab"}
+        job = self.ws.plan_neural(source(), **args)
+        self.assertEqual(self.ws.plan_neural(source(), **args), job)
+        pending = self.ws.study("forecast").pending()
+        assert pending is not None
+        expected = StudyRequestV4.from_dict(pending["plan"]["program"]).key
+        self.assertEqual(pending["display"]["plan_digests"], [expected])
+        receipt = simulate(self.ws, job.key, confirm_local_simulation=True)
+        self.assertEqual(receipt["request"], expected)
+        result = self.ws.test_neural(job.key)
+        self.assertEqual(result.round["plan_digests"], [expected])
+        self.assertEqual(len(result.round["models"][0]["loss_curve"]), args["epochs"])
+        self.assertFalse(result.metrics["candidate_scores"])
+
+    def test_legacy_pending_model_keeps_its_identity_and_immutable_record(self):
+        from fertile_finance.runtime.unified import models
+
+        job = self.ws.plan_neural(source(), **ARGS)
+        name = f"neural-requests/{job.key}.json"
+        info = load(self.root / name)
+        info.pop("version")
+        store(self.root, name, info, replace=True)
+        self.assertEqual(self.ws.plan_neural(source(), **ARGS), job)
+        r = self.ws.test_neural(job.key)
+        m = r.round["models"][0]
+        self.assertEqual(m["version"], "candidate-" + job.key[:20])
+        self.assertNotIn("object_ref", m)
+        folder = f"models/{m['id']}/{m['version']}"
+        record = load(self.root / folder / "record.json")
+        record.pop("evidence")
+        store(self.root, folder + "/record.json", record, replace=True)
+        models.import_local(
+            self.root,
+            self.ws.query(source()),
+            load(self.root / folder / "model.json"),
+            id=m["id"],
+            version=m["version"],
+            expected_sha256=m["digest"],
+            loss_limit=m["loss_limit"],
+        )
+        self.assertEqual(load(self.root / folder / "record.json"), record)
+        r.review(**REVIEW)
+        with patch.object(
+            nn, "fit_history", side_effect=AssertionError("unexpected refitting")
+        ):
+            reused = self.ws.replay_neural(
+                "forecast",
+                1,
+                change="fee",
+                hypothesis="lower costs",
+                expected="more return",
+                method="remove fees",
+                cost_bps="0",
+                effects={"volatility": ("risk_cap", "0.02")},
+            )
+        self.assertEqual(reused.metrics["diagnostics"], {})
+        self.assertNotIn("loss_curve", reused.round["models"][0])

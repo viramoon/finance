@@ -524,10 +524,16 @@
       "source": "手工给出版本标识与十进制边界值和期望判定，供 Python 与 Rust 校验协议的一致性。"
     },
     "tests/test_strategy_lab.py": {
-      "sha256": "57ce63e3fcb6f34f93efe8548403905a9ee2518bba21db9906e0926f0cb3f960",
+      "sha256": "d71e70d91c66bd5152f2749c240b98579a0b63b8c9cebcc488b84d6345512277",
       "generator": "scripts/export-study-review-sources.sh",
       "seed": "fixed",
-      "source": "手工合成特征与线性及神经网络权重，检查大数抵消、微小差值和开仓阈值，不含采集数据。"
+      "source": "手工合成特征与线性及神经网络权重，检查大数抵消、微小差值和开仓阈值，不含采集数据。 新增手工构造的固定 OHLC 路径核对多期持仓、入场与退出手续费、跳空止损、分界截尾与多种前瞻目标。用 sh scripts/export-study-review-sources.sh 导出源码，运行 PYTHONPATH=python:tests python -B -m unittest test_strategy_lab 复验。"
+    },
+    "tests/test_unified_forecasts.py": {
+      "sha256": "bd747276ba2ad312511324561dee0c407e6cd74b7a0af75af8e5a14aeb77826a",
+      "generator": "scripts/export-study-review-sources.sh",
+      "seed": "fixed",
+      "source": "在临时目录中用 tests/unified_fixture.py 的固定整数与十进制公式生成每日 OHLC，另用常值合成价格验证训练损失、特征影响、同值校准与旧记录回读。不含采集行情或模型产物。用 sh scripts/export-study-review-sources.sh 导出源码，运行 PYTHONPATH=python:tests python -B -m unittest test_unified_forecasts 复验。"
     },
     "tests/test_factor_views.py": {
       "sha256": "89c595fc33d8f1d9304a011a55a116fd625af61899ff913c177f218505dfa5da",

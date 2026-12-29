@@ -1,9 +1,10 @@
 """Public, local research API. Imports do not create directories, network clients or jobs."""
 
-from .data import Source
+from .data import Demand, Source
+from .search import Search
 from .predictions import Forecast
-from .forms import Feature, Trial, config, exhibit, issue
-from .ideas import Evaluation, Idea, Step, Strategy, indicator, strategy
+from .forms import Feature, Trial, appendix, config, exhibit, issue
+from .ideas import Evaluation, Idea, Step, Strategy, expression, indicator, strategy
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -20,18 +21,22 @@ def __getattr__(name):
 
 
 __all__ = [
+    "Demand",
     "Evaluation",
     "Feature",
     "Forecast",
     "Idea",
     "Result",
+    "Search",
     "Source",
     "Step",
     "Strategy",
+    "expression",
     "indicator",
     "strategy",
     "Trial",
     "Workspace",
+    "appendix",
     "config",
     "exhibit",
     "issue",

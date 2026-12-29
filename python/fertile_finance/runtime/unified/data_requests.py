@@ -1,14 +1,14 @@
 """Durable, non-blocking continuations for verified Drive market inputs."""
 
 import asyncio
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from itertools import combinations
 import re
 import time
 
 from ...core.object_ref import ObjectRef
 from ...core.research_plan import check_digest, encode
-from ...data_layer.market_requirements import requirements
+from ...data_layer.market_requirements import requirements, reference_session
 from ...data_layer.research_drive_snapshot import (
     assert_disjoint_targets,
     TransportUnavailableError,
@@ -19,7 +19,18 @@ from ..lab_files import Refused, digest, locked, optional, store
 from ..research.data_request import DAYS, DataPlan, MAX_RECEIPT, MAX_PLAN, checked
 from ..research.data_only import check_receipt, write_verified
 from ..research.market_quality import check_bar, expected_closes
-from .data import INDEX, LARGE_BYTES, Query, Source, next_open, utc, verified, entries
+from .data import (
+    INDEX,
+    LARGE_BYTES,
+    Demand,
+    Query,
+    Source,
+    from_pin,
+    next_open,
+    utc,
+    verified,
+    entries,
+)
 from .cleaning import read_cleaning
 from .mirror import _install
 
@@ -40,9 +51,10 @@ def inspect_slice(query, plan):
         check_bar(row, plan.instrument_id, end, query.at)
         checked(stamp == end)
         after_event += int(row["recorded_ts_ns"] > stamp)
-        if plan.frequency == "1d" and visible >= next_open(
-            utc(stamp)[:10], row["calendar"]
-        ):
+        if (
+            plan.frequency == "1d"
+            and visible >= next_open(utc(stamp)[:10], row["calendar"])
+        ) or (plan.frequency == "1m" and visible > stamp):
             late += 1
         count += 1
     checked(count > 0)
@@ -50,9 +62,7 @@ def inspect_slice(query, plan):
         rows=count,
         late_for_next_open=late if plan.frequency == "1d" else None,
         received_after_event=after_event,
-        usage="observations_only"
-        if late or plan.frequency != "1d"
-        else "audit_before_backtest",
+        usage="observations_only" if late else "audit_before_backtest",
     )
 
 
@@ -187,7 +197,7 @@ class DataRequests:
             )
         parts = requirements([plan.requirement])
         start = utc(next(expected_closes(parts)))[:10]
-        end = utc(next(expected_closes([parts[-1]])))[:10]
+        end = utc(reference_session(parts[-1].day, parts[-1].asset.symbol).closes)[:10]
         matches = []
         found = False
         for candidate, entry in entries(self.dev):
@@ -382,3 +392,98 @@ class DataRequests:
             if progress["state"] != "waiting" or left <= 0:
                 return progress
             await asyncio.sleep(min(interval, left))
+
+
+def _limits(demand):
+    parts = requirements(
+        [
+            {
+                k: getattr(demand, k)
+                for k in ("instrument_id", "frequency", "start_date", "end_date")
+            }
+        ]
+    )
+    return utc(next(expected_closes(parts)))[:10], utc(
+        reference_session(parts[-1].day, parts[-1].asset.symbol).closes
+    )[:10]
+
+
+def pinned_demands(workspace, idea, plan):
+    """Reopen without touching the inbox. Do not silently switch releases."""
+    sources = {}
+    for key, item in idea.data.items():
+        if isinstance(item, Demand):
+            s = from_pin(workspace.transport, plan["inputs"][key]).request
+            checked(
+                s.instrument == item.instrument_id
+                and s.frequency == item.frequency
+                and (s.start, s.end) == _limits(item)
+                and s.max_age_days == item.max_age_days
+                and s.max_age_seconds == item.max_age_seconds
+                and s.clock == "recorded",
+                "changed market demand",
+            )
+            sources[key] = replace(s, fields=())
+        else:
+            sources[key] = item
+    return replace(idea, data=sources)
+
+
+def resolve_demands(workspace, idea, desk):
+    """Advance only expressly declared data_only requests, then pin their exact deliveries."""
+    from .forms import plain, slug, related
+
+    checked(
+        isinstance(desk, DataRequests)
+        and desk.ws.root == workspace.root
+        and workspace._transport is None,
+        "supply this private workspace's request desk",
+    )
+    slug(idea.id)
+    plain(idea.title, 256)
+    for text in (
+        idea.hypothesis,
+        idea.question,
+        idea.method_text(),
+        idea.expected,
+        idea.change,
+    ):
+        plain(text)
+    related(idea.plan_digests, idea.transfer_requests)
+    # A typo on a normal Source never becomes a demand, even in a mixed request.
+    for item in idea.data.values():
+        if not isinstance(item, Demand):
+            checked(isinstance(item, Source))
+            Query(workspace.transport, item)
+    states = {}
+    sources = {}
+    tickets = list(idea.transfer_requests)
+    for key, item in idea.data.items():
+        if not isinstance(item, Demand):
+            sources[key] = item
+            continue
+        state = desk.ensure(idea.id, **item.options())
+        if state["ticket"] not in tickets:
+            tickets.append(state["ticket"])
+        if state["state"] == "ready":
+            if state["usage"] == "observations_only" and not idea.evaluate.observations:
+                state = {**state, "state": "blocked", "code": "observations_only"}
+            else:
+                src = Source(**state["source"])
+                checked(
+                    (src.start, src.end) == _limits(item) and src.clock == "recorded"
+                )
+                sources[key] = replace(
+                    src,
+                    max_age_days=item.max_age_days,
+                    max_age_seconds=item.max_age_seconds,
+                )
+        states[key] = state
+    if any(s["state"] != "ready" for s in states.values()):
+        return dict(
+            state="blocked"
+            if any(s["state"] == "blocked" for s in states.values())
+            else "waiting",
+            requests=states,
+        )
+    return replace(idea, data=sources, transfer_requests=tuple(tickets))

@@ -140,3 +140,75 @@ def pair_forecasts(paths, previous, horizon):
                 second_half=_compare(pairs[mid:], horizon),
             )
     return results
+
+
+def _calibration(output, pairs):
+    """Group by the prediction alone, at most 20 groups, never splitting ties."""
+    pairs.sort(key=lambda p: p[0])
+    n = len(pairs)
+    count = predicted = observed = 0
+    threshold = 1
+    for i, (estimate, actual) in enumerate(pairs, 1):
+        predicted += estimate
+        observed += actual
+        count += 1
+        if i < n and (estimate == pairs[i][0] or i * 20 < threshold * n):
+            continue
+        yield dict(
+            output=output,
+            count=count,
+            predicted=_text(Decimal(predicted) / (nn.UNIT * count)),
+            observed=_text(Decimal(observed) / (nn.UNIT * count)),
+        )
+        count = predicted = observed = 0
+        threshold = i * 20 // n + 1
+
+
+def explain(model, prices):
+    """Scoring-suffix calibration and signed, leave-one-input-out changes in MAE.
+
+    Each omitted input is set to the training mean in standardized units.
+    All heads have the same (fractional) unit and receive equal weight. No
+    examples from training, purge, selection or unpriced tails are included.
+    """
+    nn.validate(model)
+    begin = model["train_bars"] + model["purge_bars"] + model["validation_bars"]
+    h = model["horizon"]
+    count = len(prices) - begin - h
+    if count <= 0:
+        return {}
+    raw = nn._prices(prices)
+    pairs = {k: [] for k in model["targets"]}
+    outputs = [nn.TARGETS.index(k) for k in pairs]
+    impacts = [0] * len(model["inputs"])
+    for i in range(begin, len(prices) - h):
+        features = nn._features(raw[i - model["warmup"] + 1 : i + 1])
+        x = nn._transform(features, model["normalization"]["inputs"])
+        predicted = nn._infer(model, x)
+        path = nn._path(raw[i : i + h + 1])
+        truth = [path[j] for j in outputs]
+        for rows, estimate, actual in zip(
+            pairs.values(), predicted, truth, strict=True
+        ):
+            rows.append((estimate, actual))
+        error = sum(abs(a - b) for a, b in zip(predicted, truth, strict=True))
+        for j in range(len(x)):
+            # Zero in standardized space is the training mean, not a future average.
+            masked = nn._infer(model, [*x[:j], 0, *x[j + 1 :]])
+            changed = sum(abs(a - b) for a, b in zip(masked, truth, strict=True))
+            impacts[j] += changed - error
+    with localcontext(RESEARCH_CONTEXT):
+        return dict(
+            feature_importance=[
+                dict(
+                    feature=name,
+                    importance=_text(Decimal(delta) / (nn.UNIT * count * len(outputs))),
+                )
+                for name, delta in zip(model["inputs"], impacts, strict=True)
+            ],
+            calibration_bins=[
+                item
+                for name, points in pairs.items()
+                for item in _calibration(name, points)
+            ],
+        )

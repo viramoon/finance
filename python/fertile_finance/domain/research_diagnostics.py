@@ -1,12 +1,15 @@
 """Exact time-series diagnostics for close-time factors, evaluated on development only."""
 
 from bisect import bisect_left
+from collections.abc import Callable
 from decimal import Decimal, localcontext
-from heapq import nsmallest
+from heapq import merge, nsmallest
 from statistics import mean, stdev
 
 from ..core.research_decimal import RESEARCH_CONTEXT
-from .strategy_lab import _text, _risk, _drawdowns, evaluate
+from .strategy_lab import _text, _risk, _drawdowns
+from .research_execution import compare as simulate
+from .research_targets import labels
 
 ZERO = Decimal(0)
 ONE = Decimal(1)
@@ -40,17 +43,30 @@ def _correlation(x, y):
     return min(ONE, max(-ONE, cov / scale.sqrt()))
 
 
-def _hac_average_t(x, lag):
+def _bartlett(influence, lag, *, indices=None):
+    # A signal affects lag + 1 consecutive bar positions. Integrate the
+    # squared moving sum between entries and expirations in time order.
+    # Absent signals have zero influence without increasing the sample size.
+    ticks = range(len(influence)) if indices is None else indices
+    arrivals = zip(ticks, influence, strict=True)
+    departures = ((i + lag + 1, -x) for i, x in zip(ticks, influence, strict=True))
+    total = window = ZERO
+    last = 0
+    for i, change in merge(arrivals, departures, key=lambda item: item[0]):
+        if i > last:
+            total += window * window * (i - last)
+        window += change
+        last = i
+    return total / (lag + 1)
+
+
+def _hac_average_t(x, lag, *, indices=None):
     """Bartlett HAC t for the *mean label return*, with lag at least overlap."""
     if len(x) < max(3, 2 * lag + 1):
         return None
     center = mean(x)
     u = [v - center for v in x]
-    var = sum((v * v for v in u), ZERO)
-    for j in range(1, lag + 1):
-        var += (
-            2 * Decimal(lag + 1 - j) / (lag + 1) * sum(a * b for a, b in zip(u[j:], u))
-        )
+    var = _bartlett(u, lag, indices=indices)
     return center * len(x) / var.sqrt() if var > 0 else None
 
 
@@ -66,25 +82,36 @@ def _buckets(grouped):
     ]
 
 
-def _forward(rows, name, split, horizon):
-    if type(horizon) is not int or not 1 <= horizon <= 365:
-        raise ValueError("expected horizon from 1 to 365 sessions")
-    xs = [Decimal(r["factors"][name]) for r in rows]
-    cuts = quantiles(xs[:split])
+def _forward(
+    rows, name, split, horizon, *, complete=False, target: str | Callable = "return"
+):
+    def value(row):
+        fields = row["factors"]
+        if fields[name] is None or complete and None in fields.values():
+            return None
+        return Decimal(fields[name])
+
+    training = [v for row in rows[:split] if (v := value(row)) is not None]
+    if not training:
+        raise ValueError("no valid training signals")
+    cuts = quantiles(training)
     paired = []
+    indices = []
     grouped = [[] for _ in range(5)]
-    for i in range(split, len(rows) - horizon):
-        # Only score signals whose label *finishes* inside the declared slice.
-        y = Decimal(rows[i + horizon]["close"]) / Decimal(rows[i + 1]["open"]) - ONE
-        k = bisect_left(cuts, xs[i])
+    for i, y in labels(rows, split, horizon, target):
+        x = value(rows[i])
+        if x is None:
+            continue
+        k = bisect_left(cuts, x)
         grouped[k].append(y)
-        paired.append((xs[i], y, k))
-    return cuts, grouped, paired
+        indices.append(i)
+        paired.append((x, y, k))
+    return cuts, grouped, paired, indices
 
 
 def horizon_groups(rows, name, split, horizon):
     with localcontext(RESEARCH_CONTEXT):
-        _, groups, _ = _forward(rows, name, split, horizon)
+        _, groups, _, _ = _forward(rows, name, split, horizon, complete=True)
         return _buckets(groups)
 
 
@@ -105,6 +132,51 @@ def thin(rows, limit=120):
     return [rows[i * (len(rows) - 1) // (limit - 1)] for i in range(limit)]
 
 
+def _stamp(field, stamp):
+    result = {field: stamp[:10]}
+    if len(stamp) > 10:
+        result["at" if field == "date" else field + "_at"] = stamp
+    return result
+
+
+def curve_sample(curve, boundary, limit):
+    """Always retain the initial close, both sides of the split and final settlement."""
+    if len(curve) <= limit:
+        return curve
+
+    def key(p):
+        return p.get("at", p["date"])
+
+    i = next(i for i, p in enumerate(curve) if key(p) == boundary)
+    chosen = {0, i - 1, i, len(curve) - 1}
+    others = [j for j in range(len(curve)) if j not in chosen]
+    n = limit - len(chosen)
+    chosen.update(others[(2 * j + 1) * len(others) // (2 * n)] for j in range(n))
+    return [curve[j] for j in sorted(chosen)]
+
+
+def equity_view(rows, trace, split, *, private=None):
+    """Whole-window mark-to-market and independent primary buy-and-hold, both from close zero."""
+    boundary = rows[split + 1]["date"]
+    with localcontext(RESEARCH_CONTEXT):
+        initial = Decimal(rows[0]["close"])
+        values = _series([ZERO] + [t.change for t in trace])
+        curve = [
+            dict(
+                **_stamp("date", bar["date"]),
+                total_return=change,
+                drawdown=depth,
+                benchmark_return=_text(Decimal(bar["close"]) / initial - ONE),
+            )
+            for bar, (change, depth) in zip(rows, values, strict=True)
+        ]
+    if private is not None:
+        private.append(curve)
+    return dict(
+        equity_curve=curve_sample(curve, boundary, 1500), validation_start=boundary[:10]
+    )
+
+
 def describe_trace(trace, split):
     """The validation funnel, stops and path come from the actual evaluator loop."""
     with localcontext(RESEARCH_CONTEXT):
@@ -120,8 +192,8 @@ def describe_trace(trace, split):
             seq = val[i * len(val) // n : (i + 1) * len(val) // n]
             parts.append(
                 dict(
-                    start=seq[0].date,
-                    end=seq[-1].date,
+                    **_stamp("start", seq[0].date),
+                    **_stamp("end", seq[-1].date),
                     trades=sum(t.funded for t in seq),
                     total_return=_text(_drawdowns([t.change for t in seq])[0] - ONE),
                 )
@@ -157,12 +229,22 @@ def _distribution(x):
     )
 
 
-def _factor_stats(rows, name, split, horizons, annual_periods):
+def _factor_stats(
+    rows,
+    name,
+    split,
+    horizons,
+    annual_periods,
+    *,
+    target: str | Callable = "return",
+    observations=False,
+    single=False,
+):
     metrics = {}
     series = {}
     val_n = len(rows) - split - 1
-    for h in sorted({1, *horizons}):
-        cuts, groups, pairs = _forward(rows, name, split, h)
+    for h in sorted(set(horizons) if single else {1, *horizons}):
+        cuts, groups, pairs, indices = _forward(rows, name, split, h, target=target)
         x = [v for v, _, _ in pairs]
         y = [v for _, v, _ in pairs]
         spread = (
@@ -175,17 +257,18 @@ def _factor_stats(rows, name, split, horizons, annual_periods):
         metrics[str(h)] = dict(
             count=len(pairs),
             signals=val_n + 1,
-            unpriced_tail=val_n + 1 - len(pairs),
-            extra_unpriced=val_n - len(pairs),
+            unpriced_tail=min(h, val_n + 1),
+            extra_unpriced=min(h - 1, val_n),
+            missing_labels=max(0, val_n + 1 - h) - len(pairs),
             overlapping=h > 1,
             ic=_text(_correlation(x, y)),
             rank_ic=_text(_correlation(_rank(x), _rank(y))),
-            mean_return_t_hac=_text(_hac_average_t(y, h - 1)),
+            mean_return_t_hac=_text(_hac_average_t(y, h - 1, indices=indices)),
             hac_lag=h - 1,
             factor=_distribution(x),
             forward_return=_distribution(y),
             high_minus_low=_text(spread),
-            spread_interval=spread_interval(pairs, h),
+            spread_interval=spread_interval(pairs, h, indices=indices),
             cuts=[_text(c) for c in cuts],
             groups=by_group,
         )
@@ -197,14 +280,35 @@ def _factor_stats(rows, name, split, horizons, annual_periods):
                 forward_return=_text(b),
                 bucket=k + 1,
             )
-            for i, (a, b, k) in enumerate(pairs, split)
+            for i, (a, b, k) in zip(indices, pairs, strict=True)
         ]
-        if h != 1:
+        if target != "return":
+            # A volatility or drawdown label is not a return. Never compound it.
+            entry = metrics[str(h)]
+            entry["forward_target"] = entry.pop("forward_return")
+            entry["mean_target_t_hac"] = entry.pop("mean_return_t_hac")
+            for group in entry["groups"]:
+                group["mean_target"] = group.pop("mean_return")
+            for point in series[f"labels_{h}"]:
+                point["target_value"] = point.pop("forward_return")
+            continue
+        if not observations and (h == 1 or single):
+            series["rolling_ic"] = [
+                [
+                    rows[indices[i] + h]["date"],
+                    _text(_correlation(x[i - 59 : i + 1], y[i - 59 : i + 1])),
+                ]
+                for i in range(59, len(y))
+            ]
+        if observations or h != 1:
             continue
         # Compound only non-overlapping one-session legs. Flat when outside a bucket.
         by_day = []
         for k in range(5):
-            legs = [v if bucket == k else ZERO for _, v, bucket in pairs]
+            legs = [ZERO] * val_n
+            for i, (_, v, bucket) in zip(indices, pairs, strict=True):
+                if bucket == k:
+                    legs[i - split] = v
             by_group[k]["risk"] = _risk(legs, annual_periods) if groups[k] else None
             by_day.append(_series(legs))
         series["groups"] = [
@@ -212,16 +316,9 @@ def _factor_stats(rows, name, split, horizons, annual_periods):
                 rows[i + split + 1]["date"],
                 *[by_day[k][i][0] if groups[k] else None for k in range(5)],
             ]
-            for i in range(len(y))
+            for i in range(val_n)
         ]
-        series["rolling_ic"] = [
-            [
-                rows[i + split + 1]["date"],
-                _text(_correlation(x[i - 59 : i + 1], y[i - 59 : i + 1])),
-            ]
-            for i in range(59, len(y))
-        ]
-        series["intraday"] = _series(y)
+        series["intraday"] = _series([v for _, v in labels(rows, split, 1, "return")])
     return metrics, series
 
 
@@ -250,19 +347,24 @@ def _extremes(days, deltas):
     )
 
 
-def _fee_grid(rows, split, annual_periods, configs, panels, costs, focus):
+def _fee_grid(
+    rows, split, annual_periods, configs, panels, costs, focus, holdings, sparse
+):
     """Reuse full engine stress runs, keeping only the current pair in memory."""
     sensitivity: list[list[dict]] = [[] for _ in configs]
     contrasts = []
 
     def run(i, fee):
         trace = []
-        result = evaluate(
+        result = simulate(
             panels[i],
             {**configs[i], "cost_bps": fee},
             annual_periods=annual_periods,
             validation_split=split,
             trace=trace,
+            holding_bars=holdings[i],
+            sparse=sparse,
+            minute=len(rows[0]["date"]) > 10,
         )
         sensitivity[i].append({"cost_bps": fee, **result["validation_metrics"]})
         return [
@@ -302,6 +404,9 @@ def analyze(
     *,
     costs,
     panels,
+    holdings,
+    single=False,
+    sparse=False,
     focus=0,
 ):
     """Full local result. All fitted quantities precede validation decisions.
@@ -311,18 +416,20 @@ def analyze(
     labels or turn an empty high/low group into a zero spread.
     """
     with localcontext(RESEARCH_CONTEXT):
-        metrics, series = _factor_stats(rows, name, split, horizons, annual_periods)
+        metrics, series = _factor_stats(
+            rows, name, split, horizons, annual_periods, single=single
+        )
         if not (
             len(configs) == len(panels) == len(traces) and 0 <= focus < len(configs)
         ):
             raise ValueError("invalid cost comparison grid")
         sensitivity, contrasts = _fee_grid(
-            rows, split, annual_periods, configs, panels, costs, focus
+            rows, split, annual_periods, configs, panels, costs, focus, holdings, sparse
         )
         breakdown = []
         paths = []
         score_stats = []
-        for trace in traces:
+        for trace, bars in zip(traces, holdings, strict=True):
             training = sorted(t.score for t in trace[:split] if t.score is not None)
             cuts = quantiles(training) if len(training) >= 5 else []
             buckets = [[] for _ in range(5)]
@@ -342,21 +449,25 @@ def analyze(
             )
             val = trace[split:]
             paths.append(describe_trace(trace, split)[1])
-            active = [t for t in val if t.funded]
-            wins = sum((t.change for t in active if t.change > 0), ZERO)
-            losses = -sum((t.change for t in active if t.change < 0), ZERO)
+            active = [t.trade_change for t in val if t.trade_change is not None]
+            wins = sum((v for v in active if v > 0), ZERO)
+            losses = -sum((v for v in active if v < 0), ZERO)
             breakdown.append(
                 dict(
                     trades=len(active),
-                    win_rate=_text(
-                        Decimal(sum(t.change > 0 for t in active)) / len(active)
-                    )
+                    win_rate=_text(Decimal(sum(v > 0 for v in active)) / len(active))
                     if active
                     else None,
                     profit_factor=_text(wins / losses) if losses else None,
                     mean_exposure=_text(mean(t.exposure for t in val)),
-                    turnover_two_way=_text(2 * sum((t.exposure for t in val), ZERO)),
-                    returns=_distribution([t.change for t in active]),
+                    turnover_two_way=_text(sum((t.turnover for t in val), ZERO)),
+                    cost_two_way=_text(sum((t.commission for t in val), ZERO)),
+                    returns=_distribution(active),
+                    holding_bars=bars,
+                    bars_held=sum(t.held for t in val),
+                    purged=sum(t.purged for t in val),
+                    missing_signals=sum(t.missing for t in val),
+                    gaps=sum(t.exit_reason == "gap" for t in val),
                 )
             )
         series["strategies"] = paths
@@ -379,7 +490,7 @@ def analyze(
         }, series
 
 
-def _interval(center, influence, lag):
+def _interval(center, influence, lag, *, indices=None):
     """Approximate 95% HAC interval for a prespecified contrast; no search correction."""
     n = len(influence)
     if n < max(10, 2 * lag + 1):
@@ -390,14 +501,7 @@ def _interval(center, influence, lag):
             "count": n,
             "lag": lag,
         }
-    total = sum((x * x for x in influence), ZERO)
-    for k in range(1, lag + 1):
-        total += (
-            2
-            * Decimal(lag + 1 - k)
-            / (lag + 1)
-            * sum(x * y for x, y in zip(influence[k:], influence))
-        )
+    total = _bartlett(influence, lag, indices=indices)
     width = Decimal("1.96") * max(total, ZERO).sqrt() / n
     return dict(
         mean=_text(center),
@@ -408,7 +512,7 @@ def _interval(center, influence, lag):
     )
 
 
-def spread_interval(pairs, horizon):
+def spread_interval(pairs, horizon, *, indices=None):
     """Difference of two conditional means on an unchanged time axis."""
     high = [y for _, y, k in pairs if k == 4]
     low = [y for _, y, k in pairs if k == 0]
@@ -423,7 +527,7 @@ def spread_interval(pairs, horizon):
         else ZERO
         for _, y, k in pairs
     ]
-    interval = _interval(a - b, influence, max(5, horizon - 1))
+    interval = _interval(a - b, influence, max(5, horizon - 1), indices=indices)
     if min(len(high), len(low)) < 5:
         interval.update(low=None, high=None)
     return interval
@@ -484,6 +588,14 @@ def daily_path(trace, split, first_signal):
             funded=t.funded,
             exposure=_text(t.exposure),
             stopped=t.stopped,
+            held=t.held,
+            closed=t.closed,
+            trade_return=_text(t.trade_change),
+            turnover=_text(t.turnover),
+            fee_fraction=_text(t.commission),
+            exit_reason=t.exit_reason,
+            missing_signal=t.missing,
+            purged=t.purged,
         )
         for i, t in enumerate(trace[split:], split)
     ]
@@ -516,3 +628,23 @@ def paired_segments(current, prior, *, segments=2, lag=5):
             for a, b in zip(edges[:-1], edges[1:], strict=True)
         ],
     }
+
+
+def cross_section(observations):
+    """Compare the same completed forecast window across distinct instruments."""
+    points = [(Decimal(r["value"]), Decimal(r["target"])) for r in observations]
+    if len(points) < 2:
+        raise ValueError("need at least two instruments")
+    x = [v for v, _ in points]
+    y = [v for _, v in points]
+    lo, hi = min(x), max(x)
+    # Break no tie by order or by a future outcome. With two observations
+    # non-constant sample correlations would be identically +1 or -1.
+    upper = [value for signal, value in points if signal == hi]
+    lower = [value for signal, value in points if signal == lo]
+    with localcontext(RESEARCH_CONTEXT):
+        return dict(
+            high_minus_low=_text(mean(upper) - mean(lower)) if lo != hi else None,
+            ic=_text(_correlation(x, y)) if len(x) >= 3 else None,
+            rank_ic=_text(_correlation(_rank(x), _rank(y))) if len(x) >= 3 else None,
+        )

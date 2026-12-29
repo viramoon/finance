@@ -502,3 +502,1100 @@ class Research(unittest.TestCase):
             [next(iter(r["factors"].values())) for r in weighted],
             [next(iter(r["factors"].values())) for r in control],
         )
+
+
+class PrivateAppendices(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        seed(self.root, n=90)
+        self.ws = Workspace(self.root)
+
+    @staticmethod
+    def block(n, width=2, kind="table"):
+        return exhibit(
+            title=f"u{n}x{width}",
+            description="test",
+            kind=kind,
+            columns=[(str(j), "decimal") for j in range(width)],
+            rows=[
+                [Decimal(i) + Decimal(j) / 100 for j in range(width)] for i in range(n)
+            ],
+        )
+
+    def run_with_reports(self, *reports):
+        return self.ws.test(idea(evaluate=Evaluation("trend", reports=reports)))
+
+    def test_21_rows_121_rows_and_wide_table_survive_reopen_export_and_review(self):
+        r = self.run_with_reports(
+            lambda m, s: [
+                self.block(21),
+                self.block(121, kind="line"),
+                self.block(201, 26),
+            ]
+        )
+        self.assertEqual(len(r.round["exhibits"][0]["rows"]), 21)
+        chart = r.round["exhibits"][1]["rows"]
+        self.assertEqual(len(chart), 120)
+        self.assertEqual(chart[-1], ["120", "120.01"])
+        self.assertEqual(len(r.round["exhibits"][2]["columns"]), 10)
+        self.assertEqual(r.metrics["presentation"]["trimmed"], 2)
+        state = r.study.status()
+        assert state is not None
+        self.assertEqual(state["state"], "review")
+        reopened = Workspace(self.root).study("momentum").result()
+        self.assertEqual(reopened.preview(), r.round["exhibits"])
+        self.assertEqual(len(reopened.appendix(1)["rows"]), 121)
+        page = reopened.appendix(2, offset=199, limit=2)
+        self.assertEqual(len(page["columns"]), 26)
+        self.assertEqual(page["rows"][-1][-1], "200.25")
+        reopened.review(**DECISION)
+        frozen = reopened.round
+        with self.assertRaisesRegex(ValueError, "reviewed"):
+            reopened.attach(lambda m, s: self.block(21))
+        self.assertEqual(self.ws.study("momentum").rounds(), [frozen])
+        self.assertLess(self.ws.export_round("momentum", 1)["bytes"], 3 * 1024**2)
+
+    def test_rendering_failures_are_isolated_and_sanitized_after_commit(self):
+        status = []
+
+        def broken(m, s):
+            status.append(self.ws.recoverable()[0]["state"])
+            m.clear()
+            s.clear()
+            raise RuntimeError("private-error-path")
+
+        r = self.run_with_reports(broken, lambda m, s: self.block(22))
+        self.assertEqual(status, ["review"])
+        self.assertEqual(r.round["failure_count"], 0)
+        self.assertIn("labels", r.metrics)
+        self.assertEqual(
+            r.metrics["presentation"]["failures"], [{"source": "custom", "index": 0}]
+        )
+        self.assertNotIn("private-error-path", str(r.metrics) + str(r.round))
+        old = r.round["digest"]
+        self.assertEqual(len(r.render(lambda m, s: self.block(124))[0]["rows"]), 124)
+        self.assertEqual(old, r.round["digest"])
+        r.attach(lambda m, s: self.block(125))
+        self.assertNotEqual(old, r.round["digest"])
+        restored = r.study.result()
+        self.assertEqual(r.metrics, restored.metrics)
+        self.assertEqual(restored.series["appendices"][-1]["rows"][-1][0], "124")
+        self.assertEqual(restored.preview(), r.round["exhibits"])
+
+    def test_interrupted_renderer_cannot_undo_calculation(self):
+        def interrupt(*_):
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_with_reports(interrupt)
+        restored = Workspace(self.root).study("momentum").result()
+        state = restored.study.status()
+        assert state is not None
+        self.assertEqual(state["state"], "review")
+        restored.attach(lambda m, s: self.block(len(s["daily"][0])))
+        self.assertTrue(restored.series["daily"])
+        restored.review(**DECISION)
+        self.assertFalse(self.ws.recoverable())
+
+    def test_oversized_pages_and_count_preserve_private_tables(self):
+        def render(m, s):
+            return [
+                exhibit(
+                    title=f"table {j}",
+                    description="large",
+                    kind="table",
+                    columns=[("label", "text")],
+                    rows=[["x" * 510]] * 120,
+                )
+                for j in range(56)
+            ]
+
+        r = self.run_with_reports(render)
+        self.assertLessEqual(len(r.round["exhibits"]), 24)
+        self.assertGreater(r.metrics["presentation"]["omitted"], 0)
+        self.assertLess(len(encode(self.ws.studies())), 3 * 1024**2)
+        self.assertEqual(r.study.result().appendix(55)["title"], "table 55")
+        r.review(**DECISION)
+        self.assertLess(self.ws.export_round("momentum", 1)["bytes"], 3 * 1024**2)
+
+    def test_bad_preview_does_not_remove_an_available_private_table(self):
+        with patch(
+            "fertile_finance.runtime.unified.presentation.project",
+            side_effect=RuntimeError("private"),
+        ):
+            r = self.run_with_reports(lambda m, s: self.block(121))
+        self.assertEqual(
+            r.metrics["presentation"]["failures"], [{"source": "preview", "index": 0}]
+        )
+        self.assertEqual(r.study.result().appendix(0)["title"], "u121x2")
+        self.assertEqual(len(r.preview()[0]["rows"]), 120)
+        r.review(**DECISION)
+
+    def test_large_first_object_creates_and_rechecks_private_storage(self):
+        from fertile_finance.runtime.strategy_library import LibraryError
+        from fertile_finance.runtime.unified import blobs
+
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        values = {"trial": ["first"] * 128}
+        with patch.object(blobs, "BLOCK_BYTES", 128):
+            key = blobs.save(root, values)
+            self.assertEqual(blobs.read(root, key), values)
+            (root / "objects").chmod(0o755)
+            with self.assertRaises(LibraryError):
+                blobs.save(root, values)
+            with self.assertRaises(LibraryError):
+                blobs.read(root, key)
+
+    def test_large_block_manifest_detects_corruption_and_legacy_series_still_read(self):
+        from fertile_finance.runtime.unified import blobs
+        from fertile_finance.runtime.unified.ledger import _save_series
+
+        root = self.root
+        (root / "objects").mkdir(mode=0o700)
+        first = _save_series(root, {"x": "test", "intermediate": "secret"})
+        self.assertEqual(blobs.read(root, first), {"x": "test"})
+        values = {"x": ["test-大" * 60] * 15}
+        with patch.object(blobs, "BLOCK_BYTES", 128):
+            key = _save_series(root, values)
+        self.assertEqual(blobs.read(root, key), values)
+        manifest = root / "objects" / (key + ".chunks")
+        self.assertTrue(manifest.exists())
+        manifest.write_bytes(manifest.read_bytes().replace(b'"size":', b'"size":1'))
+        with self.assertRaises(Refused):
+            blobs.read(root, key)
+
+
+class ReadingEvidence(unittest.TestCase):
+    def test_nine_and_thirty_two_trials_keep_full_private_paths_and_bounded_pages(self):
+        from fertile_finance.runtime.strategy_lab import dispatch
+        from fertile_finance.runtime.lab_files import digest, load, store
+        from fertile_finance.runtime.unified.ledger import LIMIT
+        from unified_fixture import catalog
+
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        catalog(root)
+        seed(root, n=1532)
+        ws = Workspace(root)
+        book = dispatch(root, "catalog", {})
+        for kind, field in [
+            ("factor_definition", "factors"),
+            ("strategy_template", "strategies"),
+        ]:
+            self.assertEqual(book[field][0]["object_ref"]["kind"], kind)
+        remote = Path(self.enterContext(TemporaryDirectory())).resolve()
+        second = Workspace(remote)
+        second.mirror(
+            ws.transport,
+            [ws.source("synthetic/asset", "SYNTH")],
+            require_cleaning=False,
+        )
+
+        def cli(folder, *args):
+            import subprocess
+            import sys
+
+            from fertile_finance.runtime.lab_files import decode
+
+            return decode(
+                subprocess.check_output(
+                    [
+                        sys.executable,
+                        "-B",
+                        "-m",
+                        "fertile_finance.runtime.unified",
+                        "--root",
+                        str(folder),
+                        *args,
+                    ]
+                )
+            )
+
+        def handoff(delivery):
+            body = load(root / "study-outbox" / delivery["name"])
+            store(remote, f"study-inbox/{delivery['sha256']}.json", body)
+            return body
+
+        for count in (9, 32):
+            identifier = f"comparison-{count}"
+            e = Evaluation(
+                "trend",
+                strategies=tuple(
+                    strategy(
+                        f"rule-{j}", {"trend": "1"}, threshold=str(Decimal(j) / 1000)
+                    )
+                    for j in range(count - 3)
+                ),
+                costs=("5",),
+                cost_bps="5",
+            )
+            request = idea(
+                id=identifier,
+                data={"asset": source(end="2025-04-01")},
+                evaluate=e,
+                plan_digests=("a" * 64,),
+                transfer_requests=("b" * 64,),
+            )
+            r = ws.test(request)
+            row = r.round
+            self.assertEqual(row["plan_digests"], ["a" * 64])
+            self.assertEqual(row["transfer_requests"], ["b" * 64])
+            self.assertEqual(len(row["trials"]), count)
+            self.assertTrue(r.metrics["presentation"]["condensed"])
+            self.assertEqual(r.metrics["presentation"]["failures"], [])
+            paths = Workspace(root).study(identifier).result().series["equity_curves"]
+            sample = row["data"]
+            for t, original in zip(row["trials"], paths, strict=True):
+                run = t["result"]
+                self.assertNotIn("equity_curve", run)
+                self.assertGreater(len(t["curve"]), 120)
+                self.assertIn("curve_digest", t)
+                self.assertEqual(len(original), 1527)
+                self.assertEqual(original[0]["total_return"], "0")
+                self.assertEqual(original[0]["benchmark_return"], "0")
+                self.assertEqual(original[0]["date"], sample["start"])
+                self.assertEqual(original[-1]["date"], sample["end"])
+                self.assertEqual(
+                    original[-1]["total_return"], run["metrics"]["total_return"]
+                )
+                self.assertEqual(t["curve"][0], original[0])
+                self.assertEqual(t["curve"][-1], original[-1])
+                boundary = run["training_periods"] + 1
+                self.assertEqual(original[boundary]["date"], run["validation_start"])
+                self.assertLessEqual(len(t["curve"]), 1500)
+                self.assertIn(original[boundary - 1], t["curve"])
+                self.assertIn(original[boundary], t["curve"])
+            report = next(
+                v for v in row["exhibits"] if v["title"] == "策略净值曲线取样"
+            )
+            self.assertEqual(len(report["rows"]), count)
+            self.assertEqual(int(report["rows"][0][1]), 1527)
+            self.assertEqual(int(report["rows"][0][2]), len(row["trials"][0]["curve"]))
+            self.assertEqual(r.equity(row["trials"][0]["label"]), paths[0])
+            req = dict(study=identifier, number=1, digest=row["digest"], trial=0)
+            with self.assertRaises(Refused):
+                dispatch(root, "study-curve", req)
+            r.review(**DECISION)
+            delivery = ws.export_round(identifier, 1)
+            self.assertLess(delivery["bytes"], LIMIT)
+            handoff(delivery)
+            second.receive_round(delivery["sha256"])
+            req["digest"] = r.round["digest"]
+            for field, value in (
+                ("trial", -1),
+                ("trial", False),
+                ("number", 2),
+                ("digest", "f" * 64),
+                ("label", "anything"),
+            ):
+                with self.assertRaises(Refused):
+                    dispatch(root, "study-curve", {**req, field: value})
+            with self.assertRaises(FileNotFoundError):
+                dispatch(remote, "study-curve", req)
+            with patch(
+                "fertile_finance.runtime.unified.blobs.read",
+                side_effect=AssertionError("private series requested"),
+            ):
+                profile = dispatch(root, "study-curve", req)
+            self.assertEqual(profile["schema"], "strategy-curve.v1")
+            self.assertEqual(profile["original_points"], 1527)
+            self.assertEqual(len(profile["curve"]), 1500)
+            self.assertEqual(profile["curve_digest"], digest(profile["curve"]))
+            self.assertEqual(r.equity(profile["label"], limit=1500), profile["curve"])
+            export = ws.export_curve(identifier, 1, 0)
+            self.assertLess(export["bytes"], LIMIT)
+            self.assertEqual(cli(root, "export-curve", identifier, "1", "0"), export)
+            self.assertEqual(handoff(export), profile)
+            self.assertEqual(
+                cli(remote, "receive-curve", "--approved-sha256", export["sha256"]),
+                profile["curve_digest"],
+            )
+            self.assertEqual(
+                second.receive_curve(export["sha256"]), profile["curve_digest"]
+            )
+            second.receive_curve(export["sha256"])
+            self.assertEqual(dispatch(remote, "study-curve", req), profile)
+            self.assertEqual(second.study(identifier).rounds(), [r.round])
+            bad = dict(profile, trial=1)
+            token = digest(bad)
+            store(remote, f"study-inbox/{token}.json", bad)
+            with self.assertRaises((ValueError, Refused)):
+                second.receive_curve(token)
+            damaged = load(root / "study-outbox" / export["name"])
+            damaged["curve"][1]["total_return"] = "99"
+            token = digest(damaged)
+            store(remote, f"study-inbox/{token}.json", damaged)
+            with self.assertRaises(Refused):
+                second.receive_curve(token)
+        page = dispatch(root, "studies", {})
+        seen = set()
+        while True:
+            self.assertLessEqual(len(encode(page)), LIMIT)
+            for study in page["studies"]:
+                obj = study["object_ref"]
+                self.assertEqual(obj["kind"], "study_run")
+                self.assertEqual(
+                    obj["digest"],
+                    "sha256:" + digest(ws.study(study["id"])._ledger.header),
+                )
+                seen.add(study["id"])
+            if not page["next_cursor"]:
+                break
+            page = dispatch(root, "studies", dict(cursor=page["next_cursor"]))
+        self.assertEqual(seen, {"comparison-9", "comparison-32"})
+
+    def test_direct_backtest_keeps_1500_points_with_full_validation_cut(self):
+        from fertile_finance.runtime.strategy_lab import dispatch
+        from unified_fixture import catalog
+
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        catalog(root)
+        seed(root, n=1800)
+        ws = Workspace(root)
+        ws.bind(ws.source("synthetic/asset", "SYNTH"), strategies=["anchor"])
+        book = dispatch(root, "catalog", {})
+        result = dispatch(
+            root,
+            "backtest",
+            dict(
+                strategy_id="anchor",
+                version="1",
+                config=book["strategies"][0]["config"],
+                scope=book["scope"],
+            ),
+        )
+        curve = result["equity_curve"]
+        self.assertEqual(len(curve), 1500)
+        self.assertEqual(curve[0]["date"], book["dataset"]["start"])
+        self.assertEqual(curve[-1]["date"], book["dataset"]["end"])
+        self.assertIn(result["validation_start"], [p["date"] for p in curve])
+        self.assertEqual(curve[-1]["total_return"], result["metrics"]["total_return"])
+
+    def test_delivery_rejects_missing_split_wrong_final_or_count_and_unsafe_links(self):
+        from fertile_finance.runtime.unified.exchange import validate
+        from fertile_finance.runtime.lab_files import digest, load
+        from copy import deepcopy
+
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        seed(root, n=103)
+        ws = Workspace(root)
+        for bad in (("a" * 64, "a" * 64), ("invalid",), ("a" * 64 + "b",)):
+            with self.assertRaises(ValueError):
+                ws.test(idea(plan_digests=bad))
+        for bad_text in (
+            "查看 /workspace/data/private",
+            "token=unsafe",
+            "DU1234567",
+            "eval('oops')",
+        ):
+            with self.assertRaises(ValueError):
+                ws.test(idea(expected=bad_text))
+        r = ws.test(idea(plan_digests=("c" * 64,)))
+        r.review(**DECISION)
+        delivery = ws.export_round("momentum", 1)
+        payload = load(root / "study-outbox" / delivery["name"])
+        for bad in ("missing_split", "wrong_total", "count", "int", "link", "future"):
+            edited = deepcopy(payload)
+            row = edited["round"]
+            t = row["trials"][0]
+            if bad == "missing_split":
+                t["curve"] = [
+                    p
+                    for p in t["curve"]
+                    if p["date"] != row["data"]["validation_start"]
+                ]
+                t["result"]["equity_curve"] = t["curve"]
+            if bad == "wrong_total":
+                t["result"]["metrics"]["total_return"] = "999"
+            if bad == "count":
+                t["horizon_groups"][0]["count"] += 1
+            if bad == "int":
+                t["curve"][0]["drawdown"] = 0
+            if bad == "link":
+                row["plan_digests"].append("bad")
+            if bad == "future":
+                t["curve"][-1]["date"] = "2099-01-01"
+            row["digest"] = digest({k: v for k, v in row.items() if k != "digest"})
+            with self.assertRaises(ValueError):
+                validate(edited, ws.transport)
+
+
+class HeldAndTargets(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        seed(self.root, n=121)
+        self.ws = Workspace(self.root)
+
+    def test_held_strategy_stresses_and_walk_forward_use_actual_holding_periods(self):
+        e = Evaluation(
+            "trend",
+            horizons=(7, 37, 100000),
+            holding_bars=3,
+            folds=2,
+            strategies=(
+                strategy("short", {"trend": "1"}, threshold="-1", holding_bars=2),
+                strategy("long", {"trend": "1"}, threshold="-1", holding_bars=9),
+            ),
+            focus="short",
+        )
+        r = self.ws.test(idea(evaluate=e))
+        self.assertEqual(r.metrics["presentation"]["failures"], [])
+        self.assertEqual(r.metrics["horizons"]["100000"]["count"], 0)
+        for i, h in ((2, 3), (3, 2), (4, 9)):
+            t = r.round["trials"][i]
+            n = t["funnel"]["periods"]
+            self.assertEqual(t["holding_bars"], h)
+            self.assertEqual(t["horizon_days"], 7)
+            self.assertEqual(t["funnel"]["funded"], n // h)
+            daily = r.series["daily"][i]
+            self.assertEqual(sum(v["closed"] for v in daily), n // h)
+            self.assertEqual(sum(v["held"] for v in daily), n // h * h)
+            self.assertEqual(r.metrics["trade_stats"][i]["purged"], n % h)
+            self.assertEqual(r.metrics["trade_stats"][i]["trades"], n // h)
+            for fee in r.metrics["cost_sensitivity"][i]:
+                self.assertEqual(fee["trades"], n // h)
+                if fee["cost_bps"] == "5":
+                    self.assertEqual(
+                        fee["total_return"],
+                        t["result"]["validation_metrics"]["total_return"],
+                    )
+            for fold in r.metrics["walk_forward"]:
+                obs = sum(fold["start"] <= v["date"] <= fold["end"] for v in daily)
+                self.assertEqual(fold["strategies"][i]["trades"], obs // h)
+        r.review(**DECISION)
+        self.ws.export_round("momentum", 1)
+
+    def test_sparse_calendar_omits_missing_labels_and_keeps_true_first_and_last_days(
+        self,
+    ):
+        def missing(h):
+            c = h["asset"].close[-1]
+            return None if c > 217 else c
+
+        request = idea(
+            steps=[Step("trend", missing, ["asset.close"])],
+            evaluate=Evaluation("trend", sparse=True, horizons=(4, 37)),
+        )
+        r = self.ws.test(request)
+        self.assertEqual(r.metrics["presentation"]["failures"], [])
+        labels = r.series["labels_4"]
+        daily = r.series["daily"][2]
+        t = r.round["trials"][2]
+        self.assertGreater(t["missing_signals"], 0)
+        self.assertEqual(t["missing_signals"], sum(v["missing_signal"] for v in daily))
+        self.assertTrue(all(not v["funded"] for v in daily if v["missing_signal"]))
+        self.assertEqual(t["missing_labels"], len(daily) - 3 - len(labels))
+        self.assertEqual(
+            t["missing_labels"], r.metrics["horizons"]["4"]["missing_labels"]
+        )
+        self.assertEqual(
+            [p["signal"] for p in labels],
+            [v["signal_date"] for v in daily[:-3] if not v["missing_signal"]],
+        )
+        self.assertEqual(len(r.series["groups"]), len(daily))
+        self.assertEqual(len(r.series["intraday"]), len(daily))
+        r.review(**DECISION)
+        self.ws.export_round("momentum", 1)
+
+    def test_sparse_hac_uses_the_original_bar_positions_in_both_estimates(self):
+        from statistics import mean
+
+        def sparse(h):
+            c = h["asset"].close[-1]
+            return None if c > 217 else c
+
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        seed(root, n=362)
+        r = Workspace(root).test(
+            idea(
+                steps=[Step("trend", sparse, ["asset.close"])],
+                evaluate=Evaluation("trend", sparse=True, horizons=(4,)),
+            )
+        )
+        report = r.metrics["horizons"]["4"]
+        times = {p["signal_date"]: i for i, p in enumerate(r.series["daily"][2])}
+        returns = {
+            times[p["signal"]]: Decimal(p["forward_return"])
+            for p in r.series["labels_4"]
+        }
+        n = len(returns)
+        self.assertGreater(max(returns) - min(returns) + 1, n)
+
+        def norm(values, lag):
+            variance = sum(
+                (
+                    a * b * (1 - Decimal(abs(i - j)) / (lag + 1))
+                    for i, a in values.items()
+                    for j, b in values.items()
+                    if abs(i - j) <= lag
+                ),
+                Decimal(0),
+            )
+            return variance.sqrt()
+
+        center = mean(returns.values())
+        weighted = norm({i: v - center for i, v in returns.items()}, 3)
+        self.assertAlmostEqual(
+            Decimal(report["mean_return_t_hac"]), center * n / weighted, places=24
+        )
+
+        influence = {}
+        for group, sign in ((1, -1), (5, 1)):
+            keys = [
+                times[p["signal"]] for p in r.series["labels_4"] if p["bucket"] == group
+            ]
+            level = mean(returns[i] for i in keys)
+            influence.update({i: sign * (returns[i] - level) / len(keys) for i in keys})
+        width = Decimal("1.96") * norm(influence, 5)
+        spread = report["spread_interval"]
+        self.assertEqual(spread["count"], n)
+        self.assertAlmostEqual(
+            Decimal(spread["high"]) - Decimal(spread["mean"]), width, places=24
+        )
+
+    def test_forward_targets_are_typed_local_diagnostics_and_never_trading_returns(
+        self,
+    ):
+        def spread(bars):
+            return max(v["high"] for v in bars) - min(v["low"] for v in bars)
+
+        controls = None
+        for target in ("volatility", "adverse_excursion", "drawdown", spread):
+            e = Evaluation("trend", horizons=(7, 13), target=target)
+            r = self.ws.test(idea(evaluate=e))
+            self.assertEqual(r.metrics["presentation"]["failures"], [])
+            self.assertEqual(
+                r.metrics["target"], "custom" if callable(target) else target
+            )
+            self.assertEqual(
+                r.metrics["target_horizons"]["7"]["count"],
+                r.metrics["validation_periods"] - 6,
+            )
+            self.assertNotIn("risk", r.metrics["target_horizons"]["1"]["groups"][0])
+            self.assertIn("target_value", r.series["target_labels_13"][0])
+            self.assertNotIn("forward_return", r.series["target_labels_13"][0])
+            self.assertNotEqual(
+                r.metrics["target_horizons"]["7"]["ic"],
+                r.metrics["horizons"]["7"]["ic"],
+            )
+            paths = r.series["daily"]
+            if controls is not None:
+                self.assertEqual(paths, controls)
+            controls = paths
+            r.review(**DECISION)
+            self.ws.export_round("momentum", r.round["number"])
+        with self.assertRaises(ValueError):
+            self.ws.test(idea(evaluate=Evaluation("trend", target=lambda future: 0.2)))
+
+
+class TrainingOnlySearch(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        seed(self.root, n=181)
+        self.ws = Workspace(self.root)
+
+    def test_bayesian_proposals_and_selection_cannot_use_the_validation_suffix(self):
+        from fertile_finance.runtime.unified import Search
+        from fertile_finance.runtime.lab_files import digest
+        from test_unified_workflow import DECISION as retained
+
+        def opposite(rows):
+            for row in rows[90:]:
+                row["close_px"] = row["open_px"] - 4
+                row["low_px"] = row["close_px"] - 1
+
+        seed(self.root, n=181, version="2", mutate=opposite)
+        opt = Search(
+            space={
+                "threshold": ("-1", "0", "0.005"),
+                "holding_bars": (2, 4, 8),
+                "stop_loss": ("0", "0.02"),
+                "weights.trend": ("1", "-1"),
+            },
+            budget=16,
+            seed=177,
+            objective="total_return",
+        )
+
+        def run(n):
+            e = Evaluation(
+                "trend",
+                search=opt,
+                validation_start="2021-04-01",
+                folds=2,
+                strategies=(
+                    strategy("reference", {"trend": "-1"}),
+                    strategy("focus", {"trend": "1"}),
+                ),
+                focus="focus",
+            )
+            return self.ws.test(
+                idea(
+                    id=f"case-{n}",
+                    data={"asset": source(version=str(n))},
+                    steps=[indicator("trend", "return", "asset.close", period=5)],
+                    evaluate=e,
+                )
+            )
+
+        original = run(1)
+        other = run(2)
+        first = original.metrics["search"]
+        trials = original.series["search"]
+        self.assertEqual(len(trials), 16)
+        self.assertEqual(len({digest(t["parameters"]) for t in trials}), 16)
+        self.assertEqual(first["evidence"], digest(trials))
+        self.assertEqual(trials, other.series["search"])
+        self.assertIn("bayes", [t["phase"] for t in trials])
+        self.assertEqual(first["training_through"], "2021-03-31")
+        self.assertEqual(first["validation_start"], "2021-04-01")
+        self.assertNotEqual(
+            first["validation_metrics"], other.metrics["search"]["validation_metrics"]
+        )
+        chosen = first["selected"]
+        self.assertEqual(chosen, other.metrics["search"]["selected"])
+        eligible = [Decimal(t["score"]) for t in trials if t["score"] is not None]
+        self.assertEqual(Decimal(chosen["score"]), max(eligible))
+        params = chosen["parameters"]
+        result = original.round["trials"][4]
+        self.assertEqual(result["holding_bars"], params["holding_bars"])
+        self.assertEqual(
+            result["result"]["config"]["weights"], [params["weights.trend"]]
+        )
+        self.assertEqual(
+            first["validation_metrics"], result["result"]["validation_metrics"]
+        )
+        self.assertNotIn("validation", str(trials))
+        self.assertEqual(original.metrics["presentation"]["failures"], [])
+        self.assertTrue(
+            any(t["title"] == "训练搜索轨迹" for t in original.round["exhibits"])
+        )
+        self.assertEqual(self.ws.study("case-1").result().series["search"], trials)
+        original.review(**retained)
+        self.ws.export_round("case-1", 1)
+        proposal = self.ws.propose(
+            "case-1",
+            1,
+            label="focus",
+            strategy_id="chosen",
+            version="1",
+            title="Frozen selection",
+        )
+        self.assertEqual(proposal["candidate"]["schema"], "research-replay.v1")
+        self.assertNotIn("search", proposal["candidate"]["evaluation"])
+        self.assertEqual(
+            self.ws.replay_candidate(proposal["sha256"])["validation_metrics"],
+            first["validation_metrics"],
+        )
+
+    def test_objective_and_constraints_are_explicit_and_grid_is_exact(self):
+        from fertile_finance.runtime.unified import Search
+
+        def custom(m):
+            return m["total_return"] - 2 * m["max_drawdown"]
+
+        opt = Search(
+            space={"threshold": ("0", "0.1"), "holding_bars": (1, 3, 7)},
+            method="grid",
+            budget=12,
+            objective=custom,
+        )
+        result = self.ws.test(idea(evaluate=Evaluation("trend", search=opt)))
+        info = result.metrics["search"]
+        self.assertEqual(info["attempts"], 6)
+        self.assertEqual(info["space_size"], "6")
+        self.assertIn("local", info["objective"])
+        self.assertEqual(
+            info["selected"]["number"],
+            max(
+                (v for v in result.series["search"] if v["score"] is not None),
+                key=lambda v: Decimal(v["score"]),
+            )["number"],
+        )
+        self.assertTrue(all(t["phase"] == "grid" for t in result.series["search"]))
+        self.assertNotIn("def custom", str(result.round))
+        rejected = replace(
+            opt, method="random", objective="p95_drawdown", min_trades=1000
+        )
+        empty = self.ws.test(
+            idea(id="none", evaluate=Evaluation("trend", search=rejected))
+        )
+        self.assertEqual(empty.metrics["search"]["direction"], "min")
+        self.assertEqual(empty.metrics["search"]["state"], "no_eligible")
+        self.assertIsNone(empty.metrics["search"]["selected"])
+        self.assertTrue(
+            all(v["status"] == "insufficient_trades" for v in empty.series["search"])
+        )
+        self.assertEqual(empty.round["trials"][3]["holding_bars"], 1)
+        self.assertEqual(empty.metrics["presentation"]["failures"], [])
+
+    def test_new_evidence_changes_bayes_but_not_random_proposals(self):
+        from fertile_finance.domain.discrete_search import search
+
+        def attempts(method, direction):
+            spec = dict(
+                method=method,
+                direction=direction,
+                space={"x": list(range(6)), "y": list(range(6))},
+                seed=9,
+                budget=12,
+            )
+            records, _, _ = search(
+                spec, lambda p: dict(score=str(p["x"] * 10 + p["y"]))
+            )
+            return [v["parameters"] for v in records]
+
+        self.assertEqual(attempts("random", "max"), attempts("random", "min"))
+        self.assertNotEqual(attempts("bayes", "max"), attempts("bayes", "min"))
+        self.assertEqual(attempts("bayes", "min"), attempts("bayes", "min"))
+
+    def test_invalid_search_levels_budget_and_cost_cherry_picking_rejected(self):
+        from fertile_finance.runtime.unified import Search
+
+        valid = Search(space={"percent": ("0.5", "1")})
+        for item in [
+            replace(valid, seed=False),
+            replace(valid, budget=0),
+            replace(valid, budget=1025),
+            replace(valid, method="adaptive"),
+            replace(valid, objective="test"),
+            replace(valid, space={"holding_bars": (False, 1)}),
+            replace(valid, space={"cost_bps": ("0", "2")}),
+            replace(valid, space={"threshold": ("0", "0.0")}),
+            replace(valid, space={"percent": (0.5, "1")}),
+            replace(valid, space={"weights.bad": ("0",)}),
+            replace(valid, space={"gates.trend": ("1",)}),
+        ]:
+            with self.subTest(item=item), self.assertRaises(ValueError):
+                self.ws.test(idea(evaluate=Evaluation("trend", search=item)))
+        bad = replace(valid, objective=lambda m: 0.2)
+        with self.assertRaises(ValueError):
+            self.ws.test(idea(evaluate=Evaluation("trend", search=bad)))
+
+
+class FactorSelection(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        seed(self.root, n=181)
+        self.ws = Workspace(self.root)
+
+    def selection(self, ident="fitted", version="1", **options):
+        from fertile_finance.runtime.unified import Search, expression
+
+        e = Evaluation(
+            "value",
+            validation_start="2021-04-01",
+            factor_search=Search(
+                space={
+                    "period.trend": (2, 7, 13),
+                    "parameter.value.0": ("0.1", "1", "5"),
+                    "horizon": (2, 7, 13),
+                },
+                method="bayes",
+                budget=16,
+                seed=29,
+                objective="rank_ic",
+                min_pairs=30,
+            ),
+            strategies=(strategy("test", {"value": "1"}, holding_bars=3),),
+            search=Search(
+                space={"threshold": ("-0.2", "0"), "holding_bars": (2, 7)},
+                method="grid",
+                objective="total_return",
+            ),
+        )
+        return idea(
+            id=ident,
+            data={"asset": source(version=version)},
+            steps=[
+                indicator("trend", "return", "asset.close", period=5),
+                indicator("risk", "drawdown", "asset.close", period=6),
+                expression("value", ("sub", "trend", ("mul", "risk", "0.5"))),
+            ],
+            evaluate=replace(e, **options),
+        )
+
+    def test_common_prefix_purges_longest_horizon_and_only_scores_the_frozen_winner(
+        self,
+    ):
+        from fertile_finance.runtime.lab_files import digest
+        from test_unified_workflow import DECISION as retained
+
+        def opposite(rows):
+            for row in rows[90:]:
+                row["close_px"] = row["open_px"] - 4
+                row["low_px"] = row["close_px"] - 1
+
+        seed(self.root, n=181, version="2", mutate=opposite)
+        request = self.selection()
+        first = self.ws.test(request)
+        second = self.ws.test(self.selection("opposite", "2"))
+        s = first.metrics["factor_search"]
+        self.assertEqual(s["target"], "return")
+        self.assertEqual(s["common_start"], "2021-01-14")
+        self.assertEqual(s["training_through"], "2021-03-31")
+        self.assertEqual(s["validation_start"], "2021-04-01")
+        self.assertEqual(s["last_signal"], "2021-03-18")
+        self.assertEqual(s["common_pairs"], 64)
+        self.assertEqual(s["attempts"], 16)
+        rows = first.series["factor_search"]
+        self.assertEqual(s["evidence"], digest(rows))
+        self.assertIn("bayes", [v["phase"] for v in rows])
+        self.assertTrue(all(v["count"] == 64 for v in rows))
+        self.assertEqual(rows, second.series["factor_search"])
+        self.assertEqual(first.series["search"], second.series["search"])
+        self.assertEqual(s["selected"], second.metrics["factor_search"]["selected"])
+        self.assertNotEqual(
+            s["validation"], second.metrics["factor_search"]["validation"]
+        )
+        chosen = s["selected"]
+        self.assertEqual(chosen["score"], chosen["rank_ic"])
+        self.assertEqual(
+            Decimal(chosen["score"]), max(Decimal(v["score"]) for v in rows)
+        )
+        h = str(chosen["parameters"]["horizon"])
+        self.assertEqual(list(first.metrics["horizons"]), [h])
+        self.assertEqual(
+            first.metrics["horizons"][h]["rank_ic"], s["validation"]["score"]
+        )
+        self.assertEqual(len(first.series["labels_" + h]), 92 - int(h))
+        self.assertEqual(
+            [k for k in first.series if k.startswith("labels_")], ["labels_" + h]
+        )
+        self.assertEqual(
+            first.series["rolling_ic"][0][0], first.series["labels_" + h][59]["exit"]
+        )
+        self.assertEqual(first.metrics["presentation"]["failures"], [])
+        self.assertTrue(
+            any(v["title"] == "冻结因子参数" for v in first.round["exhibits"])
+        )
+        again = self.ws.study(request.id).result()
+        self.assertEqual(again.recompute(request), first.intermediate)
+        first.review(**retained)
+        self.ws.export_round(request.id, 1)
+        replay = self.ws.propose(
+            request.id,
+            1,
+            label="test",
+            strategy_id="winner",
+            version="1",
+            title="Frozen candidate",
+        )
+        payload = replay["candidate"]
+        self.assertEqual(payload["trial"]["alignment_start"], s["common_start"])
+        self.assertNotIn("factor_search", payload["evaluation"])
+        self.assertNotIn("search", payload["evaluation"])
+        self.assertEqual(
+            payload["steps"][0]["recipe"]["period"],
+            chosen["parameters"]["period.trend"],
+        )
+        self.assertEqual(
+            payload["steps"][2]["recipe"]["tree"][2][2],
+            chosen["parameters"]["parameter.value.0"],
+        )
+        receipt = self.ws.replay_candidate(replay["sha256"])
+        self.assertEqual(
+            receipt["validation_metrics"], first.metrics["search"]["validation_metrics"]
+        )
+
+    def test_no_eligible_never_calls_the_validation_graph_or_simulator(self):
+        from fertile_finance.runtime.unified import Search
+        from test_unified_workflow import DECISION as retained
+
+        request = self.selection(
+            factor_search=Search({"horizon": (5, 12)}, min_pairs=200)
+        )
+        with (
+            patch(
+                "fertile_finance.runtime.unified.workspace.graph",
+                side_effect=AssertionError(),
+            ),
+            patch(
+                "fertile_finance.runtime.unified.workspace.simulate",
+                side_effect=AssertionError(),
+            ),
+        ):
+            result = self.ws.test(request)
+        self.assertEqual(result.round["trials"], [])
+        self.assertEqual(result.metrics["factor_search"]["state"], "no_eligible")
+        self.assertNotIn("validation", result.metrics["factor_search"])
+        self.assertNotIn("search", result.metrics)
+        self.assertEqual(result.metrics["presentation"]["failures"], [])
+        self.assertTrue(
+            all(
+                v["status"] == "insufficient_pairs"
+                for v in result.series["factor_search"]
+            )
+        )
+        with self.assertRaisesRegex(ValueError, "no frozen factor"):
+            result.recompute(request)
+        result.review(**retained)
+        self.ws.export_round(request.id, 1)
+
+    def test_custom_score_and_frozen_volatility_are_independent_of_return_control(self):
+        from fertile_finance.runtime.unified import Search
+        from test_unified_workflow import DECISION as retained
+
+        def error(pairs):
+            return sum(abs(x - y) for x, y in pairs) / len(pairs)
+
+        params = Search(
+            {"lookback.trend": (3, 8, 12), "horizon": (2, 7, 13)},
+            objective=error,
+            direction="min",
+            method="grid",
+        )
+        request = idea(
+            evaluate=Evaluation("trend", factor_search=params, target="volatility")
+        )
+        result = self.ws.test(request)
+        s = result.metrics["factor_search"]
+        self.assertEqual(s["target"], "volatility")
+        self.assertIn("local", s["objective"])
+        self.assertEqual(
+            s["selected"]["score"],
+            min((v["score"] for v in result.series["factor_search"]), key=Decimal),
+        )
+        h = str(s["horizon"])
+        self.assertEqual(list(result.metrics["target_horizons"]), [h])
+        self.assertEqual(
+            result.metrics["target_horizons"][h]["ic"], s["validation"]["ic"]
+        )
+        self.assertNotEqual(result.metrics["horizons"][h]["ic"], s["validation"]["ic"])
+        self.assertEqual(result.metrics["presentation"]["failures"], [])
+        result.review(**retained)
+        with self.assertRaisesRegex(ValueError, "custom functions"):
+            self.ws.propose(
+                request.id,
+                1,
+                label=result.round["trials"][0]["label"],
+                strategy_id="local",
+                version="1",
+                title="Only local",
+            )
+
+    def test_dimensions_must_affect_the_same_declared_factor(self):
+        from fertile_finance.runtime.unified import Search
+
+        for space in (
+            {"target": ("volatility", "return")},
+            {"horizon": (False, 5)},
+            {"period.unknown": (3,)},
+            {"parameter.value.1": ("0.5",)},
+            {"period.value": (7,)},
+            {"lookback.trend": (3,)},
+            {"period.trend": (2, 2)},
+            {"holding_bars": (3,)},
+        ):
+            with self.subTest(space=space), self.assertRaises(ValueError):
+                self.ws.test(self.selection(factor_search=Search(space)))
+        self.assertEqual(self.ws.recoverable(), [])
+
+
+class CrossSectionPanel(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.ws = Workspace(self.root)
+
+    def instrument(self, name, level, n=181, offset=0):
+        def varied(rows):
+            for i, row in enumerate(rows):
+                row["low_px"] -= Decimal(level) / 10
+                row["close_px"] = (
+                    row["open_px"] + Decimal((i * 7 + level * 3) % 19 - 9) / 10
+                )
+
+        domain = "synthetic/" + name
+        seed(
+            self.root,
+            n=n,
+            domain=domain,
+            instrument=name.upper(),
+            mutate=varied,
+            offset=offset,
+        )
+        return idea(
+            id="panel-" + name,
+            data={"asset": source(domain=domain, instrument=name.upper())},
+            steps=[indicator("trend", "return", "asset.close", period=5)],
+            evaluate=Evaluation(
+                "trend",
+                horizons=(2, 7),
+                target="adverse_excursion",
+                validation_start="2021-04-01",
+            ),
+        )
+
+    def test_exact_validation_windows_with_counts_and_reopen(self):
+        a, b, c = (
+            self.instrument("a", 1),
+            self.instrument("b", 2),
+            self.instrument("c", 3, n=160),
+        )
+        panel = self.ws.panel({"a": a, "b": b, "c": c})
+        summary = panel["metrics"]
+        self.assertEqual(summary["target"], "adverse_excursion")
+        self.assertEqual(list(summary["horizons"]), ["2", "7"])
+        h = summary["horizons"]["7"]
+        self.assertEqual(h["matched"], 64)
+        self.assertEqual(h["coverage"]["a"], dict(available=85, unmatched=21))
+        self.assertEqual(h["coverage"]["c"], dict(available=64, unmatched=0))
+        self.assertGreater(h["ic_count"], 0)
+        self.assertIsNotNone(h["mean_rank_ic"])
+        self.assertEqual(len(panel["series"]["7"]), 64)
+        row = panel["series"]["7"][0]
+        self.assertEqual(row["signal"], "2021-03-31")
+        self.assertEqual(row["exit"], "2021-04-07")
+        originals = panel["results"]
+        for alias, r in originals.items():
+            before = r.series["target_labels_7"][0]
+            self.assertEqual(
+                row["values"][alias],
+                dict(value=before["value"], target=before["target_value"]),
+            )
+        originals["a"].series["target_labels_7"][0]["target_value"] = "9"
+        again = self.ws.panel(originals)
+        self.assertEqual(again["metrics"], summary)
+        self.assertEqual(again["series"], panel["series"])
+        pair = self.ws.panel({k: v for k, v in originals.items() if k != "c"})
+        self.assertEqual(pair["metrics"]["horizons"]["7"]["matched"], 85)
+        self.assertIsNone(pair["metrics"]["horizons"]["7"]["mean_rank_ic"])
+        self.assertTrue(all(row["ic"] is None for row in pair["series"]["2"]))
+        self.assertTrue(all(len(v.study.rounds()) == 1 for v in originals.values()))
+
+    def test_same_day_different_close_cannot_be_compared(self):
+        a, b = self.instrument("a", 1), self.instrument("b", 2, offset=-1)
+        panel = self.ws.panel({"a": a, "b": b})
+        h = panel["metrics"]["horizons"]["7"]
+        self.assertEqual(h["matched"], 0)
+        self.assertEqual(h["coverage"]["a"]["unmatched"], 85)
+        self.assertEqual(h["state"], "no_common_window")
+        self.assertIsNone(h["mean_ic"])
+        self.assertEqual(panel["series"]["7"], [])
+
+    def test_mixed_targets_and_duplicate_instruments_are_rejected_before_scoring(self):
+        a, b = self.instrument("a", 1), self.instrument("b", 2)
+        for request in (
+            {"a": a},
+            {"a": a, "b": replace(a, id="clone")},
+            {"a": a, "b": replace(b, id=a.id)},
+            {
+                "a": a,
+                "b": replace(b, evaluate=replace(b.evaluate, target="volatility")),
+            },
+            {"a": a, "b": replace(b, evaluate=replace(b.evaluate, horizons=(1, 7)))},
+        ):
+            with self.assertRaises(ValueError):
+                self.ws.panel(request)
+        self.assertEqual(self.ws.recoverable(), [])
+
+    def test_ties_are_averaged_without_resolving_by_future_outcome(self):
+        from fertile_finance.domain.research_diagnostics import cross_section
+
+        readings = [
+            dict(value="1", target="3"),
+            dict(value="1", target="1"),
+            dict(value="2", target="0"),
+        ]
+        self.assertEqual(cross_section(readings), cross_section(reversed(readings)))
+        self.assertEqual(cross_section(readings)["high_minus_low"], "-2")
+        self.assertIsNone(cross_section(readings[:2])["high_minus_low"])

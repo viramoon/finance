@@ -7,20 +7,10 @@ from ..lab_files import digest, locked, store
 from .data import PRICE, from_pin, require
 from .forms import SHA, factor_value, plain, reference, slug
 from .ideas import indicator, _step
+from .replay import _reachable, _factor, candidate
 
 SCHEMA = "indicator-strategy.v1"
 DOMAIN_FIELDS = ("domain", "instrument", "frequency", "kind", "clock")
-
-
-def _reachable(nodes, outputs):
-    needed = set(outputs)
-    chain = []
-    for item in reversed(nodes):
-        if item["id"] in needed:
-            chain.append(item)
-            needed.update(v for v in item["needs"] if "." not in v)
-    require(needed == {n["id"] for n in chain}, "missing indicator dependency")
-    return list(reversed(chain))
 
 
 def _nodes(recipe):
@@ -58,27 +48,7 @@ def _nodes(recipe):
     return result
 
 
-def _factor(nodes, key):
-    item = next(s for s in nodes if s["id"] == key)
-    formulas = []
-    for step in _reachable(nodes, [key]):
-        op = step["recipe"]
-        params = ", ".join(op["parameters"])
-        inputs = ", ".join(op["inputs"])
-        params = f", {params}" if params else ""
-        formulas.append(
-            f"{step['id']} = {op['op']}({inputs}, period={op['period']}{params})"
-        )
-    return dict(
-        id=key,
-        version=item["version"],
-        title=key,
-        summary=item["description"] or key,
-        formula="\n".join(formulas),
-    )
-
-
-def propose(workspace, id, number, *, label, strategy_id, version, title):
+def propose(workspace, id, number, *, label, strategy_id, version, title, replay=False):
     """No catalog change, upload, or activation. Names refer to a retained experiment."""
     study = workspace.study(id)
     history = study.snapshot()
@@ -92,6 +62,24 @@ def propose(workspace, id, number, *, label, strategy_id, version, title):
     require(len(trials) == 1, "select a unique trial label")
     trial = trials[0]
     graph = plan["graph"]
+    require(type(replay) is bool, "invalid candidate mode")
+    spec = graph["evaluation"]
+    if (
+        replay
+        or len(plan["inputs"]) > 1
+        or trial.get("holding_bars", 1) != 1
+        or spec.get("sparse")
+        or spec.get("search")
+        or spec.get("factor_search")
+        or spec.get("target")
+        or spec.get("validation_start")
+        or row["data"]["frequency"] != "1d"
+        or any(
+            step.get("recipe", {}).get("schema") == "expression.v1"
+            for step in graph["steps"]
+        )
+    ):
+        return candidate(study, history, row, plan, trial, strategy_id, version, title)
     primary = graph["primary"]
     pin = plan["inputs"][primary]
     q = from_pin(workspace.transport, pin)

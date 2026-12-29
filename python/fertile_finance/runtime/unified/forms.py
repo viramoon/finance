@@ -1,5 +1,6 @@
 """Research declarations and the bounded, non-executable Web contract."""
 
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal, localcontext
@@ -9,6 +10,7 @@ import marshal
 import re
 from typing import Callable
 
+from ...core.object_ref import ObjectContractError, ObjectRef
 from ...core.research_decimal import RESEARCH_CONTEXT
 from ...domain.strategy_lab import _decimal, _text, validate_config
 from ..lab_files import digest
@@ -28,7 +30,11 @@ def plain(value, limit=4096, *, empty=False):
         and (empty or value.strip())
         and all(c in "\t\n\r" or c.isprintable() or c == "\u3000" for c in value)
         and not re.search(
-            r"(?i)https?://|javascript:|file://|<\s*[/!]?[a-z][^>]*>", value
+            r"(?i)https?://|javascript:|file://|<\s*[/!]?[a-z][^>]*>"
+            r"|\b(?:bearer\s+|password\s*[:=]|token\s*[:=]|api[_-]?key\s*[:=]|d?u[0-9]{6,}\b)"
+            r"|(?:/(?:home|workspace|run|etc|tmp|root|var|Users|mnt|opt)/|[a-z]:\\|\.\./)"
+            r"|\b(?:eval|exec|__import__)\s*\(|\.(?:pkl|pickle)\b",
+            value,
         ),
         "expected bounded plain research text",
     )
@@ -50,16 +56,48 @@ def reference(id, version):
     return dict(id=slug(id), version=version)
 
 
+def identified(kind, definition):
+    """Reference the immutable definition, excluding changing Web status fields."""
+    sha = definition["digest"] if kind == "model_artifact" else digest(definition)
+    try:
+        ref = ObjectRef(
+            kind, definition["id"], definition.get("version", "1"), "sha256:" + sha
+        )
+    except ObjectContractError:
+        # Some historical catalogs used versions outside the pinned identity grammar.
+        return definition
+    return {**definition, "object_ref": ref.to_dict()}
+
+
+RELATED = ("plan_digests", "transfer_requests")
+
+
+def related(plan_digests=(), transfer_requests=()):
+    result = {}
+    for name, seq in zip(RELATED, (plan_digests, transfer_requests), strict=True):
+        require(
+            type(seq) in (list, tuple)
+            and len(seq) <= 128
+            and all(isinstance(s, str) and SHA.fullmatch(s) for s in seq)
+            and len(seq) == len(set(seq)),
+            "expected up to 128 unique SHA-256 links per collection",
+        )
+        if seq:
+            result[name] = list(seq)
+    return result
+
+
 def numeric(v) -> str:
     if isinstance(v, Decimal):
         require(
             v.is_finite() and abs(v.adjusted()) <= 256, "invalid finite decimal result"
         )
         txt = _text(v)
-        if txt is None:
+        if txt is None or len(txt) > 320:
             raise ValueError("missing decimal")
         return txt
     if type(v) is int:
+        require(len(str(v)) <= 320, "numeric output too large")
         return str(v)
     require(
         isinstance(v, str)
@@ -70,13 +108,15 @@ def numeric(v) -> str:
     return v
 
 
-def factor_value(v):
+def factor_value(v) -> str:
     with localcontext(RESEARCH_CONTEXT):
         d = Decimal(numeric(v))
         require(
             d.copy_abs() < Decimal("1e18"), "factor scale outside strategy precision"
         )
         txt = _text(d.quantize(Decimal("1e-16")))
+        if txt is None:
+            raise ValueError("non-finite factor")
         _decimal(txt, "factor")
         return txt
 
@@ -95,11 +135,15 @@ def _cell(raw, unit):
     return value
 
 
+_private_view = ContextVar("private_view", default=False)
+
+
 def exhibit(*, title, description, kind, columns, rows):
     require(
         kind in ("line", "bar", "table", "metrics")
-        and 1 <= len(columns) <= 10
-        and 1 <= len(rows) <= 120,
+        and len(columns) > 0
+        and len(rows) > 0
+        and (_private_view.get() or (len(columns) <= 10 and len(rows) <= 120)),
         "invalid exhibit bounds",
     )
     cols = [dict(name=plain(c, 128), unit=u) for c, u in columns]
@@ -125,6 +169,24 @@ def exhibit(*, title, description, kind, columns, rows):
         columns=cols,
         rows=data,
     )
+
+
+def appendix(**fields):
+    """Construct an unbounded local table outside a report callback."""
+    token = _private_view.set(True)
+    try:
+        return exhibit(**fields)
+    finally:
+        _private_view.reset(token)
+
+
+def report_identity(fn):
+    # An optional rendering callback can close over plotting/library objects.
+    # Never make its serializability a prerequisite for saving the computation.
+    try:
+        return fingerprint(fn)
+    except Exception:
+        return digest({"local_only": "untracked_report"})
 
 
 def validated_exhibits(items):
@@ -276,19 +338,41 @@ class Trial:
     config: dict
     horizon_days: int = 1
     primary_factor: str | None = None
+    holding_bars: int = 1
 
     def spec(self):
         fs = [f.spec() for f in self.features]
         return trial_spec(
-            self.label, fs, self.config, self.horizon_days, self.primary_factor
+            self.label,
+            fs,
+            self.config,
+            self.horizon_days,
+            self.primary_factor,
+            holding_bars=self.holding_bars,
         )
 
 
-def trial_spec(label, features, cfg, horizon, primary=None, strategy=None):
+def trial_spec(
+    label,
+    features,
+    cfg,
+    horizon,
+    primary=None,
+    strategy=None,
+    *,
+    holding_bars=1,
+    sparse=False,
+):
     names = [f["id"] for f in features]
     validate_config(cfg, len(names))
     require(
-        len(names) == len(set(names)) and type(horizon) is int and 1 <= horizon <= 365,
+        len(names) == len(set(names))
+        and type(horizon) is int
+        and 1 <= horizon <= 100000
+        and type(holding_bars) is int
+        and 1 <= holding_bars <= 100000
+        and type(sparse) is bool
+        and (strategy is None or holding_bars == 1 and not sparse),
         "invalid factor list or horizon",
     )
     if primary is None:
@@ -303,7 +387,12 @@ def trial_spec(label, features, cfg, horizon, primary=None, strategy=None):
             "a regime only filters",
         )
     params = dict(
-        features=features, config=cfg, horizon_days=horizon, primary_factor=primary
+        features=features,
+        config=cfg,
+        horizon_days=horizon,
+        primary_factor=primary,
+        **({"holding_bars": holding_bars} if holding_bars != 1 else {}),
+        **({"sparse": True} if sparse else {}),
     )
     return dict(
         label=plain(label, 192),
