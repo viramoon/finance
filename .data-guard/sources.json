@@ -560,10 +560,10 @@
       "source": "固定虚构账户和风控档案由测试代码在临时 SQLite 内生成。使用本机内存 HTTP 服务核验并发换绑、身份修订与授权。以 cargo test --locked -p finance-api --test subaccount_execution_api 重现，无外部账户或订单。"
     },
     "tests/test_unified_workflow.py": {
-      "sha256": "ef685da9b239a0b474fb1bcfc68f5eeca4bb35e84f72044f566277e5f3b86f15",
+      "sha256": "0a637469e053da3f9b2402b74cc7bfa5bb8632e4cb818a175022289d3acb578d",
       "generator": "scripts/export-account-review-sources.sh",
       "seed": "fixed",
-      "source": "使用 tests/unified_fixture.py 的固定合成时序，在两个临时工作区复算双源声明、可见时钟和无成交情形。以 PYTHONPATH=python:tests python -B -m unittest test_unified_workflow 重现，无外部数据和授权。"
+      "source": "使用 tests/unified_fixture.py 的固定合成时序，在两个临时工作区复算双源声明、可见时钟、无成交情形及基准展示许可的授予、失效和单独交接。以 PYTHONPATH=python:tests python -B -m unittest test_unified_workflow 重现，无外部数据和授权。"
     },
     "tests/test_subaccount_coordinator_and_reconcile.py": {
       "sha256": "e6f84c8678ba269aa9b94fa3dd10ae2353bb2edbe529c4fef022567844adccff",

@@ -99,7 +99,11 @@ class Workflow(unittest.TestCase):
     def test_approved_domain_registration_replay_selection_and_append(self):
         ws = self.ws
         self.assertEqual(len(self.cli("datasets")), 1)
-        staged = ws.stage_binding(source(), strategies=["anchor"], allow_signals=True)
+        # This comparison checks the complete private run against a displayed one.
+        seed(self.root, version="1.0.0", display_allowed=True)
+        staged = ws.stage_binding(
+            source(version="1.0.0"), strategies=["anchor"], allow_signals=True
+        )
         self.assertFalse((self.root / "binding.json").exists())
         sha = staged["sha256"]
         with self.assertRaisesRegex(ValueError, "unapproved"):
@@ -353,6 +357,310 @@ class Workflow(unittest.TestCase):
         self.ws.test(idea(change="One more")).review(**DECISION)
         with self.assertRaises(Refused):
             dispatch(self.root, "studies", {"cursor": cursor})
+
+
+class DisplayPermissions(unittest.TestCase):
+    def workspace(self):
+        return Workspace(Path(self.enterContext(TemporaryDirectory())).resolve())
+
+    def handoff(self, sender, recipient, delivery):
+        payload = load(sender.root / "study-outbox" / delivery["name"])
+        key = delivery["sha256"]
+        self.assertEqual(digest(payload), key)
+        store(recipient.root, f"study-inbox/{key}.json", payload)
+        return payload
+
+    def assert_projection(self, shown, original):
+        def omit_prices(value):
+            if isinstance(value, list):
+                return [omit_prices(item) for item in value]
+            if isinstance(value, dict):
+                return {
+                    k: omit_prices(v)
+                    for k, v in value.items()
+                    if k != "benchmark_return"
+                }
+            return value
+
+        self.assertIn(b'"benchmark_return":', encode(original))
+        self.assertNotIn(b'"benchmark_return":', encode(shown))
+        expected = {k: omit_prices(v) for k, v in original.items()}
+        self.assertEqual(shown, {**expected, "projection_digest": digest(expected)})
+
+    def test_primary_permission_on_both_machines_and_separate_curve_delivery(self):
+        from fertile_finance.runtime.unified import expression
+
+        for display in (False, True):
+            with self.subTest(primary_display=display):
+                author, reader = self.workspace(), self.workspace()
+                # The primary sorts last. A secondary may authorize only computation,
+                # and a secondary's display grant must never authorize the primary.
+                data = {}
+                for name, allowed in (("zmain", display), ("aux", not display)):
+                    domain = "synthetic/" + name
+                    seed(
+                        author.root,
+                        domain=domain,
+                        instrument=name.upper(),
+                        n=1532,
+                        display_allowed=allowed,
+                    )
+                    data[name] = author.source(domain, name.upper())
+                reader.mirror(
+                    author.transport, list(data.values()), require_cleaning=False
+                )
+                request = idea(
+                    data=data,
+                    plan_digests=("a" * 64,),
+                    transfer_requests=("b" * 64,),
+                    steps=[
+                        indicator("x", "return", "zmain.close", period=5),
+                        indicator("y", "return", "aux.close", period=3),
+                        expression("trend", ("sub", "x", "y")),
+                    ],
+                    evaluate=Evaluation(
+                        "trend",
+                        costs=("5",),
+                        cost_bps="5",
+                        strategies=tuple(
+                            strategy(f"rule-{n}", {"trend": "1"}, threshold=f"0.00{n}")
+                            for n in range(6)
+                        ),
+                    ),
+                )
+                result = author.test(request)
+                if not display:
+                    pending = dispatch(author.root, "studies", {})["studies"][0][
+                        "rounds"
+                    ][0]
+                    self.assert_projection(pending, result.round)
+                row = result.review(**DECISION)
+                packet = author.export_round(request.id, 1)
+                package = self.handoff(author, reader, packet)
+                self.assertEqual(package["round"], row)
+                reader.receive_round(packet["sha256"])
+                last = len(row["trials"]) - 1
+                params = dict(
+                    study=request.id, number=1, digest=row["digest"], trial=last
+                )
+                with self.assertRaises(FileNotFoundError):
+                    dispatch(reader.root, "study-curve", params)
+                addition = author.export_curve(request.id, 1, last)
+                full = self.handoff(author, reader, addition)
+                self.assertEqual(
+                    full["curve"], result.equity(full["label"], limit=1500)
+                )
+                self.assertEqual(len(full["curve"]), 1500)
+                self.assertEqual(
+                    reader.receive_curve(addition["sha256"]), full["curve_digest"]
+                )
+                for ws in (author, reader):
+                    page = dispatch(ws.root, "studies", {})
+                    shown = page["studies"][0]["rounds"][0]
+                    detail = dispatch(ws.root, "study-curve", params)
+                    if display:
+                        self.assertEqual(shown, row)
+                        self.assertEqual(detail, full)
+                    else:
+                        self.assert_projection(shown, row)
+                        self.assert_projection(detail, full)
+                    trial = shown["trials"][last]
+                    self.assertEqual(trial["curve_digest"], detail["curve_digest"])
+                    points = {p["date"]: p for p in detail["curve"]}
+                    self.assertIn(detail["validation_start"], points)
+                    self.assertTrue(all(points[p["date"]] == p for p in trial["curve"]))
+                    self.assertEqual(ws.study(request.id).rounds(), [row])
+                    self.assertEqual(ws.studies(), page)
+
+                if not display:
+                    # A read projection cannot be re-imported as an original.
+                    for body, receive in (
+                        ({**package, "round": shown}, reader.receive_round),
+                        (detail, reader.receive_curve),
+                    ):
+                        key = digest(body)
+                        store(reader.root, f"study-inbox/{key}.json", body)
+                        with self.assertRaises((Refused, ValueError)):
+                            receive(key)
+                    # Even a hidden field must pass the original integrity check.
+                    key = full["curve_digest"]
+                    full["curve"][1]["benchmark_return"] = "123"
+                    store(
+                        reader.root,
+                        f"studies/{request.id}/curves/{key}.json",
+                        full["curve"],
+                        replace=True,
+                    )
+                    with self.assertRaisesRegex(Refused, "conflict"):
+                        dispatch(reader.root, "study-curve", params)
+                    continue
+
+                # A received grant is tied to this approved packet. The
+                # same locally available bars cannot stand in for the receipt.
+                head = load(reader.root / "studies" / request.id / "head.json")
+                head["rounds"][0]["received"] = "0" * 64
+                with (
+                    patch(
+                        "fertile_finance.runtime.unified.ledger._head",
+                        return_value=head,
+                    ),
+                    patch(
+                        "fertile_finance.runtime.unified.curves._head",
+                        return_value=head,
+                    ),
+                ):
+                    self.assert_projection(
+                        dispatch(reader.root, "studies", {})["studies"][0]["rounds"][0],
+                        row,
+                    )
+                    with self.assertRaisesRegex(Refused, "conflict"):
+                        dispatch(reader.root, "study-curve", params)
+                expires = author.query(
+                    data["zmain"]
+                ).manifest.envelope.license.expires_at_ns
+                with patch("time.time_ns", return_value=expires):
+                    for ws in (author, reader):
+                        self.assert_projection(
+                            dispatch(ws.root, "studies", {})["studies"][0]["rounds"][0],
+                            row,
+                        )
+                        with self.assertRaises(ValueError):
+                            dispatch(ws.root, "study-curve", params)
+                    with self.assertRaises(ValueError):
+                        author.export_curve(request.id, 1, last)
+                # Losing a secondary pin prevents fresh use on this copy only.
+                index = reader.root / "dev" / "research-dataset-index.v1.json"
+                missing = json.loads(index.read_bytes())
+                del missing["datasets"]["dataset_bars:synthetic/aux:1"]
+                index.write_bytes(encode(missing))
+                self.assert_projection(
+                    dispatch(reader.root, "studies", {})["studies"][0]["rounds"][0], row
+                )
+                with self.assertRaises(ValueError):
+                    dispatch(reader.root, "study-curve", params)
+                self.assertEqual(dispatch(author.root, "study-curve", params), full)
+
+    def test_current_version_and_local_only_grant_do_not_replace_the_original(self):
+        ws = self.workspace()
+        catalog(ws.root)
+        seed(ws.root)
+        seed(ws.root, version="2", display_allowed=True, cross_device=False)
+        permitted = source(version="2")
+        ws.bind(permitted, strategies=["anchor"])
+        first = ws.test(idea()).review(**DECISION)
+        second = ws.test(idea(data={"asset": permitted}, change="new version")).review(
+            **DECISION
+        )
+        page = dispatch(ws.root, "studies", {})
+        one, two = page["studies"][0]["rounds"]
+        self.assert_projection(one, first)
+        self.assertEqual(two, second)
+        self.assertEqual(two["parent"], one["digest"])
+        self.assertEqual(
+            one["trials"][0]["result"]["equity_curve"], one["trials"][0]["curve"]
+        )
+        with self.assertRaisesRegex(ValueError, "cross-device"):
+            ws.export_round("momentum", 2)
+        feedback = dispatch(ws.root, "feedback", {})
+        limit = len(encode(page)) - len(encode(one)) // 2
+        with patch("fertile_finance.runtime.unified.ledger.LIMIT", limit):
+            latest = dispatch(ws.root, "studies", {})
+            self.assertEqual(latest["studies"][0]["rounds"], [two])
+            older = dispatch(ws.root, "studies", dict(cursor=latest["next_cursor"]))
+            self.assertEqual(older["studies"][0]["rounds"], [one])
+            self.assertEqual(
+                older["studies"][0]["object_ref"], latest["studies"][0]["object_ref"]
+            )
+
+        # Simulate a withdrawn publication and an unreadable index. The
+        # active binding cannot replay, but both archived reviews survive.
+        from fertile_finance.runtime.unified.data import INDEX, LocalDirectoryTransport
+
+        original = LocalDirectoryTransport.get_bytes
+        revoked = json.loads((ws.root / "dev" / INDEX).read_bytes())
+        revoked["datasets"]["dataset_bars:synthetic/asset:2"]["license_flags"][
+            "revoked"
+        ] = True
+        for replacement in (encode(revoked), b"{"):
+
+            def read(transport, path, **options):
+                return (
+                    replacement
+                    if path == INDEX
+                    else original(transport, path, **options)
+                )
+
+            with patch.object(LocalDirectoryTransport, "get_bytes", read):
+                view = dispatch(ws.root, "studies", {})
+                self.assertIsNone(view["scope"])
+                self.assertEqual(ws.studies(), view)
+                left, right = view["studies"][0]["rounds"]
+                self.assertEqual(left, one)
+                self.assert_projection(right, second)
+                self.assertEqual(dispatch(ws.root, "feedback", {}), feedback)
+                with self.assertRaises(ValueError):
+                    dispatch(
+                        ws.root, "backtest", dict(**SPEC, config=config(weights=["1"]))
+                    )
+        self.assertEqual(dispatch(ws.root, "studies", {}), page)
+
+    def test_direct_grant_expires_after_calculation_before_publication(self):
+        import time
+        from fertile_finance.runtime import strategy_lab
+
+        ws = self.workspace()
+        catalog(ws.root)
+        seed(ws.root, display_allowed=True, cross_device=False)
+        ws.bind(source(), strategies=["anchor"])
+        request = dict(**SPEC, config=config(weights=["1"]))
+        shown = dispatch(ws.root, "backtest", request)
+        expires = ws.active_query().manifest.envelope.license.expires_at_ns
+        view = strategy_lab.equity_view
+
+        def finish(*args, **kwargs):
+            result = view(*args, **kwargs)
+            clock.return_value = expires
+            return result
+
+        with (
+            patch("time.time_ns", wraps=time.time_ns) as clock,
+            patch.object(strategy_lab, "equity_view", finish),
+        ):
+            protected = dispatch(ws.root, "backtest", request)
+        for point in shown["equity_curve"]:
+            self.assertIn("benchmark_return", point)
+            del point["benchmark_return"]
+        self.assertEqual(protected, shown)
+
+    def test_legacy_validation_only_round_has_no_projection_or_new_grant(self):
+        ws, receiver = self.workspace(), self.workspace()
+        seed(ws.root, n=100)
+        receiver.mirror(
+            ws.transport,
+            [ws.source("synthetic/asset", "SYNTH")],
+            require_cleaning=False,
+        )
+        ws.test(idea()).review(**DECISION)
+        package = load(
+            ws.root / "study-outbox" / ws.export_round("momentum", 1)["name"]
+        )
+        legacy = package["round"]
+        for trial in legacy["trials"]:
+            run = trial["result"]
+            run.pop("equity_curve")
+            start = run.pop("validation_start")
+            trial["curve"] = [
+                {k: v for k, v in p.items() if k != "benchmark_return"}
+                for p in trial["curve"]
+                if p["date"] >= start
+            ]
+        legacy["digest"] = digest({k: v for k, v in legacy.items() if k != "digest"})
+        key = digest(package)
+        store(receiver.root, f"study-inbox/{key}.json", package)
+        receiver.receive_round(key)
+        (receiver.root / "dev").rename(receiver.root / "retired")
+        page = dispatch(receiver.root, "studies", {})
+        self.assertEqual(page["studies"][0]["rounds"], [legacy])
 
 
 class DeclarativeReplay(unittest.TestCase):
@@ -732,6 +1040,7 @@ class ExtendedWorkspace(unittest.TestCase):
             },
         )
         dense = rows["dense-research"]
+        self.assertNotIn("projection_digest", dense)
         self.assertEqual(len(dense["trials"]), 9)
         self.assertEqual(len(dense["exhibits"][0]["rows"]), 21)
         self.assertEqual(len(dense["exhibits"][1]["rows"]), 120)
@@ -747,8 +1056,14 @@ class ExtendedWorkspace(unittest.TestCase):
                 dict(study="dense-research", number=1, digest=dense["digest"], trial=j),
             )
             self.assertEqual(len(detail["curve"]), 1500)
+            self.assertTrue(all("benchmark_return" in p for p in detail["curve"]))
             self.assertEqual(t["curve_digest"], digest(detail["curve"]))
         minute = rows["minute-research"]
+        self.assertNotIn(b'"benchmark_return":', encode(minute))
+        self.assertEqual(
+            minute["projection_digest"],
+            digest({k: v for k, v in minute.items() if k != "projection_digest"}),
+        )
         self.assertGreater(minute["trials"][0]["missing_labels"], 0)
         self.assertIn("validation_start_at", minute["data"])
         self.assertEqual(rows["late-observation"]["trials"], [])
@@ -777,4 +1092,5 @@ class ExtendedWorkspace(unittest.TestCase):
             ),
         )
         self.assertEqual(len(response["equity_curve"]), 1500)
+        self.assertTrue(all("benchmark_return" in p for p in response["equity_curve"]))
         self.assertFalse((lab / "execution.json").exists())

@@ -6,13 +6,14 @@ reader can never combine part of one attempt with another review.
 
 from __future__ import annotations
 
+from dataclasses import fields
 from pathlib import Path
 import time
 
 from ..lab_files import check, digest, encode, load, locked, optional, store
 from ..strategy_library import _private
 from . import blobs
-from .data import require, utc
+from .data import INPUT_ERRORS, Source, from_pin, local, require, utc
 from .forms import (
     ID,
     SHA,
@@ -20,13 +21,16 @@ from .forms import (
     feedback,
     plain,
     reference,
+    reading_projection,
     slug,
+    strategy_only,
     validated_exhibits,
 )
 
 LIMIT = 3 * 1024**2
 EMPTY = dict(status="pending", observation="", impact="", follow_up="")
 REVIEW = {"reject", "revise", "retain", "inconclusive"}
+DELIVERY = "research-round.v1"
 
 
 def _object(root, path, value):
@@ -76,8 +80,99 @@ def _round(folder, node):
         decision = _read(folder, review)
         check(decision.pop("outcome") == node["outcome"], "conflict")
     record = _checked({**intent["display"], **outcome["display"], **decision})
-    check(record["digest"] == node["digest"], "conflict")
+    check(
+        record["digest"] == node["digest"] and "projection_digest" not in record,
+        "conflict",
+    )
     return record
+
+
+def verified_source(transport, pins, data, *, transfer, primary=None):
+    """Recheck every dependency, then identify the actual buy-and-hold source."""
+    require(
+        isinstance(pins, dict) and 1 <= len(pins) <= 32, "source references missing"
+    )
+    matched = None
+    for alias, pin in pins.items():
+        slug(alias)
+        require(
+            set(pin) <= {v.name for v in fields(Source)} | {"manifest"},
+            "unsupported pin",
+        )
+        q = from_pin(transport, pin)
+        require(
+            digest(q.pin()) == digest(pin)
+            and (not transfer or q.manifest.envelope.license.cross_device),
+            "no current cross-device permission" if transfer else "input changed",
+        )
+        if (
+            (primary is None or alias == primary)
+            and q.ref.id == data["domain"]
+            and q.ref.hex_digest == data["digest"]
+            and q.ref.version_key == data["version"]
+            and q.request.instrument == data["instrument"]
+            and q.request.clock == data["clock"]
+            and q.request.as_of == data["as_of"]
+            and (q.request.frequency or "event") == data["frequency"]
+            and list(q.fields) == data["fields"]
+            and q.request.start <= data["start"] <= data["end"] <= q.request.end
+        ):
+            matched = q
+    if matched is None:
+        raise ValueError("no matching primary input")
+    return matched
+
+
+def round_source(transport, folder, node, row, *, transfer=False):
+    """Use the verified intent, never today's binding or the first sorted alias."""
+    intent = _read(folder, node["intent"])
+    header = _header(folder)
+    check(intent["header"] == digest(header), "conflict")
+    plan = intent["plan"]
+    primary = None
+    if plan["schema"] == DELIVERY:
+        pins = plan["inputs"]
+        # A received round has no graph. Its approved envelope commits to
+        # the exact pins and the sample identifies the primary among them.
+        envelope = dict(schema=DELIVERY, header=header, round=row, inputs=pins)
+        check(node.get("received") == digest(envelope), "conflict")
+        transfer = True
+    else:
+        check("received" not in node, "conflict")
+        if plan["schema"] == "research-idea.v1":
+            pins = plan["inputs"]
+            primary = slug(plan["graph"]["primary"])
+            check(row["scope"] == digest(plan), "conflict")
+        else:
+            check(plan["schema"] == "research-comparison.v1", "unavailable")
+            pins = {"primary": plan["query"]}
+    return verified_source(
+        transport, pins, row["data"], transfer=transfer, primary=primary
+    )
+
+
+def _reading_round(root, folder, node, row):
+    """Project only verified archived rows, before measuring the page."""
+    if not any(
+        "benchmark_return" in p
+        for t in row["trials"]
+        for curve in (t["curve"], t["result"].get("equity_curve", []))
+        for p in curve
+    ):
+        return row
+    try:
+        if round_source(local(root), folder, node, row).may_display_close():
+            return row
+    except INPUT_ERRORS:
+        # Losing today's grant must not hide the archived review or feedback.
+        pass
+    trials = []
+    for t in row["trials"]:
+        run = t["result"]
+        if "equity_curve" in run:
+            run = {**run, "equity_curve": strategy_only(run["equity_curve"])}
+        trials.append({**t, "curve": strategy_only(t["curve"]), "result": run})
+    return reading_projection({**row, "trials": trials})
 
 
 def _history(folder, head):
@@ -179,6 +274,7 @@ def read_studies(root, scope, models, *, cursor=None, paged=True):
             and r["parent"] == parent,
             "conflict",
         )
+        r = _reading_round(root, f, node, r)
         extra = len(encode(r)) + 2
         if id not in rows:
             extra += len(encode(_summary(headers[id], []))) + 2

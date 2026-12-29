@@ -20,7 +20,8 @@ from ..domain.strategy_lab import (
     validate_rows,
 )
 from .unified import bindings
-from .unified.forms import identified
+from .unified.data import INPUT_ERRORS
+from .unified.forms import identified, strategy_only
 from .unified.ledger import read_studies
 from .strategy_library import _read, LibraryError
 from .lab_files import (
@@ -347,9 +348,12 @@ class Lab:
             and (best is None or Decimal(score) > Decimal(best["validation_sharpe"]))
         ):
             store(self.root, self._path(strategy, "best"), run_id, replace=True)
+        view = equity_view(self.panel["rows"], trace, run["training_periods"])
+        if not bindings.display_allowed(self.root, self.binding, self.panel):
+            view["equity_curve"] = strategy_only(view["equity_curve"])
         return {
             "run_id": run_id,
-            **equity_view(self.panel["rows"], trace, run["training_periods"]),
+            **view,
             **{
                 k: run[k]
                 for k in (
@@ -721,6 +725,20 @@ def execution_control(root, action, request):
     return view
 
 
+def studies_view(root, *, cursor=None, paged=True):
+    """Read under the lab lock. A lost binding must not take down past reviews."""
+    scope = None
+    models = []
+    if (root / "catalog.json").exists():
+        try:
+            lab = Lab(root)
+            scope = lab.scope
+            models = lab.models
+        except INPUT_ERRORS:
+            pass
+    return read_studies(root, scope, models, cursor=cursor, paged=paged)
+
+
 def dispatch(root, action, request) -> dict:
     with locked(root):
         if action == "account-strategies":
@@ -754,24 +772,7 @@ def dispatch(root, action, request) -> dict:
                     )
                 )
             )
-            # Revoked data invalidates replay without hiding archived reviews.
-            scope = None
-            models = []
-            if (root / "catalog.json").exists():
-                try:
-                    lab = Lab(root)
-                    scope = lab.scope
-                    models = lab.models
-                except (
-                    Refused,
-                    ValueError,
-                    OSError,
-                    KeyError,
-                    TypeError,
-                    ArithmeticError,
-                ):
-                    pass
-            return read_studies(root, scope, models, cursor=request.get("cursor"))
+            return studies_view(root, cursor=request.get("cursor"))
         if action == "deactivate" and isinstance(request, dict) and "run_id" in request:
             return Lab.for_run(root, request["run_id"]).handle(action, request)
         return Lab(root).handle(action, request)

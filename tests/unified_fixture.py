@@ -39,6 +39,8 @@ def seed(
     clock_delay=0,
     offset=0,
     topics=(),
+    display_allowed=False,
+    cross_device=True,
 ):
     pub = DriveResearchSnapshotPublisher(
         dev_transport=LocalDirectoryTransport(root / "dev"),
@@ -50,9 +52,9 @@ def seed(
     stamp = time_ns()
     lic = LicensePolicy(
         license_id="synthetic-development",
-        cross_device=True,
+        cross_device=cross_device,
         hosted_colab=False,
-        display_allowed=False,
+        display_allowed=display_allowed,
         derive_allowed=True,
         expires_at_ns=stamp + DAY,
     )
@@ -245,7 +247,7 @@ def demo(root):
     print("Synthetic workspace ready")
 
 
-def _sample(workspace, role, n, *, delay=0, minute=False):
+def _sample(workspace, role, n, *, delay=0, minute=False, display_allowed=False):
     from fertile_finance.runtime.lab_files import digest
     from fertile_finance.runtime.unified.cleaning import publish_cleaning
     from fertile_finance.runtime.unified.data import MINUTE
@@ -276,6 +278,7 @@ def _sample(workspace, role, n, *, delay=0, minute=False):
         mutate=prepare,
         clock_delay=delay,
         topics=("research-only",),
+        display_allowed=display_allowed,
     )
     before = workspace.source(domain, name)
     publish_cleaning(
@@ -334,7 +337,7 @@ def extended(root):
     root.mkdir(mode=0o700)
     catalog(root)
     ws = Workspace(root)
-    src = _sample(ws, "asset", 1712)
+    src = _sample(ws, "asset", 1712, display_allowed=True)
     peer = _sample(ws, "peer", 1712)
     minute = _sample(ws, "minute", 210, minute=True)
     late = _sample(ws, "late", 120, delay=2 * DAY)

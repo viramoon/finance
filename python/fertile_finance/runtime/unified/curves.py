@@ -4,10 +4,10 @@ from hashlib import sha256
 
 from ..lab_files import check, decode, digest, encode, load, locked, store
 from ..strategy_library import _private, _read
-from .data import from_pin, local, require
+from .data import local, require
 from .exchange import _curve
-from .forms import SHA, slug
-from .ledger import LIMIT, REVIEW, _head, _round, _read as read_object
+from .forms import SHA, reading_projection, slug, strategy_only
+from .ledger import LIMIT, REVIEW, _head, _round, round_source
 
 KEYS = ("study", "number", "digest", "trial")
 
@@ -47,16 +47,8 @@ def _context(root, transport, request, *, transfer):
     )
     # As with round delivery, recheck the current pinned DEV grants for
     # every dependency. No bars are loaded by the reading endpoint.
-    plan = read_object(folder, node["intent"])["plan"]
-    pins = plan["inputs"].values() if "inputs" in plan else [plan["query"]]
-    for pin in pins:
-        q = from_pin(transport, pin)
-        check(
-            q.pin() == pin
-            and (not transfer or q.manifest.envelope.license.cross_device),
-            "unavailable",
-        )
-    return row["data"], trial
+    source = round_source(transport, folder, node, row, transfer=transfer)
+    return row["data"], trial, source
 
 
 def _profile(request, data, trial, curve):
@@ -95,10 +87,18 @@ def _profile(request, data, trial, curve):
 
 
 def _detail(root, transport, request, *, transfer):
-    data, trial = _context(root, transport, request, transfer=transfer)
+    data, trial, source = _context(root, transport, request, transfer=transfer)
     path = root / _name(request["study"], trial["curve_digest"])
     _private(path.parent, directory=True)
-    return _profile(request, data, trial, load(path, LIMIT))
+    profile = _profile(request, data, trial, load(path, LIMIT))
+    points = profile["curve"]
+    if (
+        transfer
+        or source.may_display_close()
+        or not any("benchmark_return" in p for p in points)
+    ):
+        return profile
+    return reading_projection({**profile, "curve": strategy_only(points)})
 
 
 def read_curve(root, request):
@@ -140,7 +140,7 @@ def receive_curve(workspace, key):
         require(sha256(raw).hexdigest() == key, "unapproved evidence bytes")
         profile = decode(raw)
         request = {k: profile[k] for k in KEYS}
-        data, trial = _context(root, workspace.transport, request, transfer=True)
+        data, trial, _ = _context(root, workspace.transport, request, transfer=True)
         curve = profile["curve"]
         require(
             encode(_profile(request, data, trial, curve)) == raw,
