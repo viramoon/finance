@@ -161,6 +161,11 @@ def _evidence(display, series):
     # The trial count, decimal widths and network configurations vary. Fit
     # well within a page by measuring actual bytes, not a fixed 120-row table.
     left, right = 4, 1500
+    if not fits(left) and view["models"]:
+        from .model_evidence import without_series
+
+        # Keep every identity and role before considering a smaller trial set.
+        view["models"] = [without_series(m) for m in view["models"]]
     while not fits(left):
         if view["models"]:
             view["models"].pop()

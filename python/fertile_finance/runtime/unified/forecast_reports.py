@@ -70,6 +70,46 @@ def exhibits(summary, paths):
             ],
         ],
     )
+    if s.get("candidate_scores"):
+        add(
+            "模型宽度对照",
+            "按选择段 Huber 损失从已登记候选中选取。同分时采用先登记者。后续评分段没有参与选择。",
+            [
+                ("隐藏层宽度", "count"),
+                ("训练损失", "decimal"),
+                ("选择损失", "decimal"),
+                ("入选", "text"),
+            ],
+            [
+                [
+                    v["hidden_dim"],
+                    v["training_loss"],
+                    v["validation_loss"],
+                    "是" if v["selected"] else "否",
+                ]
+                for v in s["candidate_scores"]
+            ],
+        )
+    if s.get("diagnostics"):
+        add(
+            "模型解释口径",
+            "损失按原始比例计算。输入关联、尺度和非线性可影响贡献值，不能据此推断因果效应。",
+            [("证据", "text"), ("定义", "text")],
+            [
+                [
+                    "逐轮损失",
+                    "每轮更新权重后计算训练段和选择段 Huber 损失，阈值为一个百分点。选择段损失仅参与选模。",
+                ],
+                [
+                    "输入贡献",
+                    "在独立评分段将该输入替换为训练均值，取各输出平均绝对误差的增量。正值表示替换后误差增大。",
+                ],
+                [
+                    "校准分组",
+                    "仅用评分段已到期样本，按各输出预测值从低到高分组，相同预测不拆分。预测均值和实测均值保留原单位。",
+                ],
+            ],
+        )
     for key, metrics in s["targets"].items():
         name = TARGETS[key]
         add(

@@ -126,6 +126,12 @@ def _root(scope, models, studies, more=None):
 def read_studies(root, scope, models, *, cursor=None, paged=True):
     """Read under the caller's lab lock. Pages are bounded at complete rounds."""
     models = [identified("model_artifact", m) for m in models]
+    if paged and len(encode(models)) > 384 * 1024:
+        from .model_evidence import without_series
+
+        # The active-model index repeats on each page. Reserve room for one
+        # complete round including its original epoch and calibration series.
+        models = [without_series(m) for m in models]
     states = []
     queue = []
     headers = {}

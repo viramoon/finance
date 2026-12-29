@@ -11,7 +11,7 @@ from ...domain.forecast_evaluation import score_forecasts, pair_forecasts
 from ..lab_files import digest, load, locked, optional, store
 from . import models
 from .data import PRICE, Query, from_pin, require
-from .forms import SHA, numeric, reference
+from .forms import SHA, numeric, reference, related
 from .forecast_reports import exhibits
 from . import presentation
 from .evidence import cleaning_exhibits
@@ -23,6 +23,32 @@ from .ledger import Ledger
 class TrainingRequest:
     key: str
     estimate: dict
+
+
+def _linked(details, plan, pending):
+    if not plan.get("program"):
+        return details
+    token = StudyRequestV4.from_dict(plan["program"]).key
+    links = list(details.get("plan_digests", ()))
+    # A pending intent from a prior SDK must remain resumable without rewriting it.
+    if pending and token not in pending["display"].get("plan_digests", ()):
+        return details
+    if token not in links:
+        links.append(token)
+    return {**details, **related(plan_digests=links)}
+
+
+def _store_request(root, study_id, key):
+    # Existing pending requests can already have a receipt at the former
+    # version. Only newly registered candidates use a pinned semver.
+    name = f"neural-requests/{key}.json"
+    legacy = dict(id=study_id, intent=key)
+    item = dict(**legacy, version="0.0.0-candidate-" + key[:20])
+    with locked(root):
+        old = optional(root / name)
+        require(old in (None, legacy, item), "changed neural request")
+        if old is None:
+            store(root, name, item)
 
 
 def prepare(
@@ -159,11 +185,10 @@ def prepare(
     effect = prespecify(effects, targets, horizon, cost_bps, percent, stop_loss)
     if effect:
         plan["effects"] = effect
-    key = study._ledger.register(plan, details, resume=bool(pending))
-    with locked(workspace.root):
-        store(
-            workspace.root, f"neural-requests/{key}.json", dict(id=study.id, intent=key)
-        )
+    key = study._ledger.register(
+        plan, _linked(details, plan, pending), resume=bool(pending)
+    )
+    _store_request(workspace.root, study.id, key)
     return TrainingRequest(
         key,
         {
@@ -201,7 +226,11 @@ def _request(workspace, key):
     )
     plan = pending["plan"]
     q = from_pin(workspace.transport, plan["inputs"]["primary"])
-    ref = reference(info["id"], "candidate-" + key[:20])
+    version = "candidate-" + key[:20]
+    if "version" in info:
+        version = "0.0.0-" + version
+        require(info["version"] == version, "changed model version")
+    ref = reference(info["id"], version)
     return ledger, plan, q, ref
 
 
@@ -268,7 +297,7 @@ def _candidate(root, plan, key, q, ref, prices):
             record["metadata"] == prior and prior["venue"] == plan["venue"],
             "replay model changed",
         )
-        return model, prior
+        return model, prior, record.get("evidence", {}), []
     candidates = []
     if plan["venue"] == "local_worker":
         for spec in plan["configurations"]:
@@ -306,7 +335,16 @@ def _candidate(root, plan, key, q, ref, prices):
             "receipt does not match registered training plan",
         )
         nn.validate(model, closes=prices, expected_sha256=receipt["model"])
-    return model, meta
+    comparison = [
+        dict(
+            hidden_dim=m["hidden_dim"],
+            training_loss=m["metrics"]["training_huber_loss"],
+            validation_loss=m["metrics"]["validation_huber_loss"],
+            selected=nn.model_digest(m) == meta["digest"],
+        )
+        for m in candidates
+    ]
+    return model, meta, record.get("evidence", {}), comparison
 
 
 def _paired(ledger, plan, paths):
@@ -355,12 +393,16 @@ def run(workspace, key):
             len(prices) >= n + max(9, spec["horizon"] + 2),
             "selection leaves insufficient suffix for evaluation",
         )
-        model, meta = _candidate(workspace.root, plan, key, q, ref, prices[:n])
+        model, meta, diagnostics, comparison = _candidate(
+            workspace.root, plan, key, q, ref, prices[:n]
+        )
         scores, paths = score_forecasts(
             model, prices, dates, baseline_window=plan["baseline_window"]
         )
         summary = dict(
             model=meta,
+            diagnostics=diagnostics,
+            candidate_scores=comparison,
             fit=model["metrics"],
             targets=scores,
             paired=_paired(ledger, plan, paths),
@@ -394,6 +436,7 @@ def run(workspace, key):
             models=[
                 dict(
                     **meta,
+                    **diagnostics,
                     strategy_id=None,
                     strategy_version=None,
                     outputs=[
@@ -479,9 +522,9 @@ def replay(
     }
     plan["effects"] = prespecify(effects, c["targets"], c["horizon"], **controls)
     plan["reuse"] = dict(number=number, round_digest=row["digest"], model=previous)
-    key = study._ledger.register(plan, details, resume=bool(study.pending()))
-    with locked(workspace.root):
-        store(
-            workspace.root, f"neural-requests/{key}.json", dict(id=study.id, intent=key)
-        )
+    pending = study.pending()
+    key = study._ledger.register(
+        plan, _linked(details, plan, pending), resume=bool(pending)
+    )
+    _store_request(workspace.root, study.id, key)
     return run(workspace, key)

@@ -22,6 +22,7 @@ from .forms import (
     validated_exhibits,
 )
 from .ledger import LIMIT, REVIEW, Ledger, _head, _history, _round
+from . import model_evidence
 
 SCHEMA = "research-round.v1"
 REGISTRATION = "number parent registered_at change expected hypothesis method".split()
@@ -263,7 +264,10 @@ def _model(meta):
     expected = set(
         "id version digest architecture venue validation_loss loss_limit meets_threshold inputs outputs strategy_id strategy_version trained_through".split()
     )
-    _fields(meta, expected | (meta.keys() & {"object_ref", "effects"}))
+    _fields(
+        meta,
+        expected | (meta.keys() & {"object_ref", "effects", *model_evidence.FIELDS}),
+    )
     if "object_ref" in meta:
         bare = {k: v for k, v in meta.items() if k != "object_ref"}
         require(identified("model_artifact", bare) == meta, "invalid model reference")
@@ -301,6 +305,12 @@ def _model(meta):
             )
             if v["limit"] is not None:
                 _decimal(v["limit"])
+    model_evidence.validate(
+        {k: v for k, v in meta.items() if k in model_evidence.FIELDS},
+        meta["inputs"],
+        [v["name"] for v in meta["outputs"]],
+        meta["validation_loss"],
+    )
 
 
 def validate(payload, transport):

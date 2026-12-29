@@ -305,7 +305,7 @@ def _rows(matrix, n, m):
         require(isinstance(row, list) and len(row) == m)
 
 
-def validate(model, *, expected_sha256=None, closes=None):
+def validate(model, *, expected_sha256=None, closes=None, history=None):
     """Check closed structure and bounds. Pass trusted digest and closes for provenance."""
     require(
         isinstance(model, dict)
@@ -376,7 +376,13 @@ def validate(model, *, expected_sha256=None, closes=None):
         exact(value)
     if expected_sha256 is not None:
         require(digest(encode(model)) == check_digest(expected_sha256))
-    if closes is not None:
+    if history is not None:
+        require(type(history) is list and not history and closes is not None)
+        prepared = prepare(closes, config)
+        weights, points = fit_history(config, prepared)
+        require(encode(_assemble(config, prepared, weights)) == encode(model))
+        history.extend(points)
+    elif closes is not None:
         require(encode(train(closes, **config)) == encode(model))
     return model
 

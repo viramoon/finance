@@ -183,6 +183,13 @@ r.review(verdict=decision, finding=finding, counterexample=counterexample,
 | 固定模型，只改费用或风险设置 | 完成复核后 `ws.replay_neural(study_id, number, hypothesis=..., method=..., change=..., expected=..., cost_bps="0")`。不拟合。可用于解释被拒方案，不能据此激活 |
 | 复用预测作中间变量 | 把 `ws.forecast(study_id, number, "volatility", name="risk")` 放进 `Idea.steps`。历史对照另设 `component="baseline"`。同一主源、区间和时钟，按信号日复用选择段之后的预测，不向因子提供未来实测、误差或退出日。拒用、阻断、撤销及仅接收摘要的模型不可复用 |
 
+`r.metrics["candidate_scores"]` 记录本机重新选模时每个候选宽度及其训练、选择损失。只有真实的托管模拟计划才自动关联其规范 `plan_digests`。轮次 `models` 中提供具有来源证明的可选读数，原始网络、行情和账户权限不随摘要转移。
+
+- `loss_curve` 是每轮更新后按原始单位计算的 Huber 损失，阈值为一个百分点。`validation_loss` 来自选择段。训练不访问该段，验真时按原始 CPU 步骤确定性复算，并校对最终权重和损失。
+- `feature_importance` 是逐个将输入替换为训练均值后，独立评分段各输出平均绝对误差的增量。正值表示该项被移除后误差增大。相关输入可能相互替代，贡献不能解释为因果关系。
+- `calibration_bins` 按输出分别在独立评分段的已到期预测中分组。按预测值从小到大，最多 20 组，相同预测值留在同组，常量只给一组。数值为该组预测和实测的原单位均值，不假设它们是概率。
+- 重用模型不重新拟合。旧版没有这些证据时保持缺省。活动模型汇总随每页重复，超过 384 KiB 时可省略扩展序列，详情看对应的训练课题。新模型使用固定版本和内容摘要作 `model_artifact` 引用，旧版非标准版本继续使用原标识。
+
 本机默认 `local_worker`。显式 `simulated_colab` 等待操作者本机执行并验证回执。真实托管另走[生产机受控任务](hosted-neural.md)，只有预算和许可符合的较大计算才申请。试算不会自动提交托管任务、选择交易策略或批准订单。
 
 ## 取数与跨机交接
