@@ -22,7 +22,7 @@ F8 提供 Python 研究接口。调用方显式传入固定快照或合成数据
 
 | 报告字段 | 计算口径 |
 | --- | --- |
-| `ic`、`ic_pairs` | 在 PIT 截面上配对有得分及两端价格的标的，以平均秩处理并列，计算得分与未来收益的 Spearman 相关。期限为 1、5、20 个输入会话。窗口汇总包含均值、样本标准差和 ICIR（均值除以样本标准差）。 |
+| `ic`、`ic_pairs` | 在 PIT 截面上配对有得分及两端价格的标的，以平均秩处理并列，计算得分与未来收益的 Spearman 相关。期限缺省为 1、5、20 个输入会话。可给 `evaluate_factor` 或 `evaluate_fixed_window` 显式传入 `horizons=(2, 7, 13, 37)` 等互异的正整数期限。期限只影响 IC 评价，不改变逐期组合估值或既有独立准入门槛。窗口汇总包含均值、样本标准差和 ICIR（均值除以样本标准差）。 |
 | `quantiles`、`benchmark` | 按可用得分升序切分等权分位组，同分按标的 ID 排序，不能均分的余数依次分给靠前组。得分和当期定价均可用的标的数少于组数时，各分位组保留现金。基准是决策时有定价的合格成分等权组合。 |
 | `gross_information`、`net_information` | 最高分组相对基准的逐期收益差均值除以样本标准差，再乘以 √252。分别比较两边的费前和费后收益。 |
 | `factor_coverage`、`scored_coverage` | 将可用得分数、可用得分且有当期定价的标的数分别除以全部合格成分数，在窗内先合计分子与分母。逐期提供缺值原因、得分分布与期限配对数。 |
@@ -89,7 +89,7 @@ assert review.catalog.get(*key).state == ResearchState.OBSERVE_ONLY
 
 ## 发布 API 读快照
 
-离线调用方用 `publish_factor_read_snapshot` 把已审核的版本和评价摘要发布到显式指定的 `data_root`。每次发布替换完整快照，API 读取 `finance-state/factor-research/read-v1.json`。首次发布前 API 返回空列表。快照上限 4 MiB，发布临时文件以 `0600` 创建并原子替换，API 进程需要可读权限。部署按产品许可安排文件可见范围。[REST 契约](api.md#首批读契约)
+离线调用方用 `publish_factor_read_snapshot` 把已审核的版本和评价摘要发布到显式指定的 `data_root`。每次发布替换完整快照，API 读取 `finance-state/factor-research/read-v1.json`。首次发布前 API 返回空列表。索引上限 4 MiB，大评价按 SHA-256 拆入 `evaluations`，在原授权通过后按需加载，每条至多 16 MiB。训练、验证按每个期限和分组独立保留最近 1,500 个可计量的逐期值，超量标记 `series_truncated`。没有逐期留出揭示凭据时不展示留出曲线。参见[序列、截面和矩阵](research-views.md#评价筛选和矩阵)。发布临时文件以 `0600` 创建并原子替换，API 进程需要可读权限。部署按产品许可安排文件可见范围。[REST 契约](api.md#首批读契约)
 
 ```python
 from fertile_finance.factor_read import (

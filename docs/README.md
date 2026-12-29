@@ -75,6 +75,8 @@ fertile 以 git submodule 引入 finance、web、frontend，agent 单独维护�
 - [StrategyBundle v1 配置与编译](strategy-bundle.md)
 - [实时决策进程与共享求值](decision-process.md)
 - [目标仓位模拟、IBKR Paper 与独立 Live 执行](target-execution.md)
+- [私有研究与账户读快照、审核和恢复](research-views.md)
+
 - [离线因子评价与研究登记](factor-research.md)
 - [Drive 唯一入口、按需补数与临时 Colab](colab-research.md) · [ADR-0219](adr/ADR-0219-drive-colab-tasks.md)
 - [分布式研究与验收](distributed-research.md) · [独立复算和预算边界](adr/ADR-0198-distributed-research.md) · [中断工作的本地预留](adr/ADR-0218-local-reservations.md)
