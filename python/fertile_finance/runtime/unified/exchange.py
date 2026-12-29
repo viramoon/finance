@@ -93,7 +93,10 @@ def _curve(t, data):
     start = _stamp(data, "start", intraday) if full else boundary
     end = _stamp(data, "end", intraday)
     curve = _list(t["curve"], 1500 if full else 120)
-    require(curve and (full == ("equity_curve" in run)), "missing path or boundary")
+    require(
+        curve and (full or "equity_curve" not in run and "curve_digest" not in t),
+        "missing path or boundary",
+    )
     times = []
     for p in curve:
         expected = {"date", "total_return", "drawdown"}
@@ -117,7 +120,7 @@ def _curve(t, data):
     )
     if full:
         require(
-            run["equity_curve"] == curve
+            run.get("equity_curve", curve) == curve
             and run["validation_start"] == data["validation_start"]
             and curve[0]["total_return"] == curve[0]["drawdown"] == "0"
             and curve[-1]["total_return"] == run["metrics"]["total_return"],
@@ -148,7 +151,16 @@ def _trial(t, data):
     _fields(
         t,
         "label result factors primary_factor curve segments stops horizon_days horizon_groups path_digest replayable funnel".split()
-        + [k for k in ("holding_bars", "missing_signals", "missing_labels") if k in t],
+        + [
+            k
+            for k in (
+                "holding_bars",
+                "missing_signals",
+                "missing_labels",
+                "curve_digest",
+            )
+            if k in t
+        ],
     )
     plain(t["label"], 192)
     require(
@@ -192,6 +204,13 @@ def _trial(t, data):
         ),
         "invalid period count",
     )
+    if "curve_digest" in t:
+        require(
+            SHA.fullmatch(t["curve_digest"])
+            and len(t["curve"])
+            < min(1500, run["training_periods"] + run["validation_periods"] + 1),
+            "unexpected enhanced path digest",
+        )
     for metric in ("metrics", "validation_metrics"):
         _numbers(
             run[metric],

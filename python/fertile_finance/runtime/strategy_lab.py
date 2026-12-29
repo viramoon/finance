@@ -595,6 +595,10 @@ def dispatch(root, action, request) -> dict:
 
             check(request == {})
             return report(root)
+        if action == "study-curve":
+            from .unified.curves import read_curve
+
+            return read_curve(root, request)
         if action == "studies":
             check(
                 isinstance(request, dict)

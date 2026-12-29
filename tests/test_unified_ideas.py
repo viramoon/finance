@@ -653,7 +653,7 @@ class PrivateAppendices(unittest.TestCase):
 class ReadingEvidence(unittest.TestCase):
     def test_nine_and_thirty_two_trials_keep_full_private_paths_and_bounded_pages(self):
         from fertile_finance.runtime.strategy_lab import dispatch
-        from fertile_finance.runtime.lab_files import digest
+        from fertile_finance.runtime.lab_files import digest, load, store
         from fertile_finance.runtime.unified.ledger import LIMIT
         from unified_fixture import catalog
 
@@ -667,6 +667,19 @@ class ReadingEvidence(unittest.TestCase):
             ("strategy_template", "strategies"),
         ]:
             self.assertEqual(book[field][0]["object_ref"]["kind"], kind)
+        remote = Path(self.enterContext(TemporaryDirectory())).resolve()
+        second = Workspace(remote)
+        second.mirror(
+            ws.transport,
+            [ws.source("synthetic/asset", "SYNTH")],
+            require_cleaning=False,
+        )
+
+        def handoff(delivery):
+            body = load(root / "study-outbox" / delivery["name"])
+            store(remote, f"study-inbox/{delivery['sha256']}.json", body)
+            return body
+
         for count in (9, 32):
             identifier = f"comparison-{count}"
             e = Evaluation(
@@ -698,7 +711,9 @@ class ReadingEvidence(unittest.TestCase):
             sample = row["data"]
             for t, original in zip(row["trials"], paths, strict=True):
                 run = t["result"]
-                self.assertEqual(t["curve"], run["equity_curve"])
+                self.assertNotIn("equity_curve", run)
+                self.assertGreater(len(t["curve"]), 120)
+                self.assertIn("curve_digest", t)
                 self.assertEqual(len(original), 1527)
                 self.assertEqual(original[0]["total_return"], "0")
                 self.assertEqual(original[0]["benchmark_return"], "0")
@@ -714,8 +729,63 @@ class ReadingEvidence(unittest.TestCase):
                 self.assertLessEqual(len(t["curve"]), 1500)
                 self.assertIn(original[boundary - 1], t["curve"])
                 self.assertIn(original[boundary], t["curve"])
+            report = next(
+                v for v in row["exhibits"] if v["title"] == "策略净值曲线取样"
+            )
+            self.assertEqual(len(report["rows"]), count)
+            self.assertEqual(int(report["rows"][0][1]), 1527)
+            self.assertEqual(int(report["rows"][0][2]), len(row["trials"][0]["curve"]))
+            self.assertEqual(r.equity(row["trials"][0]["label"]), paths[0])
+            req = dict(study=identifier, number=1, digest=row["digest"], trial=0)
+            with self.assertRaises(Refused):
+                dispatch(root, "study-curve", req)
             r.review(**DECISION)
-            self.assertLess(ws.export_round(identifier, 1)["bytes"], LIMIT)
+            delivery = ws.export_round(identifier, 1)
+            self.assertLess(delivery["bytes"], LIMIT)
+            handoff(delivery)
+            second.receive_round(delivery["sha256"])
+            req["digest"] = r.round["digest"]
+            for field, value in (
+                ("trial", -1),
+                ("trial", False),
+                ("number", 2),
+                ("digest", "f" * 64),
+                ("label", "anything"),
+            ):
+                with self.assertRaises(Refused):
+                    dispatch(root, "study-curve", {**req, field: value})
+            with self.assertRaises(FileNotFoundError):
+                dispatch(remote, "study-curve", req)
+            with patch(
+                "fertile_finance.runtime.unified.blobs.read",
+                side_effect=AssertionError("private series requested"),
+            ):
+                profile = dispatch(root, "study-curve", req)
+            self.assertEqual(profile["schema"], "strategy-curve.v1")
+            self.assertEqual(profile["original_points"], 1527)
+            self.assertEqual(len(profile["curve"]), 1500)
+            self.assertEqual(profile["curve_digest"], digest(profile["curve"]))
+            self.assertEqual(r.equity(profile["label"], limit=1500), profile["curve"])
+            export = ws.export_curve(identifier, 1, 0)
+            self.assertLess(export["bytes"], LIMIT)
+            self.assertEqual(handoff(export), profile)
+            self.assertEqual(
+                second.receive_curve(export["sha256"]), profile["curve_digest"]
+            )
+            second.receive_curve(export["sha256"])
+            self.assertEqual(dispatch(remote, "study-curve", req), profile)
+            self.assertEqual(second.study(identifier).rounds(), [r.round])
+            bad = dict(profile, trial=1)
+            token = digest(bad)
+            store(remote, f"study-inbox/{token}.json", bad)
+            with self.assertRaises((ValueError, Refused)):
+                second.receive_curve(token)
+            damaged = load(root / "study-outbox" / export["name"])
+            damaged["curve"][1]["total_return"] = "99"
+            token = digest(damaged)
+            store(remote, f"study-inbox/{token}.json", damaged)
+            with self.assertRaises(Refused):
+                second.receive_curve(token)
         page = dispatch(root, "studies", {})
         seen = set()
         while True:
@@ -732,6 +802,33 @@ class ReadingEvidence(unittest.TestCase):
                 break
             page = dispatch(root, "studies", dict(cursor=page["next_cursor"]))
         self.assertEqual(seen, {"comparison-9", "comparison-32"})
+
+    def test_direct_backtest_keeps_1500_points_with_full_validation_cut(self):
+        from fertile_finance.runtime.strategy_lab import dispatch
+        from unified_fixture import catalog
+
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        catalog(root)
+        seed(root, n=1800)
+        ws = Workspace(root)
+        ws.bind(ws.source("synthetic/asset", "SYNTH"), strategies=["anchor"])
+        book = dispatch(root, "catalog", {})
+        result = dispatch(
+            root,
+            "backtest",
+            dict(
+                strategy_id="anchor",
+                version="1",
+                config=book["strategies"][0]["config"],
+                scope=book["scope"],
+            ),
+        )
+        curve = result["equity_curve"]
+        self.assertEqual(len(curve), 1500)
+        self.assertEqual(curve[0]["date"], book["dataset"]["start"])
+        self.assertEqual(curve[-1]["date"], book["dataset"]["end"])
+        self.assertIn(result["validation_start"], [p["date"] for p in curve])
+        self.assertEqual(curve[-1]["total_return"], result["metrics"]["total_return"])
 
     def test_delivery_rejects_missing_split_wrong_final_or_count_and_unsafe_links(self):
         from fertile_finance.runtime.unified.exchange import validate

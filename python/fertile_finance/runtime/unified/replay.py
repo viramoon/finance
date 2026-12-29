@@ -226,7 +226,9 @@ def _rebuild(transport, recipe):
 def _proof(recipe, trial, daily, curve):
     # Scope and run IDs include the local plan. Verify exact full-resolution
     # paths and all comparable numeric evidence, independently of Web thinning.
-    summary = {k: v for k, v in trial.items() if k not in ("result", "curve")}
+    summary = {
+        k: v for k, v in trial.items() if k not in ("result", "curve", "curve_digest")
+    }
     result = {
         k: v
         for k, v in trial["result"].items()

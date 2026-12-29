@@ -101,6 +101,26 @@ class Result:
     intent: str
     intermediate: dict | None = None
 
+    def equity(self, label, *, limit=None):
+        """Reopen one verified private curve. A requested sample preserves both sides of the split."""
+        from ...domain.research_diagnostics import curve_sample
+
+        selected = self.study.result(self.round["number"])
+        labels = selected.metrics.get("labels", [])
+        curves = selected.series.get("equity_curves", [])
+        require(
+            label in labels and len(curves) == len(labels),
+            "no private equity curve for that trial",
+        )
+        curve = curves[labels.index(label)]
+        if limit is None:
+            return curve
+        require(type(limit) is int and limit >= 4, "choose at least four points")
+        data = selected.round["data"]
+        return curve_sample(
+            curve, data.get("validation_start_at", data["validation_start"]), limit
+        )
+
     def appendix(self, index=0, *, offset=0, limit=None):
         """Read an exact private table or page, even if Web shows only a sample."""
         from .presentation import appendix
@@ -123,6 +143,7 @@ class Result:
             saved.series.get("appendices", saved.round["exhibits"])[: details["total"]],
             details["failures"],
             condensed=details["condensed"],
+            curves=details.get("curves", ()),
         )[0]
 
     def attach(self, callback):
@@ -142,7 +163,10 @@ class Result:
             )
         )
         views, stats = presentation.project(
-            tables, info.get("failures", ()), condensed=info.get("condensed", False)
+            tables,
+            info.get("failures", ()),
+            condensed=info.get("condensed", False),
+            curves=info.get("curves", ()),
         )
         self.round = self.study._ledger.present(
             self.intent, self.round["digest"], views, tables, stats
@@ -1107,6 +1131,18 @@ class Workspace:
         from .exchange import receive
 
         return receive(self, approved_sha256)
+
+    def export_curve(self, id, number, trial) -> dict:
+        """Stage one reviewed trial's bounded detail for separate operator approval."""
+        from .curves import export_curve
+
+        return export_curve(self, id, number, trial)
+
+    def receive_curve(self, approved_sha256):
+        """Attach only an exact previously declared curve to an imported, reviewed round."""
+        from .curves import receive_curve
+
+        return receive_curve(self, approved_sha256)
 
     def propose(self, id, number, **choice) -> dict:
         """Compile a reviewed recipe without changing the operator's catalog."""

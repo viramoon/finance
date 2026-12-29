@@ -2,7 +2,7 @@
 
 from copy import deepcopy
 
-from ..lab_files import encode
+from ..lab_files import encode, digest
 from .data import require
 from .forms import exhibit, identified, validated_exhibits, _private_view
 
@@ -60,11 +60,30 @@ def notice(message):
     )
 
 
-def project(items, failures=(), *, condensed=False):
+def project(items, failures=(), *, condensed=False, curves=()):
     """Build a bounded copy without rerunning the experiment or a user function."""
     views = []
     trimmed = []
-    used = 0
+    details = []
+    if curves:
+        details.append(
+            exhibit(
+                title="策略净值曲线取样",
+                description="首尾和验证分界两侧保留。原工作区用 result.equity 读取全量，复盘后可按试验读取单条增强曲线。",
+                kind="table",
+                columns=[
+                    ("方案", "text"),
+                    ("原始点数", "count"),
+                    ("摘要点数", "count"),
+                    ("单条上限", "count"),
+                ],
+                rows=[
+                    [v["label"], v["original"], v["displayed"], v["detail"]]
+                    for v in curves
+                ],
+            )
+        )
+    used = len(encode(details))
     for block in items:
         if len(views) == VIEW_COUNT:
             break
@@ -78,11 +97,12 @@ def project(items, failures=(), *, condensed=False):
                 used += size
                 break
             n //= 2
-    if len(views) < len(items) or any(trimmed) or failures or condensed:
-        if len(views) == VIEW_COUNT:
+    if len(views) < len(items) or any(trimmed) or failures or condensed or curves:
+        while len(views) + len(details) >= VIEW_COUNT:
             views.pop()
             trimmed.pop()
         extra = " 已精简试验视图，完整记录见本地结果。" if condensed else ""
+        views.extend(details)
         views.append(
             notice(
                 f"完整附表 {len(items)} 项，预览 {sum(trimmed)} 项，未展示 {len(items) - len(trimmed)} 项，生成失败 {len(failures)} 项。"
@@ -95,6 +115,7 @@ def project(items, failures=(), *, condensed=False):
         omitted=len(items) - len(trimmed),
         failures=list(failures),
         condensed=condensed,
+        **({"curves": list(curves)} if curves else {}),
     )
     return validated_exhibits(views), stats
 
@@ -102,31 +123,77 @@ def project(items, failures=(), *, condensed=False):
 def _evidence(display, series):
     if len(encode(display)) <= EVIDENCE_BYTES:
         return display, False
-    # A collection of full 1500-point curves can exceed a page. Save the
-    # original trial/model summaries privately before reducing the view.
     from ...domain.research_diagnostics import curve_sample
 
-    series["trial_details"] = display["trials"]
+    # A nested result need not repeat LabTrial.curve. Keep the direct
+    # backtest response unchanged and try the full arrays once before sampling.
+    view = {
+        **display,
+        "models": list(display["models"]),
+        "trials": [
+            {
+                **t,
+                "result": {k: v for k, v in t["result"].items() if k != "equity_curve"},
+            }
+            for t in display["trials"]
+        ],
+    }
+    if len(encode(view)) <= EVIDENCE_BYTES:
+        return view, False
+    series["trial_details"] = view["trials"]
     series["model_details"] = display["models"]
-    view = deepcopy(display)
-    for limit in (600, 250, 100, 30, 5):
-        for trial, original in zip(view["trials"], display["trials"], strict=True):
-            curve = original["curve"]
-            boundary = display["data"].get(
-                "validation_start_at", display["data"]["validation_start"]
-            )
-            selected = curve_sample(curve, boundary, limit)
-            trial["curve"] = selected
-            if "equity_curve" in trial["result"]:
-                trial["result"]["equity_curve"] = selected
-        if len(encode(view)) <= EVIDENCE_BYTES:
-            return view, True
-    # Only extreme network configurations can still exceed this budget.
-    while view["trials"] and len(encode(view)) > EVIDENCE_BYTES:
-        view["trials"].pop()
-    while view["models"] and len(encode(view)) > EVIDENCE_BYTES:
-        view["models"].pop()
+    view["trials"] = [dict(t) for t in view["trials"]]
+    hashes = [digest(t["curve"]) for t in display["trials"]]
+    boundary = display["data"].get(
+        "validation_start_at", display["data"]["validation_start"]
+    )
+
+    def fits(limit):
+        for i, trial in enumerate(view["trials"]):
+            curve = display["trials"][i]["curve"]
+            trial["curve"] = curve_sample(curve, boundary, limit)
+            if len(curve) > limit:
+                trial["curve_digest"] = hashes[i]
+            else:
+                trial.pop("curve_digest", None)
+        return len(encode(view)) <= EVIDENCE_BYTES
+
+    # The trial count, decimal widths and network configurations vary. Fit
+    # well within a page by measuring actual bytes, not a fixed 120-row table.
+    left, right = 4, 1500
+    while not fits(left):
+        if view["models"]:
+            view["models"].pop()
+        elif view["trials"]:
+            view["trials"].pop()
+        else:
+            raise ValueError("oversized research sample")
+    while left < right:
+        mid = (left + right + 1) // 2
+        if fits(mid):
+            left = mid
+        else:
+            right = mid - 1
+    fits(left)
     return view, True
+
+
+def _resolution(display, view):
+    sizes = []
+    for i, trial in enumerate(display["trials"]):
+        result = trial["result"]
+        full = result["training_periods"] + result["validation_periods"] + 1
+        shown = len(view["trials"][i]["curve"]) if i < len(view["trials"]) else 0
+        if full > shown:
+            sizes.append(
+                dict(
+                    label=trial["label"],
+                    original=full,
+                    displayed=shown,
+                    detail=len(trial["curve"]),
+                )
+            )
+    return sizes
 
 
 def finish(
@@ -149,7 +216,16 @@ def finish(
     pending = notice("附表尚未生成。如需重建，请在原工作区重开结果。")
     saved = ledger.finish(key, {**view, "exhibits": [pending]}, metrics, series=series)
     complete = []
+    stats: dict
     failures = []
+    sizes = _resolution(display, view)
+    if any("curve_digest" in t for t in view["trials"]):
+        from .curves import seal
+
+        try:
+            seal(ledger, display, view)
+        except Exception:
+            failures.append(dict(source="curve", index=0))
     for source, functions in (("custom", callbacks), ("standard", builtins)):
         for i, fn in enumerate(functions):
             try:
@@ -161,7 +237,7 @@ def finish(
                 # A traceback or exception string may contain raw data or private paths.
                 failures.append(dict(source=source, index=i))
     try:
-        views, stats = project(complete, failures, condensed=condensed)
+        views, stats = project(complete, failures, condensed=condensed, curves=sizes)
     except Exception:
         failures.append(dict(source="preview", index=0))
         views = [notice("附表预览失败。可从原工作区的完整附表重建。")]
@@ -175,7 +251,12 @@ def finish(
     # If all views already fit and none were user-defined the saved reading
     # copy is also the full set. Do not duplicate it in every private result.
     extra = complete if callbacks or stats["omitted"] or stats["trimmed"] else []
-    saved = ledger.present(key, saved["digest"], views, extra, stats)
+    try:
+        saved = ledger.present(key, saved["digest"], views, extra, stats)
+    except OSError:
+        # The calculation was committed already. Keep it accessible even
+        # when the optional reading copy cannot be attached (e.g. disk full).
+        stats["failures"].append(dict(source="attachment", index=0))
     if extra:
         series["appendices"] = extra
     metrics["presentation"] = stats
