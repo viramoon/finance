@@ -6,7 +6,7 @@ from ...domain.strategy_lab import validate_rows
 from ...domain.volume_anchor_panel import build_panel, build_momentum
 from ..lab_files import check, digest, optional, store, load
 from . import models, recipes
-from .data import from_pin, local, require
+from .data import INPUT_ERRORS, from_pin, local, require
 from .forms import reference, slug, SHA
 
 SCHEMA = "strategy-data-binding.v1"
@@ -177,6 +177,23 @@ def verify(root, binding):
     _execution_policy(q, signals)
     loaded = models.resolve(root, q, binding["models"], signals=signals)
     return q, loaded
+
+
+def display_allowed(root, binding, panel):
+    """Recheck the exact binding after the backtest. Old panels have no grant."""
+    if "query" not in binding:
+        return False
+    try:
+        pin = binding["query"]
+        q = from_pin(local(root), pin)
+        return (
+            digest(q.pin()) == digest(pin)
+            and q.ref.canonical_uri == panel["provenance"]
+            and q.request.instrument == binding["instrument"]
+            and q.may_display_close()
+        )
+    except INPUT_ERRORS:
+        return False
 
 
 def render(root, binding, *, extension=None):

@@ -674,7 +674,7 @@ class ReadingEvidence(unittest.TestCase):
 
         root = Path(self.enterContext(TemporaryDirectory())).resolve()
         catalog(root)
-        seed(root, n=1532)
+        seed(root, n=1532, display_allowed=True)
         ws = Workspace(root)
         book = dispatch(root, "catalog", {})
         for kind, field in [
@@ -865,6 +865,7 @@ class ReadingEvidence(unittest.TestCase):
         )
         curve = result["equity_curve"]
         self.assertEqual(len(curve), 1500)
+        self.assertTrue(all("benchmark_return" not in p for p in curve))
         self.assertEqual(curve[0]["date"], book["dataset"]["start"])
         self.assertEqual(curve[-1]["date"], book["dataset"]["end"])
         self.assertIn(result["validation_start"], [p["date"] for p in curve])

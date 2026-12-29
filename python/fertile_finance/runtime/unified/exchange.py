@@ -1,6 +1,5 @@
 """Publish one reviewed record at a time. No panel, function, model or session transfer."""
 
-from dataclasses import fields
 from decimal import Decimal
 from pathlib import Path
 import time
@@ -8,7 +7,7 @@ import time
 from ...domain.strategy_lab import validate_config
 from ..lab_files import digest, encode, load, locked, store
 from ..strategy_library import _private
-from .data import Source, day_ns, from_pin, parse_utc, require
+from .data import day_ns, parse_utc, require
 from .forms import (
     SHA,
     RELATED,
@@ -21,10 +20,18 @@ from .forms import (
     slug,
     validated_exhibits,
 )
-from .ledger import LIMIT, REVIEW, Ledger, _head, _history, _round
+from .ledger import (
+    DELIVERY as SCHEMA,
+    LIMIT,
+    REVIEW,
+    Ledger,
+    _head,
+    _history,
+    _round,
+    verified_source,
+)
 from . import model_evidence
 
-SCHEMA = "research-round.v1"
 REGISTRATION = "number parent registered_at change expected hypothesis method".split()
 DECISION = "verdict finding counterexample next_step feedback".split()
 EVIDENCE = "data scope venue trials exhibits models failure_count".split()
@@ -415,34 +422,7 @@ def validate(payload, transport):
         )
     for t in _list(r["trials"], 32):
         _trial(t, d)
-    pins = payload["inputs"]
-    require(
-        isinstance(pins, dict) and 1 <= len(pins) <= 32, "source references missing"
-    )
-    primary = False
-    for alias, pin in pins.items():
-        slug(alias)
-        require(
-            set(pin) <= {v.name for v in fields(Source)} | {"manifest"},
-            "unsupported pin",
-        )
-        q = from_pin(transport, pin)
-        require(
-            q.pin() == pin and q.manifest.envelope.license.cross_device,
-            "no current cross-device permission",
-        )
-        primary |= (
-            q.ref.id == d["domain"]
-            and q.ref.hex_digest == d["digest"]
-            and q.ref.version_key == d["version"]
-            and q.request.instrument == d["instrument"]
-            and q.request.clock == d["clock"]
-            and q.request.as_of == d["as_of"]
-            and (q.request.frequency or "event") == d["frequency"]
-            and list(q.fields) == d["fields"]
-            and q.request.start <= d["start"] <= d["end"] <= q.request.end
-        )
-    require(primary, "no matching primary input")
+    verified_source(transport, payload["inputs"], d, transfer=True)
 
 
 def export_round(workspace, id, number):

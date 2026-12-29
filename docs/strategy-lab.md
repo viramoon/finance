@@ -49,6 +49,7 @@ printf '{}\n' | "$WEB_STRATEGY_LAB_PYTHON" -I -B -m fertile_finance.runtime.stra
 使用 `--volume-anchor` 时以每日 `volume` 替换 `factors` 并省略 `factor_versions`。内核生成四个 v1 因子值。注册会校验面板并试算可用策略。默认关闭信号选取，追加 `--local-signals` 才允许在已登录的 Web 中确认启用研究信号。每次重新注册划分新的比较区间，先前的运行和信号选择不会自动沿用。更新代码导致计算口径变化时应提升 ENGINE 版本。
 
 - 通过 Web 回测只传策略 ID、版本和完整参数。运行摘要绑定目录、面板、引擎、作用域、参数和结果。相同运行重复提交可复用同一份不可变结果。原始样本与启用记录仅在本机。回测文件位于 `strategies/backtests`，分层与回撤位于 `factors/evaluations`。使用 `cutpoints` 还原区间，各段右边界包含等号。回测响应中的 `metrics` 对应全段，`validation_metrics` 仅对应开发验证段。校准和验证期数为 `training_periods` 与 `validation_periods`，相加等于输入日线数减一。
+- 回测的 `equity_curve` 保留全段策略净值和回撤，`validation_start` 标明首个验证结算日。返回前复核当前绑定与基准源的展示许可，获准才附 `benchmark_return`。旧 `strategy-panel.v1` 面板的来源说明不能代替展示许可。缺少基准不改变运行摘要、比较或选用状态。研究轮次和单条增强曲线遵循[同一展示边界](unified-research.md#基准展示与证据核验)。
 - 在同一注册期且成本和本金与定义相同时，有验证成交且验证 Sharpe 可计算的最高分配置写入历史比较记录。配套页面仅在最高分为正时默认加载该配置。参数变化后必须重新回测。启用按运行摘要复算，不自动下单。停用会校验原运行，不能误停其他运行。
 - 获准的本地收盘作业可原子更新 0600 的 `next.json`，其中仅有原 `panel` 摘要、`partition`、同版 `factor_versions` 及严格晚于原始样本的 `rows`。保留全部新增行并核对交易日连续性。未提供文件时信号日期仅能等于原面板末日。原校准区间始终冻结。
 - 本机作业按实际收盘日期和逐策略分配的研究预算向 `signals` 命令提供 JSON，例如 `{"as_of":"2024-01-15","budgets":{"model@1":"10000"}}`。该命令读取全部已启用的策略版本，在同一把锁内核对名单、日期与参数，计算次期开仓信号和止损，并按摘要写入 `signals/`。重复调用不会多写同一份结果。没有启用项时应提交空的预算对象。单策略核验可用 `signal` 命令及 `strategy_id/version/as_of/equity`。两个命令均只在本机可调用。这里只计算研究信号，不连接经纪商、分配真实资金或替代现有账户授权、交易风控与委托通道。

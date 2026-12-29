@@ -87,6 +87,16 @@ def related(plan_digests=(), transfer_requests=()):
     return result
 
 
+def strategy_only(points):
+    return [{k: v for k, v in p.items() if k != "benchmark_return"} for p in points]
+
+
+def reading_projection(record):
+    # The original digest(s) remain in the bytes being committed. This is
+    # a reading copy only, never an input to review, replay or delivery.
+    return {**record, "projection_digest": digest(record)}
+
+
 def numeric(v) -> str:
     if isinstance(v, Decimal):
         require(

@@ -24,7 +24,7 @@ from ...domain.research_diagnostics import (
 from ...domain.strategy_lab import evaluate
 from ...domain.research_execution import compare as simulate
 from ..lab_files import decode, digest, encode, locked, optional
-from ..strategy_lab import Lab, select, projection, check_config
+from ..strategy_lab import Lab, select, projection, check_config, studies_view
 from ..strategy_library import _private
 from . import bindings, factor_search, predictions, requests, presentation
 from .cleaning import read_cleaning
@@ -43,7 +43,7 @@ from .ideas import (
     resolve_sources,
     split_at,
 )
-from .ledger import Ledger, read_studies, recoverable
+from .ledger import Ledger, recoverable
 from .search import optimize, report as search_report
 
 RESULT_FIELDS = (
@@ -992,13 +992,7 @@ class Workspace:
 
     def studies(self):
         with locked(self.root):
-            lab = Lab(self.root) if (self.root / "catalog.json").exists() else None
-            return read_studies(
-                self.root,
-                lab.scope if lab else None,
-                lab.models if lab else [],
-                paged=False,
-            )
+            return studies_view(self.root, paged=False)
 
     def trial(
         self,

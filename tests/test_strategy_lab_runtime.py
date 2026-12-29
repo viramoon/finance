@@ -71,6 +71,9 @@ class RuntimeTests(unittest.TestCase):
     def test_replay_selection_frozen_signal_and_stop(self):
         self.assertTrue(self.catalog()["ready"])
         run = self.run_test(percent="0.2")
+        # A historical panel grants computation, with no evidence for a price overlay.
+        self.assertTrue(run["equity_curve"])
+        self.assertTrue(all("benchmark_return" not in p for p in run["equity_curve"]))
         self.assertEqual(self.run_test(percent="0.2"), run)
         self.assertEqual(run["validation_metrics"]["sharpe"], run["validation_sharpe"])
         self.assertEqual(set(run["validation_metrics"]), set(run["metrics"]))

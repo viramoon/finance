@@ -17,7 +17,7 @@ PYTHONPATH=python:tests python -B tests/unified_fixture.py --extended "$FERTILE_
 printf '{}\n' | PYTHONPATH=python python -B -m fertile_finance.runtime.strategy_lab studies
 ```
 
-`dense-research` 覆盖两个源、9 个试验、两类搜索、21 和 121 行附表及可按试验读取的 1500 点净值曲线。`minute-research` 演示稀疏分钟，`late-observation` 演示仅事后观察，`network-explanation` 演示三类预测输出。读取时使用服务端返回的实际轮次摘要和序号。`test_unified_workflow.ExtendedWorkspace` 会经独立 Python 进程逐项校验，包含 9 条单独曲线及直接回测。所有数据与进度均为合成测试，授权状态与实际账户无关。
+`dense-research` 覆盖两个源、9 个试验、两类搜索、21 和 121 行附表及可按试验读取的 1500 点净值曲线。合成主源允许展示基准，次源只参与计算。`minute-research` 演示稀疏分钟，主源没有展示许可，返回策略净值与阅读副本摘要。`late-observation` 演示仅事后观察，`network-explanation` 演示三类预测输出。读取时使用服务端返回的实际轮次摘要和序号。`test_unified_workflow.ExtendedWorkspace` 会经独立 Python 进程逐项校验，包含 9 条单独曲线及直接回测。`test_unified_workflow.DisplayPermissions` 核对本机与接收端的授权、撤回和旧轮次。所有数据与进度均为合成测试，授权状态与实际账户无关。
 
 ## 用一个数据域做一次试验
 
@@ -171,6 +171,20 @@ views = r.preview()
 
 实验室净值覆盖训练和验证，首个收盘从零开始，基准为同一起点买入持有的累计毛收益。直接回测读 `LabResult.equity_curve`，研究试验读 `LabTrial.curve` 和 `result.validation_start`。两份曲线同时存在时必须相同。旧轮次无分界信息时仍按验证期路径解释。每条阅读曲线最多 1500 点，多策略超预算时按实际大小缩减，保留首尾及切点两侧并注明原始点数和显示点数。`r.equity(label)` 读完整本机路径。`r.equity(label, limit=1500)` 读单条增强曲线。
 
+### 基准展示与证据核验
+
+逐点 `benchmark_return` 能还原主源的相对收盘价。持有者登录后在策略实验室查看研究轮次或回测时，[本机读桥](../python/fertile_finance/runtime/strategy_lab.py)按用途分别核验权限。游客无权读取实验室。浏览、复核和交接都不会新增许可。
+
+| 用途 | 核验与读取结果 |
+| --- | --- |
+| 本机研究 | 原工作区凭有效的 `derive_allowed` 计算，按原输入重新核验后用 `r.equity` 读取完整路径。复核、重放和交接使用原始证据。 |
+| 私有交接 | 发送和接收双方核对每项输入的固定引用、开发分区、清单和有效跨机许可。增强曲线另行审批，接收方读取时仍按本机发布状态核对原交接包与输入。 |
+| 持有者展示 | `studies`、`ws.studies()`、`study-curve` 与直接回测使用阅读副本。所有相关输入须可复核并仍获准计算。仅实际提供基准收盘价的主源还须有当前 `display_allowed`。主源按原声明与窗口核对，接收端按原包内的数据域、版本、摘要、标的、时钟、字段、频率和覆盖期定位，不能按别名排序或借用当前绑定。 |
+
+仅缺少展示许可时，所有曲线副本都省略 `benchmark_return`，保留日期或分钟时间戳、精确策略收益、回撤和验证起点。旧面板没有可核验的展示授权时也按此处理。输入过期、撤销、缺失或无法核验时，历史摘要仍可读，继续保留复核文字、反馈、原关联和策略净值，停止读取增强曲线及基于失效输入的新计算。丢失增强文件不影响原摘要。离线副本只能反映本机已同步的状态。
+
+[轮次读取](../python/fertile_finance/runtime/unified/ledger.py)先按原文验证 `digest`，[增强读取](../python/fertile_finance/runtime/unified/curves.py)还核对 `curve_digest`、原预览点和验证边界。实际省略基准时，返回的轮次或增强响应各自附加 `projection_digest`。按 [lab_files.encode](../python/fertile_finance/runtime/lab_files.py) 将该对象仅去掉 `projection_digest`，保留原始 `digest`、`curve_digest` 等全部字段，以排序键、紧凑 UTF-8 JSON 和末尾换行计算 SHA-256，取 64 位小写十六进制。原摘要、父轮链接、试验索引和跳转参数始终指向原证据。阅读副本不能再作交接原件，也不能作为授权依据。获准原件与原本就无基准的旧轮次沿用原有核验。读者更新时应丢弃旧的明文基准，按本次响应核对摘要及明细，无法核对则退回当前摘要。
+
 ## 复核、修改和恢复
 
 研究者决定保留、拒用、证据不足或改动一个条件，填写发现、反例、下一步，分别记录实际观察到的框架与数据问题。确认无问题时写具体检查项。发现问题用 `issue(观察, 影响, 后续行动, blocked=True或False)`，任一阻断不允许保留。
@@ -206,7 +220,7 @@ r.review(verdict=decision, finding=finding, counterexample=counterexample,
 
 1. 发布方在开发区发布含原生索引、清单和压缩分区的已验证对象，可用 `publish_cleaning` 附输入摘要、规则、剔除原因与计数。操作者将 `RcloneScopedDriveTransport` 限定到获准的 `research/development` 文件夹。用 `remote = Workspace(root, transport=transport)` 和 `remote.source(...)` 选定精确对象，在本机 `ws.mirror(transport, [source], require_cleaning=True)`。传输前用 `ws.estimate_mirror(transport, [source])` 核对分区并集。`transfer_bytes` 是扣除已缓存分区后的压缩载荷，`scan_bytes` 是本次切片涉及的分区总字节，`full_object_bytes` 是去重后整对象大小。元数据、清洗凭据和索引另计。只传与时间和标的相交的分区，缓存命中仍校验字节、清单、许可和行数。先在临时目录验收，再合并写入本地索引。分批同步后，`datasets()` 的 `partial`、`partitions` 与 `object_partitions` 标明可用范围，缺任一需要的分区会停止查询。离线副本无法感知远端撤回，交接前须重新核实当前发布状态。
 2. `q.estimate()` 中行数是候选分区扫描上限，超过 50 万行或 128 MiB 结合许可建议托管或缩小范围。`ws.audit(source)` 的 `verified_slice` 为实际切片，区别于发布方全量清洗计数。新数据优先使用 `recorded`。仅有获准的历史假设时才选 `public`。补录、仅研究数据和模拟模型不能用来打开信号。
-3. `ws.export_round(id, number)` 在私有 `study-outbox` 生成有序的复核记录。经审核后，操作者把该记录按批准摘要放到接收方 `study-inbox/<sha>.json`。接收方先镜像所需数据，再用 `ws.receive_round(sha)` 校验每个主次源、许可、摘要、结构、父轮次和顺序。相同记录可重试。只交接结论、引用和受限汇总，不携带行情、权重、Python、交易开关或逐日私有路径。
+3. `ws.export_round(id, number)` 在私有 `study-outbox` 生成有序的复核记录。经审核后，操作者把该记录按批准摘要放到接收方 `study-inbox/<sha>.json`。接收方先镜像所需数据，再用 `ws.receive_round(sha)` 校验每个主次源、许可、摘要、结构、父轮次和顺序。相同记录可重试。原件可能含受限的相对价格路径，只能在获准的私有工作区之间交接。浏览器仅接收[按当前许可核验的副本](#基准展示与证据核验)。交接包不携带原始行情分区、权重、Python、交易开关或完整私有序列库。
 4. `ws.propose(id, number, label=..., strategy_id=..., version=..., title=...)` 为已保留的单源内置日线规则生成候选，按引用保存公式和参数。操作者单独审核并通过 Agent 的 `strategy_registry.py include-recipe` 和 `project` 更新主机目录。任意回调不会被解释执行。已核验的冻结模型可由操作者经 [models](../python/fertile_finance/runtime/unified/models.py) 登记再明确映射到特征或风险控制。
 5. 主机用 `ws.stage_binding(source, strategies=[strategy_id], approved_recipes=[sha])` 预览待绑定的数据域、公式、模型和配置，默认禁用信号。复核摘要后用 `ws.apply_binding("bind", request_sha)`。既有锁、持仓或待对账须先处理。目录或版本变化会拒绝旧请求。相同行情前缀只追加新会话用 `ws.stage_extension(source)` 和 `"extend"`，修订、换源、回退要重新研究。已绑定目录也可用 `study.register(ws.active_query(), trials=[ws.trial(strategy_id)], ...)` 对照同一 Web 回测。
 6. Web 管理员看研究、调参并重新回测。回测最优、选用参数、交易授权各有边界。研究摘要不会自动导入可执行配置。实验室列出持有者已选定的精确回测版本。不同标的分别保留核准来源和已审核的追加记录。同一标的重新登记会撤销该标的旧范围，切换其他标的不会替换已绑定的输入。持有者在[账户绑定](subaccount-execution.md)中选择版本，Paper 与 Live 按相同输入和参数计算目标，各自检查场所、合约、行情、账户开关与授权。详见[信号与执行](strategy-lab.md)。

@@ -25,7 +25,7 @@ from ...data_layer.research_drive_snapshot import (
     pull_research_partitions,
 )
 from ...domain.strategy_lab import _ohlc, _text
-from ..lab_files import decode, digest
+from ..lab_files import Refused, decode, digest
 from .cleaning import read_cleaning
 from ..strategy_library import _private
 
@@ -46,6 +46,21 @@ PRICE = {
 CLOCKS = ("public", "recorded")
 LARGE_BYTES = 128 * 1024**2
 LARGE_ROWS = 500_000
+
+
+# Only the optional price overlay may degrade on input errors. An archive
+# integrity failure or a new calculation still goes through the strict path.
+INPUT_ERRORS = (
+    Refused,
+    OSError,
+    ValueError,
+    TypeError,
+    KeyError,
+    AttributeError,
+    ArithmeticError,
+    IndexError,
+    RecursionError,
+)
 
 
 class SourceUnavailable(ValueError):
@@ -406,6 +421,16 @@ class Query:
             "fields": list(self.fields),
             "manifest": self.manifest.manifest_digest,
         }
+
+    def may_display_close(self):
+        """Call only on a freshly verified query for the actual benchmark."""
+        return (
+            self.ref.kind == "dataset_bars"
+            and "close_px" in self.fields
+            and self.manifest.envelope.license.allows_target(
+                "display", at_ns=time.time_ns()
+            )
+        )
 
     def recheck(self):
         fresh = Query(self.transport, self.request)
