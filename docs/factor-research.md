@@ -16,7 +16,7 @@ F8 提供 Python 研究接口。调用方显式传入固定快照或合成数据
 
 ## 报告与复算
 
-`fertile_finance.factor_evaluation.evaluate_factor(factor, sessions, windows, *, cost_bps, quantiles=5, peers=())` 生成 `FactorEvaluation`。每个 `EvaluationSession(session, decision_ts, closes)` 含交易会话日期、决策时间和截至该时刻可用的收盘价映射。会话日期与决策时间的 UTC 日期一致。价格使用正数 `Decimal`，采用固定且一致的复权口径。按升序提供研究日历的完整会话序列，缺行情的会话保留日期和缺口。
+`fertile_finance.factor_evaluation.evaluate_factor(factor, sessions, windows, *, cost_bps, quantiles=5, peers=(), horizons=(1, 5, 20))` 生成 `FactorEvaluation`。每个 `EvaluationSession(session, decision_ts, closes)` 含交易会话日期、决策时间和截至该时刻可用的收盘价映射。会话日期与决策时间的 UTC 日期一致。价格使用正数 `Decimal`，采用固定且一致的复权口径。按升序提供研究日历的完整会话序列，缺行情的会话保留日期和缺口。
 
 `EvaluationWindow(name, phase, start, end)` 指定含首尾的会话范围。依次提供 `train`、`validation` 和一个或多个 `out_of_sample` 窗，各窗不重叠，未来收益的价格端点限在同一窗内。调用者在样本外验证前冻结定义、参数和研究协议。此接口使用给定得分计算指标。
 
@@ -86,6 +86,12 @@ assert review.catalog.get(*key).state == ResearchState.OBSERVE_ONLY
 每项写入均在本机锁内比对前驱，先写内容寻址的评价及关联证据，再提交审核项。带类型且按字段白名单解码，禁止加载可执行对象。上限 10,000 条审核项，单项最多 64 KiB，独立证据最多 16 MiB。缺失、异文、回退、并行旧 head 均应停止。只读检查可以省略 head，恢复验收必须带异地核实的最新摘要，防止截短日志被误作当前版本。恢复时先停止写入，按许可还原同一代审核目录、外存 head 和私有报告，再逐条核验，最后核对已发布摘要。
 
 关联已获准的真实日线研究时，可将上例中本次迁移的 `evidence_ref` 换成 `study=raw_report_bytes`。要求数据版本与 `plan.source_sha256` 相同，来源为已审核的 Parquet，结论没有被否定。输入完整的 `study-evidence.v2`，按候选重建冻结、胜出窗口、回执和报告，逐字节相符后产生 `study:<报告 SHA-256>`。仍需在原评价环境验证数据、授权与 CPU 回放，离线内容核对不认证操作者或市场数据真实性。需要 `FactorEvaluation` 的步骤仍须另给同定义的评价记录。[单资产事件](study-evidence.md) 的命中与收益不具备截面资格。
+
+### 公开入口和旧工作器的兼容性
+
+在 `fertile_finance.factor_evaluation` 调用 `evaluate_factor` 或 `evaluate_fixed_window`。公开入口复用原来的逐日估值和证据类型，自选 IC 由 `domain/factor_horizons.py` 在每个独立窗口内部按实际会话计算。原有期限与自选期限可并用，缺少未来会话的配对不会跨窗借值。未传期限时返回原评价，费用、基准、分组和审批口径保持一致。
+
+分布式日线协议的工作器直接封装 `domain/factor_evaluation.py` 的原始源字节，旧报告以其固定摘要核验。该归档不装入本地自选期限和展示投影。复核兼容性时同时运行 `test_distributed_evidence` 和 `test_factor_horizons`。
 
 ## 发布 API 读快照
 

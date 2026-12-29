@@ -227,6 +227,9 @@ def dense(root):
 
 
 def neural_approval(root, *, allowed=True):
+    # The publisher creates nested folders. Make its local study root
+    # private before that happens, even with a process umask of 0022.
+    root.mkdir(mode=0o700)
     plan, manifest, closes = fixture(root, display_allowed=allowed)
     simulation.approve(root, plan, confirm_local_simulation=True)
     runtime = simulation._LocalDispatcher(root, simulation._program(root, plan))

@@ -56,9 +56,9 @@ class ProjectionTests(unittest.TestCase):
             self.assertNotIn("quantile_equity_series", held)
             self.assertEqual(first["rolling_ic_series"][0]["date"], "2026-01-05")
             with localcontext(RESEARCH_CONTEXT):
-                expected = (
-                    Decimal(1) + report.windows[1].quantiles[1].cumulative_net_return
-                )
+                net = report.windows[1].quantiles[1].cumulative_net_return
+                assert net is not None
+                expected = Decimal(1) + net
                 self.assertEqual(
                     second["quantile_equity_series"][-1],
                     {

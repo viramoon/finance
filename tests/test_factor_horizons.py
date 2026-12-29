@@ -1,6 +1,7 @@
 """Dense synthetic F8 observations, including the historical publication path."""
 
 from collections import Counter
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
@@ -9,7 +10,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from fertile_finance.domain.factor_evaluation import (
+from fertile_finance.domain import factor_evaluation as daily
+from fertile_finance.factor_evaluation import (
     EvaluationSession,
     EvaluationWindow,
     evaluate_factor,
@@ -97,6 +99,79 @@ def publish(root, sample=None, *, copies=6, **kwargs):
 
 
 class HorizonTests(unittest.TestCase):
+    def test_public_api_preserves_daily_evidence_and_isolates_custom_horizons(self):
+        from fertile_finance.runtime.research.exchange import engine
+        from fertile_finance.runtime.research.package import worker_package
+
+        before = engine(), worker_package()
+        factor, sessions = inputs(66)
+        phases: tuple[daily.Phase, ...] = ("train", "validation", "out_of_sample")
+        windows = [
+            EvaluationWindow(
+                phase, phase, sessions[start].session, sessions[start + 20].session
+            )
+            for start, phase in zip((0, 22, 45), phases, strict=True)
+        ]
+        cost = Decimal("0.15")
+        legacy = daily.evaluate_factor(factor, sessions, windows, cost_bps=cost)
+        public = evaluate_factor(factor, sessions, windows, cost_bps=cost)
+        self.assertEqual(public.as_dict(), legacy.as_dict())
+        self.assertIs(type(public), daily.FactorEvaluation)
+        self.assertEqual(
+            evaluate_fixed_window(factor, sessions, "train", cost_bps=cost),
+            daily.evaluate_fixed_window(factor, sessions, "train", cost_bps=cost),
+        )
+        mixed = evaluate_factor(
+            factor, sessions, windows, cost_bps=cost, horizons=(37, 7, 5, 2, 1)
+        )
+        for old, current in zip(legacy.windows, mixed.windows, strict=True):
+            self.assertEqual(tuple(current.ic), (1, 2, 5, 7, 37))
+            self.assertEqual(current.ic[1], old.ic[1])
+            self.assertEqual(current.ic[5], old.ic[5])
+            self.assertEqual(current.ic[7].count, 14)
+            self.assertEqual(current.ic[37].count, 0)
+            self.assertEqual(current.quantiles, old.quantiles)
+            self.assertEqual(current.benchmark, old.benchmark)
+            for row, prior in zip(current.periods, old.periods, strict=True):
+                self.assertEqual(row.ic[1], prior.ic[1])
+                self.assertEqual(row.ic_pairs[5], prior.ic_pairs[5])
+                self.assertIsNone(row.ic[37])
+                self.assertEqual(row.ic_pairs[37], 0)
+            for row in current.periods[-7:]:
+                self.assertIsNone(row.ic[7])
+        self.assertEqual((engine(), worker_package()), before)
+
+    def test_supplemental_horizon_uses_its_own_paired_prices_and_roundtrips(self):
+        from fertile_finance.runtime.research.factor_store import _freeze, _thaw
+
+        factor, sessions = inputs(66)
+        # The second forward mark has reversed ranks and one missing close.
+        sessions[2] = replace(
+            sessions[2],
+            closes={
+                name: Decimal(10000 - i)
+                for i, name in enumerate(sessions[2].closes)
+                if i
+            },
+        )
+        windows = [
+            EvaluationWindow("fit", "train", sessions[0].session, sessions[21].session),
+            EvaluationWindow(
+                "review", "validation", sessions[22].session, sessions[43].session
+            ),
+            EvaluationWindow(
+                "held", "out_of_sample", sessions[44].session, sessions[65].session
+            ),
+        ]
+        report = evaluate_factor(
+            factor, sessions, windows, cost_bps=Decimal("0.15"), horizons=(1, 2, 7)
+        )
+        first = report.windows[0].periods[0]
+        self.assertEqual(first.ic_pairs, {1: 10, 2: 9, 7: 10})
+        self.assertEqual(first.ic, {1: Decimal(1), 2: Decimal(-1), 7: Decimal(1)})
+        restored = _thaw(_freeze(report), daily.FactorEvaluation)
+        self.assertEqual(restored.as_dict(), report.as_dict())
+
     def test_isolated_marks_keep_accounting_independent_and_do_not_grant_access(self):
         factor, sessions = inputs(50)
 

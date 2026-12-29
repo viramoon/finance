@@ -23,7 +23,7 @@ Finance 在开发端做离线计算和审批，在本机 API 读取已提交的�
 
 ## 评价、筛选和矩阵
 
-`evaluate_factor` 和 `evaluate_fixed_window` 接受 `horizons=(2, 7, 13, 37)` 这样一组互异的正整数输入会话。缺省保持 `(1, 5, 20)`。这只决定按期限统计的 IC，不改变组合每日记账，也不放宽历史批准或交易准入要求。[F8 的窗口、成本和许可](factor-research.md)仍生效。
+`evaluate_factor` 和 `evaluate_fixed_window` 均从 `fertile_finance.factor_evaluation` 导入，接受 `horizons=(2, 7, 13, 37)` 这样一组互异的正整数输入会话。缺省保持 `(1, 5, 20)`。这只决定按期限统计的 IC，不改变组合每日记账，也不放宽历史批准或交易准入要求。[F8 的窗口、成本和许可](factor-research.md)仍生效。
 
 `GET /api/v1/factors/{id}/evaluations` 在训练和验证窗口给出 `rolling_ic_series` 与 `quantile_equity_series`。前者按实际决策截面计算 Spearman IC，逐日按期限列出，有效配对不足则缺项。后者按组从净值 1 开始，在下一估值日计入本期费后收益。缺少收益会截断该组后续净值。F8 没有独立的逐期留出揭示凭证，所以不发布留出曲线。每个期限和每个分组分别保留最近 1,500 个有效点。仅超量时给出 `series_truncated=true`。五组都齐备时同一窗口有 7,500 个净值点。
 

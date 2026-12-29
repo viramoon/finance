@@ -800,9 +800,10 @@ async fn exact_dense_trials_survive_transport_and_fail_closed_on_bad_receipts() 
 #[ignore = "requires Python 3.12 via FINANCE_F8_TEST_PYTHON"]
 async fn actual_controller_neural_replay_requires_explicit_verified_release() {
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
+    // The Python controller creates a new owner-private workspace.
+    let root = temp.path().join("controller");
     let app = publish(
-        root,
+        &root,
         "from test_research_study_reviews import neural_approval\nneural_approval(root)",
     );
     let (status, plans) = get(&app, PLANS).await;
