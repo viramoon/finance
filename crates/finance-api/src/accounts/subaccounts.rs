@@ -3805,6 +3805,17 @@ fn set_execution_mode_sync(
             .map_err(|_| unavailable())?;
         }
     }
+    if arm {
+        // The coordinator rechecks this same floor immediately before sending,
+        // even if both switches are back on by the end of broker preflight.
+        tx.execute(
+            "UPDATE subaccount_strategy_bindings
+                SET last_consumed_signal_ns = MAX(last_consumed_signal_ns, ?1)
+              WHERE account_id = ?2 AND (?3 IS NULL OR sub_account_id = ?3)",
+            params![ts.max(now_ns()), account_id, req.sub_account_id],
+        )
+        .map_err(|_| unavailable())?;
+    }
 
     let view = load_entity_view(&tx, account_id, ts)?;
     tx.commit().map_err(|_| unavailable())?;

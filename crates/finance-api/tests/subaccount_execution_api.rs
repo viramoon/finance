@@ -1068,6 +1068,17 @@ async fn exact_binding_confirmation_and_concurrent_handoffs_use_one_ledger_revis
         body
     };
     let detail = || send(&api, Method::GET, DETAIL, None, ok);
+    let signal_floor = || {
+        rusqlite::Connection::open(root.join("private-subaccounts/subaccounts.sqlite3"))
+            .unwrap()
+            .query_row(
+                "SELECT last_consumed_signal_ns FROM subaccount_strategy_bindings
+                  WHERE account_id='ops' AND sub_account_id='leg'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
 
     post(
         "/api/v1/accounts/subaccounts/entities",
@@ -1110,7 +1121,10 @@ async fn exact_binding_confirmation_and_concurrent_handoffs_use_one_ledger_revis
         .remove("sub_account_id");
     let denied = post(MODE, wrong_scope, conflict).await;
     assert_eq!(denied["error"]["code"], "confirmation_mismatch");
+    let before_parent = Utc::now().timestamp_nanos_opt().unwrap();
     post(MODE, json!({"mode":"execution_enabled"}), ok).await;
+    let parent_floor = signal_floor();
+    assert!(parent_floor >= before_parent);
     for field in [
         "strategy_version_ref",
         "strategy_digest",
@@ -1130,7 +1144,14 @@ async fn exact_binding_confirmation_and_concurrent_handoffs_use_one_ledger_revis
         detail().await["entity"]["sub_accounts"][0]["execution_enabled"],
         false
     );
+    assert_eq!(signal_floor(), parent_floor);
+    let before_child = Utc::now().timestamp_nanos_opt().unwrap();
     post(MODE, arm("a", 1), ok).await;
+    assert!(signal_floor() >= before_child);
+    post(MODE, json!({"mode":"disabled"}), ok).await;
+    let before_rearm = Utc::now().timestamp_nanos_opt().unwrap();
+    post(MODE, json!({"mode":"execution_enabled"}), ok).await;
+    assert!(signal_floor() >= before_rearm);
     for missing in ["binding_revision", "new_strategy"] {
         let mut legacy = switch("begin", "b", 1);
         legacy.as_object_mut().unwrap().remove(missing);

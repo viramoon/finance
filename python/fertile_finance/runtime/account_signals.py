@@ -1,6 +1,6 @@
 """Turn the bound evaluator's decision and actual FIFO lots into a coordinated target."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 
@@ -171,7 +171,7 @@ def _bars(db, feed, session, now, count, name, asset):
         values.append(candle)
         proof.append((slot, row, available))
     require(len(values) == count, "waiting_for_bar")
-    return values, digest(proof)
+    return values, digest(proof), info[3]
 
 
 def _minute(plan, feed, quote, session, now):
@@ -188,7 +188,7 @@ def _minute(plan, feed, quote, session, now):
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
         for role, name in plan.instruments.items():
-            inputs[role], evidence[role] = _bars(
+            inputs[role], evidence[role], instrument_id = _bars(
                 db,
                 series.identity,
                 session,
@@ -197,6 +197,10 @@ def _minute(plan, feed, quote, session, now):
                 name,
                 plan.spec["inputs"][role],
             )
+            if role == "target":
+                # Both values identify this session's EQUS.MINI instrument.
+                # The independently reviewed IB conId belongs to the route.
+                require(quote.instrument_id == instrument_id, "wrong_quote_source")
     evaluator = MinuteEvaluator(plan)
     decision = None
     for index, bar in enumerate(inputs["target"]):
@@ -235,13 +239,36 @@ def _minute(plan, feed, quote, session, now):
     )
 
 
+def _reserve_buy(target, sub, quote, reserve):
+    """Leave room for actual USD commissions, even with zero research costs."""
+    held = int(sub.position_quantity(quote.symbol))
+    if target.shares <= held:
+        return target
+    cash = sub.available_cash
+    require(reserve is not None, "invalid_fee_reserve")
+    minimum, per_share = reserve
+    quantity = min(
+        target.shares - held,
+        int((cash - minimum) // quote.ask),
+        int(cash // (quote.ask + per_share)),
+    )
+    require(quantity > 0, "insufficient_cash")
+    fee = max(target.fee, minimum, quantity * per_share)
+    require(quantity * quote.ask + fee <= cash, "insufficient_cash")
+    return replace(target, shares=held + quantity, fee=fee)
+
+
 def evaluate(chosen, sub, feed, quote, now):
     session = _session(now)
     if chosen.plan is not None:
-        return _minute(chosen.plan, feed, quote, session, now)
+        return _reserve_buy(
+            _minute(chosen.plan, feed, quote, session, now), sub, quote, chosen.reserve
+        )
     position = sub.positions.get(quote.symbol)
     if position is None:
-        return _entry(chosen, sub, quote, session, now)
+        return _reserve_buy(
+            _entry(chosen, sub, quote, session, now), sub, quote, chosen.reserve
+        )
     target = _hold(chosen, quote, position, session, now)
     if target.shares == 0:
         fee = Decimal(chosen.config["cost_bps"]) / 10000

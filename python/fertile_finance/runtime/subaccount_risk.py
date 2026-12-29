@@ -2301,6 +2301,14 @@ class SubAccountRiskEngine:
                     rem_notional = (
                         Decimal(rem_before - f_qty) * res.limit_price * res.multiplier
                     )
+                    # A minimum commission can be charged entirely on the first
+                    # partial fill. Release enough of this order's fee reserve
+                    # without touching the limit notional of outstanding shares.
+                    covered = min(
+                        res.reserved_cash - rem_notional,
+                        Decimal(f_qty) * f_px * res.multiplier + fee_dec,
+                    )
+                    slice_release = max(slice_release, covered)
                 signed_qty = Decimal(f_qty)
             else:
                 slice_release = ZERO

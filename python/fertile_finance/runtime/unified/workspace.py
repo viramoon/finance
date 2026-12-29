@@ -23,7 +23,7 @@ from ...domain.research_diagnostics import (
 )
 from ...domain.strategy_lab import evaluate
 from ...domain.research_execution import compare as simulate
-from ..lab_files import decode, digest, encode, locked, optional, store
+from ..lab_files import decode, digest, encode, locked, optional
 from ..strategy_lab import Lab, select, projection, check_config
 from ..strategy_library import _private
 from . import bindings, factor_search, predictions, requests, presentation
@@ -954,14 +954,15 @@ class Workspace:
                 allow_signals=allow_signals,
                 approved_recipes=approved_recipes,
             )
-            store(self.root, "binding.json", b, replace=True)
+            Lab.install(self.root, b)
             return b["panel"]
 
     def extend(self, q):
         with locked(self.root):
-            lab = Lab(self.root)
+            q = self._query(q)
+            lab = Lab.for_instrument(self.root, q.request.instrument)
             require(lab.panel and "query" in lab.binding, "no current domain binding")
-            return bindings.extend(self.root, lab.binding, self._query(q))
+            return bindings.extend(self.root, lab.binding, q)
 
     def stage_binding(self, source, **options):
         """Prepare a reviewable source + catalog + model selection. Writes no active state."""

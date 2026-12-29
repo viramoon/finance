@@ -572,7 +572,11 @@ def approve(root, key, kind):
         else:
             chosen = _minute(key)
             evidence = dict(schema="account-minute.v1", selection=chosen.metadata)
-        store(root, f"account-approvals/{key}.json", evidence, replace=True)
+        if optional(root / f"account-approvals/{key}.json") != evidence:
+            store(
+                root, f"selections/activated/{key}.json", time.time_ns(), replace=True
+            )
+            store(root, f"account-approvals/{key}.json", evidence, replace=True)
         return chosen.metadata
 
 

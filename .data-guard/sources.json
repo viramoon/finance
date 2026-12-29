@@ -548,13 +548,13 @@
       "source": "用固定的合成计划、日期、供应商回执和临时 SQLite 账本，验证来源核对、分页、排除和无授权时的缺省。使用 sh scripts/export-view-review-sources.sh 导出本提交源码并核对 SHA-256。"
     },
     "tests/test_accounts_execution.py": {
-      "sha256": "fc5907cf28df83d996e2566f1ce353ef4271b0bdae98320937f84c786c66e88d",
+      "sha256": "51b83c719a1a0d39b712879bcdf3c986d258e1e800a07e8dcbb3d857e1137539",
       "generator": "scripts/export-account-review-sources.sh",
       "seed": "fixed",
       "source": "用固定 XNYS 日历、合成 OHLC、双源表达式、神经参数、临时 SQLite 和本机行情套接字生成完全虚构的账户、策略及行情，使用受控 SDK 替身验证独立通道、止损与成交恢复。运行 PYTHONPATH=python:tests python -B -m unittest test_accounts_execution 可重现。执行 sh scripts/export-account-review-sources.sh 可导出测试源码和合成输入生成器。没有真实行情、账户或凭据。"
     },
     "crates/finance-api/tests/subaccount_execution_api.rs": {
-      "sha256": "b1fb4900b0846c58aa03f9957c7194b7c404dfa833361e775a119711cd5bc8f4",
+      "sha256": "9a53d57bda42bda37635b79fa96b178a95d1c69290db0013d8966315fba6cb60",
       "generator": "scripts/export-account-review-sources.sh",
       "seed": "fixed",
       "source": "固定虚构账户和风控档案由测试代码在临时 SQLite 内生成。使用本机内存 HTTP 服务核验并发换绑、身份修订与授权。以 cargo test --locked -p finance-api --test subaccount_execution_api 重现，无外部账户或订单。"
@@ -564,6 +564,18 @@
       "generator": "scripts/export-account-review-sources.sh",
       "seed": "fixed",
       "source": "使用 tests/unified_fixture.py 的固定合成时序，在两个临时工作区复算双源声明、可见时钟和无成交情形。以 PYTHONPATH=python:tests python -B -m unittest test_unified_workflow 重现，无外部数据和授权。"
+    },
+    "tests/test_subaccount_coordinator_and_reconcile.py": {
+      "sha256": "e6f84c8678ba269aa9b94fa3dd10ae2353bb2edbe529c4fef022567844adccff",
+      "generator": "scripts/export-account-review-sources.sh",
+      "seed": "fixed",
+      "source": "临时 SQLite、固定合成报价和离线券商替身，显式对齐开关、信号和报价的合成时钟。以 PYTHONPATH=python:tests python -B -m unittest test_subaccount_coordinator_and_reconcile 重现，不含真实订单、账户或市场数据。"
+    },
+    "tests/test_subaccount_regressions.py": {
+      "sha256": "583fe6a065092f839193872ef759218069b4bdc28bc9880c2bb1933866fb8b71",
+      "generator": "scripts/export-account-review-sources.sh",
+      "seed": "fixed",
+      "source": "临时 SQLite、固定合成报价和离线券商替身，显式对齐开关、信号和报价的合成时钟。以 PYTHONPATH=python:tests python -B -m unittest test_subaccount_regressions 重现，不含真实订单、账户或市场数据。"
     }
   }
 }

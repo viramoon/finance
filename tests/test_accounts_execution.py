@@ -1,6 +1,7 @@
 """Synthetic-only account runner rehearsal with an in-process, non-networked SDK."""
 
 from datetime import date, datetime, timezone
+from dataclasses import replace
 from decimal import Decimal
 from importlib.util import find_spec
 from io import StringIO
@@ -26,6 +27,7 @@ from fertile_finance.runtime.strategy_lab import dispatch
 from fertile_finance.runtime.strategy_lab_setup import register
 from fertile_finance.runtime.strategy_lab_execution import approve
 from fertile_finance.runtime.subaccount_coordinator import (
+    BrokerFillFact,
     CoordinatorError,
     SubAccountCoordinator,
     default_subaccounts_db_path,
@@ -68,6 +70,11 @@ def _offline(fixture):
                 self.wrapper.position(
                     self.account, SimpleNamespace(conId=37), Decimal(qty), 0
                 )
+            for key, qty in fixture.positions.items():
+                if isinstance(key, tuple) and key[0] == self.account and qty:
+                    self.wrapper.position(
+                        self.account, SimpleNamespace(conId=key[1]), Decimal(qty), 0
+                    )
             self.wrapper.positionEnd()
 
         def reqAllOpenOrders(self):
@@ -78,10 +85,11 @@ def _offline(fixture):
             start = datetime.fromtimestamp(DAY.opens // SECOND, eastern)
             end = datetime.fromtimestamp(DAY.closes // SECOND, eastern)
             query.secType = "STK"
-            query.conId = fixture.contract
-            query.symbol = "SYN"
+            secondary = query.conId == 38
+            self.contract_id = query.conId = 38 if secondary else fixture.contract
+            query.symbol = "ALT" if secondary else "SYN"
             query.currency = "USD"
-            query.primaryExchange = "NYSE"
+            query.primaryExchange = "NASDAQ" if secondary else "NYSE"
             self.wrapper.contractDetails(
                 req,
                 SimpleNamespace(
@@ -111,7 +119,12 @@ def _offline(fixture):
             perm = 1000 + len(fixture.messages)
             status = "Filled" if amt == qty else "Cancelled"
             action = item.action
-            fixture.positions[self.account] = fixture.positions.get(self.account, 0) + (
+            key = (
+                self.account
+                if self.contract_id == 37
+                else (self.account, self.contract_id)
+            )
+            fixture.positions[key] = fixture.positions.get(key, 0) + (
                 amt if action == "BUY" else -amt
             )
             current = datetime.fromtimestamp(time.time_ns() // SECOND, timezone.utc)
@@ -127,13 +140,14 @@ def _offline(fixture):
                 time=current.strftime("%Y%m%d-%H:%M:%S"),
                 permId=perm,
                 pendingPriceRevision=False,
+                contract_id=self.contract_id,
             )
             fee = SimpleNamespace(
                 execId=report.execId, currency="USD", commissionAndFees=Decimal("0.15")
             )
             fixture.completed.append(
                 (
-                    SimpleNamespace(conId=37),
+                    SimpleNamespace(conId=self.contract_id),
                     SimpleNamespace(
                         account=self.account,
                         orderRef=item.orderRef,
@@ -148,8 +162,22 @@ def _offline(fixture):
             if fixture.drop:
                 raise OSError("synthetic disconnect")
             if amt:
-                self.wrapper.execDetails(-1, SimpleNamespace(conId=37), report)
-                self.wrapper.commissionAndFeesReport(fee)
+                self.wrapper.execDetails(
+                    -1, SimpleNamespace(conId=self.contract_id), report
+                )
+                if hasattr(fixture, "wire_fee"):
+                    from ibapi.decoder import CommissionAndFeesReportProto, Decoder
+
+                    raw = CommissionAndFeesReportProto(
+                        execId=fee.execId, currency="USD"
+                    )
+                    if fixture.wire_fee is not None:
+                        raw.commissionAndFees = fixture.wire_fee
+                    Decoder(
+                        self.wrapper, 219
+                    ).processCommissionAndFeesReportMsgProtoBuf(raw.SerializeToString())
+                else:
+                    self.wrapper.commissionAndFeesReport(fee)
             self.wrapper.orderStatus(
                 msg.orderId, status, amt, qty - amt, 0, perm, 0, 0, self.cid, "", 0
             )
@@ -162,7 +190,9 @@ def _offline(fixture):
         def reqExecutions(self, req, selection):
             for report, fee in fixture.fills:
                 if report.acctNumber == self.account:
-                    self.wrapper.execDetails(req, SimpleNamespace(conId=37), report)
+                    self.wrapper.execDetails(
+                        req, SimpleNamespace(conId=report.contract_id), report
+                    )
                     self.wrapper.commissionAndFeesReport(fee)
             self.wrapper.execDetailsEnd(req)
 
@@ -275,7 +305,7 @@ class AccountWorker(unittest.TestCase):
         self.dispatch("activate", dict(ident, run_id=run["run_id"], confirm=True))
         return run["run_id"]
 
-    def publish(self, symbol="SYN", price=100, *, age=0):
+    def publish(self, symbol="SYN", price=100, *, age=0, instrument_id=42):
         value = price * SECOND
         row = quote(
             "mbp-1",
@@ -283,7 +313,7 @@ class AccountWorker(unittest.TestCase):
                 ts_event=self.now - age,
                 side="B",
                 action="T",
-                instrument_id=42,
+                instrument_id=instrument_id,
                 sequence=7,
                 price=value,
                 size=100,
@@ -931,6 +961,378 @@ class AccountWorker(unittest.TestCase):
         self.run_once("paper", permit, ok=False)
         self.assertFalse(self.connections)
 
+    def _selection(self):
+        return dict(strategy_id="pair", version="1", run_id=self.run_id, confirm=True)
+
+    def test_independent_lab_scopes_and_stops_across_channels(self):
+        self.entity("paper")
+        paper = self.permit("paper")
+        key = self.choose("ALT.XNAS")
+        self.entity("live", key=key)
+        live = self.permit("live", contracts={"ALT.XNAS": 38})
+        self.assertEqual(
+            {
+                s["strategy_digest"]
+                for s in self.dispatch("account-strategies", {})["strategies"]
+            },
+            {self.run_id, key},
+        )
+        self.now = DAY.opens + SECOND
+        self.publish()
+        self.publish("ALT", 50)
+        first = self.run_once("paper", paper)
+        second = self.run_once("live", live)
+        self.assertEqual((first["inputs"], first["held"]), ([SYMBOL], 20), first)
+        self.assertEqual((second["inputs"], second["held"]), (["ALT.XNAS"], 40), second)
+        self.now += SECOND
+        self.publish(price=88)
+        self.publish("ALT", 49)
+        self.assertEqual(self.run_once("paper", paper)["reason"], "stop_loss")
+        self.assertEqual(self.run_once("live", live)["held"], 40)
+        self.now += SECOND
+        self.publish("ALT", 44)
+        self.assertEqual(self.run_once("live", live)["reason"], "stop_loss")
+        self.assertEqual(
+            [o.totalQuantity for o in self.messages], ["20", "40", "20", "40"]
+        )
+
+    def test_adding_a_second_lab_symbol_keeps_first_stop_and_exact_revocation(self):
+        self.entity("paper")
+        permit = self.permit("paper")
+        self.now = DAY.opens + SECOND
+        self.publish()
+        self.assertEqual(self.run_once("paper", permit)["held"], 20)
+        second = self.choose("ALT.XNAS")
+        self.now += SECOND
+        self.publish(price=88)
+        result = self.run_once("paper", permit)
+        self.assertEqual((result["reason"], result["held"]), ("stop_loss", 0), result)
+        self.dispatch("deactivate", self._selection())
+        self.assertEqual(self.run_once("paper", permit)["reason"], "approval_required")
+        self.assertEqual(
+            [
+                s["strategy_digest"]
+                for s in self.dispatch("account-strategies", {})["strategies"]
+            ],
+            [second],
+        )
+        self.assertEqual(len(self.messages), 2)
+
+    def test_registration_retires_same_identity_across_venue_aliases(self):
+        self.entity("paper")
+        permit = self.permit("paper")
+        for name in ("stock:SYN:XNYS", "SYN.NYSE", SYMBOL):
+            new = self.choose(name)
+            self.assertEqual(
+                [
+                    s["strategy_digest"]
+                    for s in self.dispatch("account-strategies", {})["strategies"]
+                ],
+                [new],
+            )
+        register(self.lab, self.panel, allow_signals=False, instrument=SYMBOL)
+        self.choose("ALT.XNAS")
+        self.now = DAY.opens + SECOND
+        self.publish()
+        self.assertEqual(self.run_once("paper", permit)["reason"], "approval_required")
+        self.assertFalse(self.messages)
+
+    def test_reactivating_both_channels_cannot_trade_during_withdrawal(self):
+        for channel in ACCOUNTS:
+            self.entity(channel)
+        permits = {ch: self.permit(ch) for ch in ACCOUNTS}
+        self.dispatch("deactivate", self._selection())
+        self.now = DAY.opens + SECOND
+        self.publish()
+        for ch in ACCOUNTS:
+            self.assertEqual(
+                self.run_once(ch, permits[ch])["reason"], "approval_required"
+            )
+        self.now += SECOND
+        self.dispatch("activate", self._selection())
+        self.publish()
+        for ch in ACCOUNTS:
+            self.assertEqual(self.run_once(ch, permits[ch])["reason"], "expired")
+        self.assertFalse(self.messages)
+
+    def test_repeat_selection_is_idempotent_but_reactivation_at_preflight_blocks(self):
+        for ch in ACCOUNTS:
+            self.entity(ch)
+        permits = {ch: self.permit(ch) for ch in ACCOUNTS}
+        self.now = DAY.opens + SECOND
+        self.dispatch("activate", self._selection())
+        self.publish()
+        self.assertEqual(self.run_once("live", permits["live"])["held"], 20)
+
+        def reselect():
+            self.now += SECOND
+            self.dispatch("deactivate", self._selection())
+            self.dispatch("activate", self._selection())
+
+        self.before_send.side_effect = reselect
+        result = self.run_once("paper", permits["paper"])
+        self.assertEqual(result["reason"], "binding_changed", result)
+        self.before_send.side_effect = None
+        self.now += SECOND
+        self.publish(price=88)
+        self.assertEqual(self.run_once("live", permits["live"])["reason"], "stop_loss")
+        self.assertEqual([o.account for o in self.messages], [ACCOUNTS["live"]] * 2)
+
+    def test_unobserved_entry_during_disabled_parent_does_not_replay(self):
+        alias = self.entity("paper")
+        permit = self.permit("paper")
+        self.coordinator.set_entity_execution_mode(alias, "disabled")
+        self.now = DAY.opens + SECOND
+        self.publish()
+        self.coordinator.set_entity_execution_mode(alias, "execution_enabled")
+        self.assertEqual(self.run_once("paper", permit)["reason"], "expired")
+        self.assertFalse(self.connections)
+
+    def test_off_on_during_preflight_blocks_parent_and_child(self):
+        c = self.coordinator
+        for ch in ACCOUNTS:
+            self.entity(ch)
+        permits = {ch: self.permit(ch) for ch in ACCOUNTS}
+        self.now = DAY.opens + SECOND
+
+        def toggle():
+            self.now += SECOND
+            for mode in ("disabled", "execution_enabled"):
+                if ch == "paper":
+                    c.set_entity_execution_mode("paper_desk", mode)
+                else:
+                    c.set_subaccount_execution_mode("live_desk", "alpha", mode)
+
+        self.before_send.side_effect = toggle
+        for ch in ACCOUNTS:
+            self.publish()
+            result = self.run_once(ch, permits[ch])
+            self.assertEqual(result["reason"], "stale_signal_before_send", result)
+        self.assertFalse(self.messages)
+
+    def test_enabled_again_allows_new_protective_exit(self):
+        alias = self.entity("paper")
+        permit = self.permit("paper")
+        self.now = DAY.opens + SECOND
+        self.publish()
+        self.assertEqual(self.run_once("paper", permit)["held"], 20)
+        for mode in ("disabled", "execution_enabled"):
+            self.now += SECOND
+            self.coordinator.set_entity_execution_mode(alias, mode)
+            self.coordinator.set_subaccount_execution_mode(alias, "alpha", mode)
+        self.now += SECOND
+        self.publish(price=88)
+        result = self.run_once("paper", permit)
+        self.assertEqual((result["reason"], result["held"]), ("stop_loss", 0), result)
+
+    def test_disabled_sibling_only_contributes_required_mark(self):
+        alias = self.entity("paper")
+        key = self.choose("ALT.XNAS")
+        c = self.coordinator
+        c.register_sub_account(
+            alias,
+            "beta",
+            allocated_capital="10000",
+            strategy_id="pair",
+            strategy_version="1",
+            strategy_digest=key,
+        )
+        c.bind_subaccount_risk_profile(
+            alias, "beta", _child_profile("beta-profile", "10000")
+        )
+        permit = self.permit("paper", contracts={SYMBOL: 37, "ALT.XNAS": 38})
+        c.set_subaccount_execution_mode(alias, "beta", "execution_enabled")
+        self.now = DAY.opens + SECOND
+        self.publish()
+        self.publish("ALT", 50)
+        self.run_once("paper", permit)
+        self.assertEqual(
+            c.risk_engine.load_entity_ledger(alias).aggregated_positions(),
+            {SYMBOL: 20, "ALT.XNAS": 40},
+        )
+        c.set_subaccount_execution_mode(alias, "beta", "disabled")
+        self.now += 5 * SECOND
+        self.publish(price=88)
+        self.publish("ALT", 44)
+        result = self.run_once("paper", permit)
+        self.assertEqual((result["reason"], result["held"]), ("stop_loss", 0), result)
+        sibling = self.dispatch("account-strategies", {})["receipts"][1]
+        self.assertEqual(
+            (sibling["status"], sibling["inputs"], sibling["target"]),
+            ("disabled", [], None),
+        )
+        self.assertEqual(
+            c.risk_engine.load_entity_ledger(alias).aggregated_positions(),
+            {"ALT.XNAS": 40},
+        )
+        self.assertEqual(len(self.messages), 3)
+
+    def test_off_target_position_change_at_contract_preflight_blocks(self):
+        self.entity("paper")
+        permit = self.permit("paper")
+        self.now = DAY.opens + SECOND
+        self.publish()
+        venue = self.native.return_value[1]
+        original = venue.reqContractDetails
+
+        def changed(client, request, item):
+            original(client, request, item)
+            client.wrapper.position(
+                client.account, SimpleNamespace(conId=38), Decimal(3), 0
+            )
+
+        with patch.object(venue, "reqContractDetails", changed):
+            result = self.run_once("paper", permit)
+        self.assertEqual(result["reason"], "position_changed", result)
+        self.assertFalse(self.messages)
+
+    def test_new_quote_at_same_price_blocks_and_preserves_cause_across_restart(self):
+        self.entity("paper")
+        permit = self.permit("paper")
+        self.now = DAY.opens + SECOND
+        self.publish()
+
+        def refresh():
+            self.now += SECOND
+            self.publish()
+
+        self.before_send.side_effect = refresh
+        self.assertEqual(self.run_once("paper", permit)["reason"], "quote_changed")
+        refresh()
+        self.assertEqual(self.run_once("paper", permit)["reason"], "quote_changed")
+        self.assertFalse(self.messages)
+
+    def _full_budget(self):
+        ident = dict(strategy_id="pair", version="1")
+        cfg = config(mode="neural", stop_loss="0.1", percent="1")
+        run = self.dispatch("backtest", dict(ident, config=cfg))
+        self.dispatch("activate", dict(ident, run_id=run["run_id"], confirm=True))
+        alias = self.entity("paper", key=run["run_id"])
+        c = self.coordinator
+        c.bind_entity_risk_profile(
+            alias,
+            replace(_parent_profile("p2"), max_symbol_weight=Decimal(1), digest=""),
+        )
+        c.bind_subaccount_risk_profile(
+            alias,
+            "alpha",
+            replace(
+                _child_profile("c2", "10000"), max_symbol_weight=Decimal(1), digest=""
+            ),
+        )
+        permit = self.permit("paper")
+        self.now = DAY.opens + SECOND
+        self.publish()
+        return alias, permit
+
+    def test_zero_research_cost_full_budget_leaves_real_commission_room(self):
+        alias, permit = self._full_budget()
+        receipt = self.run_once("paper", permit)
+        self.assertEqual((receipt["held"], receipt["target"]), (99, 99), receipt)
+        sub = self.coordinator.risk_engine.load_entity_ledger(alias).sub_accounts[
+            "alpha"
+        ]
+        self.assertEqual(sub.available_cash, Decimal("99.85"))
+        self.assertEqual(sub.fees_paid, Decimal("0.15"))
+        self.assertEqual(self.positions[ACCOUNTS["paper"]], 99)
+
+    def test_private_fee_override_can_reduce_entry_but_never_prevent_exit(self):
+        _, permit = self._full_budget()
+        name = "account-fee-reserve.json"
+        store(self.lab, name, dict(minimum_usd="102", per_share_usd="0.01"))
+        self.assertEqual(self.run_once("paper", permit)["held"], 98)
+        store(self.lab, name, dict(minimum_usd="0", per_share_usd="0.01"), replace=True)
+        self.now += SECOND
+        self.publish(price=88)
+        self.assertEqual(self.run_once("paper", permit)["reason"], "stop_loss")
+
+    def test_missing_commission_stays_unknown_until_actual_recovery(self):
+        alias = self.entity("live")
+        permit = self.permit("live")
+        self.now = DAY.opens + SECOND
+        self.publish()
+        self.wire_fee = None
+        result = self.run_once("live", permit)
+        self.assertEqual(result["status"], "reconcile_required", result)
+        c = self.coordinator
+        with c.risk_engine._immediate_tx() as db:
+            self.assertFalse(
+                db.execute(
+                    "SELECT 1 FROM attribution_snapshots WHERE fee_known=1"
+                ).fetchall()
+            )
+        self.now += SECOND
+        self.publish()
+        recovered = self.run_once("live", permit)
+        self.assertEqual(recovered["held"], 20, recovered)
+        self.assertEqual(
+            c.risk_engine.load_entity_ledger(alias).sub_accounts["alpha"].fees_paid,
+            Decimal("0.15"),
+        )
+        self.assertEqual(len(self.messages), 1)
+
+    def test_explicit_zero_commission_can_be_attributed(self):
+        self.entity("paper")
+        permit = self.permit("paper")
+        self.now = DAY.opens + SECOND
+        self.publish()
+        self.wire_fee = 0.0
+        self.assertEqual(self.run_once("paper", permit)["status"], "filled")
+        with self.coordinator.risk_engine._immediate_tx() as db:
+            fee = db.execute(
+                "SELECT fee,fee_known FROM attribution_snapshots WHERE filled_shares>0"
+            ).fetchone()
+            self.assertEqual(tuple(fee), ("0", 1))
+
+    def test_actual_commission_above_reserve_is_attributed_and_paused(self):
+        alias, permit = self._full_budget()
+        self.wire_fee = 2.0
+        result = self.run_once("paper", permit)
+        self.assertEqual(
+            (result["status"], result["held"]), ("reconcile_required", 99), result
+        )
+        c = self.coordinator
+        sub = c.risk_engine.load_entity_ledger(alias).sub_accounts["alpha"]
+        self.assertEqual((sub.available_cash, sub.fees_paid), (98, 2))
+        self.assertFalse(c.list_parent_orders(alias, active_only=True))
+        with c.risk_engine._immediate_tx() as db:
+            state = db.execute(
+                "SELECT reconciliation_clean,reconciliation_reason FROM entity_accounts"
+            ).fetchone()
+            self.assertEqual(tuple(state), (0, "commission_over_reserve"))
+        self.run_once("paper", permit, ok=False)
+        self.assertEqual(len(self.messages), 1)
+
+    def test_commission_above_all_cash_retains_exact_fact_for_controlled_repair(self):
+        alias, permit = self._full_budget()
+        self.wire_fee = 101.0
+        result = self.run_once("paper", permit)
+        self.assertEqual(
+            (result["status"], result["held"]), ("reconcile_required", None)
+        )
+        c = self.coordinator
+        with c.risk_engine._immediate_tx() as db:
+            row = db.execute(
+                "SELECT reason,evidence FROM coordinator_conflicts"
+            ).fetchone()
+            self.assertEqual(row["reason"], "insufficient_available_cash")
+            fact = BrokerFillFact(**worker.decode(row["evidence"])[0])
+        self.assertEqual((fact.filled_quantity, fact.broker_fee), (99, 101))
+        self.assertEqual(len(c.list_parent_orders(alias, active_only=True)), 1)
+        self.run_once("paper", permit, ok=False)
+        # Model the owner's explicit allocation after verifying the real fill.
+        c.allocate_fixed(alias, {"alpha": "10100"})
+        settled = c.handle_broker_fill(alias, fact, check_fee_reserve=True)
+        self.assertTrue(settled.fee_over_reserve)
+        self.assertTrue(c.handle_broker_fill(alias, fact).duplicate_ignored)
+        sub = c.risk_engine.load_entity_ledger(alias).sub_accounts["alpha"]
+        self.assertEqual((sub.available_cash, sub.fees_paid), (99, 101))
+        self.assertEqual(
+            sub.position_quantity(SYMBOL), self.positions[ACCOUNTS["paper"]]
+        )
+        self.assertFalse(c.list_parent_orders(alias, active_only=True))
+        self.assertEqual(len(self.messages), 1)
+
     def test_latest_switch_check_before_submit(self):
         alias = self.entity("paper")
         permit = self.permit("paper")
@@ -1098,6 +1500,12 @@ class AccountWorker(unittest.TestCase):
         self.assertEqual(self.run_once("paper", permit)["reason"], "source_unavailable")
         self.assertFalse(self.messages)
         add("ALT", "NASDAQ", [100, 100, 101])
+        self.now += SECOND
+        self.publish(instrument_id=777)
+        self.assertEqual(self.run_once("paper", permit)["reason"], "wrong_quote_source")
+        self.assertFalse(self.messages)
+        self.now += SECOND
+        self.publish()
         receipt = self.run_once("paper", permit)
         self.assertEqual((receipt["status"], receipt["held"]), ("filled", 2), receipt)
         self.assertEqual(Decimal(receipt["stop_price"]), Decimal("98.5"))

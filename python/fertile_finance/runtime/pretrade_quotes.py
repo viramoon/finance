@@ -74,6 +74,7 @@ def _checked(read, *, option=False):
                 ask,
                 bid_size,
                 ask_size,
+                quote.get("instrument_id"),
             ), fresh
         except ERRORS:
             raise Halt("invalid_quote") from None
@@ -92,6 +93,7 @@ def _checked(read, *, option=False):
         values[7],
         option,
         min(values[2], values[3]),
+        values[8],
     )
 
 

@@ -15,9 +15,9 @@ from ..domain.subaccount_ledger import LEDGER_CONTEXT
 from . import account_signals, execution, paper_gateway, pretrade_quotes
 from .account_authority import Authority, supervisor_alive
 from .account_gateway import AccountBroker, snapshot
-from .account_strategies import FAILURES, resolve
+from .account_strategies import FAILURES, _receipt as validated_receipt, resolve
 from .execution_checks import Halt, require
-from .lab_files import decode, locked, store
+from .lab_files import decode, locked, optional, store
 from .strategy_library import _private
 from .strategy_lab import Lab
 from .subaccount_coordinator import SubAccountCoordinator
@@ -92,11 +92,34 @@ class Worker:
         self.plans = {}
         self.selections = {}
         self.books = {}
+        self.blocked_quotes = {}
         self.uncertain = False
+        # Remember a consumed quote failure across supervisor restarts. A receipt
+        # can only explain an already rejected signal, never authorize a retry.
+        try:
+            for item in optional(lab / f"account-receipts/{channel}.json") or []:
+                row = validated_receipt(item, channel)
+                if row["status"] == "blocked" and row["reason"] in {
+                    "quote_changed",
+                    "quote_changed_before_send",
+                }:
+                    self.blocked_quotes[row["account_id"], row["sub_account_id"]] = (
+                        tuple(row[k] for k in REF),
+                        int(row["signal_ns"]),
+                        row["reason"],
+                    )
+        except ERRORS:
+            self.blocked_quotes.clear()
 
     def _resolve(self, ref):
         with locked(self.lab):
             return resolve(self.lab, *ref[:3], laboratory=Lab)
+
+    def _quote(self, feed, symbol):
+        if (feed, symbol) not in self.books:
+            book = feed.book(symbol)
+            self.books[feed, symbol] = book, snapshot(symbol, book)
+        return self.books[feed, symbol]
 
     def _review(self, parent):
         """Revalidate the selected version, exact inputs and decision at the write boundary."""
@@ -104,10 +127,17 @@ class Worker:
         for child in parent.children:
             ref, chosen, target, sub, quote = self.plans[child.sub_account_id]
             current = self._resolve(ref)
-            require(current.evidence == chosen.evidence, "binding_changed")
+            require(
+                current.evidence == chosen.evidence
+                and current.effective_ns == chosen.effective_ns
+                and (parent.side != "buy" or current.reserve == chosen.reserve),
+                "binding_changed",
+            )
             now = time.time_ns()
             require(
-                self.authority.issued <= target.stamp <= now < target.expires, "expired"
+                self.authority.issued <= target.stamp <= now < target.expires
+                and target.stamp > current.effective_ns,
+                "expired",
             )
             deadlines.append(target.expires)
             if target.frame is not None:
@@ -150,10 +180,7 @@ class Worker:
             if broker
             else pretrade_quotes.Equity.open(self.lab / "execution-grant.json")
         )
-        if (feed, symbol) not in self.books:
-            book = feed.book(symbol)
-            self.books[feed, symbol] = book, snapshot(symbol, book)
-        book, quote = self.books[feed, symbol]
+        book, quote = self._quote(feed, symbol)
         if broker:
             broker.books[symbol] = book, quote
         quotes[symbol] = quote
@@ -173,15 +200,24 @@ class Worker:
         if not target.stamp:
             return None
         if active and broker:
-            require(target.stamp >= self.authority.issued, "expired")
+            require(
+                target.stamp >= self.authority.issued
+                and target.stamp > chosen.effective_ns
+                and target.stamp > row["last_consumed_signal_ns"],
+                "expired",
+            )
         sid = sub.sub_account_id
         with self.coordinator.risk_engine._immediate_tx() as db:
             consumed = self.coordinator._last_signal(db, row, symbol)
         if target.stamp <= consumed:
-            if target.shares != held:
-                result.update(
-                    status="blocked", reason="pre_switch_or_replayed_signal_timestamp"
+            if target.shares != held and not (active and not broker):
+                prior = self.blocked_quotes.get((row["account_id"], sid))
+                reason = (
+                    prior[2]
+                    if prior and prior[:2] == (ref, target.stamp)
+                    else "pre_switch_or_replayed_signal_timestamp"
                 )
+                result.update(status="blocked", reason=reason)
             return None
         if row["last_signal_json"]:
             previous = decode(row["last_signal_json"])
@@ -210,6 +246,8 @@ class Worker:
         if broker and any(_enabled(row) for row in bindings):
             try:
                 broker.recover()
+                if "reconcile_required" in broker.failures.values():
+                    self.uncertain = True
             except ERRORS:
                 self.uncertain = True
             pending = self.uncertain
@@ -237,6 +275,19 @@ class Worker:
                 result.update(status="blocked", reason=code)
         if not quotes:
             return
+        if intents and broker and any(_enabled(row) for row in bindings):
+            # The entity risk check requires fresh marks for residual holdings,
+            # including a disabled sibling's and retained legacy positions. These
+            # are valuation inputs only and can never create a strategy intent.
+            for symbol in ledger.aggregated_positions():
+                if symbol not in quotes:
+                    try:
+                        AccountBroker.validate_instrument(symbol, self.authority)
+                        _, quotes[symbol] = self._quote(self.authority.feed, symbol)
+                    except ERRORS:
+                        # No alternate subscriptions or fabricated timestamps.
+                        # The existing risk check rejects missing or stale marks.
+                        continue
         report = self.coordinator.coordinate_cycle(
             alias,
             intents,
@@ -263,7 +314,15 @@ class Worker:
                         chosen, sub.positions.get(outcome.symbol)
                     )
                 )
-            if outcome.outcome == "submitted":
+            if (
+                broker
+                and broker.failures.get(outcome.parent_tracking_id)
+                == "reconcile_required"
+            ):
+                result.update(status="reconcile_required", reason="reconcile_required")
+                if outcome.outcome != "submitted":
+                    result.update(held=None, stop_price=None)
+            elif outcome.outcome == "submitted":
                 parent = self.coordinator.get_parent_order(outcome.parent_tracking_id)
                 if parent.status == "filled":
                     result.update(status="filled")
@@ -279,6 +338,9 @@ class Worker:
                 )
                 status = "reconcile_required" if "reconcile" in reason else "blocked"
                 result.update(status=status, reason=_code(reason))
+                if reason in {"quote_changed", "quote_changed_before_send"}:
+                    ref, _, target, *_ = self.plans[sid]
+                    self.blocked_quotes[alias, sid] = ref, target.stamp, _code(reason)
 
     def tick(self):
         self.selections.clear()

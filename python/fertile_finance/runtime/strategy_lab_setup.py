@@ -9,6 +9,7 @@ from secrets import token_hex
 from ..domain.strategy_lab import evaluate, validate_rows
 from ..domain.volume_anchor_panel import build_panel
 from .strategy_lab import (
+    Lab,
     MAX_PANEL,
     check,
     digest,
@@ -74,9 +75,8 @@ def register(root, panel, *, allow_signals=False, instrument=None):
         check(allowed)
         key = digest(panel)
         store(root, f"panels/{key}.json", panel)
-        store(
+        Lab.install(
             root,
-            "binding.json",
             {
                 "catalog": digest(book),
                 "panel": key,
@@ -85,7 +85,6 @@ def register(root, panel, *, allow_signals=False, instrument=None):
                 "generation": token_hex(16),
                 **({"instrument": instrument} if instrument else {}),
             },
-            replace=True,
         )
         return key
 

@@ -195,6 +195,7 @@ class QuoteSnapshot:
     ask_size: int
     observed_ns: int
     realtime: bool
+    instrument_id: int | None
 
     def __init__(
         self,
@@ -205,6 +206,7 @@ class QuoteSnapshot:
         ask_size: int,
         observed_ns: int,
         realtime: bool = True,
+        instrument_id: int | None = None,
     ) -> None:
         sym = validate_symbol(symbol)
         bid_px = exact_decimal(bid, field="bid", allow_negative=False, allow_zero=False)
@@ -226,6 +228,11 @@ class QuoteSnapshot:
         object.__setattr__(self, "ask_size", a_sz)
         object.__setattr__(self, "observed_ns", obs)
         object.__setattr__(self, "realtime", rt)
+        if instrument_id is not None:
+            exact_int(
+                instrument_id, field="instrument_id", min_value=1, max_value=2**32 - 1
+            )
+        object.__setattr__(self, "instrument_id", instrument_id)
 
     @property
     def mid_price(self) -> Decimal:
@@ -725,6 +732,7 @@ class FillSettlementReceipt:
     attribution_source: str
     duplicate_ignored: bool
     allocations: tuple[ChildFillAllocation, ...]
+    fee_over_reserve: bool = False
 
 
 @dataclass(frozen=True)
@@ -1803,6 +1811,23 @@ class SubAccountCoordinator:
                     if not bool(conn["read_only_market_gateway"]):
                         raise CoordinatorError("read_only_market_gateway_required", aid)
             self.risk_engine.set_entity_execution_enabled(aid, enable, now_ns=ts)
+            if enable:
+                self._advance_execution_cutoff(
+                    db, aid, None, ts if now_ns is not None else time.time_ns()
+                )
+
+    @staticmethod
+    def _advance_execution_cutoff(db, aid, sid, ts):
+        # An off/on transition can occur while a broker is preparing a contract.
+        # Keep this floor separate from ordinary signal and accounting updates.
+        db.execute(
+            """
+            UPDATE subaccount_strategy_bindings
+               SET last_consumed_signal_ns = MAX(last_consumed_signal_ns, ?)
+             WHERE account_id = ? AND (? IS NULL OR sub_account_id = ?)
+            """,
+            (ts, aid, sid, sid),
+        )
 
     def set_subaccount_execution_mode(
         self,
@@ -1867,6 +1892,10 @@ class SubAccountCoordinator:
                 """,
                 (mode, ts, aid, sid),
             )
+            if enable:
+                self._advance_execution_cutoff(
+                    db, aid, sid, ts if now_ns is not None else time.time_ns()
+                )
 
     def trigger_stop_new_orders(
         self,
@@ -2306,7 +2335,7 @@ class SubAccountCoordinator:
 
     @staticmethod
     def _last_signal(db, binding, symbol):
-        # last_consumed_signal_ns on the binding is the switch cutoff.
+        # The binding floor covers handoffs and both execution switches.
         # Preserve the conservative cutoff on upgrade from a shared watermark.
         row = db.execute(
             "SELECT consumed_ns FROM signal_watermarks WHERE account_id=? AND sub_account_id=? AND symbol=?",
@@ -3206,7 +3235,7 @@ class SubAccountCoordinator:
 
                 b_row = db.execute(
                     """
-                    SELECT binding_revision, switch_state, execution_mode
+                    SELECT binding_revision, switch_state, execution_mode, last_consumed_signal_ns
                       FROM subaccount_strategy_bindings
                      WHERE account_id = ? AND sub_account_id = ?
                     """,
@@ -3219,6 +3248,8 @@ class SubAccountCoordinator:
                         return "strategy_switch_started_before_send"
                     if str(b_row["execution_mode"]) != "execution_enabled":
                         return "execution_mode_disarmed_before_send"
+                    if res.signal_ns <= b_row["last_consumed_signal_ns"]:
+                        return "stale_signal_before_send"
 
             if (
                 initial_quote.observed_ns > now_ns
@@ -3278,6 +3309,7 @@ class SubAccountCoordinator:
         *,
         quarantine_scope: str = "symbol",
         now_ns: int | None = None,
+        check_fee_reserve: bool = False,
     ) -> FillSettlementReceipt:
         """Idempotently settle a broker fill, apportioning partial fills & cent fees or quarantining unknown manual trades."""
         aid = validate_account_alias(account_id)
@@ -3296,7 +3328,13 @@ class SubAccountCoordinator:
         with self.risk_engine._immediate_tx() as db, localcontext(LEDGER_CONTEXT):
             try:
                 with self.risk_engine._immediate_tx():
-                    return self._settle_fill(aid, fill, quarantine_scope, ts)
+                    return self._settle_fill(
+                        aid,
+                        fill,
+                        quarantine_scope,
+                        ts,
+                        check_fee_reserve=check_fee_reserve,
+                    )
             except (CoordinatorError, LedgerError, RiskError) as exc:
                 self._record_conflict(db, aid, ts, exc.code, [fill])
                 error = exc
@@ -3318,7 +3356,13 @@ class SubAccountCoordinator:
         )
 
     def _settle_fill(
-        self, aid: str, fill: BrokerFillFact, quarantine_scope: str, ts: int
+        self,
+        aid: str,
+        fill: BrokerFillFact,
+        quarantine_scope: str,
+        ts: int,
+        *,
+        check_fee_reserve: bool = False,
     ) -> FillSettlementReceipt:
         # 1. Check duplicate broker_fill_id idempotency.
         with self.risk_engine._immediate_tx() as db:
@@ -3727,6 +3771,27 @@ class SubAccountCoordinator:
                         (ts, aid, child.sub_account_id),
                     )
 
+            over_budget = False
+            if check_fee_reserve and fill.side == "buy":
+                # Preserve the realized quantity and fee. Compare total charges
+                # against each leg's original budget even after a partial fill or
+                # a supervisor restart, then fence the account in this same write.
+                for leg in updated_children:
+                    audit = db.execute(
+                        """SELECT inputs_json FROM risk_audit_log
+                           WHERE tracking_id = ? AND decision = 'allowed'
+                           ORDER BY audit_id DESC LIMIT 1""",
+                        (leg.child_tracking_id,),
+                    ).fetchone()
+                    if audit is None or leg.apportioned_fee > Decimal(
+                        json.loads(audit["inputs_json"])["estimated_fee"]
+                    ):
+                        self._record_conflict(
+                            db, aid, ts, "commission_over_reserve", [fill]
+                        )
+                        over_budget = True
+                        break
+
         return FillSettlementReceipt(
             broker_fill_id=fill.broker_fill_id,
             account_id=aid,
@@ -3740,6 +3805,7 @@ class SubAccountCoordinator:
             attribution_source=venue_bucket,
             duplicate_ignored=False,
             allocations=tuple(child_allocs),
+            fee_over_reserve=over_budget,
         )
 
     @staticmethod

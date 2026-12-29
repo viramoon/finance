@@ -236,10 +236,16 @@ def render(root, binding, *, extension=None):
 
 def extension(root, binding):
     check(optional(root / "next.json") is None, "conflict")
-    value = optional(root / "next-source.json")
+    value = optional(root / _extension_path(root, binding))
     if value is not None and value["binding"] == digest(binding):
         return value
     return None
+
+
+def _extension_path(root, binding):
+    if optional(root / "binding.json") == binding:
+        return "next-source.json"
+    return f"selections/extensions/{digest(binding)}.json"
 
 
 def extend(root, binding, q, *, preview=False):
@@ -257,5 +263,5 @@ def extend(root, binding, q, *, preview=False):
             "cannot revise or rewind a live prefix",
         )
     if not preview:
-        store(root, "next-source.json", value, replace=True)
+        store(root, _extension_path(root, binding), value, replace=True)
     return panel["rows"][-1]["date"]

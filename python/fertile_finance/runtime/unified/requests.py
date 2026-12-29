@@ -2,7 +2,7 @@
 
 from ..lab_files import digest, load, optional, store
 from ..strategy_lab import Lab
-from .bindings import extend
+from .bindings import extend, extension
 from .data import from_pin, local, require
 from .forms import SHA
 
@@ -21,13 +21,17 @@ def _preview(workspace, q, action, options):
         preview = {k: v for k, v in record.items() if k != "generation"}
     else:
         require(not options, "unexpected extension controls")
-        record = Lab(root).binding
+        record = Lab.for_instrument(root, q.request.instrument).binding
         require(
             "query" in record
             and record["catalog"] == digest(load(root / "catalog.json")),
             "no current domain binding",
         )
         preview = {"last_date": extend(root, record, q, preview=True)}
+        if record != optional(root / "binding.json"):
+            base = digest(
+                [record, extension(root, record), optional(root / "catalog.json")]
+            )
     return dict(
         schema="domain-request.v1",
         base=base,
@@ -57,6 +61,6 @@ def apply(workspace, action, code):
     replay, record = _preview(workspace, q, action, request["options"])
     require(digest(replay) == code, "stale binding request")
     if action == "bind":
-        store(root, "binding.json", record, replace=True)
+        Lab.install(root, record)
         return dict(panel=record["panel"], local_signals=record["local_signals"])
     return dict(last_date=extend(root, record, q))

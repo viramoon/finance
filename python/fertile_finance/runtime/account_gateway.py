@@ -40,6 +40,7 @@ class _Gateway(paper_gateway.Gateway):
         self.authority = authority
         self.reports = {}
         self.fees = {}
+        self.expected_positions = None
         self.attempted = False
         super().__init__(authority.account)
 
@@ -51,6 +52,10 @@ class _Gateway(paper_gateway.Gateway):
     def _before_send(self):
         super()._before_send()
         self.authority.guard()
+        require(
+            self.expected_positions == {i: n for i, n in self.held.items() if n},
+            "position_changed",
+        )
         self.attempted = True
 
     def _collect(self, records, key, value):
@@ -167,6 +172,7 @@ def snapshot(symbol, quote):
         int(quote.bid_size),
         int(quote.ask_size),
         quote.observed_ns,
+        instrument_id=quote.instrument_id,
     )
 
 
@@ -232,6 +238,7 @@ class AccountBroker:
         require(
             actual == {routes[s]: n for s, n in expected.items()}, "position_mismatch"
         )
+        gateway.expected_positions = actual
         return actual
 
     def _settle(self, gateway, parent, status, filled, *, recovery=False):
@@ -262,12 +269,15 @@ class AccountBroker:
                 parent.created_ns // 10**9 <= stamp // 1000 <= time.time_ns() // 10**9,
                 "invalid_execution_time",
             )
-            self.coordinator.handle_broker_fill(
+            receipt = self.coordinator.handle_broker_fill(
                 self.account_id,
                 BrokerFillFact(
                     key, parent.symbol, parent.side, qty, price, stamp, fee, ref, oid
                 ),
+                check_fee_reserve=True,
             )
+            if receipt.fee_over_reserve:
+                self.failures[ref] = "reconcile_required"
         if status != "Filled":
             self.coordinator.handle_order_cancelled(
                 self.account_id, ref, broker_cumulative_filled=int(filled)

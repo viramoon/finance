@@ -13,6 +13,7 @@ from ..domain.minute_strategy import MinutePlan
 from ..domain.subaccount_ledger import validate_account_alias, validate_strategy_ref
 from . import pretrade_quotes, strategy_library
 from .execution_checks import Halt, require
+from .execution_layer import money
 from .lab_files import Refused, decode, digest, encode, load, locked, optional, store
 from .unified.forms import SHA as HASH
 from .unified import bindings
@@ -112,6 +113,8 @@ class Selection:
     sparse: bool = False
     adjustments: list[Adjustment] | None = None
     plan: MinutePlan | None = None
+    effective_ns: int = 0
+    reserve: tuple[Decimal, Decimal] | None = (Decimal("1.00"), Decimal("0.01"))
 
     def signal(self, cash):
         if self.rows is None or self.config is None:
@@ -408,7 +411,10 @@ def resolve(root, ident, version, key, *, laboratory):
         else:
             _, selected = _declaration(root, key, approval)
     else:
-        lab = laboratory(root)
+        try:
+            lab = laboratory.for_run(root, key)
+        except Refused:
+            raise Halt("approval_required") from None
         rule = next(
             (
                 s
@@ -425,6 +431,22 @@ def resolve(root, ident, version, key, *, laboratory):
         == (ident, version, key),
         "binding_changed",
     )
+    stamp = optional(root / f"selections/activated/{key}.json")
+    if stamp is not None:
+        require(type(stamp) is int and stamp > 0, "approval_required")
+        selected.effective_ns = stamp
+    try:
+        reserve = load(root / "account-fee-reserve.json")
+        require(set(reserve) == {"minimum_usd", "per_share_usd"}, "invalid_fee_reserve")
+        selected.reserve = (
+            money(reserve["minimum_usd"]),
+            money(reserve["per_share_usd"]),
+        )
+    except FileNotFoundError:
+        pass
+    except FAILURES:
+        # A malformed entry budget cannot disable a protective exit.
+        selected.reserve = None
     return selected
 
 
@@ -501,17 +523,20 @@ def catalog(root, *, laboratory):
     """Owner projection only. Never expose a broker identifier, a raw pin, or a path."""
     choices = []
     if (root / "catalog.json").is_file():
-        try:
-            lab = laboratory(root)
-            for rule in lab.book["strategies"]:
-                for key in lab.selected_runs(rule)[1]:
-                    try:
-                        if not (root / "account-approvals" / f"{key}.json").exists():
-                            choices.append(_lab(lab, rule, key).metadata)
-                    except FAILURES:
-                        continue
-        except FAILURES:
-            pass
+        for source in laboratory.sources(root):
+            try:
+                lab = laboratory(root, binding=source)
+                for rule in lab.book["strategies"]:
+                    for key in lab.selected_runs(rule)[1]:
+                        try:
+                            if not (
+                                root / "account-approvals" / f"{key}.json"
+                            ).exists():
+                                choices.append(_lab(lab, rule, key).metadata)
+                        except FAILURES:
+                            continue
+            except FAILURES:
+                continue
     for path in sorted((root / "account-approvals").glob("*.json")):
         try:
             if not HASH.fullmatch(path.stem):

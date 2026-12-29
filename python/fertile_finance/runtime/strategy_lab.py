@@ -91,11 +91,107 @@ def projection(root):
     return book
 
 
+def _registration_key(binding):
+    """Compare aliases for supersession only. Pins and route keys remain exact."""
+    from .pretrade_quotes import Equity
+
+    name = binding.get("instrument")
+    if not name:
+        return None
+    symbol = Equity.instrument(name)
+    if not Equity.supports(symbol):
+        return name
+    ticker, venue = symbol.split(".")
+    return ticker, {"NYSE": "XNYS", "NASDAQ": "XNAS", "ARCA": "ARCX"}.get(venue, venue)
+
+
 class Lab:
-    def __init__(self, root):
+    @staticmethod
+    def install(root, binding):
+        """Change the preview. Retain explicit selections on other instruments."""
+        old = optional(root / "binding.json") or {}
+        instrument = _registration_key(binding)
+        # Registration is an operator action. A new generation on the same
+        # instrument retires every earlier approval for it, including archives.
+        for path in (root / "selections/sources").glob("*.json"):
+            saved = load(path)
+            if saved and (
+                _registration_key(saved) == instrument
+                or saved["catalog"] != binding["catalog"]
+            ):
+                store(root, f"selections/sources/{path.name}", None, replace=True)
+        if (
+            old.get("instrument")
+            and _registration_key(old) != instrument
+            and old.get("local_signals") is True
+            and old["catalog"] == binding["catalog"]
+        ):
+            scope = digest([ENGINE, old])
+            if any(
+                optional(
+                    root / f"selections/{digest([scope, ident, version])}-active.json"
+                )
+                for ident, version in old["allowed"]
+            ):
+                if "query" in old:
+                    ext = bindings.extension(root, old)
+                    if ext is not None:
+                        store(
+                            root,
+                            f"selections/extensions/{digest(old)}.json",
+                            ext,
+                            replace=True,
+                        )
+                store(root, f"selections/sources/{scope}.json", old, replace=True)
+        store(root, "binding.json", binding, replace=True)
+
+    @classmethod
+    def for_run(cls, root, key):
+        check(isinstance(key, str) and HASH.fullmatch(key))
+        run = optional(root / "strategies/backtests" / f"{key}.json")
+        if run is None:
+            raise Refused("not_found")
+        scope = run["scope"]
+        check(digest(run) == key and HASH.fullmatch(scope), "conflict")
+        current = optional(root / "binding.json") or {}
+        if digest([ENGINE, current]) == scope:
+            return cls(root, binding=current)
+        saved = optional(root / f"selections/sources/{scope}.json")
+        check(
+            saved
+            and digest([ENGINE, saved]) == scope
+            and _registration_key(saved) != _registration_key(current),
+            "conflict",
+        )
+        return cls(root, binding=saved)
+
+    @classmethod
+    def sources(cls, root):
+        current = optional(root / "binding.json") or {}
+        if current:
+            yield current
+        for path in sorted((root / "selections/sources").glob("*.json")):
+            saved = optional(path)
+            if (
+                saved
+                and _registration_key(saved) != _registration_key(current)
+                and digest([ENGINE, saved]) == path.stem
+            ):
+                yield saved
+
+    @classmethod
+    def for_instrument(cls, root, instrument):
+        for record in cls.sources(root):
+            if record.get("instrument") == instrument:
+                return cls(root, binding=record)
+        raise ValueError("no current domain binding")
+
+    def __init__(self, root, *, binding=None):
         self.root = root
         self.book = projection(root)
-        self.binding = optional(root / "binding.json") or {}
+        self.binding = (
+            binding if binding is not None else optional(root / "binding.json") or {}
+        )
         self.panel = {}
         self.enabled = False
         self.scope = None
@@ -285,6 +381,12 @@ class Lab:
             active = run_id
             if run_id not in runs:
                 check(len(runs) < 512, "conflict")
+                store(
+                    self.root,
+                    f"selections/activated/{run_id}.json",
+                    time.time_ns(),
+                    replace=True,
+                )
                 runs.append(run_id)
         else:
             check(active is None or run_id in runs, "conflict")
@@ -670,6 +772,8 @@ def dispatch(root, action, request) -> dict:
                 ):
                     pass
             return read_studies(root, scope, models, cursor=request.get("cursor"))
+        if action == "deactivate" and isinstance(request, dict) and "run_id" in request:
+            return Lab.for_run(root, request["run_id"]).handle(action, request)
         return Lab(root).handle(action, request)
 
 
