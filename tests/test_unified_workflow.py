@@ -521,3 +521,110 @@ class DeclarativeReplay(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "custom functions"):
             self.ws.propose("local", 1, replay=True, **dict(CHOICE, label=label))
         self.assertFalse((self.root / "compiled").exists())
+
+
+class ExtendedWorkspace(unittest.TestCase):
+    def test_real_lab_commands_project_each_reading_without_execution_or_external_data(
+        self,
+    ):
+        import os
+
+        from fertile_finance.runtime.unified.ledger import LIMIT
+
+        lab = Path(self.enterContext(TemporaryDirectory())).resolve() / "lab"
+        subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(Path(__file__).with_name("unified_fixture.py")),
+                "--extended",
+                str(lab),
+            ],
+            stdout=subprocess.PIPE,
+            check=True,
+        )
+
+        def read(action, request):
+            data = subprocess.check_output(
+                [
+                    sys.executable,
+                    "-B",
+                    "-m",
+                    "fertile_finance.runtime.strategy_lab",
+                    action,
+                ],
+                env={**os.environ, "FERTILE_LAB_ROOT": str(lab)},
+                input=encode(request),
+            )
+            self.assertLessEqual(len(data), LIMIT)
+            return json.loads(data)
+
+        self.assertFalse(load(lab / "binding.json")["local_signals"])
+        self.assertFalse((lab / "execution.json").exists())
+        self.assertFalse(any(p.is_file() for p in (lab / "isolated").rglob("*")))
+        rows = {}
+        page = read("studies", {})
+        while True:
+            for s in page["studies"]:
+                self.assertEqual(s["object_ref"]["kind"], "study_run")
+                self.assertEqual(len(s["rounds"]), 1)
+                rows[s["id"]] = s["rounds"][0]
+            if not page["next_cursor"]:
+                break
+            page = read("studies", dict(cursor=page["next_cursor"]))
+        self.assertEqual(
+            set(rows),
+            {
+                "dense-research",
+                "network-explanation",
+                "late-observation",
+                "minute-research",
+            },
+        )
+        dense = rows["dense-research"]
+        self.assertEqual(len(dense["trials"]), 9)
+        self.assertEqual(len(dense["exhibits"][0]["rows"]), 21)
+        self.assertEqual(len(dense["exhibits"][1]["rows"]), 120)
+        sdk = Workspace(lab)
+        result = sdk.study("dense-research").result()
+        self.assertEqual(len(result.appendix(1)["rows"]), 121)
+        self.assertEqual(result.metrics["factor_search"]["state"], "selected")
+        self.assertEqual(result.metrics["search"]["attempts"], 8)
+        for j, t in enumerate(dense["trials"]):
+            self.assertGreater(len(t["curve"]), 120)
+            detail = read(
+                "study-curve",
+                dict(study="dense-research", number=1, digest=dense["digest"], trial=j),
+            )
+            self.assertEqual(len(detail["curve"]), 1500)
+            self.assertEqual(t["curve_digest"], digest(detail["curve"]))
+        minute = rows["minute-research"]
+        self.assertGreater(minute["trials"][0]["missing_labels"], 0)
+        self.assertIn("validation_start_at", minute["data"])
+        self.assertEqual(rows["late-observation"]["trials"], [])
+        self.assertTrue(rows["late-observation"]["data"]["observations_only"])
+        nn = rows["network-explanation"]
+        self.assertEqual(nn["venue"], "simulated_colab")
+        self.assertEqual(len(nn["plan_digests"]), 1)
+        model = nn["models"][0]
+        self.assertEqual(len(model["loss_curve"]), 8)
+        self.assertEqual(len(model["feature_importance"]), 5)
+        self.assertEqual(
+            {b["output"] for b in model["calibration_bins"]},
+            {"forecast_return", "volatility", "drawdown"},
+        )
+        transfer = read("feedback", {})["transfers"][0]
+        self.assertEqual(dense["transfer_requests"], [transfer["request"]])
+        self.assertEqual(transfer["source_coverage"][0]["state"], "partial")
+        book = read("catalog", {})
+        response = read(
+            "backtest",
+            dict(
+                scope=book["scope"],
+                strategy_id="anchor",
+                version="1",
+                config=book["strategies"][0]["config"],
+            ),
+        )
+        self.assertEqual(len(response["equity_curve"]), 1500)
+        self.assertFalse((lab / "execution.json").exists())

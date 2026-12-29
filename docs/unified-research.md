@@ -9,6 +9,16 @@ PYTHONPATH=python:tests python -B -m unittest -v \
   test_unified_data test_unified_ideas test_unified_forecasts test_unified_workflow
 ```
 
+在隔离目录验证 Web 读取时，可生成含四个课题的合成工作区。以下命令只写新建的临时目录，使用本机控制器完成隔离的神经训练模拟，不投递真实补采、不启用信号。保持目录私有。
+
+```sh
+export FERTILE_LAB_ROOT="$(mktemp -d)/lab"
+PYTHONPATH=python:tests python -B tests/unified_fixture.py --extended "$FERTILE_LAB_ROOT"
+printf '{}\n' | PYTHONPATH=python python -B -m fertile_finance.runtime.strategy_lab studies
+```
+
+`dense-research` 覆盖两个源、9 个试验、两类搜索、21 和 121 行附表及可按试验读取的 1500 点净值曲线。`minute-research` 演示稀疏分钟，`late-observation` 演示仅事后观察，`network-explanation` 演示三类预测输出。读取时使用服务端返回的实际轮次摘要和序号。`test_unified_workflow.ExtendedWorkspace` 会经独立 Python 进程逐项校验，包含 9 条单独曲线及直接回测。所有数据与进度均为合成测试，授权状态与实际账户无关。
+
 ## 用一个数据域做一次试验
 
 使用工作树外的绝对私有目录，权限 0700，文件 0600。示例域和标的是占位符，按实际审核清单替换。默认时钟为实际收录，日期按 UTC。多版本时要明确原生版本类型或完整对象摘要。
