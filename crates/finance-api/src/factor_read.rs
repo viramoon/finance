@@ -134,6 +134,10 @@ struct HistoricalDecision {
     comparisons: BTreeMap<String, SharpeComparison>,
 }
 
+fn approval_horizon<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<u32>, D::Error> {
+    std::num::NonZeroU32::deserialize(de).map(|value| Some(value.get()))
+}
+
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum FactorDetails {
@@ -147,6 +151,14 @@ enum FactorDetails {
         missing_policy: String,
         #[schema(pattern = r"^(?:0|[1-9][0-9]*)$")]
         warmup_sessions: String,
+        /// IC horizon fixed at registration, in input sessions. Omitted means one.
+        #[serde(
+            default,
+            deserialize_with = "approval_horizon",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schema(nullable = false, minimum = 1, maximum = 4294967295u32)]
+        approval_horizon: Option<u32>,
         history: Vec<Transition>,
     },
     HistoricalResearch {

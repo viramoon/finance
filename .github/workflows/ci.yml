@@ -61,6 +61,9 @@ jobs:
             test_nautilus_governance
           (umask 022 && PYTHONPATH=python:tests python -B -S -m unittest -v \
             test_distributed_evidence.EvidenceTest.test_cross_language_wire_and_daily_byte_identity \
+            test_factor_approval_horizon.PinnedApprovalTests.test_registration_pins_one_horizon_even_after_reversal \
+            test_factor_approval_horizon.PinnedApprovalTests.test_only_pairs_for_defined_ic_at_the_pinned_horizon_count \
+            test_factor_approval_horizon.DurableHorizonTests.test_legacy_bytes_and_one_session_gate_are_unchanged \
             test_factor_horizons.HorizonTests.test_public_api_preserves_daily_evidence_and_isolates_custom_horizons \
             test_research_study_reviews.DisplayReviews.test_training_readback_and_absent_display_permission)
           PYTHONPATH=python:tests python -B -m unittest -v test_target_execution test_live_execution
