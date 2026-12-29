@@ -242,7 +242,7 @@
       "source": "基于现有离线 SDK 替身、虚构账户及合成报价，使用匿名管道验证独立 Live 通道的临时授权、拒绝和撤销，不接入券商。用 sh scripts/export-execution-review-source.sh 导出测试源码。"
     },
     "tests/test_target_execution.py": {
-      "sha256": "5c15279eb3d7f6449dad82e18a4ce683701190990710dceab7def8c54859bc4b",
+      "sha256": "f19d23d6b6ac2f2e9615c157b104e41673cdf385f82bd3dcac5e9618351528c5",
       "generator": "scripts/export-execution-review-source.sh",
       "seed": "fixed",
       "source": "手写合成的闭合行情、股数、报价及临界值，在临时 SQLite 中验证目标执行和 SDK 回报。用 sh scripts/export-execution-review-source.sh 导出提交的测试源码。 预约完成后的边界测试以固定纳秒、断点、临时报价文件及本地 SDK 回调构造，不连接网关。 多标的恢复测试以固定合成目标和离线回报验证减仓取消、部分成交及重启，未接入外部账户。"
@@ -266,7 +266,7 @@
       "source": "代码与只读采集测试在进程内构造空分钟页、虚构标的和固定递进时钟，验证回补重试、额度和开盘缓冲。运行 cargo test --workspace --locked radar，无真实账户或行情样本。"
     },
     "python/fertile_finance/runtime/accounts/ibkr.py": {
-      "sha256": "9813ed051835d5ecc5f3933d9173960089c12f6e5012fab399da3dbd6c496244",
+      "sha256": "55d9a095cd8061767da8df3dc2f4e20594585691537fcfd014c30b30892cb8e3",
       "generator": "scripts/export-account-review-sources.sh",
       "seed": "fixed",
       "source": "IB API 未提供金额时使用的正负 double 上界哨兵触发数值表检查。此处只有接口实现与常量，不含行情或账户记录。用 sh scripts/export-account-review-sources.sh 导出当前提交的源码。"
@@ -548,7 +548,7 @@
       "source": "用固定的合成计划、日期、供应商回执和临时 SQLite 账本，验证来源核对、分页、排除和无授权时的缺省。使用 sh scripts/export-view-review-sources.sh 导出本提交源码并核对 SHA-256。"
     },
     "tests/test_accounts_execution.py": {
-      "sha256": "508e3c525a6b0c1d4f109ebdbaec5acfd2deea654ff2819088e0a40848d69a0b",
+      "sha256": "512bb43f41b5e1d9c927dda706858866d04c7dc61ba1900869f6acf491a78bac",
       "generator": "scripts/export-account-review-sources.sh",
       "seed": "fixed",
       "source": "用固定 XNYS 日历、合成 OHLC、双源表达式、神经参数、临时 SQLite 和本机行情套接字生成完全虚构的账户、策略及行情，使用受控 SDK 替身验证独立通道、止损与成交恢复。运行 PYTHONPATH=python:tests python -B -m unittest test_accounts_execution 可重现。执行 sh scripts/export-account-review-sources.sh 可导出测试源码和合成输入生成器。没有真实行情、账户或凭据。"
@@ -576,6 +576,12 @@
       "generator": "scripts/export-account-review-sources.sh",
       "seed": "fixed",
       "source": "临时 SQLite、固定合成报价和离线券商替身，显式对齐开关、信号和报价的合成时钟。以 PYTHONPATH=python:tests python -B -m unittest test_subaccount_regressions 重现，不含真实订单、账户或市场数据。"
+    },
+    "tests/test_accounts_ibkr_reports.py": {
+      "sha256": "fdb55763c88a526936b66663f0a0f8242e1b0905569524ecfa007ebc4af4543a",
+      "generator": "scripts/export-account-review-sources.sh",
+      "seed": "fixed",
+      "source": "固定合成日期、数量、价格、费用和订单引用，由离线 SDK 替身及固定版本的 protobuf 解码器构造更正、重复回调、缺失终态、时区和断线恢复场景。运行 PYTHONPATH=python:tests python -B -m unittest test_accounts_ibkr_reports 重现。用 sh scripts/export-account-review-sources.sh 导出源码和输入。没有真实账户、行情或凭据。"
     }
   }
 }

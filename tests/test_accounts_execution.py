@@ -535,9 +535,20 @@ class AccountWorker(unittest.TestCase):
         first = self.run_once("paper", permit)
         self.assertEqual(
             (first["held"], first["target"], first["status"]),
-            (7, 20, "submitted"),
+            (7, 20, "partially_filled_cancelled"),
             first,
         )
+        self.assertEqual(
+            first["last_order"],
+            dict(
+                status="partially_filled_cancelled",
+                side="buy",
+                requested=20,
+                filled=7,
+                at_ns=str(self.now),
+            ),
+        )
+        self.assertFalse(self.coordinator.list_parent_orders(alias, active_only=True))
         sub = self.coordinator.risk_engine.load_entity_ledger(alias).sub_accounts[
             "alpha"
         ]
@@ -1398,6 +1409,13 @@ class AccountWorker(unittest.TestCase):
             [("alpha", 20, Decimal(90)), ("beta", 10, Decimal(80))],
         )
         self.assertEqual([msg.totalQuantity for msg in self.messages], ["30"])
+        self.assertEqual(
+            [
+                (r["last_order"]["requested"], r["last_order"]["filled"])
+                for r in receipts
+            ],
+            [(20, 20), (10, 10)],
+        )
         self.dispatch("deactivate", confirmation)
         receipt = self.run_once("paper", permit)
         self.assertEqual(receipt["status"], "holding", receipt)
