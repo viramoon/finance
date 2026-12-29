@@ -493,6 +493,22 @@ class _Session:
             self.done.add(key)
             self._notify()
 
+    def execution_report(self, contract, report, unset=None):
+        # Compact callbacks may carry only the bound conId. Reject any
+        # additional evidence conflicting with the approved USD STK route,
+        # including on reconnect and on corrected execution revisions.
+        if (
+            getattr(contract, "secType", "") not in ("", "STK")
+            or getattr(contract, "currency", "") not in ("", "USD")
+            or getattr(contract, "multiplier", "") not in ("", "1")
+        ):
+            self._fail("order_mismatch")
+            return
+        self._collect(contract, report, unset)
+
+    def _collect(self, contract, report, unset):
+        self.reports.add(Execution.read(contract, report, unset))
+
     def _fail(self, code):
         with self.cv:
             if self.failure is None:
@@ -621,22 +637,6 @@ class Gateway(_Session):
         self._wait(lambda: "positions" in self.done)
         with self.cv:
             return self.held.copy()
-
-    def execution_report(self, contract, report, unset=None):
-        # Compact callbacks may carry only the bound conId. Reject any
-        # additional evidence conflicting with the approved USD STK route,
-        # including on reconnect and on corrected execution revisions.
-        if (
-            getattr(contract, "secType", "") not in ("", "STK")
-            or getattr(contract, "currency", "") not in ("", "USD")
-            or getattr(contract, "multiplier", "") not in ("", "1")
-        ):
-            self._fail("order_mismatch")
-            return
-        self._collect(contract, report, unset)
-
-    def _collect(self, contract, report, unset):
-        self.reports.add(Execution.read(contract, report, unset))
 
     def load_executions(self):
         if self.queried_executions:
