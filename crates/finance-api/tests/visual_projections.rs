@@ -404,3 +404,183 @@ async fn python_drive_summary_and_labels_are_private_consistent_and_pageable() {
         1
     );
 }
+
+const PLANS: &str = "/api/v1/research/plans?schema=research.v4";
+const CAPACITY: &str = "/api/v1/research/capacity";
+
+#[tokio::test]
+#[ignore = "requires Python 3.12 via FINANCE_F8_TEST_PYTHON"]
+async fn executing_workers_require_matching_fresh_and_current_leases() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let app = publish(
+        root,
+        "from test_research_dispatch_views import dispatch_example\ndispatch_example(root)",
+    );
+    let (status, plans) = get(&app, PLANS).await;
+    assert_eq!(status, StatusCode::OK);
+    let row = &plans["items"][0];
+    let p = &row["progress"];
+    assert_eq!(row["title"], "合成分片");
+    assert_eq!(row["lifecycle_stage"], "claimed");
+    assert_eq!(row["stage_timestamps"][0]["stage"], "published");
+    assert_eq!(row["stage_timestamps"][1]["stage"], "claimed");
+    assert_eq!(p["status"], "running");
+    assert_eq!(p["total_shards"], 1);
+    assert_eq!(p["completed_shards"], 0);
+    assert_eq!(p["failed_shards"], 0);
+    assert_eq!(p["active_venue_tier"], "T4");
+    assert!(p.get("matrix_finding").is_none());
+    let digest = row["plan"]["digest"].as_str().unwrap();
+    let (status, cap) = get(&app, CAPACITY).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cap["state"], "current");
+    assert_eq!(
+        cap["dispatcher"]["active_plans"],
+        json!([{"plan_digest":digest,"active_venue_tier":"T4","lease_expires_at":p["lease_expires_at"],"shard_count":1}])
+    );
+    let plan = root.join(format!("plan-views/{digest}.json"));
+    let capacity = root.join("capacity/dispatcher.v1.json");
+    let original: Value = serde_json::from_slice(&fs::read(&plan).unwrap()).unwrap();
+    let snapshot: Value = serde_json::from_slice(&fs::read(&capacity).unwrap()).unwrap();
+    let q = tempfile::tempdir().unwrap();
+    let cli = Command::new(env!("CARGO_BIN_EXE_finance-api"))
+        .args(["research", "list"])
+        .arg(q.path())
+        .env("FINANCE_RESEARCH_VIEWS_ROOT", root)
+        .output()
+        .unwrap();
+    assert!(cli.status.success());
+    let isolated: Value = serde_json::from_slice(&cli.stdout).unwrap();
+    assert_eq!(isolated["items"][0]["progress"], *p);
+    assert!(isolated["items"][0].get("title").is_none());
+    let old = chrono::Utc::now().timestamp() - 600;
+    for case in [
+        "stale",
+        "expired",
+        "owner",
+        "disabled",
+        "interrupted",
+        "missing",
+    ] {
+        let mut obs = original.clone();
+        let mut machine = snapshot.clone();
+        match case {
+            "stale" | "expired" => {
+                let observed = if case == "stale" { old } else { old + 560 };
+                let lease = if case == "stale" {
+                    old + 800
+                } else {
+                    old + 580
+                };
+                obs["observed_at"] = json!(observed);
+                obs["claimed_at"] = json!(observed);
+                obs["published_at"] = json!(observed);
+                obs["bindings"][0]["binding"]["lease_expires_at"] = json!(lease);
+                machine["observed_at"] =
+                    json!(chrono::DateTime::from_timestamp(observed, 0).unwrap());
+                machine["dispatcher"]["active_plans"][0]["lease_expires_at"] = json!(lease);
+            }
+            "owner" => obs["bindings"][0]["owner"] = json!("node-alternate"),
+            "disabled" => machine["dispatcher"]["status"] = json!("disabled"),
+            "interrupted" => machine["dispatcher"]["active_colab_sessions"] = json!(0),
+            _ => {}
+        }
+        fs::write(&plan, obs.to_string()).unwrap();
+        if case == "missing" {
+            fs::remove_file(&capacity).unwrap();
+        } else {
+            fs::write(&capacity, machine.to_string()).unwrap();
+        }
+        let (status, view) = get(&app, PLANS).await;
+        assert_eq!(status, StatusCode::OK, "{case}");
+        let progress = &view["items"][0]["progress"];
+        assert_eq!(progress["status"], "review", "{case}");
+        assert_eq!(progress["reason"], "unverified");
+        assert!(progress.get("active_venue_tier").is_none());
+        assert!(progress.get("lease_expires_at").is_none());
+        let (status, now) = get(&app, CAPACITY).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(now["dispatcher"].get("active_plans").is_none());
+        if case == "stale" {
+            assert_eq!(now["state"], "stale");
+        }
+    }
+    fs::write(&capacity, snapshot.to_string()).unwrap();
+    for (field, value) in [
+        ("canonical", json!("{}")),
+        ("total_shards", json!(0)),
+        ("failed_shards", json!(2)),
+        ("status", json!("/tmp/session")),
+        ("attempts", json!("1")),
+    ] {
+        let mut tampered = original.clone();
+        tampered[field] = value;
+        fs::write(&plan, tampered.to_string()).unwrap();
+        assert_eq!(get(&app, PLANS).await.1, json!({"items":[]}));
+        assert!(
+            get(&app, CAPACITY).await.1["dispatcher"]
+                .get("active_plans")
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Python 3.12 via FINANCE_F8_TEST_PYTHON"]
+async fn node_lease_holds_interruptions_and_terminal_machine_checks_are_distinct() {
+    let dir = tempfile::tempdir().unwrap();
+    let _ = publish(
+        dir.path(),
+        r#"
+from test_research_dispatch_views import dispatch_example
+for status in ("node","paused","failure","finished"):
+    dispatch_example(root/status,kind=status)
+"#,
+    );
+    for (kind, status, reason) in [
+        ("node", "running", "none"),
+        ("paused", "blocked", "permission"),
+        ("failure", "review", "failed"),
+        ("finished", "review", "no_score"),
+    ] {
+        let root = dir.path().join(kind);
+        let app = router(AppState {
+            data_root: root.clone(),
+            research_root: root,
+        });
+        let (code, plans) = get(&app, PLANS).await;
+        assert_eq!(code, StatusCode::OK);
+        let entry = &plans["items"][0];
+        let p = &entry["progress"];
+        assert_eq!(p["status"], status, "{kind}");
+        assert_eq!(p["reason"], reason, "{kind}");
+        assert!(p.get("matrix_finding").is_none());
+        assert!(entry.get("dispositions").is_none());
+        let (code, capacity) = get(&app, CAPACITY).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(capacity["dispatcher"].get("active_plans").is_none());
+        match kind {
+            "node" => {
+                let node = &capacity["nodes"][0];
+                assert_eq!(
+                    node["active_plans"][0]["plan_digest"],
+                    entry["plan"]["digest"]
+                );
+                assert_eq!(node["active_plans"][0]["shard_count"], 1);
+                assert_eq!(
+                    node["active_plans"][0]["lease_expires_at"],
+                    p["lease_expires_at"]
+                );
+            }
+            "paused" => {
+                assert_eq!(entry["held_reasons"], json!(["approval_required"]));
+                assert_eq!(capacity["dispatcher"]["status"], "disabled");
+                assert!(p.get("total_shards").is_none());
+            }
+            "failure" => assert_eq!(p["failed_shards"], 1),
+            "finished" => assert_eq!(p["completed_shards"], 1),
+            _ => unreachable!(),
+        }
+    }
+}

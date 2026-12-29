@@ -14,6 +14,7 @@ pub mod correlations;
 mod metrics;
 mod sections;
 use crate::read_values::display_text;
+use crate::research_plans::runtime::{self, ActivePlanBinding};
 use rust_decimal::Decimal;
 pub use sections::HistogramBin;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -2110,6 +2111,8 @@ pub enum NodeVerificationMode {
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ColabDispatcherCapacityView {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_plans: Vec<ActivePlanBinding>,
     pub status: DispatcherStatus,
     pub active_colab_sessions: u32,
     pub max_colab_sessions: u32,
@@ -2126,6 +2129,7 @@ impl ColabDispatcherCapacityView {
     fn unconfigured() -> Self {
         Self {
             status: DispatcherStatus::Unconfigured,
+            active_plans: Vec::new(),
             active_colab_sessions: 0,
             max_colab_sessions: 0,
             available_tiers: Vec::new(),
@@ -2141,6 +2145,8 @@ impl ColabDispatcherCapacityView {
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ResearchNodeCapacityView {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_plans: Vec<ActivePlanBinding>,
     pub node_id: String,
     pub state: ResearchNodeState,
     pub gpu_model: Option<String>,
@@ -2165,6 +2171,8 @@ pub struct ResearchCapacityResponse {
 
 #[derive(Deserialize)]
 struct RawCapacityFile {
+    #[serde(default)]
+    active_plans: Vec<ActivePlanBinding>,
     #[serde(default)]
     observed_at: Option<DateTime<Utc>>,
     #[serde(default)]
@@ -2194,6 +2202,8 @@ struct RawCapacityFile {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawDispatcherBlock {
+    #[serde(default)]
+    active_plans: Vec<ActivePlanBinding>,
     status: DispatcherStatus,
     active_colab_sessions: u32,
     max_colab_sessions: u32,
@@ -2312,6 +2322,7 @@ fn parse_node_entry(
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
         return Ok(ResearchNodeCapacityView {
+            active_plans: Vec::new(),
             node_id: node_id.to_owned(),
             state,
             gpu_model,
@@ -2378,7 +2389,7 @@ fn parse_node_entry(
     Ok(view)
 }
 
-fn load_capacity_snapshot(
+pub(crate) fn load_capacity_snapshot(
     data_root: &Path,
     research_root: &Path,
     now: DateTime<Utc>,
@@ -2400,15 +2411,54 @@ fn load_capacity_snapshot(
 
     let mut found_bytes: Option<Vec<u8>> = None;
     let mut found_root: Option<&Path> = None;
-    for (root, rel) in [
-        (research_root, Path::new("capacity/dispatcher.v1.json")),
+    let explicit = std::env::var_os(runtime::ROOT_ENV).is_some();
+    let projection = runtime::location(research_root).ok_or_else(invalid_err)?;
+    // With an explicitly isolated controller, never silently fall back to
+    // the last observation of a different installation.
+    let sources = [
+        (
+            projection.as_path(),
+            Path::new("capacity/dispatcher.v1.json"),
+        ),
         (research_root, Path::new("colab_dispatcher_status.json")),
         (research_root, Path::new("research_dispatcher.json")),
         (
             data_root,
             Path::new("finance-state/research-capacity/dispatcher.v1.json"),
         ),
-    ] {
+    ];
+    for (root, rel) in sources
+        .into_iter()
+        .take(if explicit { 1 } else { sources.len() })
+    {
+        if explicit {
+            use std::os::unix::fs::MetadataExt;
+            let Some(_dir) = read_store::private_directory(root, Path::new("capacity"), false)
+                .map_err(|_| unreadable_err())?
+            else {
+                break;
+            };
+            let Some(file) = read_store::open_file(root, rel).map_err(|_| unreadable_err())? else {
+                break;
+            };
+            let meta = file.metadata().map_err(|_| unreadable_err())?;
+            if meta.uid() != rustix::process::geteuid().as_raw()
+                || meta.mode() & 0o077 != 0
+                || meta.nlink() != 1
+                || meta.len() > MAX_CAPACITY_BYTES
+            {
+                return Err(invalid_err());
+            }
+            let mut bytes = Vec::new();
+            file.take(MAX_CAPACITY_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| unreadable_err())?;
+            if bytes.len() as u64 > MAX_CAPACITY_BYTES {
+                return Err(invalid_err());
+            }
+            found_bytes = Some(bytes);
+            break;
+        }
         match read_bounded_file(root, rel, MAX_CAPACITY_BYTES) {
             Ok(Some(bytes)) => {
                 found_bytes = Some(bytes);
@@ -2460,6 +2510,7 @@ fn load_capacity_snapshot(
     let (
         observed_at,
         disp_status,
+        mut active_plans,
         active_sessions,
         max_sessions,
         mut tiers,
@@ -2477,6 +2528,7 @@ fn load_capacity_snapshot(
             (
                 parsed.observed_at,
                 d.status,
+                d.active_plans,
                 d.active_colab_sessions,
                 d.max_colab_sessions,
                 d.available_tiers,
@@ -2493,6 +2545,7 @@ fn load_capacity_snapshot(
             (
                 parsed.observed_at,
                 st,
+                parsed.active_plans,
                 act,
                 max_s,
                 parsed.available_tiers.unwrap_or_default(),
@@ -2507,6 +2560,7 @@ fn load_capacity_snapshot(
         (
             None,
             DispatcherStatus::Unconfigured,
+            Vec::new(),
             0_u32,
             0_u32,
             Vec::new(),
@@ -2532,7 +2586,8 @@ fn load_capacity_snapshot(
         }
     }
 
-    if active_sessions > max_sessions
+    if active_plans.len() > 1024
+        || active_sessions > max_sessions
         || max_sessions > 1024
         || reaped_orphans > MAX_SAFE_INT
         || reap_at.is_some_and(|t| t < min_dt || t > max_obs)
@@ -2550,7 +2605,37 @@ fn load_capacity_snapshot(
 
     let mut nodes_by_id: BTreeMap<String, ResearchNodeCapacityView> = BTreeMap::new();
     for raw_node in &raw_nodes {
-        let node = parse_node_entry(raw_node, now).map_err(|_| invalid_err())?;
+        let mut node = parse_node_entry(raw_node, now).map_err(|_| invalid_err())?;
+        if !display_text(&node.node_id, 64)
+            || node
+                .gpu_model
+                .as_ref()
+                .is_some_and(|m| !display_text(m, 96))
+            || node
+                .cuda_version
+                .as_ref()
+                .is_some_and(|m| !display_text(m, 48))
+            || node.active_plans.len() > 1024
+        {
+            return Err(invalid_err());
+        }
+        if node.state == ResearchNodeState::Running
+            && node.verification_mode == NodeVerificationMode::HardwareVerified
+            && node.expires_at.is_some_and(|e| e > now)
+            && now - node.verified_at <= Duration::seconds(runtime::STALE_AFTER)
+        {
+            node.active_plans
+                .retain(|b| b.active_venue_tier == node.gpu_tier);
+            runtime::retain_current(
+                &projection,
+                &mut node.active_plans,
+                Some(&node.node_id),
+                now.timestamp(),
+                observed_at.map(|t| t.timestamp()),
+            );
+        } else {
+            node.active_plans.clear();
+        }
         if nodes_by_id.insert(node.node_id.clone(), node).is_some() {
             return Err(invalid_err());
         }
@@ -2593,11 +2678,37 @@ fn load_capacity_snapshot(
         None => CapacitySnapshotState::Current,
     };
 
+    if snap_state == CapacitySnapshotState::Current
+        && matches!(
+            disp_status,
+            DispatcherStatus::Running | DispatcherStatus::Attention
+        )
+        && active_sessions > 0
+    {
+        runtime::retain_current(
+            &projection,
+            &mut active_plans,
+            None,
+            now.timestamp(),
+            observed_at.map(|t| t.timestamp()),
+        );
+        if active_plans
+            .iter()
+            .map(|b| u64::from(b.shard_count))
+            .sum::<u64>()
+            > u64::from(active_sessions)
+        {
+            active_plans.clear();
+        }
+    } else {
+        active_plans.clear();
+    }
     Ok(ResearchCapacityResponse {
         state: snap_state,
         observed_at: effective_observed,
         dispatcher: ColabDispatcherCapacityView {
             status: disp_status,
+            active_plans,
             active_colab_sessions: active_sessions,
             max_colab_sessions: max_sessions,
             available_tiers: tiers,

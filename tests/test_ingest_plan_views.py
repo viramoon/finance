@@ -3,6 +3,7 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from typing import Any
 
 from test_ingest_drive_colab import package
 from fertile_finance.core.research_plan import decode, digest
@@ -56,7 +57,7 @@ class PlanViews(unittest.TestCase):
 
     def test_labels_are_independent_and_safe(self):
         key = "a" * 64
-        for kwargs in (
+        malformed: tuple[dict[str, Any], ...] = (
             {},
             {"round_number": 1},
             {"study_id": "x"},
@@ -79,7 +80,8 @@ class PlanViews(unittest.TestCase):
                 )
             ),
             {"hypothesis_summary": "x" * 513},
-        ):
+        )
+        for kwargs in malformed:
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 publish_plan_metadata(self.root, key, **kwargs)
         self.assertEqual(list(self.root.iterdir()), [])

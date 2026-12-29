@@ -2,6 +2,7 @@
 mod drive;
 mod evidence;
 mod registry;
+pub(crate) mod runtime;
 mod views;
 use views::StudyQuery;
 pub mod v4;
@@ -103,6 +104,16 @@ pub struct StudyFinding {
 #[serde(deny_unknown_fields)]
 pub struct StudyProgress {
     #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub completed_shards: Option<u32>,
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub total_shards: Option<u32>,
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub failed_shards: Option<u32>,
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub active_venue_tier: Option<String>,
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub lease_expires_at: Option<i64>,
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub frequency: Option<String>,
     #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub start_date: Option<chrono::NaiveDate>,
@@ -149,6 +160,12 @@ pub struct StudyAction {
 
 #[derive(Default, Serialize, ToSchema)]
 pub struct StudyEntry {
+    #[serde(skip)]
+    pub(super) withheld: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stage_timestamps: Vec<runtime::StudyStageTimestamp>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_reasons: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object_ref: Option<crate::research_index::ResearchObjectRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

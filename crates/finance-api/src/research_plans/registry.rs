@@ -53,6 +53,8 @@ impl StudyEntry {
         self.revision = c.revision;
         self.actions.push(c);
         self.progress = None;
+        self.stage_timestamps.retain(|v| v.stage == "registered");
+        self.held_reasons.clear();
         if self.lifecycle_stage.is_some() {
             self.lifecycle_stage = Some("registered".to_owned());
         }
@@ -280,11 +282,11 @@ fn valid_summary(p: &StudyProgress, r: &Request) -> bool {
 }
 
 fn load(db: &Connection, key: &str) -> Result<StudyEntry> {
-    let (body, id, version): (String, String, u32) = db
+    let (body, id, version, created): (String, String, u32, i64) = db
         .query_row(
-            "SELECT canonical,research_id,version FROM requests WHERE digest=?1",
+            "SELECT canonical,research_id,version,created FROM requests WHERE digest=?1",
             [key],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?
         .ok_or(Problem::Missing)?;
@@ -314,6 +316,9 @@ fn load(db: &Connection, key: &str) -> Result<StudyEntry> {
         progress: None,
         ..Default::default()
     };
+    if is_v4 {
+        view.stage("registered", created);
+    }
     let mut rows = db.prepare(
         "SELECT revision,action,value,created FROM controls WHERE digest=?1 ORDER BY revision",
     )?;
@@ -348,6 +353,19 @@ fn load(db: &Connection, key: &str) -> Result<StudyEntry> {
         if is_v4 {
             view.lifecycle_stage =
                 Some(v4::derive_lifecycle_stage(&view.state, Some(&p)).to_owned());
+        }
+        let mut p = p;
+        if is_v4 && let Some(matrix) = &p.matrix_finding {
+            p.total_shards = Some(matrix.total_shards);
+            p.completed_shards = Some(matrix.completed_shards);
+            view.stage("verified_complete", p.synced_at);
+        } else if is_v4
+            && p.status == "running"
+            && chrono::Utc::now().timestamp() - p.synced_at > runtime::STALE_AFTER
+        {
+            p.status = "review".to_owned();
+            p.reason = "unverified".to_owned();
+            view.held_reasons.push("unverified".to_owned());
         }
         view.progress = Some(p);
     }

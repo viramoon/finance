@@ -143,7 +143,11 @@ pub(super) fn page(root: &Path, query: StudyQuery) -> Result<StudyIndex> {
     let limit = usize::from(query.limit.unwrap_or(64));
     let mut page = StudyIndex::default();
     let mut seeking = query.after.is_some();
+    let mut seen = std::collections::BTreeSet::new();
     let mut accept = |mut item: StudyEntry| -> Result<bool> {
+        if !seen.insert(item.plan.digest.clone()) {
+            return Ok(true);
+        }
         if seeking {
             if query.after.as_ref() == Some(&query.cursor(&item.plan.digest)) {
                 seeking = false;
@@ -175,8 +179,8 @@ pub(super) fn page(root: &Path, query: StudyQuery) -> Result<StudyIndex> {
         page.items.push(item);
         Ok(true)
     };
-    if drive::visit(root, &mut accept)? {
-        registry::visit(root, &mut accept)?;
+    if drive::visit(root, &mut accept)? && registry::visit(root, &mut accept)? {
+        runtime::visit(root, &mut accept)?;
     }
     if seeking {
         return Err(Problem::Query);

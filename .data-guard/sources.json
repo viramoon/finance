@@ -536,7 +536,7 @@
       "source": "仅用固定开发样本、虚构合约、十进制价格和手写矩阵，在临时目录验证许可、固定版本、分箱和摘要。使用 sh scripts/export-view-review-sources.sh 导出本提交源码并核对 SHA-256。"
     },
     "tests/test_ingest_plan_views.py": {
-      "sha256": "1941aab6daa8fe30823b07ac2f832884b48b9959a3ef70146c4d981da1c1c45a",
+      "sha256": "4ced0457a313f8a16226c8568dc4bfede55dd4eb86e4a490046285d725331df3",
       "generator": "scripts/export-view-review-sources.sh",
       "seed": "fixed",
       "source": "用固定的合成计划、日期、供应商回执和临时 SQLite 账本，验证来源核对、分页、排除和无授权时的缺省。使用 sh scripts/export-view-review-sources.sh 导出本提交源码并核对 SHA-256。"

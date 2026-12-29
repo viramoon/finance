@@ -75,6 +75,7 @@ from ...data_layer.research_drive_snapshot import (
     SnapshotObjectNotFoundError,
     ensure_sanitized_publisher_config,
 )
+from .dispatch_views import DispatchProjection
 from .execution_trace import SessionTrace
 from . import neural_shard as neural
 from .storage import Local
@@ -1325,6 +1326,7 @@ class ParallelColabDispatcher:
         health_signal: ProductionHealthSignal | None = None,
         vram_scheduler: VramScheduler | None = None,
         reaper: OrphanSessionReaper | None = None,
+        projection_root: Path | None = None,
         dispatcher_id: str = "prod-colab-dispatcher",
         lease_ttl_seconds: int = 180,
         required_packages: Sequence[str] = ("torch", "numpy", "pyarrow"),
@@ -1348,6 +1350,7 @@ class ParallelColabDispatcher:
         if not _CLAIMANT_ID_RE.fullmatch(dispatcher_id):
             raise ColabDispatcherError(f"Invalid dispatcher_id {dispatcher_id!r}")
 
+        self.projection_root = projection_root
         self.state_root = state_root
         self.state_root.mkdir(parents=True, mode=0o700, exist_ok=True)
         self.scratch_root = self.state_root / "scratch"
@@ -1665,6 +1668,7 @@ class ParallelColabDispatcher:
         lease: ShardLeaseRecord,
         derivation_id: str | None,
         clock: Callable[[], int],
+        projection: DispatchProjection,
     ) -> ShardExecutionReceipt | LeaseArbitrationOutcome:
         """Allocate Colab session, bootstrap, pull `dev` partitions, checkpoint, and teardown in `finally`."""
         if self.program is not None:
@@ -1717,6 +1721,7 @@ class ParallelColabDispatcher:
                 held_lease_id=lease.lease_id,
             )
             if not decision.acquired:
+                projection.claimed(decision.winning_lease)
                 return decision
             assert decision.winning_lease is not None
             lease = decision.winning_lease
@@ -1934,6 +1939,11 @@ class ParallelColabDispatcher:
                     now_ts=clock(),
                 )
 
+                projection.executing(
+                    shard.shard_id,
+                    tier_plan.allocated_tier,
+                    min(lease.expires_at, lease_exp),
+                )
                 trace.environment = bootstrap_rec.environment_digest
                 trace.wheels = bootstrap_rec.wheel_manifest_digest
                 trace.begin("drive_sync")
@@ -2270,6 +2280,28 @@ class ParallelColabDispatcher:
 
         request = self._hosted_request(raw_or_compiled, now)
 
+        projection = DispatchProjection(
+            self.projection_root, request, self.session_ledger, self.reaper, clock
+        )
+        try:
+            outcome = self._dispatch_plan(
+                request, catalog_envelopes, initial_tier_stock, now, clock, projection
+            )
+        except BaseException:
+            projection.finish(None)
+            raise
+        projection.finish(outcome)
+        return outcome
+
+    def _dispatch_plan(
+        self,
+        request: StudyRequestV4,
+        catalog_envelopes: Mapping[tuple[str, str, str], Envelope] | None,
+        initial_tier_stock: Mapping[str, bool] | None,
+        now: int,
+        clock: Callable[[], int],
+        projection: DispatchProjection,
+    ) -> DispatchPlanOutcome:
         # 1. Production Health Guard (pauses new Colab allocations without killing active teardown!).
         health = self.health_signal.check_health(now_ts=now)
         if health.should_pause_new_allocations:
@@ -2389,6 +2421,8 @@ class ParallelColabDispatcher:
                 result_manifest=None,
             )
 
+        projection.queued(len(shards))
+
         # 4. Read-Verify-Write Short Lease Arbitration BEFORE calling `colab new`!
         claimed_shards: list[tuple[MatrixShardSpec, ShardLeaseRecord]] = []
         skipped_for_24h: list[str] = []
@@ -2403,6 +2437,7 @@ class ParallelColabDispatcher:
                 plan_expires_at=request.expires_at,
                 now_ts=now,
             )
+            projection.claimed(decision.winning_lease)
             if decision.acquired:
                 assert decision.winning_lease is not None
                 claimed_shards.append((shard, decision.winning_lease))
@@ -2433,15 +2468,23 @@ class ParallelColabDispatcher:
             )
 
             def execute(shard, lease):
-                result = self._execute_single_shard(
-                    request,
-                    shard,
-                    tier_stock_shared=tier_stock_shared,
-                    tier_lock=tier_lock,
-                    allocated_counter=allocated_counter,
-                    clock=clock,
-                    lease=lease,
-                    derivation_id=derivation_id,
+                try:
+                    result = self._execute_single_shard(
+                        request,
+                        shard,
+                        tier_stock_shared=tier_stock_shared,
+                        tier_lock=tier_lock,
+                        allocated_counter=allocated_counter,
+                        clock=clock,
+                        lease=lease,
+                        derivation_id=derivation_id,
+                        projection=projection,
+                    )
+                except BaseException:
+                    projection.settled(shard.shard_id, failed=True)
+                    raise
+                projection.settled(
+                    shard.shard_id, completed=isinstance(result, ShardExecutionReceipt)
                 )
                 if isinstance(result, LeaseArbitrationOutcome) and result.status in (
                     "claimed_by_24h_node",

@@ -8,6 +8,9 @@ import re
 
 from ...core.read_projection import display_text, publish_bytes
 from ...core.research_plan import check_digest, check_int, encode
+from .dispatch_views import publish_dispatcher_capacity, publish_held_plan
+
+__all__ = ["publish_dispatcher_capacity", "publish_held_plan", "publish_plan_metadata"]
 
 
 def publish_plan_metadata(
