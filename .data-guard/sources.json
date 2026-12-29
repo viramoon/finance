@@ -578,7 +578,7 @@
       "source": "临时 SQLite、固定合成报价和离线券商替身，显式对齐开关、信号和报价的合成时钟。以 PYTHONPATH=python:tests python -B -m unittest test_subaccount_regressions 重现，不含真实订单、账户或市场数据。"
     },
     "tests/test_accounts_ibkr_reports.py": {
-      "sha256": "fdb55763c88a526936b66663f0a0f8242e1b0905569524ecfa007ebc4af4543a",
+      "sha256": "b75c4eae1ebd58e05f7aaa1761a52faa74ae84e467371b2c7c56f77f00d2d5c1",
       "generator": "scripts/export-account-review-sources.sh",
       "seed": "fixed",
       "source": "固定合成日期、数量、价格、费用和订单引用，由离线 SDK 替身及固定版本的 protobuf 解码器构造更正、重复回调、缺失终态、时区和断线恢复场景。运行 PYTHONPATH=python:tests python -B -m unittest test_accounts_ibkr_reports 重现。用 sh scripts/export-account-review-sources.sh 导出源码和输入。没有真实账户、行情或凭据。"

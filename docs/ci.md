@@ -26,6 +26,8 @@
 
 手动排查也可单独运行上述工作流。完整验证和生成制品不会修改总仓版本或锁，不会发布、部署或执行真实交易。
 
+[IBKR 回执测试](../tests/test_accounts_ibkr_reports.py)只在回放时加载 `ibapi.decoder`。源码环境未安装 `ibapi` 时，仍收集全部用例，跳过依赖 SDK 的回放并运行时间解析测试。独立执行环境使用[锁定的 SDK](../scripts/requirements-paper.txt) 和离线传输替身运行全部用例。
+
 ## 本地回归
 
 在仓库根目录使用安装了 PyYAML 的 Python、jq、Git 和 actionlint。最后一条命令可替换为要回放的两份本地引用。
