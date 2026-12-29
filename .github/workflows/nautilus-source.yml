@@ -123,6 +123,7 @@ jobs:
             uv sync --locked --only-group research --inexact --python "$(cat .python-version)"
           cargo build --locked -p finance-api -p finance-collector
           export FINANCE_STRATEGY_BIN="$CARGO_TARGET_DIR/debug/finance-strategy"
+          export FINANCE_API_BIN="$CARGO_TARGET_DIR/debug/finance-api"
           PYTHONPATH=python "$FINANCE_BUILD_ROOT/venv/bin/python" -m unittest discover -s tests -v
           FINANCE_F8_TEST_PYTHON="$FINANCE_BUILD_ROOT/venv/bin/python" \
             cargo test --locked -p finance-api --test factor_read python_factor_publication_is_read_by_rust_contract -- --include-ignored
@@ -133,7 +134,6 @@ jobs:
             cargo test --locked -p finance-api --test config_strategy_worker -- --ignored
           FINANCE_STRATEGY_TEST_PYTHON="$FINANCE_BUILD_ROOT/venv/bin/python" \
             cargo test --locked -p finance-api --test bars bollinger_chart_worker_and_restarted_decision_agree -- --ignored
-          export FINANCE_API_BIN="$CARGO_TARGET_DIR/debug/finance-api"
           python3 scripts/check-api-e2e.py
           python3 "$FINANCE_SAMPLE_REPO/scripts/test-job-recovery.py"
           FINANCE_COLLECTOR_BIN="$CARGO_TARGET_DIR/debug/finance-collector" "$FINANCE_BUILD_ROOT/venv/bin/python" tests/collector_drill.py
