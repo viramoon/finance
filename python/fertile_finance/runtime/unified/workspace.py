@@ -6,10 +6,12 @@ from dataclasses import dataclass, replace
 from decimal import localcontext
 from pathlib import Path
 from types import MappingProxyType
+from typing import overload
 
 from ...core.research_decimal import RESEARCH_CONTEXT
 from ...domain.research_diagnostics import (
     analyze,
+    _factor_stats,
     describe_trace,
     equity_view,
     daily_path,
@@ -25,7 +27,7 @@ from ..strategy_library import _private
 from . import bindings, predictions, requests, presentation
 from .cleaning import read_cleaning
 from .evidence import cleaning_exhibits
-from .data import Query, Source, datasets, from_pin, local, require
+from .data import Demand, Query, Source, datasets, from_pin, local, require
 from .forms import factor_value, plain, reference, trial_spec, related
 from .ideas import (
     Idea,
@@ -55,7 +57,11 @@ RESULT_FIELDS = (
 
 
 def sample(q, annual):
-    require(type(annual) is int and 1 <= annual <= 366, "invalid annualization")
+    require(
+        type(annual) is int
+        and 1 <= annual <= (1000000 if q.request.frequency == "1m" else 366),
+        "invalid annualization",
+    )
     r = q.request
     return dict(
         domain=r.domain,
@@ -70,6 +76,19 @@ def sample(q, annual):
         fields=list(q.fields),
         clock=r.clock,
     )
+
+
+def _window(q, annual, dates, split):
+    start = dates[0]
+    end = dates[-1]
+    boundary = dates[split + 1]
+    data = sample(q, annual)
+    data.update(start=start[:10], end=end[:10], validation_start=boundary[:10])
+    if len(start) > 10:
+        data.update(start_at=start, end_at=end, validation_start_at=boundary)
+    elif split >= 0:
+        data.update(first_signal=dates[split], first_settlement=boundary)
+    return data
 
 
 def _details(
@@ -231,6 +250,10 @@ class Result:
             self.study.id == idea.id and plan.get("graph") == idea.plan(),
             "changed calculation",
         )
+        if any(isinstance(s, Demand) for s in idea.data.values()):
+            from .data_requests import pinned_demands
+
+            idea = pinned_demands(self.study.workspace, idea, plan)
         queries = resolve_sources(self.study.workspace.transport, idea)
         require(
             plan["inputs"] == {k: q.pin() for k, q in queries.items()}, "inputs changed"
@@ -331,14 +354,7 @@ def _compare(
         traces.append(trace)
         trials.append(item)
     split = trials[0]["result"]["training_periods"]
-    data = {
-        **sample(q, annual),
-        "start": dates[0],
-        "end": dates[-1],
-        "validation_start": dates[split + 1],
-        "first_signal": dates[split],
-        "first_settlement": dates[split + 1],
-    }
+    data = _window(q, annual, dates, split)
     return dict(
         data=data,
         scope=scope,
@@ -413,7 +429,7 @@ class Run:
                     )
             scope = lab.scope if lab else digest(self.plan)
             bars = (
-                q.bars()
+                q.bars(minute=q.request.frequency == "1m")
                 if not registered or any(not s["registered"] for s in specs)
                 else []
             )
@@ -438,7 +454,7 @@ class Run:
                         daily_path(
                             trace,
                             t["result"]["training_periods"],
-                            display["data"]["first_signal"],
+                            trace[t["result"]["training_periods"] - 1].date,
                         )
                         for t, trace in zip(display["trials"], traces, strict=True)
                     ],
@@ -447,12 +463,7 @@ class Run:
             else:
                 require(exhibits, "bespoke analysis requires at least one exhibit")
                 display = dict(
-                    data={
-                        **sample(q, annual),
-                        "start": bars[0]["date"],
-                        "end": bars[-1]["date"],
-                        "validation_start": bars[0]["date"],
-                    },
+                    data=_window(q, annual, [b["date"] for b in bars], -1),
                     scope=scope,
                     trials=[],
                     models=[],
@@ -556,6 +567,8 @@ class Study:
             other = self.series(prior)
         except (FileNotFoundError, ValueError):
             return {"available": False, "reason": "前一轮的输入或派生序列已不可用。"}
+        if "daily" not in series or "daily" not in other:
+            return {"available": False, "reason": "事后观察不参与交易收益配对。"}
         current = series["daily"]
         previous = other["daily"]
         if [(v.get("signal_date"), v["date"]) for v in current[0]] != [
@@ -631,7 +644,7 @@ class Study:
                     annual_periods = Lab(self.workspace.root).panel["annual_periods"]
             else:
                 facts = {}
-                q.sessions(facts=facts)
+                q.sessions(facts=facts, minute=q.request.frequency == "1m")
                 annual_periods = facts["annual_periods"]
         return self._prepare(
             q,
@@ -688,6 +701,56 @@ def _walk_forward(rows, graph_plan, annual, split):
             )
         )
     return result
+
+
+def _observe(study, key, plan, queries, idea, rows, split, coverage, intermediate):
+    """Describe matched event-time outcomes without ever entering the trading engine."""
+    graph_plan = plan["graph"]
+    e = graph_plan["evaluation"]
+    main = queries[graph_plan["primary"]]
+    annual = plan["sample"]["annual_periods"]
+    with localcontext(RESEARCH_CONTEXT):
+        hs, series = _factor_stats(
+            rows, e["factor"], split, e["horizons"], annual, observations=True
+        )
+    dates = [v["date"] for v in rows]
+    series["dates"] = dates
+    metrics = dict(
+        usage="observations_only",
+        annual_periods=annual,
+        horizons=hs,
+        coverage=coverage,
+        training_signals=split,
+        validation_periods=len(rows) - 1 - split,
+    )
+    score_target(idea.evaluate, rows, split, annual, metrics, series)
+    data = dict(_window(main, annual, dates, split), observations_only=True)
+    data.pop("first_signal", None)
+    data.pop("first_settlement", None)
+    display = dict(
+        data=data, scope=digest(plan), trials=[], models=[], venue="local_worker"
+    )
+    require(
+        digest(graph_plan) == digest(idea.plan()),
+        "a calculation mutated its declaration",
+    )
+    for q in queries.values():
+        q.recheck()
+    saved = presentation.finish(
+        study._ledger,
+        key,
+        display,
+        metrics,
+        series,
+        builtins=(
+            lambda: target_report(metrics),
+            lambda: reports(idea, queries, graph_plan, metrics, series, rows),
+            lambda: cleaning_exhibits(queries),
+        ),
+        callbacks=idea.evaluate.reports,
+        intermediate=intermediate,
+    )
+    return Result(saved, metrics, series, study, key, intermediate)
 
 
 class Workspace:
@@ -918,9 +981,22 @@ class Workspace:
                 raise ValueError("no active data binding")
             return _Registered(spec, lab.scope)
 
-    def test(self, idea: Idea):
+    @overload
+    def test(self, idea: Idea, *, requests: None = None) -> Result: ...
+
+    @overload
+    def test(self, idea: Idea, *, requests: object) -> Result | dict: ...
+
+    def test(self, idea: Idea, *, requests=None):
         """Record before reading observations, execute locally, return all diagnostics."""
         graph_plan = idea.plan()
+        if any(isinstance(s, Demand) for s in idea.data.values()):
+            from .data_requests import resolve_demands
+
+            resolved = resolve_demands(self, idea, requests)
+            if isinstance(resolved, dict):
+                return resolved
+            idea = resolved
         study = self.study(
             idea.id, title=idea.title, question=idea.question, documents=idea.documents
         )
@@ -929,7 +1005,11 @@ class Workspace:
         e = dict(graph_plan["evaluation"])
         if e["annual_periods"] is None:
             facts = {}
-            main.sessions(facts=facts)
+            main.sessions(
+                facts=facts,
+                minute=main.request.frequency == "1m",
+                observations=idea.evaluate.observations,
+            )
             e["annual_periods"] = facts["annual_periods"]
         plan = dict(
             schema="research-idea.v1",
@@ -955,6 +1035,18 @@ class Workspace:
             rows, intermediate, coverage = graph(queries, idea, forecasts)
             with localcontext(RESEARCH_CONTEXT):
                 split = split_at(rows, e)
+                if idea.evaluate.observations:
+                    return _observe(
+                        study,
+                        key,
+                        plan,
+                        queries,
+                        idea,
+                        rows,
+                        split,
+                        coverage,
+                        intermediate,
+                    )
                 frozen = graph_plan
                 search_summary = None
                 trials = []
@@ -1018,6 +1110,7 @@ class Workspace:
                 metrics["walk_forward"] = _walk_forward(
                     rows, frozen, e["annual_periods"], split
                 )
+            metrics["annual_periods"] = e["annual_periods"]
             metrics["labels"] = labels
             for v in metrics["comparisons"] + metrics["cost_comparisons"]:
                 v.update(

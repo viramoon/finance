@@ -60,7 +60,16 @@ def _risk(returns: Sequence[Decimal], annual_periods: int) -> dict:
     periods = Decimal(annual_periods)
     deviation = stdev(returns) if len(returns) > 1 else None
     sharpe = mean(returns) * periods.sqrt() / deviation if deviation else None
-    annual = wealth ** (periods / len(returns)) - _ONE
+    exponent = periods / len(returns)
+    # A very short minute sample can extrapolate beyond the decimal contract.
+    # Keep the measured return and drawdowns, mark only annualization undefined.
+    annual = (
+        None
+        if annual_periods > 366
+        and wealth > 1
+        and wealth.ln() * exponent > Decimal(257) * Decimal(10).ln()
+        else wealth**exponent - _ONE
+    )
     return dict(
         total_return=_text(wealth - _ONE),
         annual_return=_text(annual),

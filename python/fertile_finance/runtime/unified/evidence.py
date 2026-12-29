@@ -22,17 +22,25 @@ def audit(q, *, require_cleaning=False, expected_cleaning=None, observations=Fal
     facts = {}
     if (
         q.ref.kind == "dataset_bars"
-        and q.manifest.frequency == "1d"
+        and q.manifest.frequency in ("1d", "1m")
         and not observations
     ):
-        q.sessions(audit=observed, facts=facts)
+        minute = q.manifest.frequency == "1m"
+        # Historical minute mirrors have always been inspectable. Certify
+        # their clock explicitly while keeping late slices observation-only.
+        q.sessions(audit=observed, facts=facts, minute=minute, observations=minute)
+        facts["usage"] = (
+            "observations_only"
+            if facts["late_for_next_open"]
+            else "audit_before_backtest"
+        )
         facts["checks"] = [
             "calendar",
             "ohlcv",
             "unique_sessions",
             "gaps",
             "price_basis",
-            "visible_before_open",
+            "clock_checked" if facts["late_for_next_open"] else "visible_before_open",
         ]
     else:
         observed = [(t, t, v, r["recorded_ts_ns"]) for t, v, r in q._read(q.fields)]

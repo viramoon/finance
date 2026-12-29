@@ -233,3 +233,137 @@ class Sources(unittest.TestCase):
             dest.mirror(self.ws.transport, [src], require_cleaning=False)
         self.assertEqual(index.read_bytes(), saved)
         self.assertEqual(len(dest.query(first).rows()), 5)
+
+
+class MinuteCalendar(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.ws = Workspace(self.root)
+
+    def _minutes(self, *, late=False, gap=False, version="1", market=False):
+        from fertile_finance.runtime.unified.data import MINUTE, parse_utc
+
+        def alter(rows):
+            opening = parse_utc("2021-11-26T14:30:00Z") if market else START
+            for i, row in enumerate(rows):
+                stamp = opening + (i + 1) * MINUTE
+                row.update(
+                    exchange_ts_ns=stamp,
+                    first_available_ts_ns=stamp,
+                    recorded_ts_ns=stamp + (DAY if late else 0),
+                    calendar="XNYS" if market else "UTC",
+                )
+            if gap:
+                rows.pop(28)
+
+        seed(self.root, n=210, frequency="1m", mutate=alter, version=version)
+        return source(frequency="1m", version=version)
+
+    def test_early_close_has_210_ordered_minutes_and_never_bridges_a_missing_bar(self):
+        s = self._minutes(market=True)
+        q = self.ws.query(s)
+        with self.assertRaises(ValueError):
+            q.sessions()
+        facts = {}
+        bars = q.sessions(minute=True, facts=facts)
+        self.assertEqual(len(bars), 210)
+        self.assertEqual(bars[-1][2]["date"], "2021-11-26T18:00:00.000000000Z")
+        self.assertEqual(facts["annual_periods"], 252 * 390)
+        for i, market in enumerate((False, True), 2):
+            broken = self._minutes(gap=True, market=market, version=str(i))
+            with self.assertRaisesRegex(ValueError, "missing"):
+                self.ws.query(broken).sessions(minute=True, observations=True)
+
+    def test_minute_trial_split_costs_replay_and_delivery_keep_the_exact_instant(self):
+        from fertile_finance.runtime.unified import Evaluation, indicator, strategy
+        from unified_fixture import idea
+        from test_unified_workflow import DECISION, CHOICE
+
+        s = self._minutes()
+        e = Evaluation(
+            "trend",
+            horizons=(2, 7, 37),
+            holding_bars=3,
+            validation_start="2021-01-01T02:05:00Z",
+            target="drawdown",
+            strategies=(strategy("control", {"trend": "1"}, holding_bars=9),),
+            folds=2,
+        )
+        result = self.ws.test(
+            idea(
+                data={"asset": s},
+                steps=[indicator("trend", "return", "asset.close", period=5)],
+                evaluate=e,
+            )
+        )
+        self.assertEqual(result.metrics["presentation"]["failures"], [])
+        data = result.round["data"]
+        self.assertEqual(data["annual_periods"], 365 * 24 * 60)
+        self.assertEqual(data["start"], data["end"])
+        self.assertNotIn("first_signal", data)
+        self.assertEqual(data["validation_start_at"], "2021-01-01T02:05:00.000000000Z")
+        trial = result.round["trials"][3]
+        self.assertEqual(trial["segments"][0]["start_at"], data["validation_start_at"])
+        self.assertEqual(trial["curve"][-1]["at"], data["end_at"])
+        self.assertEqual(trial["curve"][0]["at"], data["start_at"])
+        self.assertEqual(trial["result"]["validation_periods"], 86)
+        self.assertFalse(trial["replayable"])
+        result.review(**DECISION)
+        self.ws.export_round("momentum", 1)
+        candidate = self.ws.propose("momentum", 1, **CHOICE)
+        self.assertEqual(candidate["candidate"]["schema"], "research-replay.v1")
+        replay = self.ws.replay_candidate(candidate["sha256"])
+        self.assertEqual(
+            replay["validation_metrics"], trial["result"]["validation_metrics"]
+        )
+
+    def test_late_observations_have_no_trades_or_execution_and_no_implicit_public_switch(
+        self,
+    ):
+        from fertile_finance.runtime.unified import Evaluation, indicator, strategy
+        from unified_fixture import idea
+        from test_unified_workflow import DECISION, CHOICE
+        from unittest.mock import patch
+
+        s = self._minutes(late=True)
+        self.assertEqual(
+            self.ws.audit(s)["verified_slice"]["usage"], "observations_only"
+        )
+        request = idea(
+            data={"asset": s},
+            steps=[indicator("trend", "return", "asset.close", period=5)],
+            evaluate=Evaluation("trend"),
+        )
+        with self.assertRaisesRegex(ValueError, "late"):
+            self.ws.test(request)
+        with self.assertRaisesRegex(ValueError, "observation"):
+            self.ws.test(
+                replace(
+                    request,
+                    evaluate=Evaluation(
+                        "trend",
+                        observations=True,
+                        strategies=(strategy("control", {"trend": "1"}),),
+                    ),
+                )
+            )
+        e = Evaluation("trend", target="volatility", observations=True)
+        with patch(
+            "fertile_finance.runtime.unified.workspace.simulate",
+            side_effect=AssertionError("traded"),
+        ):
+            observed = self.ws.test(replace(request, evaluate=e))
+        self.assertEqual(observed.round["trials"], [])
+        self.assertEqual(observed.round["data"]["clock"], "recorded")
+        self.assertTrue(observed.round["data"]["observations_only"])
+        self.assertEqual(observed.metrics["coverage"]["asset"]["late"], 210)
+        self.assertEqual(observed.metrics["presentation"]["failures"], [])
+        self.assertNotIn("daily", observed.series)
+        self.assertNotIn("groups", observed.series)
+        self.assertNotIn("trade_stats", observed.metrics)
+        self.assertNotIn("risk", observed.metrics["horizons"]["1"]["groups"][0])
+        self.assertIn("target_labels_5", observed.series)
+        observed.review(**DECISION)
+        self.ws.export_round("momentum", 1)
+        with self.assertRaises(ValueError):
+            self.ws.propose("momentum", 1, **CHOICE)

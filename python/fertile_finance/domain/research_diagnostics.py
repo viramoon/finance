@@ -227,7 +227,14 @@ def _distribution(x):
 
 
 def _factor_stats(
-    rows, name, split, horizons, annual_periods, *, target: str | Callable = "return"
+    rows,
+    name,
+    split,
+    horizons,
+    annual_periods,
+    *,
+    target: str | Callable = "return",
+    observations=False,
 ):
     metrics = {}
     series = {}
@@ -281,7 +288,7 @@ def _factor_stats(
             for point in series[f"labels_{h}"]:
                 point["target_value"] = point.pop("forward_return")
             continue
-        if h != 1:
+        if observations or h != 1:
             continue
         # Compound only non-overlapping one-session legs. Flat when outside a bucket.
         by_day = []

@@ -262,6 +262,56 @@ class PureData(unittest.TestCase):
         store(self.work.root, path, old, replace=True)
         self.assertEqual(dispatch(self.work.root, "feedback", {})["transfers"], [old])
 
+    def test_explicit_demand_resumes_same_ticket_without_promoting_backfill_to_trading(
+        self,
+    ):
+        from fertile_finance.runtime.unified import (
+            Evaluation,
+            Demand,
+            indicator,
+            Result,
+        )
+        from unified_fixture import idea
+        from test_unified_workflow import DECISION
+
+        request = idea(
+            data={"asset": Demand(**self.line)},
+            steps=[indicator("trend", "change", "asset.close", period=3)],
+            evaluate=Evaluation("trend", observations=True),
+        )
+        ws = self.client.ws
+        with self.assertRaisesRegex(ValueError, "desk"):
+            ws.test(request)
+        self.assertFalse(self.box.list_files())
+        status = ws.test(request, requests=self.client)
+        assert isinstance(status, dict)
+        self.assertEqual(status["state"], "waiting")
+        ticket = status["requests"]["asset"]["ticket"]
+        self.assertFalse((self.work.root / "studies").exists())
+        self.assertEqual(self.tick()["pending"], 1)
+        waiting = ws.test(request, requests=self.connect())
+        assert isinstance(waiting, dict)
+        self.assertEqual(waiting["requests"]["asset"]["ticket"], ticket)
+        self.inputs.ingest("summary")
+        self.assertEqual(self.tick()["ready"], 1)
+        denied = ws.test(
+            replace(request, evaluate=Evaluation("trend")), requests=self.client
+        )
+        assert isinstance(denied, dict)
+        self.assertEqual(denied["state"], "blocked")
+        self.assertEqual(denied["requests"]["asset"]["code"], "observations_only")
+        result = ws.test(request, requests=self.connect())
+        assert isinstance(result, Result)
+        self.assertEqual(result.round["transfer_requests"], [ticket])
+        self.assertEqual(result.round["trials"], [])
+        self.assertEqual(result.round["data"]["frequency"], "1m")
+        self.assertEqual(result.metrics["coverage"]["asset"]["observations"], 210)
+        self.assertEqual(result.metrics["presentation"]["failures"], [])
+        self.assertEqual(len(self.box.list_files()), 1)
+        self.assertEqual(result.recompute(request), result.intermediate)
+        result.review(**DECISION)
+        ws.export_round("momentum", 1)
+
     def test_feedback_projection_does_not_grant_or_block_access(self):
         from fertile_finance.runtime.strategy_lab import dispatch
 

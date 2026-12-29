@@ -1,6 +1,7 @@
 """Local declarative factor graphs. Only functions supplied by the researcher run here."""
 
 from dataclasses import dataclass, field, replace
+from collections.abc import Mapping
 from decimal import Decimal, localcontext
 from types import MappingProxyType
 from typing import Callable
@@ -12,7 +13,18 @@ from ...domain.research_diagnostics import quantiles, thin, _factor_stats
 from ...domain.research_targets import TARGETS
 from ...domain.strategy_lab import _decimal, _text, validate_config
 from ..lab_files import digest
-from .data import DAY, PRICE, Source, Query, require, utc, day_ns
+from .data import (
+    DAY,
+    SECOND,
+    PRICE,
+    Demand,
+    Source,
+    Query,
+    require,
+    utc,
+    day_ns,
+    parse_utc,
+)
 from .predictions import Forecast, values as forecast_values
 from .search import Search
 from .forms import (
@@ -162,6 +174,7 @@ class Evaluation:
     sparse: bool = False
     target: str | Callable = "return"
     search: Search | None = None
+    observations: bool = False
 
     def __post_init__(self):
         if self.search is not None and not self.strategies:
@@ -170,6 +183,17 @@ class Evaluation:
             )
 
     def spec(self):
+        require(
+            type(self.observations) is bool
+            and (
+                not self.observations
+                or not self.strategies
+                and self.search is None
+                and self.folds == 0
+                and self.holding_bars == 1
+            ),
+            "observation studies cannot simulate or optimize trades",
+        )
         if callable(self.target):
             target = {"local": fingerprint(self.target)}
         else:
@@ -187,7 +211,9 @@ class Evaluation:
         )
         require(
             self.annual_periods is None
-            or (type(self.annual_periods) is int and 1 <= self.annual_periods <= 366),
+            or (
+                type(self.annual_periods) is int and 1 <= self.annual_periods <= 1000000
+            ),
             "invalid periods per year",
         )
         require(
@@ -198,15 +224,19 @@ class Evaluation:
         labels = [s.label for s in self.strategies]
         require(
             len(set(labels + ["高值", "低值", "每日", "日期"])) == len(labels) + 4
-            and set(labels).isdisjoint(CONTROLS),
+            and set(labels).isdisjoint((*CONTROLS, "到期再入场对照", "对照")),
             "duplicate or reserved strategy label",
         )
         require(
             self.focus is None or self.focus in labels,
             "cost comparison focus must name a declared strategy",
         )
-        if self.validation_start is not None:
-            day_ns(self.validation_start)
+        start = self.validation_start
+        if start is not None:
+            if "T" in start:
+                start = utc(parse_utc(start))
+            else:
+                day_ns(start)
         fee = _decimal(numeric(self.cost_bps), "cost_bps")
         ladder = self.costs or ("0", self.cost_bps, _text(min(Decimal(1000), 2 * fee)))
         require(1 <= len(ladder) <= 10, "too many cost stress levels")
@@ -234,7 +264,8 @@ class Evaluation:
                 )
                 for s in self.strategies
             ],
-            validation_start=self.validation_start,
+            validation_start=start,
+            **({"observations": True} if self.observations else {}),
             folds=self.folds,
             **({"holding_bars": self.holding_bars} if self.holding_bars != 1 else {}),
             **({"sparse": True} if self.sparse else {}),
@@ -254,7 +285,7 @@ class Idea:
     question: str
     hypothesis: str
     expected: str
-    data: dict[str, Source]
+    data: Mapping[str, Source | Demand]
     steps: list[Step | Forecast]
     evaluate: Evaluation
     method: str = ""
@@ -273,6 +304,11 @@ class Idea:
         used = {next(iter(self.data))}
         for name in self.data:
             slug(name)
+        require(
+            not self.evaluate.observations
+            or all(not isinstance(step, Forecast) for step in self.steps),
+            "observation studies do not authorize forecasts",
+        )
         nodes = [step.spec() for step in self.steps]
         for node in nodes:
             name = node["id"]
@@ -308,6 +344,9 @@ class Idea:
 
     def method_text(self):
         auto = "按首个数据源的日线收盘时点对齐已可见输入。取前 70% 信号确定分位边界，冻结后在末段比较高值、低值与每日入场。交易按次日开盘至当日收盘并扣双边费用，跨期标签仅作诊断。"
+        if self.evaluate.observations:
+            auto = "事后观察。仅使用截至时点已可见的开发记录，按事件时间对齐最新修订，可能包含事后入库数据。仅报告关联，不模拟交易或推荐策略。"
+            return self.method + "\n" + auto if self.method else auto
         if self.evaluate.search is not None:
             auto += "参数仅用训练前缀选择，验证前冻结。无合格参数时保留原方案。"
         if self.evaluate.target != "return":
@@ -325,6 +364,13 @@ class Idea:
             auto = auto.replace(
                 "前 70% 信号",
                 self.evaluate.validation_start + " 首个验证交易日之前已经结算的样本",
+            )
+        if next(iter(self.data.values())).frequency == "1m":
+            auto = (
+                auto.replace("日线", "分钟")
+                .replace("次日开盘至当日收盘", "下一分钟开盘至该分钟收盘")
+                .replace("每日入场", "按期入场")
+                .replace("交易日", "结算时刻")
             )
         return self.method + "\n" + auto if self.method else auto
 
@@ -348,6 +394,8 @@ def resolve_sources(transport, idea: Idea):
     """Validate feature requests before registering an intent. Add evaluation fields once."""
     queries = {}
     for k, source in idea.data.items():
+        if not isinstance(source, Source):
+            raise ValueError("resolve Demand with an explicit request desk first")
         requested = {
             v.split(".", 1)[1]
             for s in idea.steps
@@ -358,18 +406,21 @@ def resolve_sources(transport, idea: Idea):
         if primary:
             require(
                 requested <= set(PRICE) | set(PRICE.values()),
-                "primary fields must be daily OHLCV",
+                "primary fields must be OHLCV",
             )
         needed = {PRICE.get(v, v) if primary else v for v in requested}
         if source.fields:
             declared = {PRICE.get(v, v) if primary else v for v in source.fields}
-            require(needed <= declared, "signal requests a field outside Source.fields")
+            require(
+                needed <= declared or all(PRICE.get(v, v) in declared for v in needed),
+                "signal requests a field outside Source.fields",
+            )
         supplied = needed | set(PRICE.values()) if primary else needed
         q = Query(transport, replace(source, fields=tuple(sorted(supplied))))
         if primary:
             require(
-                q.ref.kind == "dataset_bars" and q.manifest.frequency == "1d",
-                "expected daily primary",
+                q.ref.kind == "dataset_bars" and q.manifest.frequency in ("1d", "1m"),
+                "expected a daily or minute OHLCV primary",
             )
         queries[k] = q
     return queries
@@ -390,7 +441,7 @@ def _coverage(samples, total):
         start=utc(samples[0][1])[:10] if samples else None,
         end=utc(samples[-1][1])[:10] if samples else None,
         max_event_age_hours=describe([t - e for t, e, _, _ in samples]),
-        max_visible_age_hours=describe([t - v for t, _, v, _ in samples]),
+        max_visible_age_hours=describe([max(0, t - v) for t, _, v, _ in samples]),
         max_record_lag_hours=describe([r - e for _, e, _, r in samples]),
         late=sum(r > t for t, _, _, r in samples),
         multi_day_intervals=sum(
@@ -399,12 +450,12 @@ def _coverage(samples, total):
     )
 
 
-def _observations(query: Query, cols, primary):
+def _observations(query: Query, cols, primary, *, observations=False):
     """As-of merge by publication/ingestion; a late old event cannot replace a newer one."""
     mapped = {k: (k if k in query.fields else PRICE.get(k, k)) for k in cols}
     require(set(mapped.values()) <= set(query.fields), "undeclared projected field")
     values = query._read(set(mapped.values()))
-    rows = sorted(values, key=lambda r: (r[1], r[0]))
+    rows = sorted(values, key=lambda r: (r[0], r[1]) if observations else (r[1], r[0]))
     require(
         len({(a, b) for a, b, _ in rows}) == len(rows),
         "ambiguous source vintages; narrow the input universe",
@@ -413,16 +464,23 @@ def _observations(query: Query, cols, primary):
     audit = []
     j = 0
     chosen = None
-    age = query.request.max_age_days
+    days, seconds = query.request.max_age_days, query.request.max_age_seconds
+    age = (
+        days * DAY
+        if days is not None
+        else seconds * SECOND
+        if seconds is not None
+        else None
+    )
     prior = -1
     for t, _, _ in primary:
         require(t > prior, "non-increasing primary clock")
         prior = t
-        while j < len(rows) and rows[j][1] <= t:
+        while j < len(rows) and rows[j][0 if observations else 1] <= t:
             if chosen is None or rows[j][:2] > chosen[:2]:
                 chosen = rows[j]
             j += 1
-        valid = chosen is not None and (age is None or t - chosen[0] <= age * DAY)
+        valid = chosen is not None and (age is None or t - chosen[0] <= age)
         if (
             valid
             and chosen is not None
@@ -471,7 +529,11 @@ def graph(queries, idea, forecasts=None):
     """No frame containing future rows, labels or execution state reaches any step."""
     key = next(iter(queries))
     audit = []
-    sessions = queries[key].sessions(audit=audit)
+    sessions = queries[key].sessions(
+        audit=audit,
+        minute=queries[key].manifest.frequency == "1m",
+        observations=idea.evaluate.observations,
+    )
     coverage = {key: _coverage(audit, len(sessions))}
     series = {}
     for alias, q in queries.items():
@@ -490,9 +552,14 @@ def graph(queries, idea, forecasts=None):
                     name in PRICE,
                     "primary fields are open, high, low, close, volume; add other series as secondary sources",
                 )
-                series[f"{key}.{k}"] = [Decimal(bar[name]) for _, _, bar in sessions]
+                series[f"{key}.{k}"] = [
+                    Decimal(bar[name]) if bar[name] is not None else None
+                    for _, _, bar in sessions
+                ]
         else:
-            values, coverage[alias] = _observations(q, fields, sessions)
+            values, coverage[alias] = _observations(
+                q, fields, sessions, observations=idea.evaluate.observations
+            )
             for k, v in values.items():
                 series[f"{alias}.{k}"] = v
     for node in idea.steps:
@@ -542,6 +609,10 @@ def split_at(rows, spec):
     start = spec["validation_start"]
     if start is None:
         return 7 * (len(rows) - 1) // 10
+    require(
+        len(start) <= 10 or len(rows[0]["date"]) > 10,
+        "timestamp split requires minute data",
+    )
     split = next((i - 1 for i, row in enumerate(rows) if row["date"] >= start), -1)
     require(
         5 <= split <= len(rows) - 3,
@@ -584,7 +655,13 @@ def comparisons(rows, graph_plan, split) -> list[dict]:
     result = [
         control(CONTROLS[0], weight="1", threshold=_text(cuts[-1])),
         control(CONTROLS[1], weight="-1", threshold=_text(-cuts[0])),
-        control(CONTROLS[2], weight="0", threshold="-1"),
+        control(
+            CONTROLS[2]
+            if spec.get("holding_bars", 1) == 1 and len(rows[0]["date"]) == 10
+            else "到期再入场对照",
+            weight="0",
+            threshold="-1",
+        ),
     ]
     versions = {node["id"]: node["version"] for node in graph_plan["steps"]}
     for candidate in spec["strategies"]:
@@ -689,24 +766,25 @@ def target_report(metrics):
 
 def fee_report(metrics):
     values = metrics["cost_comparisons"]
+    minute = len(values[0]["extremes"]["largest"][0]["date"]) > 10
     return exhibit(
-        title="不同成本下的同日收益差",
+        title="不同成本下的同期收益差" if minute else "不同成本下的同日收益差",
         description=(
-            f"「{values[0]['current_label']}」减各对照，按同一单边费率重跑。列出日均净收益差、滞后 5 期的 HAC 近似 95% 区间和绝对日差最大的一天。"
-            "剔除 1、3、5 天后只重算日均差，不改变历史仓位。事后敏感性分析，未校正多次试验。"
+            f"「{values[0]['current_label']}」减各对照，按同一单边费率重跑。列出平均净收益差、滞后 5 期的 HAC 近似 95% 区间和绝对差最大的一期。"
+            "剔除 1、3、5 期后只重算平均差，不改变历史仓位。事后敏感性分析，未校正多次试验。"
         ),
         kind="table",
         columns=[
             ("对照", "text"),
             ("单边费率", "bps"),
-            ("日均差", "percent"),
+            ("平均差", "percent"),
             ("下限", "percent"),
             ("上限", "percent"),
-            ("最大绝对差日期", "date"),
-            ("当日差", "percent"),
-            ("去 1 日", "percent"),
-            ("去 3 日", "percent"),
-            ("去 5 日", "percent"),
+            ("最大绝对差时点", "text" if minute else "date"),
+            ("当期差", "percent"),
+            ("去 1 期", "percent"),
+            ("去 3 期", "percent"),
+            ("去 5 期", "percent"),
         ],
         rows=[
             [
@@ -727,8 +805,30 @@ def fee_report(metrics):
 
 def reports(idea, queries, plan, metrics, series, rows):
     items = []
+    minute = len(rows[0]["date"]) > 10
+    observations = idea.evaluate.observations
 
     def add(title, desc, kind, cols, data):
+        if minute:
+
+            def timing(text):
+                for old, new in (
+                    ("天数", "分钟数"),
+                    ("交易日", "分钟"),
+                    ("多日", "多分钟"),
+                    ("次日", "下一分钟"),
+                    ("逐日", "逐分钟"),
+                    ("日期", "时刻"),
+                    ("日均", "期均"),
+                    ("结算日", "结算时刻"),
+                    ("首日", "起点"),
+                    ("末日", "终点"),
+                ):
+                    text = text.replace(old, new)
+                return text
+
+            title, desc = timing(title), timing(desc)
+            cols = [(timing(n), "text" if unit == "date" else unit) for n, unit in cols]
         if data:
             items.append(
                 exhibit(
@@ -738,7 +838,9 @@ def reports(idea, queries, plan, metrics, series, rows):
 
     add(
         "数据与可见时点",
-        "次级数据只取当时已发布或已入库的最近事件，修订按当时可见版本选择。摘要对应批准的开发对象。",
+        "事后观察，次级数据按事件时刻对齐，采用截至时点可见的最新修订。不能据此主张当时可交易。"
+        if observations
+        else "次级数据只取当时已发布或已入库的最近事件，修订按当时可见版本选择。摘要对应批准的开发对象。",
         "table",
         [
             ("别名", "text"),
@@ -749,7 +851,7 @@ def reports(idea, queries, plan, metrics, series, rows):
             ("截至", "text"),
             ("信号依赖", "text"),
             ("评价依赖", "text"),
-            ("最长沿用天数", "count"),
+            ("最长沿用秒数", "count"),
             ("SHA-256", "text"),
         ],
         [
@@ -771,7 +873,9 @@ def reports(idea, queries, plan, metrics, series, rows):
                     )
                 ),
                 "OHLCV / 交易日历" if k == plan["primary"] else "",
-                q.request.max_age_days,
+                q.request.max_age_days * 86400
+                if q.request.max_age_days is not None
+                else q.request.max_age_seconds,
                 q.ref.hex_digest,
             ]
             for k, q in queries.items()
@@ -809,6 +913,26 @@ def reports(idea, queries, plan, metrics, series, rows):
             for alias, c in metrics["coverage"].items()
         ],
     )
+    if minute:
+        add(
+            "分钟样本口径",
+            "期限与持有上限按实际 K 线计。年化按下列期数折算，短样本可能严重放大波动或收益。超出精确数值范围的年化留空。",
+            "table",
+            [
+                ("每年期数", "count"),
+                ("训练期数", "count"),
+                ("评价期数", "count"),
+                ("用途", "text"),
+            ],
+            [
+                [
+                    metrics["annual_periods"],
+                    metrics["training_signals"],
+                    metrics["validation_periods"],
+                    "仅事后观察" if observations else "开发验证",
+                ]
+            ],
+        )
     add(
         "计算样本与清单",
         "原始输入期与预热后的首个完整信号分开核对。日期按 UTC。",
@@ -926,6 +1050,8 @@ def reports(idea, queries, plan, metrics, series, rows):
         [("天数", "count")] + [(f"Q{i}", "percent") for i in range(1, 6)],
         [[h, *[g["mean_return"] for g in v["groups"]]] for h, v in hs.items()],
     )
+    if observations:
+        return items
     add(
         "五组逐日累计收益",
         "只复利次日开收盘毛收益，非本组日期空仓。全量计算，图表等距取样。",
@@ -959,7 +1085,12 @@ def reports(idea, queries, plan, metrics, series, rows):
             ]
         ),
     )
-    labels = ("高值", "低值", "每日", *(s.label for s in idea.evaluate.strategies))
+    labels = (
+        "高值",
+        "低值",
+        "对照" if minute or idea.evaluate.holding_bars != 1 else "每日",
+        *(s.label for s in idea.evaluate.strategies),
+    )
     add(
         "同一时期的策略净收益",
         "以验证期开始时为零。前三项采用相同成本与仓位规则，附加方案按各自配置试算。",

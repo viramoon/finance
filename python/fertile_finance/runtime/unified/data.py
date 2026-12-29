@@ -7,7 +7,7 @@ local mirror and cannot pass a path, URL, object name or execution venue.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 import re
@@ -31,6 +31,9 @@ from ..strategy_library import _private
 
 DAY = 86_400_000_000_000
 SECOND = 1_000_000_000
+MINUTE = 60 * SECOND
+CONTINUOUS = ("UTC", "24/7", "24x7")
+US_SESSIONS = ("XNYS", "XNAS", "NASDAQ", "NYSE")
 EPOCH = date(1970, 1, 1)
 INDEX = "research-dataset-index.v1.json"
 PRICE = {
@@ -232,6 +235,7 @@ class Source:
     kind: str | None = None
     max_age_days: int | None = None
     cleaning_sha256: str | None = None
+    max_age_seconds: int | None = None
 
     def __post_init__(self):
         require(0 <= day_ns(self.start) <= day_ns(self.end), "invalid UTC date range")
@@ -252,7 +256,71 @@ class Source:
             or (type(self.max_age_days) is int and self.max_age_days >= 0),
             "invalid max_age_days",
         )
+        require(
+            self.max_age_seconds is None
+            or (
+                self.max_age_days is None
+                and type(self.max_age_seconds) is int
+                and self.max_age_seconds >= 0
+            ),
+            "use a single nonnegative age limit in days or seconds",
+        )
         object.__setattr__(self, "fields", tuple(self.fields))
+
+
+@dataclass(frozen=True)
+class Demand:
+    """Explicit request for a verified data_only delivery, never an inferred missing-source fallback."""
+
+    instrument_id: str
+    start_date: str
+    end_date: str
+    frequency: str = "1d"
+    priority: int = 1
+    ttl: int = 86400
+    max_age_days: int | None = None
+    max_age_seconds: int | None = None
+
+    def __post_init__(self):
+        from ..research.data_request import DataPlan
+
+        now = int(time.time())
+        require(type(self.ttl) is int, "invalid request lifetime")
+        DataPlan(
+            self.instrument_id,
+            self.start_date,
+            self.end_date,
+            self.frequency,
+            now,
+            now + self.ttl,
+            self.priority,
+        )
+        require(
+            self.max_age_days is None
+            or type(self.max_age_days) is int
+            and self.max_age_days >= 0,
+            "invalid age in days",
+        )
+        require(
+            self.max_age_seconds is None
+            or self.max_age_days is None
+            and type(self.max_age_seconds) is int
+            and self.max_age_seconds >= 0,
+            "use one valid age limit",
+        )
+
+    def options(self):
+        return {
+            key: getattr(self, key)
+            for key in (
+                "instrument_id",
+                "start_date",
+                "end_date",
+                "frequency",
+                "priority",
+                "ttl",
+            )
+        }
 
 
 class Query:
@@ -325,6 +393,8 @@ class Query:
 
     def pin(self):
         kwargs = asdict(self.request)
+        if self.request.max_age_seconds is None:
+            kwargs.pop("max_age_seconds")
         if self.request.cleaning_sha256 is None:
             kwargs.pop("cleaning_sha256")
         return {
@@ -428,14 +498,16 @@ class Query:
     def rows(self):
         return [{k: r[k] for k in self.fields} for _, _, r in self._read(self.fields)]
 
-    def sessions(self, *, audit=None, facts=None):
-        """Daily research adapter. Never turn a missing, duplicate or late bar into a trade."""
+    def sessions(self, *, audit=None, facts=None, minute=False, observations=False):
+        """Default binding remains daily. Research must explicitly opt in to another clock."""
+        require(type(minute) is bool and type(observations) is bool, "invalid bar mode")
         require(
-            self.ref.kind == "dataset_bars" and self.manifest.frequency == "1d",
-            "expected a daily OHLCV development stream",
+            self.ref.kind == "dataset_bars"
+            and self.manifest.frequency == ("1m" if minute else "1d"),
+            "expected a matching OHLCV development stream",
         )
         require(
-            set(PRICE.values()) <= set(self.fields), "daily evaluation requires OHLCV"
+            set(PRICE.values()) <= set(self.fields), "bar evaluation requires OHLCV"
         )
         meta = {
             "timezone",
@@ -448,7 +520,8 @@ class Query:
         basis = None
         previous = None
         result = []
-        for stamp, visible, r in rows:
+        late = 0
+        for i, (stamp, visible, r) in enumerate(rows):
             current = tuple(r[k] for k in sorted(meta))
             if basis is None:
                 basis = current
@@ -458,23 +531,32 @@ class Query:
             )
             require(
                 all(
-                    isinstance(r[k], Decimal) and r[k].is_finite()
+                    (isinstance(r[k], Decimal) and r[k].is_finite())
+                    or (
+                        k == "volume_qty"
+                        and r[k] is None
+                        and self.request.instrument.startswith("index:")
+                    )
                     for k in PRICE.values()
                 )
-                and r["volume_qty"] >= 0,
+                and (r["volume_qty"] is None or r["volume_qty"] >= 0),
                 "incomplete bar",
             )
-            day = utc(stamp)[:10]
+            day = utc(stamp) if minute else utc(stamp)[:10]
             bar = {"date": day, **{k: _text(r[v]) for k, v in PRICE.items()}}
-            _ohlc(bar, previous)
-            # A backfill recorded much later cannot support a decision at the old close.
-            # Permit a processing delay only when the next open can be bounded.
+            _ohlc(bar, previous, minute=minute)
+            # A backfill after the next executable open is descriptive only.
             if visible > stamp:
+                if minute:
+                    timely = i + 1 < len(rows) and visible < rows[i + 1][0] - MINUTE
+                else:
+                    timely = visible < next_open(day, r["calendar"])
+                late += int(not timely)
                 require(
-                    visible < next_open(day, r["calendar"]),
+                    observations or timely,
                     "observation arrived too late for next open; recorded replay cannot use backfills",
                 )
-            if previous:
+            if previous and not minute:
                 require(
                     day_ns(day) - day_ns(previous) <= 7 * DAY,
                     "unexpected gap between daily observations",
@@ -488,7 +570,11 @@ class Query:
                 audit.append((stamp, stamp, visible, r["recorded_ts_ns"]))
             result.append((stamp, visible, bar))
             previous = day
-        if rows[0][2]["calendar"] in ("XNYS", "XNAS", "NASDAQ", "NYSE"):
+        calendar = rows[0][2]["calendar"]
+        annual = 365 if calendar in CONTINUOUS else 252
+        if minute:
+            annual = _minute_grid(result, calendar, self.end)
+        elif calendar in US_SESSIONS:
             # Missing trading dates would shift every forward label that spans them.
             import exchange_calendars as calendars
 
@@ -511,17 +597,55 @@ class Query:
                 "daily bar timestamp must be the actual US session close",
             )
         if facts is not None:
-            calendar = rows[0][2]["calendar"]
             facts.update(
+                late_for_next_open=late,
                 calendar=calendar,
-                annual_periods=365 if calendar in ("UTC", "24/7", "24x7") else 252,
+                annual_periods=annual,
                 adjustment_basis=rows[0][2]["adjustment_basis"],
                 revision=rows[0][2]["corporate_action_revision"],
             )
         return result
 
-    def bars(self):
-        return [b for _, _, b in self.sessions()]
+    def bars(self, *, minute=False):
+        return [b for _, _, b in self.sessions(minute=minute)]
+
+
+def _minute_grid(rows, calendar, cutoff):
+    stamps = [stamp for stamp, _, _ in rows]
+    if calendar in CONTINUOUS:
+        require(
+            stamps[0] % MINUTE in (0, MINUTE - 1)
+            and all(b - a == MINUTE for a, b in zip(stamps, stamps[1:])),
+            "missing or invalid continuous-market minute",
+        )
+        return 365 * 24 * 60
+    from ...data_layer.history_partitions import sessions, futures_days, futures_session
+
+    first, last = (date.fromisoformat(utc(v)[:10]) for v in (stamps[0], stamps[-1]))
+    if calendar in US_SESSIONS:
+        spans = sessions(first, last)
+        annual = 252 * 390
+        lower, upper = 0, cutoff
+    elif calendar == "CMES":
+        # A CME trade date can open on the previous UTC day.
+        spans = [
+            futures_session(d) for d in futures_days(first, last + timedelta(days=1))
+        ]
+        annual = 252 * 23 * 60
+        lower, upper = stamps[0], stamps[-1]
+    else:
+        raise ValueError("unrecognized minute calendar")
+    grid = (
+        v
+        for session in spans
+        for v in range(session.opens + MINUTE, session.closes + 1, MINUTE)
+        if lower <= v <= upper
+    )
+    require(
+        all(next(grid, None) == stamp for stamp in stamps) and next(grid, None) is None,
+        "missing minute or bar outside the exchange session",
+    )
+    return annual
 
 
 def next_open(day, calendar):

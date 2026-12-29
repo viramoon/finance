@@ -393,7 +393,8 @@ def validate(payload, transport):
         <= _stamp(d, "end", intraday)
         and (not intraday or d["frequency"] == "1m")
         and type(d["annual_periods"]) is int
-        and 1 <= d["annual_periods"] <= (1000000 if intraday else 366)
+        and 1 <= d["annual_periods"] <= (1000000 if d["frequency"] == "1m" else 366)
+        and (d["frequency"] != "1m" or intraday or r["verdict"] == "aborted")
         and parse_utc(d["as_of"]) <= parse_utc(r["registered_at"]) <= time.time_ns(),
         "invalid sample",
     )
