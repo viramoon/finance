@@ -123,6 +123,29 @@ class MarketOptions(unittest.TestCase):
         self.assertIsNone(reader.at(NAME, s.market_end).multiplier)
         self.assertEqual(self.catalog.version(s.version).deliverable_shares, D(150))
 
+    def test_mixed_coverage_never_exposes_partial_weighted_agreement(self):
+        from fertile_finance.data_layer.option_history.analysis import (
+            audit,
+            merge_audit,
+        )
+
+        data = audit()
+        pair = next(iter(data["tests"].values()))
+        pair.update(
+            signed=2,
+            agreed=1,
+            unpriced=1,
+            weighted=D(125),
+            agreed_weight=D(125),
+            squares=D(15625),
+            largest=D(125),
+        )
+        row = merge_audit([data])["comparisons"][0]
+        self.assertEqual(row["agreement"], "0.5")
+        self.assertEqual(row["unpriced"], 1)
+        for key in ("agreed_premium", "premium", "weighted", "effective", "max_weight"):
+            self.assertIsNone(row[key])
+
     def test_mixed_coverage_corrections_and_late_receipt(self):
         self.catalog.append([terms(revision_ns=START + 50_000_000)])
         rows = [

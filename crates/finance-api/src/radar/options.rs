@@ -369,6 +369,50 @@ fn decode_sample(r: &rusqlite::Row<'_>, i: usize) -> Result<Option<QuoteMatch>> 
         .transpose()
 }
 
+// Exposure audit belongs to the exact execution clock. The session summary
+// can include revisions published after individual prints.
+impl OptionPrintPage {
+    pub(super) fn bind_terms(&mut self, dir: &Path) -> Result<()> {
+        let mut terms = super::option_terms::Reader::open(dir);
+        let base = super::watermarks::eastern_minute_utc(self.session_date, 0)?
+            .timestamp_nanos_opt()
+            .context("invalid trade clock")?;
+        for row in &mut self.rows {
+            let at = base
+                .checked_add(i64::from(row.ms) * 1_000_000)
+                .context("invalid trade clock")?;
+            let name = format!(
+                "{}:{}:{}:{}",
+                self.root,
+                row.expiry,
+                mills(&row.strike).context("invalid strike")?,
+                row.right
+            );
+            let proof = terms.as_mut().and_then(|reader| reader.at(&name, at));
+            row.native_id = Some(name);
+            if let Some(t) = proof {
+                row.spec_version = Some(t.version);
+                row.multiplier = Some(t.multiplier);
+                row.contract_id = Some(t.contract_id);
+                row.underlying_id = Some(t.underlying_id);
+            } else {
+                row.amount_reason = Some("unknown_multiplier".into());
+                row.cluster = None;
+                row.unusual = false;
+            }
+        }
+        if self.unusual {
+            // Old pending shelves can include alerts computed using a root default.
+            // A page cannot attest that filter until the terms repair completes.
+            ensure!(
+                self.rows.iter().all(|r| r.unusual),
+                "unverified premium filter"
+            );
+        }
+        Ok(())
+    }
+}
+
 impl PrintQuery {
     fn prefix(&self) -> String {
         format!(
@@ -432,6 +476,12 @@ impl PrintQuery {
             let ms = r.get::<_, u32>(0)?;
             last = Some(format!("{prefix}{}.{}", ms, r.get::<_, i64>(1)?));
             rows.push(OptionPrint {
+                native_id: None,
+                contract_id: None,
+                underlying_id: None,
+                spec_version: None,
+                multiplier: None,
+                amount_reason: None,
                 ms,
                 expiry: r.get::<_, String>(2)?.parse()?,
                 strike: strike(r.get(3)?),
@@ -562,8 +612,18 @@ pub(crate) async fn option_prints(
 ) -> Result<Json<OptionPrintPage>, ApiError> {
     let q = parse(query)?;
     q.bounds().ok_or_else(invalid)?;
+    let dir = sources
+        .0
+        .radar
+        .as_ref()
+        .ok_or_else(unavailable)?
+        .options
+        .root
+        .clone();
     read(sources, &q.root.clone(), q.session_date, move |db, a| {
-        q.page(db, a)
+        let mut page = q.page(db, a)?;
+        page.bind_terms(&dir)?;
+        Ok(page)
     })
     .await
 }

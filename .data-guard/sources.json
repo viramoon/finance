@@ -596,10 +596,16 @@
       "source": "以 AccountCase 的临时账本和模拟适配器构造首单、部分成交和重启。PYTHONPATH=python:tests python -B -m unittest test_market_first_order 使用固定合成价格和乘数，没有外部采集。"
     },
     "tests/test_market_options.py": {
-      "sha256": "3d40a86ab58a1f43c8da837da6a08f456947e984e430f586967f96d77d808b65",
+      "sha256": "c390a1149c28a2be530de6afdf764578515c8a9032547eda2661f0208324f8f2",
       "generator": "tests/market_examples.py",
       "seed": "fixed",
       "source": "以 option 构造固定合约和调整条款，内存构造逐笔、修订和报价。PYTHONPATH=python:tests python -B -m unittest test_market_options 核对未知金额、覆盖与旧数据修复，不含供应商记录。"
+    },
+    "crates/finance-api/src/radar/options/tests.rs": {
+      "sha256": "5f820574c11ced29ea63551be65602a5e23df4901b540ae38247ef983fc9edb9",
+      "generator": "tests/market_radar_fixture.py",
+      "seed": "fixed",
+      "source": "手写合成成交，逐条核查固定交易时点、可见版本、不同执行价、未知乘数和到期。运行 cargo test --locked -p finance-api --lib radar::options::tests。用同一受控脚本生成临时合约目录。"
     }
   }
 }

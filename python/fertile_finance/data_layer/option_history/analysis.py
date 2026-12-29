@@ -157,9 +157,15 @@ def merge_audit(values):
                 quote_rate=ratio(s["same_quote"], s["quoted"]),
                 signed_rate=ratio(s["signed"], s["matched"]),
                 agreement=ratio(s["agreed"], s["signed"]),
-                weighted=ratio(s["agreed_weight"], s["weighted"]),
-                max_weight=ratio(s["largest"], s["weighted"]),
-                effective=ratio(s["weighted"] ** 2, s["squares"]),
+                weighted=None
+                if s["unpriced"]
+                else ratio(s["agreed_weight"], s["weighted"]),
+                max_weight=None
+                if s["unpriced"]
+                else ratio(s["largest"], s["weighted"]),
+                effective=None
+                if s["unpriced"]
+                else ratio(s["weighted"] ** 2, s["squares"]),
             )
         )
     return {**merged["counts"], "comparisons": comparisons}

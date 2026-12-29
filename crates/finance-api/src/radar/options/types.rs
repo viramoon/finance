@@ -42,6 +42,8 @@ pub struct PairComparison {
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 pub struct OptionSession {
+    pub priced_contracts: Option<u64>,
+    pub unpriced_contracts: Option<u64>,
     pub pending: bool,
     pub session_date: NaiveDate,
     pub prior_date: NaiveDate,
@@ -165,6 +167,12 @@ pub struct QuoteMatch {
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct OptionPrint {
+    pub native_id: Option<String>,
+    pub contract_id: Option<String>,
+    pub underlying_id: Option<String>,
+    pub spec_version: Option<String>,
+    pub multiplier: Option<u32>,
+    pub amount_reason: Option<String>,
     pub ms: u32,
     pub expiry: NaiveDate,
     pub strike: String,

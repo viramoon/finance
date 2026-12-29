@@ -32,7 +32,7 @@
 
 [ListingBook](../python/fertile_finance/data_layer/listing_directory.py) 核对 Nasdaq Trader 双目录、证券定义和正式行动。缺行不代表退市。普通新增、月周系列和行权价变化不调用模型。不能确定的公开事件可由 Web 提供候选，独立核验可信来源和正式证据后才追加。名录快照、增量及稳定 ID 索引与持有者根表分离。
 
-[实际条款](../python/fertile_finance/data_layer/option_terms.py)按产品、合约和时点读取。交易根、底层和资产类别要一同传递。焦点只影响优先级，近到期、每日实际合约、全市场和产品分片分别记覆盖。实际成交目录不能证明完整挂牌或报价。金额使用权利金乘数，行权乘数、交割股数和现金另存。无证明时不发金额告警、不贡献金额或 GEX。旧快照为不可变版本。用[修复游标](../python/fertile_finance/data_layer/option_history/repair.py)定位受影响分片并重新发布，证据仍缺时继续标为不可用。仅旧录制回放保留旧根级参数。
+[实际条款](../python/fertile_finance/data_layer/option_terms.py)按产品、合约和时点读取。交易根、底层和资产类别要一同传递。焦点只影响优先级，近到期、每日实际合约、全市场和产品分片分别记覆盖。实际成交目录不能证明完整挂牌或报价。逐笔明细按成交时间返回 native_id、spec_version 及 multiplier，不能拿当日乘数回填。比较样本中有未知金额时仍可统计方向一致性，金额加权一致性、最大权重和有效样本值保持空。金额使用权利金乘数，行权乘数、交割股数和现金另存。无证明时不发金额告警、不贡献金额或 GEX。旧快照为不可变版本。用[修复游标](../python/fertile_finance/data_layer/option_history/repair.py)定位受影响分片并重新发布，证据仍缺时继续标为不可用。仅旧录制回放保留旧根级参数。
 
 `GET /api/v1/market/radar/option-overlay` 传入 `symbol=listing_root` 和完整的 `listing_root`、`underlying_id`、`asset_class`。指数底层只取获准的 IBKR 指数，股票或 ETF 只取获准 MINI。核对引用来源、首次可用时间、缺口和链的实际 ID。总额缺失时展示已定价小计、已定价及缺价张数和原因。不可用的参考价不由旧 IB 股票或 Greeks 补齐。
 
