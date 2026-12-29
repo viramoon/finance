@@ -27,7 +27,9 @@ Finance 在开发端做离线计算和审批，在本机 API 读取已提交的�
 
 `GET /api/v1/factors/{id}/evaluations` 在训练和验证窗口给出 `rolling_ic_series` 与 `quantile_equity_series`。前者按实际决策截面计算 Spearman IC，逐日按期限列出，有效配对不足则缺项。后者按组从净值 1 开始，在下一估值日计入本期费后收益。缺少收益会截断该组后续净值。F8 没有独立的逐期留出揭示凭证，所以不发布留出曲线。每个期限和每个分组分别保留最近 1,500 个有效点。仅超量时给出 `series_truncated=true`。五组都齐备时同一窗口有 7,500 个净值点。
 
-小报告沿用 v1 内联格式。大报告先写 `evaluations/<sha256>.json`，核对完整内容后才替换 4 MiB 授权索引。API 在原索引检查通过后读取当前页的完整记录，验证文件摘要、概要和对象身份。一条完整评价至多 16 MiB，单页以 8 MiB 为目标且不会拆散单份评价。使用 `next_cursor` 翻页，即使实际条数小于 `limit`。
+小报告沿用 v1 内联格式。大报告先写 `evaluations/<sha256>.json`，核对完整内容后才替换 4 MiB 授权索引。每次查询先重读索引并核对所有因子和同行许可。API 从同一个已安全打开的文件读取长度和内容，单份上限 16 MiB。入页时核对实际长度、文件摘要、全部概要字段和逐点约束。若有 `object_ref`，还按发布器的键序从校验过的字段和逐点原文重算对象摘要。
+
+单页以 8 MiB 为目标，按 `version@evaluation_id` 的文本顺序放入完整评价。首份超过 8 MiB 时单独成页。下一份装不下时推迟到续页读取和校验正文。当前页读取成功只证明本页通过核验。即使返回条数少于 `limit`，也要保持筛选条件，把非空的 `next_cursor` 传给 `after` 续读。遇到 `factor_snapshot_invalid` 时核对同一索引及其引用的文件，不能跳过错误报告拼接后续页。
 
 `publish_screener` 接受有时区的 `as_of`、当前 `catalog`、`checked_ns`、`rankings` 和 `sections={ref: {universe: scores}}`。`scores` 覆盖整个合格截面，缺值用 `None`。`GET /api/v1/factors/screener` 排行保留各池信息与全量分布，明细分开存放。将 `factor_id`、固定 `version` 和 `universe` 三者一起传回才能取该池前 512 名。第 513 名以后仍参与分箱。同分按标的名排序。旧内联快照在原有边界内继续可读。
 

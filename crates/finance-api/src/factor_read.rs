@@ -36,8 +36,8 @@ static DECIMAL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$").unwrap());
 
 /// Exact fixed-point Decimal text at F8 precision.
-#[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
-#[serde(try_from = "String", into = "String")]
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+#[serde(try_from = "String")]
 #[schema(value_type = String, pattern = r"^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$")]
 struct FactorDecimal(String);
 
@@ -49,12 +49,6 @@ impl TryFrom<String> for FactorDecimal {
             .is_match(&value)
             .then_some(Self(value))
             .ok_or("expected finite research Decimal text")
-    }
-}
-
-impl From<FactorDecimal> for String {
-    fn from(value: FactorDecimal) -> Self {
-        value.0
     }
 }
 
@@ -363,7 +357,7 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    fn valid(&self) -> bool {
+    fn valid(&mut self) -> bool {
         if self.schema_version != 1 {
             return false;
         }
@@ -402,8 +396,7 @@ impl Snapshot {
                     let identity = (Some(&peer.data_version), &peer.access);
                     *identities.entry(key).or_insert(identity) == identity
                 })
-                && report.valid_projection()
-        })
+        }) && self.evaluations.iter_mut().all(FactorEvaluationItem::valid_projection)
     }
 }
 
@@ -446,7 +439,7 @@ fn load_snapshot(data_root: &FsPath) -> Result<Option<Snapshot>, ApiError> {
     if bytes.len() as u64 > MAX_BYTES {
         return Err(snapshot_invalid());
     }
-    let snapshot: Snapshot = serde_json::from_slice(&bytes).map_err(|_| snapshot_invalid())?;
+    let mut snapshot: Snapshot = serde_json::from_slice(&bytes).map_err(|_| snapshot_invalid())?;
     if !snapshot.valid() {
         return Err(snapshot_invalid());
     }
