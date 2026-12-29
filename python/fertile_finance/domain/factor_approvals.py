@@ -174,11 +174,11 @@ def _require_out_of_sample_evidence(
         )
     breadth = max(
         (
-            period.ic_pairs[1]
+            period.ic_pairs.get(1, 0)
             for window in report.windows
             if window.window.phase == "out_of_sample"
             for period in window.periods
-            if period.ic[1] is not None
+            if period.ic.get(1) is not None
         ),
         default=0,
     )

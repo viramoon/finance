@@ -1,6 +1,8 @@
 //! Minute-level evidence from the private staging ledgers. A read never queues
 //! a broker request, opens an archive, or infers trades from OI, quotes or Greeks.
+mod gaps;
 mod option;
+use crate::read_values::{GapReason, GapSpan};
 #[cfg(test)]
 mod reference_tests;
 #[cfg(test)]
@@ -56,6 +58,8 @@ pub struct MinuteCoverage {
     right: Option<String>,
     as_of: String,
     days: Vec<CoverageDay>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    gap_spans: Vec<GapSpan>,
     detail: Option<NaiveDate>,
     bars: Vec<CoverageBar>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -100,6 +104,7 @@ struct Day {
     date: NaiveDate,
     start: u16,
     mask: Vec<u8>,
+    option_gaps: Vec<Option<GapReason>>,
     state: &'static str,
     reason: Option<String>,
     detail: bool,
@@ -145,6 +150,8 @@ impl Day {
         now: Clock,
         is_option: bool,
         bars: &mut Vec<CoverageBar>,
+        gaps: &mut Vec<GapSpan>,
+        extra: u16,
     ) -> Result<CoverageDay> {
         let overnight = self.start == 0 && !is_option;
         if self.date == now.day || (overnight && self.date.pred_opt() == Some(now.day)) {
@@ -161,6 +168,7 @@ impl Day {
             }
             self.bars.retain(|v| v.minute < closed);
         }
+        self.append_gaps(gaps, is_option, extra, now.utc)?;
         bars.extend(self.bars);
         let out = CoverageDay {
             session_date: self.date,
@@ -235,6 +243,7 @@ impl CoverageQuery {
         }
         let mut bars = Vec::new();
         let mut days = Vec::new();
+        let mut gap_spans = Vec::new();
         for date in self.start.iter_days().take_while(|day| *day <= self.end) {
             let mut close = session::close(date, cfg);
             let mut origin = start;
@@ -261,6 +270,7 @@ impl CoverageQuery {
                 date,
                 start: origin,
                 mask: Vec::new(),
+                option_gaps: Vec::new(),
                 state: "closed",
                 reason: None,
                 detail: self.detail == Some(date),
@@ -274,13 +284,14 @@ impl CoverageQuery {
                     day.mask = vec![b'u'; usize::from(close + extra - origin)];
                     day.state = "unplanned";
                     if self.expiry.is_some() {
+                        day.option_gaps.resize(day.mask.len(), None);
                         option::load(&self, db, &mut day, has_bars)?;
                     } else {
                         underlying::load(&self, db, &mut day, asset)?;
                     }
                 }
             }
-            days.push(day.finish(now, self.expiry.is_some(), &mut bars)?);
+            days.push(day.finish(now, self.expiry.is_some(), &mut bars, &mut gap_spans, extra)?);
         }
         Ok(MinuteCoverage {
             access,
@@ -291,6 +302,7 @@ impl CoverageQuery {
             right: self.right,
             as_of: now.utc.to_rfc3339(),
             days,
+            gap_spans,
             detail: self.detail,
             bars,
             watermarks: None,

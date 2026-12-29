@@ -2,10 +2,20 @@
 mod drive;
 mod evidence;
 mod registry;
+mod reports;
+pub(crate) mod runtime;
+mod trials;
+mod views;
+use views::StudyQuery;
 pub mod v4;
 
 use crate::{ApiError, AppState, ErrorBody, error};
-use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
+use axum::{
+    Json, Router,
+    extract::{Query, State, rejection::QueryRejection},
+    http::StatusCode,
+    routing::get,
+};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -50,7 +60,7 @@ struct Request {
     baseline: Option<String>,
 }
 
-#[derive(Serialize, ToSchema)]
+#[derive(Clone, Default, Serialize, ToSchema)]
 pub struct StudyPreview {
     pub research_id: String,
     pub version: u32,
@@ -92,9 +102,82 @@ pub struct StudyFinding {
     pub turnover: String,
 }
 
-#[derive(Serialize, Deserialize, ToSchema)]
+// These fields are response-only. Old registries and signed manifests
+// cannot inject them. Reject even explicit nulls or empty lists. A serde
+// skip_deserializing attribute would also hide them from OpenAPI.
+fn projection_only<'de, D: serde::Deserializer<'de>, T>(_: D) -> std::result::Result<T, D::Error> {
+    Err(serde::de::Error::custom("Unexpected projected evidence"))
+}
+
+#[derive(Default, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StudyProgress {
+    #[serde(
+        default,
+        deserialize_with = "projection_only",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub observed_trials: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "projection_only",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub completed_shards: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "projection_only",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub total_shards: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "projection_only",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub failed_shards: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "projection_only",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub active_venue_tier: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "projection_only",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub lease_expires_at: Option<i64>,
+    #[serde(
+        default,
+        deserialize_with = "projection_only",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub frequency: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "projection_only",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub start_date: Option<chrono::NaiveDate>,
+    #[serde(
+        default,
+        deserialize_with = "projection_only",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub end_date: Option<chrono::NaiveDate>,
+    #[serde(
+        default,
+        deserialize_with = "projection_only",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub instrument_count: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "projection_only",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub source_coverage: Vec<drive::SourceCoverage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finding: Option<StudyFinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -130,8 +213,32 @@ pub struct StudyAction {
     pub created: i64,
 }
 
-#[derive(Serialize, ToSchema)]
+#[derive(Default, Serialize, ToSchema)]
 pub struct StudyEntry {
+    #[serde(skip)]
+    pub(super) withheld: bool,
+    #[serde(skip)]
+    pub(super) dispatch_digest: Option<String>,
+    #[serde(skip)]
+    pub(super) observation_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dispositions: Vec<reports::StudyDisposition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stage_timestamps: Vec<runtime::StudyStageTimestamp>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_ref: Option<crate::research_index::ResearchObjectRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub study_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round_number: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_plan_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hypothesis_summary: Option<String>,
     pub plan: StudyPreview,
     pub revision: u32,
     pub state: String,
@@ -144,13 +251,16 @@ pub struct StudyEntry {
     pub progress: Option<StudyProgress>,
 }
 
-#[derive(Serialize, ToSchema)]
+#[derive(Default, Serialize, ToSchema)]
 pub struct StudyIndex {
     pub items: Vec<StudyEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
 enum Problem {
+    Query,
     Invalid,
     Missing,
     Conflict,
@@ -159,6 +269,11 @@ enum Problem {
 impl Problem {
     fn api(self) -> ApiError {
         match self {
+            Self::Query => error(
+                StatusCode::BAD_REQUEST,
+                "invalid_study_query",
+                "Invalid research filters or cursor",
+            ),
             Self::Invalid => error(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "invalid_study",
@@ -229,7 +344,8 @@ fn compile(s: &str) -> Result<(Request, StudyPreview)> {
     let last = r.lookbacks.last().copied().ok_or(Problem::Invalid)?;
     let id = r.research_id.as_bytes();
     let (whole, fraction) = r.cost_bps.split_once('.').unwrap_or((&r.cost_bps, ""));
-    if !(1..=48).contains(&id.len())
+    if !crate::read_values::display_text(&r.research_id, 48)
+        || !(1..=48).contains(&id.len())
         || !id[0].is_ascii_lowercase()
         || !id
             .iter()
@@ -313,21 +429,20 @@ async fn blocking<T: Send + 'static>(
 }
 
 #[utoipa::path(get,path="/api/v1/research/plans",operation_id="list_studies",
- responses((status=200,body=StudyIndex),(status=503,body=ErrorBody)))]
+ params(StudyQuery),responses((status=200,body=StudyIndex),(status=400,body=ErrorBody),(status=503,body=ErrorBody)))]
 pub(crate) async fn index(
     State(s): State<AppState>,
+    query: std::result::Result<Query<StudyQuery>, QueryRejection>,
 ) -> std::result::Result<Json<StudyIndex>, ApiError> {
-    blocking(move || list(&s.research_root)).await
+    let Query(q) = query.map_err(|_| Problem::Query.api())?;
+    blocking(move || views::page(&s.research_root, q)).await
 }
 pub(crate) fn routes() -> Router<AppState> {
     Router::new().route("/api/v1/research/plans", get(index))
 }
 
 fn list(root: &Path) -> Result<StudyIndex> {
-    let mut items = drive::read(root)?;
-    items.extend(registry::list(root)?.items);
-    items.truncate(64);
-    Ok(StudyIndex { items })
+    views::page(root, StudyQuery::default())
 }
 
 /// The external research CLI only lists existing evidence and Drive progress.

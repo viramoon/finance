@@ -69,13 +69,22 @@ fn tasks(q: &CoverageQuery, db: &Connection, day: &mut Day) -> Result<()> {
             _ => anyhow::bail!("invalid option task"),
         };
         day.span(start, end, code)?;
+        // Permission belongs to this exact slice, not the day's highest-priority task.
+        let reason = row
+            .get::<_, Option<String>>(4)?
+            .as_deref()
+            .map(|s| cause(s).to_string());
+        let gap = match (state, reason.as_deref()) {
+            ("blocked", Some("not_entitled")) => Some(GapReason::NotSubscribed),
+            ("checked", _) => Some(GapReason::SettledSparse),
+            ("retry", _) => Some(GapReason::PendingBackfill),
+            _ => None,
+        };
+        day.option_gaps[usize::from(start - day.start)..usize::from(end - day.start)].fill(gap);
         if weight > priority {
             priority = weight;
             day.state = state;
-            day.reason = row
-                .get::<_, Option<String>>(4)?
-                .as_deref()
-                .map(|s| cause(s).to_string());
+            day.reason = reason;
         }
     }
     Ok(())

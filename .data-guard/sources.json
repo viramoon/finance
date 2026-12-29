@@ -272,10 +272,10 @@
       "source": "IB API 未提供金额时使用的正负 double 上界哨兵触发数值表检查。此处只有接口实现与常量，不含行情或账户记录。用 sh scripts/export-account-review-sources.sh 导出当前提交的源码。"
     },
     "tests/test_accounts_ledger.py": {
-      "sha256": "1529befe1d0735e45bbf032483b5258dee249c88b9d8f50806ec08ba30c3f34e",
+      "sha256": "d632f5c389a7fa465348784065ded87e51ad1291bdb6303b8139ac59e8253870",
       "generator": "scripts/export-account-review-sources.sh",
       "seed": "fixed",
-      "source": "手写的合成分批成交、手续费、时间和资金流水，验证逐笔收益、未知成本、去重、估值采样和回滚。在临时根运行 unittest，不连接外部服务。用 sh scripts/export-account-review-sources.sh 导出当前提交的源码。"
+      "source": "手写的合成分批成交、手续费、时间和资金流水，验证逐笔收益、未知成本、去重、估值采样和回滚。在临时根运行 unittest，不连接外部服务。用 sh scripts/export-account-review-sources.sh 导出当前提交的源码。同时用合成现金流、日末估值和缺失证据测试时间加权收益。"
     },
     "tests/test_accounts_providers.py": {
       "sha256": "f6d1d463c6d26c83a70f01c77315b584af1d6a5c3565de78fd9199597400e9c5",
@@ -356,16 +356,16 @@
       "source": "使用本地临时目录、模拟双副本、固定时刻和虚构合约，检查读回、不可变索引、空间保护、策略预热及恢复。使用 sh scripts/export-history-review-sources.sh 导出审查源码。"
     },
     "crates/finance-api/src/radar/coverage.rs": {
-      "sha256": "3feb5afd538f2ebeae6bfaf2eeda69124085c15b2510a6fd997b38d87ad8c16f",
+      "sha256": "cd0848020ee950c31d078392c1d8f751b6822813e09544528b9200eaff75341c",
       "generator": "scripts/export-ingest-review-sources.sh",
       "seed": "fixed",
-      "source": "分钟覆盖 DTO 和本地查询源码，只含时段边界与固定状态，无行情样本。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
+      "source": "分钟覆盖 DTO 和本地查询源码，只含时段边界与固定状态，无行情样本。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。缺口投影仅读已知时段和授权证据。"
     },
     "crates/finance-api/src/radar/coverage/tests.rs": {
-      "sha256": "eed1bf10cffcdf81718558fda76566c1f7c6624cc977fa7cfae8e8c335b01919",
+      "sha256": "92ffb7245c18c900b41c587f2cc1ef7527f4e8faa488bf8412d9945ce33b4c6c",
       "generator": "scripts/export-ingest-review-sources.sh",
       "seed": "fixed",
-      "source": "用内存 SQLite、虚构标的和固定价格验证授权、覆盖和分钟边界。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
+      "source": "用内存 SQLite、虚构标的和固定价格验证授权、覆盖和分钟边界。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。同时核对半开区间缺口和未知证据缺省。"
     },
     "python/fertile_finance/core/study_request.py": {
       "sha256": "f04df09807b964dfe92e6f77c9cae9aa7a72662470a78b5a3ad6ef21b8594964",
@@ -535,6 +535,18 @@
       "seed": "fixed",
       "source": "在临时目录中用 tests/unified_fixture.py 的固定整数与十进制公式生成每日 OHLC，另用常值合成价格验证训练损失、特征影响、同值校准与旧记录回读。不含采集行情或模型产物。用 sh scripts/export-study-review-sources.sh 导出源码，运行 PYTHONPATH=python:tests python -B -m unittest test_unified_forecasts 复验。"
     },
+    "tests/test_factor_views.py": {
+      "sha256": "89c595fc33d8f1d9304a011a55a116fd625af61899ff913c177f218505dfa5da",
+      "generator": "scripts/export-view-review-sources.sh",
+      "seed": "fixed",
+      "source": "仅用固定开发样本、虚构合约、十进制价格和手写矩阵，在临时目录验证许可、固定版本、分箱和摘要。使用 sh scripts/export-view-review-sources.sh 导出本提交源码并核对 SHA-256。"
+    },
+    "tests/test_ingest_plan_views.py": {
+      "sha256": "4ced0457a313f8a16226c8568dc4bfede55dd4eb86e4a490046285d725331df3",
+      "generator": "scripts/export-view-review-sources.sh",
+      "seed": "fixed",
+      "source": "用固定的合成计划、日期、供应商回执和临时 SQLite 账本，验证来源核对、分页、排除和无授权时的缺省。使用 sh scripts/export-view-review-sources.sh 导出本提交源码并核对 SHA-256。"
+    },
     "tests/test_accounts_execution.py": {
       "sha256": "fc5907cf28df83d996e2566f1ce353ef4271b0bdae98320937f84c786c66e88d",
       "generator": "scripts/export-account-review-sources.sh",
@@ -542,7 +554,7 @@
       "source": "用固定 XNYS 日历、合成 OHLC、双源表达式、神经参数、临时 SQLite 和本机行情套接字生成完全虚构的账户、策略及行情，使用受控 SDK 替身验证独立通道、止损与成交恢复。运行 PYTHONPATH=python:tests python -B -m unittest test_accounts_execution 可重现。执行 sh scripts/export-account-review-sources.sh 可导出测试源码和合成输入生成器。没有真实行情、账户或凭据。"
     },
     "crates/finance-api/tests/subaccount_execution_api.rs": {
-      "sha256": "ce4ce880b9285c347e516b930ee49a7550e222692b28b216680114c9487af942",
+      "sha256": "b1fb4900b0846c58aa03f9957c7194b7c404dfa833361e775a119711cd5bc8f4",
       "generator": "scripts/export-account-review-sources.sh",
       "seed": "fixed",
       "source": "固定虚构账户和风控档案由测试代码在临时 SQLite 内生成。使用本机内存 HTTP 服务核验并发换绑、身份修订与授权。以 cargo test --locked -p finance-api --test subaccount_execution_api 重现，无外部账户或订单。"

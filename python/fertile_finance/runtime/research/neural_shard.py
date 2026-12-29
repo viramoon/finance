@@ -396,7 +396,7 @@ def _candidate(index, model):
     )
 
 
-def verify_result(work, attempt, engine, raw, elapsed_ns):
+def verify_result(work, attempt, engine, raw, elapsed_ns, *, record_training=None):
     require(0 < len(raw) <= MAX_RESULT)
     artifact = decode(raw)
     require(isinstance(artifact, dict))
@@ -407,9 +407,17 @@ def verify_result(work, attempt, engine, raw, elapsed_ns):
     # samples, validation metrics, normalization constants or close prices.
     data = work.data
     configs = configurations(work.program.plan)
-    weights = [
-        kernel.fit(data["x"], data["y"], nn._spec(configs[i])) for i in work.trials
-    ]
+    histories = []
+    if record_training is not None:
+        # Replay using the same integer updates. No validation samples reach
+        # the worker. The complete worker result must still match bytewise.
+        replay = [nn.fit_history(configs[i], data) for i in work.trials]
+        weights = [w for w, _ in replay]
+        histories = [history for _, history in replay]
+    else:
+        weights = [
+            kernel.fit(data["x"], data["y"], nn._spec(configs[i])) for i in work.trials
+        ]
     require(raw == _result(engine, job, weights, peak))
     models = [
         nn._assemble(configs[i], data, w)
@@ -433,10 +441,13 @@ def verify_result(work, attempt, engine, raw, elapsed_ns):
         elapsed_ns,
         peak,
     )
+    if record_training is not None:
+        for candidate, history in zip(candidates, histories, strict=True):
+            record_training(candidate["model_sha256"], history)
     return calculation, models
 
 
-def execute(work, *, cli, session, scratch, timeout, gpu):
+def execute(work, *, cli, session, scratch, timeout, gpu, record_training=None):
     started = time.monotonic_ns()
     code = worker_bytes()
     require(digest(code) == work.program.worker_sha256)
@@ -468,7 +479,14 @@ def execute(work, *, cli, session, scratch, timeout, gpu):
             session, "/content/neural.result.json", dest, deadline=deadline
         )
         raw = read_file(dest, MAX_RESULT)
-    return verify_result(work, attempt, engine, raw, time.monotonic_ns() - started)
+    return verify_result(
+        work,
+        attempt,
+        engine,
+        raw,
+        time.monotonic_ns() - started,
+        record_training=record_training,
+    )
 
 
 def model_path(scope, key):

@@ -52,7 +52,7 @@ async fn request(
         .unwrap();
     let status = resp.status();
     let cache = resp.headers().get(CACHE_CONTROL).cloned();
-    let bytes = to_bytes(resp.into_body(), 2_000_000).await.unwrap();
+    let bytes = to_bytes(resp.into_body(), 8_000_000).await.unwrap();
     assert_eq!(cache.unwrap(), "private, no-store");
     (status, serde_json::from_slice(&bytes).unwrap())
 }
@@ -630,6 +630,22 @@ with SubAccountCoordinator(db_path, reset_execution_on_startup=False) as coord:
         "complete"
     );
 
+    let days = detail["daily_attribution_series"].as_array().unwrap();
+    let paper_day = days
+        .iter()
+        .find(|row| row["date"] == "2023-11-14" && row["sub_account_id"] == "strat_a")
+        .unwrap();
+    assert_eq!(paper_day["attribution"]["paper"]["event_count"], 1);
+    assert!(paper_day["attribution"]["paper"]["known_fees"].is_string());
+    assert!(paper_day["attribution"]["paper"]["unrealized_pnl"].is_null());
+    assert!(paper_day["attribution"]["live"]["net_realized_pnl"].is_null());
+    assert_eq!(
+        paper_day["attribution"]["live"]["completeness_status"],
+        "empty"
+    );
+    assert!(days.iter().any(|row| row["sub_account_id"] == "strat_a"
+        && row["attribution"]["simulation"]["completeness_status"] == "unknown"
+        && row["attribution"]["simulation"]["net_realized_pnl"].is_null()));
     let unknown = &detail["attribution"]["simulation"];
     assert_eq!(unknown["completeness_status"], "unknown");
     assert_eq!(
@@ -914,6 +930,108 @@ async fn overview_and_inflight_orders_are_complete_across_former_limits() {
             .map(|v| v["tracking_id"].as_str().unwrap())
             .collect()
     );
+}
+
+#[tokio::test]
+async fn daily_attribution_pages_whole_days_per_child_without_losing_historical_fills() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let api = app(&root, true);
+    let base = "/api/v1/accounts/subaccounts/history";
+    send(
+        &api, Method::POST, "/api/v1/accounts/subaccounts/entities",
+        Some(json!({"account_id":"history","environment":"paper","currency":"USD","verified_capital":"100000"})),
+        StatusCode::OK,
+    ).await;
+    let before = send(&api, Method::GET, base, None, StatusCode::OK).await;
+    assert!(before.get("daily_attribution_series").is_none());
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let program = r#"
+import os
+from pathlib import Path
+from fertile_finance.runtime.subaccount_coordinator import (
+    SubAccountCoordinator, default_subaccounts_db_path,
+)
+path = default_subaccounts_db_path(Path(os.environ["TEST_DATA_ROOT"]), create_dir=False)
+with SubAccountCoordinator(path, reset_execution_on_startup=False) as c:
+    for i in range(1501):
+        for child in ("alpha", "beta"):
+            c.record_backtest_or_simulation_attribution(
+                "history", venue_bucket="simulation", sub_account_id=child,
+                strategy_version_ref="alpha@v1", symbol="SYN.XNYS", event_ref=f"{child}.{i}",
+                at_ns=(1_546_300_800 + i * 86400) * 10**9, filled_shares=1, fill_price="1",
+                fee="0.00000000000000000000000000000001", realized_pnl="0.09", quote_known=True,
+            )
+    # Late-arriving correction to a day on a page boundary.
+    c.record_backtest_or_simulation_attribution(
+        "history", venue_bucket="simulation", sub_account_id="alpha",
+        strategy_version_ref="alpha@v1", symbol="SYN.XNYS", event_ref="extra",
+        at_ns=(1_546_300_800 + 86400) * 10**9 + 1, filled_shares=1, fill_price="1",
+        fee="0.00000000000000000000000000000002", realized_pnl="0.01", quote_known=True,
+    )
+"#;
+    let result = Command::new("python3")
+        .current_dir(&repo)
+        .args(["-B", "-c", program])
+        .env("PYTHONPATH", repo.join("python"))
+        .env("TEST_DATA_ROOT", &root)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    for child in ["alpha", "beta"] {
+        let uri = format!("{base}?daily_sub_account_id={child}&daily_limit=1500");
+        let page = send(&api, Method::GET, &uri, None, StatusCode::OK).await;
+        let rows = page["daily_attribution_series"].as_array().unwrap();
+        assert_eq!(rows.len(), 1500);
+        assert!(
+            rows.windows(2)
+                .all(|p| p[0]["date"].as_str() < p[1]["date"].as_str())
+        );
+        assert!(rows.iter().all(|r| r["sub_account_id"] == child));
+        assert_eq!(rows[0]["date"], "2019-01-02");
+        if child == "alpha" {
+            let entry = &rows[0]["attribution"]["simulation"];
+            assert_eq!(entry["event_count"], 2);
+            assert_eq!(entry["known_fees"], "0.00000000000000000000000000000003");
+            assert_eq!(entry["net_realized_pnl"], "0.1");
+        }
+        let next = page["daily_attribution_next_cursor"].as_str().unwrap();
+        let older = send(
+            &api,
+            Method::GET,
+            &format!("{uri}&daily_after={next}"),
+            None,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(
+            older["daily_attribution_series"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(older["daily_attribution_series"][0]["date"], "2019-01-01");
+        assert!(older.get("daily_attribution_next_cursor").is_none());
+        assert_eq!(older["attribution"], page["attribution"]);
+    }
+    for bad in [
+        "daily_limit=0",
+        "daily_limit=1501",
+        "daily_sub_account_id=du1234",
+        "daily_after=bad",
+        "path=bad",
+    ] {
+        send(
+            &api,
+            Method::GET,
+            &format!("{base}?{bad}"),
+            None,
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
 }
 
 #[tokio::test]

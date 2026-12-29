@@ -290,6 +290,21 @@ pub struct OptionOverlayContractRow {
 }
 
 #[derive(Debug, Serialize, ToSchema)]
+pub struct OptionTermPoint {
+    pub expiry: NaiveDate,
+    pub atm_strike: RadarDecimalText,
+    pub atm_iv: RadarDecimalText,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct OptionSmilePoint {
+    pub expiry: NaiveDate,
+    pub strike: RadarDecimalText,
+    pub right: String,
+    pub iv: RadarDecimalText,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
 pub struct OptionOverlayResponse {
     pub underlying_access: ProductPolicy,
     pub options_access: ProductPolicy,
@@ -302,6 +317,11 @@ pub struct OptionOverlayResponse {
     pub activity_summary: OptionOverlayActivitySummary,
     pub skew_summary: OptionOverlaySkewSummary,
     pub chain: Vec<OptionOverlayContractRow>,
+    /// Nearest positive observed IV per expiry. No interpolation across dates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub term_structure: Vec<OptionTermPoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub smile_points: Vec<OptionSmilePoint>,
 }
 
 pub(crate) fn valid_cause_slug(key: &str) -> bool {
@@ -459,7 +479,10 @@ fn retry_dt_from_ms(ms: Option<i64>, now: DateTime<Utc>) -> Option<DateTime<Utc>
     (dt >= min_dt && dt <= now + Duration::days(366)).then_some(dt)
 }
 
-fn eastern_minute_utc(day: NaiveDate, minute_from_midnight: u16) -> Result<DateTime<Utc>> {
+pub(super) fn eastern_minute_utc(
+    day: NaiveDate,
+    minute_from_midnight: u16,
+) -> Result<DateTime<Utc>> {
     let base_utc = day.and_hms_opt(0, 0, 0).context("invalid date")?.and_utc()
         + Duration::minutes(i64::from(minute_from_midnight));
     let shifted = option_market_time(base_utc)?;
@@ -1957,6 +1980,52 @@ struct ContractOverlayAcc {
     last_print: Option<(u32, i64, i64, i64)>,
 }
 
+type VisibleContracts = BTreeMap<(NaiveDate, i64, String), ContractOverlayAcc>;
+
+/// Reuse the already PIT-filtered ledger. Include both rights and choose a
+/// deterministic nearest strike independently for every represented expiry.
+fn option_surface(
+    contracts: &VisibleContracts,
+    spot: Option<Decimal>,
+) -> (Vec<OptionTermPoint>, Vec<OptionSmilePoint>) {
+    let mut points = BTreeMap::new();
+    for ((expiry, mills, right), acc) in contracts {
+        if let Some(iv) = acc.iv.filter(|v| *v > Decimal::ZERO) {
+            let strike = Decimal::new(*mills, 3);
+            points
+                .entry(*expiry)
+                .or_insert_with(Vec::new)
+                .push((strike, right, iv));
+        }
+    }
+    let mut terms = Vec::new();
+    let mut smile = Vec::new();
+    for (expiry, mut marks) in points.into_iter().take(128) {
+        if let Some(spot) = spot.filter(|v| *v > Decimal::ZERO) {
+            marks.sort_by_key(|(strike, right, _)| ((*strike - spot).abs(), *strike, *right));
+            let (strike, _, iv) = marks[0];
+            terms.push(OptionTermPoint {
+                expiry,
+                atm_strike: RadarDecimalText::from_decimal(strike),
+                atm_iv: RadarDecimalText::from_decimal(iv),
+            });
+        }
+        marks.truncate(64);
+        marks.sort_by_key(|(strike, right, _)| (*strike, *right));
+        smile.extend(
+            marks
+                .into_iter()
+                .map(|(strike, right, iv)| OptionSmilePoint {
+                    expiry,
+                    strike: RadarDecimalText::from_decimal(strike),
+                    right: right.to_owned(),
+                    iv: RadarDecimalText::from_decimal(iv),
+                }),
+        );
+    }
+    (terms, smile)
+}
+
 fn ratio_8dp(numer: Decimal, denom: Decimal) -> Option<RadarDecimalText> {
     if denom.is_zero() {
         return None;
@@ -2384,18 +2453,13 @@ pub(crate) async fn radar_option_overlay(
                             .quote_ts_ns
                             .map_or(greek_ts_ns, |prev| prev.max(greek_ts_ns)),
                     );
-                    entry.iv = val
-                        .get("iv")
+                    let mark = |key| val.get(key)
                         .and_then(serde_json::Value::as_str)
-                        .and_then(|s| Decimal::from_str(s).ok());
-                    entry.gamma = val
-                        .get("gamma")
-                        .and_then(serde_json::Value::as_str)
-                        .and_then(|s| Decimal::from_str(s).ok());
-                    entry.greek_spot = val
-                        .get("spot")
-                        .and_then(serde_json::Value::as_str)
-                        .and_then(|s| Decimal::from_str(s).ok());
+                        .filter(|s| EXACT_DECIMAL_RE.is_match(s))
+                        .and_then(|s| Decimal::from_str_exact(s).ok());
+                    entry.iv = mark("iv").filter(|v| *v > Decimal::ZERO);
+                    entry.gamma = mark("gamma");
+                    entry.greek_spot = mark("spot").filter(|v| *v > Decimal::ZERO);
                 }
             }
         }
@@ -2525,6 +2589,7 @@ pub(crate) async fn radar_option_overlay(
                 (None, None, None, None)
             };
 
+        let (term_structure, smile_points) = option_surface(&contracts_map, reference_spot_dec);
         let visible_contracts = u32::try_from(contracts_map.len()).unwrap_or(u32::MAX);
         let mut ordered_contracts: Vec<_> = contracts_map.into_iter().collect();
         if let Some(spot) = reference_spot_dec {
@@ -2602,6 +2667,8 @@ pub(crate) async fn radar_option_overlay(
                 put_call_iv_skew: put_call_skew,
             },
             chain,
+            term_structure,
+            smile_points,
         })
     })
     .await
@@ -2770,6 +2837,38 @@ mod tests {
         db.execute("UPDATE owner SET license='different'", [])
             .unwrap();
         assert!(read().0.is_none());
+    }
+
+    #[test]
+    fn iv_grid_uses_observed_marks_only_and_a_separate_nearest_strike_per_expiry() {
+        let mut quotes = VisibleContracts::new();
+        for (expiry, strike, right, iv) in [
+            ("2025-11-28", 101_000, "C", Some(20)),
+            ("2025-11-28", 99_000, "P", Some(19)),
+            ("2025-11-28", 99_000, "C", Some(18)),
+            ("2025-11-28", 100_000, "C", None),
+            ("2025-12-19", 105_000, "C", Some(16)),
+            ("2026-01-30", 90_000, "C", Some(-3)),
+        ] {
+            quotes.insert(
+                (expiry.parse().unwrap(), strike, right.to_owned()),
+                ContractOverlayAcc {
+                    iv: iv.map(|n| Decimal::new(n, 2)),
+                    ..Default::default()
+                },
+            );
+        }
+        let (terms, smile) = option_surface(&quotes, Some(Decimal::from(100)));
+        assert_eq!(terms.len(), 2);
+        assert_eq!(terms[0].atm_strike.as_str(), "99");
+        assert_eq!(terms[0].atm_iv.as_str(), "0.18");
+        assert_eq!(terms[1].atm_iv.as_str(), "0.16");
+        assert_eq!(smile.len(), 4);
+        assert_eq!(smile[0].right, "C");
+        assert_eq!(smile[1].right, "P");
+        let (terms, smile) = option_surface(&quotes, None);
+        assert!(terms.is_empty());
+        assert_eq!(smile.len(), 4);
     }
 
     #[test]

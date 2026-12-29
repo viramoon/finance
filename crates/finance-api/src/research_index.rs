@@ -10,7 +10,13 @@ use axum::{
 };
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use regex::Regex;
+pub mod correlations;
+mod metrics;
+mod sections;
+use crate::read_values::display_text;
+use crate::research_plans::runtime::{self, ActivePlanBinding};
 use rust_decimal::Decimal;
+pub use sections::HistogramBin;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
@@ -355,6 +361,11 @@ pub struct FactorUniverseScreener {
     pub label: String,
     pub traded_value_currency: Option<String>,
     pub rows: Vec<FactorInstrumentRankRow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub histogram_bins: Vec<HistogramBin>,
+    #[serde(default, skip_serializing)]
+    #[schema(ignore)]
+    section_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
@@ -392,7 +403,7 @@ impl FactorScreenerItem {
                 self.object_ref.kind.as_str(),
                 "factor_definition" | "factor_panel"
             )
-            || self.title.trim().is_empty()
+            || !display_text(&self.title, 160)
             || self.tradable
             || self.review_state == ResearchReviewState::Revoked
             || !STUDY_DIGEST_RE.is_match(&self.study_digest)
@@ -412,6 +423,7 @@ impl FactorScreenerItem {
             return false;
         }
         if self.turnover.negative()
+            || self.rank_ic.magnitude_exceeds(1)
             || self
                 .max_pairwise_corr
                 .as_ref()
@@ -424,7 +436,7 @@ impl FactorScreenerItem {
             return false;
         }
         for uni in &self.universes {
-            if !SOURCE_SLUG_RE.is_match(&uni.id) || uni.label.trim().is_empty() {
+            if !SOURCE_SLUG_RE.is_match(&uni.id) || !uni.valid_section() {
                 return false;
             }
             let mut seen_inst = HashSet::new();
@@ -472,7 +484,7 @@ impl ScreenerSnapshotFile {
     }
 }
 
-#[derive(Deserialize, IntoParams)]
+#[derive(Clone, Deserialize, IntoParams)]
 #[serde(deny_unknown_fields)]
 #[into_params(parameter_in = Query)]
 pub struct FactorScreenerQuery {
@@ -511,6 +523,7 @@ fn read_bounded_file(root: &Path, relative: &Path, max_bytes: u64) -> io::Result
 }
 
 fn load_screener_snapshot(
+    query: &FactorScreenerQuery,
     data_root: &Path,
     research_root: &Path,
 ) -> Result<Option<ScreenerSnapshotFile>, ApiError> {
@@ -536,7 +549,7 @@ fn load_screener_snapshot(
     ] {
         match read_bounded_file(root, rel, MAX_INDEX_BYTES) {
             Ok(Some(bytes)) => {
-                found_bytes = Some(bytes);
+                found_bytes = Some((bytes, root, rel));
                 break;
             }
             Ok(None) => continue,
@@ -544,10 +557,12 @@ fn load_screener_snapshot(
             Err(_) => return Err(unreadable_err()),
         }
     }
-    let Some(bytes) = found_bytes else {
+    let Some((bytes, root, rel)) = found_bytes else {
         return Ok(None);
     };
-    let snap: ScreenerSnapshotFile = serde_json::from_slice(&bytes).map_err(|_| invalid_err())?;
+    let mut snap: ScreenerSnapshotFile =
+        serde_json::from_slice(&bytes).map_err(|_| invalid_err())?;
+    sections::resolve(&mut snap, query, data_root, research_root, (root, rel))?;
     if !snap.valid() {
         return Err(invalid_err());
     }
@@ -562,6 +577,7 @@ fn load_screener_snapshot(
     responses(
         (status = 200, body = FactorScreenerResponse),
         (status = 400, body = ErrorBody),
+        (status = 403, body = ErrorBody),
         (status = 500, body = ErrorBody)
     )
 )]
@@ -628,16 +644,18 @@ pub(crate) async fn factor_screener(
 
     let data_root = app.data_root.clone();
     let research_root = app.research_root.clone();
-    let snapshot =
-        tokio::task::spawn_blocking(move || load_screener_snapshot(&data_root, &research_root))
-            .await
-            .map_err(|_| {
-                error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "factor_screener_unreadable",
-                    "Cannot read factor screener snapshot",
-                )
-            })??;
+    let query = q.clone();
+    let snapshot = tokio::task::spawn_blocking(move || {
+        load_screener_snapshot(&query, &data_root, &research_root)
+    })
+    .await
+    .map_err(|_| {
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "factor_screener_unreadable",
+            "Cannot read factor screener snapshot",
+        )
+    })??;
 
     let Some(snap) = snapshot else {
         return Ok(Json(FactorScreenerResponse {
@@ -801,6 +819,8 @@ pub struct ResearchArtifactMetadata {
     pub sample_interval: Option<SampleIntervalSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub data_gaps: Vec<DataGapSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gap_spans: Vec<crate::read_values::GapSpan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validation_and_holdout: Option<ValidationHoldoutSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -813,6 +833,15 @@ pub struct ResearchArtifactMetadata {
 
 impl ResearchArtifactMetadata {
     fn valid(&self) -> bool {
+        if !crate::read_values::valid_spans(&self.gap_spans)
+            || self.title.as_deref().is_some_and(|t| !display_text(t, 256))
+            || self
+                .hypothesis
+                .as_deref()
+                .is_some_and(|t| !display_text(t, 2048))
+        {
+            return false;
+        }
         if let Some(src) = &self.source_reference {
             // Never permit raw host filesystem paths in source_reference!
             if src.source_ref.starts_with('/')
@@ -828,7 +857,16 @@ impl ResearchArtifactMetadata {
             return false;
         }
         if let Some(vh) = &self.validation_and_holdout {
-            if !vh.holdout_revealed && (vh.holdout_score.is_some() || vh.holdout_reveal_count > 0) {
+            if vh
+                .primary_metric
+                .as_deref()
+                .is_some_and(|t| !display_text(t, 96))
+                || !vh.holdout_revealed
+                    && (vh.holdout_score.is_some()
+                        || vh.holdout_reveal_count > 0
+                        || vh.holdout_revealed_at.is_some())
+                || vh.holdout_revealed_at.is_some_and(|at| at > Utc::now())
+            {
                 return false;
             }
             if vh.holdout_revealed && vh.holdout_reveal_count == 0 {
@@ -910,7 +948,7 @@ struct RawEnvelopeRecord {
 
 type Slot = (String, String, String);
 
-struct LoadedResearchGraph {
+pub(crate) struct LoadedResearchGraph {
     active_release_id: Option<String>,
     manifest_digest: Option<String>,
     lineage_digest: Option<String>,
@@ -925,6 +963,7 @@ struct LoadedResearchGraph {
     reverse_consumers: BTreeMap<Slot, Vec<ResearchObjectRef>>,
     legacy_aliases: BTreeMap<Slot, Vec<String>>,
     metadata_by_slot: BTreeMap<Slot, ResearchArtifactMetadata>,
+    displayable: BTreeSet<Slot>,
 }
 
 impl LoadedResearchGraph {
@@ -937,6 +976,7 @@ impl LoadedResearchGraph {
             reverse_consumers: BTreeMap::new(),
             legacy_aliases: BTreeMap::new(),
             metadata_by_slot: BTreeMap::new(),
+            displayable: BTreeSet::new(),
         }
     }
 
@@ -1174,6 +1214,20 @@ fn load_research_graph(
     data_root: &Path,
     research_root: &Path,
 ) -> Result<LoadedResearchGraph, ApiError> {
+    load_graph(data_root, research_root, false)
+}
+
+/// Private SDK catalogs can substantiate an approved result. They are not
+/// standalone editions of the published catalog or lineage endpoints.
+pub(crate) fn load_study_graph(root: &Path) -> Result<LoadedResearchGraph, ApiError> {
+    load_graph(root, root, true)
+}
+
+fn load_graph(
+    data_root: &Path,
+    research_root: &Path,
+    include_sdk: bool,
+) -> Result<LoadedResearchGraph, ApiError> {
     let invalid_err = || {
         error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1248,7 +1302,10 @@ fn load_research_graph(
             Path::new("lineage-index.v1.json"),
             Path::new("catalog/object-catalog.v1.json"),
             Path::new("object-catalog.v1.json"),
-        ] {
+        ]
+        .into_iter()
+        .chain(include_sdk.then_some(Path::new("catalog/object_catalog.v1.json")))
+        {
             match read_bounded_file(root, rel, MAX_INDEX_BYTES) {
                 Ok(Some(bytes)) => {
                     chosen_root = Some(root);
@@ -1370,9 +1427,7 @@ fn load_research_graph(
         {
             return Err(invalid_err());
         }
-        if let Some((existing, _, _)) = by_slot.get(&slot)
-            && existing.object_ref.digest != raw.object_ref.digest
-        {
+        if by_slot.contains_key(&slot) {
             return Err(invalid_err());
         }
 
@@ -1448,8 +1503,11 @@ fn load_research_graph(
                 let Some(slot) = parse_metadata_key_to_slot(k) else {
                     continue;
                 };
-                if !by_slot.contains_key(&slot) {
+                let Some((env, _, _)) = by_slot.get(&slot) else {
                     continue;
+                };
+                if k.contains('#') && k != &env.canonical_uri {
+                    return Err(invalid_err());
                 }
                 let meta: ResearchArtifactMetadata =
                     serde_json::from_value(v.clone()).map_err(|_| invalid_err())?;
@@ -1458,16 +1516,6 @@ fn load_research_graph(
                 }
                 metadata_by_slot.insert(slot, meta);
             }
-        }
-    }
-
-    // Synthesize fallback metadata from drive_library_migration compat-record.v1.json if available
-    for (slot, (env, _, _)) in &by_slot {
-        if !metadata_by_slot.contains_key(slot)
-            && let Some(meta) =
-                synthesize_compat_metadata(base_root, release_prefix.as_deref(), &env.object_ref)
-        {
-            metadata_by_slot.insert(slot.clone(), meta);
         }
     }
 
@@ -1518,7 +1566,7 @@ fn load_research_graph(
         reverse_consumers.insert(slot.clone(), consumers);
     }
 
-    Ok(LoadedResearchGraph {
+    let mut graph = LoadedResearchGraph {
         active_release_id,
         manifest_digest,
         lineage_digest,
@@ -1526,7 +1574,28 @@ fn load_research_graph(
         reverse_consumers,
         legacy_aliases,
         metadata_by_slot,
-    })
+        displayable: BTreeSet::new(),
+    };
+    graph.resolve_permissions(Utc::now().timestamp_nanos_opt().ok_or_else(invalid_err)?);
+    for (slot, (env, _, _)) in &graph.by_slot {
+        if !graph.displayable.contains(slot) {
+            continue;
+        }
+        if let Some(metadata) = graph.metadata_by_slot.get(slot) {
+            if metadata.gap_spans.iter().any(|span| {
+                span.end
+                    .timestamp_nanos_opt()
+                    .is_none_or(|end| end > env.as_of_ns)
+            }) {
+                return Err(invalid_err());
+            }
+        } else if let Some(meta) =
+            synthesize_compat_metadata(base_root, release_prefix.as_deref(), &env.object_ref)
+        {
+            graph.metadata_by_slot.insert(slot.clone(), meta);
+        }
+    }
+    Ok(graph)
 }
 
 fn parse_offset_cursor(cursor: Option<&str>) -> Option<usize> {
@@ -1749,6 +1818,16 @@ pub struct ResearchLineageNeighbor {
     pub envelope: Option<ResearchEnvelopeView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<ResearchArtifactMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub combination_weight: Option<ResearchDecimalText>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deflated_score: Option<ResearchDecimalText>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_score: Option<ResearchDecimalText>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_metric: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, ToSchema)]
@@ -1874,7 +1953,7 @@ pub(crate) async fn research_lineage(
         while let Some((from_ref, cur_ref, dist)) = queue.pop_front() {
             edge_set.insert(ResearchLineageEdge {
                 edge_type: "depends_on".to_owned(),
-                from: from_ref,
+                from: from_ref.clone(),
                 to: cur_ref.clone(),
             });
             let cur_slot = cur_ref.slot();
@@ -1885,20 +1964,13 @@ pub(crate) async fn research_lineage(
                 .by_slot
                 .get(&cur_slot)
                 .filter(|(env, _, _)| env.object_ref.digest == cur_ref.digest);
-            let env_opt = target_entry.map(|(env, _, _)| env.clone());
-            let meta_opt = if env_opt.is_some() {
-                graph.metadata_by_slot.get(&cur_slot).cloned()
-            } else {
-                None
-            };
-            forward_neighbors.push(ResearchLineageNeighbor {
-                object_ref: cur_ref.clone(),
-                distance: dist,
-                relation: "depends_on".to_owned(),
-                tainted_license: tainted_slots.contains(&cur_slot),
-                envelope: env_opt,
-                metadata: meta_opt,
-            });
+            forward_neighbors.push(graph.neighbor(
+                &cur_ref,
+                &from_ref,
+                dist,
+                "depends_on",
+                tainted_slots.contains(&cur_slot),
+            ));
             if transitive && let Some((_env, next_deps, _)) = target_entry {
                 for next_dep in next_deps {
                     queue.push_back((cur_ref.clone(), next_dep.clone(), dist.saturating_add(1)));
@@ -1948,24 +2020,17 @@ pub(crate) async fn research_lineage(
                 .by_slot
                 .get(&consumer_slot)
                 .filter(|(env, _, _)| env.object_ref.digest == consumer_ref.digest);
-            let env_opt = target_entry.map(|(env, _, _)| env.clone());
-            let meta_opt = if env_opt.is_some() {
-                graph.metadata_by_slot.get(&consumer_slot).cloned()
-            } else {
-                None
-            };
-            reverse_neighbors.push(ResearchLineageNeighbor {
-                object_ref: consumer_ref.clone(),
-                distance: dist,
-                relation: if is_direct_output {
-                    "produced_output".to_owned()
+            reverse_neighbors.push(graph.neighbor(
+                &consumer_ref,
+                &upstream_ref,
+                dist,
+                if is_direct_output {
+                    "produced_output"
                 } else {
-                    "consumed_by".to_owned()
+                    "consumed_by"
                 },
-                tainted_license: tainted_slots.contains(&consumer_slot),
-                envelope: env_opt,
-                metadata: meta_opt,
-            });
+                tainted_slots.contains(&consumer_slot),
+            ));
             if transitive
                 && target_entry.is_some()
                 && let Some(next_consumers) = graph.reverse_consumers.get(&consumer_slot)
@@ -2063,6 +2128,8 @@ pub enum NodeVerificationMode {
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ColabDispatcherCapacityView {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_plans: Vec<ActivePlanBinding>,
     pub status: DispatcherStatus,
     pub active_colab_sessions: u32,
     pub max_colab_sessions: u32,
@@ -2079,6 +2146,7 @@ impl ColabDispatcherCapacityView {
     fn unconfigured() -> Self {
         Self {
             status: DispatcherStatus::Unconfigured,
+            active_plans: Vec::new(),
             active_colab_sessions: 0,
             max_colab_sessions: 0,
             available_tiers: Vec::new(),
@@ -2094,6 +2162,8 @@ impl ColabDispatcherCapacityView {
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ResearchNodeCapacityView {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_plans: Vec<ActivePlanBinding>,
     pub node_id: String,
     pub state: ResearchNodeState,
     pub gpu_model: Option<String>,
@@ -2118,6 +2188,8 @@ pub struct ResearchCapacityResponse {
 
 #[derive(Deserialize)]
 struct RawCapacityFile {
+    #[serde(default)]
+    active_plans: Vec<ActivePlanBinding>,
     #[serde(default)]
     observed_at: Option<DateTime<Utc>>,
     #[serde(default)]
@@ -2147,6 +2219,8 @@ struct RawCapacityFile {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawDispatcherBlock {
+    #[serde(default)]
+    active_plans: Vec<ActivePlanBinding>,
     status: DispatcherStatus,
     active_colab_sessions: u32,
     max_colab_sessions: u32,
@@ -2265,6 +2339,7 @@ fn parse_node_entry(
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
         return Ok(ResearchNodeCapacityView {
+            active_plans: Vec::new(),
             node_id: node_id.to_owned(),
             state,
             gpu_model,
@@ -2331,7 +2406,7 @@ fn parse_node_entry(
     Ok(view)
 }
 
-fn load_capacity_snapshot(
+pub(crate) fn load_capacity_snapshot(
     data_root: &Path,
     research_root: &Path,
     now: DateTime<Utc>,
@@ -2353,15 +2428,54 @@ fn load_capacity_snapshot(
 
     let mut found_bytes: Option<Vec<u8>> = None;
     let mut found_root: Option<&Path> = None;
-    for (root, rel) in [
-        (research_root, Path::new("capacity/dispatcher.v1.json")),
+    let explicit = std::env::var_os(runtime::ROOT_ENV).is_some();
+    let projection = runtime::location(research_root).ok_or_else(invalid_err)?;
+    // With an explicitly isolated controller, never silently fall back to
+    // the last observation of a different installation.
+    let sources = [
+        (
+            projection.as_path(),
+            Path::new("capacity/dispatcher.v1.json"),
+        ),
         (research_root, Path::new("colab_dispatcher_status.json")),
         (research_root, Path::new("research_dispatcher.json")),
         (
             data_root,
             Path::new("finance-state/research-capacity/dispatcher.v1.json"),
         ),
-    ] {
+    ];
+    for (root, rel) in sources
+        .into_iter()
+        .take(if explicit { 1 } else { sources.len() })
+    {
+        if explicit {
+            use std::os::unix::fs::MetadataExt;
+            let Some(_dir) = read_store::private_directory(root, Path::new("capacity"), false)
+                .map_err(|_| unreadable_err())?
+            else {
+                break;
+            };
+            let Some(file) = read_store::open_file(root, rel).map_err(|_| unreadable_err())? else {
+                break;
+            };
+            let meta = file.metadata().map_err(|_| unreadable_err())?;
+            if meta.uid() != rustix::process::geteuid().as_raw()
+                || meta.mode() & 0o077 != 0
+                || meta.nlink() != 1
+                || meta.len() > MAX_CAPACITY_BYTES
+            {
+                return Err(invalid_err());
+            }
+            let mut bytes = Vec::new();
+            file.take(MAX_CAPACITY_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| unreadable_err())?;
+            if bytes.len() as u64 > MAX_CAPACITY_BYTES {
+                return Err(invalid_err());
+            }
+            found_bytes = Some(bytes);
+            break;
+        }
         match read_bounded_file(root, rel, MAX_CAPACITY_BYTES) {
             Ok(Some(bytes)) => {
                 found_bytes = Some(bytes);
@@ -2413,6 +2527,7 @@ fn load_capacity_snapshot(
     let (
         observed_at,
         disp_status,
+        mut active_plans,
         active_sessions,
         max_sessions,
         mut tiers,
@@ -2430,6 +2545,7 @@ fn load_capacity_snapshot(
             (
                 parsed.observed_at,
                 d.status,
+                d.active_plans,
                 d.active_colab_sessions,
                 d.max_colab_sessions,
                 d.available_tiers,
@@ -2446,6 +2562,7 @@ fn load_capacity_snapshot(
             (
                 parsed.observed_at,
                 st,
+                parsed.active_plans,
                 act,
                 max_s,
                 parsed.available_tiers.unwrap_or_default(),
@@ -2460,6 +2577,7 @@ fn load_capacity_snapshot(
         (
             None,
             DispatcherStatus::Unconfigured,
+            Vec::new(),
             0_u32,
             0_u32,
             Vec::new(),
@@ -2485,7 +2603,8 @@ fn load_capacity_snapshot(
         }
     }
 
-    if active_sessions > max_sessions
+    if active_plans.len() > 1024
+        || active_sessions > max_sessions
         || max_sessions > 1024
         || reaped_orphans > MAX_SAFE_INT
         || reap_at.is_some_and(|t| t < min_dt || t > max_obs)
@@ -2503,7 +2622,37 @@ fn load_capacity_snapshot(
 
     let mut nodes_by_id: BTreeMap<String, ResearchNodeCapacityView> = BTreeMap::new();
     for raw_node in &raw_nodes {
-        let node = parse_node_entry(raw_node, now).map_err(|_| invalid_err())?;
+        let mut node = parse_node_entry(raw_node, now).map_err(|_| invalid_err())?;
+        if !display_text(&node.node_id, 64)
+            || node
+                .gpu_model
+                .as_ref()
+                .is_some_and(|m| !display_text(m, 96))
+            || node
+                .cuda_version
+                .as_ref()
+                .is_some_and(|m| !display_text(m, 48))
+            || node.active_plans.len() > 1024
+        {
+            return Err(invalid_err());
+        }
+        if node.state == ResearchNodeState::Running
+            && node.verification_mode == NodeVerificationMode::HardwareVerified
+            && node.expires_at.is_some_and(|e| e > now)
+            && now - node.verified_at <= Duration::seconds(runtime::STALE_AFTER)
+        {
+            node.active_plans
+                .retain(|b| b.active_venue_tier == node.gpu_tier);
+            runtime::retain_current(
+                &projection,
+                &mut node.active_plans,
+                Some(&node.node_id),
+                now.timestamp(),
+                observed_at.map(|t| t.timestamp()),
+            );
+        } else {
+            node.active_plans.clear();
+        }
         if nodes_by_id.insert(node.node_id.clone(), node).is_some() {
             return Err(invalid_err());
         }
@@ -2546,11 +2695,37 @@ fn load_capacity_snapshot(
         None => CapacitySnapshotState::Current,
     };
 
+    if snap_state == CapacitySnapshotState::Current
+        && matches!(
+            disp_status,
+            DispatcherStatus::Running | DispatcherStatus::Attention
+        )
+        && active_sessions > 0
+    {
+        runtime::retain_current(
+            &projection,
+            &mut active_plans,
+            None,
+            now.timestamp(),
+            observed_at.map(|t| t.timestamp()),
+        );
+        if active_plans
+            .iter()
+            .map(|b| u64::from(b.shard_count))
+            .sum::<u64>()
+            > u64::from(active_sessions)
+        {
+            active_plans.clear();
+        }
+    } else {
+        active_plans.clear();
+    }
     Ok(ResearchCapacityResponse {
         state: snap_state,
         observed_at: effective_observed,
         dispatcher: ColabDispatcherCapacityView {
             status: disp_status,
+            active_plans,
             active_colab_sessions: active_sessions,
             max_colab_sessions: max_sessions,
             available_tiers: tiers,
@@ -2604,6 +2779,10 @@ pub(crate) async fn research_capacity(
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
+        .route(
+            "/api/v1/factors/correlations",
+            get(correlations::factor_correlations),
+        )
         .route("/api/v1/research/catalog", get(research_catalog))
         .route("/api/v1/research/lineage", get(research_lineage))
         .route("/api/v1/research/capacity", get(research_capacity))

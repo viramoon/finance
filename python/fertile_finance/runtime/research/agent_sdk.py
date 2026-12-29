@@ -72,6 +72,8 @@ from ...data_layer.research_drive_snapshot import (
     pull_research_partitions,
 )
 from ...domain.factor_corr_matrix import FactorCorrelationMatrix
+from .publication_access import derived_license as _derived_license
+from .study_observations import record_sdk_observations
 from ...domain.factor_dag import (
     DagNode,
     FactorDefinitionVersion,
@@ -1951,12 +1953,10 @@ class ResearchAgentSDK:
                 source="research_agent_publisher",
                 created_at_ns=cutoff_ns,
                 as_of_ns=cutoff_ns,
-                license=LicensePolicy(
-                    license_id="research-derived-v1",
-                    cross_device=True,
-                    hosted_colab=(req.execution_venue == "hosted_colab"),
-                    display_allowed=True,
-                    derive_allowed=True,
+                license=_derived_license(
+                    cat,
+                    req.all_input_refs(),
+                    hosted=req.execution_venue == "hosted_colab",
                 ),
                 visibility_partition="dev",
                 quality_status="verified",
@@ -1999,6 +1999,7 @@ class ResearchAgentSDK:
                 "task_type": req.task_type,
                 "lifecycle_stage": "published",
                 "lifecycle_history": ["draft", "registered", "published"],
+                "stage_timestamps": {"registered": now, "published": now},
                 "submitter": submitter,
                 "derived_grant_id": derived_grant_id,
                 "plan_object_ref": plan_ref.to_dict(),
@@ -2312,6 +2313,7 @@ class ResearchAgentSDK:
             rec.pop("failure", None)
             # Transition to claimed:
             rec["lifecycle_stage"] = "claimed"
+            rec.setdefault("stage_timestamps", {}).setdefault("claimed", now)
             rec["attempts_used"] = attempts_used
             queue[req.key] = rec
             self._save_queue(queue)
@@ -2493,7 +2495,9 @@ class ResearchAgentSDK:
                     source="research_agent_executor",
                     created_at_ns=cutoff_ns,
                     as_of_ns=cutoff_ns,
-                    license=emitted_envelopes[0].license,
+                    license=_derived_license(
+                        cat, [*run_deps, *(e.ref for e in emitted_envelopes)]
+                    ),
                     visibility_partition="dev",
                     quality_status="verified",
                     review_state="candidate",
@@ -2507,12 +2511,18 @@ class ResearchAgentSDK:
                 self._settle(rec, vram_receipt, now=now)
                 rec["pit_policy"] = PIT_POLICY
                 rec["lifecycle_stage"] = "verified_complete"
+                rec.setdefault("stage_timestamps", {})["verified_complete"] = (
+                    int(time.time()) if now_ts is None else now
+                )
                 rec["completed_shards"] = req.matrix_mode.max_parallel_shards
                 rec["ephemeral_cleaned_verified"] = ephemeral_cleaned_verified
                 rec["study_run_ref"] = run_ref.to_dict()
                 rec["result_manifest"] = result_manifest.to_dict()
                 queue[req.key] = rec
                 self._save_queue(queue)
+                record_sdk_observations(
+                    run_dir, req, result_manifest, cat, now, run_ref
+                )
 
                 return self._response(
                     command="execute_plan",
@@ -2942,26 +2952,7 @@ class ResearchAgentSDK:
         pit_topics = (PIT_POLICY, f"pit-{clock}", f"pit-delay-ns-{decision_delay(req)}")
         grid_dict = {k: v for k, v in req.search_space.param_grid}
 
-        # Pick compatible downstream license from inputs:
-        in_envs = [catalog.get(r) for r in req.all_input_refs()]
-        allow_colab = all(e is not None and e.license.hosted_colab for e in in_envs)
-        allow_cross = all(e is not None and e.license.cross_device for e in in_envs)
-        min_exp = min(
-            (
-                e.license.expires_at_ns
-                for e in in_envs
-                if e is not None and e.license.expires_at_ns is not None
-            ),
-            default=None,
-        )
-        derived_license = LicensePolicy(
-            license_id="research-derived-v1",
-            cross_device=allow_cross,
-            hosted_colab=allow_colab,
-            display_allowed=True,
-            derive_allowed=True,
-            expires_at_ns=min_exp,
-        )
+        derived_license = _derived_license(catalog, req.all_input_refs())
 
         # ---------------- TASK 1: factor_mining ----------------
         if req.task_type == "factor_mining":
@@ -2974,6 +2965,7 @@ class ResearchAgentSDK:
             )
             lookbacks = [int(x) for x in grid_dict.get("lookback_bars", ("3", "5"))]
             cand_specs: list[FactorMiningCandidateSpec] = []
+            parameters = {}
             emitted_defs: list[Envelope] = []
 
             for tmpl in templates:
@@ -2998,6 +2990,17 @@ class ResearchAgentSDK:
                     dag_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                     dag_path.write_bytes(dag_def.encode_canonical())
                     emitted_defs.append(dag_def.envelope)
+                    parameters[slug] = (
+                        len(cand_specs) + 1,
+                        {
+                            k: value
+                            for k, value in (
+                                ("dag_template", tmpl),
+                                ("lookback_bars", str(lb)),
+                            )
+                            if value in grid_dict.get(k, ())
+                        },
+                    )
                     cand_specs.append(
                         FactorMiningCandidateSpec(
                             candidate_id=slug,
@@ -3125,6 +3128,8 @@ class ResearchAgentSDK:
                 trials_out.append(
                     {
                         "candidate_id": ev.candidate_id,
+                        "trial_index": parameters[ev.candidate_id][0],
+                        "parameters": parameters[ev.candidate_id][1],
                         "selected": ev.candidate_id == best_ev.candidate_id,
                         "primary_metric": req.objective.primary_metric,
                         "primary_value": format_exact_decimal(primary(ev)),

@@ -16,7 +16,7 @@ from fertile_finance.domain import hosted_neural as nn
 from fertile_finance.runtime.research import neural_sim as sim
 
 
-def fixture(root, *, hosted=False, dev=None):
+def fixture(root, *, hosted=False, dev=None, display_allowed=False):
     times = [1_700_000_000_000_000_000 + i * sim.DAY for i in range(72)]
     closes = [Decimal(120 + (i % 6) * 2 + i // 7) for i in range(len(times))]
     rows = [
@@ -57,7 +57,7 @@ def fixture(root, *, hosted=False, dev=None):
             license_id="demo",
             cross_device=hosted,
             hosted_colab=hosted,
-            display_allowed=False,
+            display_allowed=display_allowed,
             derive_allowed=True,
         ),
         dev_cutoff_ns=times[-1] + 2,

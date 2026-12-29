@@ -2,7 +2,7 @@
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, localcontext
 
 from ...domain.accounting import DAY, EXTERNAL, ZERO, day, fmt, pct, token
 
@@ -254,6 +254,65 @@ def details(fills, moves, book, orders):
     return activity, [v.view(*key) for key, v in sorted(stats.items())]
 
 
+def _link_returns(series):
+    """Close-to-close TWR under the ledger's existing end-of-interval flow convention.
+
+    Keep both cumulative products in integer ticks. Round only the displayed
+    percentage, using the same 32-place half-even rule as the account ledger.
+    An unverified interval permanently breaks the chain from the initial NAV.
+    """
+    numerator = denominator = 1
+    base = None
+    cancel_base = False
+
+    def ticks(text):
+        return None if text is None else int(Decimal(text).scaleb(32))
+
+    with localcontext() as ctx:
+        ctx.prec = 96
+        for i, row in enumerate(series):
+            equity = ticks(row["equity"])
+            flow = ticks(row["external"])
+            if flow is not None:
+                row["net_cash_flow"] = row["external"]
+            if not i:
+                if equity is None or equity <= 0:
+                    numerator = 0
+            elif (
+                numerator
+                and base is not None
+                and base > 0
+                and equity is not None
+                and equity >= 0
+                and flow is not None
+                and equity >= flow
+            ):
+                # Adjacent marks telescope between cash transfers. Cancel
+                # only the exact whole previous NAV, never a rounded factor.
+                if cancel_base:
+                    numerator //= base
+                else:
+                    denominator *= base
+                numerator *= equity - flow
+                cancel_base = flow == 0
+            else:
+                numerator = 0
+                base = equity
+                continue
+            if i or numerator:
+                scaled, remainder = divmod(numerator * 10**34, denominator)
+                if 2 * remainder > denominator or (
+                    2 * remainder == denominator and scaled % 2
+                ):
+                    scaled += 1
+                scaled -= 10**34
+                if abs(scaled) < 10**80:
+                    row["twr_return_pct"] = fmt(Decimal(scaled).scaleb(-32))
+                else:
+                    numerator = 0
+            base = equity
+
+
 def _series(balance, points, moves, realized, warnings, intervals):
     # Use actual snapshot cutoffs for the flow interval (including overnight
     # transfers). No zero fill for missing trading days or unknown FX rates.
@@ -316,6 +375,7 @@ def _series(balance, points, moves, realized, warnings, intervals):
             )
         )
         previous = (at, equity, unrealized)
+    _link_returns(series)
     start = points[0][1]
     total = (
         balance.equity - start - moved

@@ -39,6 +39,8 @@ FERTILE_PROFILE=cloudbox cargo run --locked -p finance-api
 开启 `FERTILE_ENABLE_ACCOUNTS=1` 后只能监听回环地址，面向经过管理员校验的 web 进程，拒绝浏览器 Origin 和 Sec-Fetch-Mode。只读接口均返回 `private, no-store`，不接受交易操作。配置和计算口径见[账户手册](accounts.md)。
 
 - `GET /api/v1/accounts` 可按 account 别名选择，默认列出全部启用账户。未配置返回 disconnected。每项提供账户类型、渠道、币种、权益、资金、持仓、匹配差异、统计归因和历史。超过三倍轮询周期标记 stale，采集失败标记 error。模拟与回测以刷新时间判断新鲜度。
+- `AccountDay` 的 `net_cash_flow` 和 `twr_return_pct` 表示本期净流量与累计时间加权收益率。`GET /api/v1/accounts/subaccounts/{account_id}` 支持 `daily_sub_account_id`、`daily_limit`、`daily_after`，按 `daily_attribution_next_cursor` 读取更早的 `daily_attribution_series`。[估值与逐日归因口径](research-views.md#血缘期权账户与缺口)
+
 - `GET /api/v1/accounts/activity` 必填 account 和 kind。trade 为匹配批次，fill 为原始成交对应的规范化记录，order 为 Paper 对账，flow 为资金流水，group 为手工指定组合。可选 symbol、strategy、group_id、from_ms（含）、until_ms（不含）、limit（1～100，默认 50）、cursor。UTC 毫秒和事件号降序，沿相同过滤条件传回 next_cursor。非法查询、禁用或缺失的账户、异常存储分别返回 400、404、503。
 - 金额、数量和收益率使用十进制字符串，可为 null 表示尚无法确认。不得对不同币种或不同交易模式直接求和。导出不含原始账户、交易密钥、供应商会话或字节报文。
 
@@ -179,6 +181,10 @@ WAL 的 `records[].event` 和投影的 `record.event` 保留原始 `schema_versi
 `/market/projection/latest` 和 `/market/watermarks` 读取投影时要求数据根位于 Git 工作树之外。投影路径包含符号链接或文件类型不符时返回 `500 / market_storage_error`，响应说明路径限制。[投影路径与发布约定](market-wal.md#parquet-与投影游标)
 
 因子查询读取由离线研究程序显式发布到 `FERTILE_DATA_ROOT/finance-state/factor-research/read-v1.json` 的本地快照。响应包含 `schema_version: 1`、快照的 UTC `as_of`、`items` 和 `next_cursor`。`after` 排除游标本身，按完整游标文本的字典序翻页，`limit` 默认 50、最大 100。接续时保留筛选项，若 `as_of` 变化则重新分页。条目保留授权，普通因子和评价附 `data_version`。报告 Decimal 字段为字符串，未知值用 `null`。无快照时返回空列表和 `as_of: null`。请求无效为 `400 / invalid_factor_query`，已发布快照内找不到评价请求指定的因子或因子版本时为 `404 / factor_not_found`，快照无效或不可读为 500。[离线因子评价与发布](factor-research.md)
+
+`GET /api/v1/factors/screener` 在排行给出全截面直方图。以 `factor_id`、`version` 与 `universe` 下推取单组明细。`GET /api/v1/factors/correlations` 按固定 `corr_matrix_ref`、`row_start`、`column_start` 和 `limit` 只读矩阵上三角。评价序列、授权、大报告分页和错误码见[私有研究与账户读快照](research-views.md)。
+
+`GET /api/v1/market/radar/option-overlay` 可带同期可见的 `term_structure` 与 `smile_points`。`GET /api/v1/market/radar/coverage` 及研究元数据可带 UTC 半开区间 `gap_spans`。只有明确时段和许可证据才能给出缺口原因，查询不启动新订阅。
 
 ## 主图行情与指标
 
@@ -394,10 +400,12 @@ v2 的校验和指定版本预览额外提供 `supported_index_roots`，列出�
 
 ## 私有研究计划
 
-`GET /api/v1/research/plans` 和 `finance-api research list RESEARCH_ROOT` 只读本机账本。HTTP 响应禁止缓存。研究管理员可以查看最多 64 条记录，先列最近更新的 Drive 任务，再列原有研究。根目录没有账本时列表为空，无法安全读取时返回 503。登记、预览、控制的 POST 和对应外部 CLI 已移除。新任务及取消只在 [Drive 输入区](colab-research.md) 投递。
+`GET /api/v1/research/plans` 和 `finance-api research list RESEARCH_ROOT` 只读本机账本。HTTP 响应禁止缓存。HTTP 每页最多 64 条，参数为 `schema`、`state`、`study_id`、`limit` 和 `after`。使用上一页的 `next_cursor` 按原筛选续读。先列最近更新的 Drive 任务，再列原有研究、调度器状态和明确获准的 SDK 结果。CLI 读取默认首屏。没有来源时列表为空，原账本无法安全读取时返回 503。登记、预览、控制的 POST 和对应外部 CLI 已移除。新任务及取消只在 [Drive 输入区](colab-research.md) 投递。
 
 Drive 复用 `StudyIndex.items`。`plan.research_id` 为任务代号，`version`、`rounds`、`max_attempts` 和 `attempt_limit` 为 1，`revision` 为零，`actions` 为空数组。`plan.canonical` 是按键升序、无空白的 12 项投影，包含 `schema`、`task_id`、`manifest_sha256`、`symbol_count`、`option_count`、`start_date`、`end_date`、`frequency`、`allow_partial_symbols`、`hardware`、`timeout_seconds`、`expires_at`。`plan.digest` 为该投影的 SHA-256。以原始清单的 `manifest_sha256` 区分同名冲突。响应不包含代码、标的清单、文件 ID、路径、账号或自由文本日志。
 
 `state` 与 `progress.status` 同值。`coverage` 是以斜杠分隔的三个非负整数，依次为已核实云端分区数、仍需覆盖的全部分区数、排除代码数。`synced_at` 是最近进度更新的 UTC 秒。`reason` 是受限原因代码，`report` 为空或本地终态回执摘要。终态回执可能仍待上传，状态不证明实时在线。进入就绪、运行和完成三阶段时已验证数必须等于所需数并大于零。损坏投影单独隔离，不传出任意内容。任务进度不产生统计结论、审批或执行授权。
 
 历史 `research.v2`、[事件研究](study-evidence.md) `research.v3` 和[矩阵研究](research-v4-protocol.md) `research.v4` 仍按原始规范字节、摘要、控制修订和同版报告验证。事件结果只返回受限统计和证据摘要，未定义比率不能转成零。从日线报告反查已独立审批的因子时，对比 `report` 与[迁移记录](factor-research.md)的 `evidence_ref`。事件报告不绑定为可选因子。
+
+`StudyEntry` 外层可带课题轮次、父计划、中文标题和假设。`GET /api/v1/research/capacity` 只给当前租约证据一致的活动计划。运行分片、实测次数、模型损失、各来源进度与独立采信是可选观察字段。历史结果和未批准的机器计算不能自行填充。见[读快照生产、权限和撤销](research-views.md)。

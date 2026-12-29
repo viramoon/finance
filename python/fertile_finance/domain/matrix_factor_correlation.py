@@ -1272,6 +1272,7 @@ class ComputedCorrelationMatrixBundle:
     computed_tile_coords: tuple[tuple[int, int], ...]
     shard_receipts: tuple[CorrelationBackendReceipt, ...]
     aggregate_receipt: CorrelationBackendReceipt
+    observation_digests: tuple[str, ...] = ()
 
     @property
     def matrix_ref(self) -> ObjectRef:
@@ -1750,6 +1751,7 @@ def _verify_and_merge_tiles(
         computed_tile_coords=tuple(sorted(computed_coords)),
         shard_receipts=tuple(receipts),
         aggregate_receipt=agg,
+        observation_digests=aligned.observations,
     )
 
 

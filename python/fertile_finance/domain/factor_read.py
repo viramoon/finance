@@ -12,13 +12,16 @@ from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
 
+from ..core.read_projection import publish_bytes
 from .factor_evaluation import FactorEvaluation
+from .factor_projection import evaluation_series, factor_reference, original_summary
 from .factor_approvals import RegisteredFactor, ResearchState
 from .research_factors import FactorDefinition, _FACTOR_ID, _FACTOR_VERSION
 
 
 SNAPSHOT_PATH = Path("finance-state/factor-research/read-v1.json")
 MAX_BYTES = 4 * 1024 * 1024
+MAX_EVALUATION_BYTES = 16 * 1024 * 1024
 _SOURCE_COMMIT = re.compile(r"[0-9a-f]{40}")
 
 
@@ -207,6 +210,7 @@ def _evaluation_item(item: FactorReadEvaluation, registered, permissions, defini
         windows.append(
             {
                 "window": _window_bounds(row.window),
+                **evaluation_series(row, _decimal_wire),
                 "factor_coverage": _decimal_wire(row.factor_coverage),
                 "scored_coverage": _decimal_wire(row.scored_coverage),
                 "ic": {
@@ -304,7 +308,10 @@ def _preserve_reviewed(path, prior_digest, as_of, permissions, factors, evaluati
             raise ValueError("Invalid previous factor record")
         seen.add(key)
         current = factors.setdefault(key, previous)
-        if current == previous:
+        if current == previous or (
+            "object_ref" not in previous
+            and {k: v for k, v in current.items() if k != "object_ref"} == previous
+        ):
             continue
         before, after = previous["details"], current["details"]
         if (
@@ -318,16 +325,21 @@ def _preserve_reviewed(path, prior_digest, as_of, permissions, factors, evaluati
     reports = set()
     for row in old["evaluations"]:
         factor = check(row)
+        for peer in row["peer_factors"]:
+            check(peer)
+        if "series_sha256" in row:
+            row = _restore_page(path, row)
         key = (*factor, row["evaluation_id"])
         if (
             key in reports
             or factor not in seen
             or factors[factor]["details"]["data_version"] != row["data_version"]
-            or evaluations.setdefault(key, row) != row
+            or (
+                evaluations.setdefault(key, row) != row
+                and ("object_ref" in row or original_summary(evaluations[key]) != row)
+            )
         ):
             raise ValueError("Conflict in previous evaluation")
-        for peer in row["peer_factors"]:
-            check(peer)
         reports.add(key)
 
 
@@ -375,6 +387,8 @@ def publish_factor_read_snapshot(
             raise ValueError("Duplicate evaluation ID for a factor version")
         evaluation_items[key] = item
 
+    for record in (*factor_items.values(), *evaluation_items.values()):
+        record.update(factor_reference(record))
     path = data_root / SNAPSHOT_PATH
     if any(p.is_symlink() for p in (path, *path.parents)):
         raise ValueError("Use a real factor read directory")
@@ -421,26 +435,80 @@ def publish_factor_read_snapshot(
     return path
 
 
-def _replace(path, as_of, factor_items, evaluation_items, authorize):
-    payload = (
-        json.dumps(
-            {
-                "schema_version": 1,
-                "as_of": as_of.astimezone(UTC).isoformat(),
-                "factors": [factor_items[key] for key in sorted(factor_items)],
-                "evaluations": [
-                    evaluation_items[key] for key in sorted(evaluation_items)
-                ],
-            },
-            ensure_ascii=False,
-            allow_nan=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        + "\n"
+def _packed(body):
+    return json.dumps(
+        body, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")
     ).encode()
+
+
+def _summary(item, digest):
+    return {
+        **original_summary(item),
+        **({"object_ref": item["object_ref"]} if "object_ref" in item else {}),
+        "series_sha256": digest,
+    }
+
+
+def _restore_page(path, row):
+    key = row["series_sha256"]
+    if not isinstance(key, str) or not re.fullmatch("[a-f0-9]{64}", key):
+        raise ValueError("Invalid evaluation key")
+    page = path.parent / "evaluations" / f"{key}.json"
+    if (
+        page.parent.is_symlink()
+        or page.is_symlink()
+        or not page.is_file()
+        or page.stat().st_nlink != 1
+    ):
+        raise ValueError("Unsafe previous evaluation")
+    with os.fdopen(os.open(page, os.O_RDONLY | os.O_NOFOLLOW), "rb") as src:
+        raw = src.read(MAX_EVALUATION_BYTES + 1)
+    if len(raw) > MAX_EVALUATION_BYTES or sha256(raw).hexdigest() != key:
+        raise ValueError("Corrupt previous evaluation")
+    item = json.loads(raw)
+    if "series_sha256" in item or _summary(item, key) != row:
+        raise ValueError("Inconsistent previous evaluation")
+    return item
+
+
+def _replace(path, as_of, factor_items, evaluation_items, authorize):
+    records = [evaluation_items[key] for key in sorted(evaluation_items)]
+    snapshot = {
+        "schema_version": 1,
+        "as_of": as_of.astimezone(UTC).isoformat(),
+        "factors": [factor_items[key] for key in sorted(factor_items)],
+        "evaluations": records,
+    }
+    # Keep small v1 snapshots self-contained. Large observations are private
+    # immutable pages reachable only through this same reviewed index.
+    split = set()
+    size = 0
+    for index, row in enumerate(records):
+        raw = _packed(row)
+        if len(raw) > MAX_EVALUATION_BYTES:
+            raise ValueError("Evaluation exceeds 16 MiB")
+        size += len(raw)
+        if len(raw) >= 512 * 1024:
+            split.add(index)
+    if size > MAX_BYTES or not split and len(_packed(snapshot)) >= MAX_BYTES:
+        split.update(range(len(records)))
+    if split:
+        if authorize is not None:
+            authorize()
+        for index in sorted(split):
+            row = records[index]
+            raw = _packed(row)
+            key = sha256(raw).hexdigest()
+            publish_bytes(
+                path.parent / "evaluations" / f"{key}.json",
+                raw,
+                limit=MAX_EVALUATION_BYTES,
+                immutable=True,
+            )
+            records[index] = _summary(row, key)
+    payload = _packed(snapshot) + b"\n"
     if len(payload) > MAX_BYTES:
-        raise ValueError("Factor read snapshot exceeds 4 MiB")
+        raise ValueError("Factor read index exceeds 4 MiB")
 
     with NamedTemporaryFile(
         dir=path.parent, prefix=".read-v1-", delete_on_close=False

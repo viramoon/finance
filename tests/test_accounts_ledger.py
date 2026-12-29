@@ -270,14 +270,69 @@ class JournalTest(unittest.TestCase):
         result = self.commit(checkpoint(DAY, "1510", flows=[deposit]))
         self.assertEqual(result["period_return_pct"], "1")
         self.assertEqual(result["history"][-1]["external"], "500")
+        self.assertEqual(result["history"][-1]["net_cash_flow"], "500")
+        self.assertEqual(result["history"][-1]["twr_return_pct"], "1")
+        self.assertEqual(result["history"][0]["twr_return_pct"], "0")
+        self.assertNotIn("net_cash_flow", result["history"][0])
         other = replace(deposit, key=token("other"), at=AT + DAY + 1, currency="EUR")
         result = self.commit(checkpoint(3 * DAY, "1810", flows=[other]))
         self.assertIsNone(result["period_pnl"])
         self.assertTrue(result["history"][-1]["gap"])
+        self.assertNotIn("net_cash_flow", result["history"][-1])
+        self.assertNotIn("twr_return_pct", result["history"][-1])
         self.assertIn("unvalued_flow", result["issues"])
         result = self.commit(checkpoint(4 * DAY, "1815"))
         self.assertEqual(result["history"][-1]["pnl"], "5")
+        self.assertEqual(result["history"][-1]["net_cash_flow"], "0")
+        self.assertNotIn("twr_return_pct", result["history"][-1])
         self.assertIsNone(result["period_return_pct"])
+
+    def test_geometric_linking_is_independent_of_rounded_daily_values(self):
+        self.commit(checkpoint(0, "3"))
+        deposit = Movement(token("more"), AT + 1, "deposit", D(3), "USD")
+        self.commit(checkpoint(DAY, "7", flows=[deposit]))
+        draw = Movement(token("less"), AT + DAY + 1, "withdrawal", D(-1), "USD")
+        rows = self.commit(checkpoint(2 * DAY, "13", flows=[draw]))["history"]
+        self.assertEqual(
+            rows[1]["twr_return_pct"], "33.33333333333333333333333333333333"
+        )
+        self.assertEqual(rows[2]["net_cash_flow"], "-1")
+        self.assertEqual(
+            rows[2]["twr_return_pct"], "166.66666666666666666666666666666667"
+        )
+
+    def test_full_history_keeps_each_real_valuation_and_reports_the_window(self):
+        self.commit(checkpoint(0, "1000"))
+        self.db.executemany(
+            "INSERT INTO valuations VALUES(?,?,?,?,?)",
+            [
+                (PLAN.name, AT // DAY + i, AT + i * DAY, str(1000 + i), None)
+                for i in range(1, 1499)
+            ],
+        )
+        self.db.commit()
+
+        def advance(i):
+            return store.commit(
+                self.db,
+                PLAN,
+                checkpoint(i * DAY, str(1000 + i)),
+                self.root,
+                AT + i * DAY,
+            )
+
+        full = advance(1499)
+        self.assertNotIn("history_window", full["issues"])
+        self.assertEqual(len(full["history"]), 1500)
+        self.assertEqual(full["history"][-1]["twr_return_pct"], "149.9")
+        self.assertEqual(
+            [r["at_ms"] for r in full["history"]], [AT + i * DAY for i in range(1500)]
+        )
+        overflow = advance(1500)
+        self.assertIn("history_window", overflow["issues"])
+        self.assertEqual(len(overflow["history"]), 1500)
+        self.assertEqual(overflow["history"][0]["equity"], "1001")
+        self.assertEqual(overflow["history"][0]["twr_return_pct"], "0")
 
     def test_reconciliation_and_seed_replacement(self):
         p = Position(STOCK, D(2), None, D(15), D(30), None)

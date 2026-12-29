@@ -61,6 +61,10 @@ IBKR 可设置 `options.flex_xml` 为私有 Activity Flex XML 文件路径。使
 - 可指定 `options.supplement`，与样例共用 version、account、mode、movements，仅可用带 `opening: true` 的 fills 补期初仓位及成本，不计为实际成交。仅在核实现金记录完整后，用 `cash_coverage` 指定已覆盖的起止毫秒对列表。没有资金覆盖凭证的 IBKR 区间仅展示权益和已知成交，避免将净入金当成回报。
 - `options.instruments` 可按原始 IB 股票代码设置 asset（stock、etf、other）和 sector。可指定 `options.annotations` 私有 JSON，用 version 1、account 别名和 orders 对象，按成交页的 order_key 指定 strategy、group、reference。未填字段沿用原标签，已核验参考价优先。组合只按明确标注匹配，开平两侧标注冲突时不归入任一组合，保留独立的 FIFO 损益。标签、策略、板块与合约名会显示在管理员页面，不要在其中写秘密。
 
+## 时间加权收益和逐日归因
+
+`AccountDay` 最多保留 1,500 个真实估值点。`net_cash_flow` 按原币给出本期已核实外部净流量，`twr_return_pct` 以正的首估值为基准，按期末流量口径连乘计算累计百分比。未知流量或估值使后续累计值缺省。子账户按 UTC 日期先汇总实际回执再分页，未实现盈亏缺历史证据时留空。[明细筛选、续页与五桶口径](research-views.md#血缘期权账户与缺口)
+
 ## 核算和追查
 
 现货缺少单位成本时，若 FIFO 批次完整且数量一致，可用剩余批次的加权均价补齐。已报浮盈保留。浮盈缺失但市值已知时，以市值减去各批次剩余数量乘成交价再乘合约乘数的总和计算，避免由显示均价倒推总成本。
