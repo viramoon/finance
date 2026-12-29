@@ -92,6 +92,12 @@ def propose(workspace, id, number, *, label, strategy_id, version, title):
     require(len(trials) == 1, "select a unique trial label")
     trial = trials[0]
     graph = plan["graph"]
+    require(
+        trial.get("holding_bars", 1) == 1
+        and not graph["evaluation"].get("sparse")
+        and not row["data"].get("start_at"),
+        "research-only trial",
+    )
     primary = graph["primary"]
     pin = plan["inputs"][primary]
     q = from_pin(workspace.transport, pin)

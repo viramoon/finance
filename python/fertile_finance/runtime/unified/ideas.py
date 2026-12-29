@@ -7,7 +7,8 @@ from typing import Callable
 
 from ...core.research_decimal import RESEARCH_CONTEXT
 from ...domain.indicators import Indicator
-from ...domain.research_diagnostics import quantiles, thin
+from ...domain.research_diagnostics import quantiles, thin, _factor_stats
+from ...domain.research_targets import TARGETS
 from ...domain.strategy_lab import _decimal, _text, validate_config
 from ..lab_files import digest
 from .data import DAY, PRICE, Source, Query, require, utc, day_ns
@@ -80,8 +81,15 @@ class Strategy:
     settings: dict
     primary_factor: str | None = None
     inherited: tuple[str, ...] = ()
+    holding_bars: int | None = None
 
     def spec(self, defaults=None):
+        require(
+            self.holding_bars is None
+            or type(self.holding_bars) is int
+            and 1 <= self.holding_bars <= 100000,
+            "invalid strategy holding period",
+        )
         params = dict(self.settings)
         if defaults:
             params.update({k: defaults[k] for k in self.inherited})
@@ -96,10 +104,15 @@ class Strategy:
             factors=list(self.factors),
             settings=params,
             primary_factor=self.primary_factor,
+            **(
+                {"holding_bars": self.holding_bars}
+                if self.holding_bars is not None
+                else {}
+            ),
         )
 
 
-def strategy(label, weights, *, primary_factor=None, **options):
+def strategy(label, weights, *, primary_factor=None, holding_bars=None, **options):
     """Named linear weights, optional sequential gates or network. No hidden factor order."""
     require(isinstance(weights, dict) and weights, "provide factor weights by name")
     if isinstance(options.get("gates"), dict):
@@ -113,6 +126,7 @@ def strategy(label, weights, *, primary_factor=None, **options):
         config(weights=list(weights.values()), **options),
         primary_factor,
         tuple(k for k in ("cost_bps", "stop_loss", "percent") if k not in options),
+        holding_bars,
     )
 
 
@@ -134,11 +148,24 @@ class Evaluation:
     validation_start: str | None = None
     folds: int = 0
     focus: str | None = None
+    holding_bars: int = 1
+    sparse: bool = False
+    target: str | Callable = "return"
 
     def spec(self):
+        if callable(self.target):
+            target = {"local": fingerprint(self.target)}
+        else:
+            require(
+                self.target in TARGETS, "choose a forward target or a local function"
+            )
+            target = self.target
         require(
-            1 <= len(self.horizons) <= 12
-            and all(type(h) is int and 1 <= h <= 365 for h in self.horizons),
+            type(self.holding_bars) is int
+            and 1 <= self.holding_bars <= 100000
+            and type(self.sparse) is bool
+            and 1 <= len(self.horizons) <= 12
+            and all(type(h) is int and 1 <= h <= 100000 for h in self.horizons),
             "expected 1..12 forward horizons",
         )
         require(
@@ -172,6 +199,7 @@ class Evaluation:
         )
         return dict(
             factor=slug(self.factor),
+            **({"target": target} if target != "return" else {}),
             horizons=list(dict.fromkeys(self.horizons)),
             annual_periods=self.annual_periods,
             cost_bps=numeric(self.cost_bps),
@@ -191,6 +219,8 @@ class Evaluation:
             ],
             validation_start=self.validation_start,
             folds=self.folds,
+            **({"holding_bars": self.holding_bars} if self.holding_bars != 1 else {}),
+            **({"sparse": True} if self.sparse else {}),
             **({"focus": self.focus} if self.focus is not None else {}),
         )
 
@@ -256,6 +286,17 @@ class Idea:
 
     def method_text(self):
         auto = "按首个数据源的日线收盘时点对齐已可见输入。取前 70% 信号确定分位边界，冻结后在末段比较高值、低值与每日入场。交易按次日开盘至当日收盘并扣双边费用，跨期标签仅作诊断。"
+        if self.evaluate.target != "return":
+            auto += "所选评价目标独立分析，同时保留毛收益基准。"
+        if self.evaluate.holding_bars != 1 or any(
+            s.holding_bars for s in self.evaluate.strategies
+        ):
+            auto = auto.replace(
+                "交易按次日开盘至当日收盘并扣双边费用，跨期标签仅作诊断。",
+                "按各方案的实际持有期，下一根开盘入场，逐根盯市，到期收盘或止损退出。入场和出场各扣一次费用。训练末尾和验证末尾不足完整持有期的信号不入场。跨期标签独立核算。",
+            )
+        if self.evaluate.sparse:
+            auto += "各方案含对照按自身完整输入判断入场，缺信号时不新开仓，已有持仓继续按价格管理。"
         if self.evaluate.validation_start:
             auto = auto.replace(
                 "前 70% 信号",
@@ -447,7 +488,10 @@ def graph(queries, idea, forecasts=None):
     )
     rows = []
     for i, (_, _, bar) in enumerate(sessions):
-        if any(series[k][i] is None for k in keys):
+        if any(series[k][i] is None for k in keys) and not (
+            idea.evaluate.sparse
+            and (rows or series[idea.evaluate.factor][i] is not None)
+        ):
             require(
                 not rows,
                 "interior missing factor or stale input would change execution dates",
@@ -456,7 +500,10 @@ def graph(queries, idea, forecasts=None):
         rows.append(
             {
                 **{k: bar[k] for k in ("date", "open", "high", "low", "close")},
-                "factors": {k: factor_value(series[k][i]) for k in keys},
+                "factors": {
+                    k: None if series[k][i] is None else factor_value(series[k][i])
+                    for k in keys
+                },
             }
         )
     require(len(rows) >= 9, "insufficient overlap after warmup")
@@ -485,7 +532,13 @@ def comparisons(rows, graph_plan, split) -> list[dict]:
     name = spec["factor"]
     version = next(n["version"] for n in graph_plan["steps"] if n["id"] == name)
     f = {**reference(name, version), "algorithm": digest(graph_plan)}
-    cuts = quantiles([Decimal(r["factors"][name]) for r in rows[:split]])
+    prefix = [
+        Decimal(r["factors"][name])
+        for r in rows[:split]
+        if r["factors"][name] is not None
+    ]
+    require(prefix, "no factor observations before validation")
+    cuts = quantiles(prefix)
     h = spec["horizons"][0]
 
     def control(label, *, weight, threshold):
@@ -500,6 +553,8 @@ def comparisons(rows, graph_plan, split) -> list[dict]:
                 percent=spec["percent"],
             ),
             h,
+            holding_bars=spec.get("holding_bars", 1),
+            sparse=spec.get("sparse", False),
         )
 
     result = [
@@ -520,9 +575,92 @@ def comparisons(rows, graph_plan, split) -> list[dict]:
                 candidate["settings"],
                 h,
                 candidate["primary_factor"],
+                holding_bars=candidate.get("holding_bars", spec.get("holding_bars", 1)),
+                sparse=spec.get("sparse", False),
             )
         )
     return result
+
+
+def score_target(evaluation, rows, split, annual, metrics, series):
+    """Additional, explicitly named diagnostics; the standard return control remains available."""
+    target = evaluation.target
+    metrics["target"] = "custom" if callable(target) else target
+    if target == "return":
+        return
+    if callable(target):
+        metrics["target_digest"] = fingerprint(target)
+
+        def measure(bars):
+            with localcontext(RESEARCH_CONTEXT):
+                return Decimal(numeric(target(bars)))
+
+        fn = measure
+    else:
+        fn = target
+    with localcontext(RESEARCH_CONTEXT):
+        targets, points = _factor_stats(
+            rows, evaluation.factor, split, evaluation.horizons, annual, target=fn
+        )
+    metrics["target_horizons"] = targets
+    series.update({"target_" + key: value for key, value in points.items()})
+
+
+def target_report(metrics):
+    if "target_horizons" not in metrics:
+        return []
+    name, description = {
+        "volatility": (
+            "未来已实现波动",
+            "下一根开盘至首根收盘，再按相邻收盘计算简单收益，平方求和后开根号。未年化。",
+        ),
+        "adverse_excursion": (
+            "最大不利变动",
+            "下一根开盘至窗口最低价的跌幅，以正值表示损失。",
+        ),
+        "drawdown": (
+            "未来最大回撤",
+            "起点为下一根开盘，逐根收盘跟踪峰值与跌幅。不假设盘中高低先后。",
+        ),
+        "custom": (
+            "自定义目标",
+            "原始数值单位，由本地函数计算。函数摘要 "
+            + metrics.get("target_digest", ""),
+        ),
+    }[metrics["target"]]
+    return [
+        exhibit(
+            title="因子评价目标 · " + name,
+            kind="table",
+            description=description
+            + "训练分组固定。验证期仅计算已到期且信号可见的样本，多期窗口可能重叠。其余收益表为独立对照。",
+            columns=[
+                ("期限", "count"),
+                ("样本", "count"),
+                ("缺信号", "count"),
+                ("未到期", "count"),
+                ("IC", "decimal"),
+                ("秩 IC", "decimal"),
+                ("目标均值", "decimal"),
+                ("高减低均值", "decimal"),
+                ("均值 HAC t", "decimal"),
+            ],
+            rows=[
+                [
+                    h,
+                    v["count"],
+                    v["missing_labels"],
+                    v["unpriced_tail"],
+                    v["ic"],
+                    v["rank_ic"],
+                    v["forward_target"].get("mean"),
+                    v["high_minus_low"],
+                    v["mean_target_t_hac"],
+                ]
+                for h, v in metrics["target_horizons"].items()
+            ],
+        )
+    ]
 
 
 def fee_report(metrics):
@@ -839,7 +977,7 @@ def reports(idea, queries, plan, metrics, series, rows):
     )
     add(
         "交易与仓位",
-        "仅统计验证期，胜率以实际入场次数为分母，双边换手按每日开仓占比之和的两倍估计。",
+        "验证段逐笔统计已完成交易，双边换手累计实际买卖金额占各期初权益的比例。跨期持仓按收盘盯市，跳空穿过止损时按较低开盘价卖出。",
         "table",
         [
             ("方案", "text"),
@@ -848,6 +986,10 @@ def reports(idea, queries, plan, metrics, series, rows):
             ("盈利因子", "decimal"),
             ("平均敞口", "percent"),
             ("双边换手", "decimal"),
+            ("持有上限", "count"),
+            ("在仓期数", "count"),
+            ("尾端跳过", "count"),
+            ("缺信号", "count"),
         ],
         [
             [
@@ -857,6 +999,10 @@ def reports(idea, queries, plan, metrics, series, rows):
                 r["profit_factor"],
                 r["mean_exposure"],
                 r["turnover_two_way"],
+                r["holding_bars"],
+                r["bars_held"],
+                r["purged"],
+                r["missing_signals"],
             ]
             for label, r in zip(labels, metrics["trade_stats"], strict=True)
         ],

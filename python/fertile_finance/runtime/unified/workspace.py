@@ -18,6 +18,7 @@ from ...domain.research_diagnostics import (
     paired_returns,
 )
 from ...domain.strategy_lab import evaluate
+from ...domain.research_execution import compare as simulate
 from ..lab_files import decode, digest, encode, locked, optional, store
 from ..strategy_lab import Lab, select, projection, check_config
 from ..strategy_library import _private
@@ -32,6 +33,8 @@ from .ideas import (
     fee_report,
     graph,
     reports,
+    score_target,
+    target_report,
     resolve_sources,
     split_at,
 )
@@ -231,9 +234,12 @@ def _trial(spec, rows, annual, scope, lab=None, validation_split=None, private=N
     if lab is not None and spec["registered"]:
         run = lab._evaluate(strategy, spec["config"], trace=trace)
     else:
-        value = evaluate(
+        value = simulate(
             projected,
-            spec["config"],
+            holding_bars=spec.get("holding_bars", 1),
+            sparse=spec.get("sparse", False),
+            minute=len(projected[0]["date"]) > 10,
+            config=spec["config"],
             annual_periods=annual,
             trace=trace,
             validation_split=validation_split,
@@ -258,10 +264,18 @@ def _trial(spec, rows, annual, scope, lab=None, validation_split=None, private=N
         path_digest=digest(path),
         **summary,
         horizon_days=spec["horizon_days"],
+        holding_bars=spec.get("holding_bars", 1),
         horizon_groups=horizon_groups(projected, primary, split, spec["horizon_days"]),
         primary_factor=next(f for f in refs if f["id"] == primary),
         replayable=bool(lab is not None and spec["registered"]),
     )
+    if spec.get("sparse"):
+        trial["missing_signals"] = sum(t.missing for t in trace[split:])
+        trial["missing_labels"] = (
+            sum(t.missing for t in trace[split : len(projected) - spec["horizon_days"]])
+            if len(projected) >= spec["horizon_days"]
+            else 0
+        )
     return trial, trace
 
 
@@ -629,8 +643,14 @@ def _walk_forward(rows, graph_plan, annual, split):
         for spec in specs:
             factors = [f["id"] for f in spec["features"]]
             panel = select(section, dict(factor_ids=factors))
-            metrics = evaluate(
-                panel, spec["config"], annual_periods=annual, validation_split=start
+            metrics = simulate(
+                panel,
+                spec["config"],
+                annual_periods=annual,
+                validation_split=start,
+                holding_bars=spec.get("holding_bars", 1),
+                sparse=spec.get("sparse", False),
+                minute=len(section[0]["date"]) > 10,
             )
             values.append(dict(label=spec["label"], **metrics["validation_metrics"]))
         result.append(
@@ -941,11 +961,16 @@ class Workspace:
                 configs,
                 traces,
                 costs=e["costs"],
+                holdings=[s.get("holding_bars", 1) for s in specs],
+                sparse=e.get("sparse", False),
                 focus=focus,
                 panels=[
                     select(rows, dict(factor_ids=[f["id"] for f in s["features"]]))
                     for s in specs
                 ],
+            )
+            score_target(
+                idea.evaluate, rows, split, e["annual_periods"], metrics, series
             )
             with localcontext(RESEARCH_CONTEXT):
                 metrics["walk_forward"] = _walk_forward(
@@ -974,6 +999,7 @@ class Workspace:
                 metrics,
                 series,
                 builtins=(
+                    lambda: target_report(metrics),
                     lambda: reports(idea, queries, graph_plan, metrics, series, rows),
                     lambda: cleaning_exhibits(queries),
                     lambda: fee_report(metrics),

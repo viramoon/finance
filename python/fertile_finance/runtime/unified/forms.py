@@ -336,19 +336,41 @@ class Trial:
     config: dict
     horizon_days: int = 1
     primary_factor: str | None = None
+    holding_bars: int = 1
 
     def spec(self):
         fs = [f.spec() for f in self.features]
         return trial_spec(
-            self.label, fs, self.config, self.horizon_days, self.primary_factor
+            self.label,
+            fs,
+            self.config,
+            self.horizon_days,
+            self.primary_factor,
+            holding_bars=self.holding_bars,
         )
 
 
-def trial_spec(label, features, cfg, horizon, primary=None, strategy=None):
+def trial_spec(
+    label,
+    features,
+    cfg,
+    horizon,
+    primary=None,
+    strategy=None,
+    *,
+    holding_bars=1,
+    sparse=False,
+):
     names = [f["id"] for f in features]
     validate_config(cfg, len(names))
     require(
-        len(names) == len(set(names)) and type(horizon) is int and 1 <= horizon <= 365,
+        len(names) == len(set(names))
+        and type(horizon) is int
+        and 1 <= horizon <= 100000
+        and type(holding_bars) is int
+        and 1 <= holding_bars <= 100000
+        and type(sparse) is bool
+        and (strategy is None or holding_bars == 1 and not sparse),
         "invalid factor list or horizon",
     )
     if primary is None:
@@ -363,7 +385,12 @@ def trial_spec(label, features, cfg, horizon, primary=None, strategy=None):
             "a regime only filters",
         )
     params = dict(
-        features=features, config=cfg, horizon_days=horizon, primary_factor=primary
+        features=features,
+        config=cfg,
+        horizon_days=horizon,
+        primary_factor=primary,
+        **({"holding_bars": holding_bars} if holding_bars != 1 else {}),
+        **({"sparse": True} if sparse else {}),
     )
     return dict(
         label=plain(label, 192),

@@ -780,3 +780,115 @@ class ReadingEvidence(unittest.TestCase):
             row["digest"] = digest({k: v for k, v in row.items() if k != "digest"})
             with self.assertRaises(ValueError):
                 validate(edited, ws.transport)
+
+
+class HeldAndTargets(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        seed(self.root, n=121)
+        self.ws = Workspace(self.root)
+
+    def test_held_strategy_stresses_and_walk_forward_use_actual_holding_periods(self):
+        e = Evaluation(
+            "trend",
+            horizons=(7, 37, 100000),
+            holding_bars=3,
+            folds=2,
+            strategies=(
+                strategy("short", {"trend": "1"}, threshold="-1", holding_bars=2),
+                strategy("long", {"trend": "1"}, threshold="-1", holding_bars=9),
+            ),
+            focus="short",
+        )
+        r = self.ws.test(idea(evaluate=e))
+        self.assertEqual(r.metrics["presentation"]["failures"], [])
+        self.assertEqual(r.metrics["horizons"]["100000"]["count"], 0)
+        for i, h in ((2, 3), (3, 2), (4, 9)):
+            t = r.round["trials"][i]
+            n = t["funnel"]["periods"]
+            self.assertEqual(t["holding_bars"], h)
+            self.assertEqual(t["horizon_days"], 7)
+            self.assertEqual(t["funnel"]["funded"], n // h)
+            daily = r.series["daily"][i]
+            self.assertEqual(sum(v["closed"] for v in daily), n // h)
+            self.assertEqual(sum(v["held"] for v in daily), n // h * h)
+            self.assertEqual(r.metrics["trade_stats"][i]["purged"], n % h)
+            self.assertEqual(r.metrics["trade_stats"][i]["trades"], n // h)
+            for fee in r.metrics["cost_sensitivity"][i]:
+                self.assertEqual(fee["trades"], n // h)
+                if fee["cost_bps"] == "5":
+                    self.assertEqual(
+                        fee["total_return"],
+                        t["result"]["validation_metrics"]["total_return"],
+                    )
+            for fold in r.metrics["walk_forward"]:
+                obs = sum(fold["start"] <= v["date"] <= fold["end"] for v in daily)
+                self.assertEqual(fold["strategies"][i]["trades"], obs // h)
+        r.review(**DECISION)
+        self.ws.export_round("momentum", 1)
+
+    def test_sparse_calendar_omits_missing_labels_and_keeps_true_first_and_last_days(
+        self,
+    ):
+        def missing(h):
+            c = h["asset"].close[-1]
+            return None if c > 217 else c
+
+        request = idea(
+            steps=[Step("trend", missing, ["asset.close"])],
+            evaluate=Evaluation("trend", sparse=True, horizons=(4, 37)),
+        )
+        r = self.ws.test(request)
+        self.assertEqual(r.metrics["presentation"]["failures"], [])
+        labels = r.series["labels_4"]
+        daily = r.series["daily"][2]
+        t = r.round["trials"][2]
+        self.assertGreater(t["missing_signals"], 0)
+        self.assertEqual(t["missing_signals"], sum(v["missing_signal"] for v in daily))
+        self.assertTrue(all(not v["funded"] for v in daily if v["missing_signal"]))
+        self.assertEqual(t["missing_labels"], len(daily) - 3 - len(labels))
+        self.assertEqual(
+            t["missing_labels"], r.metrics["horizons"]["4"]["missing_labels"]
+        )
+        self.assertEqual(
+            [p["signal"] for p in labels],
+            [v["signal_date"] for v in daily[:-3] if not v["missing_signal"]],
+        )
+        self.assertEqual(len(r.series["groups"]), len(daily))
+        self.assertEqual(len(r.series["intraday"]), len(daily))
+        r.review(**DECISION)
+        self.ws.export_round("momentum", 1)
+
+    def test_forward_targets_are_typed_local_diagnostics_and_never_trading_returns(
+        self,
+    ):
+        def spread(bars):
+            return max(v["high"] for v in bars) - min(v["low"] for v in bars)
+
+        controls = None
+        for target in ("volatility", "adverse_excursion", "drawdown", spread):
+            e = Evaluation("trend", horizons=(7, 13), target=target)
+            r = self.ws.test(idea(evaluate=e))
+            self.assertEqual(r.metrics["presentation"]["failures"], [])
+            self.assertEqual(
+                r.metrics["target"], "custom" if callable(target) else target
+            )
+            self.assertEqual(
+                r.metrics["target_horizons"]["7"]["count"],
+                r.metrics["validation_periods"] - 6,
+            )
+            self.assertNotIn("risk", r.metrics["target_horizons"]["1"]["groups"][0])
+            self.assertIn("target_value", r.series["target_labels_13"][0])
+            self.assertNotIn("forward_return", r.series["target_labels_13"][0])
+            self.assertNotEqual(
+                r.metrics["target_horizons"]["7"]["ic"],
+                r.metrics["horizons"]["7"]["ic"],
+            )
+            paths = r.series["daily"]
+            if controls is not None:
+                self.assertEqual(paths, controls)
+            controls = paths
+            r.review(**DECISION)
+            self.ws.export_round("momentum", r.round["number"])
+        with self.assertRaises(ValueError):
+            self.ws.test(idea(evaluate=Evaluation("trend", target=lambda future: 0.2)))

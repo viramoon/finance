@@ -524,10 +524,10 @@
       "source": "手工给出版本标识与十进制边界值和期望判定，供 Python 与 Rust 校验协议的一致性。"
     },
     "tests/test_strategy_lab.py": {
-      "sha256": "57ce63e3fcb6f34f93efe8548403905a9ee2518bba21db9906e0926f0cb3f960",
+      "sha256": "d71e70d91c66bd5152f2749c240b98579a0b63b8c9cebcc488b84d6345512277",
       "generator": "scripts/export-study-review-sources.sh",
       "seed": "fixed",
-      "source": "手工合成特征与线性及神经网络权重，检查大数抵消、微小差值和开仓阈值，不含采集数据。"
+      "source": "手工合成特征与线性及神经网络权重，检查大数抵消、微小差值和开仓阈值，不含采集数据。 新增手工构造的固定 OHLC 路径核对多期持仓、入场与退出手续费、跳空止损、分界截尾与多种前瞻目标。用 sh scripts/export-study-review-sources.sh 导出源码，运行 PYTHONPATH=python:tests python -B -m unittest test_strategy_lab 复验。"
     }
   }
 }
