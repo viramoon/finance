@@ -1,6 +1,7 @@
 //! Aggregate observations only. No peer positions or unreleased OOS series.
 use super::*;
 use crate::research_index::ResearchObjectRef;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
@@ -24,14 +25,19 @@ fn bound_to(
     kind: &str,
     id: &str,
     version: &str,
-    material: serde_json::Value,
+    material: impl Serialize,
 ) -> bool {
     reference.valid()
         && reference.kind == kind
         && reference.id == id
         && reference.version == version
-        && serde_json::to_vec(&material)
-            .is_ok_and(|bytes| reference.digest == format!("sha256:{:x}", Sha256::digest(bytes)))
+        && {
+            let mut hash = io::BufWriter::new(Sha256::new());
+            serde_json::to_writer(&mut hash, &material).is_ok()
+                && hash
+                    .into_inner()
+                    .is_ok_and(|h| reference.digest == format!("sha256:{:x}", h.finalize()))
+        }
 }
 
 impl FactorReadItem {
@@ -55,7 +61,7 @@ impl FactorReadItem {
 }
 
 impl FactorEvaluationItem {
-    pub(super) fn valid_projection(&self) -> bool {
+    pub(super) fn valid_projection(&mut self) -> bool {
         if let Some(key) = &self.series_sha256 {
             return key.len() == 64
                 && key
@@ -73,14 +79,27 @@ impl FactorEvaluationItem {
                         && r.id == format!("{}/{}", self.factor_id, self.evaluation_id)
                 });
         }
-        self.windows
-            .iter()
-            .all(|w| w.valid_series(self.quantile_count))
-            && self.object_ref.as_ref().is_none_or(|reference| {
-                let mut material = serde_json::json!(self);
-                if let Some(map) = material.as_object_mut() {
-                    map.remove("object_ref");
-                }
+        self.valid_contents(None)
+    }
+
+    fn valid_contents(&mut self, index: Option<&Self>) -> bool {
+        if self.series_sha256.is_some()
+            || !self
+                .windows
+                .iter()
+                .all(|w| w.valid_series(self.quantile_count))
+        {
+            return false;
+        }
+        if self.object_ref.is_none() && index.is_none() {
+            return true;
+        }
+        let summary = self.summary();
+        if index.is_some_and(|row| summary != serde_json::json!(row)) {
+            return false;
+        }
+        self.object_ref.as_ref().is_none_or(|reference| {
+            self.material(&summary).is_some_and(|material| {
                 bound_to(
                     reference,
                     "study_run",
@@ -89,7 +108,107 @@ impl FactorEvaluationItem {
                     material,
                 )
             })
+        })
     }
+
+    // Move only the vector headers while serializing the reviewed fields.
+    // A new summary field is automatically included in both checks.
+    fn summary(&mut self) -> Value {
+        let series: Vec<_> = self
+            .windows
+            .iter_mut()
+            .map(|window| {
+                (
+                    std::mem::take(&mut window.rolling_ic_series),
+                    std::mem::take(&mut window.quantile_equity_series),
+                    window.series_truncated.take(),
+                )
+            })
+            .collect();
+        let summary = serde_json::json!(&*self);
+        for (window, saved) in self.windows.iter_mut().zip(series) {
+            (
+                window.rolling_ic_series,
+                window.quantile_equity_series,
+                window.series_truncated,
+            ) = saved;
+        }
+        summary
+    }
+
+    // Python binds sorted, compact JSON without object_ref. Stream the checked
+    // points in place, never hash raw input in lieu of the typed projection.
+    fn material<'a>(&'a self, summary: &'a Value) -> Option<Fields<'a>> {
+        let mut material = fields(summary)?;
+        material.remove("object_ref");
+        let windows = summary.get("windows")?.as_array()?;
+        let mut records = Vec::with_capacity(windows.len());
+        for (window, values) in self.windows.iter().zip(windows) {
+            let mut row = fields(values)?;
+            if !window.rolling_ic_series.is_empty() {
+                row.insert("rolling_ic_series", Field::Ic(&window.rolling_ic_series));
+            }
+            if !window.quantile_equity_series.is_empty() {
+                row.insert(
+                    "quantile_equity_series",
+                    Field::Equity(&window.quantile_equity_series),
+                );
+            }
+            if let Some(truncated) = window.series_truncated {
+                row.insert("series_truncated", Field::Truncated(truncated));
+            }
+            records.push(row);
+        }
+        material.insert("windows", Field::Windows(records));
+        Some(material)
+    }
+}
+
+type Fields<'a> = BTreeMap<&'a str, Field<'a>>;
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Field<'a> {
+    Summary(&'a Value),
+    Windows(Vec<Fields<'a>>),
+    Ic(&'a [FactorIcPoint]),
+    Equity(#[serde(serialize_with = "canonical_equity")] &'a [FactorEquityPoint]),
+    Truncated(bool),
+}
+
+fn fields(summary: &Value) -> Option<Fields<'_>> {
+    Some(
+        summary
+            .as_object()?
+            .iter()
+            .map(|(name, value)| (name.as_str(), Field::Summary(value)))
+            .collect(),
+    )
+}
+
+// The public equity point declares quantile before equity. Only the digest
+// requires lexicographic field order. IC points are already in that order.
+fn canonical_equity<S: serde::Serializer>(
+    points: &[FactorEquityPoint],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct OrderedPoint<'a> {
+        date: NaiveDate,
+        equity: &'a FactorDecimal,
+        quantile: u32,
+    }
+    serializer.collect_seq(points.iter().map(
+        |FactorEquityPoint {
+             date,
+             equity,
+             quantile,
+         }| OrderedPoint {
+            date: *date,
+            equity,
+            quantile: *quantile,
+        },
+    ))
 }
 
 impl FactorWindowSummary {
@@ -97,12 +216,17 @@ impl FactorWindowSummary {
         let valid_date = |date| self.window.start <= date && date <= self.window.end;
         let ic = &self.rolling_ic_series;
         let equity = &self.quantile_equity_series;
-        if self
-            .ic
-            .keys()
-            .any(|key| !unsigned_text(key) || !key.parse::<u32>().is_ok_and(|n| n > 0))
-        {
-            return false;
+        // Parse each approved axis once. Validate its canonical spelling before
+        // looking up integer keys so aliases can never share a counter.
+        let mut horizons = BTreeMap::new();
+        for key in self.ic.keys() {
+            let Ok(horizon) = key.parse::<u32>() else {
+                return false;
+            };
+            if !unsigned_text(key) || horizon == 0 {
+                return false;
+            }
+            horizons.insert(horizon, 0_usize);
         }
         if ic.is_empty() && equity.is_empty() {
             return self.series_truncated.is_none();
@@ -115,22 +239,24 @@ impl FactorWindowSummary {
         {
             return false;
         }
-        let mut samples = BTreeMap::<(bool, u32), usize>::new();
         let mut prior = None;
         for point in ic {
+            let Some(samples) = horizons.get_mut(&point.horizon) else {
+                return false;
+            };
             let key = (point.date, point.horizon);
             if !valid_date(point.date)
-                || point.horizon == 0
-                || !self.ic.contains_key(&point.horizon.to_string())
+                || *samples >= 1500
                 || !crate::read_values::within_unit(&point.ic.0)
                 || prior.is_some_and(|last| last >= key)
             {
                 return false;
             }
-            *samples.entry((true, point.horizon)).or_default() += 1;
+            *samples += 1;
             prior = Some(key);
         }
         let mut prior = None;
+        let mut groups = vec![0_usize; self.quantiles.len()];
         for point in equity {
             let key = (point.date, point.quantile);
             if !valid_date(point.date)
@@ -140,60 +266,76 @@ impl FactorWindowSummary {
             {
                 return false;
             }
-            *samples.entry((false, point.quantile)).or_default() += 1;
+            let samples = &mut groups[point.quantile as usize - 1];
+            if *samples >= 1500 {
+                return false;
+            }
+            *samples += 1;
             prior = Some(key);
         }
-        samples.values().all(|n| *n <= 1500)
-            && (!self.series_truncated.unwrap_or(false) || samples.values().any(|n| *n == 1500))
+        !self.series_truncated.unwrap_or(false)
+            || horizons.values().chain(&groups).any(|n| *n == 1500)
     }
 }
 
 const MAX_EVALUATION_BYTES: u64 = 16 * 1024 * 1024;
-const PAGE_TARGET_BYTES: usize = 8 * 1024 * 1024;
+const PAGE_TARGET_BYTES: u64 = 8 * 1024 * 1024;
+
+// A mixed page can include legacy inline records. Count their actual wire
+// bytes without allocating a second copy of an inline series.
+#[derive(Default)]
+struct ByteCount(u64);
+
+impl io::Write for ByteCount {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 += buf.len() as u64;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 impl FactorEvaluationItem {
-    fn restore(self, root: &FsPath) -> Result<(Self, usize), ApiError> {
+    // None defers the entire record to the next page. Only the first record
+    // may exceed the page target, and the hard object limit always applies.
+    fn restore(self, root: &FsPath, remaining: u64) -> Result<Option<(Self, u64)>, ApiError> {
+        if remaining == 0 {
+            return Ok(None);
+        }
         let Some(key) = &self.series_sha256 else {
-            let size = serde_json::to_vec(&self)
-                .map_err(|_| snapshot_invalid())?
-                .len();
-            return Ok((self, size));
+            let mut size = ByteCount::default();
+            serde_json::to_writer(&mut size, &self).map_err(|_| snapshot_invalid())?;
+            return Ok((size.0 <= remaining).then_some((self, size.0)));
         };
-        // The v1 index has already passed all factor and peer checks. The page
-        // cannot select a new path or change even one reviewed summary field.
+        // The v1 index has already passed all factor and peer checks. Check
+        // length and read from the same no-follow descriptor, never a new path.
         let path = FsPath::new(SNAPSHOT_PATH)
             .with_file_name("evaluations")
             .join(format!("{key}.json"));
         let file = read_store::open_file(root, &path)
             .map_err(|_| snapshot_invalid())?
             .ok_or_else(snapshot_invalid)?;
-        let mut bytes = Vec::new();
-        file.take(MAX_EVALUATION_BYTES + 1)
+        let size = file.metadata().map_err(|_| snapshot_unreadable())?.len();
+        if size == 0 || size > MAX_EVALUATION_BYTES {
+            return Err(snapshot_invalid());
+        }
+        if size > remaining {
+            return Ok(None);
+        }
+        let mut bytes = Vec::with_capacity(size as usize + 1);
+        file.take(size + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| snapshot_unreadable())?;
-        if bytes.len() as u64 > MAX_EVALUATION_BYTES
-            || format!("{:x}", Sha256::digest(&bytes)) != *key
-        {
+        if bytes.len() as u64 != size || format!("{:x}", Sha256::digest(&bytes)) != *key {
             return Err(snapshot_invalid());
         }
-        let full: Self = serde_json::from_slice(&bytes).map_err(|_| snapshot_invalid())?;
-        if full.series_sha256.is_some() || !full.valid_projection() {
+        let mut full: Self = serde_json::from_slice(&bytes).map_err(|_| snapshot_invalid())?;
+        if !full.valid_contents(Some(&self)) {
             return Err(snapshot_invalid());
         }
-        let mut checked = serde_json::json!(&full);
-        for window in checked["windows"]
-            .as_array_mut()
-            .ok_or_else(snapshot_invalid)?
-        {
-            let fields = window.as_object_mut().ok_or_else(snapshot_invalid)?;
-            fields.remove("rolling_ic_series");
-            fields.remove("quantile_equity_series");
-            fields.remove("series_truncated");
-        }
-        if checked != serde_json::json!(&self) {
-            return Err(snapshot_invalid());
-        }
-        Ok((full, bytes.len()))
+        Ok(Some((full, size)))
     }
 }
 
@@ -207,16 +349,19 @@ pub(super) async fn load_page(
     }
     tokio::task::spawn_blocking(move || {
         let mut loaded: Vec<FactorEvaluationItem> = Vec::new();
-        let mut size = 0;
+        let mut remaining = PAGE_TARGET_BYTES;
         for item in items {
-            let (full, bytes) = item.restore(&root)?;
-            if let Some(last) = loaded.last()
-                && size + bytes > PAGE_TARGET_BYTES
-            {
+            let budget = if loaded.is_empty() {
+                MAX_EVALUATION_BYTES
+            } else {
+                remaining
+            };
+            let Some((full, bytes)) = item.restore(&root, budget)? else {
+                let last = loaded.last().ok_or_else(snapshot_invalid)?;
                 next_cursor = Some(format!("{}@{}", last.version, last.evaluation_id));
                 break;
-            }
-            size += bytes;
+            };
+            remaining = remaining.saturating_sub(bytes);
             loaded.push(full);
         }
         Ok((loaded, next_cursor))

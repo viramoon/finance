@@ -579,3 +579,6 @@ async fn factor_projection_rejects_aliases_out_of_range_and_unreleased_series() 
         );
     }
 }
+
+#[path = "factor_read/series.rs"]
+mod series;
