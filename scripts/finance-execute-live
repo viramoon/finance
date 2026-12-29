@@ -2,4 +2,7 @@
 set -Eeuo pipefail
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 export PYTHONPATH="$repo/python"
+if [[ ${1-} == --subaccounts ]]; then
+    exec "${FINANCE_PYTHON:-python3}" -B -m fertile_finance.runtime.account_execution live "${@:2}"
+fi
 exec "${FINANCE_EXECUTION_PYTHON:-${FINANCE_PYTHON:-python3}}" -B -m fertile_finance.runtime.live_execution "$@"

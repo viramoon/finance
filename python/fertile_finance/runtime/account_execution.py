@@ -1,0 +1,374 @@
+"""Account mode of finance-execute and finance-execute-live under the host supervisor."""
+
+import argparse
+from contextlib import nullcontext
+from decimal import Decimal, localcontext
+from itertools import groupby
+import os
+from pathlib import Path
+import re
+import sqlite3
+import sys
+import time
+
+from ..domain.subaccount_ledger import LEDGER_CONTEXT
+from . import account_signals, execution, paper_gateway, pretrade_quotes
+from .account_authority import Authority, supervisor_alive
+from .account_gateway import AccountBroker, snapshot
+from .account_strategies import FAILURES, resolve
+from .execution_checks import Halt, require
+from .lab_files import decode, locked, store
+from .strategy_library import _private
+from .strategy_lab import Lab
+from .subaccount_coordinator import SubAccountCoordinator
+
+
+ERRORS = (*FAILURES, sqlite3.Error)
+REF = ("strategy_id", "strategy_version", "strategy_digest", "binding_revision")
+
+
+def _code(reason):
+    return reason if re.fullmatch("[a-z][a-z0-9_]{0,79}", reason) else "risk_rejected"
+
+
+def _receipt(channel, row):
+    return dict(
+        channel=channel,
+        **{k: row[k] for k in ("account_id", "sub_account_id", *REF)},
+        instrument=None,
+        inputs=[],
+        status="disabled",
+        reason=None,
+        at_ns=str(time.time_ns()),
+        signal_ns=None,
+        held=None,
+        target=None,
+        stop_price=None,
+    )
+
+
+def _bindings(coordinator, channel):
+    with coordinator.risk_engine._immediate_tx() as db:
+        return db.execute(
+            """SELECT b.*,s.execution_enabled AS child_enabled,e.execution_enabled AS parent_enabled
+            FROM subaccount_strategy_bindings b JOIN virtual_sub_accounts s USING(account_id,sub_account_id)
+            JOIN entity_accounts e USING(account_id) WHERE e.environment=? AND b.strategy_id IS NOT NULL
+            ORDER BY b.account_id,b.sub_account_id""",
+            (channel,),
+        ).fetchall()
+
+
+def _holding(sub, symbol):
+    amount = sub.position_quantity(symbol)
+    require(0 <= amount < 2**53 and amount == int(amount), "position_mismatch")
+    return int(amount)
+
+
+def _enabled(row):
+    return (
+        row["execution_mode"] == "execution_enabled"
+        and row["child_enabled"]
+        and row["parent_enabled"]
+    )
+
+
+def _stop(stop):
+    return format(stop, "f") if stop and stop > 0 else None
+
+
+class Worker:
+    """One channel, multiple observed entities and at most one explicitly armed entity."""
+
+    def __init__(self, coordinator, lab, channel, authority):
+        self.coordinator = coordinator
+        self.fd = sys.stdin.fileno()
+        self.lab = lab
+        self.channel = channel
+        self.authority = authority
+        self.broker = None
+        if authority is not None:
+            self.broker = AccountBroker(coordinator, authority, self._review)
+            coordinator.attach_venue_adapter(authority.alias, self.broker)
+        self.plans = {}
+        self.selections = {}
+        self.books = {}
+        self.uncertain = False
+
+    def _resolve(self, ref):
+        with locked(self.lab):
+            return resolve(self.lab, *ref[:3], laboratory=Lab)
+
+    def _review(self, parent):
+        """Revalidate the selected version, exact inputs and decision at the write boundary."""
+        deadlines = []
+        for child in parent.children:
+            ref, chosen, target, sub, quote = self.plans[child.sub_account_id]
+            current = self._resolve(ref)
+            require(current.evidence == chosen.evidence, "binding_changed")
+            now = time.time_ns()
+            require(
+                self.authority.issued <= target.stamp <= now < target.expires, "expired"
+            )
+            deadlines.append(target.expires)
+            if target.frame is not None:
+                require(
+                    account_signals.evaluate(
+                        current, sub, self.authority.feed, quote, now
+                    )
+                    == target,
+                    "binding_changed",
+                )
+        return min(deadlines)
+
+    def _intend(self, row, result, sub, broker, quotes):
+        if row["execution_mode"] == "disabled":
+            return None
+        require(row["switch_state"] == "steady", "binding_changed")
+        ref = tuple(row[k] for k in REF)
+        if ref[:3] not in self.selections:
+            self.selections[ref[:3]] = self._resolve(ref)
+        chosen = self.selections[ref[:3]]
+        symbol = chosen.metadata["instrument"]
+        result.update(instrument=symbol, inputs=chosen.metadata["inputs"])
+        active = _enabled(row)
+        AccountBroker.validate_instrument(
+            symbol, self.authority if active and broker else None
+        )
+        legacy = decode(row["legacy_positions_json"] or "{}")
+        require(
+            not Decimal(legacy.get(symbol, "0")), "legacy_position_retained_on_symbol"
+        )
+        held = _holding(sub, symbol)
+        result.update(
+            held=held,
+            stop_price=_stop(
+                account_signals.stop_price(chosen, sub.positions.get(symbol))
+            ),
+        )
+        feed = (
+            self.authority.feed
+            if broker
+            else pretrade_quotes.Equity.open(self.lab / "execution-grant.json")
+        )
+        if (feed, symbol) not in self.books:
+            book = feed.book(symbol)
+            self.books[feed, symbol] = book, snapshot(symbol, book)
+        book, quote = self.books[feed, symbol]
+        if broker:
+            broker.books[symbol] = book, quote
+        quotes[symbol] = quote
+        target = account_signals.evaluate(chosen, sub, feed, quote, time.time_ns())
+        require(0 <= target.shares < 2**53, "risk_rejected")
+        result.update(
+            target=target.shares,
+            signal_ns=str(target.stamp) if target.stamp else None,
+            reason=target.reason,
+            status="holding" if held else "waiting",
+            stop_price=_stop(target.stop),
+        )
+        if not active:
+            result.update(status="signal_only", reason="signal_only")
+        elif not broker:
+            result.update(status="blocked", reason="authorization_required")
+        if not target.stamp:
+            return None
+        if active and broker:
+            require(target.stamp >= self.authority.issued, "expired")
+        sid = sub.sub_account_id
+        with self.coordinator.risk_engine._immediate_tx() as db:
+            consumed = self.coordinator._last_signal(db, row, symbol)
+        if target.stamp <= consumed:
+            if target.shares != held:
+                result.update(
+                    status="blocked", reason="pre_switch_or_replayed_signal_timestamp"
+                )
+            return None
+        if row["last_signal_json"]:
+            previous = decode(row["last_signal_json"])
+            if (
+                previous["symbol"] == symbol
+                and previous["signal_ts_ns"] == target.stamp
+            ):
+                if active and broker and target.shares != held:
+                    result.update(status="blocked", reason="expired")
+                return None
+        if active and broker:
+            # A new mode selection cannot release an earlier entry, even if the
+            # host was already armed when the child was switched off.
+            require(target.stamp >= row["updated_ns"], "expired")
+        self.plans[sid] = ref, chosen, target, sub, quote
+        return target.intent(sub, quote, held)
+
+    def _entity(self, alias, bindings, receipts):
+        broker = (
+            self.broker if self.broker and self.broker.account_id == alias else None
+        )
+        self.plans.clear()
+        if broker:
+            broker.failures.clear()
+            broker.books.clear()
+        if broker and any(_enabled(row) for row in bindings):
+            try:
+                broker.recover()
+            except ERRORS:
+                self.uncertain = True
+            pending = self.uncertain
+        else:
+            pending = self.coordinator.list_parent_orders(alias, active_only=True)
+        if pending:
+            for result in receipts.values():
+                result.update(status="reconcile_required", reason="reconcile_required")
+            return
+        ledger = self.coordinator.risk_engine.load_entity_ledger(alias)
+        intents, quotes = [], {}
+        for row in bindings:
+            sid = row["sub_account_id"]
+            result = receipts[sid]
+            try:
+                intent = self._intend(
+                    row, result, ledger.sub_accounts[sid], broker, quotes
+                )
+                if intent is not None:
+                    intents.append(intent)
+            except ERRORS as exc:
+                code = (
+                    _code(str(exc)) if isinstance(exc, Halt) else "source_unavailable"
+                )
+                result.update(status="blocked", reason=code)
+        if not quotes:
+            return
+        report = self.coordinator.coordinate_cycle(
+            alias,
+            intents,
+            quotes,
+            execution_scope=frozenset(
+                r["sub_account_id"] for r in bindings if broker and _enabled(r)
+            ),
+            expected_bindings={sid: plan[0] for sid, plan in self.plans.items()},
+        )
+        if broker and "reconcile_required" in broker.failures.values():
+            self.uncertain = True
+        ledger = self.coordinator.risk_engine.load_entity_ledger(alias)
+        for outcome in report.outcomes:
+            sid = outcome.sub_account_id
+            result = receipts[sid]
+            if outcome.outcome == "signal_only":
+                continue
+            sub = ledger.sub_accounts[sid]
+            chosen = self.plans[sid][1]
+            result["held"] = _holding(sub, outcome.symbol)
+            if chosen.config is not None:
+                result["stop_price"] = _stop(
+                    account_signals.stop_price(
+                        chosen, sub.positions.get(outcome.symbol)
+                    )
+                )
+            if outcome.outcome == "submitted":
+                parent = self.coordinator.get_parent_order(outcome.parent_tracking_id)
+                if parent.status == "filled":
+                    result.update(status="filled")
+                elif parent.status == "cancelled":
+                    result.update(status="submitted", reason="ioc_remainder_cancelled")
+                else:
+                    result.update(status="submitted")
+            elif outcome.outcome in ("blocked", "deferred"):
+                reason = (
+                    broker.failures.get(outcome.parent_tracking_id, outcome.reason)
+                    if broker
+                    else outcome.reason
+                )
+                status = "reconcile_required" if "reconcile" in reason else "blocked"
+                result.update(status=status, reason=_code(reason))
+
+    def tick(self):
+        self.selections.clear()
+        self.books.clear()
+        if self.authority:
+            self.authority.check()
+        else:
+            supervisor_alive(self.fd)
+        page = []
+        rows = _bindings(self.coordinator, self.channel)
+        with localcontext(LEDGER_CONTEXT):
+            for alias, group in groupby(rows, lambda row: row["account_id"]):
+                batch = list(group)
+                receipts = {
+                    r["sub_account_id"]: _receipt(self.channel, r) for r in batch
+                }
+                self._entity(alias, batch, receipts)
+                page.extend(receipts.values())
+        if self.authority is None:
+            supervisor_alive(self.fd)
+        store(self.lab, f"account-receipts/{self.channel}.json", page, replace=True)
+
+
+def _follow(worker):
+    while True:
+        worker.tick()
+        # Do not silently reconnect a failed order session. Recovery requires
+        # a fresh supervised startup, even if a grant remains in the ledger.
+        require(not worker.uncertain, "reconcile_required")
+        time.sleep(1)
+
+
+def _sdk():
+    # The release runtime supplies the data and calendar stack. Only the order
+    # worker loads the host's separate, pinned IB SDK installation.
+    interpreter = Path(os.environ["FINANCE_EXECUTION_PYTHON"])
+    version = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    packages = interpreter.parent.parent / "lib" / version / "site-packages"
+    require(
+        interpreter.is_absolute()
+        and interpreter.is_file()
+        and packages.is_dir()
+        and packages.resolve() == packages,
+        "invalid_sdk",
+    )
+    sys.path.insert(0, str(packages))
+    with execution.quiet_sdk():
+        paper_gateway._native()
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument("channel", choices=("paper", "live"))
+    modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--watch", action="store_true")
+    modes.add_argument("--execute", action="store_true")
+    args = parser.parse_args(argv)
+    prior = os.umask(0o077)
+    try:
+        require(os.environ.get("FERTILE_ENABLE_ACCOUNTS") == "1", "accounts_disabled")
+        if args.watch:
+            supervisor_alive(sys.stdin.fileno())
+        lab, data = (
+            Path(os.environ["FERTILE_LAB_ROOT"]),
+            Path(os.environ["FERTILE_DATA_ROOT"]),
+        )
+        _private(lab, directory=True)
+        path = execution.account_path(data)
+        if path is None:
+            raise Halt("account_binding_required")
+        with SubAccountCoordinator._join_supervisor(path) as coordinator:
+            authority = None
+            if args.execute:
+                authority = Authority(
+                    coordinator, lab, data, args.channel, sys.stdin.fileno()
+                )
+                _sdk()
+            with authority.exclusive(data) if authority else nullcontext():
+                worker = Worker(coordinator, lab, args.channel, authority)
+                if authority:
+                    authority.check()
+                    print("ready", flush=True)
+                _follow(worker)
+        return 0
+    except Exception:
+        print("account_worker_unavailable", file=sys.stderr)
+        return 1
+    finally:
+        os.umask(prior)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

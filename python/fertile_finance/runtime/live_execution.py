@@ -212,6 +212,7 @@ def follow(root, policy, plan, live, market, *, wait_for_input=None):
                 approved,
                 live=live,
                 wait_for_input=wait_for_input,
+                standalone=lambda: execution.require_standalone(root, "live"),
             )
 
 

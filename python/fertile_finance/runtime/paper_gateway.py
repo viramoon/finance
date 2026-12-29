@@ -310,6 +310,20 @@ class _Session:
             def completedOrdersEnd(self):
                 gateway._done("completed")
 
+            def execDetails(self, reqId, contract, execution):
+                receiver = getattr(gateway, "execution_report", None)
+                if receiver is not None:
+                    receiver(contract, execution)
+
+            def execDetailsEnd(self, reqId):
+                if reqId == gateway.request_id:
+                    gateway._done(("executions", reqId))
+
+            def commissionAndFeesReport(self, commissionAndFeesReport):
+                receiver = getattr(gateway, "fee_report", None)
+                if receiver is not None:
+                    receiver(commissionAndFeesReport)
+
             def contractDetails(self, reqId, contractDetails):
                 with gateway.cv:
                     if reqId == gateway.request_id:

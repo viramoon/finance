@@ -17,6 +17,8 @@
 
 [只读账户与成交对账](accounts.md)记录可运行的配置、报表导入、核算和追踪方式。参见 [ADR-0162](adr/ADR-0162-read-only-accounts.md)。
 
+[按账户绑定执行、换绑与回执](subaccount-execution.md) · [ADR-0386](adr/ADR-0386-account-strategy-execution.md)
+
 [Web3 跨账号做市与套利](web3-arbitrage-mm.md)涵盖策略组、执行门禁、行情监管、资金费与离线合成验收。
 
 ## 文档检查

@@ -46,7 +46,7 @@ import re
 import sqlite3
 import stat
 import time
-from typing import Any, Protocol
+from typing import Any, Protocol, runtime_checkable
 import uuid
 
 from ..domain.accounting import fmt
@@ -429,7 +429,7 @@ def _require_fill(value: object) -> BrokerFillFact:
     return value
 
 
-class BrokerVenueAdapter(Protocol):
+class OrderAdapter(Protocol):
     """Isolated per-entity execution venue adapter boundary."""
 
     @property
@@ -447,6 +447,11 @@ class BrokerVenueAdapter(Protocol):
     def current_quote(self, symbol: str) -> QuoteSnapshot | None: ...
 
     def submit_order(self, order: BrokerOrderRequest) -> str: ...
+
+
+@runtime_checkable
+class BrokerVenueAdapter(OrderAdapter, Protocol):
+    """Venues supporting recovery by snapshot. IOC venues require final reports."""
 
     def fetch_open_orders(self) -> tuple[BrokerOpenOrderFact, ...]: ...
 
@@ -1057,8 +1062,22 @@ class SubAccountCoordinator:
         self.risk_engine = SubAccountRiskEngine(
             db_path, reset_execution_on_startup=reset_execution_on_startup
         )
-        self._adapters: dict[str, BrokerVenueAdapter] = {}
+        self._adapters: dict[str, OrderAdapter] = {}
         self._init_coordinator_tables(reset_on_startup=reset_execution_on_startup)
+
+    @classmethod
+    def _join_supervisor(cls, db_path: Path) -> "SubAccountCoordinator":
+        """Attach a child to the running owner, without resetting its other channel.
+
+        Only the host owns startup/reconnect resets. A child receives no adapter
+        or grant here. A persisted Live grant is never sufficient to restore one.
+        """
+        worker = cls.__new__(cls)
+        worker.risk_engine = SubAccountRiskEngine.__new__(SubAccountRiskEngine)
+        worker.risk_engine._connect(db_path)
+        worker._adapters = {}
+        worker.risk_engine._conn.executescript(COORDINATOR_SCHEMA_SQL)
+        return worker
 
     def close(self) -> None:
         self._adapters.clear()
@@ -1123,9 +1142,7 @@ class SubAccountCoordinator:
                     (now,),
                 )
 
-    def attach_venue_adapter(
-        self, account_id: str, adapter: BrokerVenueAdapter
-    ) -> None:
+    def attach_venue_adapter(self, account_id: str, adapter: OrderAdapter) -> None:
         """Bind an isolated venue adapter to one entity account without auto-arming."""
         aid = validate_account_alias(account_id)
         if adapter.account_id != aid:
@@ -2265,6 +2282,8 @@ class SubAccountCoordinator:
         cycle_id: str | None = None,
         now_ns: int | None = None,
         pre_send_hook: Callable[[CoordinatedParentOrder], None] | None = None,
+        execution_scope: frozenset[str] | None = None,
+        expected_bindings: Mapping[str, tuple[str, str, str, int]] | None = None,
     ) -> CycleCoordinationReport:
         """Coordinate one multi-sub-account target cycle for a single entity account."""
         aid = validate_account_alias(account_id)
@@ -2376,6 +2395,18 @@ class SubAccountCoordinator:
                     """,
                     (aid, sid),
                 ).fetchone()
+
+                if expected_bindings is not None and (
+                    b_row is None
+                    or expected_bindings.get(sid)
+                    != (
+                        b_row["strategy_id"],
+                        b_row["strategy_version"],
+                        b_row["strategy_digest"],
+                        b_row["binding_revision"],
+                    )
+                ):
+                    raise CoordinatorError("binding_changed")
 
                 total_held_dec = sub.position_quantity(sym)
                 if total_held_dec != int(total_held_dec):
@@ -2491,14 +2522,20 @@ class SubAccountCoordinator:
                     )
                     continue
 
+                # A worker observes all bound strategies. Enabling a child while
+                # it computes an observation cannot turn that observation into an order.
+                observe_only = (
+                    execution_scope is not None and sid not in execution_scope
+                )
                 if (
-                    not entity_enabled
+                    observe_only
+                    or not entity_enabled
                     or not bool(sub_row["execution_enabled"])
                     or exec_mode in {"disabled", "signal_only"}
                 ):
                     why = (
                         "signal_only_mode"
-                        if exec_mode == "signal_only"
+                        if exec_mode == "signal_only" or observe_only
                         else (
                             "entity_execution_disabled"
                             if not entity_enabled
@@ -2999,7 +3036,7 @@ class SubAccountCoordinator:
         *,
         approved_legs: Sequence[tuple[int, OrderReservationRecord]],
         initial_quote: QuoteSnapshot,
-        adapter: BrokerVenueAdapter | None,
+        adapter: OrderAdapter | None,
         now_ns: int | None,
     ) -> str | None:
         if adapter is None:
@@ -3783,6 +3820,8 @@ class SubAccountCoordinator:
         adapter = self._adapters.get(aid)
         if adapter is None:
             raise CoordinatorError("venue_adapter_missing", aid)
+        if not isinstance(adapter, BrokerVenueAdapter):
+            raise CoordinatorError("terminal_report_required", aid)
         ts = (
             time.time_ns()
             if now_ns is None
