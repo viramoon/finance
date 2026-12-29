@@ -80,6 +80,17 @@ pub(super) fn open(dir: &Path, license: &str) -> Result<Connection> {
     ensure!(ok, "grant mismatch");
     Ok(db)
 }
+/// A continuity checkpoint removed the raw study rows in the same transaction
+/// as this marker. A tape restore does not hydrate these rows.
+pub(super) fn detail_cold(db: &Connection, day: &str, root: &str) -> Result<bool> {
+    Ok(read_store::has_table(db, "cold_study")?
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM cold_study WHERE day=? AND root=?)",
+            params![day, root],
+            |r| r.get(0),
+        )?)
+}
+
 async fn read<T: Send + 'static>(
     sources: ReadSources,
     root: &str,
@@ -442,6 +453,7 @@ impl PrintQuery {
             params![day, self.root],
             |r| r.get(0),
         )?;
+        let pending = pending || detail_cold(db, &day, &self.root)?;
         let mut history = Vec::new();
         let mut observed = lifetime::Observed::default();
         let mut minutes = BTreeMap::<u32, OptionMinute>::new();

@@ -1,7 +1,7 @@
 """Executable restricted (non-Turing-complete) factor operator DAG and three-tier lifecycle contracts."""
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 import re
 from types import MappingProxyType
@@ -912,6 +912,13 @@ class FactorDefinitionVersion:
             else:
                 raise FactorDagError(f"Missing required parameter {name!r}")
 
+        for node in self.nodes:
+            params = self._resolve_node_params(node, bound)
+            _validate_node_arity_and_static_params(replace(node, params=params))
+            if node.op in ("rolling_std", "cs_zscore"):
+                ddof = params.get("ddof", 1)
+                if type(ddof) is not int or ddof < 0:
+                    raise FactorDagError("ddof must be a nonnegative integer")
         derived_warmup = self._derive_warmup_for_params(bound)
         effective_warmup = (
             max(derived_warmup, self.declared_warmup_bars)
@@ -1552,30 +1559,25 @@ def _eval_dag_node(
                     s_vol = tensors[node.args[2]][aid]
                     for t in range(window - 1, t_len):
                         px = s0[t]
-                        amt_vals = _extract_window(
-                            s_amt,
-                            t,
-                            window,
-                            missing_policy=missing_policy,
-                            min_valid_obs=min_valid_obs,
+                        pairs = [
+                            (a, v)
+                            for a, v in zip(
+                                s_amt[t - window + 1 : t + 1],
+                                s_vol[t - window + 1 : t + 1],
+                                strict=True,
+                            )
+                            if a is not None and v is not None
+                        ]
+                        needed = (
+                            max(1, min_valid_obs)
+                            if missing_policy == "skip_missing_min_obs"
+                            else window
                         )
-                        vol_vals = _extract_window(
-                            s_vol,
-                            t,
-                            window,
-                            missing_policy=missing_policy,
-                            min_valid_obs=min_valid_obs,
-                        )
-                        if (
-                            px is None
-                            or amt_vals is None
-                            or vol_vals is None
-                            or len(amt_vals) != len(vol_vals)
-                        ):
+                        if px is None or len(pairs) < needed:
                             continue
                         sum_amt = Decimal("0")
                         sum_vol = Decimal("0")
-                        for a_v, v_v in zip(amt_vals, vol_vals, strict=True):
+                        for a_v, v_v in pairs:
                             sum_amt = ctx.add(sum_amt, a_v)
                             sum_vol = ctx.add(sum_vol, v_v)
                         if sum_vol > 0:
@@ -1795,13 +1797,13 @@ def _eval_dag_node(
                     out[t] = ctx.subtract(va, vb)
                 elif op == "mul":
                     out[t] = ctx.multiply(va, vb)
-                elif abs(vb) > eps:
+                elif vb.copy_abs() > eps:
                     out[t] = ctx.divide(va, vb)
         elif op == "abs":
             s0 = tensors[node.args[0]][aid]
             for t in range(t_len):
                 if s0[t] is not None:
-                    out[t] = abs(s0[t])  # type: ignore[arg-type]
+                    out[t] = s0[t].copy_abs()  # type: ignore[union-attr]
         elif op == "log1p":
             s0 = tensors[node.args[0]][aid]
             for t in range(t_len):

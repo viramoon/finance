@@ -679,6 +679,7 @@ fn cumulative(
 
 #[derive(Debug, Clone, Default)]
 struct Oscillator {
+    seen: usize,
     fast: Average,
     slow: Average,
     signal: Average,
@@ -693,7 +694,21 @@ impl Oscillator {
         } else {
             internal_mantissa(bar.volume)
         };
-        self.evaluate(&sample, spec, kind == VolumeKind::PercentageOscillator)
+        let normalize = kind == VolumeKind::PercentageOscillator;
+        let output = self.evaluate(&sample, spec, normalize)?;
+        if !normalize {
+            return Ok(output);
+        }
+        let prior = self.seen;
+        self.seen = prior.saturating_add(1);
+        if prior < kind.prior_bars(spec) {
+            Ok(Output::Warmup)
+        } else if matches!(output, Output::Warmup) {
+            // Zero slow EMA can leave the signal waiting for usable seeds.
+            Ok(Output::Undefined)
+        } else {
+            Ok(output)
+        }
     }
 
     fn evaluate(

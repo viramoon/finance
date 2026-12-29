@@ -146,6 +146,39 @@ class IngestWatermarksStatusTests(unittest.TestCase):
         self.assertEqual(len(set(cleaned)), len(cleaned))
         self.assertTrue(all(valid_gap_symbol(s) for s in cleaned))
 
+    def test_chain_and_intraday_ledger_aggregate_only_matching_grants(self):
+        from fertile_finance.data_layer.ingest_snapshots import SCHEMA
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with closing(sqlite3.connect(root / "options-v1.sqlite")) as db, db:
+                db.executescript((SQL_DIR / "option-research.sql").read_text("utf-8"))
+                db.execute("INSERT INTO option_owner VALUES(1,1,'syn','[]')")
+                db.execute(
+                    "INSERT INTO work(day,root,kind,lo,hi,state) VALUES('2025-11-26','ALPHA','ohlc',0,1,'done')"
+                )
+            with closing(sqlite3.connect(root / "option-days-v1.sqlite")) as db, db:
+                db.executescript(SCHEMA)
+                db.execute("INSERT INTO owner VALUES(1,'syn')")
+                db.execute("""INSERT INTO snapshots(day,root,state,chain_receipt,chain_ns,next_ns)
+                    VALUES('2025-11-28','SPY','pending','marker',1764340200000000000,1764543700000000000)""")
+            now = _ts_ns("2025-11-30T23:01:03Z")
+            row = summarize_source_watermarks("options", root, now_ns=now)
+            assert row is not None
+            self.assertEqual(
+                (row["pending"], row["completed"], row["archived"]), (1, 1, 1)
+            )
+            self.assertEqual(row["sample_gap_symbols"], ["SPY"])
+            self.assertEqual(row["latest_data_at"], "2025-11-28T14:30:00Z")
+            self.assertEqual(row["next_retry_at"], "2025-11-30T23:01:40Z")
+            with closing(sqlite3.connect(root / "option-days-v1.sqlite")) as db, db:
+                db.execute("UPDATE owner SET license='other'")
+            row = summarize_source_watermarks("options", root, now_ns=now)
+            assert row is not None
+            self.assertEqual(
+                (row["pending"], row["completed"], row["archived"]), (0, 1, 0)
+            )
+
     def test_four_source_watermarks_archive_and_dev_only_research_snapshot(
         self,
     ) -> None:
@@ -603,6 +636,28 @@ class IngestWatermarksStatusTests(unittest.TestCase):
             )
             assert from_holdout_dir is not None
             self.assertIsNone(from_holdout_dir["research_snapshot_at"])
+            with closing(
+                sqlite3.connect(state_dir / "publish_watermarks.sqlite3")
+            ) as db:
+                self.assertEqual(
+                    db.execute("SELECT symbol,day FROM published_sessions").fetchall(),
+                    [("AAPL", "2026-04-03")],
+                )
+            manifest = next(
+                (dev_dir / "datasets").rglob("research-dataset-manifest.v1.json")
+            )
+            manifest.write_bytes(manifest.read_bytes().replace(b"AAPL", b"MSFT"))
+            for missing in (False, True):
+                if missing:
+                    manifest.unlink()
+                record = summarize_source_watermarks(
+                    "ib",
+                    ledgers,
+                    research_dev_root=dev_dir,
+                    now_ns=now_ns,
+                )
+                assert record is not None
+                self.assertIsNone(record["research_snapshot_at"])
 
     def test_rejects_future_skew_and_symlinked_sqlite(self) -> None:
         now_ns = _ts_ns("2026-04-03T21:00:00Z")

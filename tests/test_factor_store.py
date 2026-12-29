@@ -72,6 +72,42 @@ class FactorStoreTests(unittest.TestCase):
             **kwargs,
         )
 
+    def test_review_pins_registered_and_unregistered_peer_definitions(self):
+        peer = replace(self.factor, factor_id="display.only")
+        self.head = self.store.register(peer, expected=self.head, reviewer="offline")
+        self.advance(State.OUT_OF_SAMPLE_VALIDATION, evidence_ref="protocol")
+        before = set(self.root.iterdir())
+        for invalid in (
+            replace(peer, definition="reverse"),
+            replace(peer, data_version="other"),
+        ):
+            with self.assertRaisesRegex(ResearchError, "peer"):
+                self.advance(
+                    State.OBSERVE_ONLY,
+                    evidence_ref="holdout",
+                    report=replace(self.report, peer_definitions=(invalid,)),
+                )
+            self.assertEqual(set(self.root.iterdir()), before)
+            self.assertEqual(
+                self.store.read(expected=self.head).catalog.get(*self.key).state,
+                State.OUT_OF_SAMPLE_VALIDATION,
+            )
+        other = replace(peer, version="2.0.0", data_version="new")
+        report = replace(self.report, peer_definitions=(peer, other))
+        self.advance(State.OBSERVE_ONLY, evidence_ref="holdout", report=report)
+        with self.assertRaisesRegex(ResearchError, "peer"):
+            self.store.register(
+                replace(other, definition="reverse"),
+                expected=self.head,
+                reviewer="offline",
+            )
+        self.head = self.store.register(other, expected=self.head, reviewer="offline")
+        self.advance(State.BACKTEST_SELECTABLE, evidence_ref="approval", report=report)
+        self.assertEqual(
+            self.store.read(expected=self.head).catalog.select_for_backtest(*self.key),
+            self.factor,
+        )
+
     def publish(self, prior=EMPTY, additional=()):
         approval = self.area / "approval"
         approval.write_bytes(

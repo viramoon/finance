@@ -11,6 +11,7 @@ from threading import Event
 import unittest
 from unittest.mock import patch
 
+import history_health
 from fertile_finance.core.market_protocol import BarClosed, Event as MarketEvent, Gap
 from fertile_finance.data_layer.history_archive import History
 from fertile_finance.data_layer.history_storage import HISTORY_RIGHTS, Mounted
@@ -449,6 +450,14 @@ class SettledSparseAndOptionBackfillTests(unittest.TestCase):
     ):
         today = date(2025, 12, 2)
         now_ns = midnight(today) + 18 * 3600 * 10**9
+        # Both drain runs use the same historical clock. Keep the real
+        # admission check and supply a private signal valid at that instant.
+        observed = now_ns // 10**9
+        history_health.sample(
+            history_health.supervisor(self),
+            observed=observed,
+            valid_until=observed + 30,
+        )
         cfg = Settings(
             "synthetic",
             ("SYN",),
@@ -552,6 +561,11 @@ class SettledSparseAndOptionBackfillTests(unittest.TestCase):
             research(fresh_base, cfg, write=True) as db,
             patch.object(option_runner, "Terminal", StubTerminal),
             patch.object(option_runner, "time_ns", return_value=now_ns),
+            patch.object(
+                stop_first,
+                "wait",
+                side_effect=AssertionError("backfill stalled before job 8"),
+            ),
         ):
             first_stats = drain(
                 db,

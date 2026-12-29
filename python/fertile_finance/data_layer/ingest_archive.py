@@ -998,7 +998,12 @@ def _aggregates(db, series, symbol: str, day: date, expected: int, *, legacy=Fal
     ):
         count += 1
         p = json.loads(row["payload"])
-        if p["condition"] in (40, 41, 42, 43, 44, 117) or p["size"] == 0:
+        if (
+            p["condition"] in (40, 41, 42, 43, 44, 117)
+            or p["size"] <= 0
+            or Decimal(p["price"]) <= 0
+            or date.fromisoformat(p["expiry"]) < day
+        ):
             continue
         ts = midnight + (row["ms"] // 60_000 + 1) * MINUTE
         if bucket is not None and bucket != ts:

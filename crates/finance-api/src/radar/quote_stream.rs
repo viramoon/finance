@@ -127,6 +127,9 @@ pub(super) struct Stream {
     candidates: BTreeMap<Contract, Instant>,
     generation: String,
     pending: BTreeMap<u32, Pending>,
+    // Only QUOTE allocates IDs between the TRADE handshake and disconnect.
+    // A wrapping range retains duplicates without a growing acknowledgement log.
+    quote_ids: Option<(u32, u32)>,
     active: BTreeMap<Contract, Slot>,
     rejected: BTreeSet<Contract>,
     sequence: u64,
@@ -152,6 +155,7 @@ impl Stream {
             generation: String::new(),
             sequence: 0,
             pending: BTreeMap::new(),
+            quote_ids: None,
             active: BTreeMap::new(),
             rejected: BTreeSet::new(),
             server: ipc::Server::bind(dir)?,
@@ -166,6 +170,7 @@ impl Stream {
         );
         self.sequence = 0;
         self.pending.clear();
+        self.quote_ids = None;
         self.active.clear();
         self.rejected.clear();
     }
@@ -258,13 +263,13 @@ impl Stream {
         let wanted = self.wanted();
         self.candidates.retain(|k, _| wanted.contains(k));
         // No acknowledgement means no usable slot until a new session.
-        self.pending.retain(|_, p| {
-            if p.sent.elapsed() < Duration::from_secs(10) {
-                return true;
+        // Retain unacknowledged requests against the slot limit. A delayed
+        // unsubscribe can still release its slot, but no stale book is usable.
+        for p in self.pending.values() {
+            if p.sent.elapsed() >= Duration::from_secs(10) {
+                self.rejected.insert(p.key.clone());
             }
-            self.rejected.insert(p.key.clone());
-            false
-        });
+        }
         self.rejected
             .retain(|k| wanted.contains(k) || self.active.contains_key(k));
         let mut requests = Vec::new();
@@ -289,6 +294,7 @@ impl Stream {
             }
             slots += usize::from(add);
             *id = id.wrapping_add(1);
+            self.quote_ids.get_or_insert((*id, *id)).1 = *id;
             requests.push(key.request(*id, add));
             self.pending.insert(
                 *id,
@@ -327,8 +333,13 @@ impl Stream {
             return false;
         }
         let Some(p) = self.pending.remove(&h.req_id) else {
-            return false;
+            return self.quote_ids.is_some_and(|(first, last)| {
+                h.req_id.wrapping_sub(first) <= last.wrapping_sub(first)
+            });
         };
+        if p.add && p.sent.elapsed() >= Duration::from_secs(10) {
+            self.rejected.insert(p.key.clone());
+        }
         if p.add && h.response == "SUBSCRIBED" {
             let since_ms = clock.utc.timestamp_millis();
             self.active.insert(
@@ -341,8 +352,9 @@ impl Stream {
             );
         } else if !p.add && matches!(h.response, "UNSUBSCRIBED" | "SUBSCRIBED") {
             self.active.remove(&p.key);
+            self.rejected.remove(&p.key);
         } else {
-            self.active.remove(&p.key);
+            // A rejected removal does not establish that capacity was freed.
             self.rejected.insert(p.key);
         }
         true

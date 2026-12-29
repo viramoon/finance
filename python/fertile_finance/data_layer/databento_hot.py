@@ -3,6 +3,7 @@
 from collections.abc import Iterable
 from datetime import date, datetime, timedelta
 from hashlib import sha256
+from heapq import heappop, heappush
 from io import BytesIO
 import os
 from pathlib import Path
@@ -269,24 +270,56 @@ class HotCache:
             / f"{self.identity}_{symbol}_{day}_{schema}_{first:019d}_{sha256(data).hexdigest()}.parquet"
         )
         with _locked(self.lock):
-            if not path.exists():
-                self._trim(now, len(data))
-                with create_new(path) as stream:
-                    stream.write(data)
-                self._used += len(data)
-                self._revision = (
-                    datetime.fromtimestamp(now // SECOND, NY).date(),
-                    self.root.stat().st_mtime_ns,
-                )
+            if path.exists():
+                if external(path).read_bytes() != data:
+                    raise ValueError("damaged local hot partition")
+                return 0
+            self._trim(now, len(data))
+            with create_new(path) as stream:
+                stream.write(data)
+            self._used += len(data)
+            self._revision = (
+                datetime.fromtimestamp(now // SECOND, NY).date(),
+                self.root.stat().st_mtime_ns,
+            )
         return len(data)
 
     def read(self, symbol: str, schema: str, day: date, *, now: int | None = None):
         self._admit(symbol, schema, day, time_ns() if now is None else now)
         pattern = f"{self.identity}_{symbol}_{day}_{schema}_*.parquet"
+        # File names sort by their earliest event. Bring overlapping chunks into
+        # the merge only when needed, leaving later sessions on disk.
+        active = []
+        previous = None
+
+        def advance(rows, index):
+            row = next(rows, None)
+            if row is not None:
+                key = (row["ts_event"], row.get("sequence", 0))
+                heappush(active, (key, index, row, rows))
+
         with _locked(self.lock):
-            for path in sorted(self.root.glob(pattern)):
-                data = external(path).read_bytes()
-                if not path.stem.endswith("_" + sha256(data).hexdigest()):
-                    raise ValueError("damaged local hot partition")
-                os.utime(path, follow_symlinks=False)
-                yield from pq.read_table(BytesIO(data), use_threads=False).to_pylist()
+            paths = iter(enumerate(sorted(self.root.glob(pattern))))
+            upcoming = next(paths, None)
+            while active or upcoming:
+                if upcoming and (
+                    not active
+                    or int(upcoming[1].stem.split("_")[-2]) <= active[0][0][0]
+                ):
+                    index, path = upcoming
+                    data = external(path).read_bytes()
+                    if not path.stem.endswith("_" + sha256(data).hexdigest()):
+                        raise ValueError("damaged local hot partition")
+                    os.utime(path, follow_symlinks=False)
+                    rows = pq.read_table(BytesIO(data), use_threads=False).to_pylist()
+                    advance(iter(rows), index)
+                    upcoming = next(paths, None)
+                    continue
+                key, index, row, rows = heappop(active)
+                advance(rows, index)
+                if previous is not None and key == previous[0]:
+                    if row != previous[1]:
+                        raise ValueError("conflicting hot observation")
+                    continue
+                previous = key, row
+                yield row

@@ -142,6 +142,34 @@ class SnapshotIdentityTests(unittest.TestCase):
                     for key, value in original.items():
                         self.assertEqual(received[key], value, key)
 
+    def test_multiplier_and_correction_audit(self):
+        with TemporaryDirectory() as tmp:
+            tape = Path(tmp) / "tape.sqlite"
+            with closing(sqlite3.connect(tape)) as db, db:
+                db.executescript(SCHEMA.read_text())
+                for symbol in ("AAA", "AAA1", "AAA2", "BBB", "CCC"):
+                    put(db, "2026-01-09", 18, symbol, symbol, 125000, "C")
+                db.execute("""UPDATE prints SET condition=40, payload=json_set(payload,
+                           '$.condition',40,'$.price','0','$.size',0) WHERE symbol='BBB'""")
+                db.execute(
+                    "UPDATE prints SET payload=json_set(payload,'$.size',0) WHERE symbol='CCC'"
+                )
+            audit = []
+            rows = extract_options_ledger_rows(
+                tape, multipliers={"AAA1": 50}, audit=audit
+            )
+            by_root = {r["listing_root"]: r for r in rows}
+            self.assertEqual(by_root["AAA"]["multiplier"], Decimal("100"))
+            self.assertEqual(by_root["AAA1"]["multiplier"], Decimal("50"))
+            self.assertIsNone(by_root["AAA2"]["multiplier"])
+            self.assertTrue(by_root["BBB"]["correction"])
+            self.assertEqual(by_root["BBB"]["trade_px"], 0)
+            self.assertNotIn("CCC", by_root)
+            self.assertCountEqual(
+                [a["reason"] for a in audit],
+                ["empty_trade", "correction", "unknown_multiplier"],
+            )
+
     def test_bad_or_partial_identity_never_defaults(self):
         for raw in (
             "unknown",

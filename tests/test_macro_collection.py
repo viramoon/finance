@@ -381,6 +381,45 @@ class FredCollection(Fixture):
         )
         self.assertEqual(self.collect()["rows"], 0)
 
+    def test_late_predecessor_during_pending_successor(self):
+        self._resume_with_zero_delta(discover_first=False)
+
+    def test_failed_successor_never_exposes_an_incomplete_revision_chain(self):
+        self._resume_with_zero_delta(discover_first=True)
+
+    def _resume_with_zero_delta(self, *, discover_first):
+        middle = self.snapshots.pop(V2)
+        self.snapshots[V3] = self.snapshots[V1].copy()
+        self.snapshots["2024-03-15"] = self.snapshots[V1].copy()
+        original = self.collect()["checkpoint"]
+        if discover_first:
+            self.snapshots[V2] = middle
+        self.partial = (V3, 2)
+        with self.assertRaisesRegex(ValueError, "partial"):
+            self.collect()
+        self.assertEqual(self.progress()["pending_vintage"], V3)
+        self.assertEqual(self.archive.verify("demo")["checkpoint"], original)
+        self.snapshots[V2] = middle
+        self.partial = None
+        result = self.collect()
+        self.assertEqual(result["verified_vintage"], "2024-03-15")
+        self.assertIsNone(self.progress()["pending_vintage"])
+        self.assertEqual(self.archive.verify("demo")["replicas"], 2)
+        for visibility in ("public", "recorded"):
+            for checkpoint in (original, result["checkpoint"]):
+                rows = self.archive.read(
+                    "demo",
+                    cutoff_ns=str(2**63 - 1),
+                    visibility=visibility,
+                    measure="level",
+                    latest=True,
+                    checkpoint=checkpoint,
+                )
+                latest = {row["period"]: row["value"] for row in rows}
+                self.assertEqual(latest["2024-01"], "102.0")
+                self.assertIsNone(latest["2024-02"])
+        self.assertEqual(self.collect()["rows"], 0)
+
     def test_empty_discovery_empty_observations_and_missing_verified_date(self):
         original = self.snapshots
         self.snapshots = {}

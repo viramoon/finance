@@ -1222,9 +1222,13 @@ def run_two_stage_bootstrap(
     """
     current_stage = "stage1_probe"
     try:
-        probe = probe_host(
-            staging_parent_dir,
-            simulated_probe=simulated_probe,
+        probe = (
+            simulated_probe
+            if isinstance(simulated_probe, HostProbeReport)
+            else probe_host(
+                staging_parent_dir,
+                simulated_probe=simulated_probe,
+            )
         )
         if probe.drive_mount_detected:
             raise BootstrapSecurityError(
@@ -1295,3 +1299,118 @@ def run_two_stage_bootstrap(
             stage=current_stage,
             destroyed_instance=destroyed,
         ) from exc
+
+
+def run_session_bootstrap(
+    *,
+    cli,
+    session,
+    endpoint,
+    timeout,
+    expected_tier,
+    required_packages,
+    staging_parent_dir,
+    on_init_failure_destroy,
+    **options,
+) -> ColabBootstrapReceipt:
+    """Probe and smoke-test the named VM. The controller only stages verified wheels."""
+    from secrets import token_hex
+    from .storage import read_file
+    from ...core.research_plan import decode
+
+    packages = sorted({normalize_package_name(p) for p in required_packages})
+    deadline = time.monotonic() + timeout
+    script = Path(__file__).with_name("colab_session_worker.py")
+    installing = {}
+
+    def run(stage):
+        current, _ = cli.checked_sessions(deadline=deadline)
+        if endpoint not in current or current[endpoint].session_name not in (
+            session,
+            "?",
+        ):
+            raise ColabBootstrapError("changed bootstrap session")
+        request = dict(
+            session=session,
+            endpoint=endpoint,
+            nonce=token_hex(32),
+            stage=stage,
+            packages=packages,
+            tier=expected_tier,
+            install=bool(installing),
+        )
+        source = staging_parent_dir / "bootstrap.request.json"
+        source.write_bytes(encode(request))
+        dest = staging_parent_dir / f"bootstrap.{stage}.json"
+        cli.upload_file(session, source, "/content/" + source.name, deadline=deadline)
+        cli.exec_script(session, script, timeout_seconds=timeout, deadline=deadline)
+        cli.download_file(session, "/content/" + dest.name, dest, deadline=deadline)
+        reply = decode(read_file(dest, 32768))
+        if reply.get("request") != request:
+            raise ColabBootstrapError("mismatched bootstrap response")
+        host = HostProbeReport.from_dict(reply["host"])
+        if host.drive_mount_detected or (
+            expected_tier != "CPU"
+            and not re.search(
+                r"\b" + re.escape(expected_tier) + r"\b", host.gpu_model or ""
+            )
+        ):
+            raise ColabBootstrapError("unexpected remote storage or GPU tier")
+        return host, reply
+
+    def upload(_argv, wheel_dir, entries):
+        for entry in entries:
+            installing[entry.package_name] = entry.version
+            cli.upload_file(
+                session,
+                wheel_dir / entry.wheel_filename,
+                "/content/" + entry.wheel_filename,
+                deadline=deadline,
+            )
+        cli.upload_file(
+            session,
+            wheel_dir / "requirements.lock",
+            "/content/requirements.lock",
+            deadline=deadline,
+        )
+
+    def smoke(before, imports, tier):
+        after, reply = run("smoke")
+        expected = {
+            p: installing.get(p, before.preinstalled_packages.get(p)) for p in imports
+        }
+        if (
+            before.python_version != after.python_version
+            or before.gpu_model != after.gpu_model
+            or after.free_vram_mb < options.get("required_vram_mb", 0)
+            or reply.get("checked") != expected
+            or reply.get("values") != [73, 83, 174, 198]
+        ):
+            raise ColabBootstrapError("remote environment or smoke check mismatch")
+        return SmokeSelfCheckResult(
+            passed=True,
+            checked_imports=tuple(imports),
+            device_verified=tier,
+            operator_digest=format_sha256_digest(
+                encode([*map(str, reply["values"]), tier])
+            ),
+        )
+
+    try:
+        probe, _ = run("probe")
+    except Exception as exc:
+        on_init_failure_destroy()
+        raise ColabBootstrapAbortError(
+            f"Remote probe failed: {exc}", stage="stage1_probe", destroyed_instance=True
+        ) from exc
+    return run_two_stage_bootstrap(
+        expected_tier=expected_tier,
+        required_packages=packages,
+        simulated_probe=probe,
+        verify_real_imports=packages,
+        pip_installer=upload,
+        custom_smoke_runner=smoke,
+        staging_parent_dir=staging_parent_dir,
+        on_init_failure_destroy=on_init_failure_destroy,
+        **options,
+    )

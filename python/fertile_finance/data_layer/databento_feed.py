@@ -332,11 +332,16 @@ def stream(
                 except (TypeError, ValueError, KeyError):
                     db.rollback()
                     inserted = 0
+                    db.execute("BEGIN")
                     for item in batch:
+                        db.execute("SAVEPOINT frame")
                         try:
                             inserted += stage(db, series, secret, [item], now=time_ns())
                         except (TypeError, ValueError, KeyError):
+                            db.execute("ROLLBACK TO frame")
                             record("databento", "data_anomaly")
+                        finally:
+                            db.execute("RELEASE frame")
             record("databento", "persist", new_rows=inserted)
             batch.clear()
         if hot and (force or time_ns() >= next_chunk):

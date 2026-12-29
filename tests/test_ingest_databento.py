@@ -524,6 +524,197 @@ class Equities(unittest.TestCase):
                 )
         self.assertEqual(list(hot.root.glob("*.parquet")), [])
 
+    def test_invalid_first_live_bar_does_not_claim_identity(self):
+        self.ingest()
+        live = dict(series="mini", schemas=["ohlcv-1m"], symbols=["EXAMPLE"])
+        frames = [
+            SimpleNamespace(**minute(i), rtype="ohlcv-1m", publisher_id=95)
+            for i in range(210)
+        ]
+        invalid = SimpleNamespace(
+            **{**vars(frames[0]), "open": -1, "instrument_id": 99}
+        )
+        with (
+            patch.object(feed, "sdk") as sdk,
+            patch.object(feed, "time_ns", return_value=CLOSE),
+        ):
+            stream = sdk.return_value.Live.return_value
+            stream.__iter__.return_value = iter([invalid, *frames, *frames])
+            stream.symbology_map = {41: "EXAMPLE", 99: "EXAMPLE"}
+            feed.stream(
+                self.base, self.mini, self.history.secret, live, b"synthetic", None
+            )
+        with storage.store(self.base) as db:
+            self.assertEqual(
+                tuple(
+                    db.execute(
+                        "SELECT instrument,actual,expected FROM received"
+                    ).fetchone()
+                ),
+                (41, 210, 210),
+            )
+            with self.assertRaisesRegex(ValueError, "identity changed"):
+                storage.stage(
+                    db,
+                    self.mini,
+                    self.history.secret,
+                    [dict(minute(0), instrument_id=99)],
+                    now=CLOSE,
+                )
+
+    def test_overlapping_hot_inputs_replay_and_repopulate_after_eviction(self):
+        path = self.base / "hot.csv"
+        self.cfg["series"] = ["mini"]
+        self.cfg["hot"] = dict(
+            symbols=["EXAMPLE", "OTHER"], hot_sessions=1, max_bytes=1_000_000
+        )
+        self.cfg["files"] = [dict(series="mini", schema="ohlcv-1s", path=str(path))]
+
+        def submit(symbol, slots):
+            rows = [second(symbol, n) for n in slots]
+            write(
+                path,
+                "\n".join(
+                    [
+                        ",".join(rows[0]),
+                        *(",".join(map(str, row.values())) for row in rows),
+                    ]
+                ),
+            )
+            with patch(
+                "fertile_finance.data_layer.databento_hot.time_ns", return_value=CLOSE
+            ):
+                return self.ingest()["hot"]
+
+        def read():
+            hot = HotCache(self.base, self.mini, self.cfg["hot"])
+            return [
+                (r["ts_event"] - SESSION.opens) // SECOND
+                for r in hot.read("EXAMPLE", "ohlcv-1s", DAY, now=CLOSE)
+            ]
+
+        self.assertEqual(submit("EXAMPLE", [0, 2]), 2)
+        self.assertEqual(submit("EXAMPLE", [0, 2]), 0)
+        chunk = next((self.base / "databento-hot-v1").glob("*.parquet"))
+        self.cfg["hot"]["max_bytes"] = chunk.stat().st_size + 100
+        submit("OTHER", [0, 2])
+        self.assertEqual(read(), [])
+        self.cfg["hot"]["max_bytes"] = 1_000_000
+        self.assertEqual(submit("EXAMPLE", [0, 2]), 2)
+        submit("EXAMPLE", [0, 2, 5])
+        submit("EXAMPLE", [1, 2, 3])
+        self.assertEqual(read(), [0, 1, 2, 3, 5])
+        hot = HotCache(self.base, self.mini, self.cfg["hot"])
+        hot.write(
+            "EXAMPLE",
+            "ohlcv-1s",
+            DAY,
+            [dict(second("EXAMPLE", 2), volume=123)],
+            now=CLOSE,
+        )
+        with self.assertRaisesRegex(ValueError, "conflicting hot"):
+            read()
+        tick = dict(
+            second("EXAMPLE", 0),
+            schema="trades",
+            price=12000000000,
+            size=1,
+            action="T",
+            side="B",
+        )
+        for seq in (2, 1, 2):
+            hot.write("EXAMPLE", "trades", DAY, [dict(tick, sequence=seq)], now=CLOSE)
+        self.assertEqual(
+            [r["sequence"] for r in hot.read("EXAMPLE", "trades", DAY, now=CLOSE)],
+            [1, 2],
+        )
+
+    def test_delisted_partition_cannot_starve_a_healthy_archive(self):
+        defs = Path(self.cfg["definitions"])
+        write(
+            defs,
+            defs.read_text()
+            + f"VALID,XNYS,etf,2025-01-01,2025-07-03,{SESSION.opens},d1\n",
+        )
+        rows = [
+            dict(minute(i), symbol=symbol)
+            for symbol in ("EXAMPLE", "VALID")
+            for i in range(210)
+        ]
+        lines = [",".join(rows[0]), *(",".join(map(str, row.values())) for row in rows)]
+        self.cfg["files"] = [
+            dict(series="mini", path=write(self.base / "minutes.csv", "\n".join(lines)))
+        ]
+        with (
+            patch.object(equity, "_publish", side_effect=OSError("interrupted")),
+            self.assertRaises(OSError),
+        ):
+            self.ingest()
+        write(
+            defs,
+            defs.read_text()
+            + f"EXAMPLE,XNYS,etf,2025-01-01,2025-06-30,{SESSION.opens + 1},d2\n",
+        )
+        self.assertEqual(self.ingest()["published"], 1)
+        self.assertEqual(self.ingest()["published"], 0)
+        with storage.store(self.base) as db:
+            self.assertEqual(
+                tuple(
+                    db.execute("SELECT symbol,reason FROM archive_review").fetchone()
+                ),
+                ("EXAMPLE", "unlisted"),
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT symbol FROM received WHERE archive IS NOT NULL"
+                ).fetchone()[0],
+                "VALID",
+            )
+        self.assertIsNotNone(
+            storage.resolve(self.base, self.history, "mini", "VALID", DAY)
+        )
+        write(
+            defs,
+            defs.read_text()
+            + f"EXAMPLE,XNYS,etf,2025-01-01,2025-07-03,{SESSION.opens + 2},d1\n",
+        )
+        self.assertEqual(self.ingest()["published"], 1)
+        self.assertEqual(self.ingest()["published"], 0)
+
+    def test_reviewed_batch_does_not_monopolize_urgent_capacity(self):
+        self.ingest()
+        with storage.store(self.base) as db:
+            for i in range(101):
+                symbol = f"BAD{i:03d}" if i < 100 else "VALID"
+                key = (self.mini.identity, str(DAY), symbol)
+                db.execute(
+                    """INSERT INTO received(feed,day,symbol,bound_ns,expected,actual)
+                       VALUES(?,?,?,1,210,210)""",
+                    key,
+                )
+                db.execute(
+                    "INSERT INTO interest VALUES(?,?,?,'task',?,?)",
+                    (*key, 101 - i, 2**63 - 1),
+                )
+
+        def resolve(base, history, alias, symbol, day):
+            if symbol != "VALID":
+                raise storage.ListingConflict("unlisted")
+            return True
+
+        with patch.object(equity, "resolve", side_effect=resolve) as sealed:
+            guard = equity._Guard()
+            try:
+                self.assertEqual(
+                    equity._publish(self.base, self.history, "mini", guard), 0
+                )
+                self.assertEqual(
+                    equity._publish(self.base, self.history, "mini", guard), 1
+                )
+                self.assertEqual(sealed.call_count, 101)
+            finally:
+                guard.close()
+
     def test_disconnect_commits_accepted_tail_and_closes_stream(self):
         self.ingest()
         live = dict(series="mini", schemas=["ohlcv-1m"], symbols=["EXAMPLE"])

@@ -669,12 +669,14 @@ class ColabSessionLedger:
             stop_reason=None if row[15] is None else str(row[15]),
         )
 
-    def _active_usage_locked(self) -> tuple[int, Decimal]:
+    def _active_usage_locked(self, now_ts: int) -> tuple[int, Decimal]:
         rows = self.db.execute(
             """
             SELECT reserved_cu, actual_cu, lifecycle_state
             FROM colab_sessions
-            """
+            WHERE stopped_at IS NULL OR created_at>=?
+            """,
+            (now_ts - 86_400,),
         ).fetchall()
         active_count = 0
         total_cu = Decimal("0")
@@ -686,9 +688,13 @@ class ColabSessionLedger:
             total_cu += cu_val
         return active_count, total_cu
 
-    def active_count_and_remaining_cu(self) -> tuple[int, Decimal]:
+    def active_count_and_remaining_cu(
+        self, *, now_ts: int | None = None
+    ) -> tuple[int, Decimal]:
         with self._lock:
-            active_count, used_cu = self._active_usage_locked()
+            active_count, used_cu = self._active_usage_locked(
+                int(time.time()) if now_ts is None else now_ts
+            )
             rem_cu = max(Decimal("0"), self._cu_budget_decimal - used_cu)
             return active_count, rem_cu
 
@@ -704,6 +710,8 @@ class ColabSessionLedger:
         reserved_cu: str,
         lease_expires_at: int,
         pre_existing_endpoints: Sequence[str],
+        max_attempts: int | None = None,
+        plan_cu_limit: Decimal | None = None,
         now_ts: int | None = None,
     ) -> ColabSessionRecord:
         """Atomically reserve concurrency & CU budget in `colab_sessions.sqlite` BEFORE `colab new`."""
@@ -731,7 +739,26 @@ class ColabSessionLedger:
                 (plan_digest, shard_id),
             ).fetchone():
                 raise ColabQuotaExceededError("Shard already has an active session")
-            active_count, used_cu = self._active_usage_locked()
+            history = self.db.execute(
+                """SELECT shard_id, COALESCE(actual_cu,reserved_cu) FROM colab_sessions
+                   WHERE plan_digest=? AND stop_reason IS NOT 'allocation_denied'""",
+                (plan_digest,),
+            ).fetchall()
+            if (
+                max_attempts is not None
+                and sum(prior == shard_id for prior, _ in history) >= max_attempts
+            ):
+                raise ColabQuotaExceededError(
+                    f"Exhausted {max_attempts} Colab retry attempts for {shard_id}"
+                )
+            if (
+                plan_cu_limit is not None
+                and sum((Decimal(value) for _, value in history), Decimal(0))
+                + res_cu_dec
+                > plan_cu_limit
+            ):
+                raise ColabQuotaExceededError("Plan Compute Unit budget exhausted")
+            active_count, used_cu = self._active_usage_locked(now)
             if active_count >= self.max_concurrent_sessions:
                 raise ColabQuotaExceededError(
                     f"Concurrent Colab session limit reached ({active_count}/{self.max_concurrent_sessions})"
@@ -1231,9 +1258,6 @@ class OrphanSessionReaper:
         protected_pre_existing: set[str] = set()
         for rec in all_records:
             protected_pre_existing.update(rec.pre_existing_endpoints)
-        # Never treat a bound managed research endpoint as protected pre-existing.
-        for ep in by_endpoint:
-            protected_pre_existing.discard(ep)
 
         valid_live_names: set[str] = set()
         valid_live_endpoints: set[str] = set()
@@ -1258,7 +1282,26 @@ class OrphanSessionReaper:
         # Tuple: (stop_target, display_label, ledger_session_name_if_known)
         for endpoint, srv in sorted(server_sessions.items()):
             sname = srv.session_name
+            owner = by_endpoint.get(endpoint)
+            bound = (
+                owner is not None
+                and owner.lifecycle_state in ACTIVE_SESSION_STATES
+                and endpoint not in owner.pre_existing_endpoints
+                and sname in ("?", owner.session_name)
+            )
+            if endpoint in protected_pre_existing and not bound:
+                continue
             if sname.startswith("research-"):
+                record = by_name.get(sname)
+                if record is not None and (
+                    record.endpoint not in (None, endpoint)
+                    or endpoint in record.pre_existing_endpoints
+                ):
+                    continue
+                if record is None and not (
+                    assume_controller_crashed and stale_ledger_rows
+                ):
+                    continue
                 if sname not in valid_live_names:
                     orphans_to_stop.append(
                         (sname, sname, sname if sname in by_name else None)
@@ -1333,7 +1376,9 @@ class OrphanSessionReaper:
                     now_ts=now,
                 )
 
-        active_ledger_count, ledger_rem_cu = self.ledger.active_count_and_remaining_cu()
+        active_ledger_count, ledger_rem_cu = self.ledger.active_count_and_remaining_cu(
+            now_ts=now
+        )
         effective_cu = ledger_rem_cu
         if policy_remaining_cu is not None:
             _, pol_cu = check_decimal_str(

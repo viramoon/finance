@@ -133,6 +133,24 @@ class LocalBook(unittest.TestCase):
         with self.assertRaisesRegex(Halt, "stale_quote"):
             book.guard(1, book.ask, lambda: None)()
 
+    def test_future_quote_never_displaces_a_usable_frame(self):
+        self.start()
+        old = self.market.book(paper.SYMBOL)
+        self.push("SYN", "mbp-1", dict(self.row, ts_event=NOW + 60 * 10**9, sequence=8))
+        old.verify()
+        for seq, seconds in enumerate((1, 2, 59, 3), 9):
+            now = NOW + seconds * 10**9
+            self.dbclock.return_value = self.clock.time_ns.return_value = now
+            fresh = dict(self.row, ts_event=now, sequence=seq, ask_size=str(seq))
+            self.push("SYN", "mbp-1", fresh)
+            self.push(
+                "SYN", "mbp-1", dict(self.row, ts_event=now - 1, sequence=seq + 1)
+            )
+            self.push("SYN", "mbp-1", dict(self.row, ts_event=now, sequence=seq - 1))
+            current = self.market.book(paper.SYMBOL)
+            self.assertEqual(current.ask_size, Decimal(seq))
+            current.verify()
+
     def test_no_missing_side_degradation_or_wrong_product(self):
         self.start()
         for changes in [

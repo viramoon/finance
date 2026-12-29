@@ -143,6 +143,11 @@
 
 ### 隔离副本试迁移、校验与一键指针回滚 CLI
 
+扫描器先登记来源文件与视图，再按 `manifest.json#card-0` 等零基序号记录内联卡。卡片的原件摘要对应整份清单，内容身份按卡片分别计算。重复批次名分配唯一后缀，兼容对象路径使用 `@` 编码对象标识内的斜线。读端兼容旧双下划线路径，核对记录身份后从 Sheet 诊断字段读取标题和修订号。相同因子、版本和角色下出现矛盾材料，会保留原件、报告冲突并阻止切换。
+
+核验时对照目录逐一检查兼容记录、原件数和原件摘要。重复切换至当前版本不覆盖上一不同版本，默认回滚仍可回到该版本。
+
+
 ```bash
 # 1. 纯只读预演（不写入任何文件，输出完整 JSON 映射、重复项、冲突与计数报告）
 PYTHONPATH=python python3 -B -S -m fertile_finance.data_layer.drive_library_migration \
@@ -247,3 +252,7 @@ python3 -B scripts/data_guard.py --show-paths staged
 旧版保留原始文件和版本。由原始账本重新发布到新版本，核对 18、30、0 和未知量在两种格式下分别往返，对依赖旧投影的容量与模拟结果重新计算。运行 `PYTHONPATH=python python -B -m unittest discover -s tests -p test_option_quote_evidence.py`。
 
 离线研究节点核对原生成交配对记录时，`research_coverage.inspect_print` 和获准的归档恢复共用 `option_history.rows.archived_print`。读取时间、修订、先后顺序、数量及条件不依赖恢复器或采集程序。缺量、缺顺序或更正的分类不因运行位置改变，配对记录始终不能证明无成交期间的报价。用 `PYTHONPATH=python python -B -m unittest discover -s tests -p test_offline_quote_coverage.py` 在禁用恢复、采集及终端模块后重放合成证据。
+
+同一发布主机上的写入者必须共用水位目录。目录锁串行化不可变清单、目标索引与水位提交。中断后以同一版本和内容重试，复核原创建时间、许可、依赖、分区与上一版摘要后续写。冲突或回退会失败。此锁不协调独立主机上的不同状态目录。
+
+数字版本与其规范十进制字符串共享引用身份，存档按原始表示校验摘要。对象路径可能因连续下划线混淆时使用保留的 `ID-` 摘要目录，已发布对象优先按索引读取。Decimal128 按列声明独立检查精度与标度，不依赖调用方的小数上下文。

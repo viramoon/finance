@@ -247,6 +247,69 @@ class FundingTests(unittest.TestCase):
             replay.update_mark("short", D(99), CLOSE)
         self.assertFalse(ledger.funding_settlements)
 
+    def test_failed_peer_settlement_rolls_back_the_entire_fill_batch(self):
+        left, right = account("left"), account("right", BN)
+        replay = Web3Backtest(group_of(left, right))
+        replay.replay(merge_f3_events([context()]))
+        replay.record_fill("right", "sell", D(1), D(100), observed_ns=OPEN)
+        due = DAY + 8 * HOUR_NS
+        before = [a.cash for a in replay.accounts.values()]
+        with self.assertRaisesRegex(Web3RiskError, "missing_funding_context"):
+            replay.record_fill("left", "buy", D(1), D(100), observed_ns=due)
+        self.assertEqual((left.position_qty, right.position_qty), (0, -1))
+        self.assertEqual([a.cash for a in replay.accounts.values()], before)
+        self.assertEqual([m.now_ns for m in replay.modules.values()], [OPEN, OPEN])
+        replay.modules["right"].update_context(
+            due, mark_price=D(100), funding_rate=D("0.01")
+        )
+        # An invalid fill must also roll back a successfully staged settlement.
+        with self.assertRaisesRegex(Web3RiskError, "invalid_side"):
+            replay.record_fill("left", "invalid", D(1), D(100), observed_ns=due)
+        self.assertFalse(right.funding_settlements)
+        self.assertEqual(right.funding_pnl, 0)
+        replay.record_fill("left", "buy", D(1), D(100), observed_ns=due)
+        replay.advance_to(due)
+        self.assertEqual((left.position_qty, right.position_qty), (1, -1))
+        self.assertEqual((left.funding_pnl, right.funding_pnl), (0, 1))
+        self.assertEqual(len(right.funding_settlements), 1)
+        self.assertEqual(replay.accounts["right"].cash, right.cash)
+
+    def test_mark_batch_is_order_independent_and_never_looks_ahead(self):
+        due = DAY + 8 * HOUR_NS
+        for first, second in (("left", "right"), ("right", "left")):
+            for late in (0, 1):
+                with self.subTest(first=first, late=late):
+                    left, right = account("left", BN), account("right", BN)
+                    replay = Web3Backtest(group_of(left, right))
+                    for sid in (first, second):
+                        replay.update_mark(sid, D(100), OPEN)
+                    replay.replay(merge_f3_events([funding()]))
+                    replay.record_fill("left", "buy", D(1), D(100), observed_ns=OPEN)
+                    replay.record_fill("right", "sell", D(1), D(100), observed_ns=OPEN)
+                    replay.update_mark(first, D(200), due)
+                    replay.update_mark(second, D(200), due + late)
+                    replay.advance_to(due + late)
+                    replay.advance_to(due + late)
+                    for sid, sign in (("left", -1), ("right", 1)):
+                        ledger = replay.group.slots[sid]
+                        expected = 1 if late and sid == second else 2
+                        self.assertEqual(ledger.funding_pnl, sign * expected)
+                        self.assertEqual(len(ledger.funding_settlements), 1)
+                        self.assertEqual(replay.accounts[sid].cash, ledger.cash)
+                    if not late:
+                        self.assertEqual(left.funding_pnl + right.funding_pnl, 0)
+
+    def test_visible_same_time_rate_and_mark_are_both_used(self):
+        ledger = account("long", BN)
+        replay = Web3Backtest(group_of(ledger))
+        replay.update_mark("long", D(100), OPEN)
+        replay.replay(merge_f3_events([funding()]))
+        replay.record_fill("long", "buy", D(1), D(100), observed_ns=OPEN)
+        due = DAY + 8 * HOUR_NS
+        replay.update_mark("long", D(200), due)
+        replay.replay(merge_f3_events([funding(due, "0.02", due, 2)]))
+        self.assertEqual(ledger.funding_pnl, -4)
+
     def test_adjustment_failure_retriable_without_rounding_or_duplicate_posting(self):
         ledger = account("long")
         module = CryptoFundingSimulationModule(ledger)

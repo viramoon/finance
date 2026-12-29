@@ -6,7 +6,7 @@ explicitly arming each member and group again.
 """
 
 from collections import defaultdict
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, fields, replace
 from decimal import Decimal, localcontext
 from functools import lru_cache
@@ -161,6 +161,12 @@ class Web3ExecutionGate:
         with self._lock, localcontext(LEDGER_CONTEXT), self._db:
             self._db.execute("BEGIN IMMEDIATE")
             yield
+
+    @contextmanager
+    def _posting(self):
+        # Checkpoints must cover the SQLite commit itself, under the same lock.
+        with self._lock, ExitStack() as checkpoints, self._transaction():
+            yield checkpoints
 
     def _audit(self, group_id, now_ns, action, code, **payload):
         self._db.execute(
@@ -487,13 +493,25 @@ class Web3ExecutionGate:
         group.validate_exposure(
             now_ns, reserved, unhedged_since_ns=since, prices=prices
         )
-        # A two-sided ladder can fill on one side alone. Do not collateralize
-        # its buys with its sells. Paired IOC legs also carry partial-fill risk.
-        for side in sides.values():
-            if side and not all(o.reduce_only for o in orders or all_orders):
-                group.validate_exposure(
-                    now_ns, side, unhedged_since_ns=since, prices=prices
-                )
+        # Each asset can independently fill neither side, all buys, or all
+        # sells. Absolute exposure is convex, so no partial fill is worse.
+        outcomes = ({}, sides["buy"], sides["sell"])
+        deltas = [group.net_base_delta(outcome) for outcome in outcomes]
+        worst = {
+            asset: max(range(len(outcomes)), key=lambda i: abs(deltas[i][asset]))
+            for asset in deltas[0]
+        }
+        # Allow real reductions of an existing breach. The all-filled check
+        # above still applies, and no asset may grow under any partial fill.
+        if not any(worst.values()) and all(o.reduce_only for o in orders or all_orders):
+            return
+        reservation = {
+            sid: outcomes[worst[slot.spec.base_asset]].get(sid, ZERO)
+            for sid, slot in group.slots.items()
+        }
+        group.validate_exposure(
+            now_ns, reservation, unhedged_since_ns=since, prices=prices
+        )
 
     def release(self, group, order_id, now_ns, reason="canceled"):
         _ns(now_ns)
@@ -543,7 +561,7 @@ class Web3ExecutionGate:
         now_ns,
     ):
         _ns(now_ns)
-        with self._transaction():
+        with self._posting() as checkpoints:
             if (
                 self._groups.get(group.group_id) is not group
                 or slot_id not in group.slots
@@ -551,6 +569,7 @@ class Web3ExecutionGate:
                 raise Web3RiskError("unknown_slot")
             slot = group.slots[slot_id]
             replay = settlement_id in slot.funding_settlements
+            checkpoints.enter_context(slot.posting_checkpoint())
             amount = slot.record_funding_settlement(
                 settlement_id,
                 at_ms,
@@ -581,7 +600,7 @@ class Web3ExecutionGate:
             fee = exact_decimal(fee)
         _ns(now_ns)
         validate_ref(fill_id)
-        with self._transaction():
+        with self._posting() as checkpoints:
             if self._groups.get(group.group_id) is not group:
                 raise Web3RiskError("unknown_group")
             row = self._db.execute(
@@ -628,6 +647,7 @@ class Web3ExecutionGate:
                 facts=facts,
             )
             slot = group.slots[order.slot_id]
+            checkpoints.enter_context(slot.posting_checkpoint(include_fills=True))
             slot.record_fill(
                 order.side,
                 qty,

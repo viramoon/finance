@@ -298,6 +298,23 @@ async fn v4_lifecycle_transitions_controls_and_coexistence_with_v2() {
         "L4"
     );
 
+    let mut contradictory = complete_summary.clone();
+    contradictory["matrix_finding"]["execution_verification"] = json!("cpu_exact");
+    db.execute(
+        "INSERT OR REPLACE INTO summaries VALUES(?1, 0, ?2)",
+        [digest, &contradictory.to_string()],
+    )
+    .unwrap();
+    let history = http_call(root, "", None, ok).await;
+    let entry = history["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["plan"]["digest"] == digest)
+        .unwrap();
+    assert_eq!(entry["lifecycle_stage"], "registered");
+    assert!(entry.get("progress").is_none());
+
     // Invalid MatrixFinding (e.g. error exceeding abs_tol or CPU allocation on gpu_only) is ignored fail-closed!
     let mut bad_summary = complete_summary.clone();
     bad_summary["matrix_finding"]["max_abs_error"] = json!("0.05");
@@ -476,4 +493,50 @@ async fn v4_rejects_five_negative_cases_floats_leaks_and_unsafe_models() {
         unprocessable,
     )
     .await;
+}
+
+#[tokio::test]
+async fn mixed_v4_registry_accepts_python_version_and_decimal_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (req, _, _) = synthetic_v4_pair("factor_mining", EXPIRES).unwrap();
+    let cases: Vec<(String, String, bool)> = serde_json::from_str(include_str!(
+        "../../../../../tests/research_v4_readback.json"
+    ))
+    .unwrap();
+    let mut saved = Vec::new();
+    for (index, (version, threshold, valid)) in cases.iter().enumerate() {
+        let mut raw = serde_json::to_value(&req).unwrap();
+        raw["version"] = json!(index + 1);
+        raw["universe_ref"]["version"] = json!(version);
+        raw["objective"]["min_accept_threshold"] = json!(threshold);
+        if *valid {
+            let entry = fixture(root, "register", &wrap_doc(&raw));
+            assert_eq!(
+                serde_json::from_str::<Value>(entry["plan"]["canonical"].as_str().unwrap())
+                    .unwrap(),
+                raw
+            );
+            saved.push(entry);
+        } else {
+            assert!(crate::research_plans::v4::compile(&raw.to_string()).is_err());
+        }
+    }
+    // A versioned extension unknown to this reader cannot hide compatible rows.
+    use sha2::{Digest, Sha256};
+    let db = rusqlite::Connection::open(root.join("research-v2/requests.sqlite")).unwrap();
+    let mut unsupported = serde_json::to_value(&req).unwrap();
+    unsupported["version"] = json!(99);
+    unsupported["extension"] = json!("unknown");
+    let body = unsupported.to_string();
+    let digest = format!("{:x}", Sha256::digest(body.as_bytes()));
+    db.execute(
+        "INSERT INTO requests VALUES(?1, ?2, 99, ?3, 0)",
+        [&digest, &req.research_id, &body],
+    )
+    .unwrap();
+    let result = http_call(root, "", None, StatusCode::OK).await;
+    let items = result["items"].as_array().unwrap();
+    assert_eq!(items.len(), saved.len());
+    assert!(saved.iter().all(|entry| items.contains(entry)));
 }

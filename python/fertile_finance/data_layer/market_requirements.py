@@ -202,7 +202,9 @@ class Catalog:
         )
         return tuple(sorted(assets))
 
-    def _stock(self, part: Part, rule: Rule, as_of_ns: int):
+    def _stock(
+        self, part: Part, rule: Rule, as_of_ns: int, now_ns: int, data_only: bool
+    ):
         base = self.sources.base
         if not (base / stocks.STORE).exists():
             raise Blocked("catalog_missing")
@@ -236,6 +238,19 @@ class Catalog:
                 s.product == feed.product
                 and s.source == feed.source
                 and s.channel == "bars.1d"
+                and s.basis == "raw_unadjusted"
+                and any(
+                    grant.feed == plan.SUMMARY_DAILY
+                    and grant.policy.license_id == s.license
+                    and grant.configured
+                    and not grant.synthetic
+                    and "history" in grant.operations
+                    and grant.policy.allows_target("local", at_ns=now_ns)
+                    and grant.policy.allows_target(
+                        "cross_device" if data_only else "hosted_colab", at_ns=now_ns
+                    )
+                    for grant in self.access
+                )
                 for s in self.sources.history.series.values()
             )
         ):
@@ -278,7 +293,9 @@ class Catalog:
             raise Blocked("insufficient_granularity")
         kind = AssetKind(asset.kind)
         if kind in plan.EQUITIES:
-            feed, alias, series, definition = self._stock(part, rule, as_of_ns)
+            feed, alias, series, definition = self._stock(
+                part, rule, as_of_ns, now_ns, data_only
+            )
             need = Need(feed.source, asset.symbol, day, freq, feed.product)
         else:
             if freq == "1d" and not rule.allow_daily_aggregation:
@@ -387,7 +404,21 @@ class Catalog:
         if len(candidates) != 1:
             raise Blocked("ambiguous_source")
         env = candidates[0]
+        with stocks.store(self.sources.base) as db:
+            identity = db.execute(
+                "SELECT venue,asset,definition,archive FROM received WHERE feed=? AND day=? AND symbol=?",
+                stocks.key(b.series, b.need.symbol, b.need.day),
+            ).fetchone()
+        if identity is None or not identity["archive"]:
+            # No bound local evidence. Fall back to validating the original frames.
+            return None
+        if tuple(identity)[:3] != (b.part.asset.venue, b.part.asset.kind, b.definition):
+            raise Blocked("identity_conflict")
         receipt = self.sources.history.cached_receipt(part)
+        if receipt is None:
+            return None
+        if identity["archive"] != f"{part.key}:{receipt.sha256}":
+            raise Blocked("identity_conflict")
         if receipt is not None:
             from .ingest_archive import _equity_candidate
 

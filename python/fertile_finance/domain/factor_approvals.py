@@ -46,6 +46,7 @@ class FactorResearchCatalog:
 
     def __init__(self):
         self._entries: dict[tuple[str, str], RegisteredFactor] = {}
+        self._peers: dict[tuple[str, str], FactorDefinition] = {}
         self._lock = Lock()
 
     def register(self, definition: FactorDefinition) -> RegisteredFactor:
@@ -59,6 +60,11 @@ class FactorResearchCatalog:
                         "Register changed factor metadata under a new version",
                     )
                 return existing
+            if self._peers.get(key, definition) != definition:
+                raise ResearchError(
+                    "factor_version_conflict",
+                    "Factor version conflicts with a reviewed peer definition",
+                )
             entry = RegisteredFactor(definition)
             self._entries[key] = entry
             return entry
@@ -119,6 +125,26 @@ class FactorResearchCatalog:
                 ResearchState.BACKTEST_SELECTABLE,
             }:
                 _require_out_of_sample_evidence(entry, state, report)
+            if isinstance(report, FactorEvaluation):
+                # A peer may be registered later. Pin its definition on first
+                # review and keep the same check when replaying the journal.
+                peers = {}
+                for peer in report.peer_definitions:
+                    key = peer.factor_id, peer.version
+                    if (
+                        key in peers
+                        or (
+                            key in self._entries
+                            and self._entries[key].definition != peer
+                        )
+                        or self._peers.get(key, peer) != peer
+                    ):
+                        raise ResearchError(
+                            "invalid_research_evidence",
+                            "Conflicting peer factor definition for this version",
+                        )
+                    peers[key] = peer
+                self._peers.update(peers)
             transition = ResearchTransition(entry.state, state, reason, evidence_ref)
             updated = replace(entry, state=state, history=(*entry.history, transition))
             self._entries[(factor_id, version)] = updated

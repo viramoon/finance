@@ -45,6 +45,8 @@ Python 实现严格遵守 `scripts/check_python_layers.py` 的单向依赖层级
    - `universe_ref`、`dataset_refs`、`factor_refs`、`corr_matrix_refs`、`model_refs` 严禁使用 `"latest"`、`"head"`、`"current"`、`"*"` 等可变版本别名；
    - 严禁引用任何含 `"holdout"` 标识的留出分区对象；
    - 同一计划内若同一 `(kind, id, version)` 出现不同 `digest`，立即拒绝；
+   - Rust 历史读回与 Python 写入均允许 18 位整数和 16 位小数，判界与比较不改写原始文本及计划摘要。版本可含长修订号或预发布标签，例如 `v1.1735689600`、`0.0.0-rc1`。
+   - `rank_ic` 在 -1 至 1 之间。主指标为 `rank_ic` 或 `net_return` 时，结果清单中相应字段必填且与主指标数值一致。CPU 使用 `cpu_exact` 且峰值显存为零，GPU 使用硬件或模拟校验且峰值显存为正。矛盾回执不认定为 `verified_complete`，已登记计划保留。混合登记库中，摘要完整但当前读端不支持的 V4 计划仍保留在库内，列表跳过该项并仅记录跳过数量。全部不可读或摘要损坏时返回不可用。
    - 当面板资产维 `tensor_shape[1] == 1`（单标的时序/事件模式）时，严禁将横截面 `"rank_ic"` 或 `"ic_ir"` 设为目标，结果清单中 `rank_ic` 也必须为 `null`。
 2. **跨窗口零泄漏（`windows`）**：
    - 监督学习任务要求 `label_horizon_bars >= 1`，且强制校验 `purge_bars >= label_horizon_bars`；
@@ -536,8 +538,8 @@ Python 实现严格遵守 `scripts/check_python_layers.py` 的单向依赖层级
 ### 5.1 确定性显存估算与防浪费分层选型（`vram_scheduler.py`）
 
 1. **确定性峰值显存公式**：根据 `(tensor_shape, block_shape, compute_dtype, operator_workspace_factor, model_params, batch_size, optimizer_states, cuda_context_reserve_mb)` 以整数与 `Decimal` 向上取整（`ROUND_CEILING`）计算活跃分块面板、算子工作区、模型参数+梯度+优化器动量、激活缓冲、15% 碎片余量及 CUDA 上下文保留之和（单位 MiB）。
-2. **成本递增档位表**：`T4 (1.96 CU/h, 14336 MiB 可用) < L4 (4.82 CU/h, 21504 MiB 可用) < A100 (13.08 CU/h, 38912 MiB 可用) < H100 (26.16 CU/h, 77824 MiB 可用)`。
-3. **小任务防大卡浪费守卫**：候选档位始终按 `cu_per_hour` 升序排列；当 `estimated_vram_mb <= 4096` 且存在可容纳该任务的 `T4` / `L4` 候选时，自动剔除 `A100` / `H100`，并严格校验预计消耗 `cu_cost_for_seconds(max_wall_seconds) <= budget.max_compute_units`。
+2. **成本递增档位表**：容量接口与采集端均以总显存最大的卡为主卡，等显存取先发现的卡，型号和可用显存来自同一卡。`T4 (1.96 CU/h, 14336 MiB 可用) < L4 (4.82 CU/h, 21504 MiB 可用) < A100 (13.08 CU/h, 38912 MiB 可用) < H100 (26.16 CU/h, 77824 MiB 可用)`。
+3. **小任务防大卡浪费守卫**：首选档与政策允许的补充档合并后统一比价。CPU 直派、缺货回退和 OOM 回退也按最长执行时长计算，超预算则拒绝派发。候选档位始终按 `cu_per_hour` 升序排列；当 `estimated_vram_mb <= 4096` 且存在可容纳该任务的 `T4` / `L4` 候选时，自动剔除 `A100` / `H100`，并严格校验预计消耗 `cu_cost_for_seconds(max_wall_seconds) <= budget.max_compute_units`。
 4. **缺货 / OOM 降级状态机**：
    - 首选低价档缺货 -> 顺延至下一可用合规档位（`degradation_reason = "preferred_tier_stockout"`）；
    - 仅剩小显存档位或运行期发生 CUDA OOM -> 在 `allow_chunk_downsize == true` 且不低于 `min_block_shape` 前提下，迭代对半缩减 `block_shape` 与 `batch_size`（`"chunk_downsized_for_vram"` / `"oom_chunk_downsized"`）；
@@ -600,3 +602,11 @@ PYTHONPATH=python python3 -B -S -m unittest discover -s tests -p "test_research_
 python3 -B scripts/check_python_layers.py
 python3 -B scripts/data_guard.py staged
 ```
+
+### Colab 会话用量
+
+计划授权与会话预留分开记录。仅监视其他节点时不占用会话。每次创建会话前，按已结算和在途用量检查计划总 CU、滚动 24 小时 CU、GPU 秒和并发限制。滚动窗口以启动时间计，未结算的预留跨窗口保留。重启后沿用同一计划、分片的累计尝试次数。
+
+每个已启动会话独立估算费用，包含失败尝试。只有 GPU 会话累加 GPU 秒，归并报告中的最长分片时长不能代替累计用量。重复归并不会扣费。释放未经确认时保留预留，后续派发前按回收记录核对，缺少时长测量时沿用获准的 GPU 时长上限。
+
+托管分片列求和将 `bar` 与 `regular_bar` 视为正常成交柱。数据缺口与空值计入排除数，超出定点精度的读数仍会阻止计算。

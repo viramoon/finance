@@ -9,7 +9,7 @@ never auto-enable execution.
 
 from collections.abc import Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_DOWN, localcontext
 import hashlib
@@ -43,6 +43,7 @@ from ..domain.subaccount_ledger import (
     validate_currency,
     validate_environment,
     validate_ref,
+    validate_strategy_ref,
     validate_symbol,
 )
 
@@ -606,6 +607,18 @@ class SubAccountRiskEngine:
     @contextmanager
     def _immediate_tx(self) -> Iterator[sqlite3.Connection]:
         with self._lock:
+            # The RLock excludes other threads. A nested operation joins the
+            # caller's write transaction, but can still roll back independently.
+            if self._conn.in_transaction:
+                self._conn.execute("SAVEPOINT account_operation")
+                try:
+                    yield self._conn
+                except BaseException:
+                    self._conn.execute("ROLLBACK TO account_operation")
+                    raise
+                finally:
+                    self._conn.execute("RELEASE account_operation")
+                return
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 yield self._conn
@@ -949,7 +962,7 @@ class SubAccountRiskEngine:
         sref = (
             None
             if strategy_version_ref is None
-            else validate_ref(strategy_version_ref, field="strategy_version_ref")
+            else validate_strategy_ref(strategy_version_ref)
         )
         enabled = exact_bool(execution_enabled, field="execution_enabled")
         ts = (
@@ -1331,6 +1344,9 @@ class SubAccountRiskEngine:
                     )
                     if violations:
                         raise DominanceViolationError(violations)
+            breaches = self._preview_entity_state_breaches_tx(db, aid, ledger, profile)
+            if breaches:
+                raise RiskError("risk_profile_state_breach", ",".join(breaches))
             db.execute(
                 """
                 UPDATE entity_accounts
@@ -1393,6 +1409,11 @@ class SubAccountRiskEngine:
             )
             if violations:
                 raise DominanceViolationError(violations)
+            breaches = self._preview_sub_state_breaches_tx(
+                db, aid, sid, ledger, profile
+            )
+            if breaches:
+                raise RiskError("risk_profile_state_breach", ",".join(breaches))
             db.execute(
                 """
                 UPDATE virtual_sub_accounts
@@ -1725,7 +1746,7 @@ class SubAccountRiskEngine:
             ON CONFLICT(account_id, instrument_symbol) DO UPDATE SET
                 mark_price = excluded.mark_price,
                 observed_ns = excluded.observed_ns
-            WHERE excluded.observed_ns >= instrument_marks.observed_ns
+            WHERE excluded.observed_ns > instrument_marks.observed_ns
             """,
                 (account_id, symbol, fmt(price), observed_ns),
             ).rowcount
@@ -1848,7 +1869,10 @@ class SubAccountRiskEngine:
                 ).fetchone()
                 is None
             ):
-                ledger.mark_to_market({sym: limit_px}, observed_ns=quote_ns)
+                # Remember the original order quote when no dedicated mark
+                # exists. A late or future fill cannot refresh this clock.
+                if quote_ns <= now:
+                    ledger.mark_to_market({sym: limit_px}, observed_ns=quote_ns)
 
             active_res = self._load_active_reservations_tx(db, aid)
             sub_active_sell_qty = sum(
@@ -1920,6 +1944,20 @@ class SubAccountRiskEngine:
 
             if dup is not None:
                 return block("duplicate_tracking_id")
+
+            # All holdings and reservations for the same instrument must
+            # agree on the multiplier before calculating or reserving risk.
+            if any(
+                position.instrument.multiplier != mult
+                for account in [
+                    *ledger.sub_accounts.values(),
+                    ledger.external_unassigned,
+                ]
+                if (position := account.positions.get(sym)) and position.quantity
+            ) or any(
+                item.symbol == sym and item.multiplier != mult for item in active_res
+            ):
+                return block("instrument_multiplier_mismatch")
 
             # 1. Three-tier stop_new_orders fences (global -> entity -> sub_account).
             for fence in self._matching_active_fences_tx(db, aid, sid):
@@ -2150,6 +2188,13 @@ class SubAccountRiskEngine:
                     reservation.updated_ns,
                 ),
             )
+            # Only successful reservations may establish a first quote.
+            db.execute(
+                """INSERT OR IGNORE INTO instrument_marks
+                   (account_id, instrument_symbol, mark_price, observed_ns)
+                   VALUES (?, ?, ?, ?)""",
+                (aid, sym, fmt(limit_px), quote_ns),
+            )
             audit_id = self._insert_audit_tx(
                 db=db,
                 tracking_id=tid,
@@ -2297,7 +2342,11 @@ class SubAccountRiskEngine:
                     tid,
                 ),
             )
-            self._record_mark_tx(db, res.account_id, res.symbol, f_px, now)
+            # A delayed fill is not a fresh quote. Never replace a quote from
+            # the same millisecond; a broker fill only has millisecond precision.
+            observed_ns = ts_ms * 1_000_000
+            if observed_ns <= now:
+                self._record_mark_tx(db, res.account_id, res.symbol, f_px, observed_ns)
             sub = ledger.sub_accounts[res.sub_account_id]
             self._persist_subaccount_state_and_lots_tx(db, res.account_id, sub, now)
             reloaded = self._load_entity_ledger_tx(db, res.account_id)
@@ -2325,6 +2374,8 @@ class SubAccountRiskEngine:
             if res.status not in ACTIVE_RESERVATION_STATUSES:
                 raise RiskError("inactive_reservation", f"{tid} status is {res.status}")
             ledger = self._load_entity_ledger_tx(db, res.account_id)
+            if res.filled_quantity:
+                terminal_status = "cancelled"
             if res.reserved_cash > ZERO:
                 ledger.release_reserved_cash(res.sub_account_id, res.reserved_cash)
                 sub = ledger.sub_accounts[res.sub_account_id]
@@ -2452,6 +2503,23 @@ class SubAccountRiskEngine:
                 broker_positions=broker_positions,
                 broker_cost_basis=broker_cost_basis,
             )
+            previous = self._require_entity_row_tx(db, aid)
+            if (
+                not previous["reconciliation_clean"]
+                and db.execute(
+                    "SELECT 1 FROM sqlite_schema WHERE name='coordinator_conflicts'"
+                ).fetchone()
+                and db.execute(
+                    "SELECT 1 FROM coordinator_conflicts WHERE account_id=? AND reason=?",
+                    (aid, previous["reconciliation_reason"]),
+                ).fetchone()
+            ):
+                # Matching cash alone cannot resolve contradictory order evidence.
+                return replace(
+                    report,
+                    is_clean=False,
+                    reasons=(*report.reasons, previous["reconciliation_reason"]),
+                )
             reason = None if report.is_clean else ",".join(report.reasons)
             db.execute(
                 """
@@ -3336,7 +3404,7 @@ class SubAccountRiskEngine:
                        reserved_notional, status
                   FROM order_reservations
                  WHERE account_id = ? AND day_key = ?
-                   AND status NOT IN ('not_sent', 'rejected')
+                   AND (filled_quantity > 0 OR status NOT IN ('not_sent', 'rejected'))
                 """,
                 (account_id, day_key),
             ).fetchall()
@@ -3347,7 +3415,7 @@ class SubAccountRiskEngine:
                        reserved_notional, status
                   FROM order_reservations
                  WHERE account_id = ? AND sub_account_id = ? AND day_key = ?
-                   AND status NOT IN ('not_sent', 'rejected')
+                   AND (filled_quantity > 0 OR status NOT IN ('not_sent', 'rejected'))
                 """,
                 (account_id, sub_account_id, day_key),
             ).fetchall()

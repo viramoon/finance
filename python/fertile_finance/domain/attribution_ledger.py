@@ -162,6 +162,8 @@ class Day:
     entries: tuple[Entry, ...] = ()
     no_trade: str | None = None
     gap: str | None = None
+    # Known entries may be followed by a decision with no sizing evidence.
+    tail_gap: str | None = None
 
     def __post_init__(self):
         if (
@@ -169,7 +171,9 @@ class Day:
             or sum(bool(x) for x in (self.entries, self.no_trade, self.gap)) != 1
         ):
             raise ValueError("supply exactly one daily status")
-        for reason in (self.no_trade, self.gap):
+        if self.tail_gap is not None and not self.entries:
+            raise ValueError("a trailing gap requires known entries")
+        for reason in (self.no_trade, self.gap, self.tail_gap):
             if reason is not None:
                 check_object_id(reason)
         if any(a.exit_ns + a.latency >= b.entry_ns for a, b in pairwise(self.entries)):
@@ -239,6 +243,7 @@ class Study:
                                 d.gap,
                                 d.no_trade,
                                 [e.identity() for e in d.entries],
+                                *([d.tail_gap] if d.tail_gap else []),
                             ]
                             for d in sorted(self.days, key=lambda d: d.day)
                         ],
@@ -514,6 +519,10 @@ def run(
                         status = "gap"
                         reason = "unknown_drawdown"
                         break
+            if record.tail_gap and blocked is None and stopped is None:
+                blocked = day
+                status = "gap"
+                reason = record.tail_gap
             if had_round_trip and not blocked:
                 flat_days.append(day)
             closes.append(

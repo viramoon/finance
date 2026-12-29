@@ -103,10 +103,12 @@ def join(row: dict, r: EvidenceRequest, read, checkpoint: str) -> dict:
             raise ValueError("Resolve simultaneous news revisions")
         observation = x | {"event": project_event(trigger)}
     elif r.template == "decision-window-v1":
+        # Check the announcement roster on the pinned publication clock.
+        # decision_history applies the requested visibility to each actual value.
         history = read(
             r.source_id,
             cutoff_ns=row["decision_ns"],
-            visibility=r.visibility,
+            visibility="public",
             series=row["series"],
             checkpoint=checkpoint,
             latest=False,
@@ -114,7 +116,11 @@ def join(row: dict, r: EvidenceRequest, read, checkpoint: str) -> dict:
         observations = decision_history(history, trigger, r.visibility)
         if any(e["checkpoint"] != checkpoint for e in observations):
             raise PermissionError("Unapproved decision evidence")
-        observation = x | {"events": [project_event(e) for e in observations]}
+        observation = (
+            x | {"events": [project_event(e) for e in observations]}
+            if observations
+            else {"gap": "insufficient_evidence"}
+        )
     else:
         if trigger["kind"] != "first" or trigger["evidence"] != "published":
             raise ValueError("Only a verified first release can trigger a surprise")
@@ -164,13 +170,20 @@ def macro_input(
     h = sha256()
     total = count = 0
     previous = (-1, "")
+    announcements = set()
     with new_output(output, authorize=lambda: archive.source(r.source_id)) as stream:
         for item in _projection_rows(external(tape), check_digest(tape_sha256)):
             position = timestamp(item["decision_ns"]), check_digest(item["ref"])
             if position <= previous:
                 raise ValueError("Approve a strictly ordered tape")
             previous = position
-            line = encode(join(item, r, archive.read, checkpoint)) + b"\n"
+            projected = join(item, r, archive.read, checkpoint)
+            if r.template == "decision-window-v1":
+                key = item["series"], projected["available_ns"]
+                if key in announcements:
+                    raise ValueError("Duplicate policy announcement tape")
+                announcements.add(key)
+            line = encode(projected) + b"\n"
             total += len(line)
             if len(line) > MAX_RECORD or total > 2 * MAX_SLICES * SLICE_BYTES:
                 raise ValueError("Market projection too large")

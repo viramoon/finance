@@ -345,8 +345,16 @@ impl Tape {
             }
             // Keep the timestamp even on a locked, crossed or empty update:
             // delayed delivery of an older valid quote cannot revive the book.
+            // Match option_history.rows.classify. Legacy feeds may omit
+            // conditions, but both sides must have positive displayed size.
+            let firm = [q.bid_condition, q.ask_condition]
+                .into_iter()
+                .all(|c| matches!(c, None | Some(0 | 1 | 50)));
+            let sized = [q.bid_size, q.ask_size]
+                .into_iter()
+                .all(|s| s.is_some_and(|n| n > 0));
             let book = match (q.bid.and_then(decimal), q.ask.and_then(decimal)) {
-                (Some(bid), Some(ask)) if ask > bid => Some(Book { ms, bid, ask }),
+                (Some(bid), Some(ask)) if firm && sized && ask > bid => Some(Book { ms, bid, ask }),
                 _ => None,
             };
             if self.books.len() >= MAX_WINDOWS && !self.books.contains_key(&key) {

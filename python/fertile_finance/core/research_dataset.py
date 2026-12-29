@@ -499,6 +499,7 @@ def build_options_quotes_schema() -> DatasetSchema:
                 "multiplier",
                 "decimal128",
                 semantic_role="multiplier",
+                nullable=True,
                 precision=38,
                 scale=4,
             ),
@@ -806,7 +807,17 @@ def is_pit_universe_member(
             visible_ts_ns(e.first_available_ts_ns, e.recorded_ts_ns, clock),
         )
     )
-    return candidates[-1].is_member
+    latest = candidates[-1]
+    for entry in reversed(candidates[:-1]):
+        if entry.effective_ts_ns != latest.effective_ts_ns or visible_ts_ns(
+            entry.first_available_ts_ns, entry.recorded_ts_ns, clock
+        ) != visible_ts_ns(latest.first_available_ts_ns, latest.recorded_ts_ns, clock):
+            break
+        if entry != latest:
+            raise SurvivorshipBackfillError(
+                "Conflicting membership at the same visible time"
+            )
+    return latest.is_member
 
 
 def validate_pit_equity_slice(
@@ -821,9 +832,10 @@ def validate_pit_equity_slice(
     unix_nanos(cutoff_ns)
     revision_map: dict[tuple[str, str], CorporateActionRevision] = {}
     for rev in revisions:
-        revision_map[(rev.instrument_id, rev.revision_id)] = rev
+        if revision_map.setdefault((rev.instrument_id, rev.revision_id), rev) != rev:
+            raise SurvivorshipBackfillError("Conflicting corporate action revision")
 
-    validated: list[EquityBarRecord] = []
+    cells: dict[tuple[int, str], EquityBarRecord] = {}
     for bar in bars:
         if not isinstance(bar, EquityBarRecord):
             raise DatasetContractError("Expected EquityBarRecord instances")
@@ -846,7 +858,7 @@ def validate_pit_equity_slice(
             raise PitLookaheadError(
                 "Supplier-adjusted history requires independent PIT reconstruction"
             )
-        if bar.adjustment_basis != "raw_unadjusted" and revisions:
+        if bar.adjustment_basis != "raw_unadjusted":
             rev = revision_map.get((bar.instrument_id, bar.corporate_action_revision))
             if rev is None:
                 raise SurvivorshipBackfillError(
@@ -859,10 +871,11 @@ def validate_pit_equity_slice(
                 raise SurvivorshipBackfillError(
                     f"Corporate action {rev.revision_id} visible at {rev_vis} leaked before cutoff {cutoff_ns}"
                 )
-        validated.append(bar)
+        key = (bar.exchange_ts_ns, bar.instrument_id)
+        if cells.setdefault(key, bar) != bar:
+            raise DatasetContractError("Conflicting equity panel cell")
 
-    validated.sort(key=lambda b: (b.exchange_ts_ns, b.instrument_id))
-    return tuple(validated)
+    return tuple(cells[k] for k in sorted(cells))
 
 
 def _validate_option_identity(
@@ -1374,6 +1387,32 @@ class PitOptionSnapshot:
     macro_events: tuple[MacroEarningsRecord, ...]
 
 
+def _option_link(chain, evidence):
+    fields = (
+        "underlying_id",
+        "listing_root",
+        "expiry_date",
+        "right",
+        "strike",
+        "multiplier",
+    )
+    if any(getattr(chain, k) != getattr(evidence, k) for k in fields):
+        raise DatasetContractError("Evidence conflicts with listed contract")
+
+
+def _oi_visible(oi, cutoff_ns, clock):
+    vis = visible_ts_ns(oi.first_available_ts_ns, oi.recorded_ts_ns, clock)
+    return (
+        max(oi.exchange_ts_ns, oi.quote_ts_ns or 0, oi.first_available_ts_ns, vis)
+        <= cutoff_ns
+        and (oi.quote_ts_ns or 0) <= oi.first_available_ts_ns
+        and oi.as_of_session_date
+        <= datetime.fromtimestamp(oi.first_available_ts_ns // 10**9, UTC)
+        .date()
+        .isoformat()
+    )
+
+
 def lookup_pit_option_state(
     *,
     underlying_id: str,
@@ -1399,6 +1438,12 @@ def lookup_pit_option_state(
         datetime.fromtimestamp(cutoff_ns // 1_000_000_000, UTC).date().isoformat()
     )
 
+    observations = {}
+
+    def unique(key, row):
+        if observations.setdefault(key, row) != row:
+            raise DatasetContractError("Conflicting revisions at the same visible time")
+
     latest_chain: dict[str, OptionChainEntry] = {}
     for entry in chain_entries:
         if not isinstance(entry, OptionChainEntry):
@@ -1408,6 +1453,7 @@ def lookup_pit_option_state(
         vis = visible_ts_ns(entry.first_available_ts_ns, entry.recorded_ts_ns, clock)
         if entry.exchange_ts_ns > cutoff_ns or vis > cutoff_ns:
             continue
+        unique(("chain", entry.contract_id, entry.exchange_ts_ns, vis), entry)
         prior = latest_chain.get(entry.contract_id)
         if prior is None or (entry.exchange_ts_ns, vis) >= (
             prior.exchange_ts_ns,
@@ -1430,7 +1476,8 @@ def lookup_pit_option_state(
         if trade.contract_id not in visible_contracts:
             continue
         vis = visible_ts_ns(trade.first_available_ts_ns, trade.recorded_ts_ns, clock)
-        if trade.exchange_ts_ns <= cutoff_ns and vis <= cutoff_ns:
+        if max(trade.exchange_ts_ns, trade.quote_ts_ns, vis) <= cutoff_ns:
+            _option_link(latest_chain[trade.contract_id], trade)
             visible_trades.append(trade)
     visible_trades.sort(key=lambda t: (t.exchange_ts_ns, t.contract_id))
 
@@ -1445,18 +1492,7 @@ def lookup_pit_option_state(
         if max(quote.exchange_ts_ns, quote.quote_ts_ns, vis) > cutoff_ns:
             continue
         chain = latest_chain[cid]
-        if any(
-            getattr(chain, field) != getattr(quote, field)
-            for field in (
-                "underlying_id",
-                "listing_root",
-                "expiry_date",
-                "right",
-                "strike",
-                "multiplier",
-            )
-        ):
-            raise DatasetContractError("quote conflicts with listed contract")
+        _option_link(chain, quote)
         group = latest.get(cid)
         if not group or group[0].quote_ts_ns < quote.quote_ts_ns:
             latest[cid] = [quote]
@@ -1492,11 +1528,16 @@ def lookup_pit_option_state(
         if oi.contract_id not in visible_contracts:
             continue
         vis = visible_ts_ns(oi.first_available_ts_ns, oi.recorded_ts_ns, clock)
-        if oi.first_available_ts_ns > cutoff_ns or vis > cutoff_ns:
+        if not _oi_visible(oi, cutoff_ns, clock):
             continue
+        _option_link(latest_chain[oi.contract_id], oi)
+        unique(
+            ("oi", oi.contract_id, oi.as_of_session_date, oi.exchange_ts_ns, vis), oi
+        )
         prior_oi = latest_oi_by_contract.get(oi.contract_id)
-        if prior_oi is None or (oi.as_of_session_date, vis) >= (
+        if prior_oi is None or (oi.as_of_session_date, oi.exchange_ts_ns, vis) >= (
             prior_oi.as_of_session_date,
+            prior_oi.exchange_ts_ns,
             visible_ts_ns(
                 prior_oi.first_available_ts_ns, prior_oi.recorded_ts_ns, clock
             ),
@@ -1516,9 +1557,19 @@ def lookup_pit_option_state(
         vis = visible_ts_ns(bar.first_available_ts_ns, bar.recorded_ts_ns, clock)
         if bar.exchange_ts_ns > cutoff_ns or vis > cutoff_ns:
             continue
-        if (
-            latest_underlying is None
-            or bar.exchange_ts_ns >= latest_underlying.exchange_ts_ns
+        # This reverse lookup has no corporate action lineage input.
+        if bar.adjustment_basis != "raw_unadjusted":
+            raise PitLookaheadError(
+                "An underlying bar must have independently verified adjustments"
+            )
+        unique(("bar", bar.exchange_ts_ns, vis), bar)
+        if latest_underlying is None or (bar.exchange_ts_ns, vis) > (
+            latest_underlying.exchange_ts_ns,
+            visible_ts_ns(
+                latest_underlying.first_available_ts_ns,
+                latest_underlying.recorded_ts_ns,
+                clock,
+            ),
         ):
             latest_underlying = bar
 
@@ -1573,13 +1624,12 @@ def validate_pit_option_slice(
             )
     for t in trades:
         vis = visible_ts_ns(t.first_available_ts_ns, t.recorded_ts_ns, clock)
-        if t.exchange_ts_ns > cutoff_ns or vis > cutoff_ns:
+        if max(t.exchange_ts_ns, t.quote_ts_ns, vis) > cutoff_ns:
             raise PitLookaheadError(
                 f"Option trade {t.contract_id}@{t.exchange_ts_ns} (visible {vis}) exceeds cutoff {cutoff_ns}"
             )
     for oi in open_interests:
-        vis = visible_ts_ns(oi.first_available_ts_ns, oi.recorded_ts_ns, clock)
-        if oi.first_available_ts_ns > cutoff_ns or vis > cutoff_ns:
+        if not _oi_visible(oi, cutoff_ns, clock):
             raise PitLookaheadError(
                 f"Option OI {oi.contract_id} for {oi.as_of_session_date} published at {oi.first_available_ts_ns} "
                 f"leaked before cutoff {cutoff_ns}"

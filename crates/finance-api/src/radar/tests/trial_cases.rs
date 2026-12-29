@@ -325,3 +325,36 @@ fn restart_cannot_drop_an_unobserved_name_from_the_review_denominator() {
         before["evidence"]["review"]
     );
 }
+
+#[test]
+fn local_trial_keeps_history_and_reads_legacy_evidence_without_inventing_mode() {
+    let dir = tempdir().unwrap();
+    let now = past("14:30:20");
+    let mut config = (*cfg()).clone();
+    config.ib = None;
+    config.theta.as_mut().unwrap().history_only = true;
+    let journal = Journal::open(dir.path(), &config).unwrap();
+    let mut state = State::new(
+        now,
+        Arc::new(config.clone().for_owner()),
+        journal,
+        watch::channel(Targets::default()).0,
+        watch::channel(Arc::default()).0,
+    )
+    .unwrap();
+    state.handle(now, Tick).unwrap();
+    state.flush().unwrap();
+    drop(state);
+    let journal = Journal::open(dir.path(), &config).unwrap();
+    let mut old: Value = journal.recent(now.day, "trial").unwrap();
+    old.as_object_mut().unwrap().remove("references_only");
+    journal.persist(now.day, "trial", "recent", &old).unwrap();
+    drop(journal);
+    let report = evidence(&config, dir.path(), now.day, now.day).unwrap();
+    assert_eq!(report["history"], true);
+    assert_eq!(report["theta"], false);
+    assert_eq!(report["ib"], false);
+    assert!(report["sessions"][0]["references_only"].is_null());
+    assert_eq!(report["sessions"][0]["same_config"], true);
+    assert_eq!(report["sessions"][0]["evidence"]["minutes"]["observed"], 1);
+}

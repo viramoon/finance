@@ -344,6 +344,26 @@ class PairedReplayTest(unittest.TestCase):
         self.assertFalse(diff.common)
         self.assertIsNone(diff.breakdown)
 
+    def test_unlocking_exit_does_not_imply_zero_size_for_later_same_day_order(self):
+        first = choice(S, "one", exit_size=2)
+        second = replace(
+            choice(S, "two"),
+            selection=point(S, "close", "100.51"),
+            entry_ns=S.opens + 750 * MS,
+            exit_ns=S.opens + 890 * MS,
+        )
+        a = simulate(strategy(first, second, calendar=(S,)))
+        self.assertEqual(a.path.blocked_on, S.day)
+        locked = change_execution(a, {"one": tape(S)})
+        self.assertEqual(locked.choices[1].reason, "no_original_quantity")
+        self.assertEqual(locked.path.blocked_on, S.day)
+        self.assertEqual(locked.path.closes[0].reason, "unknown_original_plan")
+        self.assertEqual(locked.path.settled, ("one",))
+        self.assertIsNone(locked.path.net)
+        self.assertIsNone(compare(a, locked).breakdown)
+        unlocked = change_execution(a, {"one": tape(S)}, lock_quantities=False)
+        self.assertEqual([t.requested for t in unlocked.path.trades], [5, 5])
+
     def test_unlocking_an_exit_cannot_create_orders_beyond_the_known_plan(self):
         a = simulate(strategy(choice(S, "one", exit_size=2), choice(T, "two")))
         b = change_execution(a, {"one": tape(S)})

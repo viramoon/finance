@@ -12,6 +12,7 @@ from types import MappingProxyType
 
 from ..core.epoch import EPOCH, unix_nanos
 from ..core.object_ref import LicensePolicy, ObjectRef
+from ..core.portfolio_contracts import UniverseSnapshot
 from ..core.research_dataset import RESEARCH_DATASET_SCHEMA, visible_ts_ns
 from ..core.research_errors import ResearchError
 from .session_calendar import ID, LATEST, immutable_lineage, nyse
@@ -444,6 +445,24 @@ class ReplaySession:
             raise ResearchError(
                 "binding_mismatch", "Replay calendar changed after binding"
             )
+
+    def checked_universe(self, universe):
+        """Use the exact snapshots checked against the manifest, including warmup."""
+        if self.membership is None:
+            return universe
+        try:
+            frozen = tuple(
+                UniverseSnapshot(row.date, row.available_ts, tuple(row.members))
+                for row in universe
+            )
+            actual = MembershipBinding.from_snapshots(self.membership.reference, frozen)
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise ResearchError("binding_mismatch", "Invalid bound universe") from exc
+        if actual != self.membership:
+            raise ResearchError(
+                "binding_mismatch", "Replay universe differs from binding"
+            )
+        return frozen
 
     def require(self, instruments, benchmark, use_rates, start, end):
         self.check_calendar()

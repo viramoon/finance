@@ -110,7 +110,7 @@ publish_factor_read_snapshot(
 
 调用方提供已有绝对路径、带时区的发布时间及其实际审核过的权限。每个因子版本和评价中的关联因子都需匹配许可，允许本地记录和非展示派生，项目禁止再分发。快照只包含因子定义、状态迁移、可见的证据引用与窗口汇总。逐标的研究输入和详细账本留在原研究环境中。使用 `historical_repo_root` 可纳入下方的已验证历史登记，权限表另需列入该登记的 `(id, version)`。
 
-每份评价通过 `peer_definitions` 声明关联因子，各 `(factor_id, version)` 必须唯一。各窗口 `redundancy` 的 `factor_id@version` 键必须精确匹配同一份评价中已授权的声明。发布器在写文件前拒绝缺失声明、版本不匹配、重复声明或许可不符的评价。有此类问题的既有快照在读端返回 `500 / factor_snapshot_invalid`，需从审核通过的报告重新发布。有效的评价响应通过 `peer_factors[].access` 展示对应许可。
+每份评价通过 `peer_definitions` 声明关联因子，各 `(factor_id, version)` 必须唯一。同一键已登记或曾在审核中被引用时，审批和日志重放均核对完整定义。独立授权的未登记关联因子可按原版本引用，变更定义须另建版本。全量发布核对所提供的完整定义，合并旧快照和读取时还要核对主记录与所有关联记录中保留的数据版本和许可。各窗口 `redundancy` 的 `factor_id@version` 键必须精确匹配同一份评价中已授权的声明。发布器在写文件前拒绝缺失声明、版本不匹配、重复声明或许可不符的评价。有此类问题的既有快照在读端返回 `500 / factor_snapshot_invalid`，需从审核通过的报告重新发布。有效的评价响应通过 `peer_factors[].access` 展示对应许可。
 
 经审核的增量发布使用 `distributed factors`。单独的许可文件须位于读目录之外，当前用户所有并限制为 0600。顶层只含 `schema="factor-publication.v1"`、`head`、`prior_digest`、`as_of`（含时区且非未来）、`expires_at`（UTC 秒）和 `items`。每项给出 `factor_id,version,license,record_local,derive_non_display,redistribute`，最后三个布尔值依次为真、真、假。首发用 64 个零作为 `prior_digest`，后续取完整旧文件原始字节的 SHA-256。审核许可须覆盖新旧版本与所有关联因子。在发布锁内核对旧证据与历史前缀，保留其他已发布项。同步临时文件后再核对授权，有冲突或权限改变时不替换。撤权先隔离读服务与相关快照，按条款由审核人以完整获准集合重新发布，不能借旧摘要继续分发。
 

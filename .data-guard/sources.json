@@ -32,7 +32,7 @@
       "source": "固定构造的 OHLCV 序列和手算对照值用于趋势、通道和指标回放检查。运行 cargo test --locked --offline -p finance-api --test price_trend 复现计算。用 sh scripts/export-indicator-review-sources.sh 导出已提交的源文件。"
     },
     "crates/finance-api/tests/volume_indicators.rs": {
-      "sha256": "6c29e75e8eedadef1ff26ce87a51b7a880dc485dece9f3bcc497f5e8a0ff4b48",
+      "sha256": "a91f558b653be0f572d12c17a1eafce2521d3cd48cc83755b4585329b316ddd3",
       "generator": "scripts/export-indicator-review-sources.sh",
       "seed": "fixed",
       "source": "固定构造的 OHLCV、UTC 时间与日内缺口用于量价公式、会话重置、预览和回滚检查。运行 cargo test --locked --offline -p finance-api --test volume_indicators 复现计算。用 sh scripts/export-indicator-review-sources.sh 导出已提交的源文件。"
@@ -254,7 +254,7 @@
       "source": "手写合成合约、时间和张数，覆盖美东夏令时切换、同合约差值、时钟偏差、容量和 GEX 数据有效期。运行 cargo test --locked -p finance-collector --lib line_budget::interest，或用 sh scripts/export-interest-review-sources.sh 导出测试源码。"
     },
     "crates/finance-api/src/radar/session.rs": {
-      "sha256": "f56a5014066ed5caaaafa24961ae15908cdc4dc29da215dfeef37353953eaccd",
+      "sha256": "0cd57e069be831660aaef27191e17f3b0cbea1b9551161aad460bcee7b12e733",
       "generator": "scripts/export-radar-review-source.sh",
       "seed": "fixed",
       "source": "美股日历和提前收盘的固定规则表与公历复活节算法。源码内的月份、日期常数触发数值检测，无采集样本。用 sh scripts/export-radar-review-source.sh 导出，运行 cargo test --locked -p finance-api --lib eastern_clock 验证。"
@@ -272,7 +272,7 @@
       "source": "IB API 未提供金额时使用的正负 double 上界哨兵触发数值表检查。此处只有接口实现与常量，不含行情或账户记录。用 sh scripts/export-account-review-sources.sh 导出当前提交的源码。"
     },
     "tests/test_accounts_ledger.py": {
-      "sha256": "7e52208b3b40ee0bab09fc5a826ba7a7dcc7233da5b6289dd7cb0b83f8e1dcd8",
+      "sha256": "1529befe1d0735e45bbf032483b5258dee249c88b9d8f50806ec08ba30c3f34e",
       "generator": "scripts/export-account-review-sources.sh",
       "seed": "fixed",
       "source": "手写的合成分批成交、手续费、时间和资金流水，验证逐笔收益、未知成本、去重、估值采样和回滚。在临时根运行 unittest，不连接外部服务。用 sh scripts/export-account-review-sources.sh 导出当前提交的源码。"
@@ -290,7 +290,7 @@
       "source": "仅进程内生成固定期权合约、模拟报价及成交。回环 WebSocket 检查订阅确认、重发和停机，不访问真实服务。运行 cargo test --locked -p finance-api --lib radar::tape。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
     },
     "tests/test_market_ingest.py": {
-      "sha256": "5a3f152d05f6f90f3ff19246d00f6a3c8de4ad4057ba1880ee9519e39988fa21",
+      "sha256": "361915a3afeecef3fc8998c15840b472764b2ea380b6019140aad9ac8e03a6b7",
       "generator": "scripts/export-ingest-review-sources.sh",
       "seed": "fixed",
       "source": "仅离线生成代码目录、固定分钟、模拟合约、逐笔和 OI。双目录和本机 HTTP 替身均使用临时目录或回环地址。运行 python -B -m unittest discover -s tests -p test_market_ingest.py。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
@@ -302,19 +302,19 @@
       "source": "用 1 万个虚构标的、固定交易时钟和精确合成分钟验证队列。日历摘要由 history_partitions.sessions 在 2007 至 2035 年逐日输出日期和收盘分钟后计算。运行 cargo test --locked -p finance-api --lib radar::minute_sync。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
     },
     "docs/integrations/market-ingest.md": {
-      "sha256": "757a4d7dee15fcd797348b01bbac32084bb156c38307f0784aff22f983b54343",
+      "sha256": "72da528a1888cb4bcff00179a6295e9dea40a753d040ac1485cfd624e32034d4",
       "generator": "scripts/export-ingest-review-sources.sh",
       "seed": "fixed",
       "source": "说明文档只列出 OHLCV 文件的字段名、固定演示日期和虚构标的，不含行情样本。用 scripts/finance-ingest --help 核对参数。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
     },
     "tests/test_option_snapshot_identity.py": {
-      "sha256": "bdca5f8539e5cfbfc59321ba0cf7a68d6fdddc62ab2d566046e9b9f06f23a03e",
+      "sha256": "bc60ea13739ec576348aa62a2efc7abb0a3d291adcff2e695bebea9fcf3ff8f8",
       "generator": "scripts/export-option-history-review-sources.sh",
       "seed": "fixed",
       "source": "使用仓库 market-options.sql 和手工设定的虚构成交、报价、日内时钟与精确行权价在临时目录生成数据。运行 PYTHONPATH=python python -B -m unittest discover -s tests -p test_option_snapshot_identity.py 复核，sh scripts/export-option-history-review-sources.sh 导出审查源码。"
     },
     "tests/test_option_history.py": {
-      "sha256": "24635cc6b8ddc2d798ff270de35b992872c20ea516f2cd197d4439d65cb9923e",
+      "sha256": "094a6e246c413d2d16cf78705e33a83547ca802c8a88c9e9de0ab45949df47dd",
       "generator": "scripts/export-option-history-review-sources.sh",
       "seed": "fixed",
       "source": "手工设定的虚构合约、固定时钟和十进制成交，用临时 SQLite、双目录和回环 CSV 替身核验各配对及恢复。用 sh scripts/export-option-history-review-sources.sh 导出审查源码。"
@@ -356,7 +356,7 @@
       "source": "使用本地临时目录、模拟双副本、固定时刻和虚构合约，检查读回、不可变索引、空间保护、策略预热及恢复。使用 sh scripts/export-history-review-sources.sh 导出审查源码。"
     },
     "crates/finance-api/src/radar/coverage.rs": {
-      "sha256": "63c85f29e8f6b3664f1cbd9bef7d0f7dcabb3219adbeca6e990754a888eb43ca",
+      "sha256": "3feb5afd538f2ebeae6bfaf2eeda69124085c15b2510a6fd997b38d87ad8c16f",
       "generator": "scripts/export-ingest-review-sources.sh",
       "seed": "fixed",
       "source": "分钟覆盖 DTO 和本地查询源码，只含时段边界与固定状态，无行情样本。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
@@ -410,13 +410,13 @@
       "source": "五个与九十六个虚构会话中的 ETF 和标准期权均为人工固定值，源自 #281 的盈亏算例。sh scripts/export-attribution-review-sources.sh 导出源码，PYTHONPATH=python:tests python -B -S -m unittest test_window_attribution 复算。"
     },
     "tests/test_paired_replay.py": {
-      "sha256": "39f239a4c6019ba3d0c6e12a9e5699d0b103825c9176da8cfeac8f473f2f25fe",
+      "sha256": "dfb551d92f25008d0c8ea92bc2f8c698c4617074b315f0ab70a15e3080eb9e30",
       "generator": "scripts/export-attribution-review-sources.sh",
       "seed": "fixed",
       "source": "人工固定的虚构时间、两份报价、选档参考、现金和佣金。不含行情原件或账户。由 scripts/export-attribution-review-sources.sh 导出并用 PYTHONPATH=python:tests python -B -S -m unittest test_paired_replay 比较逐步差异和净额。"
     },
     "docs/paired-replay-attribution.md": {
-      "sha256": "0237c04c846ee1972446e707b55177cb53be40e27e9713c805e8a30e991f1e39",
+      "sha256": "a79369caaeafdf2ea3ec27791b255ba850c0c249b628bdb1d0192774c6c1d81e",
       "generator": "scripts/export-attribution-review-sources.sh",
       "seed": "fixed",
       "source": "正文内含对称净额的固定算例及仿真合约价格。与 tests/test_paired_replay.py 配套复算，无行情或实盘数据。"
@@ -458,7 +458,7 @@
       "source": "用固定二元命中数和收益符号在临时收件箱合成事件摘要，核对三分之一的舍入、共同失效与反证结论。连续参数触发表格检查。用 sh scripts/export-study-review-sources.sh 导出源码，运行 cargo test --locked --offline -p finance-api --lib research_plans 复验。用同一批日线与事件样例对照暂停、取消、零额度、冲突和权限诊断。在临时 SQLite 中改写摘要修订号或注入非法 UTF-8 字节，核对读回与停止边界。另以有理数复算的极小正负回报与打平值核对十进制原文及报告判定。"
     },
     "tests/test_ingest_drive_colab.py": {
-      "sha256": "7b256924f2efaffc7b821e77cc81d18d0b80b2cc6514c462cdedd269934b6ccc",
+      "sha256": "0e43cff2516f959d3278ff770afcff90bc5a360e081aeda9ee9a4fbe7ce9250d",
       "generator": "scripts/export-study-review-sources.sh",
       "seed": "fixed",
       "source": "固定虚构股票、期权根、行权价、精确分钟数据与半日市日期，私有临时目录模拟加密存储接口、Drive 和 CLI。运行 sh scripts/export-study-review-sources.sh 导出测试源码，运行 PYTHONPATH=python python3 -B -m unittest discover -s tests -p test_ingest_drive_colab.py 检查两路入队、空批次、补传、断线回执和回收。"
@@ -488,7 +488,7 @@
       "source": "以固定合成报价、日期及权重复验组合回放和精度。 运行 sh scripts/export-history-review-sources.sh 导出提交的源码。"
     },
     "tests/test_run_backtest.py": {
-      "sha256": "e35beb936d1115389cbb54c3ddf035944f23db4cbec4299c3ee0e50418e7ef77",
+      "sha256": "cbec4040e53e5a25794b6ab0b85a1d61151a908050645ea0212bc9a34898333d",
       "generator": "scripts/export-history-review-sources.sh",
       "seed": "fixed",
       "source": "以手工构造的交易日、行情和订单输入在本机回测，检查组合计算和费用精度。 运行 sh scripts/export-history-review-sources.sh 导出提交的源码。"
@@ -516,6 +516,18 @@
       "generator": "scripts/export-ingest-review-sources.sh",
       "seed": "fixed",
       "source": "固定合成交易日、价量字符串和连续整数编号生成 K 线与逐笔压缩包，回放 HTTP 分页、校验和及实时积压下的暂停，不访问外部行情。用 sh scripts/export-ingest-review-sources.sh 导出源码，在构建环境运行 PYTHONPATH=python:tests python -B -m unittest test_historical_crypto。"
+    },
+    "tests/research_v4_readback.json": {
+      "sha256": "cb5dd5a149792b1ec53295c86538fac37acde3b8e2504bb4c3d746fba7a958de",
+      "generator": "scripts/export-study-review-sources.sh",
+      "seed": "fixed",
+      "source": "手工给出版本标识与十进制边界值和期望判定，供 Python 与 Rust 校验协议的一致性。"
+    },
+    "tests/test_strategy_lab.py": {
+      "sha256": "57ce63e3fcb6f34f93efe8548403905a9ee2518bba21db9906e0926f0cb3f960",
+      "generator": "scripts/export-study-review-sources.sh",
+      "seed": "fixed",
+      "source": "手工合成特征与线性及神经网络权重，检查大数抵消、微小差值和开仓阈值，不含采集数据。"
     }
   }
 }

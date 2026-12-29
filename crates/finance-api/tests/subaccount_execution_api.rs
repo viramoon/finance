@@ -481,6 +481,18 @@ with SubAccountCoordinator(db_path, reset_execution_on_startup=False) as coord:
     )
     assert rep.submitted_broker_order_count == 1
     ptid = rep.parent_orders[0].parent_tracking_id
+    coord.record_backtest_or_simulation_attribution(
+        "paper_main", venue_bucket="simulation", sub_account_id="strat_a",
+        strategy_version_ref="alpha@v1", symbol="SYN.XNYS", event_ref="missing",
+        at_ns=now_ns, filled_shares=1, fill_price="100", fee=None,
+        realized_pnl=None, quote_known=False,
+    )
+    coord.record_backtest_or_simulation_attribution(
+        "paper_main", venue_bucket="backtest", sub_account_id="strat_b",
+        strategy_version_ref="beta@v1", symbol="SYN.XNYS", event_ref="stale",
+        at_ns=now_ns, filled_shares=1, fill_price="100", fee="0",
+        realized_pnl="1.25", quote_known=False,
+    )
     # Settle partial fill of 7 shares with 0.75 fee -> leaves 13 shares open in-flight!
     coord.handle_broker_fill(
         "paper_main",
@@ -535,6 +547,49 @@ with SubAccountCoordinator(db_path, reset_execution_on_startup=False) as coord:
         "complete"
     );
 
+    let unknown = &detail["attribution"]["simulation"];
+    assert_eq!(unknown["completeness_status"], "unknown");
+    assert_eq!(
+        unknown["unknown_reasons"],
+        json!(["missing_fee", "missing_quote", "missing_realized_pnl"])
+    );
+    assert!(unknown["net_realized_pnl"].is_null());
+    assert!(detail["attribution"]["backtest"]["net_realized_pnl"].is_null());
+
+    // 7 shares valued at the original midpoint plus the 13 unfilled buys.
+    assert_eq!(
+        detail["entity"]["risk_utilization"]["gross_exposure"],
+        "1999.825"
+    );
+    let mut small = child_profile_json("small", "500");
+    small["max_order_notional"] = json!("500");
+    small["max_daily_loss"] = json!("50");
+    let mut request = json!({"target":"sub_account","sub_account_id":"strat_a",
+        "dry_run":true,"risk_profile":small});
+    let preview = send(
+        &api,
+        Method::POST,
+        "/api/v1/accounts/subaccounts/paper_main/bindings",
+        Some(request.clone()),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(preview["valid"], false);
+    assert_eq!(
+        preview["state_breaches"],
+        json!(["current_gross_exposure_exceeds_profile"])
+    );
+    request["dry_run"] = json!(false);
+    let rejected = send(
+        &api,
+        Method::POST,
+        "/api/v1/accounts/subaccounts/paper_main/bindings",
+        Some(request),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(rejected["error"]["code"], "risk_profile_state_breach");
+
     // 7. Safe Strategy Switch FSM via API: begin while order is in-flight pauses old binding
     // and blocks complete (409 in_flight_orders_pending)!
     let sw_begin = send(
@@ -559,6 +614,17 @@ with SubAccountCoordinator(db_path, reset_execution_on_startup=False) as coord:
     assert_eq!(sw_begin["in_flight_orders"].as_array().unwrap().len(), 1);
     assert_eq!(sw_begin["residual_positions"]["SYN.XNYS"], "4");
 
+    // Retrying the same initial binding cannot erase a pending handoff.
+    send(
+        &api,
+        Method::POST,
+        "/api/v1/accounts/subaccounts/paper_main/bindings",
+        Some(json!({"target":"sub_account","sub_account_id":"strat_a",
+                    "strategy":{"strategy_id":"alpha.v1","strategy_version":"1.0.0",
+                                "strategy_digest":"a".repeat(64)}})),
+        StatusCode::OK,
+    )
+    .await;
     let sw_blocked = send(
         &api,
         Method::POST,
@@ -618,5 +684,144 @@ with SubAccountCoordinator(db_path, reset_execution_on_startup=False) as coord:
             .unwrap()
             .len(),
         2
+    );
+}
+
+#[tokio::test]
+async fn withdrawal_adjusts_peak_and_checks_the_bound_limits() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let api = app(&root, true);
+    let entity = |amount: &str| {
+        json!({"account_id":"paper_main","environment":"paper",
+                                         "currency":"USD","verified_capital":amount})
+    };
+    let path = "/api/v1/accounts/subaccounts/entities";
+    send(
+        &api,
+        Method::POST,
+        path,
+        Some(entity("100000")),
+        StatusCode::OK,
+    )
+    .await;
+    send(
+        &api,
+        Method::POST,
+        "/api/v1/accounts/subaccounts/paper_main/bindings",
+        Some(json!({"target":"entity","risk_profile":parent_profile_json("primary")})),
+        StatusCode::OK,
+    )
+    .await;
+    let view = send(
+        &api,
+        Method::POST,
+        path,
+        Some(entity("90000")),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(view["equity_peak"], "90000");
+    assert_eq!(view["risk_utilization"]["current_drawdown_bps"], "0");
+    send(
+        &api,
+        Method::POST,
+        path,
+        Some(entity("80000")),
+        StatusCode::CONFLICT,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn overview_and_inflight_orders_are_complete_across_former_limits() {
+    use std::collections::BTreeSet;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let api = app(&root, true);
+    let base = "/api/v1/accounts/subaccounts";
+    for i in (0..25).rev() {
+        send(
+            &api,
+            Method::POST,
+            &format!("{base}/entities"),
+            Some(
+                json!({"account_id":format!("alias{i:02}"),"environment":"paper",
+                        "currency":"USD","verified_capital":"100000"}),
+            ),
+            StatusCode::OK,
+        )
+        .await;
+    }
+    let overview = send(&api, Method::GET, base, None, StatusCode::OK).await;
+    let paper = send(
+        &api,
+        Method::GET,
+        &format!("{base}?environment=paper"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    let selected = send(
+        &api,
+        Method::GET,
+        &format!("{base}?account=alias24"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    let entities = overview["entities"].as_array().unwrap();
+    assert_eq!(entities.len(), 25);
+    for (i, account) in entities.iter().enumerate() {
+        assert_eq!(account["account_id"], format!("alias{i:02}"));
+    }
+    assert_eq!(paper["entities"], overview["entities"]);
+    assert_eq!(selected["entities"], json!([entities[24]]));
+    send(
+        &api,
+        Method::POST,
+        &format!("{base}/alias24/allocations"),
+        Some(json!({"mode":"fixed","allocations":{"strat_a":"50000"}})),
+        StatusCode::OK,
+    )
+    .await;
+    let db =
+        rusqlite::Connection::open(root.join("private-subaccounts/subaccounts.sqlite3")).unwrap();
+    db.execute_batch(
+        "WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i < 101)
+         INSERT INTO order_reservations
+         SELECT 'child'||i, 'alias24', 'strat_a', 'SYM'||i, 'buy', 1, 0, '100','1','100','100',
+                'submitted_open','2025-01-02',1,1,'parent','child',1,1 FROM ids;
+         INSERT INTO coordinated_parent_orders
+         SELECT 'parent'||tracking_id, account_id,'paper','cycle',instrument_symbol,side,
+                quantity,filled_quantity,limit_price,multiplier,status,NULL,
+                json_object('children',json_array(json_object(
+                'sub_account_id',sub_account_id, 'child_tracking_id',tracking_id,
+                'requested_quantity',quantity,'filled_quantity',filled_quantity,
+                'apportioned_fee','0'))), '0','[]',1,1 FROM order_reservations;",
+    )
+    .unwrap();
+    let detail = send(
+        &api,
+        Method::GET,
+        &format!("{base}/alias24"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    let orders = detail["open_orders"].as_array().unwrap();
+    let reservations = detail["active_reservations"].as_array().unwrap();
+    assert_eq!((orders.len(), reservations.len()), (101, 101));
+    let legs: BTreeSet<_> = orders
+        .iter()
+        .map(|v| v["children"][0]["child_tracking_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(legs.len(), 101);
+    assert_eq!(
+        legs,
+        reservations
+            .iter()
+            .map(|v| v["tracking_id"].as_str().unwrap())
+            .collect()
     );
 }

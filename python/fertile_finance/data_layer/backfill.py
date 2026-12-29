@@ -8,7 +8,6 @@ import stat
 import time
 
 from .watermark_io import atomic_json
-from .history_partitions import document
 from .history_storage import directory, file_version, private
 
 GIB = 1 << 30
@@ -64,6 +63,9 @@ def signal_path() -> Path | None:
 def reason(
     path: Path | None, source: str, now: int, *, require_source=True, registration=False
 ) -> str | None:
+    # Importing Deferred for offline macro audits must not load Arrow or calendars.
+    from .history_partitions import document
+
     if path is None or source not in HISTORY:
         return "missing"
     try:
@@ -130,6 +132,8 @@ def healthy(path: Path, source: str, now: int, *, require_source: bool = True) -
 
 
 def _state(path):
+    from .history_partitions import document
+
     try:
         state = document(private(path))
     except FileNotFoundError:

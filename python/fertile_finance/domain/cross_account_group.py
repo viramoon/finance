@@ -1,6 +1,8 @@
 """Linear spot and perpetual accounting over segregated collateral ledgers."""
 
 from collections.abc import Iterable, Mapping
+from contextlib import contextmanager
+from copy import copy
 from dataclasses import asdict, dataclass
 from decimal import Decimal, localcontext, ROUND_CEILING
 from hashlib import sha256
@@ -167,6 +169,45 @@ class AccountSlotLedger:
                 * BPS_DIVISOR
                 / self.notional
             )
+
+    @contextmanager
+    def posting_checkpoint(self, *, include_fills: bool = False):
+        """Restore this ledger in place if a wider serialized transaction fails.
+
+        Funding entries are immutable and append-only. Only fills mutate the FIFO
+        queue, so clock and mark updates need not copy a long position history.
+        """
+        book = copy(self._book)
+        if include_fills:
+            book = _FifoPositionBook(self._book.instrument)
+            book.mark_price = self._book.mark_price
+            book.mark_ts_ns = self._book.mark_ts_ns
+            for lot in self._book.lots:
+                book.restore_lot(lot)
+        count = len(self.funding_settlements)
+        before = (
+            self._marked,
+            self._fill_sequence,
+            self.realized_pnl,
+            self.trading_fees_paid,
+            self.maker_rebates_earned,
+            self.funding_pnl,
+        )
+        try:
+            yield
+        except BaseException:
+            self._book = book
+            (
+                self._marked,
+                self._fill_sequence,
+                self.realized_pnl,
+                self.trading_fees_paid,
+                self.maker_rebates_earned,
+                self.funding_pnl,
+            ) = before
+            while len(self.funding_settlements) > count:
+                self.funding_settlements.popitem()
+            raise
 
     def record_fill(
         self,

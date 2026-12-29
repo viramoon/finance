@@ -2,7 +2,7 @@
 
 import json
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from fertile_finance.core.macro_event import check_event, instant
 from fertile_finance.data_layer.official_sources import (
@@ -54,10 +54,15 @@ class Official(unittest.TestCase):
             )
 
     def test_calendar_receipts_keep_changes_and_withdrawals(self):
+        for source in ("bea-calendar", "bls-calendar"):
+            with self.subTest(source=source):
+                self._calendar_receipts(source)
+
+    def _calendar_receipts(self, source):
         fixture = test_macro_archive.MacroHistory()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
-        fixture.grant["source"] = "bea-calendar"
+        fixture.grant["source"] = source
         fixture.reset_config()
         config = fixture.root / "feed.json"
         config.write_text(
@@ -65,7 +70,7 @@ class Official(unittest.TestCase):
                 {
                     "enabled": True,
                     "license": fixture.grant["license"],
-                    "source": "bea-calendar",
+                    "source": source,
                 }
             )
         )
@@ -76,14 +81,44 @@ class Official(unittest.TestCase):
             ("133000", "CONFIRMED"),
             ("143000", "CONFIRMED"),
             ("143000", "CANCELLED"),
+            ("143000", "CONFIRMED"),
         ):
             get.return_value = (
                 f"BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:one\nSUMMARY:Release\nDTSTART:20250404T{hour}Z\nSTATUS:{status}\nEND:VEVENT\nEND:VCALENDAR"
             ).encode()
-            self.assertEqual(
-                collect(fixture.archive, "demo", config, fetch=get)["status"],
-                "published",
-            )
+            from fertile_finance.data_layer import macro_partitions
+
+            original = macro_partitions.lane
+
+            # Seed one source with a historical split-lane index and read it
+            # through the current reader. Never rewrite the signed database.
+            def stored_lane(event):
+                if source == "bea-calendar":
+                    return (
+                        "forecast"
+                        if event["kind"] == "schedule_moved"
+                        else "observation"
+                    )
+                return original(event)
+
+            with patch.object(macro_partitions, "lane", stored_lane):
+                self.assertEqual(
+                    collect(fixture.archive, "demo", config, fetch=get)["status"],
+                    "published",
+                )
+            for visibility in ("public", "recorded"):
+                rows = list(
+                    fixture.archive.read(
+                        "demo",
+                        cutoff_ns=str(2**63 - 1),
+                        visibility=visibility,
+                        series="one",
+                        measure="schedule",
+                        period="one",
+                        latest=True,
+                    )
+                )
+                self.assertEqual([row["details"]["status"] for row in rows], [status])
             self.assertEqual(
                 collect(fixture.archive, "demo", config, fetch=get)["status"],
                 "unchanged",
@@ -95,8 +130,21 @@ class Official(unittest.TestCase):
         )
         self.assertEqual(
             [r["kind"] for r in history],
-            ["capture", "capture", "schedule_moved", "withdrawn"],
+            ["capture", "capture", "schedule_moved", "withdrawn", "capture"],
         )
+        checkpoint = fixture.archive.verify("demo")["checkpoint"]
+        fixture.settings["cache"] = str(fixture.root / "restored-cache")
+        fixture.reset_config()
+        fixture.archive.restore("demo", checkpoint=checkpoint)
+        for visibility in ("public", "recorded"):
+            latest = list(
+                fixture.archive.read(
+                    "demo", cutoff_ns=str(2**63 - 1), visibility=visibility, latest=True
+                )
+            )
+            self.assertEqual(
+                [row["details"]["status"] for row in latest], ["CONFIRMED"]
+            )
         self.assertNotIn("previous_scheduled_ns", history[1]["details"])
         self.assertEqual(
             history[2]["details"]["previous_scheduled_ns"],

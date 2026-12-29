@@ -90,6 +90,9 @@ struct Evidence {
 pub(super) struct Record {
     config: [u8; 32],
     changed: bool,
+    // The runtime mode is deliberately absent from the private profile fingerprint.
+    #[serde(default)]
+    references_only: Option<bool>,
     data: Evidence,
     #[serde(skip)]
     pub(super) dirty: bool,
@@ -107,10 +110,18 @@ impl Record {
             .unwrap_or(Self {
                 config,
                 changed: false,
+                references_only: Some(cfg.references_only),
                 data: Evidence::default(),
                 dirty: false,
             });
-        saved.changed |= saved.config != config;
+        // Do not combine an old denominator with a new one on a same-day restart.
+        saved.changed |= saved.config != config
+            || saved
+                .references_only
+                .is_some_and(|mode| mode != cfg.references_only)
+            || (saved.references_only.is_none()
+                && cfg.references_only
+                && saved.data.minutes.observed != 0);
         saved.dirty = saved.changed;
         Ok(saved)
     }
@@ -198,12 +209,13 @@ impl State {
         let mut ready = 0usize;
         let mut live_core = 0usize;
         let mut motion = RadarMotion::default();
+        let eligible = |s: &str| !self.cfg.references_only || self.cfg.live_reference(s, self.day);
         for s in self.pool.slots.keys() {
             if self.ib != FeedState::Connected || self.status(now, s) != LineState::Live {
                 continue;
             }
             live += 1;
-            live_core += usize::from(self.cfg.core.contains(s));
+            live_core += usize::from(self.cfg.core.contains(s) && eligible(s));
             ready += usize::from(
                 self.scanned
                     .get(s)
@@ -228,7 +240,7 @@ impl State {
         sample.selected_slots += self.pool.slots.len();
         sample.live_slots += live;
         sample.ready_slots += ready;
-        sample.core_slots += self.cfg.core.len();
+        sample.core_slots += self.cfg.core.iter().filter(|s| eligible(s)).count();
         sample.live_core_slots += live_core;
         sample.blocked += u16::from(!self.pool.blocked_until.is_empty());
         sample.overflow += u16::from(self.overflow > 0);
@@ -338,6 +350,7 @@ pub fn evidence(cfg: &Config, root: &Path, from: NaiveDate, through: NaiveDate) 
     let config = fingerprint(cfg)?;
     let tx = journal.0.unchecked_transaction()?;
     let mut sessions = Vec::new();
+    let mut modes = std::collections::BTreeSet::new();
     for i in 0..=(through - from).num_days() {
         let day = from + Days::new(i as u64);
         let close = session::close(day, cfg);
@@ -348,16 +361,29 @@ pub fn evidence(cfg: &Config, root: &Path, from: NaiveDate, through: NaiveDate) 
         let matched = saved
             .as_ref()
             .is_some_and(|s| s.config == config && !s.changed);
+        let references_only = saved.as_ref().and_then(|s| s.references_only);
+        if matched {
+            modes.insert(references_only);
+        }
         let prints: BTreeMap<PrintKind, u64> = journal.recent(day, "trial_prints")?;
         sessions.push(
             json!({"day": day, "close_minute": close, "same_config": matched,
+            "references_only":references_only,
             "evidence": saved.map(|s| s.data), "prints": prints}),
         );
     }
     tx.commit()?;
+    // An archived legacy report keeps its original profile and counters.
+    // A missing day has no evidence from which to infer a historical mode.
+    let mut effective = cfg.clone().for_owner();
+    if let Some(mode) = modes.first().filter(|_| modes.len() == 1) {
+        effective.references_only = mode.unwrap_or(false);
+    }
+    let cfg = &effective;
     Ok(json!({
+        "references_only":cfg.references_only, "mixed_modes":modes.len()>1,
         "version": 1, "from": from, "through": through, "ib": cfg.ib.is_some(),
-        "history":cfg.local.is_some(), "positions":cfg.ib.as_ref().is_some_and(|b| b.protect_positions),
+        "history":cfg.local_history_enabled(), "positions":cfg.positions_enabled(),
         "theta": cfg.theta_stream().is_some(), "boards": cfg.scanner().map(|s| &s.codes).cloned().unwrap_or_default(),
         "sessions": sessions,
     }))

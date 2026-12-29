@@ -194,6 +194,17 @@ class History:
                 day TEXT NOT NULL, receipt BLOB NOT NULL, size INTEGER NOT NULL,
                 touched INTEGER NOT NULL, hold_until INTEGER NOT NULL)""")
             db.execute("CREATE INDEX IF NOT EXISTS lru ON cache(touched,key)")
+            # Series identities are opaque. Persist only the public channel binding,
+            # including approved series already cached before this migration.
+            db.execute("""CREATE TABLE IF NOT EXISTS history_series(
+                identity TEXT PRIMARY KEY, source TEXT, product TEXT, channel TEXT)""")
+            db.executemany(
+                "INSERT OR REPLACE INTO history_series VALUES(?,?,?,?)",
+                [
+                    (identity, s.source, s.product, s.channel)
+                    for identity, s in self.by_id.items()
+                ],
+            )
             db.execute("CREATE TABLE IF NOT EXISTS prefetching(key TEXT PRIMARY KEY)")
             # Keep a single aggregate instead of scanning all cached sessions
             # on every admission (a multi-year universe has millions of rows).

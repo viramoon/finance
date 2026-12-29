@@ -335,6 +335,31 @@ class JournalTest(unittest.TestCase):
         self.assertFalse(closed["differences"])
         self.assertEqual(closed["realized"], "10")
 
+    def test_spot_cost_preserves_reported_unrealized_without_value(self):
+        asset = Instrument("TOKEN/USD", "spot", "USD")
+        holding = Position(asset, D(2), None, D(11), None, D(2))
+        result = self.commit(
+            checkpoint(2, fills=[trade(1, 2, 10, item=asset)], positions=[holding])
+        )
+        self.assertEqual(result["positions"][0]["cost"], "10")
+        self.assertEqual(result["positions"][0]["unrealized"], "2")
+        self.assertEqual(result["unrealized"], "2")
+        self.assertEqual(
+            self.db.execute("SELECT DISTINCT unrealized FROM valuations").fetchone()[0],
+            "2",
+        )
+
+    def test_multiplied_spot_basis_matches_realization_on_close(self):
+        asset = Instrument("TOKEN/USD", "spot", "USD", multiplier=D(10))
+        holding = Position(asset, D(2), None, D(11), D(220), None)
+        result = self.commit(
+            checkpoint(2, fills=[trade(1, 2, 10, item=asset)], positions=[holding])
+        )
+        self.assertEqual(result["positions"][0]["cost"], "10")
+        self.assertEqual(result["unrealized"], "20")
+        closed = self.commit(checkpoint(3, fills=[trade(3, -2, 11, item=asset)]))
+        self.assertEqual(closed["realized"], result["unrealized"])
+
     def test_non_terminating_spot_cost_uses_whole_basis_and_foreign_totals_unknown(
         self,
     ):

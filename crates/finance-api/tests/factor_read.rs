@@ -225,6 +225,22 @@ async fn factor_read_requires_permission_for_each_redundancy_key_in_its_evaluati
     assert_eq!(report["windows"][1]["redundancy"], redundancy);
     assert_eq!(report["peer_factors"][0], peer);
 
+    let mut registered = valid.clone();
+    let mut entry = factor("1.0.0");
+    entry["factor_id"] = peer["factor_id"].clone();
+    registered["factors"].as_array_mut().unwrap().push(entry);
+    write_snapshot(dir.path(), &registered);
+    let (status, body) = get(&app, evaluations).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(body["error"]["code"], "factor_snapshot_invalid");
+    registered["factors"]
+        .as_array_mut()
+        .unwrap()
+        .last_mut()
+        .unwrap()["details"]["data_version"] = peer["data_version"].clone();
+    write_snapshot(dir.path(), &registered);
+    assert_eq!(get(&app, evaluations).await.0, StatusCode::OK);
+
     let mut wrong_version = peer.clone();
     wrong_version["version"] = json!("2.0.0");
     let mut denied = peer.clone();
@@ -235,6 +251,7 @@ async fn factor_read_requires_permission_for_each_redundancy_key_in_its_evaluati
         ("missing from this evaluation", json!([])),
         ("wrong version", json!([wrong_version])),
         ("denied permission", json!([denied])),
+        ("conflict across reports", json!([conflicting])),
         ("duplicate identity", json!([peer, conflicting])),
     ] {
         let mut invalid = valid.clone();

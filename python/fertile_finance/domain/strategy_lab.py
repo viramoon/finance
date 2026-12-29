@@ -10,6 +10,9 @@ from statistics import mean, stdev
 
 from ..core.research_decimal import RESEARCH_CONTEXT
 
+# 32 factors × 64 hidden nodes, each term a product of up to three
+# 18.16 inputs. Include the two bias sums and carry digits.
+_SCORE_PRECISION = 112
 _ZERO = Decimal(0)
 _ONE = Decimal(1)
 _NUMBER = re.compile(r"-?(?:0|[1-9][0-9]{0,17})(?:\.[0-9]{1,16})?")
@@ -113,17 +116,15 @@ class _Rules:
             for value, minimum in zip(x, self.gates, strict=True):
                 if value < minimum:
                     return None
-        if self.mode != "neural":
-            # Each input has at most 34 digits. Preserve a small residual
-            # between opposite large weights when comparing to the threshold.
-            with localcontext(RESEARCH_CONTEXT) as ctx:
-                ctx.prec = 72
+        with localcontext(RESEARCH_CONTEXT) as ctx:
+            ctx.prec = _SCORE_PRECISION
+            if self.mode != "neural":
                 return _dot(x, self.weights)
-        hidden = tuple(
-            _activation(self.activation, _dot(x, row) + bias)
-            for row, bias in zip(self.hidden_weights, self.bias, strict=True)
-        )
-        return _dot(hidden, self.output) + self.output_bias
+            hidden = tuple(
+                _activation(self.activation, _dot(x, row) + bias)
+                for row, bias in zip(self.hidden_weights, self.bias, strict=True)
+            )
+            return _dot(hidden, self.output) + self.output_bias
 
 
 def _parse(config: dict, n_factors: int) -> _Rules:
@@ -323,7 +324,7 @@ def _score(rules, bar, adjustment):
     score = rules.score(bar.factors)
     if score is not None and adjustment.score_delta:
         with localcontext(RESEARCH_CONTEXT) as ctx:
-            ctx.prec = 72
+            ctx.prec = _SCORE_PRECISION
             return score + adjustment.score_delta
     return score
 

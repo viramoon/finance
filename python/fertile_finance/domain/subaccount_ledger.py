@@ -167,6 +167,19 @@ def validate_ref(value: object, *, field: str = "ref") -> str:
     return value
 
 
+def validate_strategy_ref(value: object) -> str:
+    """Composite references can exceed the limit on one opaque token."""
+    if isinstance(value, str) and "@v" in value:
+        ident, version = value.rsplit("@v", 1)
+        if re.fullmatch(r"[a-z][a-z0-9_.-]{0,78}", ident) and re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9_.-]{0,31}", version
+        ):
+            validate_ref(ident, field="strategy_id")
+            validate_ref(version, field="strategy_version")
+            return value
+    return validate_ref(value, field="strategy_version_ref")
+
+
 def validate_symbol(value: object, *, field: str = "symbol") -> str:
     if not isinstance(value, str):
         raise TypeError(f"{field}: expected symbol str")
@@ -614,7 +627,7 @@ class VirtualSubAccount:
         self.strategy_version_ref: str | None = (
             None
             if strategy_version_ref is None
-            else validate_ref(strategy_version_ref, field="strategy_version_ref")
+            else validate_strategy_ref(strategy_version_ref)
         )
         self.risk_profile_ref: str | None = (
             None

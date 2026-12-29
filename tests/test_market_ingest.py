@@ -165,6 +165,18 @@ class MarketIngestTests(unittest.TestCase):
         self.assertEqual(
             publish(self.base, history, "broker", release=True)["rows"], 390
         )
+        from fertile_finance.data_layer.ingest_status import (
+            _read_verified_archive_watermarks,
+        )
+
+        self.assertEqual(
+            set(
+                _read_verified_archive_watermarks(
+                    self.root / "cache", receipts_only=True
+                )
+            ),
+            {"ib", "options", "tape"},
+        )
         folder = self.root / "replacement"
         folder.mkdir()
         new = radar_root(folder, create=True)
@@ -540,6 +552,23 @@ class MarketIngestTests(unittest.TestCase):
         self.assertEqual(
             publish(self.base, self.history, "prints", release=True)["rows"], 3
         )
+        from fertile_finance.data_layer.ingest_status import (
+            _read_verified_archive_watermarks,
+        )
+
+        observed = _read_verified_archive_watermarks(
+            self.root / "cache", receipts_only=True
+        )
+        self.assertEqual(set(observed), {"options", "tape"})
+        with closing(sqlite3.connect(self.history.db)) as db:
+            for product, alias in (("options", "options"), ("tape", "prints")):
+                (raw,) = db.execute(
+                    "SELECT receipt FROM cache WHERE series=?",
+                    (self.history.series[alias].identity,),
+                ).fetchone()
+                self.assertEqual(
+                    observed[product], json.loads(raw.split(b"\n", 1)[1])["available"]
+                )
         self.history.trim(all_cold=True)
         rows = [json.loads(raw) for raw in self.history.read("prints", "SYN", DAY, DAY)]
         self.assertEqual(rows[0]["payload"]["price"], "1.250000001")
@@ -789,6 +818,13 @@ class MarketIngestTests(unittest.TestCase):
                 [("SYN", 3)],
             )
         self.assertEqual(coverage(self.base, DAY, DAY)["options"][0]["conflicts"], 1)
+        from fertile_finance.data_layer.ingest_status import summarize_source_watermarks
+
+        with ledger(self.base, OPTIONS, write=True) as db, db:
+            db.execute("UPDATE tape_days SET interruptions=0")
+        summary = summarize_source_watermarks("tape", self.base)
+        assert summary is not None
+        self.assertEqual(summary["sample_gap_symbols"], ["SYN"])
 
     def test_status_distinguishes_not_yet_closed_from_real_gaps(self):
         self.init(self.private("short.csv", HEADER + self.lines[0]))

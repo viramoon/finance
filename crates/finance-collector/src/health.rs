@@ -13,6 +13,11 @@ use std::{
 /// An API heartbeat is current up to and including ten completed seconds.
 pub const HEARTBEAT_EXPIRY_SECONDS: i64 = 11;
 
+/// Use the whole duration for eligibility. Whole seconds are display-only.
+pub fn is_fresh(stamp: DateTime<Utc>, now: DateTime<Utc>, limit_seconds: i64) -> bool {
+    (TimeDelta::zero()..TimeDelta::seconds(limit_seconds)).contains(&(now - stamp))
+}
+
 #[derive(Clone)]
 pub struct HealthState {
     pub instruments: Arc<[String]>,
@@ -119,7 +124,7 @@ impl HealthState {
                     instrument: instrument.clone(),
                     last_bar_at: last,
                     age_seconds: age,
-                    stale: age.is_none_or(|a| !(0..i64::from(self.max_age_seconds)).contains(&a)),
+                    stale: last.is_none_or(|t| !is_fresh(t, now, i64::from(self.max_age_seconds))),
                 }
             })
             .collect();
@@ -322,6 +327,17 @@ mod tests {
         assert_eq!(health.snapshot(at, true).1.state, "degraded");
         health.acknowledge(session, Some(&health.snapshot(at, false).1));
         assert_eq!(health.snapshot(at, true).1.state, "ready");
+    }
+
+    #[test]
+    fn future_closes_never_count_as_fresh() {
+        let now = DateTime::from_timestamp(1_750_000_000, 0).unwrap();
+        for ns in [1, 1_000_000, 999_000_000, 1_000_000_000] {
+            let health = healthy(now + TimeDelta::nanoseconds(ns), 120);
+            let (_, report) = health.snapshot(now, false);
+            assert_eq!(report.state, "degraded");
+            assert!(report.instruments[0].stale);
+        }
     }
 
     #[test]

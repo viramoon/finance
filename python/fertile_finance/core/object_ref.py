@@ -204,7 +204,16 @@ def require_instance[T](
     return value
 
 
-@dataclass(frozen=True)
+def storage_object_id(value: str) -> str:
+    """Preserve unambiguous v1 paths and reserve uppercase for escaped components."""
+    check_object_id(value)
+    legacy = value.replace("/", "__")
+    if "__" in value or "_/" in value or len(legacy) > 255:
+        return "ID-" + sha256(value.encode("ascii")).hexdigest()
+    return legacy
+
+
+@dataclass(frozen=True, eq=False)
 class ObjectRef:
     """Immutable logical reference to a versioned research object."""
 
@@ -242,6 +251,12 @@ class ObjectRef:
 
     def sort_key(self) -> tuple[str, str, str, str]:
         return (self.kind, self.id, self.version_key, self.digest)
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, ObjectRef) and self.sort_key() == other.sort_key()
+
+    def __hash__(self) -> int:
+        return hash(self.sort_key())
 
     def verify_bytes(self, payload: bytes) -> None:
         actual = format_sha256_digest(payload)
@@ -732,13 +747,13 @@ class CatalogIndex:
         if not transitive:
             return env.dependencies
         ordered: list[ObjectRef] = []
-        visited: set[tuple[str, str, str]] = {ref.identity_slot}
+        visited = {ref.sort_key()}
         queue: list[ObjectRef] = list(env.dependencies)
         while queue:
             current = queue.pop(0)
-            if current.identity_slot in visited:
+            if current.sort_key() in visited:
                 continue
-            visited.add(current.identity_slot)
+            visited.add(current.sort_key())
             ordered.append(current)
             target_env = self._by_slot.get(current.identity_slot)
             if target_env is not None and target_env.ref.digest == current.digest:
@@ -784,14 +799,14 @@ class CatalogIndex:
         if not transitive:
             return tuple(direct_slots(ref.identity_slot, ref.digest))
 
-        visited: set[tuple[str, str, str]] = {ref.identity_slot}
+        visited = {ref.sort_key()}
         collected: list[ObjectRef] = []
         queue = direct_slots(ref.identity_slot, ref.digest)
         while queue:
             current = queue.pop(0)
-            if current.identity_slot in visited:
+            if current.sort_key() in visited:
                 continue
-            visited.add(current.identity_slot)
+            visited.add(current.sort_key())
             collected.append(current)
             queue.extend(direct_slots(current.identity_slot, current.digest))
         collected.sort(key=ObjectRef.sort_key)

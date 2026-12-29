@@ -8,7 +8,8 @@ or ``catalog_key`` secrets, and without the legacy 16 MiB / 60,000-row single-JS
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from configparser import ConfigParser, Error as ConfigError
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import fcntl
 from datetime import UTC, date, datetime, time
 from decimal import Context, Decimal, Inexact, localcontext
 from zoneinfo import ZoneInfo
@@ -29,6 +30,7 @@ import zlib
 from ..core.source_events import observe
 from ..core.epoch import unix_nanos
 from ..core.object_ref import (
+    storage_object_id,
     OBJECT_CATEGORY_BY_KIND,
     VISIBILITY_PARTITIONS,
     Envelope,
@@ -728,8 +730,14 @@ def _normalize_cell_value(value: Any, col: ColumnSpec) -> Any:
             allow_negative=True,
             allow_zero=True,
         )
-        quantum = Decimal(10) ** (-col.scale)
-        quantized = dec.quantize(quantum)
+        try:
+            with localcontext(Context(prec=col.precision)) as ctx:
+                ctx.traps[Inexact] = True
+                quantized = dec.quantize(Decimal(1).scaleb(-col.scale))
+        except ArithmeticError as exc:
+            raise PrecisionViolationError(
+                f"Column {col.name!r} exceeds precision={col.precision} or scale={col.scale}"
+            ) from exc
         if quantized != dec:
             raise PrecisionViolationError(
                 f"Column {col.name!r} value {dec} has fractional precision beyond scale={col.scale}"
@@ -1228,13 +1236,15 @@ def extract_minutes_ledger_bars(
         handoff = db.execute("SELECT imported_ns FROM handoff WHERE id=1").fetchone()
         imported_ns = int(handoff["imported_ns"]) if handoff is not None else 0
 
+        equity_only = "asset" in {r[1] for r in db.execute("PRAGMA table_info(jobs)")}
         cursor = db.execute(
             """SELECT day, symbol, venue, source, state, cause, expected, actual, updated_ns, daily, bars
                FROM jobs
                WHERE (state='complete'
                       OR (source='ibkr' AND state='sparse' AND cause IN ('settled_sparse', 'no_trade_confirmed'))
-                      OR state IN ('closed', 'unlisted'))
-               ORDER BY day, symbol, venue"""
+                      OR state IN ('closed', 'unlisted'))"""
+            + (" AND asset IN ('stock','etf')" if equity_only else "")
+            + " ORDER BY day, symbol, venue"
         )
         for row in cursor:
             source = row["source"]
@@ -1410,13 +1420,20 @@ def extract_options_ledger_rows(
     sqlite_path: Path,
     *,
     multiplier: Decimal = Decimal("100"),
+    multipliers: Mapping[str, int] | None = None,
+    audit: list[dict] | None = None,
 ) -> list[dict[str, Any]]:
     """Bridge sealed option prints & paired quotes from options-v1.sqlite / tape-v1.sqlite."""
     if not sqlite_path.is_file() or sqlite_path.is_symlink():
         raise TransportUnavailableError(f"Invalid options ledger path: {sqlite_path}")
-    mult_dec = parse_exact_decimal(
+    standard = parse_exact_decimal(
         multiplier, field_name="multiplier", allow_zero=False
     )
+    approved = {}
+    for key, value in (multipliers or {}).items():
+        if type(value) is not int or not 1 <= value <= 1_000_000:
+            raise DatasetContractError("invalid contract multiplier")
+        approved[key] = Decimal(value)
     rows: list[dict[str, Any]] = []
 
     with closing(
@@ -1462,7 +1479,18 @@ def extract_options_ledger_rows(
                     contract, symbol, info
                 )
                 if expiry_iso < day_str:
-                    raise DatasetContractError("expired contract")
+                    if audit is None:
+                        raise DatasetContractError("expired contract")
+                    audit.append(
+                        dict(
+                            day=day_str,
+                            contract=contract,
+                            seq=row["seq"],
+                            ms=row["ms"],
+                            reason="expired_contract",
+                        )
+                    )
+                    continue
             except (ValueError, TypeError, DatasetContractError) as exc:
                 raise DatasetContractError(
                     f"invalid tape identity at {day_str} ms={row['ms']} seq={row['seq']}"
@@ -1486,6 +1514,29 @@ def extract_options_ledger_rows(
                         f"tape {payload_key} disagrees with ledger"
                     )
             condition_code = info.get("condition", row["condition"])
+            correction = condition_code in (40, 41, 42, 43, 44, 117)
+            price = parse_exact_decimal(
+                info["price"], field_name="trade_px", allow_zero=True
+            )
+            qty = parse_exact_decimal(
+                str(info["size"]), field_name="trade_qty", allow_zero=True
+            )
+            evidence = dict(
+                day=day_str, contract=contract, seq=row["seq"], ms=row["ms"]
+            )
+            if not correction and (not price or not qty):
+                if audit is None:
+                    raise DatasetContractError("empty ordinary option trade")
+                audit.append(dict(**evidence, reason="empty_trade"))
+                continue
+            mult_dec = approved.get(
+                root, None if any(c.isdigit() for c in root) else standard
+            )
+            if audit is not None:
+                if mult_dec is None:
+                    audit.append(dict(**evidence, reason="unknown_multiplier"))
+                if correction:
+                    audit.append(dict(**evidence, reason="correction"))
             revision = None
             if "tape_minutes" in tables:
                 event = db.execute(
@@ -1548,9 +1599,7 @@ def extract_options_ledger_rows(
                     "trade_exchange": info.get("exchange", row["venue"]),
                     "sealed": None if row["sealed"] is None else row["sealed"] == 1,
                     "conflict": bool(row["conflicted"]),
-                    "correction": None
-                    if condition_code is None
-                    else condition_code in (40, 41, 42, 43, 44, 117),
+                    "correction": None if condition_code is None else correction,
                     "revision": revision,
                     "contract_id": contract,
                     "listing_root": root,
@@ -1565,12 +1614,8 @@ def extract_options_ledger_rows(
                     "recorded_ts_ns": received_ns,
                     "bid_px": bid_px,
                     "ask_px": ask_px,
-                    "trade_px": parse_exact_decimal(
-                        info["price"], field_name="trade_px", allow_zero=False
-                    ),
-                    "trade_qty": parse_exact_decimal(
-                        str(info["size"]), field_name="trade_qty", allow_zero=True
-                    ),
+                    "trade_px": price,
+                    "trade_qty": qty,
                     "open_interest": (
                         None
                         if info.get("open_interest") is None
@@ -2017,7 +2062,7 @@ def _enforce_license_gate(
 
 
 def _manifest_relpath_for_ref(kind: str, object_id: str, version: int | str) -> str:
-    safe_id = object_id.replace("/", "__")
+    safe_id = storage_object_id(object_id)
     return f"datasets/{kind}/{safe_id}/{version}/research-dataset-manifest.v1.json"
 
 
@@ -2100,6 +2145,11 @@ class DriveResearchSnapshotPublisher:
                 )"""
             )
 
+            db.execute("""CREATE TABLE IF NOT EXISTS published_sessions (
+                kind TEXT NOT NULL, object_id TEXT NOT NULL, manifest_digest TEXT NOT NULL,
+                symbol TEXT NOT NULL, day TEXT NOT NULL,
+                PRIMARY KEY(kind, object_id, symbol, day)) WITHOUT ROWID""")
+
     def get_watermark(
         self, kind: str, object_id: str, visibility_partition: str = "dev"
     ) -> PublishWatermark | None:
@@ -2127,7 +2177,7 @@ class DriveResearchSnapshotPublisher:
             updated_at_ns=int(row["updated_at_ns"]),
         )
 
-    def _record_watermark(self, wm: PublishWatermark) -> None:
+    def _record_watermark(self, wm: PublishWatermark, sessions=()) -> None:
         with closing(sqlite3.connect(self._db_path, timeout=10)) as db, db:
             db.execute(
                 """INSERT INTO publish_watermarks (
@@ -2161,6 +2211,19 @@ class DriveResearchSnapshotPublisher:
                     wm.updated_at_ns,
                 ),
             )
+
+            if wm.visibility_partition == "dev":
+                db.execute(
+                    "DELETE FROM published_sessions WHERE kind=? AND object_id=?",
+                    (wm.kind, wm.object_id),
+                )
+                db.executemany(
+                    "INSERT INTO published_sessions VALUES(?,?,?,?,?)",
+                    (
+                        (wm.kind, wm.object_id, wm.manifest_digest, sym, day)
+                        for sym, day in sorted(sessions)
+                    ),
+                )
 
     def dev_bar_manifests(self):
         """Discover by authenticated lineage, independently of object-ID layout."""
@@ -2545,9 +2608,10 @@ class DriveResearchSnapshotPublisher:
             )
 
         holdout_boundary_ns = dev_cutoff_ns + 1
-        safe_id = object_id.replace("/", "__")
+        safe_id = storage_object_id(object_id)
         chunks = self._chunk_rows_deterministically(rows, primary_key)
 
+        published_sessions: set[tuple[str, str]] = set()
         staged_blobs: list[tuple[PartitionDescriptor, PartitionIndexDetail, bytes]] = []
         aggregate_gaps: dict[str, int] = {}
         all_instruments: set[str] = set()
@@ -2596,6 +2660,14 @@ class DriveResearchSnapshotPublisher:
                     symbols_set.add(sym)
                 if root is not None:
                     roots_set.add(root)
+                    if visibility_partition == "dev" and not object_id.startswith(
+                        "feeds/"
+                    ):
+                        stamp = _extract_event_ts_ns(r)
+                        day = datetime.fromtimestamp(
+                            stamp // 10**9, tz=ZoneInfo("America/New_York")
+                        ).date()
+                        published_sessions.add((root, day.isoformat()))
                     if re.fullmatch(r"[A-Z0-9][A-Z0-9._-]{0,31}", root):
                         all_instruments.add(root)
                 gap_val = r.get("gap_status")
@@ -2676,160 +2748,205 @@ class DriveResearchSnapshotPublisher:
             storage_relpath=manifest_relpath,
         )
 
-        prior_wm = self.get_watermark(kind, object_id, visibility_partition)
-        if (
-            prior_wm is not None
-            and prior_wm.version == str(version)
-            and prior_wm.object_digest != object_digest
-        ):
-            raise VersionConflictError(
-                f"Cannot republish {kind}/{object_id}@{version} with differing digest"
-            )
-        prev_manifest_digest = (
-            None
-            if prior_wm is None
-            or (
-                prior_wm.version == str(version)
-                and prior_wm.object_digest == object_digest
-            )
-            else prior_wm.manifest_digest
-        )
-        revision_seq = (
-            1
-            if prior_wm is None
-            else (
-                prior_wm.revision_seq
-                if prior_wm.version == str(version)
-                else prior_wm.revision_seq + 1
-            )
-        )
-
-        manifest = PublishedSnapshotManifest.build(
-            envelope=envelope,
-            columns=columns,
-            primary_key=primary_key,
-            frequency=frequency,
-            dev_cutoff_ns=dev_cutoff_ns,
-            holdout_boundary_ns=holdout_boundary_ns,
-            encoding_backend=encoding_backend,
-            partitions=[d for d, _, _ in staged_blobs],
-            partition_details={det.partition_id: det for _, det, _ in staged_blobs},
-            gap_summary=aggregate_gaps,
-            revision_seq=revision_seq,
-            previous_manifest_digest=prev_manifest_digest,
-        )
-
-        if kind in DATASET_KINDS:
-            ds_manifest = DatasetPartitionManifest.from_dict(
-                manifest.to_dict()["dataset_manifest"]
-            )
-            validate_dataset_export(
-                ds_manifest, target=export_target, at_ns=created_at_ns
-            )
-
-        # Phase 1: Write partition blobs first (idempotent across interrupted uploads!).
-        reused_count = 0
-        for write_idx, (descriptor, _detail, payload) in enumerate(staged_blobs):
-            if fault_hook is not None:
-                fault_hook("before_partition_write", write_idx)
-            if transport.exists(descriptor.relpath):
-                remote_sha, remote_size = transport.stat_sha256_and_size(
-                    descriptor.relpath
+        # Coordinate processes and threads sharing the publisher on this host.
+        # Keep the immutable manifest, target index and journal in one critical section.
+        with (self._state_dir / "snapshot.commit.lock").open("ab") as commit_lock:
+            fcntl.flock(commit_lock, fcntl.LOCK_EX)
+            prior_wm = self.get_watermark(kind, object_id, visibility_partition)
+            if (
+                prior_wm is not None
+                and prior_wm.version == str(version)
+                and prior_wm.object_digest != object_digest
+            ):
+                raise VersionConflictError(
+                    f"Cannot republish {kind}/{object_id}@{version} with differing digest"
                 )
+            prev_manifest_digest = (
+                None
+                if prior_wm is None
+                or (
+                    prior_wm.version == str(version)
+                    and prior_wm.object_digest == object_digest
+                )
+                else prior_wm.manifest_digest
+            )
+            revision_seq = (
+                1
+                if prior_wm is None
+                else (
+                    prior_wm.revision_seq
+                    if prior_wm.version == str(version)
+                    else prior_wm.revision_seq + 1
+                )
+            )
+
+            existing = None
+            if transport.exists(manifest_relpath):
+                existing = PublishedSnapshotManifest.decode_and_verify(
+                    transport.get_bytes(manifest_relpath, max_bytes=32 * 1024 * 1024)
+                )
+                # A retry can have a new wall clock, never a new owner, payload, policy or lineage.
+                envelope = replace(
+                    envelope, created_at_ns=existing.envelope.created_at_ns
+                )
+                if existing.envelope != envelope:
+                    raise VersionConflictError(
+                        "Existing snapshot envelope differs from retry"
+                    )
+                revision_seq = existing.revision_seq
+                prev_manifest_digest = existing.previous_manifest_digest
+                if prior_wm is not None and (
+                    revision_seq < prior_wm.revision_seq
+                    or (
+                        revision_seq == prior_wm.revision_seq
+                        and existing.manifest_digest != prior_wm.manifest_digest
+                    )
+                    or (
+                        revision_seq > prior_wm.revision_seq
+                        and (
+                            revision_seq != prior_wm.revision_seq + 1
+                            or prev_manifest_digest != prior_wm.manifest_digest
+                        )
+                    )
+                ):
+                    raise VersionConflictError(
+                        "Snapshot would rewind or fork the committed lineage"
+                    )
+
+            manifest = PublishedSnapshotManifest.build(
+                envelope=envelope,
+                columns=columns,
+                primary_key=primary_key,
+                frequency=frequency,
+                dev_cutoff_ns=dev_cutoff_ns,
+                holdout_boundary_ns=holdout_boundary_ns,
+                encoding_backend=encoding_backend,
+                partitions=[d for d, _, _ in staged_blobs],
+                partition_details={det.partition_id: det for _, det, _ in staged_blobs},
+                gap_summary=aggregate_gaps,
+                revision_seq=revision_seq,
+                previous_manifest_digest=prev_manifest_digest,
+            )
+
+            if (
+                existing is not None
+                and existing.manifest_digest != manifest.manifest_digest
+            ):
+                raise VersionConflictError("Snapshot layout or revision conflict")
+
+            if kind in DATASET_KINDS:
+                ds_manifest = DatasetPartitionManifest.from_dict(
+                    manifest.to_dict()["dataset_manifest"]
+                )
+                validate_dataset_export(
+                    ds_manifest, target=export_target, at_ns=created_at_ns
+                )
+
+            # Phase 1: Write partition blobs first (idempotent across interrupted uploads!).
+            reused_count = 0
+            for write_idx, (descriptor, _detail, payload) in enumerate(staged_blobs):
+                if fault_hook is not None:
+                    fault_hook("before_partition_write", write_idx)
+                if transport.exists(descriptor.relpath):
+                    remote_sha, remote_size = transport.stat_sha256_and_size(
+                        descriptor.relpath
+                    )
+                    if (
+                        remote_sha != descriptor.sha256
+                        or remote_size != descriptor.size_bytes
+                    ):
+                        raise RemoteSnapshotIntegrityError(
+                            f"Existing remote partition {descriptor.relpath} failed SHA-256 or size match"
+                        )
+                    reused_count += 1
+                else:
+                    transport.put_bytes(descriptor.relpath, payload, immutable=True)
+                if fault_hook is not None:
+                    fault_hook("after_partition_write", write_idx)
+
+            # Phase 2: Independent Read-Back Verification (SHA-256 + row count + time bounds!).
+            for verify_idx, (descriptor, _detail, _payload) in enumerate(staged_blobs):
+                if fault_hook is not None:
+                    fault_hook("before_partition_verify", verify_idx)
+                readback_bytes = transport.get_bytes(
+                    descriptor.relpath, max_bytes=descriptor.size_bytes
+                )
+                actual_sha = format_sha256_digest(readback_bytes)
                 if (
-                    remote_sha != descriptor.sha256
-                    or remote_size != descriptor.size_bytes
+                    actual_sha != descriptor.sha256
+                    or len(readback_bytes) != descriptor.size_bytes
                 ):
                     raise RemoteSnapshotIntegrityError(
-                        f"Existing remote partition {descriptor.relpath} failed SHA-256 or size match"
+                        f"Read-back SHA-256 mismatch on {descriptor.relpath}: expected {descriptor.sha256}, got {actual_sha}"
                     )
-                reused_count += 1
-            else:
-                transport.put_bytes(descriptor.relpath, payload, immutable=True)
+                decoded_rows = decode_columnar_partition(
+                    readback_bytes,
+                    columns,
+                    partition_format=descriptor.format,
+                )
+                if len(decoded_rows) != descriptor.row_count:
+                    raise RemoteSnapshotIntegrityError(
+                        f"Read-back row count mismatch on {descriptor.relpath}"
+                    )
+                rb_events = [_extract_event_ts_ns(r) for r in decoded_rows]
+                rb_avails = [int(r["first_available_ts_ns"]) for r in decoded_rows]
+                if (
+                    min(rb_events) != descriptor.start_ts_ns
+                    or max(rb_events) != descriptor.end_ts_ns
+                    or max(rb_avails) != descriptor.max_first_available_ts_ns
+                ):
+                    raise RemoteSnapshotIntegrityError(
+                        f"Read-back time coverage mismatch on {descriptor.relpath}"
+                    )
+                if visibility_partition == "dev" and max(rb_avails) > dev_cutoff_ns:
+                    raise HoldoutContaminationError(
+                        f"Read-back detected Holdout timestamp in dev partition {descriptor.relpath}"
+                    )
+
             if fault_hook is not None:
-                fault_hook("after_partition_write", write_idx)
+                fault_hook("before_manifest_commit", len(staged_blobs))
 
-        # Phase 2: Independent Read-Back Verification (SHA-256 + row count + time bounds!).
-        for verify_idx, (descriptor, _detail, _payload) in enumerate(staged_blobs):
-            if fault_hook is not None:
-                fault_hook("before_partition_verify", verify_idx)
-            readback_bytes = transport.get_bytes(
-                descriptor.relpath, max_bytes=descriptor.size_bytes
+            # Phase 3: Atomically publish immutable versioned manifest + root index & advance watermark!
+            manifest_bytes = manifest.encode_canonical()
+            expected_manifest_file_sha = format_sha256_digest(manifest_bytes)
+            transport.put_bytes(manifest_relpath, manifest_bytes, immutable=True)
+            rb_manifest_bytes = transport.get_bytes(
+                manifest_relpath, max_bytes=len(manifest_bytes)
             )
-            actual_sha = format_sha256_digest(readback_bytes)
-            if (
-                actual_sha != descriptor.sha256
-                or len(readback_bytes) != descriptor.size_bytes
-            ):
+            if format_sha256_digest(rb_manifest_bytes) != expected_manifest_file_sha:
                 raise RemoteSnapshotIntegrityError(
-                    f"Read-back SHA-256 mismatch on {descriptor.relpath}: expected {descriptor.sha256}, got {actual_sha}"
+                    "Manifest read-back SHA-256 verification failed"
                 )
-            decoded_rows = decode_columnar_partition(
-                readback_bytes,
-                columns,
-                partition_format=descriptor.format,
-            )
-            if len(decoded_rows) != descriptor.row_count:
+            rb_decoded = PublishedSnapshotManifest.decode_and_verify(rb_manifest_bytes)
+            if rb_decoded.manifest_digest != manifest.manifest_digest:
                 raise RemoteSnapshotIntegrityError(
-                    f"Read-back row count mismatch on {descriptor.relpath}"
-                )
-            rb_events = [_extract_event_ts_ns(r) for r in decoded_rows]
-            rb_avails = [int(r["first_available_ts_ns"]) for r in decoded_rows]
-            if (
-                min(rb_events) != descriptor.start_ts_ns
-                or max(rb_events) != descriptor.end_ts_ns
-                or max(rb_avails) != descriptor.max_first_available_ts_ns
-            ):
-                raise RemoteSnapshotIntegrityError(
-                    f"Read-back time coverage mismatch on {descriptor.relpath}"
-                )
-            if visibility_partition == "dev" and max(rb_avails) > dev_cutoff_ns:
-                raise HoldoutContaminationError(
-                    f"Read-back detected Holdout timestamp in dev partition {descriptor.relpath}"
+                    "Decoded manifest_digest mismatch on read-back"
                 )
 
-        if fault_hook is not None:
-            fault_hook("before_manifest_commit", len(staged_blobs))
-
-        # Phase 3: Atomically publish immutable versioned manifest + root index & advance watermark!
-        manifest_bytes = manifest.encode_canonical()
-        expected_manifest_file_sha = format_sha256_digest(manifest_bytes)
-        transport.put_bytes(manifest_relpath, manifest_bytes, immutable=True)
-        rb_manifest_bytes = transport.get_bytes(
-            manifest_relpath, max_bytes=len(manifest_bytes)
-        )
-        if format_sha256_digest(rb_manifest_bytes) != expected_manifest_file_sha:
-            raise RemoteSnapshotIntegrityError(
-                "Manifest read-back SHA-256 verification failed"
+            # Update root research-dataset-manifest.v1.json and multi-object index on this isolated target.
+            transport.put_bytes(
+                _root_manifest_relpath(), manifest_bytes, immutable=False
             )
-        rb_decoded = PublishedSnapshotManifest.decode_and_verify(rb_manifest_bytes)
-        if rb_decoded.manifest_digest != manifest.manifest_digest:
-            raise RemoteSnapshotIntegrityError(
-                "Decoded manifest_digest mismatch on read-back"
+            self._update_target_index(transport, manifest, manifest_relpath)
+
+            max_avail_all = max(d.max_first_available_ts_ns for d, _, _ in staged_blobs)
+            total_rows = sum(d.row_count for d, _, _ in staged_blobs)
+            watermark = PublishWatermark(
+                kind=kind,
+                object_id=object_id,
+                visibility_partition=visibility_partition,
+                version=str(version),
+                object_digest=obj_ref.digest,
+                manifest_digest=manifest.manifest_digest,
+                dev_cutoff_ns=dev_cutoff_ns,
+                max_first_available_ts_ns=max_avail_all,
+                revision_seq=revision_seq,
+                partition_count=len(staged_blobs),
+                row_count=total_rows,
+                updated_at_ns=time_ns(),
             )
-
-        # Update root research-dataset-manifest.v1.json and multi-object index on this isolated target.
-        transport.put_bytes(_root_manifest_relpath(), manifest_bytes, immutable=False)
-        self._update_target_index(transport, manifest, manifest_relpath)
-
-        max_avail_all = max(d.max_first_available_ts_ns for d, _, _ in staged_blobs)
-        total_rows = sum(d.row_count for d, _, _ in staged_blobs)
-        watermark = PublishWatermark(
-            kind=kind,
-            object_id=object_id,
-            visibility_partition=visibility_partition,
-            version=str(version),
-            object_digest=obj_ref.digest,
-            manifest_digest=manifest.manifest_digest,
-            dev_cutoff_ns=dev_cutoff_ns,
-            max_first_available_ts_ns=max_avail_all,
-            revision_seq=revision_seq,
-            partition_count=len(staged_blobs),
-            row_count=total_rows,
-            updated_at_ns=time_ns(),
-        )
-        self._record_watermark(watermark)
-        return manifest, watermark, reused_count
+            self._record_watermark(watermark, published_sessions)
+            return manifest, watermark, reused_count
 
     @staticmethod
     def _update_target_index(

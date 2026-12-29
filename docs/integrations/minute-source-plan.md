@@ -99,3 +99,5 @@ assert coverage(plan)[0].gap == "coverage_mismatch"
 - 当前 HTTP 接口不变。后续对外发布需版本化来源、产品、流、模式、成交量与价格口径、交易日历、采集键、可见性、分区引用、分层水位、缺口与动作，按 Finance 导出、Web 同步、Frontend 生成、Fertile 集成的顺序推进。
 
 合成回归位于 [test_ingest_source_plan.py](../../tests/test_ingest_source_plan.py)。运行 `PYTHONPATH=python python -B -m unittest discover -s tests -p "test_*ingest*.py"` 时使用源码树外的隔离数据目录。
+
+股票出口在提供资产类型的账本上只读取股票和 ETF。开发投影复用须与接收账本中的场所、资产、定义版本和归档回执一致。未获当前用途授权的原生日线配置不阻止已授权且允许聚合的同口径分钟路径。

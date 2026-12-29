@@ -356,7 +356,7 @@ class Controller:
             "SELECT manifest FROM tasks WHERE manifest_sha256=?", (key,)
         ).fetchone()[0]
         task = parse(raw, key)
-        reason = self.ledger.status(key)["reason"]
+        reason = self.ledger.outcome(key)
         if self.future is not None:
             if closing or self.stop.is_set():
                 self.cancel.set()
@@ -375,6 +375,8 @@ class Controller:
                 reason = "cancelled"
             except Exception:
                 reason = "failed"
+            if reason in ("timeout", "cancelled", "failed"):
+                self.ledger.remember_outcome(task, reason)
             self.future = None
         # Release before a potentially offline Drive read. Never clear the
         # journal lock if even one server assignment remains unexplained.
