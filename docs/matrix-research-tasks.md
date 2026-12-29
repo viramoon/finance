@@ -164,3 +164,11 @@ PYTHONPATH=python python3 -B -S -m unittest discover -s tests -p "test_matrix_fa
 python3 -B scripts/check_python_layers.py
 python3 -B scripts/data_guard.py --show-paths staged
 ```
+
+组合净值触及或跌破零时保留当期全部损失，标记 `liquidated` 并停止复投。训练或验证发生清算的试验不能获选。
+
+SDK 分开计算训练与验证指标，标签终点必须在对应窗口内。调仓和分组只用当期可见分数及价格。持仓缺少下一期价格时保留当期换手与费用，标记评价缺口。冻结的网络和组合在本次数据截止时刻才可见，历史柱时间仅表示观测时点。
+
+同刻多标的的事件回报先等权平均，再按期复投，净值耗尽即停止。方向命中取精确净额的符号。归并前核验分片集合、候选集合、计算配置与输入面板，混合或缺失的结果不能发布。
+
+三列 VWAP 只配对同一根柱的金额和成交量，最少观测按交集计数。参数绑定后重新检查窗口上限，ddof 只允许非负整数。

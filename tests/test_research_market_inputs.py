@@ -287,6 +287,16 @@ class Inputs(unittest.TestCase):
                 self.assertIsNone(result.plan)
                 self.assertEqual(self.interests(), [])
 
+    def test_unapproved_daily_does_not_mask_summary(self):
+        self.ingest("summary")
+        self.catalog.access = tuple(
+            a for a in self.catalog.access if a.feed != SUMMARY_DAILY
+        )
+        draft = dict(self.draft, market_requirements=[line("1d")])
+        ready = self.preparer().prepare(draft)
+        self.assertTrue(ready.status["ready"], ready.status)
+        self.assertEqual(ready.plan, self.preparer().prepare(draft).plan)
+
     def test_exact_daily_aggregation_and_one_native_gap(self):
         draft = dict(self.draft, market_requirements=[line(), line("1d")])
         pre = self.preparer(lambda req, part: Rule(volume="observed"))

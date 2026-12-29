@@ -48,9 +48,11 @@ scripts/finance-macro --config "$CFG" --series "$ALIAS" verify --output "$PRIVAT
 
 1. 使用 [series/vintagedates](https://fred.stlouisfed.org/docs/api/fred/series_vintagedates.html) 从上次核验版本日回看 0–366 天，最早为 `vintage_start`，上限为纽约当前日期。首次从指定版本日开始。按版本日逐次调用 [series/observations](https://fred.stlouisfed.org/docs/api/fred/series_observations.html)，实时起止均为该日，观察期从 `observation_start` 开始，使用 `output_type=1`、`units=lin` 和升序。每页 1–1,000 行，每批最多 100,000 项。观察期不能为空。出现 `.` 记录缺值，不能填零。已有观察期无故消失、日期倒序、部分页、页数漂移或未经批准的 ID 中止本轮。
 2. 只连接固定官方 HTTPS 主机，不跟随重定向。每分钟 1–120 个请求，间隔按本次进程内所有尝试计。连接、超时、408、429 和暂时服务故障最多重试 0–5 次，采用指数退避及整数秒 `Retry-After` 的较大值。超过 300 秒或不明等待值时结束本轮。密钥或授权文件变化会停止后续请求。
-3. 每次成功响应在来源私有缓存下 `fred/<任务摘要>/receipts` 保存带认证的参数、捕获 UTC 纳秒和原字节 SHA-256。仅 `retain_raw=true` 时按内容摘要将响应保存在同级 `responses`，不随分区同步。认证进度文件 `progress` 区分 `pending_vintage`、`fetched_vintage`、`verified_vintage` 和 `checkpoint`。完整抓取后才前移抓取游标，已核验水位须等到双副本提交成功。运行中断后使用原配置重跑。最小重取单位为一个版本日，未完成日期优先重试。签名不匹配或副本有分歧时停止，按[恢复步骤](macro-history.md#验证与修复)处理。不能清除进度以跳过异常日。
+3. 每次成功响应在来源私有缓存下 `fred/<任务摘要>/receipts` 保存带认证的参数、捕获 UTC 纳秒和原字节 SHA-256。仅 `retain_raw=true` 时按内容摘要将响应保存在同级 `responses`，不随分区同步。认证进度文件 `progress` 区分 `pending_vintage`、`fetched_vintage`、`verified_vintage` 和 `checkpoint`。完整抓取后才前移抓取游标，已核验水位须等到双副本提交成功。运行中断后使用原配置重跑。最小重取单位为一个版本日，续采按版本日排序。发现晚到前驱时，先固定其完整响应摘要，重算直到原核验水位的所有后继差分，再将修订合并提交。中途断页不会把前驱单独写成新的有效检查点。签名不匹配或副本有分歧时停止，按[恢复步骤](macro-history.md#验证与修复)处理。不能清除进度以跳过异常日。
 4. 将同次修订按 `release_id` 聚合，期间独立保留。首次可见库存为 `archive_baseline`，后续增加、修订、缺值与恢复分别为 `new_period`、`revision`、`omitted`、`resumed`。重复值不制造新版本。指数水平 `level` 和 `derived_mom_percent` 采用不同口径。后者用同一版本相邻两个月的指数计算 `100 × (本月 − 上月) ÷ 上月`，34 位十进制有效数字，正中取偶。缺少任一指数或分母为零时无可用环比。公告表首报要求另有带公开时刻的原始证据，不能从上述序列倒推。
 5. 归档行使用 `macro.v1`。日期级版本的 `available_ns` 采用纽约次日零点，`recorded_ns` 为本机首次暂存时刻。响应获取时刻和 API 请求记录放在独立回执中，避免重复下载改变原行。与 Drive 送达的完全相同的规范行共用第一次收录，冲突时整批隔离在发布之外。保留受控原包和受影响的版本摘要供人工复核。禁止通过修改旧值或切换来源消除冲突。
+
+BLS 与 BEA 官方日历按来源和 UID 串联暂定、确认、改期、取消及恢复记录。按最新状态查询时，对同一 UID 只返回截至查询时点的最后一条可见记录。旧索引沿用同一读取规则，人工预测与实际观测仍相互独立。
 
 ### 无差分的版本与重试
 

@@ -177,6 +177,7 @@ class CombinationConstraints:
     max_weight: Decimal | str = Decimal("0.70")
     max_turnover: Decimal | str = Decimal("1.50")
     max_pairwise_corr: Decimal | str = Decimal("0.80")
+    min_coverage_ratio: Decimal = Decimal("0")
 
     def __post_init__(self) -> None:
         if type(self.long_only) is not bool:
@@ -211,6 +212,11 @@ class CombinationConstraints:
             allow_negative=False,
             allow_zero=False,
         )
+        if (
+            not isinstance(self.min_coverage_ratio, Decimal)
+            or not _ZERO <= self.min_coverage_ratio <= _ONE
+        ):
+            raise FactorCombinationError("Invalid minimum coverage")
         if self.long_only and min_w < _ZERO:
             raise FactorCombinationError("long_only=True requires min_weight >= 0")
         if min_w > max_w:
@@ -243,6 +249,7 @@ class CombinationConstraints:
             "max_weight": _wire_str(self.max_weight),
             "max_turnover": _wire_str(self.max_turnover),
             "max_pairwise_corr": _wire_str(self.max_pairwise_corr),
+            "min_coverage_ratio": _wire_str(self.min_coverage_ratio),
         }
 
 
@@ -331,6 +338,8 @@ class PortfolioWindowMetrics:
     total_fee_cost: Decimal
     rank_ic: Decimal | None
     period_net_returns: tuple[Decimal, ...]
+    liquidated: bool = False
+    missing_periods: int = 0
 
     def metric_for_objective(self, objective: str) -> Decimal:
         if objective == "net_sharpe":
@@ -348,6 +357,8 @@ class PortfolioWindowMetrics:
     def to_dict(self, *, include_series: bool = False) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "evaluated_periods": self.evaluated_periods,
+            "liquidated": self.liquidated,
+            "missing_periods": self.missing_periods,
             "net_return": _wire_str(self.net_return),
             "gross_return": _wire_str(self.gross_return),
             "mean_period_net_return": _wire_str(self.mean_period_net_return),
@@ -924,12 +935,15 @@ def _evaluate_exact_decimal_portfolio(
     period_grosses: list[Decimal] = []
     turnovers: list[Decimal] = []
     bar_rics: list[Decimal] = []
+    missing_periods = 0
     total_fees = _ZERO
 
     current_pos: dict[str, Decimal] = {aid: _ZERO for aid in panel.asset_ids}
 
     with localcontext(RESEARCH_CONTEXT):
-        for step_offset, t_idx in enumerate(bar_indices):
+        for step_offset, (t_idx, end) in enumerate(zip(bar_indices, bar_indices[1:])):
+            if end != t_idx + 1:
+                raise FactorCombinationError("Non-contiguous evaluation window")
             if t_idx + 1 >= panel.num_bars:
                 break
 
@@ -939,18 +953,17 @@ def _evaluate_exact_decimal_portfolio(
             for aid in panel.asset_ids:
                 c0 = panel.close_prices[aid][t_idx]
                 c1 = panel.close_prices[aid][t_idx + 1]
-                if isinstance(c0, Decimal) and isinstance(c1, Decimal) and c0 > _ZERO:
-                    asset_rets[aid] = (c1 / c0) - _ONE
+                if isinstance(c0, Decimal) and c0 > _ZERO:
+                    if isinstance(c1, Decimal):
+                        asset_rets[aid] = (c1 / c0) - _ONE
                     sc = composite_scores[aid][t_idx]
                     if sc is not None:
                         valid_scores[aid] = sc
 
-            if not asset_rets:
-                continue
-
-            if panel.num_assets >= 2 and len(valid_scores) >= 2:
-                xs = [valid_scores[aid] for aid in sorted(valid_scores)]
-                ys = [asset_rets[aid] for aid in sorted(valid_scores)]
+            paired = sorted(valid_scores.keys() & asset_rets.keys())
+            if panel.num_assets >= 2 and len(paired) >= 2:
+                xs = [valid_scores[aid] for aid in paired]
+                ys = [asset_rets[aid] for aid in paired]
                 ric = rank_correlation(xs, ys)
                 if ric is not None:
                     bar_rics.append(ric)
@@ -1020,6 +1033,14 @@ def _evaluate_exact_decimal_portfolio(
                 _ZERO,
             )
             fee_cost = step_turnover * fee_rate + short_exposure * borrow_per_bar
+            turnovers.append(step_turnover)
+            total_fees += fee_cost
+            if any(
+                weight and aid not in asset_rets for aid, weight in exec_pos.items()
+            ):
+                # The decision and costs are known, but drift and subsequent P&L are not.
+                missing_periods += 1
+                break
             gross_ret = sum(
                 (exec_pos[aid] * asset_rets.get(aid, _ZERO) for aid in panel.asset_ids),
                 _ZERO,
@@ -1030,18 +1051,17 @@ def _evaluate_exact_decimal_portfolio(
 
             period_grosses.append(gross_ret)
             period_nets.append(net_ret)
-            turnovers.append(step_turnover)
-            total_fees += fee_cost
 
             # Drift asset weights through realized asset return to next bar open/close:
             denom = _ONE + gross_ret
-            if denom > Decimal("1e-9"):
-                current_pos = {
-                    aid: (exec_pos[aid] * (_ONE + asset_rets.get(aid, _ZERO))) / denom
-                    for aid in panel.asset_ids
-                }
-            else:
-                current_pos = dict(exec_pos)
+            if denom <= _ZERO or net_ret <= -_ONE:
+                # Retain the terminal loss, including short-side deficits. There is
+                # no remaining capital to fund another rebalance.
+                break
+            current_pos = {
+                aid: (exec_pos[aid] * (_ONE + asset_rets.get(aid, _ZERO))) / denom
+                for aid in panel.asset_ids
+            }
 
         n_per = len(period_nets)
         if n_per == 0:
@@ -1054,8 +1074,9 @@ def _evaluate_exact_decimal_portfolio(
                 net_sharpe=_ZERO,
                 max_drawdown=_ZERO,
                 calmar_drawdown=_ZERO,
-                mean_turnover=_ZERO,
-                total_fee_cost=_ZERO,
+                mean_turnover=turnovers[0] if turnovers else _ZERO,
+                total_fee_cost=total_fees,
+                missing_periods=missing_periods,
                 rank_ic=None,
                 period_net_returns=(),
             )
@@ -1116,6 +1137,8 @@ def _evaluate_exact_decimal_portfolio(
             total_fee_cost=_quantize_wire(total_fees) or _ZERO,
             rank_ic=mean_ric,
             period_net_returns=tuple(_quantize_wire(r) or _ZERO for r in period_nets),
+            liquidated=period_nets[-1] <= -_ONE,
+            missing_periods=missing_periods,
         )
 
 
@@ -1338,7 +1361,9 @@ def _generate_candidate_catalog(
     if low_b <= _ZERO <= high_b and corr_submatrix is not None:
         subsets = _greedy_noncollinear_subsets(num_factors, corr_submatrix, max_c)
         for s_i, sub in enumerate(subsets):
-            if len(sub) == num_factors:
+            if len(sub) == num_factors or not low_b * len(sub) <= sum_b <= high_b * len(
+                sub
+            ):
                 continue
             eq_sub = tuple(sum_b / Decimal(len(sub)) for _ in sub)
             sparse_w = _project_sparse_subset_weights(
@@ -1640,6 +1665,45 @@ def run_factor_combination_search(
             constraints=spec.constraints,
             corr_submatrix=corr_submatrix,
         )
+        for phase, window in (("train", train_bars), ("validation", val_bars)):
+            total = (len(window) - 1) * len(panel.asset_ids)
+            observed = sum(
+                comp[a][i] is not None
+                and panel.close_prices[a][i] is not None
+                and panel.close_prices[a][i + 1] is not None
+                for a in panel.asset_ids
+                for i in window[:-1]
+            )
+            if not observed or observed < spec.constraints.min_coverage_ratio * total:
+                ok = False
+                violations += (
+                    ConstraintViolation(
+                        constraint_name="min_coverage_ratio",
+                        limit=str(spec.constraints.min_coverage_ratio),
+                        observed=str(Decimal(observed) / Decimal(total)),
+                        detail=f"Insufficient decision and label pairs during {phase}",
+                    ),
+                )
+        if tr_m.missing_periods or va_m.missing_periods:
+            ok = False
+            violations += (
+                ConstraintViolation(
+                    constraint_name="missing_return",
+                    limit="0",
+                    observed=str(tr_m.missing_periods + va_m.missing_periods),
+                    detail="Missing label on a held asset",
+                ),
+            )
+        if tr_m.liquidated or va_m.liquidated:
+            ok = False
+            violations += (
+                ConstraintViolation(
+                    constraint_name="positive_equity",
+                    limit="0",
+                    observed=str(min(tr_m.net_return, va_m.net_return) + _ONE),
+                    detail="Capital exhausted in training or validation",
+                ),
+            )
         active_cnt = sum(1 for w in weights if abs(w) > Decimal("1e-9"))
         return CombinationTrialResult(
             trial_id=trial_id,
@@ -1977,7 +2041,7 @@ def run_factor_combination_search(
                             "instrument_id": aid,
                             "listing_root": aid.split(".", 1)[0],
                             "exchange_ts_ns": ts_ns,
-                            "first_available_ts_ns": ts_ns,
+                            "first_available_ts_ns": panel.as_of_ns,
                             "recorded_ts_ns": panel.as_of_ns,
                             "factor_value": val.quantize(
                                 Decimal("0.0000000001"), rounding=ROUND_HALF_EVEN
@@ -2121,6 +2185,7 @@ class HoldoutEvaluationReceipt:
     frozen_weights: tuple[Decimal, ...]
     frozen_strategy_params: CombinationStrategyParams
     holdout_metrics: PortfolioWindowMetrics
+    input_identity: Mapping[str, Any]
     schema_version: str = HOLDOUT_REVEAL_RECORD_SCHEMA
 
     def to_dict(self) -> dict[str, Any]:
@@ -2141,6 +2206,7 @@ class HoldoutEvaluationReceipt:
             "frozen_weights": [_wire_str(w) for w in self.frozen_weights],
             "frozen_strategy_params": self.frozen_strategy_params.to_dict(),
             "holdout_metrics": self.holdout_metrics.to_dict(),
+            "input_identity": dict(self.input_identity),
         }
 
 
@@ -2205,6 +2271,16 @@ def evaluate_frozen_selection_on_holdout(
         raise HoldoutContaminationError(
             "Holdout panel timestamps overlap or precede dev val_window.end_ns"
         )
+    if holdout_panel.as_of_ns > revealed_at_ns:
+        raise PitLookaheadError("Holdout evidence postdates the reveal")
+    if holdout_panel.factor_refs != manifest.factor_refs:
+        raise FactorCombinationError("Holdout factor identity or order changed")
+    input_identity = dict(
+        as_of_ns=holdout_panel.as_of_ns,
+        universe_ref=holdout_panel.universe_ref.to_dict(),
+        dataset_refs=[r.to_dict() for r in holdout_panel.dataset_refs],
+        factor_refs=[r.to_dict() for r in holdout_panel.factor_refs],
+    )
     if len(holdout_panel.factor_inputs) != len(manifest.factor_refs):
         raise FactorCombinationError(
             "Holdout panel factor count does not match frozen manifest.factor_refs"
@@ -2247,6 +2323,7 @@ def evaluate_frozen_selection_on_holdout(
         "frozen_weights": [_wire_str(w) for w in sel.weights],
         "frozen_strategy_params": sel.strategy_params.to_dict(),
         "holdout_metrics": holdout_metrics.to_dict(),
+        "input_identity": input_identity,
     }
     rev_sha = format_sha256_digest(encode(unsigned_payload))
 
@@ -2266,6 +2343,7 @@ def evaluate_frozen_selection_on_holdout(
         frozen_weights=sel.weights,
         frozen_strategy_params=sel.strategy_params,
         holdout_metrics=holdout_metrics,
+        input_identity=input_identity,
     )
 
     reveal_ledger_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)

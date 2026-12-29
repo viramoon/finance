@@ -352,3 +352,48 @@ async fn portfolio_preempts_candidates_and_rejects_over_limit_update_atomically(
     );
     assert_eq!(protected, stream.wanted());
 }
+
+#[tokio::test(start_paused = true)]
+async fn late_and_duplicate_quote_responses_are_isolated_to_this_connection() {
+    let (_dir, cfg) = env();
+    let mut stream = Stream::open(&cfg).unwrap().unwrap();
+    let mut id = 1;
+    let t = now(&cfg);
+    stream.reset();
+    stream.query(
+        Query::Candidate {
+            contract: key("EXTRA"),
+            ttl_seconds: 2,
+        },
+        t,
+        &cfg,
+    );
+    assert_eq!(stream.poll(t, &cfg, &mut id).len(), 3);
+    assert!(stream.response(&response(2, "SUBSCRIBED"), t));
+    assert!(stream.response(&response(4, "SUBSCRIBED"), t));
+    tokio::time::advance(Duration::from_secs(11)).await;
+    assert_eq!(stream.poll(t, &cfg, &mut id).len(), 1);
+    assert_eq!(id, 5);
+    assert!(stream.response(&response(3, "INVALID_PERMS"), t));
+    assert!(stream.response(&response(3, "INVALID_PERMS"), t));
+    assert!(stream.response(&response(2, "SUBSCRIBED"), t));
+    assert!(!stream.response(&response(1, "INVALID_PERMS"), t));
+    assert_eq!(
+        stream.query(
+            Query::Latest {
+                contract: key("ORDER")
+            },
+            t,
+            &cfg
+        )["error"],
+        "subscription_rejected"
+    );
+    tokio::time::advance(Duration::from_secs(11)).await;
+    stream.poll(t, &cfg, &mut id);
+    assert!(stream.active.contains_key(&key("EXTRA")));
+    assert!(stream.response(&response(5, "UNSUBSCRIBED"), t));
+    assert!(!stream.active.contains_key(&key("EXTRA")));
+    assert!(stream.response(&response(5, "UNSUBSCRIBED"), t));
+    stream.reset();
+    assert!(!stream.response(&response(5, "UNSUBSCRIBED"), t));
+}

@@ -224,6 +224,29 @@ class ObjectRefAndCatalogIndexTests(unittest.TestCase):
         with self.assertRaises(MutableVersionError):
             catalog.resolve("dataset_bars", "eq/daily", "latest")
 
+    def test_forward_dependencies_keep_dangling_digest_separate_from_registered_path(
+        self,
+    ):
+        a, b, c, d, e = (
+            ObjectRef("factor_panel", name, 1, _digest(name)) for name in "abcde"
+        )
+        stale = ObjectRef(d.kind, d.id, d.version, _digest("stale"))
+        for deps in ((b, c), (c, b)):
+            catalog = CatalogIndex.rebuild(
+                [
+                    _make_envelope(a, dependencies=deps),
+                    _make_envelope(b, dependencies=(stale,)),
+                    _make_envelope(c, dependencies=(d,)),
+                    _make_envelope(d, dependencies=(e,)),
+                    _make_envelope(e, dependencies=(a, c)),
+                ]
+            )
+            self.assertEqual(
+                catalog.forward_dependencies(a, transitive=True),
+                tuple(sorted((b, c, stale, d, e), key=ObjectRef.sort_key)),
+            )
+            self.assertEqual(len(catalog.detect_dangling_refs()), 1)
+
     def test_catalog_lineage_cycles_dangling_revocation_and_pagination(self) -> None:
         bars_ref = ObjectRef("dataset_bars", "us/bars_1d", "1.0.0", _digest("bars"))
         macro_ref = ObjectRef("dataset_macro", "us/macro", "1.0.0", _digest("macro"))
@@ -439,6 +462,48 @@ class ResearchDatasetPitContractsTests(unittest.TestCase):
         )
         self.assertEqual(checked, (valid_bar,))
 
+        for clock in ("public", "recorded"):
+
+            def verify(bars, revs=(), members=memberships):
+                return validate_pit_equity_slice(
+                    bars,
+                    cutoff_ns=BASE_NS + 5 * DAY_NS,
+                    memberships=members,
+                    revisions=revs,
+                    clock=clock,
+                )
+
+            raw = replace(valid_bar, adjustment_basis="raw_unadjusted")
+            self.assertEqual(verify([raw, raw]), (raw,))
+            with self.assertRaises(SurvivorshipBackfillError):
+                verify([valid_bar])
+            for order in (False, True):
+
+                def ordered(pair):
+                    return pair[::-1] if order else pair
+
+                with self.assertRaises(DatasetContractError):
+                    verify(ordered([raw, replace(raw, close_px="101.50")]))
+                with self.assertRaises(SurvivorshipBackfillError):
+                    verify(
+                        [valid_bar],
+                        ordered(
+                            [
+                                split_rev_visible,
+                                replace(
+                                    split_rev_visible, factor_denominator=Decimal(3)
+                                ),
+                            ]
+                        ),
+                    )
+                with self.assertRaises(SurvivorshipBackfillError):
+                    verify(
+                        [raw],
+                        members=ordered(
+                            [memberships[0], replace(memberships[0], is_member=False)]
+                        ),
+                    )
+
         # Backfilling NEWC into Day 2 (before Day 10 membership) must fail even at cutoff Day 15!
         backfilled_bar = replace(
             valid_bar,
@@ -634,6 +699,66 @@ class ResearchDatasetPitContractsTests(unittest.TestCase):
         )
         self.assertEqual(snap.underlying_bar, spy_bar)
         self.assertEqual(snap.macro_events, (cpi_event,))
+
+        for clock in ("public", "recorded"):
+
+            def lookup(**kw):
+                return lookup_pit_option_state(
+                    chain_entries=kw.pop("chain_entries", (c_fresh,)),
+                    underlying_id=c_fresh.underlying_id,
+                    cutoff_ns=intraday_cutoff,
+                    max_staleness_ns=60_000_000_000,
+                    clock=clock,
+                    **kw,
+                )
+
+            for field, item in (
+                ("trades", trade),
+                ("open_interests", oi_prev),
+                ("quotes", q_fresh),
+            ):
+                for k, v in dict(
+                    underlying_id="eq.us.other",
+                    listing_root="OTHER",
+                    expiry_date="2024-01-20",
+                    strike=Decimal(400),
+                    multiplier=Decimal(10),
+                    right="P",
+                ).items():
+                    with self.assertRaises(DatasetContractError):
+                        lookup(**{field: (replace(item, **{k: v}),)})
+            with self.assertRaises(PitLookaheadError):
+                lookup(
+                    underlying_bars=[
+                        replace(spy_bar, adjustment_basis="split_adjusted")
+                    ]
+                )
+            revised = replace(
+                spy_bar,
+                corporate_action_revision="rev-1",
+                first_available_ts_ns=spy_bar.first_available_ts_ns + 10,
+                recorded_ts_ns=spy_bar.recorded_ts_ns + 10,
+            )
+            for bars in ((spy_bar, revised), (revised, spy_bar)):
+                self.assertEqual(lookup(underlying_bars=bars).underlying_bar, revised)
+            for bad in (
+                replace(oi_prev, as_of_session_date="2024-01-05"),
+                replace(oi_prev, quote_ts_ns=intraday_cutoff + 1),
+            ):
+                self.assertFalse(lookup(open_interests=[bad]).open_interest)
+                with self.assertRaises(PitLookaheadError):
+                    validate_pit_option_slice(
+                        open_interests=[bad],
+                        cutoff_ns=intraday_cutoff,
+                        max_staleness_ns=60_000_000_000,
+                        clock=clock,
+                    )
+            with self.assertRaises(DatasetContractError):
+                lookup(chain_entries=[c_fresh, replace(c_fresh, is_listed=False)])
+            with self.assertRaises(DatasetContractError):
+                lookup(
+                    open_interests=[oi_prev, replace(oi_prev, open_interest=Decimal(2))]
+                )
 
         # Submitting T+1 published OI into Day T intraday validator raises PitLookaheadError.
         with self.assertRaises(PitLookaheadError):

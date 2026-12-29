@@ -41,6 +41,8 @@
 
 `PortfolioAsset.from_session(session, instrument_id, raw_split_free_reviewed=True)` 读取每个官方收盘时刻已闭合且可见的版本，构造 Nautilus 原生 `Equity` 与日线。晚到更正不改写早期信号。`recorded` 还要求本机首次接收时间不晚于模拟时钟。经核准的稀疏快照保留缺口，零量保留为零，次开盘价只进入执行序列。原生内存合成输入通过相同的价格、时点及清单核验。已转换的资产保留原始绑定，直接传给 `run_portfolio_backtest` 时逐项复核原生柱和冻结时钟，拒绝更换价格或混用不同区间。`run_portfolio_backtest` 返回的 `input_manifest` 和 `run_backtest` 的 `metadata.input_manifest` 可供复核。复跑前用原清单作为 `ReplaySession(..., expected=原清单)` 的参数。
 
+会话包含 `membership_sha256` 时，`run_backtest` 在模拟前核对完整成分表（含预热记录）。可重排快照及成员，但更换成员、生效日期或可得时间会返回 `binding_mismatch`，追加无风险利率也保留这一约束。未绑定成分表的会话允许自行指定成分。
+
 `RiskFreeSeries.from_french(batch, available_ts=release_ns_by_date)` 接收 `load_ken_french_rf(...)` 的返回值或 `HistoricalCatalog.read_french(...)` 的因子记录，直接使用已转换为日收益率小数的 `rf`。值缺失的记录会被略过。每个保留的观测日都必须由调用方提供该版本可得的 UTC 纳秒，缺少时间证据时报错。French 的 `session` 和 catalog 的午夜时间戳表示观察日，归档 `available_on` 为空。单独用这些字段无法确定当时可得的 RF。
 
 FRED 读取结果保留 `value` 的源单位。CSV 无版本信息，JSON 的 `realtime_start` 和 `realtime_end` 仅有日期。`DGS10` 是十年期美国国债收益率报价。若使用适合所选 RF 口径的 FRED 序列，须先根据供应商单位换算成日简单收益率或有效年利率的小数，并核实具体版本的准确发布时间，再构造 `RiskFreeRate(observation_date, available_ts, rate)`。在没有可靠证据时可省略 RF，从而使用显式披露的 `rf=0`。

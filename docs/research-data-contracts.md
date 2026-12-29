@@ -37,7 +37,7 @@
 1. **禁止可变版本别名**：`version` 仅接受正整数（`1..2147483647`）、规范语义化版本号（如 `"1.2.0"`，拒绝 `"0.0.0"`）或明确修订号（如 `"r20261225"`、`"v1"`）。在任何固定执行或发布引用中使用 `"latest"`、`"head"`、`"current"` 或通配符均抛出 `MutableVersionError`。
 2. **摘要前缀与覆盖冲突拒绝**：`digest` 必须匹配 `^sha256:[0-9a-f]{64}$`。向 `CatalogIndex` 注册同一 `(kind, id, str(version))` 但 `digest` 或逻辑元数据不同时，立即抛出 `VersionConflictError`，严禁原地静默覆盖。
 3. **目录迁移身份不变性**：物理相对路径 `storage_relpath` 不参与逻辑身份与 `Envelope.logical_digest` 计算。批次归档或目录重组（`Envelope.relocate(...)`）不改变 `ObjectRef` 或上下游引用关系。
-4. **可重建图谱与撤权传染检查**：`CatalogIndex` 可从无序 `Envelope` 集合或 `object-catalog.v1` 清单完整/增量重建，提供 `forward_dependencies`、`reverse_consumers`、`detect_cycles`、`detect_dangling_refs`、`detect_revoked_or_expired_licenses`（含上游许可过期、撤权或下游越权升级的传递污染检测）、`detect_holdout_leaks` 以及按 `kind`、`category`、时间窗、标的、主题与状态的确定性游标分页查询。
+4. **可重建图谱与撤权传染检查**：传递血缘以类型、标识、版本和内容摘要四项共同判重。悬空旧摘要保留在图中，不阻断同版有效摘要的上游展开。`CatalogIndex` 可从无序 `Envelope` 集合或 `object-catalog.v1` 清单完整/增量重建，提供 `forward_dependencies`、`reverse_consumers`、`detect_cycles`、`detect_dangling_refs`、`detect_revoked_or_expired_licenses`（含上游许可过期、撤权或下游越权升级的传递污染检测）、`detect_holdout_leaks` 以及按 `kind`、`category`、时间窗、标的、主题与状态的确定性游标分页查询。
 
 ### `object-ref.v1` JSON Schema 结构示例
 
@@ -598,3 +598,7 @@ python3 -B scripts/data_guard.py --show-paths staged
 ### 逐格可见性
 
 [SDK 的决策面板](research-agent-sdk.md#逐决策冻结与重算270)采用 `decision-close.v6`。模板的窄列投影和完整执行同时读取 `adjustment_basis` 和 `corporate_action_revision`，排除供应商事后调整及缺少明确版本的时点复权记录。时钟使用 `pit-public` 或 `pit-recorded` 以及 `pit-delay-ns-<整数>` 主题。分钟研究允许在闭合后等待不足 60 秒再决策，`search_space.param_grid.decision_delay_ns` 固定唯一纳秒数字符串，缺省为 0。等待时间只移动决策，原始柱、可见时间、实收时间与冻结上界不变。研究总截止只约束可装载的上界。对决策时刻 t，公开时钟取首次可见时间，实收时钟取首次可见和记录时间中更晚者。两者均须不晚于 t。标的、模板切窗与计算格点也使用同一可见集。按完整 `listing_root` 对齐，拒绝与 `instrument_id` 的非一一映射。未到、缺口与同刻冲突在已知格点保留空格，不用后到修订覆盖。日内分钟格保留同日已观察边界之间的空分钟。滚动输入是此前已冻结的格，截面输入是本时刻可见的格。源列可见时间随面板传入，因果 DAG 的输出最早在该格决策时可见。内置 DAG 在首个有合格收盘价的决策或按预先指定的方向选择算子。时序或截面首次满足非零方差条件之前的格持续缺失。记录 `axis-time_series` 或 `axis-cross_section` 及原始柱频率，频率、等待时间、时钟与所选方向一并参与定义摘要。模型拟合或选优产物还须等到使用的训练、验证与标签都已冻结。保留全部原始修订，旧 SDK 产物需按新版本重算。
+
+股票面板按标的和交易时刻核对唯一事实。相同记录可折叠，冲突柱、同刻矛盾成员资格及同号矛盾公司行动会被拒绝。除原始未复权柱外，必须提供可核验的时点复权材料。面板可见时间取所选时钟下行情和公司行动披露的较晚者。
+
+期权时点查询对成交、报价、持仓量逐项验证挂牌身份。持仓量的业务日和关联报价不得晚于首次披露，相关时钟均需满足查询截止。无法排序的同刻矛盾挂牌、持仓量或标的修订会报错。反查未提供公司行动材料时仅接受原始未复权标的柱。

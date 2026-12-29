@@ -16,7 +16,6 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     io::{self, Read},
     path::Path,
-    str::FromStr,
     sync::LazyLock,
 };
 use utoipa::{IntoParams, ToSchema};
@@ -82,7 +81,22 @@ impl ResearchDecimalText {
     }
 
     pub fn to_decimal(&self) -> Option<Decimal> {
-        Decimal::from_str(&self.0).ok()
+        Decimal::from_str_exact(&self.0).ok()
+    }
+
+    fn negative(&self) -> bool {
+        self.0.starts_with('-') && self.0.bytes().any(|b| matches!(b, b'1'..=b'9'))
+    }
+
+    // The wire grammar is larger than rust_decimal. Compare the canonical
+    // integer part and any non-zero fractional tail without narrowing.
+    fn magnitude_exceeds(&self, limit: u8) -> bool {
+        let text = self.0.trim_start_matches('-');
+        let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+        let Ok(whole) = whole.parse::<u8>() else {
+            return true;
+        };
+        whole > limit || (whole == limit && fraction.bytes().any(|b| b != b'0'))
     }
 }
 
@@ -90,7 +104,7 @@ impl TryFrom<String> for ResearchDecimalText {
     type Error = &'static str;
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        if !EXACT_DECIMAL_RE.is_match(&value) || Decimal::from_str(&value).is_err() {
+        if !EXACT_DECIMAL_RE.is_match(&value) {
             return Err("expected canonical exact decimal string");
         }
         Ok(Self(value))
@@ -397,11 +411,15 @@ impl FactorScreenerItem {
         {
             return false;
         }
-        if self.turnover.to_decimal().is_none_or(|d| d < Decimal::ZERO) {
-            return false;
-        }
-        if let Some(corr) = &self.max_pairwise_corr
-            && corr.to_decimal().is_none_or(|d| d.abs() > Decimal::ONE)
+        if self.turnover.negative()
+            || self
+                .max_pairwise_corr
+                .as_ref()
+                .is_some_and(|corr| corr.magnitude_exceeds(1))
+            || self
+                .coverage_ratio
+                .as_ref()
+                .is_some_and(|ratio| ratio.negative() || ratio.magnitude_exceeds(1))
         {
             return false;
         }
@@ -418,14 +436,12 @@ impl FactorScreenerItem {
                     return false;
                 }
                 if let Some(pct) = &row.percentile
-                    && pct
-                        .to_decimal()
-                        .is_none_or(|d| d < Decimal::ZERO || d > Decimal::from(100))
+                    && (pct.negative() || pct.magnitude_exceeds(100))
                 {
                     return false;
                 }
                 if let Some(tv) = &row.traded_value
-                    && tv.to_decimal().is_none_or(|d| d < Decimal::ZERO)
+                    && tv.negative()
                 {
                     return false;
                 }
@@ -573,6 +589,30 @@ pub(crate) async fn factor_screener(
             return Err(invalid_q());
         }
     }
+    let after = q
+        .after
+        .as_deref()
+        .map(|cursor| {
+            let mut fields = cursor.split('@');
+            let rank = fields
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+                .ok_or_else(invalid_q)?;
+            let id = fields.next().ok_or_else(invalid_q)?;
+            let version = fields.next().ok_or_else(invalid_q)?;
+            // A legacy cursor was exclusive across all kinds at this rank/id/version.
+            let kind = fields.next().unwrap_or("factor_panel");
+            if rank == 0
+                || !valid_object_id(id)
+                || !valid_pinned_version(version)
+                || !matches!(kind, "factor_definition" | "factor_panel")
+                || fields.next().is_some()
+            {
+                return Err(invalid_q());
+            }
+            Ok((rank, id, version, kind))
+        })
+        .transpose()?;
     let limit = usize::from(q.limit.unwrap_or(DEFAULT_SCREENER_LIMIT));
     if !(1..=usize::from(MAX_SCREENER_LIMIT)).contains(&limit)
         || q.factor_id
@@ -582,15 +622,6 @@ pub(crate) async fn factor_screener(
         || q.universe
             .as_deref()
             .is_some_and(|u| !SOURCE_SLUG_RE.is_match(u))
-        || q.after.as_deref().is_some_and(|cursor| {
-            let Some((rank_s, rest)) = cursor.split_once('@') else {
-                return true;
-            };
-            let Some((fid, ver)) = rest.rsplit_once('@') else {
-                return true;
-            };
-            rank_s.parse::<u32>().is_err() || !valid_object_id(fid) || !valid_pinned_version(ver)
-        })
     {
         return Err(invalid_q());
     }
@@ -618,19 +649,12 @@ pub(crate) async fn factor_screener(
         }));
     };
 
-    let cursor_key = |item: &FactorScreenerItem| {
-        format!(
-            "{:010}@{}@{}",
-            item.rank, item.object_ref.id, item.object_ref.version
-        )
-    };
-    let after_norm = q.after.as_deref().and_then(|c| {
-        let (rank_s, rest) = c.split_once('@')?;
-        let rank_num = rank_s.parse::<u32>().ok()?;
-        Some(format!("{rank_num:010}@{rest}"))
-    });
+    fn cursor_key(item: &FactorScreenerItem) -> (u32, &str, &str, &str) {
+        let identity = &item.object_ref;
+        (item.rank, &identity.id, &identity.version, &identity.kind)
+    }
 
-    let mut matched: Vec<(String, FactorScreenerItem)> = snap
+    let mut matched: Vec<_> = snap
         .items
         .into_iter()
         .filter(|item| {
@@ -652,18 +676,15 @@ pub(crate) async fn factor_screener(
             {
                 item.universes.retain(|u| &u.id == uni);
             }
-            (cursor_key(&item), item)
+            item
         })
-        .filter(|(k, _)| after_norm.as_deref().is_none_or(|start| k.as_str() > start))
+        .filter(|item| after.is_none_or(|start| cursor_key(item) > start))
         .collect();
 
-    matched.sort_by(|a, b| a.0.cmp(&b.0));
+    matched.sort_by(|a, b| cursor_key(a).cmp(&cursor_key(b)));
     let next_cursor = (matched.len() > limit).then(|| {
-        let (_, ref last) = matched[limit - 1];
-        format!(
-            "{}@{}@{}",
-            last.rank, last.object_ref.id, last.object_ref.version
-        )
+        let (rank, id, version, kind) = cursor_key(&matched[limit - 1]);
+        format!("{rank}@{id}@{version}@{kind}")
     });
     matched.truncate(limit);
 
@@ -671,7 +692,7 @@ pub(crate) async fn factor_screener(
         schema_version: 1,
         as_of: Some(snap.as_of),
         freshness: snap.freshness,
-        items: matched.into_iter().map(|(_, item)| item).collect(),
+        items: matched,
         next_cursor,
     }))
 }
@@ -1067,19 +1088,29 @@ fn synthesize_compat_metadata(
     release_prefix: Option<&Path>,
     object_ref: &ResearchObjectRef,
 ) -> Option<ResearchArtifactMetadata> {
-    let safe_id = object_ref.id.replace('/', "__");
-    let rel = match release_prefix {
-        Some(prefix) => prefix.join(format!(
-            "objects/{}/{}/{}/compat-record.v1.json",
-            object_ref.kind, safe_id, object_ref.version
-        )),
-        None => Path::new("objects").join(format!(
-            "{}/{}/{}/compat-record.v1.json",
-            object_ref.kind, safe_id, object_ref.version
-        )),
+    let dir = release_prefix
+        .unwrap_or(Path::new(""))
+        .join("objects")
+        .join(&object_ref.kind);
+    let record = |separator: &str| {
+        let rel = dir
+            .join(object_ref.id.replace('/', separator))
+            .join(&object_ref.version)
+            .join("compat-record.v1.json");
+        read_bounded_file(base_root, &rel, MAX_CAPACITY_BYTES)
     };
-    let bytes = read_bounded_file(base_root, &rel, MAX_CAPACITY_BYTES).ok()??;
+    let bytes = match record("@").ok()? {
+        Some(bytes) => bytes,
+        None => record("__").ok()??,
+    };
     let doc: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    if let Some(saved) = doc.get("new_ref")
+        && serde_json::from_value::<ResearchObjectRef>(saved.clone())
+            .ok()?
+            .ne(object_ref)
+    {
+        return None;
+    }
     if let Some(explicit_meta) = doc.get("metadata")
         && let Ok(parsed) =
             serde_json::from_value::<ResearchArtifactMetadata>(explicit_meta.clone())
@@ -1087,7 +1118,8 @@ fn synthesize_compat_metadata(
     {
         return Some(parsed);
     }
-    let details = doc.get("details");
+    // Only map approved diagnostics, keeping explicit metadata and legacy details first.
+    let details = doc.get("details").or_else(|| doc.get("diagnostics"));
     let title = details
         .and_then(|d| d.get("title"))
         .and_then(serde_json::Value::as_str)
@@ -1834,7 +1866,7 @@ pub(crate) async fn research_lineage(
     // Traverse forward dependencies (BFS)
     let mut forward_neighbors: Vec<ResearchLineageNeighbor> = Vec::new();
     {
-        let mut visited: BTreeSet<Slot> = BTreeSet::from([root_slot.clone()]);
+        let mut visited = BTreeSet::from([root_item.envelope.object_ref.clone()]);
         let mut queue: VecDeque<(ResearchObjectRef, ResearchObjectRef, u32)> = VecDeque::new();
         for dep in &root_item.dependencies {
             queue.push_back((root_item.envelope.object_ref.clone(), dep.clone(), 1));
@@ -1846,7 +1878,7 @@ pub(crate) async fn research_lineage(
                 to: cur_ref.clone(),
             });
             let cur_slot = cur_ref.slot();
-            if !visited.insert(cur_slot.clone()) {
+            if !visited.insert(cur_ref.clone()) {
                 continue;
             }
             let target_entry = graph
@@ -1883,7 +1915,7 @@ pub(crate) async fn research_lineage(
     // Traverse reverse consumers (BFS)
     let mut reverse_neighbors: Vec<ResearchLineageNeighbor> = Vec::new();
     {
-        let mut visited: BTreeSet<Slot> = BTreeSet::from([root_slot.clone()]);
+        let mut visited = BTreeSet::from([root_item.envelope.object_ref.clone()]);
         let mut queue: VecDeque<(ResearchObjectRef, ResearchObjectRef, u32)> = VecDeque::new();
         for consumer in &root_item.consumers {
             queue.push_back((root_item.envelope.object_ref.clone(), consumer.clone(), 1));
@@ -1909,7 +1941,7 @@ pub(crate) async fn research_lineage(
                 from: edge_from,
                 to: edge_to,
             });
-            if !visited.insert(consumer_slot.clone()) {
+            if !visited.insert(consumer_ref.clone()) {
                 continue;
             }
             let target_entry = graph
@@ -2184,7 +2216,14 @@ fn parse_node_entry(
         if gpu_present != (!devices.is_empty()) {
             return Err(());
         }
-        let (gpu_model, vram_mb, free_vram_mb) = if let Some(first) = devices.first() {
+        // Python's infer_gpu_tier selects the first maximum by total VRAM.
+        // Rust's max_by_key returns the last maximum, so iterate backwards.
+        let primary = devices.iter().rev().max_by_key(|device| {
+            device
+                .get("total_vram_mb")
+                .and_then(serde_json::Value::as_u64)
+        });
+        let (gpu_model, vram_mb, free_vram_mb) = if let Some(first) = primary {
             let model = first
                 .get("model_name")
                 .and_then(serde_json::Value::as_str)
@@ -2455,7 +2494,7 @@ fn load_capacity_snapshot(
         return Err(invalid_err());
     }
     if let Some(ref cu) = remaining_cu
-        && cu.to_decimal().is_none_or(|d| d < Decimal::ZERO)
+        && cu.negative()
     {
         return Err(invalid_err());
     }

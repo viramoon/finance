@@ -63,7 +63,7 @@ fn tasks(q: &CoverageQuery, db: &Connection, day: &mut Day) -> Result<()> {
             "blocked" => (5, "blocked", b'x'),
             "retry" => (4, "retry", b'r'),
             "paused" => (3, "paused", b'x'),
-            "waiting" => (2, "pending", b'w'),
+            "waiting" | "running" => (2, "pending", b'w'),
             "done" | "empty" if live => (1, "pending", b'l'),
             "done" | "empty" => (1, "checked", b'n'),
             _ => anyhow::bail!("invalid option task"),
@@ -87,6 +87,12 @@ pub(super) fn load(
     day: &mut Day,
     has_bars: bool,
 ) -> Result<()> {
+    if options::detail_cold(db, &day.date.to_string(), &q.symbol)? {
+        // The completed work is still durable, but its local bars need hydration.
+        day.set("pending", b'w');
+        day.reason = Some("missing_minutes".into());
+        return Ok(());
+    }
     if !has_bars {
         return Ok(());
     }

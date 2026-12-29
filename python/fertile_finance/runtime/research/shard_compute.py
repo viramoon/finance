@@ -120,7 +120,7 @@ def bind(
         if program.column not in row:
             raise ValueError("missing_column")
         cell = row[program.column]
-        if cell is None or row.get("gap_status", "bar") != "bar":
+        if cell is None or row.get("gap_status", "bar") not in ("bar", "regular_bar"):
             rejected += 1
             continue
         units.append(_units(cell))

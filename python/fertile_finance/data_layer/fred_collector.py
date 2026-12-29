@@ -437,11 +437,22 @@ def collect_fred(archive: MacroArchive, alias: str, settings_path: Path) -> dict
             start = max(
                 start, str(day(verified) - timedelta(days=settings["lookback_days"]))
             )
+        pinned = dict(state.get("pending_checksums", {}))
+        pending = state.get("pending_vintage")
+        if pending and state.get("pending_levels_sha256"):
+            pinned[pending] = state["pending_levels_sha256"]
+        for vintage, checksum in pinned.items():
+            if accepted.setdefault(vintage, check_digest(checksum)) != checksum:
+                raise ValueError("ambiguous pending FRED vintage")
         end = (
             datetime.fromtimestamp(time_ns() // SECOND, ZoneInfo("America/New_York"))
             .date()
             .isoformat()
         )
+        for stamp in (*pinned, pending or start):
+            if not day(settings["vintage_start"]) <= day(stamp) <= day(end):
+                raise ValueError("invalid pending vintage")
+            start = min(start, stamp)
         if end < start:
             raise ValueError("FRED clock before progress")
         dates = pages.read("vintagedates", start, end)
@@ -452,17 +463,12 @@ def collect_fred(archive: MacroArchive, alias: str, settings_path: Path) -> dict
         if any(start <= v <= end for v in accepted.keys() - set(dates)):
             raise ValueError("missing previously verified FRED vintage")
         discovery = digest(encode(pages.page_receipts))
-        pending = state.get("pending_vintage")
         if pending:
-            if not day(settings["vintage_start"]) <= day(pending) <= day(end):
-                raise ValueError("invalid pending vintage")
-            if pending_hash := state.get("pending_levels_sha256"):
-                if (
-                    accepted.setdefault(pending, check_digest(pending_hash))
-                    != pending_hash
-                ):
-                    raise ValueError("ambiguous pending FRED vintage")
-            dates = [pending, *(date for date in dates if date != pending)]
+            # Retry the interrupted page set in vintage order. Earlier discoveries
+            # determine the baseline of every successor, including zero deltas.
+            dates = sorted(set(dates) | {pending})
+        revisions = []
+        proofs = []
         added = 0
 
         def save(pending_date, fetched_date):
@@ -476,6 +482,7 @@ def collect_fred(archive: MacroArchive, alias: str, settings_path: Path) -> dict
                         "verified_vintage": verified,
                         "verified_receipts": receipts,
                         "pending_levels_sha256": accepted.get(pending_date),
+                        "pending_checksums": pinned,
                         "checkpoint": checkpoint,
                         "pending_vintage": pending_date,
                         "fetched_vintage": fetched_date,
@@ -534,31 +541,43 @@ def collect_fred(archive: MacroArchive, alias: str, settings_path: Path) -> dict
             # retry must match even if publication stopped between replicas.
             fetched = vintage
             accepted[vintage] = checksum
+            pinned[vintage] = checksum
             save(vintage, fetched)
+            revisions.extend(novel)
+            known.extend(novel)
+            proofs.append((vintage, checksum, digest(encode(pages.page_receipts))))
+            # A late insertion can invalidate previously empty successor deltas.
+            # Keep those rows private until the complete already-verified prefix
+            # has been replayed. One publication makes the correction visible.
+            if revisions and verified and vintage < verified:
+                continue
             authorize()
-            if novel:
-                staged = stage_events(archive, alias, novel)
+            if revisions:
+                staged = stage_events(archive, alias, revisions)
                 authorize()
                 checkpoint = archive.publish(alias)["checkpoint"]
                 added += staged["rows"]
-                known.extend(novel)
             if not checkpoint:
                 raise ValueError("no confirmed FRED history")
-            authorize()
-            evidence = repo.sign(
-                "fred-vintage.v1",
-                {
-                    "series_id": series,
-                    "vintage_date": vintage,
-                    "checkpoint": checkpoint,
-                    "discovery_sha256": discovery,
-                    "page_receipts_sha256": digest(encode(pages.page_receipts)),
-                    "levels_sha256": checksum,
-                },
-            )
-            receipt = digest(evidence)
-            _commit(directory(root / "verified") / receipt, evidence)
-            receipts[vintage] = receipt
+            for stamp, levels_hash, pages_hash in proofs:
+                authorize()
+                evidence = repo.sign(
+                    "fred-vintage.v1",
+                    {
+                        "series_id": series,
+                        "vintage_date": stamp,
+                        "checkpoint": checkpoint,
+                        "discovery_sha256": discovery,
+                        "page_receipts_sha256": pages_hash,
+                        "levels_sha256": levels_hash,
+                    },
+                )
+                receipt = digest(evidence)
+                _commit(directory(root / "verified") / receipt, evidence)
+                receipts[stamp] = receipt
+                pinned.pop(stamp, None)
+            revisions.clear()
+            proofs.clear()
             verified = max(vintage, verified or vintage)
             floor = _lookback_floor(verified)
             receipts = {v: ref for v, ref in receipts.items() if v >= floor}

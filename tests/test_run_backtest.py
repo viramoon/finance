@@ -27,6 +27,7 @@ from fertile_finance import run_backtest
 from fertile_finance.data_layer.replay_session import (
     DailyQuote,
     FrozenSeries,
+    MembershipBinding,
     RatePoint,
     ReplaySession,
 )
@@ -153,6 +154,31 @@ class RunBacktestTests(unittest.TestCase):
 
     def targets(self, **weights):
         return (TargetWeights(self.start, self.closes[self.start], weights),)
+
+    def test_bound_universe_mismatch_rejected_before_asset_conversion(self):
+        self.archive(ALPHA, [(100, 100, 1000)] * len(self.days))
+        session = ReplaySession(
+            (self.series[ALPHA],),
+            self.start,
+            self.end,
+            membership=MembershipBinding.from_snapshots(
+                "approved@1.0.0", self.universe(ALPHA)
+            ),
+        )
+        with patch(
+            "fertile_finance.runtime.research_backtest.PortfolioAsset.from_session"
+        ) as convert:
+            with self.assertRaises(ResearchError) as error:
+                run_backtest(
+                    self.targets(**{ALPHA: Decimal("0.5")}),
+                    (ALPHA,),
+                    session=session,
+                    universe=self.universe(),
+                    rf=None,
+                    **self.params,
+                )
+            self.assertEqual(error.exception.code, "binding_mismatch")
+            convert.assert_not_called()
 
     def test_callable_and_signals_match_with_realized_weights_and_honest_windows(self):
         self.archive(

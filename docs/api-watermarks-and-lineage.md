@@ -60,10 +60,14 @@
     - `partition_key`：规范化逻辑分区键（如 `"ibkr/bars.1m/MSFT/2025-11-26"`）；
     - `receipt_sha256`：64 位小写十六进制双副本回执摘要；
     - `archive_replicas_verified`：双副本远端归档是否已完成读回签名核验；
-    - `research_snapshot_published`：该会话是否已进入 Drive `dev` 研究快照；
+    - `research_snapshot_published` 依据当前开发清单摘要关联的来源、根和交易日逐日判断，与归档核验独立。只有来源水位、留出记录或其他标的的快照均不算。无状态库时只沿开发索引读取摘要与引用核验通过的清单，仅单日分区可由清单直接推断交易日。
+    - History 缓存通过 `history_series` 将内部系列标识关联到来源与通道，只用已核验回执时间和账本实测时间。缺失时返回空，不使用缓存访问或收市时间代替。
+    - 在纽约时间 18 时起，定月期货可按已开盘的下一交易日下钻，周末及休市日仍按交易日历校验。
     - `attempt_count`、`due_ms`、`failure_cause`；
     - `settled_sparse` 与可选 `settled_sparse_detail`（收盘后多轮一致性复核次数 `confirmations`、应有分钟数 `expected_minutes` 与实测分钟数 `observed_minutes`）。
 - **`GET /api/v1/market/radar/coverage` 向后兼容增量**：
+  - 日内任务按单个切片计数，另将同许可的日快照按根和交易日一次计入，链与持仓量回执不重复计数。分区回执用 `option.chain`、`option.oi` 或 `ingest.rows` 标示对应产品。待领取、重试和受阻依据工作状态，混合切片按 blocked、retry、paused、running、waiting、done、empty 顺序判定。
+  - 热明细释放后，叠加接口返回 503，逐笔页标记 pending，覆盖页标记待补。回填完成后才重读明细。原始逐笔恢复不能证明研究明细已归档。单根成交冲突只标记对应根，断流仍按日报告。
   - `MinuteCoverage` 新增可选 `watermarks: Option<RadarSourceWatermark>`；
   - `CoverageDay` 新增可选 `receipt: Option<DayPartitionReceipt>`；当未设置时序列化自动省略，100% 兼容既有客户端。
 
@@ -81,6 +85,9 @@
 - **双重防前视过滤**：
   1. 逐笔成交配对（`pairs`）、期权分钟柱（`option_bars`）与分钟 Greeks（`greeks`）要求事件与到达时间均满足 `quote_ts_ns <= bar_close_ns`，被拦截记录计入 `activity_summary.excluded_future_quotes`；
   2. 持仓量（`contracts`）要求具备明确发布时间 `oi_ns` 且满足 `oi_available_ts_ns <= bar_close_ns`（缺失 `oi_ns` 或 T+1 早晨发布的记录一律剔除并计入 `activity_summary.excluded_future_oi`）。
+- 显式截止可取分钟起点到终点，含两端。闭合前 `underlying_bar` 为 null，参考价只取截止时已可见的最新 Greeks 现价。没有现价时保留空偏斜，按合约键排序。
+- 同一逐笔仅在当时可见的版本中按 live、ordered、strict、inclusive 选一次。更正、冲突及量价不一致的记录剔除。单份历史配对或方向不稳定的成交计入张数和可核准金额，不计净方向。按 `theta.multipliers` 配置计算权利金，普通根默认 100。含数字且未核准乘数的根仅保留张数和方向，不贡献金额，因此金额合计 0 也可能表示无可核准的金额。
+- 成交、闭合分钟、Greeks 和按合约取最新可见交易日的持仓量先汇总，再用 `max_contracts` 限制链表。每次请求最多读取 500000 条匹配输入、累计 50000 份不同合约。超过任一上限返回 503，不提供截断汇总。
 
 ---
 
@@ -90,12 +97,15 @@
 
 只读读取离线已核验发布的横截面因子排行快照（`finance-state/factor-research/screener-v1.json` 或 `research_root/factor-research/screener-v1.json`），不触发任何在线研究或回测计算；快照未发布时返回 `200` 空列表与 `freshness: "unknown"`。
 
-- 支持按 `factor_id`、固定 `version`（传入 `"latest"` 等可变别名返回 `400 mutable_version_forbidden`）、`review_state`、`universe` 过滤及 `after` + `limit`（`1..=100`）游标分页。
+- 支持按 `factor_id`、固定 `version`（传入 `"latest"` 等可变别名返回 `400 mutable_version_forbidden`）、`review_state`、`universe` 过滤及 `after` + `limit`（`1..=100`）游标分页。按排名、标识、版本及种类升序返回，续页原样传入 `rank@id@version@kind`。旧式三段游标继续跳过对应排名、标识与版本的整组条目。跨版本恢复并列页时建议从首页开始。
+- 换手和成交额不得为负，相关系数绝对值不超过 1，覆盖率在 0 到 1 之间，百分位为 0 到 100。按原始十进制文本判界，支持 48 位整数、32 位小数。
 - 每条 `FactorScreenerItem` 同时携带：
   - 因子级不可变身份与评价摘要：`object_ref`（`kind/id/version/digest`）、`review_state`、`tradable: false`、`study_digest`、`access`、精确十进制字符串 `rank_ic`、`icir`、`net_return`、`gross_return`、`turnover`、`max_pairwise_corr`、`coverage_ratio`、`dataset_window` 与 `applicability_bounds`；
   - 面向前端 `/factors?view=screener` 的标的池横截面排名 `universes`（`id`、`label`、`traded_value_currency` 及每标的 `rank`、`instrument`、`value`、`percentile`、`return_5d_percent`、`return_20d_percent`、`traded_value`、`freshness`）。
 
 ### 4.2 `GET /api/v1/research/catalog` 与 `GET /api/v1/research/lineage`
+
+传递遍历以含摘要的完整引用判重。引用同一版本但摘要不同的对象时，悬空引用保留依赖边且不携带已登记元数据，匹配摘要的引用继续展开上游。
 
 自动识别 `drive_library_migration.py` 原子切换的活动指针 `active_pointer.v1.json -> releases/<active_release_id>/catalog/lineage-index.v1.json`，或直接读取 `catalog/lineage-index.v1.json` / `object-catalog.v1.json`。
 

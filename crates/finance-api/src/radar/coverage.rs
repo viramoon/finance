@@ -309,11 +309,7 @@ pub(crate) async fn minute_coverage(
     let handle = sources.0.radar.as_ref().ok_or_else(unavailable)?;
     let cfg = handle.config.clone();
     let now = Clock::at(Utc::now(), &cfg);
-    let last = if future_spec(&q.symbol).is_some() && now.minute() >= 18 * 60 {
-        now.day.succ_opt().unwrap_or(now.day)
-    } else {
-        now.day
-    };
+    let last = now.trade_date_limit(q.expiry.is_none() && future_spec(&q.symbol).is_some());
     if !q.valid(last) {
         return Err(invalid());
     }
@@ -341,16 +337,17 @@ pub(crate) async fn minute_coverage(
         } else {
             super::watermarks::WatermarkSource::Ib
         };
-        let (wm_summary, snap_covered) = super::watermarks::summarize_single_source_for_coverage(
+        let (wm_summary, snapshot) = super::watermarks::summarize_single_source_for_coverage(
             &dir,
             &research_root,
             &cfg,
             wm_src,
             now,
         )
-        .map_or((None, false), |(wm, cov)| (Some(wm), cov));
+        .map_or((None, Default::default()), |(wm, cov)| (Some(wm), cov));
         out.watermarks = wm_summary;
         for day_item in &mut out.days {
+            let snap_covered = snapshot.covers_day(wm_src, &out.symbol, day_item.session_date);
             day_item.receipt = if is_opt {
                 super::watermarks::load_option_day_receipt(
                     &db,

@@ -95,6 +95,19 @@ SMALL_TASK_MAX_VRAM_MB = 4_096
 HIGH_END_TIERS: frozenset[str] = frozenset({"A100", "H100"})
 
 
+def _cpu_cost(wall_seconds: int) -> Decimal:
+    return ((CPU_CU_PER_HOUR * Decimal(wall_seconds)) / Decimal(3600)).quantize(
+        Decimal("0.0001"), rounding=ROUND_HALF_UP
+    )
+
+
+def _budgeted_cpu_cost(request: StudyRequestV4) -> Decimal:
+    cost = _cpu_cost(request.budget.max_wall_seconds)
+    if cost > request.budget.max_cu_decimal:
+        raise GpuAllocationError(f"CPU cost {cost} exceeds request budget")
+    return cost
+
+
 def _to_exact_decimal(value: object, *, field_name: str) -> Decimal:
     if isinstance(value, float) or type(value) is bool:
         raise PrecisionViolationError(f"{field_name} cannot be a float or bool")
@@ -257,9 +270,7 @@ class TierAllocationPlan:
         if self.allocated_tier == "CPU":
             if peak_vram_mb != 0:
                 raise ValueError("CPU execution receipt must report peak_vram_mb=0")
-            cu = ((CPU_CU_PER_HOUR * Decimal(wall_seconds)) / Decimal(3600)).quantize(
-                Decimal("0.0001"), rounding=ROUND_HALF_UP
-            )
+            cu = _cpu_cost(wall_seconds)
         else:
             spec = GPU_TIER_BY_NAME[self.allocated_tier]
             cu = spec.cu_cost_for_seconds(wall_seconds)
@@ -398,33 +409,24 @@ class VramScheduler:
         max_cu = request.budget.max_cu_decimal
         wall = request.budget.max_wall_seconds
 
-        # 1. Preferred tiers permitted by policy, strictly sorted by CU/hour cost (T4 -> L4 -> A100 -> H100).
-        pref_specs = [
+        # Preserve catalog cost order across preferred and fallback candidates.
+        specs = tuple(
             spec
             for spec in GPU_TIER_CATALOG
-            if spec.tier in preferred
-            and spec.tier in allowed
-            and spec.cu_cost_for_seconds(wall) <= max_cu
-        ]
-        # Prevent small tasks (<= 4 GiB) from wasting A100/H100 whenever a cheaper preferred tier fits!
-        if base_vram_mb <= SMALL_TASK_MAX_VRAM_MB and any(
+            if spec.tier in allowed and spec.cu_cost_for_seconds(wall) <= max_cu
+        )
+        if base_vram_mb > SMALL_TASK_MAX_VRAM_MB:
+            return specs
+        cheap_fit = any(
             s.tier not in HIGH_END_TIERS and s.usable_vram_mb >= base_vram_mb
-            for s in pref_specs
-        ):
-            pref_specs = [s for s in pref_specs if s.tier not in HIGH_END_TIERS]
-
-        # 2. Non-preferred allowed tiers (e.g. smaller tier for chunk-downsize fallback, or next tier if not small-task waste).
-        extra_specs = [
+            for s in specs
+        )
+        return tuple(
             spec
-            for spec in GPU_TIER_CATALOG
-            if spec.tier not in preferred
-            and spec.tier in allowed
-            and spec.cu_cost_for_seconds(wall) <= max_cu
-            and not (
-                base_vram_mb <= SMALL_TASK_MAX_VRAM_MB and spec.tier in HIGH_END_TIERS
-            )
-        ]
-        return (*pref_specs, *extra_specs)
+            for spec in specs
+            if spec.tier not in HIGH_END_TIERS
+            or (not cheap_fit and spec.tier in preferred)
+        )
 
     def schedule(
         self,
@@ -444,10 +446,7 @@ class VramScheduler:
         init_batch = request.search_space.batch_size
 
         if request.compute in ("cpu", "data_local"):
-            cpu_cu = (
-                (CPU_CU_PER_HOUR * Decimal(request.budget.max_wall_seconds))
-                / Decimal(3600)
-            ).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+            cpu_cu = _budgeted_cpu_cost(request)
             return TierAllocationPlan(
                 allocated_tier="CPU",
                 estimated_vram_mb=0,
@@ -547,10 +546,7 @@ class VramScheduler:
         # Pass 3: Controlled CPU fallback ONLY if explicitly permitted.
         if request.compute == "prefer_gpu" and request.cpu_fallback is True:
             transitions.append("fallback:CPU")
-            cpu_cu = (
-                (CPU_CU_PER_HOUR * Decimal(request.budget.max_wall_seconds))
-                / Decimal(3600)
-            ).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+            cpu_cu = _budgeted_cpu_cost(request)
             return TierAllocationPlan(
                 allocated_tier="CPU",
                 estimated_vram_mb=base_est.estimated_vram_mb,
@@ -620,10 +616,7 @@ class VramScheduler:
 
         if request.compute == "prefer_gpu" and request.cpu_fallback is True:
             transitions.append("oom_fallback:CPU")
-            cpu_cu = (
-                (CPU_CU_PER_HOUR * Decimal(request.budget.max_wall_seconds))
-                / Decimal(3600)
-            ).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+            cpu_cu = _budgeted_cpu_cost(request)
             return TierAllocationPlan(
                 allocated_tier="CPU",
                 estimated_vram_mb=current_plan.estimated_vram_mb,

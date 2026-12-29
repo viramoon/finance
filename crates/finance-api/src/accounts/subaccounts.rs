@@ -557,7 +557,7 @@ fn valid_profile_id(s: &str) -> bool {
 
 fn valid_strategy_id(s: &str) -> bool {
     static STRAT_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9_.-]{0,95}$").unwrap());
+        LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9_.-]{0,78}$").unwrap());
     STRAT_RE.is_match(s) && valid_ref_token(s)
 }
 
@@ -1475,7 +1475,7 @@ fn load_daily_usage(
               WHERE account_id = ?1
                 AND (?2 IS NULL OR sub_account_id = ?2)
                 AND day_key = ?3
-                AND status NOT IN ('not_sent', 'rejected')",
+                AND (filled_quantity > 0 OR status NOT IN ('not_sent', 'rejected'))",
         )
         .map_err(|_| unavailable())?;
     let mut rows = stmt
@@ -1760,6 +1760,30 @@ fn check_live_grant_status(
     Ok((true, Some(expires)))
 }
 
+fn open_buy_exposure(
+    db: &Connection,
+    account_id: &str,
+) -> Result<BTreeMap<String, ScaledDec>, ApiError> {
+    let mut pending = BTreeMap::new();
+    if read_store::has_table(db, "order_reservations").map_err(|_| unavailable())? {
+        let mut stmt = db
+            .prepare(
+                "SELECT sub_account_id, reserved_notional FROM order_reservations
+             WHERE account_id = ?1 AND side = 'buy' AND status IN ('reserved','submitted_open')",
+            )
+            .map_err(|_| unavailable())?;
+        let mut rows = stmt.query([account_id]).map_err(|_| unavailable())?;
+        while let Some(row) = rows.next().map_err(|_| unavailable())? {
+            let sid: String = row.get(0).map_err(|_| unavailable())?;
+            let raw: String = row.get(1).map_err(|_| unavailable())?;
+            let amount = ScaledDec::parse(&raw).map_err(|_| unavailable())?;
+            let entry = pending.entry(sid).or_insert_with(ScaledDec::zero);
+            *entry = entry.add(&amount);
+        }
+    }
+    Ok(pending)
+}
+
 fn load_entity_view(
     db: &Connection,
     account_id: &str,
@@ -1918,6 +1942,7 @@ fn load_entity_view(
     let mut sum_reserved = ScaledDec::zero();
     let mut sum_cost_basis = ext_lots.cost_basis.clone();
     let mut sum_gross_exp = ext_lots.gross_exposure.clone();
+    let mut pending_buys = open_buy_exposure(db, account_id)?;
     let mut sum_realized = ext_realized;
     let mut sum_fees = ext_fees;
     let mut all_marked = ext_lots.market_value.is_some();
@@ -1952,7 +1977,10 @@ fn load_entity_view(
         sum_sub_cash = sum_sub_cash.add(&avail).add(&res_cash);
         sum_reserved = sum_reserved.add(&res_cash);
         sum_cost_basis = sum_cost_basis.add(&lots.cost_basis);
-        sum_gross_exp = sum_gross_exp.add(&lots.gross_exposure);
+        let gross = lots
+            .gross_exposure
+            .add(&pending_buys.remove(&sid).unwrap_or_else(ScaledDec::zero));
+        sum_gross_exp = sum_gross_exp.add(&gross);
         sum_realized = sum_realized.add(&realized);
         sum_fees = sum_fees.add(&fees);
 
@@ -2121,7 +2149,7 @@ fn load_entity_view(
                     .as_ref()
                     .map(|p| p.max_daily_buy_notional.to_money_text())
                     .transpose()?,
-                gross_exposure: lots.gross_exposure.to_money_text()?,
+                gross_exposure: gross.to_money_text()?,
                 max_gross_exposure: child_prof
                     .as_ref()
                     .map(|p| p.max_gross_exposure.to_money_text())
@@ -2338,7 +2366,7 @@ fn load_attribution_breakdown(
                     filled_events += 1;
                     shares_abs = shares_abs.saturating_add(sh.unsigned_abs());
                 }
-                if !f_ok {
+                if !f_ok || (fee_s.is_none() && sh != 0) {
                     fee_missing = true;
                 } else if let Some(fs) = fee_s {
                     fees_sum = fees_sum.add(&ScaledDec::parse(&fs).map_err(|_| unavailable())?);
@@ -2389,11 +2417,14 @@ fn load_attribution_breakdown(
         if quote_missing {
             reasons.push("missing_quote".to_owned());
         }
+        if pnl_missing {
+            reasons.push("missing_realized_pnl".to_owned());
+        }
         if bucket == active_bucket && !is_reconciled {
             reasons.push("unreconciled_state".to_owned());
         }
 
-        let status = if !reasons.is_empty() || pnl_missing {
+        let status = if !reasons.is_empty() {
             "unknown".to_owned()
         } else if events > 0 || bucket == active_bucket {
             "complete".to_owned()
@@ -2413,18 +2444,17 @@ fn load_attribution_breakdown(
             Some(fees_sum.to_money_text()?)
         };
 
-        let net_realized =
-            if fee_missing || pnl_missing || (bucket == active_bucket && !is_reconciled) {
-                None
-            } else if events == 0 && bucket == active_bucket {
-                Some(
-                    ScaledDec::from_money(&entity.realized_pnl)
-                        .map_err(|_| unavailable())?
-                        .to_money_text()?,
-                )
-            } else {
-                Some(pnl_sum.to_money_text()?)
-            };
+        let net_realized = if !reasons.is_empty() {
+            None
+        } else if events == 0 && bucket == active_bucket {
+            Some(
+                ScaledDec::from_money(&entity.realized_pnl)
+                    .map_err(|_| unavailable())?
+                    .to_money_text()?,
+            )
+        } else {
+            Some(pnl_sum.to_money_text()?)
+        };
 
         let unrealized = if bucket == active_bucket {
             if quote_missing || !is_reconciled {
@@ -2486,6 +2516,8 @@ fn load_entity_detail_sync(
     }
     let db = open_subaccount_db(root, false)?
         .ok_or_else(|| not_found("unknown_entity_account", "No subaccount database"))?;
+    // Parent legs and reservations must come from the same database snapshot.
+    let db = db.unchecked_transaction().map_err(|_| unavailable())?;
     let entity = load_entity_view(&db, account_id, current_ns)?;
     let active_reservations = load_open_reservations(&db, Some(account_id), None)?;
 
@@ -2499,8 +2531,7 @@ fn load_entity_detail_sync(
                    FROM coordinated_parent_orders
                   WHERE account_id = ?1
                     AND status IN ('reserved', 'submitted_open', 'partially_filled', 'uncertain_disconnected')
-                  ORDER BY created_ns DESC, parent_tracking_id DESC
-                  LIMIT 100",
+                  ORDER BY created_ns DESC, parent_tracking_id DESC",
             )
             .map_err(|_| unavailable())?;
         let mut rows = stmt.query([account_id]).map_err(|_| unavailable())?;
@@ -2729,6 +2760,7 @@ fn load_overview_sync(
             entities: Vec::new(),
         });
     };
+    let db = db.unchecked_transaction().map_err(|_| unavailable())?;
     if !read_store::has_table(&db, "entity_accounts").map_err(|_| unavailable())? {
         return Ok(SubAccountOverview {
             state: "unconfigured".to_owned(),
@@ -2744,8 +2776,7 @@ fn load_overview_sync(
             "SELECT account_id FROM entity_accounts
               WHERE (?1 IS NULL OR account_id = ?1)
                 AND (?2 IS NULL OR environment = ?2)
-              ORDER BY account_id ASC
-              LIMIT 24",
+              ORDER BY account_id ASC",
         )
         .map_err(|_| unavailable())?;
     let ids: Vec<String> = stmt
@@ -2862,16 +2893,59 @@ fn upsert_entity_sync(
                 "New verified_capital is below total allocated virtual sub-account capital",
             ));
         }
+        let snapshot = load_entity_view(&tx, &req.account_id, ts)?;
+        let (profile_id, version, day_start): (Option<String>,Option<i64>,String) = tx.query_row(
+            "SELECT risk_profile_id,risk_profile_version,day_start_equity FROM entity_accounts WHERE account_id=?1",
+            [&req.account_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+        ).map_err(|_| unavailable())?;
+        if let Some(parent) = load_profile_opt(&tx, profile_id.as_deref(), version)? {
+            let mut violations = validate_parent_against_capital(&parent, &cap);
+            for child in &snapshot.sub_accounts {
+                if let Some(bound) = &child.risk_profile
+                    && let Some(profile) = load_profile_opt(
+                        &tx,
+                        Some(&bound.risk_profile_id),
+                        Some(bound.version.into()),
+                    )?
+                {
+                    let allocation = ScaledDec::from_money(&child.allocated_capital)
+                        .map_err(|_| unavailable())?;
+                    violations.extend(validate_parent_child_dominance(
+                        &parent,
+                        &profile,
+                        &cap,
+                        &allocation,
+                    ));
+                }
+            }
+            if !violations.is_empty() {
+                return Err(conflict(
+                    "parent_child_dominance_violation",
+                    &violations.join(","),
+                ));
+            }
+        }
+        let delta =
+            cap.sub(&ScaledDec::from_money(&snapshot.verified_capital).map_err(|_| unavailable())?);
+        let peak = ScaledDec::from_money(&snapshot.equity_peak)
+            .map_err(|_| unavailable())?
+            .add(&delta);
+        let start = ScaledDec::parse(&day_start)
+            .map_err(|_| unavailable())?
+            .add(&delta);
         let new_unalloc = cap.sub(&sum_alloc);
         tx.execute(
             "UPDATE entity_accounts
-                SET verified_capital = ?1, unallocated_cash = ?2, updated_ns = ?3
+                SET verified_capital = ?1, unallocated_cash = ?2, updated_ns = ?3,
+                    equity_peak = ?5, day_start_equity = ?6
               WHERE account_id = ?4",
             params![
                 cap_str,
                 new_unalloc.to_canonical_string(),
                 ts,
-                req.account_id
+                req.account_id,
+                peak.to_canonical_string(),
+                start.to_canonical_string()
             ],
         )
         .map_err(|_| unavailable())?;
@@ -3278,7 +3352,30 @@ fn bind_profile_or_strategy_sync(
     let verified_cap = ScaledDec::parse(&verified_cap_s).map_err(|_| unavailable())?;
 
     let mut dom_violations = Vec::new();
-    let state_breaches = Vec::new();
+    let mut state_breaches = Vec::new();
+    if let Some(profile) = &parsed_prof {
+        let snapshot = load_entity_view(&tx, account_id, ts)?;
+        let utilization = if let Some(sid) = &sid_opt {
+            &snapshot
+                .sub_accounts
+                .iter()
+                .find(|child| child.sub_account_id == *sid)
+                .ok_or_else(|| not_found("unknown_sub_account", "Sub-account not found"))?
+                .risk_utilization
+        } else {
+            &snapshot.risk_utilization
+        };
+        let gross =
+            ScaledDec::from_money(&utilization.gross_exposure).map_err(|_| unavailable())?;
+        if gross > profile.max_gross_exposure {
+            state_breaches.push("current_gross_exposure_exceeds_profile".to_owned());
+        }
+        if let Some(dd) = &utilization.current_drawdown_bps
+            && ScaledDec::from_money(dd).map_err(|_| unavailable())? >= profile.max_drawdown_bps
+        {
+            state_breaches.push("current_drawdown_breaches_profile".to_owned());
+        }
+    }
 
     if req.target == "entity" {
         let prof = parsed_prof.as_ref().unwrap();
@@ -3319,6 +3416,12 @@ fn bind_profile_or_strategy_sync(
                 dominance_violations: dom_violations,
                 state_breaches,
             });
+        }
+        if !state_breaches.is_empty() {
+            return Err(conflict(
+                "risk_profile_state_breach",
+                &state_breaches.join(","),
+            ));
         }
         if !valid {
             return Err(conflict(
@@ -3399,6 +3502,7 @@ fn bind_profile_or_strategy_sync(
     }
 
     let mut strat_ref_out = None;
+    let mut existing_binding = false;
     if let Some(st) = &req.strategy {
         let s_ref = format!("{}@v{}", st.strategy_id, st.strategy_version);
         let cur_strat: Option<(Option<String>, Option<String>, Option<String>)> = tx
@@ -3411,6 +3515,7 @@ fn bind_profile_or_strategy_sync(
             )
             .optional()
             .map_err(|_| unavailable())?;
+        existing_binding = matches!(cur_strat, Some((Some(_), Some(_), Some(_))));
         if let Some((Some(old_id), Some(old_ver), Some(old_dig))) = cur_strat
             && (old_id != st.strategy_id
                 || old_ver != st.strategy_version
@@ -3438,6 +3543,12 @@ fn bind_profile_or_strategy_sync(
             state_breaches,
         });
     }
+    if !state_breaches.is_empty() {
+        return Err(conflict(
+            "risk_profile_state_breach",
+            &state_breaches.join(","),
+        ));
+    }
     if !valid {
         return Err(conflict(
             "parent_child_dominance_violation",
@@ -3462,7 +3573,9 @@ fn bind_profile_or_strategy_sync(
         )
         .map_err(|_| unavailable())?;
     }
-    if let Some(st) = &req.strategy {
+    if let Some(st) = &req.strategy
+        && !existing_binding
+    {
         let s_ref = strat_ref_out.as_deref().unwrap();
         // Initial strategy binding always enters signal_only (execution_enabled = 0)!
         tx.execute(
@@ -3927,13 +4040,14 @@ fn strategy_switch_sync(
                 pending_version: Option<String>,
                 pending_digest: Option<String>,
                 legacy_ref: Option<String>,
+                legacy_positions: String,
                 last_consumed_signal_ns: i64,
             }
             let brow: PendingSwitchRow = tx
                 .query_row(
                     "SELECT binding_revision, strategy_id, strategy_version, switch_state,
                             pending_strategy_id, pending_strategy_version, pending_strategy_digest,
-                            legacy_strategy_ref, last_consumed_signal_ns
+                            legacy_strategy_ref, last_consumed_signal_ns, legacy_positions_json
                        FROM subaccount_strategy_bindings
                       WHERE account_id = ?1 AND sub_account_id = ?2",
                     params![account_id, req.sub_account_id],
@@ -3948,6 +4062,7 @@ fn strategy_switch_sync(
                             pending_digest: r.get(6)?,
                             legacy_ref: r.get(7)?,
                             last_consumed_signal_ns: r.get(8)?,
+                            legacy_positions: r.get(9)?,
                         })
                     },
                 )
@@ -3973,20 +4088,34 @@ fn strategy_switch_sync(
             };
             let old_ref = match (brow.strategy_id, brow.strategy_version) {
                 (Some(i), Some(v)) => Some(format!("{i}@v{v}")),
-                _ => brow.legacy_ref,
+                _ => None,
             };
-            let (leg_ref, leg_json) = if handoff == "retain_legacy" {
-                let mut map = BTreeMap::new();
-                for (sym, q) in &lots.qty_by_symbol {
-                    map.insert(sym.clone(), q.to_canonical_string());
-                }
-                (
-                    Some(old_ref.unwrap_or_else(|| "legacy".to_owned())),
-                    serde_json::to_string(&map).map_err(|_| unavailable())?,
-                )
-            } else {
-                (None, "{}".to_owned())
-            };
+            let (leg_ref, leg_json) =
+                if handoff == "retain_legacy" && !lots.qty_by_symbol.is_empty() {
+                    let mut map = BTreeMap::new();
+                    for (sym, q) in &lots.qty_by_symbol {
+                        map.insert(sym.clone(), q.to_canonical_string());
+                    }
+                    let existing: BTreeMap<String, String> =
+                        serde_json::from_str(&brow.legacy_positions).map_err(|_| unavailable())?;
+                    let owner = if existing.is_empty() {
+                        old_ref
+                    } else {
+                        if map != existing {
+                            return Err(conflict(
+                                "mixed_legacy_ownership",
+                                "Resolve mixed positions before retaining legacy holdings",
+                            ));
+                        }
+                        brow.legacy_ref
+                    };
+                    (
+                        Some(owner.unwrap_or_else(|| "legacy".to_owned())),
+                        serde_json::to_string(&map).map_err(|_| unavailable())?,
+                    )
+                } else {
+                    (None, "{}".to_owned())
+                };
             let new_rev = brow.binding_revision.saturating_add(1);
             let cutoff_ns = brow.last_consumed_signal_ns.max(ts);
             let new_ref = format!("{p_id}@v{p_ver}");

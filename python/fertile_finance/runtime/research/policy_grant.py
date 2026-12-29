@@ -473,6 +473,13 @@ class PolicyGrantLedger:
                 UNIQUE(policy_id, policy_digest, request_key)
             ) STRICT;
 
+            CREATE TABLE IF NOT EXISTS prior_attempts (
+                derivation_id TEXT NOT NULL REFERENCES derived_grants(derivation_id),
+                policy_id TEXT NOT NULL,
+                actual_gpu_seconds INTEGER NOT NULL,
+                actual_cu TEXT NOT NULL,
+                started_at INTEGER NOT NULL
+            ) STRICT;
             CREATE TABLE IF NOT EXISTS usage_charges (
                 derivation_id TEXT PRIMARY KEY NOT NULL REFERENCES derived_grants(derivation_id),
                 policy_id TEXT NOT NULL REFERENCES policies(policy_id),
@@ -487,6 +494,20 @@ class PolicyGrantLedger:
                 started_at INTEGER NOT NULL,
                 settled_at INTEGER
             ) STRICT;
+
+            CREATE TABLE IF NOT EXISTS colab_charges (
+                session_name TEXT PRIMARY KEY,
+                shard_id TEXT NOT NULL,
+                derivation_id TEXT NOT NULL REFERENCES derived_grants(derivation_id),
+                policy_id TEXT NOT NULL REFERENCES policies(policy_id),
+                reserved_gpu_seconds INTEGER NOT NULL CHECK(reserved_gpu_seconds >= 0),
+                actual_gpu_seconds INTEGER CHECK(actual_gpu_seconds IS NULL OR actual_gpu_seconds >= 0),
+                reserved_cu TEXT NOT NULL,
+                actual_cu TEXT,
+                started_at INTEGER NOT NULL,
+                settled_at INTEGER
+            ) STRICT;
+            CREATE INDEX IF NOT EXISTS per_grant_colab ON colab_charges(derivation_id);
             """
         )
 
@@ -558,24 +579,147 @@ class PolicyGrantLedger:
         window_start = now_ts - ROLLING_DAY_SECONDS
         rows = self.db.execute(
             """
-            SELECT reserved_gpu_seconds, actual_gpu_seconds, reserved_cu, actual_cu, state, started_at
+            SELECT COALESCE(actual_gpu_seconds, reserved_gpu_seconds),
+                   COALESCE(actual_cu, reserved_cu), state='active'
             FROM usage_charges
-            WHERE policy_id=? AND (started_at >= ? OR state = 'active')
+            WHERE policy_id=? AND state!='released' AND (state='active' OR started_at>=?)
+              AND NOT EXISTS (SELECT 1 FROM colab_charges c
+                              WHERE c.derivation_id=usage_charges.derivation_id)
+            UNION ALL
+            SELECT COALESCE(actual_gpu_seconds, reserved_gpu_seconds),
+                   COALESCE(actual_cu, reserved_cu), settled_at IS NULL
+            FROM colab_charges
+            WHERE policy_id=? AND (settled_at IS NULL OR started_at>=?)
+            UNION ALL SELECT actual_gpu_seconds,actual_cu,0 FROM prior_attempts
+            WHERE policy_id=? AND started_at>=?
             """,
-            (policy_id, window_start),
-        ).fetchall()
+            (policy_id, window_start, policy_id, window_start, policy_id, window_start),
+        )
         gpu_sec = 0
         cu_total = Decimal("0")
         active = 0
-        for res_gpu, act_gpu, res_cu, act_cu, state, started_at in rows:
-            if state == "active":
-                active += 1
-            if started_at >= window_start:
-                gpu_sec += act_gpu if act_gpu is not None else res_gpu
-                cu_str = act_cu if act_cu is not None else res_cu
-                _, cu_val = check_decimal_str(cu_str, field_name="ledger_cu")
-                cu_total += cu_val
+        for gpu, cu, pending in rows:
+            gpu_sec += gpu
+            cu_total += check_decimal_str(cu, field_name="ledger_cu")[1]
+            active += pending
         return gpu_sec, cu_total, active
+
+    def reserve_colab_session(
+        self,
+        policy: PolicyGrantV1,
+        request: StudyRequestV4,
+        derivation_id: str,
+        *,
+        session_name: str,
+        shard_id: str,
+        gpu_seconds: int,
+        compute_units: str,
+        now_ts: int,
+    ) -> None:
+        """Reserve each worker under a write lock, including pending siblings."""
+        cu = check_decimal_str(compute_units, field_name="reserved_cu")[1]
+        check_int(gpu_seconds, low=0, high=86_400 * 30)
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if (
+                not self.db.execute(
+                    """SELECT 1 FROM derived_grants AS d JOIN policies AS p USING(policy_id,policy_digest)
+                   WHERE d.derivation_id=? AND d.request_key=? AND d.policy_id=?
+                     AND d.policy_digest=? AND p.revoked=0 AND d.expires_at>?""",
+                    (derivation_id, request.key, policy.policy_id, policy.key, now_ts),
+                ).fetchone()
+                or now_ts >= policy.expires_at
+            ):
+                raise PolicyGrantError("Invalid or expired Colab authorization")
+            used_gpu, used_cu, active = self.rolling_usage(
+                policy.policy_id, now_ts=now_ts
+            )
+            history = self.db.execute(
+                """SELECT shard_id, COALESCE(actual_cu,reserved_cu)
+                   FROM colab_charges JOIN derived_grants USING(derivation_id)
+                   WHERE request_key=?""",
+                (request.key,),
+            ).fetchall()
+            if (
+                sum(prior == shard_id for prior, _ in history)
+                >= request.budget.max_attempts
+            ):
+                raise PolicyGrantError(
+                    f"Exhausted {request.budget.max_attempts} Colab retry attempts for {shard_id}"
+                )
+            if (
+                sum((Decimal(value) for _, value in history), Decimal(0)) + cu
+                > request.budget.max_cu_decimal
+            ):
+                raise PolicyGrantError("Plan Compute Unit budget exhausted")
+            if active >= policy.max_concurrent_sessions:
+                raise PolicyGrantError("concurrent_sessions_exhausted")
+            if used_gpu + gpu_seconds > policy.max_daily_gpu_seconds:
+                raise PolicyGrantError("daily_gpu_seconds_exhausted")
+            if used_cu + cu > policy.max_daily_cu_decimal:
+                raise PolicyGrantError("daily_compute_units_exhausted")
+            self.db.execute(
+                """INSERT INTO colab_charges(
+                     session_name,shard_id,derivation_id,policy_id,reserved_gpu_seconds,reserved_cu,started_at
+                   ) VALUES(?,?,?,?,?,?,?)""",
+                (
+                    session_name,
+                    shard_id,
+                    derivation_id,
+                    policy.policy_id,
+                    gpu_seconds,
+                    compute_units,
+                    now_ts,
+                ),
+            )
+
+    def settle_colab_session(
+        self,
+        session_name: str,
+        *,
+        gpu_seconds: int | None,
+        compute_units: str,
+        now_ts: int,
+    ) -> None:
+        """Settle at most once. Reaper recovery retains the authorized GPU limit if unmeasured."""
+        check_decimal_str(compute_units, field_name="actual_cu")
+        with self.db:
+            changed = self.db.execute(
+                """UPDATE colab_charges SET actual_gpu_seconds=COALESCE(?,reserved_gpu_seconds),
+                         actual_cu=?, settled_at=?
+                   WHERE session_name=? AND settled_at IS NULL""",
+                (gpu_seconds, compute_units, now_ts, session_name),
+            ).rowcount
+            if changed:
+                # Keep the original per-grant audit total, but use individual
+                # attempts (each with its own window) for rolling admission.
+                derivation_id = self.db.execute(
+                    "SELECT derivation_id FROM colab_charges WHERE session_name=?",
+                    (session_name,),
+                ).fetchone()[0]
+                settled = self.db.execute(
+                    "SELECT actual_gpu_seconds,actual_cu FROM colab_charges WHERE derivation_id=? AND settled_at IS NOT NULL",
+                    (derivation_id,),
+                ).fetchall()
+                self.db.execute(
+                    """UPDATE usage_charges SET actual_gpu_seconds=?,actual_cu=?,state='settled',settled_at=?
+                       WHERE derivation_id=?""",
+                    (
+                        sum(seconds for seconds, _ in settled),
+                        str(sum((Decimal(cu) for _, cu in settled), Decimal(0))),
+                        now_ts,
+                        derivation_id,
+                    ),
+                )
+
+    def pending_colab_sessions(self, policy_id: str) -> tuple[str, ...]:
+        return tuple(
+            row[0]
+            for row in self.db.execute(
+                "SELECT session_name FROM colab_charges WHERE policy_id=? AND settled_at IS NULL",
+                (policy_id,),
+            )
+        )
 
     def _extract_request_profile(
         self,
@@ -645,9 +789,11 @@ class PolicyGrantLedger:
         output_destination: str | None = None,
         catalog_envelopes: Mapping[tuple[str, str, str], Envelope] | None = None,
         session_id: str = "default-session",
+        retry_derivation: str | None = None,
         allocated_gpu_tier: str | None = None,
         legacy_wall_seconds: int = 600,
         legacy_cu: str = "1.0",
+        colab_per_session: bool = False,
         now_ts: int | None = None,
     ) -> PolicyEvaluationResult:
         """Verify request against policy + rolling daily balance and deterministically derive receipt."""
@@ -801,7 +947,15 @@ class PolicyGrantLedger:
                 (policy.policy_id, policy.key, prof["key"]),
             ).fetchone()
 
-            if existing is None:
+            if retry_derivation is not None:
+                if existing is None or existing[0] != retry_derivation:
+                    missing.append("original_derivation_required")
+                elif not self.db.execute(
+                    "SELECT 1 FROM usage_charges WHERE derivation_id=? AND state='settled'",
+                    (retry_derivation,),
+                ).fetchone():
+                    missing.append("settled_attempt_required")
+            if existing is None or retry_derivation is not None:
                 if active_sessions >= policy.max_concurrent_sessions:
                     missing.append(
                         f"concurrent_sessions_exhausted:{active_sessions}/{policy.max_concurrent_sessions}"
@@ -847,6 +1001,20 @@ class PolicyGrantLedger:
                         remaining_daily_compute_units=str(rem_cu),
                         active_sessions=active_sessions,
                     )
+                if retry_derivation is not None:
+                    self.db.execute(
+                        """INSERT INTO prior_attempts
+                    SELECT derivation_id,policy_id,actual_gpu_seconds,actual_cu,started_at
+                    FROM usage_charges WHERE derivation_id=?""",
+                        (retry_derivation,),
+                    )
+                    self.db.execute(
+                        """UPDATE usage_charges SET state='active',actual_gpu_seconds=NULL,actual_cu=NULL,started_at=?,settled_at=NULL WHERE derivation_id=?""",
+                        (now, retry_derivation),
+                    )
+                    active_sessions += 1
+                    rem_gpu -= prof["requested_gpu_seconds"]
+                    rem_cu -= prof["requested_cu"]
                 return PolicyEvaluationResult(
                     approved=True,
                     status="reused_active_derivation",
@@ -948,6 +1116,12 @@ class PolicyGrantLedger:
                 ),
             )
 
+            if colab_per_session:
+                # The grant authorizes a plan. A monitoring-only pass uses no VM.
+                self.db.execute(
+                    "UPDATE usage_charges SET state='released', settled_at=? WHERE derivation_id=?",
+                    (now, derivation_id),
+                )
             new_rem_gpu = max(0, rem_gpu - prof["requested_gpu_seconds"])
             new_rem_cu = max(Decimal("0"), rem_cu - prof["requested_cu"])
             return PolicyEvaluationResult(
@@ -959,9 +1133,13 @@ class PolicyGrantLedger:
                 cohort=cohort_hex,
                 derived_grant_v2=derived_grant,
                 missing_items=(),
-                remaining_daily_gpu_seconds=new_rem_gpu,
-                remaining_daily_compute_units=str(new_rem_cu),
-                active_sessions=active_sessions + 1,
+                remaining_daily_gpu_seconds=rem_gpu
+                if colab_per_session
+                else new_rem_gpu,
+                remaining_daily_compute_units=str(
+                    rem_cu if colab_per_session else new_rem_cu
+                ),
+                active_sessions=active_sessions + (0 if colab_per_session else 1),
             )
 
     def settle_charge(
@@ -986,6 +1164,16 @@ class PolicyGrantLedger:
                 (actual_gpu_seconds, actual_compute_units, now, derivation_id),
             ).rowcount
             if not updated:
+                previous = self.db.execute(
+                    "SELECT actual_gpu_seconds,actual_cu FROM usage_charges WHERE derivation_id=? AND state='settled'",
+                    (derivation_id,),
+                ).fetchone()
+                if (
+                    previous
+                    and previous[0] == actual_gpu_seconds
+                    and Decimal(previous[1]) == Decimal(actual_compute_units)
+                ):
+                    return
                 raise PolicyGrantError(
                     f"No active charge found for derivation_id={derivation_id!r}"
                 )

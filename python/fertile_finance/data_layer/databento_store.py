@@ -63,6 +63,12 @@ CREATE TABLE IF NOT EXISTS interest (
 CREATE TABLE IF NOT EXISTS deferred (
  feed TEXT, marker TEXT, retry_after INTEGER, PRIMARY KEY(feed,marker)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS archive_review (
+ feed TEXT, day TEXT, symbol TEXT, reason TEXT, PRIMARY KEY(feed,day,symbol)
+) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS retry_revised_listing AFTER INSERT ON definitions BEGIN
+ DELETE FROM archive_review WHERE symbol=NEW.symbol AND day>=NEW.since;
+END;
 CREATE TABLE IF NOT EXISTS imports (
  feed TEXT, key TEXT, PRIMARY KEY(feed,key)
 ) WITHOUT ROWID;
@@ -160,6 +166,10 @@ def references(db, path: Path, kind: str, secret: bytes):
                 raise ValueError("conflicting immutable equity reference")
 
 
+class ListingConflict(ValueError):
+    """Only a reviewed change to this symbol's definition can unblock sealing."""
+
+
 def definition(db, secret: bytes, symbol: str, day: date, as_of: int):
     # Apply availability BEFORE picking the latest revision of each listing.
     result = db.execute(
@@ -169,9 +179,9 @@ def definition(db, secret: bytes, symbol: str, day: date, as_of: int):
         (symbol, str(day), str(day), unix_nanos(as_of)),
     ).fetchall()
     if not result:
-        raise ValueError("unlisted")
+        raise ListingConflict("unlisted")
     if len(result) != 1:
-        raise ValueError("ambiguous equity listing")
+        raise ListingConflict("ambiguous equity listing")
     return _verify(secret, "definitions", result[0])
 
 
@@ -330,10 +340,10 @@ def stage(
         instrument = integer(row["instrument_id"], 1 << 32)
         if not instrument:
             raise ValueError("invalid instrument ID")
+        values = canonical(ohlcv(row))
         if opened(symbol, day, instrument):
             # A replay cannot amend or recreate a sealed partition in this series.
             continue
-        values = canonical(ohlcv(row))
         result = db.execute(
             """INSERT OR IGNORE INTO bars VALUES(?,?,?,?,?,?)""",
             (feed, str(day), symbol, slot, values, now),
@@ -412,7 +422,7 @@ def resolve(
             ref["asset"],
             ref["version"],
         ):
-            raise ValueError("equity definition changed")
+            raise ListingConflict("equity definition changed")
         part = Partition(series, symbol + "." + ref["venue"], session_for(day))
         if not info:
             if not history.published(part):

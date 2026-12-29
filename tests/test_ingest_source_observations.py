@@ -271,6 +271,54 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(state_for("retry", "empty", False, False), "failed")
         self.assertEqual(state_for("retry", "unreported", False, False), "failed")
 
+    def test_partition_clocks_filter_before_max_and_ignore_split_parents(self):
+        end = START + HOUR
+        for kind in ("minutes", "options"):
+            path = self.base / f"{kind}-v1.sqlite"
+            with closing(sqlite3.connect(path)) as db:
+                schema = (
+                    "market-minutes.sql" if kind == "minutes" else "option-research.sql"
+                )
+                db.executescript((FIXTURE / schema).read_text())
+                if kind == "options":
+                    db.execute(
+                        """INSERT INTO work(day,root,kind,lo,hi,state,reason)
+                        VALUES('2026-03-20','TEST','ordered',0,4,'split','oversized'),
+                              ('2026-03-20','TEST','ordered',0,2,'split','oversized')"""
+                    )
+                for i, ms in enumerate((end, end + 1, end + 3000, None, end - 1000)):
+                    stamp = ms * 1_000_000 if ms else None
+                    if kind == "minutes":
+                        db.execute(
+                            """INSERT INTO jobs(day,symbol,venue,asset,source,expected,actual,state,updated_ns)
+                            VALUES('2026-03-20',?,'TEST','stock','ibkr',390,390,'complete',?)""",
+                            (f"TEST{i}", stamp),
+                        )
+                    else:
+                        db.execute(
+                            """INSERT INTO work(day,root,kind,lo,hi,state,rows,completed_ns)
+                            VALUES('2026-03-20','TEST','ordered',?,?,'done',1,?)""",
+                            (i, i + 1, stamp),
+                        )
+                    db.commit()
+                    item = self.summary()["collection"][-1]
+                    self.assertEqual(item["expected"], i + 1)
+                    self.assertEqual(item["completed_in_window"], int(i == 4))
+                    self.assertEqual(
+                        item["latest_data_ms"], end - 1000 if i == 4 else None
+                    )
+                    self.assertEqual(item["freshness_ms"], 1000 if i == 4 else None)
+                    self.assertFalse(item["causes"])
+                if kind == "options":
+                    db.execute(
+                        "UPDATE work SET state='blocked', reason='oversized', rows=0 WHERE lo=1"
+                    )
+                    db.execute("UPDATE work SET state='waiting', rows=0 WHERE lo=2")
+                    db.commit()
+                    item = self.summary()["collection"][-1]
+                    self.assertEqual(item["causes"], {"rejected": 1, "waiting": 1})
+                    self.assertEqual((item["blocked"], item["pending"]), (1, 1))
+
     def test_unreported_theta_snapshot_is_not_evidence_of_a_trade_free_day(self):
         for status in (401, 402, 403, 471):
             self.assertEqual(status_error(status), "permission")

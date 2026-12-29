@@ -287,7 +287,13 @@ fn load(db: &Connection, key: &str) -> Result<StudyEntry> {
         )
         .optional()?
         .ok_or(Problem::Missing)?;
-    let (r, plan) = compile_any(&body).map_err(|_| Problem::Unavailable)?;
+    let (r, plan) = compile_any(&body).map_err(|_| {
+        if v4::is_v4_candidate(&body) && format!("{:x}", Sha256::digest(body.as_bytes())) == key {
+            Problem::Invalid
+        } else {
+            Problem::Unavailable
+        }
+    })?;
     if plan.digest != key
         || plan.canonical != body
         || id != plan.research_id
@@ -354,11 +360,22 @@ pub(super) fn list(root: &Path) -> Result<StudyIndex> {
     let mut rows =
         tx.prepare("SELECT digest FROM requests ORDER BY created DESC, digest LIMIT ?1")?;
     let mut items = Vec::new();
+    let mut incompatible = 0;
     for key in rows.query_map([CAPACITY + 1], |row| row.get::<_, String>(0))? {
-        if items.len() >= CAPACITY as usize {
+        if items.len() + incompatible >= CAPACITY as usize {
             return Err(Problem::Unavailable);
         }
-        items.push(load(&tx, &key?)?);
+        match load(&tx, &key?) {
+            Ok(entry) => items.push(entry),
+            Err(Problem::Invalid) => incompatible += 1,
+            Err(other) => return Err(other),
+        }
+    }
+    if incompatible != 0 {
+        eprintln!("research list: {incompatible} incompatible V4 plans omitted");
+        if items.is_empty() {
+            return Err(Problem::Unavailable);
+        }
     }
     Ok(StudyIndex { items })
 }

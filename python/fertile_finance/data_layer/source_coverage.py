@@ -63,40 +63,40 @@ _QUERIES = {
     "ib": """
         SELECT state,cause,actual>0,archive IS NOT NULL,count(*),
           min(CASE WHEN actual>0 THEN day END),max(CASE WHEN actual>0 THEN day END),
-          max(CASE WHEN actual>0 OR state='sparse' THEN updated_ns END),
+          max(CASE WHEN (actual>0 OR state='sparse') AND updated_ns < ?2 THEN updated_ns END),
           sum(CASE WHEN (state='complete' OR (state='sparse' AND
             cause IN ('settled_sparse','no_trade_confirmed')))
-            AND updated_ns >= ? AND updated_ns < ? THEN 1 ELSE 0 END)
+            AND updated_ns >= ?1 AND updated_ns < ?2 THEN 1 ELSE 0 END)
         FROM jobs WHERE source='ibkr' GROUP BY 1,2,3,4
     """,
     "options": """
         SELECT state,reason,rows>0,NULL,count(*),min(CASE WHEN rows>0 THEN day END),
-          max(CASE WHEN rows>0 THEN day END),max(completed_ns),
-          sum(CASE WHEN state IN ('done','empty') AND completed_ns >= ? AND completed_ns < ?
+          max(CASE WHEN rows>0 THEN day END),max(CASE WHEN completed_ns < ?2 THEN completed_ns END),
+          sum(CASE WHEN state IN ('done','empty') AND completed_ns >= ?1 AND completed_ns < ?2
               THEN 1 ELSE 0 END)
-        FROM work GROUP BY 1,2,3,4
+        FROM work WHERE state <> 'split' GROUP BY 1,2,3,4
     """,
     "daily": """
         SELECT state,NULL,chain_count>0,chain_receipt IS NOT NULL AND oi_receipt IS NOT NULL,
-          count(*),min(day),max(day),max(coalesce(oi_ns,chain_ns)),
-          sum(CASE WHEN state='ready' AND oi_ns >= ? AND oi_ns < ? THEN 1 ELSE 0 END)
+          count(*),min(day),max(day),max(CASE WHEN oi_ns < ?2 THEN oi_ns WHEN chain_ns < ?2 THEN chain_ns END),
+          sum(CASE WHEN state='ready' AND oi_ns >= ?1 AND oi_ns < ?2 THEN 1 ELSE 0 END)
         FROM snapshots GROUP BY 1,2,3,4
     """,
     "tape": """
         SELECT 'done',NULL,1,archive IS NOT NULL,count(*),min(day),max(day),
-          max(d.last_ns),NULL FROM tape_series JOIN tape_days d USING(day) GROUP BY 4
+          max(CASE WHEN d.last_ns < ?1 THEN d.last_ns END),NULL FROM tape_series JOIN tape_days d USING(day) GROUP BY 4
     """,
     "events": """
         SELECT 'done',NULL,1,NULL,count(*),date(min(available)/1000000000,'unixepoch'),
-          date(max(available)/1000000000,'unixepoch'),max(recorded),
-          sum(CASE WHEN recorded >= ? AND recorded < ? THEN 1 ELSE 0 END)
+          date(max(available)/1000000000,'unixepoch'),max(CASE WHEN recorded < ?2 THEN recorded END),
+          sum(CASE WHEN recorded >= ?1 AND recorded < ?2 THEN 1 ELSE 0 END)
         FROM events
     """,
 }
 
 
 def _ms(timestamp, end_ms):
-    if type(timestamp) is int and 0 < timestamp <= end_ms * 1_000_000:
+    if type(timestamp) is int and 0 < timestamp < end_ms * 1_000_000:
         return timestamp // 1_000_000
     return None
 
@@ -107,7 +107,9 @@ def _snapshot(path, kind, start, end, archive, research):
     bounds = []
     observed = []
     expected = actual = pending = blocked = archived = completed = 0
-    args = () if kind == "tape" else (start * 1_000_000, end * 1_000_000)
+    args = (
+        (end * 1_000_000,) if kind == "tape" else (start * 1_000_000, end * 1_000_000)
+    )
     with ingest_status._open_ro_sqlite(path) as db:
         # Keep a large or busy ledger from monopolizing a reporting process.
         deadline = monotonic() + 2

@@ -310,7 +310,11 @@ def build_attribution_breakdown(
                 continue
 
             unknown_reasons: list[str] = []
-            fee_missing = any(not bool(r["fee_known"]) for r in b_rows)
+            fee_missing = any(
+                not bool(r["fee_known"])
+                or (r["fee"] is None and int(r["filled_shares"]) != 0)
+                for r in b_rows
+            )
             quote_missing = any(not bool(r["quote_known"]) for r in b_rows)
             if bucket == active_venue_bucket and missing_position_quote:
                 quote_missing = True
@@ -318,6 +322,11 @@ def build_attribution_breakdown(
                 unknown_reasons.append("missing_fee")
             if quote_missing:
                 unknown_reasons.append("missing_quote")
+            if any(
+                r["realized_pnl"] is None and int(r["filled_shares"]) != 0
+                for r in b_rows
+            ):
+                unknown_reasons.append("missing_realized_pnl")
             if bucket == active_venue_bucket and not is_reconciled:
                 unknown_reasons.append("unreconciled_state")
 
@@ -337,7 +346,7 @@ def build_attribution_breakdown(
                     )
                 )
                 realized_sum: Decimal | None
-                if fee_missing or (bucket == active_venue_bucket and not is_reconciled):
+                if unknown_reasons:
                     realized_sum = None
                 elif bucket == active_venue_bucket and not b_rows:
                     # Fall back to durable sub-account ledger realized PnL when no extra rows exist.
@@ -353,20 +362,14 @@ def build_attribution_breakdown(
                     )
                     realized_sum = sub_realized
                 else:
-                    if any(
-                        r["realized_pnl"] is None and int(r["filled_shares"]) != 0
-                        for r in b_rows
-                    ):
-                        realized_sum = None
-                    else:
-                        realized_sum = sum(
-                            (
-                                exact_decimal(r["realized_pnl"])
-                                for r in b_rows
-                                if r["realized_pnl"] is not None
-                            ),
-                            ZERO,
-                        )
+                    realized_sum = sum(
+                        (
+                            exact_decimal(r["realized_pnl"])
+                            for r in b_rows
+                            if r["realized_pnl"] is not None
+                        ),
+                        ZERO,
+                    )
 
                 unreal_val: Decimal | None = ZERO
                 if bucket == active_venue_bucket:

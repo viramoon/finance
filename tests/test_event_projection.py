@@ -3,11 +3,13 @@
 from dataclasses import asdict, replace
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 import test_macro_archive as fixture
 
 from fertile_finance.core.macro_event import FIELDS, row_digest
 from fertile_finance.core.research_plan import decode, digest, encode
 from fertile_finance.domain.decision_window import decision_signal
+from fertile_finance.runtime.research.macro_projection import join
 from fertile_finance.core.study_evidence import EvidencePlan, sample_request
 from fertile_finance.domain.event_trial import evaluate_events
 from fertile_finance.runtime.research.distributed import launch, parser
@@ -283,6 +285,96 @@ class JoinedInput(unittest.TestCase):
         self.assertEqual(
             self.history.read(event["available_ns"])[0]["details"], event["details"]
         )
+
+    def test_split_policy_arrivals_excluded_for_both_anchors_and_metric_order(self):
+        req = replace(
+            sample_request("decision-window-v1", 4102444800),
+            visibility="recorded",
+            snapshot="0" * 64,
+        )
+        row = next(_synthetic_rows(req))
+        prior, current = [
+            {k: e[k] for k in FIELDS} for e in row["observation"].pop("events")
+        ]
+        del row["recorded_ns"], row["available_ns"]
+        at = int(current["available_ns"])
+        for second in ("upper", "ceiling"):
+            self.history = fixture.MacroHistory()
+            self.history.setUp()
+            self.addCleanup(self.history.doCleanups)
+            base = prior | {"series": second}
+            event = current | {"series": second}
+            other = event | {"measure": second, "previous": "100", "value": "99"}
+            with patch(
+                "fertile_finance.data_layer.macro_archive.time_ns", return_value=at - 1
+            ):
+                self.history.publish(
+                    [base | {"value": "80"}, base | {"measure": second, "value": "100"}]
+                )
+            event.update(previous="80", value="81")
+            with patch(
+                "fertile_finance.data_layer.macro_archive.time_ns", return_value=at
+            ):
+                self.history.publish([event])
+            with patch(
+                "fertile_finance.data_layer.macro_archive.time_ns", return_value=at + 1
+            ):
+                pin = self.history.publish([other])
+            for offset, anchor in enumerate((event, other)):
+                item = (
+                    row
+                    | {k: anchor[k] for k in ("series", "period", "measure")}
+                    | {
+                        "event_sha256": row_digest(anchor),
+                        "decision_ns": str(at + offset),
+                    }
+                )
+                result = join(item, req, self.history.archive.read, pin)
+                projected = result["observation"]
+                if offset == 0:
+                    self.assertEqual(projected, {"gap": "insufficient_evidence"})
+                else:
+                    self.assertEqual(
+                        decision_signal(projected["events"], "recorded", at + 1),
+                        "insufficient_evidence",
+                    )
+                public = join(
+                    item | {"decision_ns": str(at)},
+                    replace(req, visibility="public"),
+                    self.history.archive.read,
+                    pin,
+                )
+                self.assertEqual(
+                    decision_signal(public["observation"]["events"], "public", at),
+                    "insufficient_evidence",
+                )
+
+    def test_duplicate_policy_tapes_rejected_before_output(self):
+        req = replace(
+            sample_request("decision-window-v1", 4102444800), snapshot="0" * 64
+        )
+        row = next(_synthetic_rows(req))
+        events = row["observation"].pop("events")
+        pin = self.history.publish([{k: e[k] for k in FIELDS} for e in events])
+        del row["recorded_ns"], row["available_ns"]
+        event = events[-1]
+        row.update({k: event[k] for k in ("series", "period", "measure")})
+        row["event_sha256"] = event["row_sha256"]
+        raw = encode(row | {"ref": "1" * 64}) + b"\n"
+        row["observation"]["marks"][-1]["price"] = "101"
+        raw += encode(row | {"ref": "2" * 64}) + b"\n"
+        output = self.area / "blocked"
+        with self.assertRaisesRegex(ValueError, "Duplicate policy"):
+            self.invoke(
+                "macro-input",
+                output=output,
+                spec=self.write("policy-spec", asdict(req)),
+                tape=self.write("policy-tape", raw),
+                tape_sha256=digest(raw),
+                config=self.history.config,
+                checkpoint=pin,
+            )
+        self.assertFalse(output.exists())
 
     def test_publish_decisions_joins_only_the_earlier_matching_metric_and_group(self):
         req = replace(

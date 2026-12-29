@@ -572,7 +572,11 @@ def _marks_and_positions(balance, book):
             p = replace(
                 p,
                 cost=derived(basis / p.quantity),
-                unrealized=derived(p.value - basis) if p.value is not None else None,
+                unrealized=(
+                    derived(p.value - basis * p.instrument.multiplier)
+                    if p.unrealized is None and p.value is not None
+                    else p.unrealized
+                ),
             )
         items.append(p)
     pl = balance.unrealized

@@ -9,8 +9,8 @@
 | 对象 | 绑定与责任 |
 | --- | --- |
 | [合约与槽位](../python/fertile_finance/core/web3_types.py) | 一个槽位绑定同一环境下的账户、产品和合约。盘口量及订单量使用合约数，乘合约乘数后得到基币量。现货禁止裸卖空。价格、数量、费用与时间只接受精确数值，拒绝浮点。 |
-| [策略组](../python/fertile_finance/domain/cross_account_group.py) | 每个槽位独立核算现金、库存、杠杆和维持保证金。组按基币分别汇总有符号数量，不能用不同币种互抵。挂单未成部分仍占用额度，分别校验仅买单或仅卖单成交的结果。 |
-| [执行门禁](../python/fertile_finance/runtime/web3_execution_gate.py) | 每个本地执行进程持有一个 SQLite WAL 门禁，跨组自成交检查必须共用同一库。先原子预留，后路由。确认成交扣减余量，只有终态才释放未成部分。发送超时保留未知预留。 |
+| [策略组](../python/fertile_finance/domain/cross_account_group.py) | 每个槽位独立核算现金、库存、杠杆和维持保证金。组按基币分别汇总有符号数量，不能用不同币种互抵。挂单未成部分仍占用额度，每个基币分别取不成交、仅买成交、仅卖成交中的最坏敞口，再按美元绝对值求和。 |
+| [执行门禁](../python/fertile_finance/runtime/web3_execution_gate.py) | 每个本地执行进程持有一个 SQLite WAL 门禁，跨组自成交检查必须共用同一库。先原子预留，后路由。确认成交扣减余量，只有终态才释放未成部分。发送超时保留未知预留。成交或资金费写入失败时，持仓、费用与去重状态随 SQLite 事务一起回滚，允许用原回报重试。 |
 | [客户端路由与监管](../python/fertile_finance/runtime/web3_venues.py) | 按槽位显式指定执行 ClientId，同场所多个账户使用独立 StrategyId 与逻辑场所路由。不得依赖实际 Venue 的默认客户端。锁定内核的限制见 [上游需求 #247](https://github.com/viramoon/finance/issues/247)。 |
 | [策略事件](../python/fertile_finance/runtime/web3_strategy.py) | 组内串行消费盘口、标记价、费率、成交与终态。先更新账本和预留，再推进协调器。订单号与成交号共同去重。迟到成交照实入账并冻结，账户或方向不符时停止并对账。 |
 

@@ -420,6 +420,95 @@ class Web3GateTests(unittest.TestCase):
             self.gate.reserve_maker_quotes(g, (bid, ask), NOW)
         self.assertEqual(self.gate.pending(g), ())
 
+    def test_each_asset_can_fill_independently_with_existing_quotes(self):
+        left = slot("left")
+        right = AccountSlotLedger(
+            "right",
+            replace(left.spec, base_asset="ALT", instrument_id="ALT"),
+            left.environment,
+            D(120),
+            D(3),
+        )
+        right.update_mark(D(100))
+        left.record_fill("buy", D(1), D(100), fee=D(0))
+        right.record_fill("sell", D(1), D(100), fee=D(0))
+        g = self.register(group_of(left, right, max_net_inventory_usd=D(250)))
+        grow = order("grow", post_only=True)
+        close = order("close", "right", post_only=True, reduce_only=True)
+        with self.blocked("max_net_inventory_exceeded"):
+            self.gate.reserve_maker_quotes(g, (grow, close), NOW)
+        self.gate.reserve_maker_quotes(g, (close,), NOW)
+        with self.blocked("max_net_inventory_exceeded"):
+            self.gate.reserve_maker_quotes(g, (grow,), NOW)
+        self.gate.reserve_maker_quotes(g, (replace(grow, qty=D("0.5")),), NOW)
+        self.gate.record_fill(g, "grow", "edge", D("0.5"), D(100), NOW)
+        self.assertEqual(g.unhedged_notional_usd(NOW), D(250))
+        self.gate.preflight(g, NOW)
+
+    def test_true_reduction_can_resolve_an_existing_excess(self):
+        left = slot("left")
+        left.record_fill("buy", D(2), D(100))
+        g = self.register(group_of(left, max_net_inventory_usd=D(100)))
+        close = order("close", side="sell", reduce_only=True)
+        self.gate.reserve_hedge_leg(g, close, NOW)
+        self.assertEqual(self.gate.pending(g), (close,))
+
+    def test_failed_writes_rollback_the_ledger_and_retry_once(self):
+        left = slot("left")
+        g = self.register(group_of(left))
+        bid = order("bid", qty=2, post_only=True)
+        self.gate.reserve_maker_quotes(g, (bid,), NOW)
+        db = self.gate._db
+
+        @contextmanager
+        def inject(statement):
+            db.execute(
+                f"CREATE TEMP TRIGGER fail BEFORE {statement} "
+                "BEGIN SELECT RAISE(ABORT,'injected'); END"
+            )
+            try:
+                with self.assertRaisesRegex(sqlite3.IntegrityError, "injected"):
+                    yield
+            finally:
+                db.execute("DROP TRIGGER fail")
+
+        def fill():
+            return self.gate.record_fill(g, "bid", "f1", D(1), D(100), NOW)
+
+        for point in (
+            "INSERT ON fills",
+            "UPDATE ON reservations",
+            "INSERT ON web3_risk_audit_log",
+            "UPDATE ON risk_state",
+        ):
+            with self.subTest(point=point), inject(point):
+                fill()
+            self.assertEqual((left.position_qty, left.maker_rebates_earned), (0, 0))
+            self.assertEqual(self.gate.pending(g), (bid,))
+            self.assertEqual(db.execute("SELECT count(*) FROM fills").fetchone(), (0,))
+        self.assertTrue(fill())
+        self.assertFalse(fill())
+        self.assertEqual((left.position_qty, left.maker_rebates_earned), (1, D("0.1")))
+        self.assertEqual(self.gate.pending(g), (replace(bid, qty=D(1)),))
+
+        def fund():
+            return self.gate.record_funding(
+                g, "left", "fund1", NOW // 1_000_000, D(1), D(100), D("0.01"), NOW
+            )
+
+        with inject("INSERT ON web3_risk_audit_log"):
+            fund()
+        self.assertFalse(left.funding_settlements)
+        self.assertEqual(left.funding_pnl, 0)
+        self.assertEqual((fund(), fund(), left.funding_pnl), (-1, 0, -1))
+        self.assertEqual(
+            db.execute(
+                "SELECT action FROM web3_risk_audit_log "
+                "WHERE action IN ('fill','funding') ORDER BY id"
+            ).fetchall(),
+            [("fill",), ("funding",)],
+        )
+
     def test_first_fill_starts_unhedged_timer_and_offset_resets_it(self):
         g = self.register(
             group_of(

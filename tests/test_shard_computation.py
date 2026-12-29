@@ -103,6 +103,47 @@ class ComputeTest(unittest.TestCase):
                 (Decimal(total), n),
             )
 
+    def test_regular_and_legacy_bar_labels_are_equivalent_across_shards(self):
+        for labels in (
+            ("bar", "bar"),
+            ("regular_bar", "regular_bar"),
+            ("bar", "regular_bar"),
+        ):
+            rows = tuple(
+                {"close_px": Decimal("120.75") + i, "gap_status": labels[i % 2]}
+                for i in range(4)
+            )
+            rows += (
+                {"close_px": Decimal("999"), "gap_status": "gap"},
+                {"close_px": None, "gap_status": "regular_bar"},
+            )
+            for count in (1, 2):
+                result = [
+                    local(
+                        bind(
+                            self.program,
+                            replace(self.source, rows=rows),
+                            experiment=self.experiment,
+                            index=i,
+                            shards=count,
+                        ),
+                        attempt="7" * 64,
+                    )
+                    for i in range(count)
+                ]
+                self.assertEqual(sum(r.observations for r in result), 4)
+                self.assertEqual(sum(r.rejected for r in result), 2)
+                self.assertEqual(sum(r.total_units for r in result), 489_000_000)
+        with self.assertRaisesRegex(ValueError, "excess_precision"):
+            self.work(
+                replace(
+                    self.source,
+                    rows=(
+                        {"close_px": Decimal("0.0000001"), "gap_status": "regular_bar"},
+                    ),
+                )
+            )
+
     def test_local_reference_independent_remote_reduction_and_attempt_binding(self):
         first = self.work(self.source)
         other = self.work(replace(self.source, rows=({"close_px": Decimal(203)},)))

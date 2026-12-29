@@ -113,6 +113,53 @@ class StrategyLabTests(unittest.TestCase):
             places=16,
         )
 
+    def test_relu_output_cancellation_is_invariant_to_order(self):
+        w = "999999999999999999"
+        expected = None
+        for hidden, output in (
+            ([w, "1", w], [w, "1", "-" + w]),
+            ([w, w, "1"], [w, "-" + w, "1"]),
+        ):
+            params = config(mode="neural", threshold="0.5")
+            params["neural"].update(
+                weights=[[x, "0"] for x in hidden],
+                bias=["0"] * 3,
+                output=output,
+                activation="relu",
+            )
+            result = evaluate(self.sample, params)
+            signal = next_signal(self.sample, params, training_periods=5, equity="1000")
+            self.assertEqual(signal["score"], "1")
+            self.assertTrue(signal["enter"])
+            self.assertEqual(result["metrics"]["trades"], 8)
+            self.assertEqual(result["validation_metrics"]["trades"], 3)
+            if expected is not None:
+                self.assertEqual((result, signal), expected)
+            expected = result, signal
+
+    def test_relu_hidden_cancellation_matches_linear_and_strict_threshold(self):
+        weights = ["100.0000000000000001", "-100"]
+        for row in self.sample:
+            row["factors"] = {"one": weights[0], "two": "100.0000000000000002"}
+        for threshold, bias, entering in (
+            ("0", "0", True),
+            ("0", "-0.0000000000000001", False),
+            ("0.0000000000000001", "0", False),
+        ):
+            params = config(mode="neural", weights=weights, threshold=threshold)
+            params["neural"].update(weights=[weights], activation="relu", bias=[bias])
+            signal = next_signal(self.sample, params, training_periods=5, equity="1000")
+            self.assertEqual(signal["enter"], entering)
+            if bias == "0":
+                params["mode"] = "linear"
+                self.assertEqual(Decimal(signal["score"]), Decimal("1e-32"))
+                self.assertEqual(
+                    signal,
+                    next_signal(self.sample, params, training_periods=5, equity="1000"),
+                )
+            else:
+                self.assertEqual(signal["score"], "0")
+
     def test_ordered_gate_and_strict_threshold(self):
         params = config(mode="sequential", gates=["1", "0"])
         self.assertEqual(evaluate(self.sample, params)["metrics"]["trades"], 8)

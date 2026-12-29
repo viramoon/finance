@@ -210,3 +210,35 @@ fn rejected_overflow_leaves_all_volume_states_at_the_last_commit() {
     value(&retried[0], "value", "0");
     assert_eq!(retried[1].values["value"], Decimal::MAX - Decimal::ONE);
 }
+
+#[test]
+fn pvo_has_one_warmup_even_when_zero_volume_delays_the_signal() {
+    let specs = [spec(
+        "pvo",
+        json!({"fast_period":1,"slow_period":2,"signal_period":3}),
+    )];
+    for volumes in [[0, 0, 0, 0, 1, 2, 3, 4], [5; 8]] {
+        let bars: Vec<_> = volumes
+            .iter()
+            .enumerate()
+            .map(|(n, &v)| bar(2, n as i64, 100, 100, 100, v))
+            .collect();
+        let rows = batch(&specs, &bars).unwrap();
+        let mut engine = IndicatorEngine::new(&specs);
+        for (i, b) in bars.iter().enumerate() {
+            let expected = if i < 3 {
+                ValueStatus::Warmup
+            } else if volumes[0] == 0 && i < 6 {
+                ValueStatus::Undefined
+            } else {
+                ValueStatus::Ready
+            };
+            let preview = engine.preview(b).unwrap();
+            let closed = engine.push_closed(b).unwrap();
+            assert_eq!(closed, rows[i]);
+            assert_eq!(preview[0].status, expected);
+            assert_eq!(closed[0].status, expected);
+            assert_eq!(preview[0].values, closed[0].values);
+        }
+    }
+}

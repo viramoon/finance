@@ -1,6 +1,7 @@
 """Paper observation gate on completed NY sessions. No trading actions."""
 
 from decimal import Decimal as D
+from fractions import Fraction
 import json
 from typing import TypedDict
 
@@ -24,6 +25,13 @@ def coverage_details(c):
         unmatched_base=c["base"] - c["matched"],
         unmatched_other=c["other"] - c["matched"],
     )
+
+
+def meets(numerator, denominator, threshold):
+    """Compare raw evidence exactly, independently of display rounding."""
+    if numerator is None or denominator is None or D(denominator) <= 0:
+        return False
+    return Fraction(D(numerator)) >= Fraction(D(denominator)) * Fraction(threshold)
 
 
 def check(
@@ -102,13 +110,19 @@ def check(
                 task = next((r for r in report["sources"] if r["kind"] == method), None)
                 if not task or task["ready"] + task["empty"] != task["total"]:
                     issues.append(f"{method}_incomplete")
-            reverse = detail["reverse_coverage"]
-            if reverse is None or D(reverse) < limits["coverage"]:
+            if not meets(c["matched"], c["base"], limits["coverage"]):
                 issues.append("reverse_coverage")
             if c["signed"] < minimum:
                 issues.append("insufficient_sample")
-            for metric, threshold in limits.items():
-                if c[metric] is None or D(c[metric]) < threshold:
+            counts = {
+                "coverage": ("matched", "other"),
+                "agreement": ("agreed", "signed"),
+                "weighted": ("agreed_premium", "premium"),
+            }
+            for metric, (numerator, denominator) in counts.items():
+                if c[metric] is None or not meets(
+                    c.get(numerator), c.get(denominator), limits[metric]
+                ):
                     issues.append(metric)
         inspected.append(dict(day=day, issues=issues, **detail))
     merged = merge_audit(

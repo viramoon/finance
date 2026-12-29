@@ -111,6 +111,18 @@ def _index(
         lane(event),
         nanos(event["available_ns"]),
     )
+    if key[3] == "calendar":
+        # Pre-upgrade indexes stored moves as forecast and other ICS rows as
+        # observations. Never duplicate an immutable receipt under its new lane.
+        for prior, frame in db.execute(
+            """SELECT digest,frame FROM events WHERE series=? AND measure=? AND period=?
+               AND available=? AND lane!='calendar'""",
+            (*key[:3], key[4]),
+        ):
+            if lane(document(frame)) == "calendar":
+                if prior != checksum:
+                    raise ValueError("ambiguous macro vintage; quarantine this batch")
+                return checksum, 0
     added = db.execute(
         """INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?,?)
            ON CONFLICT DO NOTHING""",
@@ -337,7 +349,9 @@ def query(
         filters.append(
             """NOT EXISTS(SELECT 1 FROM events AS f
             WHERE f.series=e.series AND f.measure=e.measure AND f.period=e.period
-            AND f.lane=e.lane AND f.available>e.available AND f.available<=:cutoff
+            AND (CASE WHEN e.measure='schedule' THEN logical_lane(f.frame)=logical_lane(e.frame)
+                      ELSE f.lane=e.lane END)
+            AND f.available>e.available AND f.available<=:cutoff
             AND f.batch<=:sequence"""
             + (" AND f.recorded<=:cutoff" if visibility == "recorded" else "")
             + ")"
@@ -373,5 +387,10 @@ def query(
     ) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("PRAGMA temp_store=MEMORY")
+        # Interpret previous and current calendar indexes without rewriting a
+        # signed checkpoint. Reviewed forecasts retain their separate lane.
+        db.create_function(
+            "logical_lane", 1, lambda frame: lane(document(frame)), deterministic=True
+        )
         for raw, recorded, batch, checksum in db.execute(sql, params):
             yield document(raw), recorded, batch, checksum.hex()

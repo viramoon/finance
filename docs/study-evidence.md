@@ -44,7 +44,7 @@ PYTHONPATH=python python3 -B -m unittest discover -s tests -p 'test_*event*.py' 
 |`expiry-pricing-v1` / `expiry`|`spot,strike,iv,rate,bid,ask,size,tick,right,quote_ns,expiry_ns,settlement`。`right` 为 `call` 或 `put`|指数欧式单腿、同日常规收盘到期。以 ask 买入，验证 IV 价格包络、最小价位及整数可用量。短腿、多腿同步深度、冲击和净信用须另有逐腿证据。仅有汇总时保留待数据|
 |`intraday-direction-v1` / `intraday`|`prediction,entry_ns,entry,exit,session_close_ns`|严格半小时，入场满足延迟，分美东时段。投影端从锁定 XNYS 取实际开收市，包括提前收市。跨段、重叠与延迟缺口单列|
 |`event-surprise-v1` / `macro` 或 `earnings`|`events,marks`。价格点只有 `ts_ns,price`。事件含 `macro.v1` 和本次归档注记|同源同序列、单位、期间和口径。只比事前快照与已核实的首报。调查、事后共识、SEC 接收、不同拆股口径不足以建立这对证据|
-|`decision-window-v1` / `macro`|`events,marks`。同一利率序列在该时刻共同公布的决定和每个指标严格在公布前可见的最近观测|仅核对利率决定。上调对应 -1，下调对应 +1。同批指标方向须一致。无变化、非点值、单位或前值不符、缺报均不入有效样本。不能解释为公告意外值|
+|`decision-window-v1` / `macro`|`events,marks`。同一利率序列在该时刻共同公布的决定和每个指标严格在公布前可见的最近观测|仅核对利率决定。上调对应 -1，下调对应 +1。同批指标方向须一致。同源同序列同一发布时间只允许一条市场带。在固定检查点按发布时间核对成组范围，收录时钟下缺少同批成员时只投影 `insufficient_evidence`，不同收录时刻的分批决定不可计分。无变化、非点值、单位或前值不符、缺报均不入有效样本。不能解释为公告意外值|
 |`news-window-v1` / `news`|`prediction,entry_ns,entry,exit,event`|消息的目标、核验、修订、撤回和可见性随记录核查，内容正文不进入分发。信号由事前固定的获准方法提供，不执行文本或新闻脚本|
 
 单独的 `prediction` 方向为 -1 或 1，`outcome` 允许 0 表示无方向，概率的 `outcome` 必须为 0 或 1。研究员须提供可核对的原始时间、当时基准和报价，不可把今天的选择回填进早期记录。`train`、`validation` 的日期间允许为最长标签留出空档。用经过核准的交易带证明可成交性，普通收盘序列不能冒充当时买卖盘。

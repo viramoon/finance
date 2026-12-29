@@ -177,6 +177,7 @@ def run_backtest(
                 "invalid_risk_free", "Use a bound series, RiskFreeSeries or None"
             )
         session.require(instruments, benchmark, rf is not None, start, end)
+        universe = session.checked_universe(universe)
         risk_free = _risk_free(session) if rf is not None else None
         assets = tuple(
             PortfolioAsset.from_session(

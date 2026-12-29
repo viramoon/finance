@@ -57,7 +57,7 @@ Path("manifest-" + sha256(data).hexdigest() + ".json").write_bytes(data)
 - 先核对研究池，再核对[双副本归档](history-archive.md)和本地原始证据。三路按小批次交替核对，单独补传未同步分区。采集端离线时仍可使用获准的现有分区和冷归档。正股本地账本尚未恢复时，只依据已认证的交接水位和当日名录定位存档，不猜测交易场所。仅为剩余缺口登记[Databento 或 IBKR](integrations/market-ingest.md)或[ThetaData](integrations/option-history.md)需求。拒权、无效合约或重试耗尽会阻断严格任务。暂时离线、缺授权信号、限流、未闭合或仍待重试均不能据此部分放行。
 - `DISCOVERED` 和 `CHECKING_DATA` 后按实际缺口显示 `PULLING_DATABENTO`、`PULLING_IBKR`、`PULLING_THETADATA` 或 `PULLING_BOTH`（多源）。每批完成就归档和补传。`SYNCING_CLOUD` 后进入 `READY_FOR_COLAB`，排队时定期复查外部补传。派发前再查全部文件摘要。此时丢失的文件只允许从已授权存档或本地副本补传，仍须匹配原摘要。本地先记 `active_session`，核对 `research-out/claim-<manifest_sha256>.json` 后才允许申请。重复任务不重开，代号冲突另写 `CONFLICT`。
 - `google-colab-cli 0.8.1` 仅上传 `payload.zip` 和解析后的 `manifest.json`，固定加载器在 VM 内按摘要取 `inputs.json` 与明文 Parquet，目录为 `/content/data`。解析清单包含实际 `symbols`、`option_roots`、明确的 `excluded` 列表与截止时间。脚本的第一个参数为该清单路径，工作目录为 `/content/study`。Notebook 在 VM 中通过 Jupyter 执行。结果写入 `/content/outputs`，远端打包为 `outputs-<摘要>.zip`，写入绑定认领摘要的 `result-<摘要>.json`。
-- `RUNNING_COLAB` 期间允许继续核对其他任务。执行返回后在剩余时限内核对结果和产出 ID，随后强制回收。异常、超时或重启都先回收，再从回执对账。控制端回执为 `receipt-<manifest_sha256>.json`，含终态、缺失明细、排除代码和结果摘要。终态清理属于自己的需求，保留共享作业和来源拒绝。回执断线重试只写相同字节。
+- `RUNNING_COLAB` 期间允许继续核对其他任务。执行返回后在剩余时限内核对结果和产出 ID，随后强制回收。异常、超时或重启都先回收，再从回执对账。取消与超时原因在回收前单独落盘，临时离线不会将其覆盖。核实有效产物后仍以成功回执为准。每次提交分区时同步更新已核验、必需与排除计数。控制端回执为 `receipt-<manifest_sha256>.json`，含终态、缺失明细、排除代码和结果摘要。终态清理属于自己的需求，保留共享作业和来源拒绝。回执断线重试只写相同字节。
 
 ## 外部清洗回执（#245）
 
@@ -249,15 +249,15 @@ job run --grant "$CONTROL_GRANT" --validation-only --allow-colab --colab-account
    - 派单器优先使用 `PolicyGrantLedger`（`study-policy-grant.v1`）自动派生请求绑定授权并扣减滚动日额度，同时保留逐任务手工 `study-grant.v2` 回退。
    - 派往 Colab 前逐一核验计划引用的全部数据集与上游因子 `Envelope` 必须处于 `visibility_partition == "dev"` 且同时具备 `hosted_colab == True` 与 `cross_device == True`。若任一对象 `hosted_colab == False`，立即阻断 Colab 派发（零会话分配），在 `research-out` 写入 `routes/<plan_digest>.json` 标记 `"route_to_local_node_only"` 及明确限制原因，交由在线 `data_local` / 24h 研究节点认领。
 3. **`colab new` 前的短租约仲裁与多会话 SQLite WAL 配额账本（`colab_sessions.sqlite`）**：
-   - 计划按 `1..max_parallel_shards` 确定性切分为并行矩阵/试验分片。**在执行 `colab new` 产生 GPU 计费前**，先在 `research-out` 执行读-写-读回校验短租约仲裁：若在线 24h 研究节点已持有有效短租约则跳过 `colab new` 并监控租约到期；仅当 24h 节点离线超时未提交分片回执时才无缝接管。
+   - 计划按 `1..max_parallel_shards` 确定性切分为并行矩阵/试验分片。**在执行 `colab new` 产生 GPU 计费前**，先在 `research-out` 执行读-写-读回校验短租约仲裁：若在线 24h 研究节点已持有有效短租约则跳过 `colab new` 并监控租约到期；排队结束和每次重试时，按当前时间复核分片回执、租约编号、计划有效期与生产健康信号。过期且无人接管的分片重新仲裁，回执记录实际完成时间。
    - 以 WAL 模式的 `colab_sessions.sqlite` 替代单会话 `active.json`，原子追踪 `session_name`、`endpoint`、`account_digest`、`plan_digest`、`shard_id`、`allocated_tier`、`estimated_vram_mb`、`reserved_cu` / `actual_cu`、`lease_expires_at`、`pre_existing_endpoints` 与生命周期状态，严格受 `max_concurrent_sessions` 和计算单元（CU）预算上限约束。
    - 联动 `vram_scheduler.py` 按成本递增尝试候选 GPU 档位（`T4`、`L4`、`A100`、`H100`）：遇缺货顺延下一候选档位，遇运行期 CUDA OOM 在 `finally` 释放旧会话后自动对半缩减 `block_shape` / `batch_size`，仅当 `compute == "prefer_gpu"` 且 `cpu_fallback == True` 时受控回退 CPU；校验步骤可在抢占后从独立校验目录续跑。实际列计算按未提交分片重试。
 4. **受限 Drive `dev` 分区直拉与 Holdout 零上传保证**：
    - **严禁**调用 `google.colab.drive.mount`、严禁挂载 `/content/drive`、严禁注入 `history-drive` 主 `rclone crypt` 密钥、严禁上传或拉取任何 `holdout` 分区（`Machine` / `Colab` 在 `forbid_remote_holdout=True` 或 `research.v4` 下同样硬拦截 `holdout.bin` 上传）。
    - 每个临时会话仅获注目录严格锁定到 `dev` 研究快照根目录（`root_folder_id`）、短期有效且只读的 `ScopedDevPullContext`，直接调用 `pull_research_partitions` 按需拉取目标列与时间窗分区并逐文件校验 SHA-256。
 5. **两阶段环境探测与哈希锁定 Wheelhouse 自举（`colab_bootstrap.py`）**：
-   - **阶段一（`probe_host`）**：用纯标准库快速探测 Python 版本、`nvidia-smi` 驱动与 CUDA 版本、可用显存/磁盘，以及预装大包（`torch`、`cupy`、`numpy`、`scipy`、`pyarrow`）版本；版本兼容时直接原地复用，避免重装数 GB 轮子。
-   - **阶段二（`bootstrap_missing_wheels` + `smoke_selfcheck`）**：对缺失或版本不匹配的依赖（如 `polars`、`exchange_calendars`、`optuna`、`safetensors`），仅从只读 Drive wheel 缓存目录按 `colab-wheel-manifest.v1` 拉取并逐文件核验字节长度与 SHA-256，随后以 `--no-index --no-deps --require-hashes` 离线安装（严禁任意未审查安装命令或外部包源 URL），再运行导入与矩阵算子冒烟自检，将环境与 wheel 摘要记入分片回执；**任一初始化步骤失败立即中止并调用 `colab stop` 销毁实例**。
+   - **阶段一**通过分配的会话运行 `colab_session_worker.py`，按会话名、端点及一次性随机值核对下载报告。用纯标准库快速探测 Python 版本、`nvidia-smi` 驱动与 CUDA 版本、可用显存/磁盘，以及预装大包（`torch`、`cupy`、`numpy`、`scipy`、`pyarrow`）版本；版本兼容时直接原地复用，避免重装数 GB 轮子。
+   - **阶段二（`bootstrap_missing_wheels` + `smoke_selfcheck`）**：对缺失或版本不匹配的依赖（如 `polars`、`exchange_calendars`、`optuna`、`safetensors`），仅从只读 Drive wheel 缓存目录按 `colab-wheel-manifest.v1` 拉取并逐文件核验字节长度与 SHA-256，随后以 `--no-index --no-deps --require-hashes` 离线安装（严禁任意未审查安装命令或外部包源 URL），在同一远程会话中执行安装、导入与矩阵算子冒烟自检，将环境与 wheel 摘要记入分片回执；**任一初始化步骤失败立即中止并调用 `colab stop` 销毁实例**。
 6. **`finally` 强制销毁与孤儿会话清道夫（`colab_reaper.py`）**：
    - 所有正常完成、超时、运行异常、策略撤权与取消路径均在 `finally` 中擦除临时拉取令牌与本地暂存文件，执行 `colab stop` 并同时交叉核对 `colab sessions` 与 `colab usage`（`Active assignments`）。
    - 周期性 `OrphanSessionReaper` 对账服务端 `colab sessions` + `colab usage` 与本地 `colab_sessions.sqlite`，立即停止控制端崩溃、断网或服务端延迟分配遗留的 `research-*` 孤儿实例（绝不误停 `pre_existing_endpoints` 中的外部会话），在剩余 CU 低于阈值时发出告警，并原子写出 `research_dispatcher.json`（含 `status`、`active_colab_sessions`、`max_colab_sessions`、`available_tiers`、`remaining_daily_cu`、`low_cu_alert`、`last_orphan_reap_at`、`reaped_orphans` 与 `online_research_nodes`）。

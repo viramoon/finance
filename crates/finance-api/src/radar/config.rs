@@ -148,6 +148,13 @@ impl Config {
                     .is_some_and(|(_, expiry)| today < expiry))
     }
 
+    pub(super) fn positions_enabled(&self) -> bool {
+        !self.references_only && self.ib.as_ref().is_some_and(|c| c.protect_positions)
+    }
+    pub(super) fn local_history_enabled(&self) -> bool {
+        self.local.is_some() && (!self.references_only || self.ib.is_none())
+    }
+
     pub fn scanner(&self) -> Option<&Scanner> {
         if self.references_only {
             return None;

@@ -797,6 +797,7 @@ def _compile_legacy_factor_bundles(
     *,
     batch_slug: str,
     bundle_items: Sequence[tuple[str, bytes, Mapping[str, Any], str]],
+    conflicts: list[dict[str, Any]],
     created_at_ns: int,
 ) -> list[LegacyCompatRecord]:
     grouped: dict[
@@ -805,19 +806,41 @@ def _compile_legacy_factor_bundles(
     ] = {}
     manifest_entries: list[tuple[str, bytes, Mapping[str, Any]]] = []
 
+    disputed: set[tuple[str, str]] = set()
+
+    def register(parts, key, role, piece):
+        existing = parts.get(role)
+        if existing is None:
+            parts[role] = piece
+        elif existing[2] != piece[2]:
+            disputed.add(key)
+            conflicts.append(
+                {
+                    "slot": [
+                        "factor_definition",
+                        _make_object_id("legacy_factors", key[0]),
+                        key[1],
+                    ],
+                    "role": role,
+                    "existing_batch": batch_slug,
+                    "conflicting_batch": batch_slug,
+                    "existing_digest": format_sha256_digest(existing[1]),
+                    "conflicting_digest": format_sha256_digest(piece[1]),
+                    "conflicting_relpaths": [existing[0], piece[0]],
+                }
+            )
+
     for relpath, raw_bytes, doc, role in bundle_items:
         if role == "registry_manifest":
             manifest_entries.append((relpath, raw_bytes, doc))
             continue
         f_slug, ver = _extract_factor_key_and_version(relpath, doc, role)
-        grouped.setdefault((f_slug, str(ver)), {})[role] = (relpath, raw_bytes, doc)
+        key = (f_slug, str(ver))
+        register(grouped.setdefault(key, {}), key, role, (relpath, raw_bytes, doc))
 
     records: list[LegacyCompatRecord] = []
 
     # Process manifest-declared factors and reconcile with sibling bundle files.
-    manifest_declared_meta: dict[
-        tuple[str, str], tuple[str, bytes, Mapping[str, Any]]
-    ] = {}
     for m_relpath, m_bytes, m_doc in manifest_entries:
         raw_factors = m_doc.get("factors", [])
         if isinstance(raw_factors, list):
@@ -827,18 +850,26 @@ def _compile_legacy_factor_bundles(
                 f_slug, ver = _extract_factor_key_and_version(
                     m_relpath, entry, "manifest"
                 )
-                manifest_declared_meta[(f_slug, str(ver))] = (m_relpath, m_bytes, entry)
-                grouped.setdefault((f_slug, str(ver)), {})
+                key = (f_slug, str(ver))
+                register(
+                    grouped.setdefault(key, {}),
+                    key,
+                    "manifest_entry",
+                    (m_relpath, m_bytes, entry),
+                )
 
     for (f_slug, ver_str), parts in sorted(grouped.items()):
+        if (f_slug, ver_str) in disputed:
+            continue
+        manifest = parts.pop("manifest_entry", None)
         relpaths: list[str] = []
         sha_map: dict[str, str] = {}
         old_refs: list[str] = [f"legacy_factor:{f_slug}@{ver_str}"]
         merged_meta: dict[str, Any] = {}
         roles_present = sorted(parts.keys())
 
-        if (f_slug, ver_str) in manifest_declared_meta:
-            m_rel, m_raw, m_entry = manifest_declared_meta[(f_slug, ver_str)]
+        if manifest is not None:
+            m_rel, m_raw, m_entry = manifest
             relpaths.append(m_rel)
             sha_map[m_rel] = format_sha256_digest(m_raw)
             old_refs.append(f"factor_registry_manifest:{f_slug}@{ver_str}")
@@ -990,7 +1021,7 @@ def _compile_legacy_factor_bundles(
                 is_failed_run=is_failed,
                 diagnostics={
                     "roles_present": roles_present,
-                    "has_manifest_entry": (f_slug, ver_str) in manifest_declared_meta,
+                    "has_manifest_entry": manifest is not None,
                 },
             )
         )
@@ -1012,6 +1043,7 @@ def _read_legacy_card(
     raw_bytes: bytes,
     doc: Mapping[str, Any],
     source_refs_by_hint: Mapping[str, ObjectRef],
+    card_index: int | None,
     created_at_ns: int,
 ) -> LegacyCompatRecord:
     source_sha = format_sha256_digest(raw_bytes)
@@ -1081,10 +1113,11 @@ def _read_legacy_card(
         topics=("legacy_research_card",),
         storage_relpath=f"originals/{batch_slug}/{relpath}",
     )
+    locator = relpath if card_index is None else f"{relpath}#card-{card_index}"
     old_refs: list[str] = [
         f"card:{research_id}@v{version}",
-        f"legacy_card:{batch_slug}/{relpath}",
-        relpath,
+        f"legacy_card:{batch_slug}/{locator}",
+        locator,
     ]
     if isinstance(doc.get("card_digest"), str):
         old_refs.append(f"card_digest:{doc['card_digest']}")
@@ -1254,11 +1287,15 @@ def scan_legacy_drive_roots(
         root = Path(raw_root).resolve(strict=True)
         fp = _fingerprint_source_tree(root)
         base_slug = _slugify_segment(root.name, fallback=f"batch_{idx}")
-        slug = base_slug if base_slug not in seen_slugs else f"{base_slug}_{idx}"
+        slug, suffix = base_slug, idx
+        while slug in seen_slugs:
+            slug = f"{base_slug}_{suffix}"
+            suffix += 1
         seen_slugs.add(slug)
         resolved_roots.append((slug, root))
         fingerprints_before[root.as_posix()] = fp
 
+    conflicts: list[dict[str, Any]] = []
     all_candidate_records: list[LegacyCompatRecord] = []
     all_source_files: list[tuple[str, Path, str, str]] = []
 
@@ -1275,7 +1312,8 @@ def scan_legacy_drive_roots(
 
         source_refs_by_hint: dict[str, ObjectRef] = {}
         factor_bundle_items: list[tuple[str, bytes, Mapping[str, Any], str]] = []
-        deferred_cards: list[tuple[str, bytes, Mapping[str, Any]]] = []
+        deferred_cards: list[tuple[str, bytes, Mapping[str, Any], int | None]] = []
+        view_inputs: list[tuple[str, str]] = []
         strategy_templates_raw: list[tuple[str, str, bytes, Any]] = []
         strategy_dependents_raw: list[tuple[str, str, bytes, Any]] = []
 
@@ -1333,7 +1371,7 @@ def scan_legacy_drive_roots(
 
             if _is_standalone_card_json(doc):
                 assert isinstance(doc, Mapping)
-                deferred_cards.append((rel, raw, doc))
+                deferred_cards.append((rel, raw, doc, None))
                 continue
 
             # Support legacy batch manifest.json containing inline "cards".
@@ -1349,36 +1387,37 @@ def scan_legacy_drive_roots(
                             and isinstance(s_spec.get("input"), str)
                             and isinstance(s_spec.get("views"), list)
                         ):
-                            in_rel = s_spec["input"]
-                            if in_rel in source_refs_by_hint:
-                                for view in s_spec["views"]:
-                                    if isinstance(view, Mapping) and isinstance(
-                                        view.get("id"), str
-                                    ):
-                                        source_refs_by_hint[view["id"]] = (
-                                            source_refs_by_hint[in_rel]
-                                        )
+                            for view in s_spec["views"]:
+                                if isinstance(view, Mapping) and isinstance(
+                                    view.get("id"), str
+                                ):
+                                    view_inputs.append((view["id"], s_spec["input"]))
                 for c_idx, card_obj in enumerate(doc["cards"]):
                     if _is_standalone_card_json(card_obj):
-                        card_bytes = encode(card_obj)
-                        deferred_cards.append(
-                            (f"{rel}#card-{c_idx}", card_bytes, card_obj)
-                        )
+                        deferred_cards.append((rel, raw, card_obj, c_idx))
 
+        for alias, in_rel in view_inputs:
+            target = source_refs_by_hint.get(in_rel)
+            if (
+                target is not None
+                and source_refs_by_hint.setdefault(alias, target) != target
+            ):
+                raise DriveMigrationError(f"Ambiguous source view: {alias}")
         if factor_bundle_items:
             all_candidate_records.extend(
                 _compile_legacy_factor_bundles(
                     batch_slug=batch_slug,
                     bundle_items=factor_bundle_items,
+                    conflicts=conflicts,
                     created_at_ns=now_ns,
                 )
             )
 
-        for rel, raw, card_doc in deferred_cards:
-            clean_rel = rel.split("#", 1)[0]
+        for rel, raw, card_doc, card_index in deferred_cards:
             rec = _read_legacy_card(
                 batch_slug=batch_slug,
-                relpath=clean_rel,
+                relpath=rel,
+                card_index=card_index,
                 raw_bytes=raw,
                 doc=card_doc,
                 source_refs_by_hint=source_refs_by_hint,
@@ -1427,7 +1466,6 @@ def scan_legacy_drive_roots(
     catalog = CatalogIndex()
     accepted_by_slot: dict[tuple[str, str, str], LegacyCompatRecord] = {}
     duplicates: list[dict[str, Any]] = []
-    conflicts: list[dict[str, Any]] = []
     old_to_new_map: dict[str, dict[str, Any]] = {}
     failed_runs: list[dict[str, Any]] = []
 
@@ -1435,7 +1473,10 @@ def scan_legacy_drive_roots(
         slot = rec.envelope.ref.identity_slot
         prior = accepted_by_slot.get(slot)
         if prior is not None:
-            if prior.envelope.ref.digest == rec.envelope.ref.digest:
+            if (
+                prior.envelope.ref.digest == rec.envelope.ref.digest
+                and prior.envelope.dependencies == rec.envelope.dependencies
+            ):
                 duplicates.append(
                     {
                         "slot": list(slot),
@@ -1692,6 +1733,13 @@ def _write_pointer_transition(
     _atomic_write_bytes(staged_root / "active_pointer.v1.json", encode(pointer_doc))
 
 
+def _compat_path(ref: ObjectRef, *, legacy: bool = False) -> str:
+    # @ cannot occur in a validated object-id segment. The old __ mapping
+    # was ambiguous when a segment contained literal underscores.
+    safe_id = ref.id.replace("/", "__" if legacy else "@")
+    return f"objects/{ref.kind}/{safe_id}/{ref.version_key}/compat-record.v1.json"
+
+
 def stage_isolated_migration(
     source_roots: Sequence[Path],
     staged_root: Path,
@@ -1725,6 +1773,8 @@ def stage_isolated_migration(
     # 1. Preserve every original legacy file byte-for-byte under originals/<batch>/<relpath>.
     for batch_slug, src_abs, relpath, expected_sha in scan.source_files:
         dest_rel = f"originals/{batch_slug}/{relpath}"
+        if dest_rel in file_digests:
+            raise StagedVerificationError(f"Repeated original path: {dest_rel}")
         dest_path = release_dir / dest_rel
         dest_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         shutil.copyfile(src_abs, dest_path)
@@ -1739,10 +1789,9 @@ def stage_isolated_migration(
     # 2. Write normalized per-object envelopes.
     for rec in scan.records:
         ref = rec.envelope.ref
-        safe_id = ref.id.replace("/", "__")
-        rec_rel = (
-            f"objects/{ref.kind}/{safe_id}/{ref.version_key}/compat-record.v1.json"
-        )
+        rec_rel = _compat_path(ref)
+        if rec_rel in file_digests:
+            raise StagedVerificationError(f"Repeated object path: {rec_rel}")
         rec_bytes = encode(rec.to_dict())
         _atomic_write_bytes(release_dir / rec_rel, rec_bytes)
         file_digests[rec_rel] = format_sha256_digest(rec_bytes)
@@ -1771,6 +1820,8 @@ def stage_isolated_migration(
         "release_id": resolved_release_id,
         "lineage_digest": lineage_dict["lineage_digest"],
         "source_fingerprints": scan.source_fingerprints,
+        "original_count": len(scan.source_files),
+        "object_path_encoding": "at-separator",
         "files": dict(sorted(file_digests.items())),
     }
     _atomic_write_bytes(release_dir / "checksums.v1.json", encode(checksum_manifest))
@@ -1876,6 +1927,10 @@ def verify_staged_release(
                 f"SHA-256 mismatch on {relpath}: expected {expected_sha}, got {actual_sha}"
             )
 
+    files = checksum_doc["files"]
+    original_count = sum(path.startswith("originals/") for path in files)
+    if checksum_doc.get("original_count", original_count) != original_count:
+        errors.append("Staged original count mismatch")
     # 2. Rebuild CatalogIndex from scratch and verify lineage-index.v1 integrity.
     lineage_path = release_dir / "catalog/lineage-index.v1.json"
     catalog_path = release_dir / "catalog/object-catalog.v1.json"
@@ -1903,7 +1958,27 @@ def verify_staged_release(
                 errors.append("Directed cycle detected in rebuilt CatalogIndex")
             if rebuilt_catalog.detect_holdout_leaks():
                 errors.append("Holdout leak detected in rebuilt CatalogIndex")
+            legacy = "object_path_encoding" not in checksum_doc
+            expected_paths = set()
             for env in rebuilt_catalog.all_envelopes():
+                rel = _compat_path(env.ref, legacy=legacy)
+                if rel in expected_paths or rel not in files:
+                    errors.append(f"Missing or shared staged object path: {rel}")
+                    continue
+                expected_paths.add(rel)
+                record = decode((release_dir / rel).read_bytes())
+                if (
+                    record["new_ref"] != env.ref.to_dict()
+                    or record["envelope"] != env.to_dict()
+                ):
+                    errors.append(f"Object differs from registered identity: {rel}")
+                sources = record["source_sha256_by_path"]
+                if set(sources) != set(record["source_relpaths"]):
+                    errors.append(f"Incomplete source digests: {rel}")
+                for source, digest in sources.items():
+                    original = f"originals/{record['batch_name']}/{source}"
+                    if files.get(original) != digest:
+                        errors.append(f"Object source digest mismatch: {rel}")
                 if env.review_state in FORBIDDEN_ELEVATED_STATES:
                     errors.append(
                         f"Forbidden elevated review_state on {env.ref.canonical_uri}"
@@ -2040,20 +2115,23 @@ def switch_active_pointer(
     lineage_digest = (
         str(checksum_doc["lineage_digest"]) if isinstance(checksum_doc, dict) else None
     )
-    _write_pointer_transition(
-        staged_resolved,
-        new_release_id=target_release_id,
-        new_lineage_digest=lineage_digest,
-        previous_release_id=prior_release_id,
-        action="switch_pointer",
-    )
+    if target_release_id != prior_release_id:
+        _write_pointer_transition(
+            staged_resolved,
+            new_release_id=target_release_id,
+            new_lineage_digest=lineage_digest,
+            previous_release_id=prior_release_id,
+            action="switch_pointer",
+        )
     return {
         **base_report,
         "schema_version": MIGRATION_REPORT_SCHEMA,
         "status": "pointer_switched",
         "staged_release_id": target_release_id,
         "active_release_id": target_release_id,
-        "previous_release_id": prior_release_id,
+        "previous_release_id": prior_previous_release_id
+        if prior_release_id == target_release_id
+        else prior_release_id,
         "sha256_verified": True,
         "verification_errors": [],
     }

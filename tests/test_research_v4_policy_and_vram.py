@@ -120,6 +120,41 @@ def _sample_policy(
 
 
 class ResearchV4ProtocolTests(unittest.TestCase):
+    def test_readback_decimal_and_version_boundaries(self):
+        req, result, _ = build_synthetic_v4_pair("factor_mining", expires_at=EXPIRES_AT)
+        cases = json.loads(
+            Path(__file__).with_name("research_v4_readback.json").read_text()
+        )
+        for version, threshold, valid in cases:
+            raw = req.to_canonical_dict()
+            raw["universe_ref"]["version"] = version
+            raw["objective"]["min_accept_threshold"] = threshold
+            if valid:
+                new = StudyRequestV4.compile(json.dumps(raw))
+                replace(result, request_digest=new.key).validate_against(new)
+                self.assertEqual(new.to_canonical_dict(), raw)
+            else:
+                with self.assertRaises(ValueError):
+                    StudyRequestV4.compile(json.dumps(raw))
+
+    def test_primary_metric_device_label_and_peak_must_agree(self):
+        req, result, _ = build_synthetic_v4_pair("factor_mining", expires_at=EXPIRES_AT)
+        replace(result, primary_metric_value="0.0415000").validate_against(req)
+        for invalid in (
+            dict(primary_metric_value="9999"),
+            dict(rank_ic=None),
+            dict(primary_metric_value="-1.1", rank_ic="-1.1"),
+            dict(peak_vram_mb=2048),
+            dict(execution_verification="hardware_verified"),
+        ):
+            with self.assertRaises(StudyV4Error):
+                replace(result, **invalid).validate_against(req)
+        gpu, receipt, _ = build_synthetic_v4_pair(
+            "factor_correlation", expires_at=EXPIRES_AT
+        )
+        with self.assertRaises(StudyV4Error):
+            replace(receipt, execution_verification="cpu_exact").validate_against(gpu)
+
     def test_v2_and_v3_remain_byte_for_byte_preserved(self) -> None:
         v2 = v2_example(EXPIRES_AT)
         v2_bytes = encode(
@@ -579,6 +614,28 @@ class VramSchedulerAndCapabilityTests(unittest.TestCase):
         self.assertEqual(plan.allocated_tier, "T4")
         self.assertEqual(plan.degradation_reason, "none")
 
+        for preference in (("A100",), ("L4", "T4"), ("H100", "A100")):
+            request = replace(
+                small_req,
+                gpu_policy=replace(small_req.gpu_policy, preferred_tiers=preference),
+            )
+            self.assertEqual(
+                [
+                    item.tier
+                    for item in scheduler.candidate_tiers_for(
+                        request, base_vram_mb=2048
+                    )
+                ],
+                ["T4", "L4"],
+            )
+            self.assertEqual(scheduler.schedule(request).allocated_tier, "T4")
+            self.assertEqual(
+                VramScheduler(allowed_gpu_tiers=("L4",))
+                .schedule(request)
+                .allocated_tier,
+                "L4",
+            )
+
         # 2. T4 stockout transitions cleanly to next cheapest fitting tier (L4), never A100!
         stockout_plan = scheduler.schedule(
             small_req,
@@ -639,6 +696,35 @@ class VramSchedulerAndCapabilityTests(unittest.TestCase):
         self.assertEqual(receipt.allocated_tier, "CPU")
         self.assertEqual(receipt.degradation_reason, "oom_cpu_fallback")
         self.assertEqual(Decimal(receipt.compute_units_charged), Decimal("0.0025"))
+
+        cpu_req, _, _ = build_synthetic_v4_pair("factor_mining", expires_at=EXPIRES_AT)
+        for original in (cpu_req, small_req):
+            too_low = replace(
+                original, budget=replace(original.budget, max_compute_units="0.0001")
+            )
+            with self.assertRaisesRegex(GpuAllocationError, "CPU cost"):
+                scheduler.schedule(too_low, tier_stock={})
+            cpu_plan = scheduler.schedule(original, tier_stock={})
+            exact = replace(
+                original,
+                budget=replace(
+                    original.budget, max_compute_units=cpu_plan.projected_compute_units
+                ),
+            )
+            result = scheduler.schedule(exact, tier_stock={}).finalize_receipt(
+                peak_vram_mb=0, wall_seconds=exact.budget.max_wall_seconds
+            )
+            self.assertEqual(
+                Decimal(result.compute_units_charged), exact.budget.max_cu_decimal
+            )
+        with self.assertRaisesRegex(GpuAllocationError, "CPU cost"):
+            scheduler.handle_runtime_oom(
+                replace(
+                    small_req,
+                    budget=replace(small_req.budget, max_compute_units="0.0001"),
+                ),
+                oom_step1,
+            )
 
         # When compute="gpu_only" (dl_req, cpu_fallback=False) and all GPUs are out of stock, fail closed!
         with self.assertRaises(GpuAllocationError):

@@ -16,6 +16,7 @@ import threading
 import time
 from typing import Any
 import unittest
+from unittest.mock import patch
 
 from fertile_finance.core.object_ref import (
     Envelope,
@@ -56,6 +57,7 @@ from fertile_finance.runtime.research.colab_bootstrap import (
     run_two_stage_bootstrap,
 )
 from fertile_finance.runtime.research.colab_dispatcher import (
+    ColabDispatcherError,
     JsonFileProductionHealthSignal,
     ParallelColabDispatcher,
     ShardDivergenceConflictError,
@@ -69,6 +71,7 @@ from fertile_finance.runtime.research.colab_dispatcher import (
 )
 from fertile_finance.runtime.research.colab_reaper import (
     ColabPreemptedError,
+    ColabQuotaExceededError,
     ColabRuntimeOomError,
     ColabServerSession,
     ColabSessionLedger,
@@ -722,6 +725,150 @@ class ColabParallelDispatcherAndLeasesTest(unittest.TestCase):
             3,
         )
 
+    def test_per_session_gpu_seconds_and_idempotent_merge(self) -> None:
+        accumulated = 0
+        for count in (1, 3):
+            disp = self._make_dispatcher(
+                policy_grant=replace(self.policy, max_concurrent_sessions=count)
+            )
+            req = self._build_gpu_v4_request(request_id=f"req-seconds-{count}")
+            accumulated += 3
+            for _ in range(2):
+                with patch("time.time_ns", return_value=self.now_ts * 10**9):
+                    outcome = disp.dispatch_plan(
+                        req, catalog_envelopes=self._catalog(), now_ts=self.now_ts
+                    )
+                self.assertEqual(outcome.status, "verified_complete")
+                self.assertEqual(
+                    self.policy_ledger.rolling_usage(
+                        self.policy.policy_id, now_ts=self.now_ts
+                    ),
+                    (accumulated, Decimal("0.0005") * accumulated, 0),
+                )
+
+    def test_mixed_cpu_gpu_counts_only_gpu_wall_time(self):
+        def limit_stock(ctx):
+            if ctx.shard.shard_id == "shard-00":
+                self.colab_cli.stockout_tiers.update({"T4", "L4", "A100", "H100"})
+
+        disp = self._make_dispatcher(
+            policy_grant=replace(self.policy, max_concurrent_sessions=1),
+            shard_step_kernel=limit_stock,
+        )
+        req = self._build_gpu_v4_request(max_parallel_shards=2, trials=2)
+        with patch("time.time_ns", return_value=self.now_ts * 10**9):
+            outcome = disp.dispatch_plan(
+                req, catalog_envelopes=self._catalog(), now_ts=self.now_ts
+            )
+        self.assertCountEqual(
+            [r.vram_receipt["allocated_tier"] for r in outcome.shard_receipts.values()],
+            ["T4", "CPU"],
+        )
+        self.assertEqual(
+            self.policy_ledger.rolling_usage(self.policy.policy_id, now_ts=self.now_ts),
+            (1, Decimal("0.0005"), 0),
+        )
+
+    def test_budget_rejected_before_second_session(self):
+        for mode in ("daily", "plan"):
+            now = self.now_ts + (0 if mode == "daily" else 90_000)
+            tick = now
+
+            def step(_):
+                nonlocal tick
+                tick = now + 20
+
+            disp = self._make_dispatcher(
+                policy_grant=replace(
+                    self.policy,
+                    max_concurrent_sessions=1,
+                    max_daily_gpu_seconds=30 if mode == "daily" else 600,
+                ),
+                shard_step_kernel=step,
+            )
+            req = self._build_gpu_v4_request(request_id="req-budget-" + mode)
+            req = replace(
+                req,
+                budget=replace(
+                    req.budget,
+                    max_wall_seconds=30,
+                    max_compute_units="0.1" if mode == "daily" else "0.02",
+                ),
+            )
+            before = self.colab_cli.new_calls
+            with patch("time.time_ns", side_effect=lambda: tick * 10**9):
+                with self.assertRaisesRegex(
+                    (PolicyGrantError, ColabQuotaExceededError),
+                    "daily_gpu_seconds_exhausted|Plan Compute Unit",
+                ):
+                    disp.dispatch_plan(
+                        req, catalog_envelopes=self._catalog(), now_ts=now
+                    )
+            self.assertEqual(self.colab_cli.new_calls - before, 1)
+            self.assertEqual(
+                self.policy_ledger.rolling_usage(self.policy.policy_id, now_ts=now),
+                (20, Decimal("0.0109"), 0),
+            )
+
+    def test_failed_attempt_reaches_limit_across_dispatcher_restarts(self):
+        req = self._build_gpu_v4_request(max_parallel_shards=1, trials=1)
+        req = replace(req, budget=replace(req.budget, max_attempts=1))
+
+        def interrupt(_):
+            raise ColabPreemptedError("preempted")
+
+        for offset in (0, 121, 242):
+            disp = self._make_dispatcher(
+                state_root=self.root / "persistent-dispatch",
+                lease_ttl_seconds=120,
+                shard_step_kernel=interrupt,
+            )
+            with self.assertRaisesRegex(GpuAllocationError, "Exhausted 1"):
+                disp.dispatch_plan(
+                    req, catalog_envelopes=self._catalog(), now_ts=self.now_ts + offset
+                )
+        self.assertEqual(self.colab_cli.new_calls, 1)
+        seconds, charge, active = self.policy_ledger.rolling_usage(
+            self.policy.policy_id, now_ts=self.now_ts + 242
+        )
+        self.assertGreater(seconds, 0)
+        self.assertGreater(charge, 0)
+        self.assertEqual(active, 0)
+
+    def test_rolling_session_cu_includes_old_reservations_not_old_settlements(self):
+        disp = self._make_dispatcher(
+            policy_grant=replace(self.policy, max_daily_compute_units="12")
+        )
+        ledger = disp.session_ledger
+        req = self._build_gpu_v4_request(max_parallel_shards=1, trials=1)
+        old = self.now_ts - 2 * 86_400
+        name = "research-1122334455667788"
+        ledger.reserve_session(
+            session_name=name,
+            account_digest=disp.account_digest,
+            plan_digest="1" * 64,
+            shard_id="old",
+            allocated_tier="T4",
+            estimated_vram_mb=1024,
+            reserved_cu="12",
+            lease_expires_at=old + 120,
+            pre_existing_endpoints=(),
+            now_ts=old,
+        )
+        self.assertEqual(
+            ledger.active_count_and_remaining_cu(now_ts=self.now_ts), (1, Decimal(0))
+        )
+        ledger.mark_terminal(
+            name, lifecycle_state="stopped", actual_cu="12", now_ts=old + 30
+        )
+        self.assertEqual(
+            ledger.active_count_and_remaining_cu(now_ts=self.now_ts), (0, Decimal(12))
+        )
+        outcome = disp.dispatch_plan(
+            req, catalog_envelopes=self._catalog(), now_ts=self.now_ts
+        )
+        self.assertEqual(outcome.status, "verified_complete")
+
     def test_hosted_colab_false_dataset_blocks_colab_and_routes_to_local_node_only(
         self,
     ) -> None:
@@ -1021,6 +1168,12 @@ class ColabParallelDispatcherAndLeasesTest(unittest.TestCase):
         )
         self.assertEqual(first_pass.status, "monitoring_24h_node_leases")
         self.assertEqual(first_pass.colab_sessions_allocated, 0)
+        self.assertEqual(
+            self.policy_ledger.rolling_usage(
+                self.policy.policy_id, now_ts=self.now_ts + 30
+            ),
+            (0, Decimal(0), 0),
+        )
         self.assertEqual(self.colab_cli.new_calls, 0)
         self.assertEqual(
             first_pass.skipped_for_24h_node_shards,
@@ -1042,6 +1195,167 @@ class ColabParallelDispatcherAndLeasesTest(unittest.TestCase):
         self.assertEqual(takeover_pass.colab_sessions_allocated, 2)
         assert takeover_pass.result_manifest is not None
         takeover_pass.result_manifest.validate_against(req)
+
+    def test_queued_shard_checks_exact_lease_and_completion_clock(self):
+        req = self._build_gpu_v4_request(max_parallel_shards=2, trials=2)
+        second = split_v4_plan_into_shards(req)[1]
+        now = self.now_ts
+
+        def takeover(_):
+            nonlocal now
+            if now == self.now_ts:
+                now += 121
+                claim = disp.arbitrator.try_claim_shard(
+                    second,
+                    claimant_kind="research_node_24h",
+                    claimant_id="other-node",
+                    lease_ttl_seconds=120,
+                    plan_expires_at=req.expires_at,
+                    now_ts=now,
+                )
+                self.assertEqual(claim.status, "acquired_failover")
+
+        disp = self._make_dispatcher(
+            policy_grant=replace(self.policy, max_concurrent_sessions=1),
+            lease_ttl_seconds=120,
+            shard_step_kernel=takeover,
+        )
+        with patch("time.time", side_effect=lambda: now):
+            result = disp.dispatch_plan(
+                req, catalog_envelopes=self._catalog(), now_ts=now
+            )
+        self.assertEqual(result.skipped_for_24h_node_shards, ("shard-01",))
+        self.assertEqual(self.colab_cli.new_calls, 1)
+        self.assertEqual(result.status, "monitoring_24h_node_leases")
+        self.assertEqual(next(iter(result.shard_receipts.values())).completed_at, now)
+
+    def test_retry_reclaims_only_an_expired_uncontested_lease(self):
+        req = self._build_gpu_v4_request(max_parallel_shards=1, trials=1)
+        now = self.now_ts
+
+        def interrupt(_):
+            nonlocal now
+            if now == self.now_ts:
+                now += 121
+                raise ColabPreemptedError("retry")
+
+        disp = self._make_dispatcher(lease_ttl_seconds=120, shard_step_kernel=interrupt)
+        with patch("time.time", side_effect=lambda: now):
+            result = disp.dispatch_plan(
+                req, catalog_envelopes=self._catalog(), now_ts=now
+            )
+        self.assertEqual(result.completed_shards, 1)
+        self.assertEqual(
+            [r.created_at for r in disp.session_ledger.list_sessions()],
+            [self.now_ts, now],
+        )
+        self.assertEqual(
+            len(disp.arbitrator._read_shard_leases(req.key, "shard-00")), 2
+        )
+
+    def test_expired_health_blocks_a_preempted_retry(self):
+        req = self._build_gpu_v4_request(max_parallel_shards=1, trials=1)
+        now = self.now_ts
+        health = self.root / "health.json"
+        health.write_bytes(encode(dict(healthy=True, observed_at=now)))
+
+        def interrupt(_):
+            nonlocal now
+            now += 61
+            raise ColabPreemptedError("retry")
+
+        disp = self._make_dispatcher(
+            health_signal=JsonFileProductionHealthSignal(
+                health, max_staleness_seconds=60
+            ),
+            shard_step_kernel=interrupt,
+        )
+        with (
+            patch("time.time", side_effect=lambda: now),
+            self.assertRaisesRegex(
+                ColabDispatcherError, "stale_production_health_signal"
+            ),
+        ):
+            disp.dispatch_plan(req, catalog_envelopes=self._catalog(), now_ts=now)
+        self.assertEqual(self.colab_cli.new_calls, 1)
+        self.assertEqual(len(self.colab_cli.stop_calls), 1)
+
+    def test_named_and_anonymous_preexisting_peers_survive_reaping(self):
+        peer = "research-aaaa1111bbbb2222"
+        self.colab_cli.sessions["peer"] = ColabServerSession(
+            endpoint="peer", session_name=peer, hardware="T4"
+        )
+        req = self._build_gpu_v4_request(max_parallel_shards=1, trials=1)
+        disp = self._make_dispatcher()
+        disp.dispatch_plan(req, catalog_envelopes=self._catalog(), now_ts=self.now_ts)
+        disp.reaper.reap_once(now_ts=self.now_ts + 900, assume_controller_crashed=True)
+        self.assertEqual(set(self.colab_cli.sessions), {"ep-unrelated-user", "peer"})
+        self.assertEqual(len(self.colab_cli.stop_calls), 1)
+
+    def test_hosted_bootstrap_reports_come_from_the_assigned_vm(self):
+        cli = self.colab_cli
+        original = cli.exec_script
+        phases = []
+        mode = "ok"
+
+        def remote(session, script, **kwargs):
+            if script.name != "colab_session_worker.py":
+                return original(session, script, **kwargs)
+            vm = cli.vm_root / cli._endpoint_for(session) / "content"
+            request = decode((vm / "bootstrap.request.json").read_bytes())
+            self.assertEqual(request["session"], session)
+            self.assertEqual(request["endpoint"], cli._endpoint_for(session))
+            stage = request["stage"]
+            phases.append(stage)
+            probe = self._simulated_gpu_probe(session, "CPU" if mode == "cpu" else "T4")
+            reply = dict(request=request, host=probe.to_dict())
+            if stage == "smoke":
+                self.assertTrue(request["install"])
+                self.assertTrue((vm / "requirements.lock").is_file())
+                version = self.wheel_manifest.by_package()["polars"].version
+                reply.update(
+                    checked={"numpy": "1.26.4", "polars": version},
+                    values=[73, 83, 174, 198],
+                )
+                if mode == "mismatch":
+                    request["session"] = "other"
+            (vm / f"bootstrap.{stage}.json").write_bytes(encode(reply))
+            return b""
+
+        disp = self._make_dispatcher(
+            simulated_host_probe=None,
+            validation_only=True,
+            required_packages=("numpy", "polars"),
+            pip_installer=lambda *_: self.fail("controller installer invoked"),
+            custom_smoke_runner=lambda *_: self.fail("controller smoke invoked"),
+        )
+        with (
+            patch.object(cli, "exec_script", remote),
+            patch("shutil.which", return_value=None),
+        ):
+            for mode in ("ok", "cpu", "mismatch"):
+                req = self._build_gpu_v4_request(
+                    request_id="req-bootstrap-" + mode,
+                    max_parallel_shards=1,
+                    trials=1,
+                )
+                if mode == "ok":
+                    result = disp.dispatch_plan(
+                        req, catalog_envelopes=self._catalog(), now_ts=self.now_ts
+                    )
+                    self.assertEqual(result.status, "validation_complete")
+                    rec = next(iter(result.shard_receipts.values()))
+                    self.assertFalse(rec.vram_receipt["simulated"])
+                    assert rec.bootstrap_receipt is not None
+                    self.assertEqual(rec.bootstrap_receipt["gpu_model"], "NVIDIA T4")
+                else:
+                    with self.assertRaises(ColabBootstrapAbortError):
+                        disp.dispatch_plan(
+                            req, catalog_envelopes=self._catalog(), now_ts=self.now_ts
+                        )
+                self.assertEqual(set(cli.sessions), {"ep-unrelated-user"})
+        self.assertEqual(phases, ["probe", "smoke", "probe", "probe", "smoke"])
+        self.assertEqual(cli.new_calls, len(cli.stop_calls))
 
     def test_duplicate_shard_race_idempotent_deduplication_and_divergence_guard(
         self,
