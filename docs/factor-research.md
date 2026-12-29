@@ -53,8 +53,10 @@ net_return   = (1 + gross_return) × (1 - fee_fraction) - 1
 | --- | --- |
 | `research` → `out_of_sample_validation` | 理由和冻结的研究协议引用。 |
 | `out_of_sample_validation` → `observe_only` | 理由、报告引用、同一因子和数据版本的评价报告，含至少一期可用的样本外 1 会话 IC。 |
-| `observe_only` → `backtest_selectable` | 理由、审核报告引用和同版本样本外评价，至少一期有效截面须超过九个配对资产。该最低范围条件由人工审核补足，IC 曲线不会自动触发迁移。 |
+| `observe_only` → `backtest_selectable` | 理由、审核报告引用和同版本样本外评价，至少一期可用的样本外 1 会话 IC 须有超过九个配对资产。IC 曲线不会自动触发迁移。 |
 | 退回前一级 | 记录退回理由。退回 `observe_only` 立即停止新选用，历史引用和迁移记录保留。 |
+
+1 会话 IC 是[审批规则](../python/fertile_finance/domain/factor_approvals.py)中后两次晋级的证据要求。研究者可只评价 2、7、13、37 会话，在转入 `out_of_sample_validation` 时随协议引用传入 `report` 存档。持有者经单独发布审批即可在因子页查阅训练和验证序列。这些步骤都不要求补算 1 会话 IC。若再申请晋级，另交含该期限的合格评价，例如 `horizons=(1, 2, 7, 13, 37)`。登记、展示和观察不授予回测选用或交易权限。
 
 F7 的新选用入口可调用 `select_for_backtest(factor_id, version)`，只有 `backtest_selectable` 返回定义。目录随调用实例保存在内存中。需要跨进程保存记录的调用方持久化其版本、证据和迁移记录。历史复现继续读取原定义和报告引用。
 
@@ -83,7 +85,13 @@ review = DurableFactorCatalog(audit_root).read(expected=head)
 assert review.catalog.get(*key).state == ResearchState.OBSERVE_ONLY
 ```
 
-每项写入均在本机锁内比对前驱，先写内容寻址的评价及关联证据，再提交审核项。带类型且按字段白名单解码，禁止加载可执行对象。上限 10,000 条审核项，单项最多 64 KiB，独立证据最多 16 MiB。缺失、异文、回退、并行旧 head 均应停止。只读检查可以省略 head，恢复验收必须带异地核实的最新摘要，防止截短日志被误作当前版本。恢复时先停止写入，按许可还原同一代审核目录、外存 head 和私有报告，再逐条核验，最后核对已发布摘要。
+每项写入均在本机锁内比对前驱，先写评价及关联证据，再提交审核项。日志上限 10,000 项，每项最多 64 KiB。关联日线研究报告仍限 16 MiB。私有评价按原带类型编码保存，审核项的 `evaluation` 与读页的 `evaluation_id` 均为整份编码的 SHA-256。
+
+- 不超过 16 MiB 的评价仍直接保存为 `evaluation-<整份摘要>.json`，历史文件无须转换。
+- 较大的评价上限 64 MiB，依次写入最多四个 `evaluation-part-<分块摘要>.bin`。除末块外每块恰为 16 MiB。逐块回读核对后在上述 JSON 路径写入 `factor-evaluation-parts.v1` 清单，记录总字节数和有序分块摘要。该清单最多 64 KiB。
+- 提交审核项前、重开账本和发布时均校验分块数、长度、分块摘要和整份摘要，再按类型白名单解码并复核审批。缺块、乱序、截断或摘要不符时停止。中断后未进入审核链的文件不参与发布，按原前驱和原证据重试时只复用逐字节一致的内容。私有清单、分块和逐标的明细不进入 API 读目录。
+
+只读检查可以省略 head，恢复验收必须带异地核实的最新摘要，防止截短日志被误作当前版本。恢复时先停止写入，按许可还原同一代审核目录、全部私有报告及分块、外存 head，再逐条核验，最后核对已发布摘要。旧版审核程序无法重放含分块的账本，回退时须保留可核验完整历史的审核程序。
 
 关联已获准的真实日线研究时，可将上例中本次迁移的 `evidence_ref` 换成 `study=raw_report_bytes`。要求数据版本与 `plan.source_sha256` 相同，来源为已审核的 Parquet，结论没有被否定。输入完整的 `study-evidence.v2`，按候选重建冻结、胜出窗口、回执和报告，逐字节相符后产生 `study:<报告 SHA-256>`。仍需在原评价环境验证数据、授权与 CPU 回放，离线内容核对不认证操作者或市场数据真实性。需要 `FactorEvaluation` 的步骤仍须另给同定义的评价记录。[单资产事件](study-evidence.md) 的命中与收益不具备截面资格。
 
@@ -125,8 +133,10 @@ export PYTHONPATH=python
 python -B -m fertile_finance.runtime.research.distributed factors --root "$AUDIT" --head "$HEAD_SHA"
 python -B -m fertile_finance.runtime.research.distributed factors --root "$AUDIT" \
   --data-root "$FERTILE_DATA_ROOT" --approval "$APPROVAL"
-python -B -m unittest discover -s tests -p test_factor_store.py
+python -B -m unittest discover -s tests -p 'test_factor_store*.py'
 ```
+
+用本地已构建的同版二进制核对[合成长窗](../tests/test_factor_store_dense.py)时，设置 `FINANCE_API_BIN` 为 `finance-api` 的绝对路径后再运行上述单测。测试在临时目录登记训练和验证各 1,537 个会话的报告，以新进程复核审批并发布，再通过隔离的环回 API 分页和按摘要查详情，逐点比对日期、IC 和净值。不设置该变量时只跳过 HTTP 验证。
 
 读回 API 时按 `factor_id,version` 查历史引用，核对 `/api/v1/research/plans` 的同一报告摘要。不得把同名、同窗口或最新计划当成一份证据。
 

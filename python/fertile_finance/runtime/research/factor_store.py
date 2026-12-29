@@ -12,7 +12,16 @@ from pathlib import Path
 import re
 import time
 
-from ...core.research_plan import MAX_PART, check_digest, decode, digest, encode, verify
+from ...core.research_plan import (
+    MAX_PART,
+    MAX_RECORD,
+    check_digest,
+    check_int,
+    decode,
+    digest,
+    encode,
+    verify,
+)
 from ...core.study_evidence import load_request, timestamp
 from ...domain.factor_approvals import FactorResearchCatalog, ResearchState
 from ...domain.factor_evaluation import (
@@ -35,6 +44,9 @@ from .reporting import evidence_record
 from .storage import Local, external
 
 EMPTY = "0" * 64
+# This budget applies only to a single private F8 evaluation. The journal,
+# linked studies and API projection keep their own limits.
+MAX_EVALUATION_PARTS = 4
 TYPES: dict[str, type] = {
     cls.__name__: cls
     for cls in (
@@ -101,6 +113,53 @@ def _thaw(raw, kind):
     if type(result) is not kind or encode(_freeze(result)) != encode(raw):
         raise ValueError("Inconsistent factor evidence")
     return result
+
+
+def _store_evaluation(store: Local, raw: bytes) -> str:
+    """Keep the journal identity equal to the digest of the full typed report."""
+    if len(raw) > MAX_EVALUATION_PARTS * MAX_PART:
+        raise ValueError("Oversized factor evaluation")
+    key = digest(raw)
+    if len(raw) > MAX_PART:
+        parts = []
+        for offset in range(0, len(raw), MAX_PART):
+            data = raw[offset : offset + MAX_PART]
+            part = digest(data)
+            store.write_part(f"evaluation-part-{part}.bin", data)
+            parts.append(part)
+        raw = encode(
+            {"schema": "factor-evaluation-parts.v1", "size": len(raw), "parts": parts}
+        )
+    store.put(f"evaluation-{key}.json", raw)
+    return key
+
+
+def _load_evaluation(store: Local, key: str) -> bytes:
+    blob = store.require(f"evaluation-{check_digest(key)}.json", MAX_PART)
+    # The original typed encoding always starts with an array. Only a bounded
+    # object can be a part index. Never interpret a damaged report as a prefix.
+    if not blob.startswith(b"{"):
+        return verify(blob, key)
+    if len(blob) > MAX_RECORD:
+        raise ValueError("Oversized factor evaluation index")
+    index = decode(blob)
+    if (
+        set(index) != {"schema", "size", "parts"}
+        or index["schema"] != "factor-evaluation-parts.v1"
+    ):
+        raise ValueError("Invalid factor evaluation index")
+    size, parts = index["size"], index["parts"]
+    check_int(size, low=MAX_PART + 1, high=MAX_EVALUATION_PARTS * MAX_PART)
+    if not isinstance(parts, list) or len(parts) != (size - 1) // MAX_PART + 1:
+        raise ValueError("Invalid factor evaluation part count")
+    blocks = []
+    for i, part in enumerate(parts):
+        limit = min(MAX_PART, size - i * MAX_PART)
+        data = store.require(f"evaluation-part-{check_digest(part)}.bin", limit)
+        if len(data) != limit:
+            raise ValueError("Invalid factor evaluation part size")
+        blocks.append(verify(data, part))
+    return verify(b"".join(blocks), key)
 
 
 def study_reference(raw: bytes, definition: FactorDefinition) -> str:
@@ -209,10 +268,8 @@ class DurableFactorCatalog:
         evidence = item["evaluation"]
         report = None
         if evidence is not None:
-            blob = self.store.require(
-                f"evaluation-{check_digest(evidence)}.json", MAX_PART
-            )
-            report = _thaw(decode(verify(blob, evidence)), FactorEvaluation)
+            blob = _load_evaluation(self.store, evidence)
+            report = _thaw(decode(blob), FactorEvaluation)
             if report.definition != entry.definition:
                 raise ValueError("Evaluation belongs to another factor version")
             evaluations[evidence] = FactorReadEvaluation(evidence, report)
@@ -326,11 +383,7 @@ class DurableFactorCatalog:
                     or report.definition != entry.definition
                 ):
                     raise ValueError("Unexpected factor evidence")
-                raw = encode(_freeze(report))
-                if len(raw) > MAX_PART:
-                    raise ValueError("Oversized factor evaluation")
-                evidence = digest(raw)
-                self.store.put(f"evaluation-{evidence}.json", raw)
+                evidence = _store_evaluation(self.store, encode(_freeze(report)))
             if study is not None:
                 self.store.put(f"linked-{related}.json", study)
             return self._append(
