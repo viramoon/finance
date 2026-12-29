@@ -356,10 +356,10 @@
       "source": "使用本地临时目录、模拟双副本、固定时刻和虚构合约，检查读回、不可变索引、空间保护、策略预热及恢复。使用 sh scripts/export-history-review-sources.sh 导出审查源码。"
     },
     "crates/finance-api/src/radar/coverage.rs": {
-      "sha256": "6bae202b4e76055bb248db6591297ec8e7695b8bd30334627e0a4afcedf197aa",
+      "sha256": "34668ae4f8cf6897275c5ef5adef67434b46a9f64fb307ac2b5f5d9a7d801017",
       "generator": "scripts/export-ingest-review-sources.sh",
       "seed": "fixed",
-      "source": "分钟覆盖 DTO 和本地查询源码，只含时段边界与固定状态，无行情样本。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。缺口投影仅读已知时段和授权证据。"
+      "source": "分钟覆盖 DTO 和本地查询源码，只含时段边界与固定状态，无行情样本。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。缺口投影仅读已知时段和授权证据。 按实际合约的最后交易时刻保留截止前的闭合分钟，保持原始时段长度。"
     },
     "crates/finance-api/src/radar/coverage/tests.rs": {
       "sha256": "935f848a3440e4d11e3786fb151065fda95f3c0a349e2e3c3a4e8da5303ae027",
@@ -500,10 +500,10 @@
       "source": "固定合成日线在独立临时目录导入 Parquet，核对清单原件、整股、标的身份和队列冻结时刻。运行 sh scripts/export-history-review-sources.sh 导出测试源码。"
     },
     "crates/finance-collector/src/radar/bars.rs": {
-      "sha256": "52b99a90b8a11c3f09dfa74c00ee87ce34480e4fe162e9a6c1fc11e5c58a7a93",
+      "sha256": "fed1667921653d89bd40d3052e3bab4a524c450fa915f1985f9f2c8994560013",
       "generator": "scripts/export-ingest-review-sources.sh",
       "seed": "fixed",
-      "source": "雷达 K 线字段及参考指标校验源码。零和负值限 TICK，非实际行情。用 sh scripts/export-ingest-review-sources.sh 导出提交的源文件。"
+      "source": "雷达 K 线字段及参考指标校验源码。零和负值限 TICK，非实际行情。用 sh scripts/export-ingest-review-sources.sh 导出提交的源文件。 同时验证超出合约交易时刻的分钟分类。"
     },
     "tests/test_ingest_references.py": {
       "sha256": "d4752196bbd776083653bcd79b2c4dfbe672b8452091fec90be87eac4296686e",
@@ -584,10 +584,10 @@
       "source": "固定合成日期、数量、价格、费用和订单引用，由离线 SDK 替身及固定版本的 protobuf 解码器构造更正、重复回调、缺失终态、时区和断线恢复场景。运行 PYTHONPATH=python:tests python -B -m unittest test_accounts_ibkr_reports 重现。用 sh scripts/export-account-review-sources.sh 导出源码和输入。没有真实账户、行情或凭据。"
     },
     "crates/finance-api/src/radar/managed.rs": {
-      "sha256": "3d4f967791a2942a65fcd2b35a46352616d0403446fdfb2d4bde9318b3e6b97c",
+      "sha256": "9ac59b606b7262cc4f65114ea3af340d742a6ddbf095fd60c8ea2098bb18ee32",
       "generator": "tests/test_reference_owner.py",
       "seed": "fixed",
-      "source": "手写计划校验及合成回归。固定日期、虚构账户别名、交易所日历和回执在隔离 SQLite 生成短期 outbox。运行 cargo test --locked -p finance-api --lib radar::managed 。"
+      "source": "手写计划校验及合成回归。固定日期、虚构账户别名、交易所日历和回执在隔离 SQLite 生成短期 outbox。运行 cargo test --locked -p finance-api --lib radar::managed 。 复用计划校验器验证历史读取时的当前授权。"
     },
     "crates/finance-api/tests/market_context_metrics.rs": {
       "sha256": "d8e8b10a4fa30cb5a5bffa177942e1eda2e8c6dfd4c226d7c85eb30e54508404",
@@ -612,6 +612,12 @@
       "generator": "tests/market_radar_fixture.py",
       "seed": "fixed",
       "source": "手写合成成交，逐条核查固定交易时点、可见版本、不同执行价、未知乘数和到期。运行 cargo test --locked -p finance-api --lib radar::options::tests。用同一受控脚本生成临时合约目录。"
+    },
+    "crates/finance-api/src/radar/coverage/reference_tests.rs": {
+      "sha256": "0f1aef50237768a5575bcc8a32602a0c5de31177d93b7fca89682004b8e961e7",
+      "generator": "scripts/export-ingest-review-sources.sh",
+      "seed": "fixed",
+      "source": "从固定合成时钟、期货时段、单价、合约及许可在内存生成账页，验证首尾分钟、身份冲突、许可过期、未知校验摘要及只读截止。运行 cargo test --offline --locked -p finance-api --lib radar::coverage::reference_tests 和 sh scripts/export-ingest-review-sources.sh 复核源码。"
     }
   }
 }

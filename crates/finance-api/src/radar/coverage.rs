@@ -1,5 +1,6 @@
 //! Minute-level evidence from the private staging ledgers. A read never queues
 //! a broker request, opens an archive, or infers trades from OI, quotes or Greeks.
+mod final_session;
 mod gaps;
 mod option;
 use crate::read_values::{GapReason, GapSpan};
@@ -75,6 +76,9 @@ pub struct CoverageDay {
     reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     receipt: Option<super::watermarks::DayPartitionReceipt>,
+    /// Verified final trading instant. A trailing 'o' is outside the contract lifecycle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_trade_at: Option<chrono::DateTime<Utc>>,
 }
 
 impl CoverageDay {
@@ -107,6 +111,7 @@ struct Day {
     option_gaps: Vec<Option<GapReason>>,
     state: &'static str,
     reason: Option<String>,
+    last_trade_at: Option<chrono::DateTime<Utc>>,
     detail: bool,
     bars: Vec<CoverageBar>,
 }
@@ -164,7 +169,9 @@ impl Day {
             };
             let closed = ((elapsed.saturating_sub(2_000) / 60_000) as u16).max(self.start);
             for slot in self.mask.iter_mut().skip(usize::from(closed - self.start)) {
-                *slot = b'f';
+                if *slot != b'o' {
+                    *slot = b'f';
+                }
             }
             self.bars.retain(|v| v.minute < closed);
         }
@@ -177,6 +184,7 @@ impl Day {
             reason: self.reason,
             minutes: String::from_utf8(self.mask)?,
             receipt: None,
+            last_trade_at: self.last_trade_at,
         };
         let _ = out.gap_class(is_option);
         ensure!(
@@ -214,11 +222,12 @@ impl CoverageQuery {
                 .detail
                 .is_none_or(|d| (self.start..=self.end).contains(&d))
     }
-    fn outside(&self, day: NaiveDate) -> bool {
+    fn outside(&self, day: NaiveDate, final_session: bool) -> bool {
         if let Some(expiry) = self.expiry {
             return day > expiry || (day == expiry && morning_settlement(&self.symbol));
         }
-        future_spec(&self.symbol).is_some_and(|(_, expiry)| day >= expiry)
+        future_spec(&self.symbol)
+            .is_some_and(|(_, end)| day > end || (day == end && !final_session))
     }
     fn load(
         self,
@@ -226,6 +235,17 @@ impl CoverageQuery {
         cfg: &Config,
         now: Clock,
         access: ProductPolicy,
+    ) -> Result<MinuteCoverage> {
+        self.load_with_catalog(db, cfg, now, access, None)
+    }
+
+    fn load_with_catalog(
+        self,
+        db: &Connection,
+        cfg: &Config,
+        now: Clock,
+        access: ProductPolicy,
+        catalog: Option<&Connection>,
     ) -> Result<MinuteCoverage> {
         let mut asset = reference_kind(&self.symbol).unwrap_or("equity");
         let mut start = OPEN;
@@ -250,17 +270,30 @@ impl CoverageQuery {
             let mut origin = start;
             // Older VX pages are cash-session comparisons. Preserve their
             // original 570-based wall clock, including signed receipts.
-            if asset == "future"
-                && db
+            let mut final_bound = None;
+            if asset == "future" {
+                let expected = db
                     .prepare_cached("SELECT expected FROM jobs WHERE day=? AND symbol=?")?
                     .query_row(params![date.to_string(), self.symbol], |r| {
                         r.get::<_, u16>(0)
                     })
-                    .optional()?
-                    .is_none_or(|n| n > 390)
-            {
-                origin = 0;
-                close = session::futures_close(date).saturating_sub(OPEN);
+                    .optional()?;
+                if expected.is_none_or(|n| n > 390) {
+                    origin = 0;
+                    close = session::futures_close(date).saturating_sub(OPEN);
+                    if close > 0
+                        && expected.is_some()
+                        && future_spec(&self.symbol).is_some_and(|(_, last)| date == last)
+                    {
+                        final_bound = Some(final_session::bound(
+                            catalog.context("missing final session evidence")?,
+                            db,
+                            &self.symbol,
+                            date,
+                            now,
+                        )?);
+                    }
+                }
             }
             let mut day = Day {
                 symbol: if asset == "index" {
@@ -274,11 +307,12 @@ impl CoverageQuery {
                 option_gaps: Vec::new(),
                 state: "closed",
                 reason: None,
+                last_trade_at: final_bound.map(|(at, _)| at),
                 detail: self.detail == Some(date),
                 bars: Vec::new(),
             };
             if close != 0 {
-                if self.outside(date) {
+                if self.outside(date, final_bound.is_some()) {
                     day.state = "outside";
                 } else {
                     ensure!(origin < close + extra && close + extra < 1440);
@@ -289,6 +323,13 @@ impl CoverageQuery {
                         option::load(&self, db, &mut day, has_bars)?;
                     } else {
                         underlying::load(&self, db, &mut day, asset)?;
+                        if let Some((_, limit)) = final_bound {
+                            // Preserve the exchange-session length and signed sparse receipt.
+                            for code in day.mask.iter_mut().skip(limit) {
+                                *code = b'o';
+                            }
+                            day.bars.retain(|bar| usize::from(bar.minute) < limit);
+                        }
                     }
                 }
             }
@@ -344,7 +385,14 @@ pub(crate) async fn minute_coverage(
             let policy = &cfg.ib.as_ref().context("underlying disabled")?.access;
             (options::open_ledger(&dir, "minutes-v1.sqlite")?, policy)
         };
-        let mut out = q.load(&db, &cfg, now, access.clone())?;
+        let mut out = if !is_opt
+            && future_spec(&q.symbol).is_some_and(|(_, last)| (q.start..=q.end).contains(&last))
+        {
+            let catalog = options::open_ledger(&dir, "contracts.sqlite").ok();
+            q.load_with_catalog(&db, &cfg, now, access.clone(), catalog.as_ref())?
+        } else {
+            q.load(&db, &cfg, now, access.clone())?
+        };
         let wm_src = if is_opt {
             super::watermarks::WatermarkSource::Options
         } else {
@@ -360,6 +408,9 @@ pub(crate) async fn minute_coverage(
         .map_or((None, Default::default()), |(wm, cov)| (Some(wm), cov));
         out.watermarks = wm_summary;
         for day_item in &mut out.days {
+            if day_item.state == "outside" && out.asset == "future" {
+                continue;
+            }
             let snap_covered = snapshot.covers_day(wm_src, &out.symbol, day_item.session_date);
             day_item.receipt = if is_opt {
                 super::watermarks::load_option_day_receipt(

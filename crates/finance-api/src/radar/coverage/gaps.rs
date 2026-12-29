@@ -53,6 +53,9 @@ impl Day {
                     _ => None,
                 };
             }
+            if code == b'o' && overnight {
+                return Some(GapReason::MarketClosed);
+            }
             if matches!(code, b'f' | b'u') {
                 return None;
             }

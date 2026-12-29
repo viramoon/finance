@@ -290,6 +290,7 @@ pub fn classify_minute_code(
 ) -> Option<GapClass> {
     match code {
         b'b' | b'p' | b'a' | b's' => Some(GapClass::RegularBar),
+        b'o' => Some(GapClass::OutsideLifecycle),
         b'z' | b'q' => Some(GapClass::ExplicitZeroTrade),
         b'n' if session_state == "settled_sparse"
             || matches!(reason, Some("settled_sparse" | "no_trade_confirmed")) =>
