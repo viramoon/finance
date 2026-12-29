@@ -36,6 +36,8 @@
 
 `GET /api/v1/market/radar/option-overlay` 传入 `symbol=listing_root` 和完整的 `listing_root`、`underlying_id`、`asset_class`。指数底层只取获准的 IBKR 指数，股票或 ETF 只取获准 MINI。核对引用来源、首次可用时间、缺口和链的实际 ID。总额缺失时展示已定价小计、已定价及缺价张数和原因。不可用的参考价不由旧 IB 股票或 Greeks 补齐。
 
+[分钟覆盖](../crates/finance-api/src/radar/coverage/option.rs)按合约读取账本中的起始分钟和该挂牌系列的延长时段，提前收市日沿用当日交易日历。[写入器](../python/fertile_finance/data_layer/option_history/store.py)保存原有五项设置，启用逐合约条款时用 `terms.v2` 封装原设置字符串。[读取器](../crates/finance-api/src/radar/options.rs)只解开一层，读旧账时不迁移、不补数，也不把根级乘数用于新成交。未知版本、损坏内容或时段越界时，覆盖接口返回 503。先核对读写版本与私有账本，再从已验证的同代备份恢复。不要手改版本或重置为默认时段。缺少实际系列参数的旧叠加查询只允许读取可识别的旧账。
+
 ### 历史、恢复与权限
 
 [Projector](../python/fertile_finance/data_layer/contract_projection.py) 核对连续性索引、双份回读和访问租约。[分区与恢复](../python/fertile_finance/data_layer/contract_history.py)分开处理期货、指数和各类期权，不混入股票库。分区键可逆编码。每批按原生 ID 和规格索引，附产品、时点、质量和授权摘要。校验对象、行、覆盖、摘要、清单和回执，重试同代只复用相同内容。开发和留出遵循首次锁定边界。录制、留存、衍生、双份归档、跨设备、研究、展示及托管逐项核准。无权限时没有上传。回读失败保留上一版本，禁止将备份状态直接解释为研究端可用。

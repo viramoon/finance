@@ -362,10 +362,10 @@
       "source": "分钟覆盖 DTO 和本地查询源码，只含时段边界与固定状态，无行情样本。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。缺口投影仅读已知时段和授权证据。"
     },
     "crates/finance-api/src/radar/coverage/tests.rs": {
-      "sha256": "92ffb7245c18c900b41c587f2cc1ef7527f4e8faa488bf8412d9945ce33b4c6c",
+      "sha256": "935f848a3440e4d11e3786fb151065fda95f3c0a349e2e3c3a4e8da5303ae027",
       "generator": "scripts/export-ingest-review-sources.sh",
       "seed": "fixed",
-      "source": "用内存 SQLite、虚构标的和固定价格验证授权、覆盖和分钟边界。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。同时核对半开区间缺口和未知证据缺省。"
+      "source": "用内存 SQLite、虚构标的和固定价格验证授权、覆盖和分钟边界。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。同时核对半开区间缺口和未知证据缺省。 固定输入同时验证旧版与 terms.v2 的时段、提前休市、额外分钟、未知格式拒绝及只读访问。"
     },
     "python/fertile_finance/core/study_request.py": {
       "sha256": "f04df09807b964dfe92e6f77c9cae9aa7a72662470a78b5a3ad6ef21b8594964",

@@ -2315,7 +2315,6 @@ async fn compute_overlay(
         let _permit = permit;
         let opt_db = options::open(&data_root, theta_policy.access_license_str())?;
         ensure!(!options::detail_cold(&opt_db,&q.session_date.to_string(),&q.symbol)?,"option detail needs hydration");
-        let v2=opt_db.query_row("SELECT json_extract(settings,'$[0]')='terms.v2' FROM option_owner WHERE id=1",[],|r|r.get::<_,bool>(0))?;
         let strict=identity.is_some();
         let mut evidence=super::option_terms::Reader::open(&data_root);
         let (underlying_bar,reference_available_ns,asset_class,mut reference_source,mut missing_reason)=if let Some(id)=&identity{
@@ -2328,7 +2327,7 @@ async fn compute_overlay(
             }
         }else{
             // An untyped request can read only an unconverted, isolated v1 archive.
-            ensure!(!v2 && cfg.mini.is_none() && evidence.is_none(),"series identity required");
+            ensure!(cfg.mini.is_none() && evidence.is_none() && options::study_session(&opt_db, &q.symbol)?.legacy,"series identity required");
             let ib_db=options::open_ledger(&data_root,"minutes-v1.sqlite")?;
             let granted:bool=ib_db.query_row("SELECT version=1 AND ib_license=? FROM handoff WHERE id=1",[ib_policy.license.as_str()],|r|r.get(0))?;
             ensure!(granted,"IB history grant mismatch");

@@ -1,17 +1,13 @@
 use super::*;
 use crate::read_store;
-use std::collections::BTreeMap;
 
 pub(super) fn settings(db: &Connection, symbol: &str) -> Result<(u16, u16, bool)> {
-    let raw: String = db.query_row("SELECT settings FROM option_owner WHERE id=1", [], |row| {
-        row.get(0)
-    })?;
-    // Same immutable session bounds as the writer, including early closes.
-    let (_, _, start, extra, _) =
-        serde_json::from_str::<(String, serde_json::Value, u16, BTreeMap<String, u16>, u16)>(&raw)?;
-    let minutes = extra.get(symbol).copied().unwrap_or(0);
-    ensure!(start <= OPEN && minutes <= 479);
-    Ok((start, minutes, read_store::has_table(db, "option_bars")?))
+    let session = options::study_session(db, symbol)?;
+    Ok((
+        session.start,
+        session.extra,
+        read_store::has_table(db, "option_bars")?,
+    ))
 }
 
 fn cause(value: &str) -> &'static str {

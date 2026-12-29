@@ -281,3 +281,82 @@ fn settled_sparse_ib_coverage_preserves_presence_bitmap_before_and_after_release
     assert_eq!(damaged.days[2].reason.as_deref(), Some("damaged"));
     assert_eq!(damaged.days[2].gap_class(false), GapClass::Isolated);
 }
+
+#[test]
+fn option_owner_formats_preserve_session_bounds_without_repricing() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!("../../../../../sql/option-research.sql"))
+        .unwrap();
+    // Same persisted projection as Settings.projection_version after migration.
+    let legacy = json!(["100000", {"TEST": 50}, 540, {"TEST": 15}, 10]).to_string();
+    let current = json!(["terms.v2", legacy]).to_string();
+    db.execute(
+        "INSERT INTO option_owner VALUES(1,1,'synthetic',?)",
+        [&legacy],
+    )
+    .unwrap();
+    let read = |right: &str| {
+        let mut q = query(true);
+        q.right = Some(right.into());
+        q.load(
+            &db,
+            &cfg(),
+            clock(),
+            cfg().theta.as_ref().unwrap().access.clone(),
+        )
+        .unwrap()
+    };
+    let old = read("P");
+    assert!(options::study_session(&db, "TEST").unwrap().legacy);
+    db.execute("UPDATE option_owner SET settings=?", [&current])
+        .unwrap();
+    db.execute_batch("PRAGMA query_only=ON").unwrap();
+    assert!(!options::study_session(&db, "TEST").unwrap().legacy);
+    assert_eq!(option::settings(&db, "OTHER").unwrap(), (540, 0, true));
+    let page = read("P");
+    assert_eq!(
+        serde_json::to_value(page).unwrap(),
+        serde_json::to_value(old).unwrap()
+    );
+    let calls = read("C");
+    assert_eq!(calls.days[1].start_minute, 540);
+    assert_eq!(calls.days[1].minutes.len(), 255);
+    assert_eq!(calls.days[4].minutes.len(), 435);
+    assert_eq!(calls.days[4].state, "unplanned");
+    assert!(calls.bars.is_empty());
+}
+
+#[test]
+fn option_owner_unknown_versions_or_invalid_bounds_cannot_supply_defaults() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!("../../../../../sql/option-research.sql"))
+        .unwrap();
+    let flat = json!(["100000", {}, 570, {}, 10]);
+    let versioned = json!(["terms.v2", flat.to_string()]);
+    for invalid in [
+        json!(["terms.v3", flat.to_string()]),
+        json!(["terms.v3", {}, 570, {}, 10]),
+        json!(["100000", {"TEST":0}, 570, {}, 10]),
+        json!(["100000", {}, 570, {}, 0]),
+        json!(["100000", {}, 570, {"OTHER":480}, 10]),
+        json!(["100000", {}, 570, {}, 1441]),
+        json!(["0", {}, 570, {}, 10]),
+        json!(["terms.v2"]),
+        json!(["terms.v2", flat]),
+        json!(["terms.v2", "truncated"]),
+        json!(["terms.v2", flat.to_string(), 0]),
+        json!(["terms.v2", versioned.to_string()]),
+        json!(["terms.v2", json!(["100000", {}, 571, {}, 10]).to_string()]),
+        json!([
+            "terms.v2",
+            json!(["100000", {}, 570, {"TEST":480}, 10]).to_string()
+        ]),
+    ] {
+        db.execute(
+            "INSERT OR REPLACE INTO option_owner VALUES(1,1,'synthetic',?)",
+            [invalid.to_string()],
+        )
+        .unwrap();
+        assert!(option::settings(&db, "TEST").is_err());
+    }
+}
