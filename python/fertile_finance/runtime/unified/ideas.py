@@ -7,6 +7,7 @@ from typing import Callable
 
 from ...core.research_decimal import RESEARCH_CONTEXT
 from ...domain.indicators import Indicator
+from ...domain.research_expression import Expression
 from ...domain.research_diagnostics import quantiles, thin, _factor_stats
 from ...domain.research_targets import TARGETS
 from ...domain.strategy_lab import _decimal, _text, validate_config
@@ -48,7 +49,7 @@ class Step:
             "invalid step lookback",
         )
         recipe = None
-        if isinstance(self.compute, Indicator):
+        if type(self.compute) in (Indicator, Expression):
             require(
                 self.needs == list(self.compute.inputs)
                 and self.lookback == self.compute.lookback,
@@ -70,6 +71,14 @@ def indicator(name, op, *inputs, period=1, parameters=(), version="1", descripti
     fn = Indicator(op, tuple(inputs), period, tuple(numeric(v) for v in parameters))
     note = f"{op}({period})" + (" · " + ", ".join(fn.parameters) if parameters else "")
     return Step(name, fn, list(inputs), fn.lookback, version, description or note)
+
+
+def expression(name, tree, *, unit="ratio", version="1", description=""):
+    """Create a replayable scalar step. Use indicator steps for lagged inputs."""
+    fn = Expression(tree, unit)
+    return Step(
+        name, fn, list(fn.inputs), 1, version, description or "formula · " + unit
+    )
 
 
 @dataclass(frozen=True)

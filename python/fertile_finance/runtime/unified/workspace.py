@@ -1113,3 +1113,9 @@ class Workspace:
         from .recipes import propose
 
         return propose(self, id, number, **choice)
+
+    def replay_candidate(self, approved_sha256):
+        """Verify an explicitly approved development candidate, without catalog or trading writes."""
+        from .replay import replay
+
+        return replay(self, approved_sha256, _trial)
