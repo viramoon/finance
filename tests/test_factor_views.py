@@ -141,6 +141,7 @@ class FactorVisualTests(unittest.TestCase):
             )["items"][0]
             universe = entry["universes"][0]
             self.assertEqual(universe["rows"], [])
+            self.assertEqual(len(universe["histogram_bins"]), 32)
             self.assertEqual(sum(b["count"] for b in universe["histogram_bins"]), 523)
             self.assertEqual(len(json.loads(path.read_bytes())["observations"]), 5)
             self.assertEqual(publish(root).read_bytes(), path.read_bytes())

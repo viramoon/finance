@@ -1,5 +1,6 @@
 """Exact and bounded aggregates for the local, read-only Finance service."""
 
+from bisect import bisect_right
 from collections.abc import Iterable
 from decimal import Decimal
 from pathlib import Path
@@ -59,17 +60,23 @@ def histogram(values: Iterable[Decimal | str]) -> list[dict]:
 
     points = [ticks(v) for v in observations]
     start, stop = min(points), max(points)
-    width = max(1, (stop - start + 15) // 16)
-    counts = [0] * max(1, (stop - start + width - 1) // width)
+    if start == stop:
+        return [{"lower": text(start), "upper": text(stop), "count": len(points)}]
+    # A 32-way split is exact with five extra decimal places. Keep the
+    # canonical scale cap even when two measurements differ by one last tick.
+    extra = min(5, 32 - scale)
+    scale += extra
+    factor = 10**extra
+    start *= factor
+    stop *= factor
+    count = min(32, stop - start)
+    edges = [start + i * (stop - start) // count for i in range(count + 1)]
+    bins = [0] * count
     for point in points:
-        counts[min((point - start) // width, len(counts) - 1)] += 1
+        bins[min(bisect_right(edges, point * factor) - 1, count - 1)] += 1
     return [
-        {
-            "lower": text(start + i * width),
-            "upper": text(min(stop, start + (i + 1) * width)),
-            "count": count,
-        }
-        for i, count in enumerate(counts)
+        {"lower": text(edges[i]), "upper": text(edges[i + 1]), "count": n}
+        for i, n in enumerate(bins)
     ]
 
 

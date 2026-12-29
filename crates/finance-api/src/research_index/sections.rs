@@ -13,7 +13,7 @@ pub struct HistogramBin {
 }
 
 pub(crate) fn valid_histogram(bins: &[HistogramBin]) -> Option<u64> {
-    if bins.is_empty() || bins.len() > 16 {
+    if bins.is_empty() || bins.len() > 64 {
         return None;
     }
     let mut count = 0u64;

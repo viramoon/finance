@@ -176,6 +176,7 @@ def evaluate_factor(
     cost_bps: Decimal,
     quantiles: int = 5,
     peers: Sequence[PointInTimeFactor] = (),
+    horizons: Sequence[int] = HORIZONS,
 ) -> FactorEvaluation:
     """Evaluate fixed scores without fitting and retain the evidence by independent window.
 
@@ -184,6 +185,7 @@ def evaluate_factor(
     They are used to measure later returns, without modeling order execution.
     """
     _check_cost_and_quantiles(cost_bps, quantiles)
+    horizons = _checked_horizons(horizons)
     if not isinstance(factor, PointInTimeFactor) or any(
         not isinstance(peer, PointInTimeFactor) for peer in peers
     ):
@@ -203,7 +205,13 @@ def evaluate_factor(
     with localcontext(RESEARCH_CONTEXT):
         evaluated = tuple(
             _evaluate_window(
-                factor, sessions[section], window, cost_bps, quantiles, peer_map
+                factor,
+                sessions[section],
+                window,
+                cost_bps,
+                quantiles,
+                peer_map,
+                horizons,
             )
             for section, window in zip(slices, windows, strict=True)
         )
@@ -223,15 +231,30 @@ def evaluate_fixed_window(
     *,
     cost_bps: Decimal,
     quantiles: int = 5,
+    horizons: Sequence[int] = HORIZONS,
 ) -> WindowEvaluation:
     """Score one isolated partition without loading any subsequent observations."""
     _check_cost_and_quantiles(cost_bps, quantiles)
+    horizons = _checked_horizons(horizons)
     _check_sessions(sessions)
     if len(sessions) < 2 or not isinstance(factor, PointInTimeFactor):
         raise ValueError("Supply a point-in-time factor and at least two sessions")
     window = EvaluationWindow(phase, phase, sessions[0].session, sessions[-1].session)
     with localcontext(RESEARCH_CONTEXT):
-        return _evaluate_window(factor, sessions, window, cost_bps, quantiles, {})
+        return _evaluate_window(
+            factor, sessions, window, cost_bps, quantiles, {}, horizons
+        )
+
+
+def _checked_horizons(values: Sequence[int]) -> tuple[int, ...]:
+    if (
+        not isinstance(values, Sequence)
+        or not values
+        or any(type(h) is not int or not 1 <= h <= 2**32 - 1 for h in values)
+        or len(set(values)) != len(values)
+    ):
+        raise ValueError("Supply distinct, positive integer horizons in sessions")
+    return tuple(sorted(values))
 
 
 def _check_cost_and_quantiles(cost_bps, quantiles):
@@ -281,7 +304,7 @@ def _window_slices(
 
 
 def _evaluate_window(
-    factor, sessions, window, cost_bps, quantiles, peers
+    factor, sessions, window, cost_bps, quantiles, peers, horizons
 ) -> WindowEvaluation:
     periods = []
     current_quantiles = [{} for _ in range(quantiles)]
@@ -301,14 +324,16 @@ def _evaluate_window(
             if row.missing_reason is not None
         )
         missing["missing_close"] = len(universe) - len(marked)
+        # Daily portfolio accounting still needs the next mark. The caller
+        # chooses the IC horizons independently of that accounting interval.
         returns = {
             horizon: _forward_returns(session, sessions[index + horizon], marked)
-            for horizon in HORIZONS
+            for horizon in sorted({1, *horizons})
             if index + horizon < len(sessions)
         }
         ic = {}
         ic_pairs = {}
-        for horizon in HORIZONS:
+        for horizon in horizons:
             forward = returns.get(horizon, {})
             paired = sorted(scored & forward.keys())
             ic[horizon] = rank_correlation(
@@ -369,7 +394,7 @@ def _evaluate_window(
         else None,
         ic={
             horizon: _distribution((row.ic[horizon] for row in periods), scale=ONE)
-            for horizon in HORIZONS
+            for horizon in horizons
         },
         redundancy={
             name: _distribution(row.redundancy[name] for row in periods)

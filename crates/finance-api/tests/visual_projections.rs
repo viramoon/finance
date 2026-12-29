@@ -17,7 +17,9 @@ async fn get(app: &Router, path: &str) -> (StatusCode, Value) {
         .unwrap();
     let status = response.status();
     assert_eq!(response.headers()[CACHE_CONTROL], "private, no-store");
-    let bytes = to_bytes(response.into_body(), 1_048_576).await.unwrap();
+    let bytes = to_bytes(response.into_body(), 16 * 1024 * 1024)
+        .await
+        .unwrap();
     (status, serde_json::from_slice(&bytes).unwrap())
 }
 
@@ -202,4 +204,76 @@ async fn python_cross_sections_and_kernel_matrix_are_authorised_and_digest_check
     fs::write(tiles.join("0-0.json"), "{}").unwrap();
     assert_eq!(get(&app, &slice).await.0, StatusCode::OK);
     assert_eq!(get(&app, &uri).await.0, StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+#[tokio::test]
+#[ignore = "requires Python 3.12 via FINANCE_F8_TEST_PYTHON"]
+async fn dense_evaluations_keep_each_axis_and_cursor_after_verifying_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = publish(
+        dir.path(),
+        "from test_factor_horizons import publish\npublish(root)",
+    );
+    let path = "/api/v1/factors/fixture.review/evaluations";
+    let (status, page) = get(&app, path).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let rows = page["items"].as_array().unwrap();
+    assert!(rows.len() < 6);
+    let cursor = page["next_cursor"].as_str().unwrap();
+    let (status, rest) = get(&app, &format!("{path}?after={cursor}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rows.len() + rest["items"].as_array().unwrap().len(), 6);
+    let first = &rows[0];
+    assert!(first.get("series_sha256").is_none());
+    for window in &first["windows"].as_array().unwrap()[..2] {
+        assert_eq!(window["series_truncated"], true);
+        for h in [2, 7, 13, 37] {
+            assert_eq!(
+                window["rolling_ic_series"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|p| p["horizon"] == h)
+                    .count(),
+                1500
+            );
+        }
+        for group in 1..=5 {
+            assert_eq!(
+                window["quantile_equity_series"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|p| p["quantile"] == group)
+                    .count(),
+                1500
+            );
+        }
+    }
+    assert!(first["windows"][2].get("rolling_ic_series").is_none());
+    let detail = format!("{path}/run0?version=1.0.0");
+    assert_eq!(get(&app, &detail).await.1["item"], *first);
+    let root = dir.path().join("finance-state/factor-research");
+    let index = root.join("read-v1.json");
+    let raw = fs::read(&index).unwrap();
+    let mut manifest: Value = serde_json::from_slice(&raw).unwrap();
+    manifest["evaluations"][0]["access"]["record_local"] = json!(false);
+    fs::write(&index, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    assert_eq!(
+        get(&app, &detail).await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    fs::write(&index, raw).unwrap();
+    let digest = manifest["evaluations"][0]["series_sha256"]
+        .as_str()
+        .unwrap();
+    fs::write(root.join(format!("evaluations/{digest}.json")), b"{}").unwrap();
+    assert_eq!(
+        get(&app, &detail).await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(
+        get(&app, &format!("{path}/run1?version=1.0.0")).await.0,
+        StatusCode::OK
+    );
 }

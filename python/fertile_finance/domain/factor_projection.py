@@ -1,5 +1,6 @@
 """Bounded, permission-neutral aggregate projections of approved F8 reports."""
 
+from collections import deque
 from decimal import Decimal, localcontext
 from hashlib import sha256
 import json
@@ -46,32 +47,37 @@ def evaluation_series(row, decimal_wire):
     if row.window.phase not in ("train", "validation") or not row.periods:
         # F8 has no independent holdout release ledger for per-period observations.
         return {}
-    ic, equity = [], []
+    # Retain the last 1,500 *observations* on each individual axis. A long
+    # forward horizon has no observations at the tail of the common calendar.
+    ic = {h: deque(maxlen=1500) for h in row.ic}
+    if not ic or any(type(h) is not int or not 1 <= h <= 2**32 - 1 for h in ic):
+        raise ValueError("Invalid IC horizon")
+    equity = [deque(maxlen=1500) for _ in row.quantiles]
+    truncated = False
     with localcontext(RESEARCH_CONTEXT):
-        growth = [Decimal(1)] * len(row.quantiles)
+        growth: list[Decimal | None] = [Decimal(1)] * len(row.quantiles)
         for index, period in enumerate(row.periods):
             date = period.session.isoformat()
-            if index >= len(row.periods) - 1500:
-                for horizon, score in sorted(period.ic.items()):
-                    if score is not None:
-                        if not score.is_finite() or score.copy_abs() > 1:
-                            raise ValueError("Invalid rank correlation")
-                        ic.append(
-                            {
-                                "date": date,
-                                "horizon": horizon,
-                                "ic": decimal_wire(score),
-                            }
-                        )
-                for quantile, value in enumerate(growth, 1):
-                    if value is not None:
-                        equity.append(
-                            {
-                                "date": date,
-                                "quantile": quantile,
-                                "equity": decimal_wire(value),
-                            }
-                        )
+            if period.ic.keys() != row.ic.keys():
+                raise ValueError("Mismatched IC horizons")
+            for horizon, score in period.ic.items():
+                if score is not None:
+                    if not score.is_finite() or score.copy_abs() > 1:
+                        raise ValueError("Invalid rank correlation")
+                    truncated |= len(ic[horizon]) == 1500
+                    ic[horizon].append(
+                        {"date": date, "horizon": horizon, "ic": decimal_wire(score)}
+                    )
+            for group, value in enumerate(growth):
+                if value is not None:
+                    truncated |= len(equity[group]) == 1500
+                    equity[group].append(
+                        {
+                            "date": date,
+                            "quantile": group + 1,
+                            "equity": decimal_wire(value),
+                        }
+                    )
             if period.quantiles is None:
                 if index + 1 != len(row.periods):
                     raise ValueError("Missing portfolio period")
@@ -82,9 +88,17 @@ def evaluation_series(row, decimal_wire):
                 else None
                 for value, portfolio in zip(growth, period.quantiles, strict=True)
             ]
+    points = sorted(
+        (p for axis in ic.values() for p in axis),
+        key=lambda p: (p["date"], p["horizon"]),
+    )
+    curves = sorted(
+        (p for axis in equity for p in axis), key=lambda p: (p["date"], p["quantile"])
+    )
     return {
-        **({"rolling_ic_series": ic} if ic else {}),
-        **({"quantile_equity_series": equity} if equity else {}),
+        **({"rolling_ic_series": points} if points else {}),
+        **({"quantile_equity_series": curves} if curves else {}),
+        **({"series_truncated": True} if truncated else {}),
     }
 
 
@@ -96,7 +110,12 @@ def original_summary(record):
             {
                 k: v
                 for k, v in w.items()
-                if k not in {"rolling_ic_series", "quantile_equity_series"}
+                if k
+                not in {
+                    "rolling_ic_series",
+                    "quantile_equity_series",
+                    "series_truncated",
+                }
             }
             for w in record["windows"]
         ],
