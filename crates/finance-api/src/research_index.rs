@@ -10,7 +10,11 @@ use axum::{
 };
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use regex::Regex;
+pub mod correlations;
+mod sections;
+use crate::read_values::display_text;
 use rust_decimal::Decimal;
+pub use sections::HistogramBin;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
@@ -355,6 +359,11 @@ pub struct FactorUniverseScreener {
     pub label: String,
     pub traded_value_currency: Option<String>,
     pub rows: Vec<FactorInstrumentRankRow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub histogram_bins: Vec<HistogramBin>,
+    #[serde(default, skip_serializing)]
+    #[schema(ignore)]
+    section_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
@@ -392,7 +401,7 @@ impl FactorScreenerItem {
                 self.object_ref.kind.as_str(),
                 "factor_definition" | "factor_panel"
             )
-            || self.title.trim().is_empty()
+            || !display_text(&self.title, 160)
             || self.tradable
             || self.review_state == ResearchReviewState::Revoked
             || !STUDY_DIGEST_RE.is_match(&self.study_digest)
@@ -412,6 +421,7 @@ impl FactorScreenerItem {
             return false;
         }
         if self.turnover.negative()
+            || self.rank_ic.magnitude_exceeds(1)
             || self
                 .max_pairwise_corr
                 .as_ref()
@@ -424,7 +434,7 @@ impl FactorScreenerItem {
             return false;
         }
         for uni in &self.universes {
-            if !SOURCE_SLUG_RE.is_match(&uni.id) || uni.label.trim().is_empty() {
+            if !SOURCE_SLUG_RE.is_match(&uni.id) || !uni.valid_section() {
                 return false;
             }
             let mut seen_inst = HashSet::new();
@@ -472,7 +482,7 @@ impl ScreenerSnapshotFile {
     }
 }
 
-#[derive(Deserialize, IntoParams)]
+#[derive(Clone, Deserialize, IntoParams)]
 #[serde(deny_unknown_fields)]
 #[into_params(parameter_in = Query)]
 pub struct FactorScreenerQuery {
@@ -511,6 +521,7 @@ fn read_bounded_file(root: &Path, relative: &Path, max_bytes: u64) -> io::Result
 }
 
 fn load_screener_snapshot(
+    query: &FactorScreenerQuery,
     data_root: &Path,
     research_root: &Path,
 ) -> Result<Option<ScreenerSnapshotFile>, ApiError> {
@@ -536,7 +547,7 @@ fn load_screener_snapshot(
     ] {
         match read_bounded_file(root, rel, MAX_INDEX_BYTES) {
             Ok(Some(bytes)) => {
-                found_bytes = Some(bytes);
+                found_bytes = Some((bytes, root, rel));
                 break;
             }
             Ok(None) => continue,
@@ -544,10 +555,12 @@ fn load_screener_snapshot(
             Err(_) => return Err(unreadable_err()),
         }
     }
-    let Some(bytes) = found_bytes else {
+    let Some((bytes, root, rel)) = found_bytes else {
         return Ok(None);
     };
-    let snap: ScreenerSnapshotFile = serde_json::from_slice(&bytes).map_err(|_| invalid_err())?;
+    let mut snap: ScreenerSnapshotFile =
+        serde_json::from_slice(&bytes).map_err(|_| invalid_err())?;
+    sections::resolve(&mut snap, query, data_root, research_root, (root, rel))?;
     if !snap.valid() {
         return Err(invalid_err());
     }
@@ -562,6 +575,7 @@ fn load_screener_snapshot(
     responses(
         (status = 200, body = FactorScreenerResponse),
         (status = 400, body = ErrorBody),
+        (status = 403, body = ErrorBody),
         (status = 500, body = ErrorBody)
     )
 )]
@@ -628,16 +642,18 @@ pub(crate) async fn factor_screener(
 
     let data_root = app.data_root.clone();
     let research_root = app.research_root.clone();
-    let snapshot =
-        tokio::task::spawn_blocking(move || load_screener_snapshot(&data_root, &research_root))
-            .await
-            .map_err(|_| {
-                error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "factor_screener_unreadable",
-                    "Cannot read factor screener snapshot",
-                )
-            })??;
+    let query = q.clone();
+    let snapshot = tokio::task::spawn_blocking(move || {
+        load_screener_snapshot(&query, &data_root, &research_root)
+    })
+    .await
+    .map_err(|_| {
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "factor_screener_unreadable",
+            "Cannot read factor screener snapshot",
+        )
+    })??;
 
     let Some(snap) = snapshot else {
         return Ok(Json(FactorScreenerResponse {
@@ -2604,6 +2620,10 @@ pub(crate) async fn research_capacity(
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
+        .route(
+            "/api/v1/factors/correlations",
+            get(correlations::factor_correlations),
+        )
         .route("/api/v1/research/catalog", get(research_catalog))
         .route("/api/v1/research/lineage", get(research_lineage))
         .route("/api/v1/research/capacity", get(research_capacity))

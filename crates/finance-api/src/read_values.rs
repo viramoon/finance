@@ -25,6 +25,19 @@ pub(crate) fn within_unit(text: &str) -> bool {
     compare(text.trim_start_matches('-'), "1") != Ordering::Greater
 }
 
+pub(crate) fn display_text(value: &str, max: usize) -> bool {
+    static UNSAFE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)(?:\b(?:du|u)[0-9]+|[/\\]|\.\.|\.pkl|\.pickle|\beval\s*\(|\bexec\s*\(|[\p{C}])",
+        )
+        .unwrap()
+    });
+    !value.is_empty()
+        && value.trim() == value
+        && value.chars().count() <= max
+        && !UNSAFE.is_match(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

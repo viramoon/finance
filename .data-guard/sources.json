@@ -528,6 +528,12 @@
       "generator": "scripts/export-study-review-sources.sh",
       "seed": "fixed",
       "source": "手工合成特征与线性及神经网络权重，检查大数抵消、微小差值和开仓阈值，不含采集数据。"
+    },
+    "tests/test_factor_views.py": {
+      "sha256": "448fa53417569ac53324c99580af40e255d0006127d2404cf3ae39749449bba6",
+      "generator": "scripts/export-view-review-sources.sh",
+      "seed": "fixed",
+      "source": "仅用固定开发样本、虚构合约、十进制价格和手写矩阵，在临时目录验证许可、固定版本、分箱和摘要。使用 sh scripts/export-view-review-sources.sh 导出本提交源码并核对 SHA-256。"
     }
   }
 }
