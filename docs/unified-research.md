@@ -209,7 +209,7 @@ r.review(verdict=decision, finding=finding, counterexample=counterexample,
 3. `ws.export_round(id, number)` 在私有 `study-outbox` 生成有序的复核记录。经审核后，操作者把该记录按批准摘要放到接收方 `study-inbox/<sha>.json`。接收方先镜像所需数据，再用 `ws.receive_round(sha)` 校验每个主次源、许可、摘要、结构、父轮次和顺序。相同记录可重试。只交接结论、引用和受限汇总，不携带行情、权重、Python、交易开关或逐日私有路径。
 4. `ws.propose(id, number, label=..., strategy_id=..., version=..., title=...)` 为已保留的单源内置日线规则生成候选，按引用保存公式和参数。操作者单独审核并通过 Agent 的 `strategy_registry.py include-recipe` 和 `project` 更新主机目录。任意回调不会被解释执行。已核验的冻结模型可由操作者经 [models](../python/fertile_finance/runtime/unified/models.py) 登记再明确映射到特征或风险控制。
 5. 主机用 `ws.stage_binding(source, strategies=[strategy_id], approved_recipes=[sha])` 预览待绑定的数据域、公式、模型和配置，默认禁用信号。复核摘要后用 `ws.apply_binding("bind", request_sha)`。既有锁、持仓或待对账须先处理。目录或版本变化会拒绝旧请求。相同行情前缀只追加新会话用 `ws.stage_extension(source)` 和 `"extend"`，修订、换源、回退要重新研究。已绑定目录也可用 `study.register(ws.active_query(), trials=[ws.trial(strategy_id)], ...)` 对照同一 Web 回测。
-6. Web 管理员看研究、调参并重新回测。回测最优、选用参数、交易授权各有边界。研究摘要不会自动导入可执行配置。实验室列出持有者已选定的精确回测版本。持有者在[账户绑定](subaccount-execution.md)中选择版本，Paper 与 Live 按相同输入和参数计算目标，各自检查场所、合约、行情、账户开关与授权。详见[信号与执行](strategy-lab.md)。
+6. Web 管理员看研究、调参并重新回测。回测最优、选用参数、交易授权各有边界。研究摘要不会自动导入可执行配置。实验室列出持有者已选定的精确回测版本。不同标的分别保留核准来源和已审核的追加记录。同一标的重新登记会撤销该标的旧范围，切换其他标的不会替换已绑定的输入。持有者在[账户绑定](subaccount-execution.md)中选择版本，Paper 与 Live 按相同输入和参数计算目标，各自检查场所、合约、行情、账户开关与授权。详见[信号与执行](strategy-lab.md)。
 
 有 `curve_digest` 时，先接收已复核的原轮次，再从原工作区用 `ws.export_curve(id, number, trial)` 按零起始试验索引逐条导出。操作者另行批准后将 `study-outbox/<name>` 放入另一私有工作区的 `study-inbox/<sha256>.json`，再调用 `ws.receive_curve(sha256)`。持有者按课题、轮次、整轮摘要和试验索引读取。原轮、许可、试验标签、内容或分界不一致均拒绝增强证据。未交接时仍可读原摘要。该流程只增加阅读证据。
 

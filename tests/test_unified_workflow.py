@@ -158,6 +158,40 @@ class Workflow(unittest.TestCase):
         with self.assertRaises(Refused):
             dispatch(self.root, "activate", selection)
 
+    def test_selected_other_instrument_keeps_its_own_approved_prefix(self):
+        ws = self.ws
+        ws.bind(source(), strategies=["anchor"], allow_signals=True)
+        lab = Lab(self.root)
+        cfg = config(weights=["1"], threshold="-1", percent="0.3", stop_loss="0.02")
+        run = dispatch(self.root, "backtest", dict(**SPEC, scope=lab.scope, config=cfg))
+        key = run["run_id"]
+        dispatch(self.root, "activate", dict(**SPEC, confirm=True, run_id=key))
+        seed(self.root, n=363, version="2")
+        ws.extend(source(version="2", end="2021-12-29"))
+        seed(self.root, domain="synthetic/other", instrument="OTHER")
+        ws.bind(
+            source(domain="synthetic/other", instrument="OTHER"),
+            strategies=["anchor"],
+            allow_signals=True,
+        )
+        next_scope = Lab(self.root).scope
+        self.assertEqual(
+            Lab.for_run(self.root, key).current_rows()[-1]["date"], "2021-12-29"
+        )
+        seed(self.root, n=365, version="3")
+        step = ws.stage_extension(source(version="3", end="2021-12-31"))
+        ws.apply_binding("extend", step["sha256"])
+        self.assertEqual(
+            Lab.for_run(self.root, key).current_rows()[-1]["date"], "2021-12-31"
+        )
+        self.assertEqual(Lab(self.root).scope, next_scope)
+        self.assertEqual(Lab(self.root).current_rows()[-1]["date"], "2021-12-28")
+        with self.assertRaisesRegex(ValueError, "stale"):
+            ws.apply_binding("extend", step["sha256"])
+        ws.bind(source(), strategies=["anchor"], allow_signals=False)
+        with self.assertRaises(Refused):
+            Lab.for_run(self.root, key)
+
     def test_revised_sample_or_clock_fails_and_rewind_does_not_move_head(self):
         ws = self.ws
         ws.bind(source(), strategies=["anchor"])

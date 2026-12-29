@@ -3,6 +3,7 @@
 from datetime import date, datetime, timezone
 from dataclasses import replace
 from decimal import Decimal
+from importlib import import_module
 from importlib.util import find_spec
 from io import StringIO
 import os
@@ -166,14 +167,13 @@ def _offline(fixture):
                     -1, SimpleNamespace(conId=self.contract_id), report
                 )
                 if hasattr(fixture, "wire_fee"):
-                    from ibapi.decoder import CommissionAndFeesReportProto, Decoder
-
-                    raw = CommissionAndFeesReportProto(
+                    codec = import_module("ibapi.decoder")
+                    raw = codec.CommissionAndFeesReportProto(
                         execId=fee.execId, currency="USD"
                     )
                     if fixture.wire_fee is not None:
                         raw.commissionAndFees = fixture.wire_fee
-                    Decoder(
+                    codec.Decoder(
                         self.wrapper, 219
                     ).processCommissionAndFeesReportMsgProtoBuf(raw.SerializeToString())
                 else:
@@ -1291,6 +1291,7 @@ class AccountWorker(unittest.TestCase):
         self.assertEqual(
             (result["status"], result["held"]), ("reconcile_required", 99), result
         )
+        self.assertEqual(result["reason"], "commission_over_reserve")
         c = self.coordinator
         sub = c.risk_engine.load_entity_ledger(alias).sub_accounts["alpha"]
         self.assertEqual((sub.available_cash, sub.fees_paid), (98, 2))
@@ -1301,6 +1302,11 @@ class AccountWorker(unittest.TestCase):
             ).fetchone()
             self.assertEqual(tuple(state), (0, "commission_over_reserve"))
         self.run_once("paper", permit, ok=False)
+        watch = self.run_once("paper")
+        self.assertEqual(
+            (watch["status"], watch["reason"]),
+            ("reconcile_required", "commission_over_reserve"),
+        )
         self.assertEqual(len(self.messages), 1)
 
     def test_commission_above_all_cash_retains_exact_fact_for_controlled_repair(self):

@@ -60,7 +60,7 @@ PYTHONPATH=python:tests python3 -B -S -m unittest test_strategy_lab test_strateg
 
 ## 选定回测并绑定账户
 
-1. 核对开发数据、时钟、声明与许可。按当前登记范围回测并确认选用，保存精确 `run_id`。同一策略可以分别选定多组参数。切换当前预览不会改变已绑定账户的参数。停用指定摘要仅撤销该选择，重新登记数据使原登记范围内的选择失效。
+1. 核对开发数据、时钟、声明与许可。按当前登记范围回测并确认选用，保存精确 `run_id`。同一策略可以分别选定多组参数。切换当前预览不会改变已绑定账户的参数。停用指定摘要仅撤销该选择。登记另一标的后，原标的已明确选用的回测继续按当时的来源、目录、模型和参数复算。重新登记同一交易标的会撤销其原范围，场所别名也视为同一标的。未选用的旧范围无法自动恢复。
 2. 持有者在子账户管理中选择策略 ID、版本、摘要。原绑定已有持仓或委托时须执行[安全换绑](subaccount-execution.md)。仅观察可用 `signal_only`。发单还需通过主机预检和授权，开启对应实体及子账户开关。Paper 与 Live 使用同一批可绑定候选，执行能力以实际场所、账户、合约和数据授权为准。
 3. 持有者桥动作 `account-strategies` 只收空对象，返回 `account-strategies.v1` 的 `strategies` 和 `receipts`。候选带完整三元组、标题、类型、目标、频率、持有期和依赖标的。回执带通道、两级别名、三元组、修订、输入、状态、原因、时钟、目标、已持股数及可确定的止损价。统一执行流程、独立声明审批及数据续接见[账户手册](subaccount-execution.md)。
 
@@ -94,7 +94,7 @@ PYTHONPATH=python:tests python3 -B -S -m unittest test_strategy_lab test_strateg
 
 ## 旧窗口启停、回执和故障处理
 
-管理侧调用 `strategy_lab execution` 传入空对象得到本机状态。未绑定时返回 `unbound`。启动和停止分别用 `execution-start`、`execution-stop`，传入当前响应中的 `strategy_id`、`version`、`run_id`、`channel`、`binding_revision` 和 `confirm: true`。这些字段只对比已有绑定，不接受任意标的、账户、路径或预算。每次启停都会轮换版本。原 `activate/deactivate` 仍只影响研究信号。
+管理侧调用 `strategy_lab execution` 传入空对象得到本机状态。未绑定时返回 `unbound`。启动和停止分别用 `execution-start`、`execution-stop`，传入当前响应中的 `strategy_id`、`version`、`run_id`、`channel`、`binding_revision` 和 `confirm: true`。这些字段只对比已有绑定，不接受任意标的、账户、路径或预算。每次启停都会轮换版本。`activate` 和 `deactivate` 管理精确回测的选用状态。撤销会使引用它的账户停止产生新委托，重新选用不会补发撤销期间的信号。二者均不修改委托授权。
 
 - 绑定锁定截至末日收盘的输入和前段校准结果。股票按 XNYS 完整会话表核实逐日连续性，只允许下一交易日开盘首分钟入场。连续市场模拟使用连续 UTC 日线，在下一 UTC 日的有效窗口内按第一份新鲜报价模拟，不承诺获得日线开盘价。均不得超过信号年龄或在收盘前最后一分钟入场。
 - 每个窗口最多建仓一次。预算按冻结参数、实际获准额度与开仓费用换算为整单位并向下取整，超出风控即阻断。零目标从空仓保持不变。进入持仓后按原买入限价和止损比例检查最新买价，止损为零时关闭该检查。收盘前最后一分钟目标归零。止损触发与最终成交存在价差，依赖执行进程持续运行、行情和交易时段，不能保证成交或一定退出。

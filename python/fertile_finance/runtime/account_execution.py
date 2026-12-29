@@ -50,7 +50,8 @@ def _receipt(channel, row):
 def _bindings(coordinator, channel):
     with coordinator.risk_engine._immediate_tx() as db:
         return db.execute(
-            """SELECT b.*,s.execution_enabled AS child_enabled,e.execution_enabled AS parent_enabled
+            """SELECT b.*,s.execution_enabled AS child_enabled,e.execution_enabled AS parent_enabled,
+                      e.reconciliation_clean
             FROM subaccount_strategy_bindings b JOIN virtual_sub_accounts s USING(account_id,sub_account_id)
             JOIN entity_accounts e USING(account_id) WHERE e.environment=? AND b.strategy_id IS NOT NULL
             ORDER BY b.account_id,b.sub_account_id""",
@@ -120,6 +121,19 @@ class Worker:
             book = feed.book(symbol)
             self.books[feed, symbol] = book, snapshot(symbol, book)
         return self.books[feed, symbol]
+
+    def _reconciliation_reason(self, alias):
+        risk = self.coordinator.risk_engine
+        with risk._immediate_tx() as db:
+            row = risk._require_entity_row_tx(db, alias)
+        # Broker details, raw account numbers and internal conflict evidence
+        # must never be copied into the public owner receipt.
+        if (
+            not row["reconciliation_clean"]
+            and row["reconciliation_reason"] == "commission_over_reserve"
+        ):
+            return "commission_over_reserve"
+        return "reconcile_required"
 
     def _review(self, parent):
         """Revalidate the selected version, exact inputs and decision at the write boundary."""
@@ -243,7 +257,9 @@ class Worker:
         if broker:
             broker.failures.clear()
             broker.books.clear()
-        if broker and any(_enabled(row) for row in bindings):
+        if not bindings[0]["reconciliation_clean"]:
+            pending = True
+        elif broker and any(_enabled(row) for row in bindings):
             try:
                 broker.recover()
                 if "reconcile_required" in broker.failures.values():
@@ -254,8 +270,9 @@ class Worker:
         else:
             pending = self.coordinator.list_parent_orders(alias, active_only=True)
         if pending:
+            reason = self._reconciliation_reason(alias)
             for result in receipts.values():
-                result.update(status="reconcile_required", reason="reconcile_required")
+                result.update(status="reconcile_required", reason=reason)
             return
         ledger = self.coordinator.risk_engine.load_entity_ledger(alias)
         intents, quotes = [], {}
@@ -319,7 +336,10 @@ class Worker:
                 and broker.failures.get(outcome.parent_tracking_id)
                 == "reconcile_required"
             ):
-                result.update(status="reconcile_required", reason="reconcile_required")
+                result.update(
+                    status="reconcile_required",
+                    reason=self._reconciliation_reason(alias),
+                )
                 if outcome.outcome != "submitted":
                     result.update(held=None, stop_price=None)
             elif outcome.outcome == "submitted":
