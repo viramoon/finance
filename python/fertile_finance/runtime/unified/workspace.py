@@ -39,6 +39,7 @@ from .ideas import (
     split_at,
 )
 from .ledger import Ledger, read_studies, recoverable
+from .search import optimize, report as search_report
 
 RESULT_FIELDS = (
     "strategy_id",
@@ -954,7 +955,17 @@ class Workspace:
             rows, intermediate, coverage = graph(queries, idea, forecasts)
             with localcontext(RESEARCH_CONTEXT):
                 split = split_at(rows, e)
-                specs = comparisons(rows, graph_plan, split)
+                frozen = graph_plan
+                search_summary = None
+                trials = []
+                if idea.evaluate.search is not None:
+                    frozen, search_summary, trials = optimize(
+                        rows[: split + 1],
+                        graph_plan,
+                        e["annual_periods"],
+                        idea.evaluate.search,
+                    )
+                specs = comparisons(rows, frozen, split)
             scope = digest(plan)
             curves = []
             display, traces = _compare(
@@ -993,12 +1004,19 @@ class Workspace:
                     for s in specs
                 ],
             )
+            if search_summary is not None:
+                search_summary["validation_metrics"] = display["trials"][focus][
+                    "result"
+                ]["validation_metrics"]
+                search_summary["validation_start"] = rows[split + 1]["date"]
+                metrics["search"] = search_summary
+                series["search"] = trials
             score_target(
                 idea.evaluate, rows, split, e["annual_periods"], metrics, series
             )
             with localcontext(RESEARCH_CONTEXT):
                 metrics["walk_forward"] = _walk_forward(
-                    rows, graph_plan, e["annual_periods"], split
+                    rows, frozen, e["annual_periods"], split
                 )
             metrics["labels"] = labels
             for v in metrics["comparisons"] + metrics["cost_comparisons"]:
@@ -1023,6 +1041,7 @@ class Workspace:
                 metrics,
                 series,
                 builtins=(
+                    lambda: search_report(metrics, series),
                     lambda: target_report(metrics),
                     lambda: reports(idea, queries, graph_plan, metrics, series, rows),
                     lambda: cleaning_exhibits(queries),

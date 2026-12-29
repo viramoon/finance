@@ -1,6 +1,7 @@
 """Public, local research API. Imports do not create directories, network clients or jobs."""
 
 from .data import Source
+from .search import Search
 from .predictions import Forecast
 from .forms import Feature, Trial, appendix, config, exhibit, issue
 from .ideas import Evaluation, Idea, Step, Strategy, expression, indicator, strategy
@@ -25,6 +26,7 @@ __all__ = [
     "Forecast",
     "Idea",
     "Result",
+    "Search",
     "Source",
     "Step",
     "Strategy",

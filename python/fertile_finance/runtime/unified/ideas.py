@@ -14,6 +14,7 @@ from ...domain.strategy_lab import _decimal, _text, validate_config
 from ..lab_files import digest
 from .data import DAY, PRICE, Source, Query, require, utc, day_ns
 from .predictions import Forecast, values as forecast_values
+from .search import Search
 from .forms import (
     config,
     exhibit,
@@ -160,6 +161,13 @@ class Evaluation:
     holding_bars: int = 1
     sparse: bool = False
     target: str | Callable = "return"
+    search: Search | None = None
+
+    def __post_init__(self):
+        if self.search is not None and not self.strategies:
+            object.__setattr__(
+                self, "strategies", (strategy("参数搜索", {self.factor: "1"}),)
+            )
 
     def spec(self):
         if callable(self.target):
@@ -206,7 +214,7 @@ class Evaluation:
         require(
             0 <= costs[0] and costs[-1] <= 1000, "fees must be 0..1000 bps per side"
         )
-        return dict(
+        settings: dict = dict(
             factor=slug(self.factor),
             **({"target": target} if target != "return" else {}),
             horizons=list(dict.fromkeys(self.horizons)),
@@ -232,6 +240,11 @@ class Evaluation:
             **({"sparse": True} if self.sparse else {}),
             **({"focus": self.focus} if self.focus is not None else {}),
         )
+        if self.search is not None:
+            require(type(self.search) is Search, "expected a Search declaration")
+            index = labels.index(self.focus) if self.focus is not None else 0
+            settings["search"] = self.search.spec(settings["strategies"][index])
+        return settings
 
 
 @dataclass(frozen=True)
@@ -295,6 +308,8 @@ class Idea:
 
     def method_text(self):
         auto = "按首个数据源的日线收盘时点对齐已可见输入。取前 70% 信号确定分位边界，冻结后在末段比较高值、低值与每日入场。交易按次日开盘至当日收盘并扣双边费用，跨期标签仅作诊断。"
+        if self.evaluate.search is not None:
+            auto += "参数仅用训练前缀选择，验证前冻结。无合格参数时保留原方案。"
         if self.evaluate.target != "return":
             auto += "所选评价目标独立分析，同时保留毛收益基准。"
         if self.evaluate.holding_bars != 1 or any(

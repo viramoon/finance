@@ -989,3 +989,188 @@ class HeldAndTargets(unittest.TestCase):
             self.ws.export_round("momentum", r.round["number"])
         with self.assertRaises(ValueError):
             self.ws.test(idea(evaluate=Evaluation("trend", target=lambda future: 0.2)))
+
+
+class TrainingOnlySearch(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        seed(self.root, n=181)
+        self.ws = Workspace(self.root)
+
+    def test_bayesian_proposals_and_selection_cannot_use_the_validation_suffix(self):
+        from fertile_finance.runtime.unified import Search
+        from fertile_finance.runtime.lab_files import digest
+        from test_unified_workflow import DECISION as retained
+
+        def opposite(rows):
+            for row in rows[90:]:
+                row["close_px"] = row["open_px"] - 4
+                row["low_px"] = row["close_px"] - 1
+
+        seed(self.root, n=181, version="2", mutate=opposite)
+        opt = Search(
+            space={
+                "threshold": ("-1", "0", "0.005"),
+                "holding_bars": (2, 4, 8),
+                "stop_loss": ("0", "0.02"),
+                "weights.trend": ("1", "-1"),
+            },
+            budget=16,
+            seed=177,
+            objective="total_return",
+        )
+
+        def run(n):
+            e = Evaluation(
+                "trend",
+                search=opt,
+                validation_start="2021-04-01",
+                folds=2,
+                strategies=(
+                    strategy("reference", {"trend": "-1"}),
+                    strategy("focus", {"trend": "1"}),
+                ),
+                focus="focus",
+            )
+            return self.ws.test(
+                idea(
+                    id=f"case-{n}",
+                    data={"asset": source(version=str(n))},
+                    steps=[indicator("trend", "return", "asset.close", period=5)],
+                    evaluate=e,
+                )
+            )
+
+        original = run(1)
+        other = run(2)
+        first = original.metrics["search"]
+        trials = original.series["search"]
+        self.assertEqual(len(trials), 16)
+        self.assertEqual(len({digest(t["parameters"]) for t in trials}), 16)
+        self.assertEqual(first["evidence"], digest(trials))
+        self.assertEqual(trials, other.series["search"])
+        self.assertIn("bayes", [t["phase"] for t in trials])
+        self.assertEqual(first["training_through"], "2021-03-31")
+        self.assertEqual(first["validation_start"], "2021-04-01")
+        self.assertNotEqual(
+            first["validation_metrics"], other.metrics["search"]["validation_metrics"]
+        )
+        chosen = first["selected"]
+        self.assertEqual(chosen, other.metrics["search"]["selected"])
+        eligible = [Decimal(t["score"]) for t in trials if t["score"] is not None]
+        self.assertEqual(Decimal(chosen["score"]), max(eligible))
+        params = chosen["parameters"]
+        result = original.round["trials"][4]
+        self.assertEqual(result["holding_bars"], params["holding_bars"])
+        self.assertEqual(
+            result["result"]["config"]["weights"], [params["weights.trend"]]
+        )
+        self.assertEqual(
+            first["validation_metrics"], result["result"]["validation_metrics"]
+        )
+        self.assertNotIn("validation", str(trials))
+        self.assertEqual(original.metrics["presentation"]["failures"], [])
+        self.assertTrue(
+            any(t["title"] == "训练搜索轨迹" for t in original.round["exhibits"])
+        )
+        self.assertEqual(self.ws.study("case-1").result().series["search"], trials)
+        original.review(**retained)
+        self.ws.export_round("case-1", 1)
+        proposal = self.ws.propose(
+            "case-1",
+            1,
+            label="focus",
+            strategy_id="chosen",
+            version="1",
+            title="Frozen selection",
+        )
+        self.assertEqual(proposal["candidate"]["schema"], "research-replay.v1")
+        self.assertNotIn("search", proposal["candidate"]["evaluation"])
+        self.assertEqual(
+            self.ws.replay_candidate(proposal["sha256"])["validation_metrics"],
+            first["validation_metrics"],
+        )
+
+    def test_objective_and_constraints_are_explicit_and_grid_is_exact(self):
+        from fertile_finance.runtime.unified import Search
+
+        def custom(m):
+            return m["total_return"] - 2 * m["max_drawdown"]
+
+        opt = Search(
+            space={"threshold": ("0", "0.1"), "holding_bars": (1, 3, 7)},
+            method="grid",
+            budget=12,
+            objective=custom,
+        )
+        result = self.ws.test(idea(evaluate=Evaluation("trend", search=opt)))
+        info = result.metrics["search"]
+        self.assertEqual(info["attempts"], 6)
+        self.assertEqual(info["space_size"], "6")
+        self.assertIn("local", info["objective"])
+        self.assertEqual(
+            info["selected"]["number"],
+            max(
+                (v for v in result.series["search"] if v["score"] is not None),
+                key=lambda v: Decimal(v["score"]),
+            )["number"],
+        )
+        self.assertTrue(all(t["phase"] == "grid" for t in result.series["search"]))
+        self.assertNotIn("def custom", str(result.round))
+        rejected = replace(
+            opt, method="random", objective="p95_drawdown", min_trades=1000
+        )
+        empty = self.ws.test(
+            idea(id="none", evaluate=Evaluation("trend", search=rejected))
+        )
+        self.assertEqual(empty.metrics["search"]["direction"], "min")
+        self.assertEqual(empty.metrics["search"]["state"], "no_eligible")
+        self.assertIsNone(empty.metrics["search"]["selected"])
+        self.assertTrue(
+            all(v["status"] == "insufficient_trades" for v in empty.series["search"])
+        )
+        self.assertEqual(empty.round["trials"][3]["holding_bars"], 1)
+        self.assertEqual(empty.metrics["presentation"]["failures"], [])
+
+    def test_new_evidence_changes_bayes_but_not_random_proposals(self):
+        from fertile_finance.domain.discrete_search import search
+
+        def attempts(method, direction):
+            spec = dict(
+                method=method,
+                direction=direction,
+                space={"x": list(range(6)), "y": list(range(6))},
+                seed=9,
+                budget=12,
+            )
+            records, _, _ = search(
+                spec, lambda p: dict(score=str(p["x"] * 10 + p["y"]))
+            )
+            return [v["parameters"] for v in records]
+
+        self.assertEqual(attempts("random", "max"), attempts("random", "min"))
+        self.assertNotEqual(attempts("bayes", "max"), attempts("bayes", "min"))
+        self.assertEqual(attempts("bayes", "min"), attempts("bayes", "min"))
+
+    def test_invalid_search_levels_budget_and_cost_cherry_picking_rejected(self):
+        from fertile_finance.runtime.unified import Search
+
+        valid = Search(space={"percent": ("0.5", "1")})
+        for item in [
+            replace(valid, seed=False),
+            replace(valid, budget=0),
+            replace(valid, budget=1025),
+            replace(valid, method="adaptive"),
+            replace(valid, objective="test"),
+            replace(valid, space={"holding_bars": (False, 1)}),
+            replace(valid, space={"cost_bps": ("0", "2")}),
+            replace(valid, space={"threshold": ("0", "0.0")}),
+            replace(valid, space={"percent": (0.5, "1")}),
+            replace(valid, space={"weights.bad": ("0",)}),
+            replace(valid, space={"gates.trend": ("1",)}),
+        ]:
+            with self.subTest(item=item), self.assertRaises(ValueError):
+                self.ws.test(idea(evaluate=Evaluation("trend", search=item)))
+        bad = replace(valid, objective=lambda m: 0.2)
+        with self.assertRaises(ValueError):
+            self.ws.test(idea(evaluate=Evaluation("trend", search=bad)))

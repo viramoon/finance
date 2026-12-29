@@ -202,3 +202,21 @@ def compare(
             validation_periods=len(records) - split,
             stops=sum(p.stopped for p in records),
         )
+
+
+def training_evaluator(rows, *, annual_periods, sparse, minute):
+    """Prepare the physical training slice once. No validation rows or labels are retained."""
+    if type(annual_periods) is not int or not 1 <= annual_periods <= (
+        1000000 if minute else 366
+    ):
+        raise ValueError("invalid periods per year")
+    names, bars = _prepare(rows, sparse=sparse, minute=minute, fitting=True)
+
+    def measure(config, holding_bars):
+        with localcontext(RESEARCH_CONTEXT):
+            periods = _simulate(
+                bars, _parse(config, len(names)), len(bars) - 1, holding_bars
+            )
+            return _summary(periods, annual_periods)
+
+    return measure
