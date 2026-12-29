@@ -42,6 +42,8 @@ FERTILE_PROFILE=cloudbox cargo run --locked -p finance-api
 - `GET /api/v1/accounts/activity` 必填 account 和 kind。trade 为匹配批次，fill 为原始成交对应的规范化记录，order 为 Paper 对账，flow 为资金流水，group 为手工指定组合。可选 symbol、strategy、group_id、from_ms（含）、until_ms（不含）、limit（1～100，默认 50）、cursor。UTC 毫秒和事件号降序，沿相同过滤条件传回 next_cursor。非法查询、禁用或缺失的账户、异常存储分别返回 400、404、503。
 - 金额、数量和收益率使用十进制字符串，可为 null 表示尚无法确认。不得对不同币种或不同交易模式直接求和。导出不含原始账户、交易密钥、供应商会话或字节报文。
 
+私有管理端的[账户绑定和换绑确认](subaccount-execution.md#绑定和换绑确认)沿用账户管理接口。启用虚拟子账户时提交完整版本引用、摘要和绑定修订。换绑须确认当前修订与确切目标，冲突后先刷新账本。现有停发、只读查询和对账不需要这些确认字段。
+
 ## 行情与作业
 
 GET /api/v1/market/status 从 bar collector 持久状态读取各标的水位和新鲜度。心跳以完整时差落在 [0, 11 秒) 为有效，闭合柱以 [0, max_age_seconds) 为新鲜，整数秒仅用于展示。未来心跳为 expired，未来闭合柱为 stale。本机顶档缓存也在接收时丢弃未来事件，不阻塞后续有效报价。没有状态文件时返回明确的缺失状态，collector 停止后会反映过期。可用性和精度验证见 [行情目录](../catalog/README.md)。Binance 的 profile 状态和 IBKR 的私有查询见 [第三批读契约](#第三批读契约)。

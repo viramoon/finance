@@ -547,7 +547,12 @@ def run_once(root):
 
 def approve(root, key, kind):
     """Only this operator action can admit a reproduced declarative candidate."""
-    from .account_strategies import _declaration, _minute
+    from .account_strategies import (
+        _declaration,
+        _minute,
+        _read_candidate,
+        replay_receipt,
+    )
     from .execution_checks import require
 
     require(
@@ -557,7 +562,8 @@ def approve(root, key, kind):
     if kind == "declaration":
         from .unified.workspace import Workspace
 
-        receipt = load(root / "replayed" / f"{key}.json")
+        _read_candidate(root, key)
+        receipt = replay_receipt(root, key)
         require(Workspace(root).replay_candidate(key) == receipt, "approval_required")
     with locked(root):
         if kind == "declaration":
@@ -612,7 +618,14 @@ def main(argv=None):
                 sys.stdout.buffer.write(encode(result))
                 return 2 if result["status"] in ("blocked", "reconcile_required") else 0
             time.sleep(1)
-    except ERRORS:
+    except Exception as exc:
+        if args.command in ("approve", "revoke", "extend"):
+            from .account_strategies import operator_error
+
+            sys.stderr.buffer.write(operator_error(args.command, exc))
+            return 2
+        if not isinstance(exc, ERRORS):
+            raise
         print("strategy_execution_unavailable", file=sys.stderr)
         return 2
 

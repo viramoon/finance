@@ -14,6 +14,7 @@ import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+from zoneinfo import ZoneInfo
 
 from fertile_finance.data_layer import databento_l1
 from fertile_finance.data_layer.databento_hot import quote
@@ -25,6 +26,7 @@ from fertile_finance.runtime.strategy_lab import dispatch
 from fertile_finance.runtime.strategy_lab_setup import register
 from fertile_finance.runtime.strategy_lab_execution import approve
 from fertile_finance.runtime.subaccount_coordinator import (
+    CoordinatorError,
     SubAccountCoordinator,
     default_subaccounts_db_path,
 )
@@ -72,6 +74,9 @@ def _offline(fixture):
             self.wrapper.openOrderEnd()
 
         def reqContractDetails(self, req, query):
+            eastern = ZoneInfo("America/New_York")
+            start = datetime.fromtimestamp(DAY.opens // SECOND, eastern)
+            end = datetime.fromtimestamp(DAY.closes // SECOND, eastern)
             query.secType = "STK"
             query.conId = fixture.contract
             query.symbol = "SYN"
@@ -82,7 +87,7 @@ def _offline(fixture):
                 SimpleNamespace(
                     contract=query,
                     timeZoneId="US/Eastern",
-                    liquidHours="20251128:0930-20251128:1300",
+                    liquidHours=f"{start:%Y%m%d:%H%M}-{end:%Y%m%d:%H%M}",
                     validExchanges="SMART,NYSE",
                     marketRuleIds="26,10",
                 ),
@@ -578,6 +583,36 @@ class AccountWorker(unittest.TestCase):
 
             self.run_once("paper", permit, follow=changed, ok=False)
         self.assertFalse(self.connections)
+
+    def test_local_switch_cannot_overwrite_a_handoff_or_reuse_the_old_confirmation(
+        self,
+    ):
+        alias = self.entity("paper")
+        coordinator = self.coordinator
+
+        def begin(key):
+            return coordinator.begin_strategy_switch(
+                alias,
+                "alpha",
+                new_strategy_id="pair",
+                new_strategy_version="1",
+                new_strategy_digest=key,
+                operator="ops",
+            )
+
+        first = begin("b" * 64)
+        with self.assertRaisesRegex(
+            CoordinatorError, "switch_state_changed_read_first"
+        ):
+            begin("c" * 64)
+        pending = coordinator.inspect_strategy_switch(alias, "alpha")
+        self.assertEqual(pending.pending_strategy_digest, "b" * 64)
+        self.assertFalse(pending.execution_enabled)
+        restored = coordinator.abort_strategy_switch(alias, "alpha", operator="ops")
+        self.assertEqual(restored.binding_revision, first.binding_revision + 1)
+        self.assertEqual(restored.execution_mode, "signal_only")
+        self.assertFalse(restored.execution_enabled)
+        self.assertIsNone(restored.pending_strategy_digest)
 
     def test_signal_only_switch_and_stop_follow_new_reference(self):
         pages = []

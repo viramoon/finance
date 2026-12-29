@@ -14,7 +14,24 @@
 | [跨源声明](unified-research.md) | 本机复现完整路径并独立批准的 `research-replay.v1` 规范字节摘要 | 复核声明、验证成交、收益路径证明、来源和实际可见时钟。按原目标和所有依赖重算声明图。保留每个输入的许可、投影、最大年龄、时间粒度和起点。只接受经审批的完整追加向量，拒绝换源、历史修订、回退和缺失必要依赖 |
 | [分钟角色计划](paper-strategies.md) | 已固定且历史证据匹配的 v2 运行绑定 SHA-256 | 通过原编译器复验，按目标和每个参考角色从同一获准的本机 EQUS.MINI 分钟账本读取当日连续已收盘前缀。核对身份、场所、资产类别和可见时钟，按原分钟评估器预热，执行计划的持有、退出、冷却、限额和尾盘规则 |
 
-需在本机私有运行环境审批声明或分钟计划。下列前两行按来源择一。审批不启动账户。第三行的 `PRIVATE_INPUTS` 是本用户 0600 的 JSON，只含 `strategy_digest` 与 `inputs`。前者为原声明摘要，后者按原输入别名映射到每个已获批本机查询的完整 `Query.pin()`。独立核对 UTF-8、按键排序、紧凑编码、尾随一个换行的规范 JSON 的 SHA-256 后传给 `UPDATE_SHA`。第四行撤销指定摘要，保留已发生的成交和持仓。
+跨源声明先在目标机独立复算。操作人核对冻结声明原始字节的 SHA-256，把文件放到私有工作区的 `compiled/<sha256>.json`，按原版本镜像所有获准输入，执行下列命令。
+
+```sh
+"$WEB_STRATEGY_LAB_PYTHON" -I -B -m fertile_finance.runtime.unified --root "$FERTILE_LAB_ROOT" replay-candidate --approved-sha256 "$CANDIDATE_SHA"
+```
+
+成功时仅留下 SDK 的 `replayed/<sha256>.json` 复算回执。输出 `status=verified`、声明与回执摘要、`eligible_for_approval` 和 `reason`。复现成功仍可能没有审批资格。该命令不会审批、选择、绑定或开启账户。复算失败、审批受阻时，命令以 2 退出，在标准错误写入仅有 `action`、`status=blocked`、`reason` 的 JSON。请按原因处理后重新核验。
+
+| 原因 | 操作 |
+| --- | --- |
+| `invalid_candidate_digest`、`candidate_missing`、`candidate_mismatch` | 核实已审核的完整小写摘要和本机声明原始字节。不可改写冻结文件 |
+| `source_unavailable`、`source_license_required`、`source_not_eligible` | 核对固定输入的版本、许可、清洗证据和执行用途，不切换数据源 |
+| `replay_required` | 审批前在目标机运行上述独立复算 |
+| `recorded_clock_required`、`future_input` | 核实每个输入的实际可见时钟。`public` 允许回放，不能审批。未来数据不能执行 |
+| `no_validation_trades`、`undefined_validation_sharpe` | 检查验证段成交与指标。缺失的证据不能用零代替 |
+| `binding_changed`、`verification_failed` | 重新核对冻结声明、完整收益路径与证明，保持停用 |
+
+在私有运行环境中另行确认审批。下列前两行按来源择一。审批不启动账户。第三行的 `PRIVATE_INPUTS` 是本用户 0600 的 JSON，只含 `strategy_digest` 与 `inputs`。前者为原声明摘要，后者按原输入别名映射到每个已获批本机查询的完整 `Query.pin()`。独立核对 UTF-8、按键排序、紧凑编码、尾随一个换行的规范 JSON 的 SHA-256 后传给 `UPDATE_SHA`。第四行撤销指定摘要，保留已发生的成交和持仓。
 
 ```sh
 "$WEB_STRATEGY_LAB_PYTHON" -I -B -m fertile_finance.runtime.strategy_lab_execution approve --kind declaration --approved-sha256 "$CANDIDATE_SHA"
@@ -123,6 +140,13 @@ flowchart TD
 | `POST /api/v1/execution/stop-new-orders` | `execution_stop_new_orders` | 一键触发或解除 `sub_account` / `entity` / `global` 三级停发新单围栏，持久化落盘并同步返回作用域内全部未结挂单与剩余持仓 |
 
 持仓按独立观测时刻更新。迟到的成交保留原成交时间，不能覆盖更新的盯市价。仅记信号或持仓不变也刷新净值峰值与日初基线。HTTP 风控预览、正式绑定和持仓详情均将未成交买入预留计入总敞口，预览和绑定检查当前回撤。实体出入金等额调整日初和峰值基线，调减前核对已分配资本及父子风控档案。
+
+### 绑定和换绑确认
+
+- 初次保存策略必须给出 `strategy_id`、`strategy_version` 和 `strategy_digest`。只有完整三元组相同时才允许幂等重试，已绑定的同版本不同参数必须走换绑。
+- 启用虚拟子账户时，`mode` 请求顶层需带 `strategy_version_ref`（`<id>@v<version>`）、`strategy_digest`（64 位小写十六进制）和 `binding_revision`（当前正整数）。账本在同一事务内核验并打开开关。缺失或陈旧的确认返回 `409 confirmation_mismatch`。实体级启用不接受这三项。关闭或降为仅观察无需以上字段，也不能夹带签发临时许可的 `live_grant`，独立停发围栏始终可用。
+- `strategy-switch` 的三种动作均需提交当前 `binding_revision` 和目标三元组 `new_strategy`。`begin` 仅允许从已有稳定绑定发起，不覆盖已开始的交接。完整目标可从原切换回执和子账户的 `pending_strategy_ref`、`pending_strategy_digest` 重新核对。`complete`、`abort` 必须复述该目标。修订或目标变化时返回 `409 switch_state_changed_read_first`，请重新读取、确认后再请求，切勿自动重试另一目标。
+- 完成和中止均递增修订，清除上次信号并保持开关关闭。完成后新策略仅观察。中止时保留原绑定并仅观察，旧账本缺少原绑定时保持禁用。恢复原策略也须以新修订重新确认。
 
 ## 离线合成验收
 

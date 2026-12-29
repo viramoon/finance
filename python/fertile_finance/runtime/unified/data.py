@@ -48,6 +48,10 @@ LARGE_BYTES = 128 * 1024**2
 LARGE_ROWS = 500_000
 
 
+class SourceUnavailable(ValueError):
+    """No unique local source can reproduce this input."""
+
+
 def require(ok, message):
     if not ok:
         raise ValueError(message)
@@ -336,10 +340,10 @@ class Query:
             and (request.kind is None or request.kind == ref.kind)
             and (request.digest is None or request.digest == ref.digest)
         ]
-        require(
-            len(matches) == 1,
-            "data domain missing or ambiguous, provide kind, exact version and digest",
-        )
+        if len(matches) != 1:
+            raise SourceUnavailable(
+                "data domain missing or ambiguous, provide kind, exact version and digest"
+            )
         self.ref, entry = matches[0]
         self.manifest = verified(transport, self.ref, entry)
         m = self.manifest

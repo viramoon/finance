@@ -29,9 +29,21 @@ def main():
         out.add_argument("number", type=int)
         if op == "export-curve":
             out.add_argument("trial", type=int)
-    for op in ("receive-round", "receive-curve", "bind", "extend"):
+    for op in ("receive-round", "receive-curve", "bind", "extend", "replay-candidate"):
         commands.add_parser(op).add_argument("--approved-sha256", required=True)
     cli = parser.parse_args()
+    if cli.action == "replay-candidate":
+        from .. import account_strategies
+
+        try:
+            value = account_strategies.replay_candidate(
+                Workspace(cli.root), cli.approved_sha256
+            )
+        except Exception as exc:
+            sys.stderr.buffer.write(account_strategies.operator_error(cli.action, exc))
+            return 2
+        sys.stdout.buffer.write(encode(value))
+        return 0
     ws = Workspace(cli.root)
     if cli.action == "export-round":
         value = ws.export_round(cli.id, cli.number)
@@ -62,4 +74,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -83,6 +83,7 @@ from .subaccount_risk import (
 EXECUTION_MODES = frozenset({"disabled", "signal_only", "execution_enabled"})
 SWITCH_STATES = frozenset({"steady", "pausing_old_binding", "awaiting_handoff"})
 HANDOFF_MODES = frozenset({"retain_legacy", "transfer_to_new_binding"})
+_MAX_BINDING_REVISION = 0xFFFF_FFFF  # Shared ledger revisions are u32 in the API.
 QUARANTINE_SCOPES = frozenset({"symbol", "account"})
 ATTRIBUTION_VENUES = frozenset(
     {"signal_hypothetical", "backtest", "simulation", "paper", "live"}
@@ -1514,7 +1515,7 @@ class SubAccountCoordinator:
                 raise LedgerError("unknown_sub_account", sid)
             cur = db.execute(
                 """
-                SELECT strategy_id, strategy_version, strategy_digest, switch_state
+                SELECT *
                   FROM subaccount_strategy_bindings
                  WHERE account_id = ? AND sub_account_id = ?
                 """,
@@ -1530,6 +1531,22 @@ class SubAccountCoordinator:
                 raise CoordinatorError(
                     "strategy_switch_required",
                     f"{aid}/{sid} already bound to {cur['strategy_id']}@v{cur['strategy_version']}; use begin_strategy_switch",
+                )
+            if cur is not None and (
+                cur["switch_state"] != "steady"
+                or any(
+                    cur[field] is not None
+                    for field in (
+                        "strategy_version",
+                        "strategy_digest",
+                        "pending_strategy_id",
+                        "pending_strategy_version",
+                        "pending_strategy_digest",
+                    )
+                )
+            ):
+                raise CoordinatorError(
+                    "switch_state_changed_read_first", f"{aid}/{sid}"
                 )
             db.execute(
                 """
@@ -1760,8 +1777,8 @@ class SubAccountCoordinator:
             else exact_int(now_ns, field="now_ns", min_value=1)
         )
         enable = mode == "execution_enabled"
-        if enable:
-            with self.risk_engine._immediate_tx() as db:
+        with self.risk_engine._immediate_tx() as db:
+            if enable:
                 ent = self.risk_engine._require_entity_row_tx(db, aid)
                 if not ent["risk_profile_digest"]:
                     raise CoordinatorError("missing_parent_risk_profile", aid)
@@ -1785,7 +1802,7 @@ class SubAccountCoordinator:
                         raise CoordinatorError("live_preflight_required", aid)
                     if not bool(conn["read_only_market_gateway"]):
                         raise CoordinatorError("read_only_market_gateway_required", aid)
-        self.risk_engine.set_entity_execution_enabled(aid, enable, now_ns=ts)
+            self.risk_engine.set_entity_execution_enabled(aid, enable, now_ns=ts)
 
     def set_subaccount_execution_mode(
         self,
@@ -1839,8 +1856,9 @@ class SubAccountCoordinator:
                 if self.risk_engine._matching_active_fences_tx(db, aid, sid):
                     raise CoordinatorError("stop_new_orders_active", f"{aid}/{sid}")
 
-        self.risk_engine.set_subaccount_execution_enabled(aid, sid, enable, now_ns=ts)
-        with self.risk_engine._immediate_tx() as db:
+            self.risk_engine.set_subaccount_execution_enabled(
+                aid, sid, enable, now_ns=ts
+            )
             db.execute(
                 """
                 UPDATE subaccount_strategy_bindings
@@ -1938,26 +1956,39 @@ class SubAccountCoordinator:
                 """,
                 (ts, aid, sid),
             )
-            db.execute(
+            changed = db.execute(
                 """
-                INSERT INTO subaccount_strategy_bindings (
-                    account_id, sub_account_id, binding_revision,
-                    execution_mode, switch_state,
-                    pending_strategy_id, pending_strategy_version, pending_strategy_digest,
-                    legacy_positions_json, last_consumed_signal_ns,
-                    block_reason, updated_ns
-                ) VALUES (?, ?, 1, 'pausing_old_binding', ?, ?, ?, ?, '{}', ?, 'strategy_switch_pausing', ?)
-                ON CONFLICT(account_id, sub_account_id) DO UPDATE SET
-                    execution_mode = 'pausing_old_binding',
-                    switch_state = excluded.switch_state,
-                    pending_strategy_id = excluded.pending_strategy_id,
-                    pending_strategy_version = excluded.pending_strategy_version,
-                    pending_strategy_digest = excluded.pending_strategy_digest,
-                    block_reason = 'strategy_switch_pausing',
-                    updated_ns = excluded.updated_ns
+                UPDATE subaccount_strategy_bindings
+                   SET execution_mode = 'pausing_old_binding',
+                       switch_state = ?,
+                       pending_strategy_id = ?,
+                       pending_strategy_version = ?,
+                       pending_strategy_digest = ?,
+                       block_reason = 'strategy_switch_pausing',
+                       updated_ns = ?
+                 WHERE account_id = ? AND sub_account_id = ?
+                   AND binding_revision >= 1 AND binding_revision < ?
+                   AND switch_state = 'steady'
+                   AND strategy_id IS NOT NULL AND strategy_version IS NOT NULL
+                   AND strategy_digest IS NOT NULL
+                   AND pending_strategy_id IS NULL AND pending_strategy_version IS NULL
+                   AND pending_strategy_digest IS NULL
                 """,
-                (aid, sid, next_state, v_sid, v_sver, v_sdig, ts, ts),
-            )
+                (
+                    next_state,
+                    v_sid,
+                    v_sver,
+                    v_sdig,
+                    ts,
+                    aid,
+                    sid,
+                    _MAX_BINDING_REVISION,
+                ),
+            ).rowcount
+            if changed != 1:
+                raise CoordinatorError(
+                    "switch_state_changed_read_first", f"{aid}/{sid}"
+                )
             return self._load_switch_snapshot_tx(db, aid, sid, ts)
 
     def inspect_strategy_switch(
@@ -2065,6 +2096,10 @@ class SubAccountCoordinator:
                 legacy_ref = None
 
             new_rev = int(b_row["binding_revision"]) + 1
+            if not 1 < new_rev <= _MAX_BINDING_REVISION:
+                raise CoordinatorError(
+                    "switch_state_changed_read_first", f"{aid}/{sid}"
+                )
             prev_signal_ns = int(b_row["last_consumed_signal_ns"])
             cutoff_ns = max(prev_signal_ns, ts)
             legacy_json = _canonical_json(
@@ -2086,6 +2121,7 @@ class SubAccountCoordinator:
                        legacy_strategy_ref = ?,
                        legacy_positions_json = ?,
                        last_consumed_signal_ns = ?,
+                       last_signal_json = NULL,
                        block_reason = NULL,
                        updated_ns = ?
                  WHERE account_id = ? AND sub_account_id = ?
@@ -2134,7 +2170,7 @@ class SubAccountCoordinator:
         with self.risk_engine._immediate_tx() as db:
             b_row = db.execute(
                 """
-                SELECT strategy_id, switch_state FROM subaccount_strategy_bindings
+                SELECT strategy_id, switch_state, binding_revision FROM subaccount_strategy_bindings
                  WHERE account_id = ? AND sub_account_id = ?
                 """,
                 (aid, sid),
@@ -2144,10 +2180,17 @@ class SubAccountCoordinator:
             restored_mode = (
                 "signal_only" if b_row["strategy_id"] is not None else "disabled"
             )
+            if not 0 < int(b_row["binding_revision"]) < _MAX_BINDING_REVISION:
+                raise CoordinatorError(
+                    "switch_state_changed_read_first", f"{aid}/{sid}"
+                )
             db.execute(
                 """
                 UPDATE subaccount_strategy_bindings
                    SET execution_mode = ?,
+                       binding_revision = binding_revision + 1,
+                       last_signal_json = NULL,
+                       last_consumed_signal_ns = MAX(last_consumed_signal_ns, ?),
                        switch_state = 'steady',
                        pending_strategy_id = NULL,
                        pending_strategy_version = NULL,
@@ -2156,7 +2199,14 @@ class SubAccountCoordinator:
                        updated_ns = ?
                  WHERE account_id = ? AND sub_account_id = ?
                 """,
-                (restored_mode, ts, aid, sid),
+                (restored_mode, ts, ts, aid, sid),
+            )
+            db.execute(
+                """
+                UPDATE virtual_sub_accounts SET execution_enabled = 0, updated_ns = ?
+                 WHERE account_id = ? AND sub_account_id = ?
+                """,
+                (ts, aid, sid),
             )
             return self._load_switch_snapshot_tx(db, aid, sid, ts)
 

@@ -27,6 +27,17 @@ async fn send(
     body: Option<Value>,
     expected: StatusCode,
 ) -> Value {
+    let (status, result) = request(app, method, uri, body).await;
+    assert_eq!(status, expected, "{uri} returned {status}: {result}");
+    result
+}
+
+async fn request(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
     let mut builder = Request::builder().method(method).uri(uri);
     let req_body = if let Some(payload) = body {
         builder = builder.header("content-type", "application/json");
@@ -42,15 +53,8 @@ async fn send(
     let status = resp.status();
     let cache = resp.headers().get(CACHE_CONTROL).cloned();
     let bytes = to_bytes(resp.into_body(), 2_000_000).await.unwrap();
-    assert_eq!(
-        status,
-        expected,
-        "{uri} returned {}: {}",
-        status,
-        String::from_utf8_lossy(&bytes)
-    );
     assert_eq!(cache.unwrap(), "private, no-store");
-    serde_json::from_slice(&bytes).unwrap()
+    (status, serde_json::from_slice(&bytes).unwrap())
 }
 
 fn parent_profile_json(id: &str) -> Value {
@@ -116,6 +120,31 @@ fn subaccount_openapi_exports_all_routes_and_exact_string_schemas() {
 
     let schemas = &spec["components"]["schemas"];
     assert_eq!(schemas["MoneyText"]["type"], "string");
+    for (name, fields) in [
+        (
+            "SetExecutionModeRequest",
+            &[
+                "strategy_version_ref",
+                "strategy_digest",
+                "binding_revision",
+            ][..],
+        ),
+        (
+            "StrategySwitchRequest",
+            &["new_strategy", "binding_revision"][..],
+        ),
+        (
+            "VirtualSubAccountView",
+            &["pending_strategy_ref", "pending_strategy_digest"][..],
+        ),
+    ] {
+        for field in fields {
+            assert!(
+                schemas[name]["properties"][*field].is_object(),
+                "{name}.{field}"
+            );
+        }
+    }
     // Ensure zero float ("number") types exist anywhere in subaccount DTO schemas.
     for name in [
         "SubAccountOverview",
@@ -395,6 +424,42 @@ async fn allocations_risk_dominance_live_grant_strategy_switch_fences_and_python
     )
     .await;
 
+    // A stale child confirmation must also roll back the temporary grant
+    // proposed in that same transaction.
+    let stale = send(
+        &api,
+        Method::POST,
+        "/api/v1/execution/subaccounts/live_main/mode",
+        Some(json!({
+            "mode":"execution_enabled", "sub_account_id":"live_b",
+            "strategy_version_ref":"live.beta@v1.0.0",
+            "strategy_digest":"a".repeat(64), "binding_revision":1,
+            "live_grant":{
+                "operator":"ops-admin",
+                "issued_ns":Utc::now().timestamp_nanos_opt().unwrap(),
+                "ttl_ns":600_000_000_000_i64
+            }
+        })),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(stale["error"]["code"], "confirmation_mismatch");
+    let denied = send(
+        &api,
+        Method::POST,
+        "/api/v1/execution/subaccounts/live_main/mode",
+        Some(json!({
+            "mode":"signal_only", "sub_account_id":"live_b",
+            "live_grant":{
+                "operator":"ops-admin",
+                "issued_ns":Utc::now().timestamp_nanos_opt().unwrap(),
+                "ttl_ns":600_000_000_000_i64
+            }
+        })),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(denied["error"]["code"], "live_grant_requires_enable");
     let live_denied = send(
         &api,
         Method::POST,
@@ -424,6 +489,19 @@ async fn allocations_risk_dominance_live_grant_strategy_switch_fences_and_python
     .await;
     assert_eq!(live_armed["execution_enabled"], true);
     assert_eq!(live_armed["live_authorized"], true);
+    let armed_child = send(
+        &api,
+        Method::POST,
+        "/api/v1/execution/subaccounts/live_main/mode",
+        Some(json!({
+            "mode":"execution_enabled", "sub_account_id":"live_b",
+            "strategy_version_ref":"live.beta@v1.0.0",
+            "strategy_digest":"b".repeat(64), "binding_revision":1
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(armed_child["sub_accounts"][0]["execution_enabled"], true);
 
     send(
         &api,
@@ -433,12 +511,17 @@ async fn allocations_risk_dominance_live_grant_strategy_switch_fences_and_python
         StatusCode::OK,
     )
     .await;
-    for sid in ["strat_a", "strat_b"] {
+    for (sid, version) in [
+        ("strat_a", "alpha.v1@v1.0.0"),
+        ("strat_b", "beta.v1@v1.0.0"),
+    ] {
         send(
             &api,
             Method::POST,
             "/api/v1/execution/subaccounts/paper_main/mode",
-            Some(json!({ "sub_account_id": sid, "mode": "execution_enabled" })),
+            Some(json!({ "sub_account_id": sid, "mode": "execution_enabled",
+                          "strategy_version_ref": version, "strategy_digest": "a".repeat(64),
+                          "binding_revision": 1 })),
             StatusCode::OK,
         )
         .await;
@@ -599,6 +682,7 @@ with SubAccountCoordinator(db_path, reset_execution_on_startup=False) as coord:
         Some(json!({
             "sub_account_id": "strat_a",
             "action": "begin",
+            "binding_revision": 1,
             "operator": "ops-admin",
             "new_strategy": {
                 "strategy_id": "alpha.v2",
@@ -632,6 +716,12 @@ with SubAccountCoordinator(db_path, reset_execution_on_startup=False) as coord:
         Some(json!({
             "sub_account_id": "strat_a",
             "action": "complete",
+            "binding_revision": 1,
+            "new_strategy": {
+                "strategy_id": "alpha.v2",
+                "strategy_version": "2.0.0",
+                "strategy_digest": "c".repeat(64)
+            },
             "operator": "ops-admin",
             "handoff_mode": "retain_legacy"
         })),
@@ -824,4 +914,180 @@ async fn overview_and_inflight_orders_are_complete_across_former_limits() {
             .map(|v| v["tracking_id"].as_str().unwrap())
             .collect()
     );
+}
+
+#[tokio::test]
+async fn exact_binding_confirmation_and_concurrent_handoffs_use_one_ledger_revision() {
+    const DETAIL: &str = "/api/v1/accounts/subaccounts/ops";
+    const BIND: &str = "/api/v1/accounts/subaccounts/ops/bindings";
+    const MODE: &str = "/api/v1/execution/subaccounts/ops/mode";
+    const SWITCH: &str = "/api/v1/execution/subaccounts/ops/strategy-switch";
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let api = app(&root, true);
+    let post = |uri, body, status| send(&api, Method::POST, uri, Some(body), status);
+    let (ok, conflict) = (StatusCode::OK, StatusCode::CONFLICT);
+    let strategy = |digest: &str| {
+        json!({
+            "strategy_id":"alpha", "strategy_version":"1", "strategy_digest":digest.repeat(64)
+        })
+    };
+    let arm = |digest: &str, revision| {
+        json!({
+            "mode":"execution_enabled", "sub_account_id":"leg",
+            "strategy_version_ref":"alpha@v1","strategy_digest":digest.repeat(64),
+            "binding_revision":revision
+        })
+    };
+    let switch = |action: &str, digest: &str, revision| {
+        let mut body = json!({
+            "sub_account_id":"leg","action":action,"operator":"ops",
+            "new_strategy":strategy(digest),"binding_revision":revision
+        });
+        if action == "complete" {
+            body["handoff_mode"] = json!("retain_legacy");
+        }
+        body
+    };
+    let detail = || send(&api, Method::GET, DETAIL, None, ok);
+
+    post(
+        "/api/v1/accounts/subaccounts/entities",
+        json!({
+            "account_id":"ops","environment":"paper","currency":"USD","verified_capital":"100000"
+        }),
+        ok,
+    )
+    .await;
+    post(
+        "/api/v1/accounts/subaccounts/ops/allocations",
+        json!({"mode":"fixed","allocations":{"leg":"30000"}}),
+        ok,
+    )
+    .await;
+    post(
+        BIND,
+        json!({"target":"entity","risk_profile":parent_profile_json("parent")}),
+        ok,
+    )
+    .await;
+    post(SWITCH, switch("begin", "b", 1), conflict).await;
+    post(
+        BIND,
+        json!({
+            "target":"sub_account","sub_account_id":"leg",
+            "risk_profile":child_profile_json("child", "30000"), "strategy":strategy("a")
+        }),
+        ok,
+    )
+    .await;
+    let replacement =
+        json!({"target":"sub_account","sub_account_id":"leg","strategy":strategy("b")});
+    let refused = post(BIND, replacement, conflict).await;
+    assert_eq!(refused["error"]["code"], "strategy_switch_required");
+    let mut wrong_scope = arm("a", 1);
+    wrong_scope
+        .as_object_mut()
+        .unwrap()
+        .remove("sub_account_id");
+    let denied = post(MODE, wrong_scope, conflict).await;
+    assert_eq!(denied["error"]["code"], "confirmation_mismatch");
+    post(MODE, json!({"mode":"execution_enabled"}), ok).await;
+    for field in [
+        "strategy_version_ref",
+        "strategy_digest",
+        "binding_revision",
+    ] {
+        let mut stale = arm("a", 1);
+        stale.as_object_mut().unwrap().remove(field);
+        let denied = post(MODE, stale, conflict).await;
+        assert_eq!(denied["error"]["code"], "confirmation_mismatch");
+    }
+    let mut other = arm("a", 1);
+    other["strategy_version_ref"] = json!("other@v1");
+    post(MODE, other, conflict).await;
+    post(MODE, arm("b", 1), conflict).await;
+    post(MODE, arm("a", 2), conflict).await;
+    assert_eq!(
+        detail().await["entity"]["sub_accounts"][0]["execution_enabled"],
+        false
+    );
+    post(MODE, arm("a", 1), ok).await;
+    for missing in ["binding_revision", "new_strategy"] {
+        let mut legacy = switch("begin", "b", 1);
+        legacy.as_object_mut().unwrap().remove(missing);
+        post(SWITCH, legacy, conflict).await;
+    }
+    assert_eq!(
+        detail().await["entity"]["sub_accounts"][0]["execution_enabled"],
+        true
+    );
+
+    // Both callers observed revision one. Even the later transaction cannot
+    // replace a pending target with a different run of the same version.
+    let (b, c) = tokio::join!(
+        request(&api, Method::POST, SWITCH, Some(switch("begin", "b", 1))),
+        request(&api, Method::POST, SWITCH, Some(switch("begin", "c", 1))),
+    );
+    let (winner, loser, target, other) = if b.0 == ok {
+        (b, c, "b", "c")
+    } else {
+        (c, b, "c", "b")
+    };
+    assert_eq!((winner.0, loser.0), (ok, conflict));
+    assert_eq!(loser.1["error"]["code"], "switch_state_changed_read_first");
+    assert_eq!(winner.1["pending_strategy_digest"], target.repeat(64));
+    // Repeating the initial binding cannot cancel or replace the winner.
+    for (digest, status) in [("a", ok), (target, conflict)] {
+        post(
+            BIND,
+            json!({"target":"sub_account","sub_account_id":"leg","strategy":strategy(digest)}),
+            status,
+        )
+        .await;
+    }
+    let current = detail().await;
+    let child = &current["entity"]["sub_accounts"][0];
+    assert_eq!(child["pending_strategy_digest"], target.repeat(64));
+    assert_eq!(child["strategy_digest"], "a".repeat(64));
+    assert_eq!(child["binding_revision"], 1);
+    assert_eq!(child["execution_enabled"], false);
+    post(MODE, arm("a", 1), conflict).await;
+    post(SWITCH, switch("begin", target, 1), conflict).await;
+    for action in ["complete", "abort"] {
+        post(SWITCH, switch(action, other, 1), conflict).await;
+        post(SWITCH, switch(action, target, 2), conflict).await;
+        for missing in ["new_strategy", "binding_revision"] {
+            let mut incomplete = switch(action, target, 1);
+            incomplete.as_object_mut().unwrap().remove(missing);
+            post(SWITCH, incomplete, conflict).await;
+        }
+    }
+    let aborted = post(SWITCH, switch("abort", target, 1), ok).await;
+    assert_eq!(aborted["binding_revision"], 2);
+    assert_eq!(aborted["execution_mode"], "signal_only");
+    assert_eq!(aborted["execution_enabled"], false);
+    post(SWITCH, switch("begin", target, 2), ok).await;
+    post(SWITCH, switch("complete", target, 1), conflict).await;
+    let changed = post(SWITCH, switch("complete", target, 2), ok).await;
+    assert_eq!(changed["binding_revision"], 3);
+    assert_eq!(changed["execution_mode"], "signal_only");
+    let after = detail().await;
+    let child = &after["entity"]["sub_accounts"][0];
+    assert_eq!(child["strategy_digest"], target.repeat(64));
+    assert!(child["pending_strategy_digest"].is_null());
+    assert_eq!(child["execution_enabled"], false);
+    post(MODE, arm("a", 3), conflict).await;
+    post(MODE, arm(target, 3), ok).await;
+    post(SWITCH, switch("begin", "a", 3), ok).await;
+    post(SWITCH, switch("complete", "a", 3), ok).await;
+    // After A -> B -> A the name, version and digest match again. The earlier
+    // approval is still stale. Older clients can always stop without a digest.
+    post(MODE, arm("a", 1), conflict).await;
+    post(SWITCH, switch("begin", target, 1), conflict).await;
+    post(MODE, arm("a", 4), ok).await;
+    for mode in ["signal_only", "disabled"] {
+        let stopped = post(MODE, json!({"sub_account_id":"leg","mode":mode}), ok).await;
+        assert_eq!(stopped["sub_accounts"][0]["execution_enabled"], false);
+    }
 }

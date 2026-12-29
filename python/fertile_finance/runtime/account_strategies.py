@@ -6,6 +6,8 @@ from hashlib import sha256
 import re
 import time
 
+from ..core.research_dataset import DatasetLicenseError
+from ..data_layer.research_drive_snapshot import SnapshotObjectNotFoundError
 from ..domain.strategy_lab import Adjustment, next_signal, select
 from ..domain.minute_strategy import MinutePlan
 from ..domain.subaccount_ledger import validate_account_alias, validate_strategy_ref
@@ -14,7 +16,7 @@ from .execution_checks import Halt, require
 from .lab_files import Refused, decode, digest, encode, load, locked, optional, store
 from .unified.forms import SHA as HASH
 from .unified import bindings
-from .unified.data import from_pin, local
+from .unified.data import SourceUnavailable, from_pin, local
 
 FAILURES = (
     Refused,
@@ -30,6 +32,39 @@ FAILURES = (
     StopIteration,
 )
 SYMBOL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+
+
+class ApprovalRequired(Halt):
+    """Keep the public receipt code stable. Only local operators see the cause."""
+
+    def __init__(self, reason):
+        super().__init__("approval_required")
+        self.reason = reason
+
+
+def operator_reason(exc):
+    """Never echo paths, candidate content or transport diagnostics to the CLI."""
+    if isinstance(exc, ApprovalRequired):
+        return exc.reason
+    if isinstance(exc, DatasetLicenseError):
+        return "source_license_required"
+    if isinstance(
+        exc, (FileNotFoundError, SnapshotObjectNotFoundError, SourceUnavailable)
+    ):
+        return "source_unavailable"
+    if isinstance(exc, Halt) and str(exc) in {
+        "approval_required",
+        "binding_changed",
+        "source_unavailable",
+        "unsupported_execution_asset",
+        "unknown_strategy",
+    }:
+        return str(exc)
+    return "verification_failed"
+
+
+def operator_error(action, exc):
+    return encode(dict(action=action, status="blocked", reason=operator_reason(exc)))
 
 
 def market_symbol(name):
@@ -142,21 +177,61 @@ def _lab(lab, rule, key):
 
 
 def _read_candidate(root, key):
-    raw = strategy_library._read(root / "compiled" / f"{key}.json", 4 * 1024**2)
+    if not isinstance(key, str) or not HASH.fullmatch(key):
+        raise ApprovalRequired("invalid_candidate_digest")
+    try:
+        raw = strategy_library._read(root / "compiled" / f"{key}.json", 4 * 1024**2)
+    except FileNotFoundError:
+        raise ApprovalRequired("candidate_missing") from None
+    if sha256(raw).hexdigest() != key:
+        raise ApprovalRequired("candidate_mismatch")
     candidate = decode(raw)
-    require(encode(candidate) == raw and digest(candidate) == key, "approval_required")
+    if encode(candidate) != raw:
+        raise ApprovalRequired("candidate_mismatch")
     return candidate
 
 
 def _eligible(inputs):
     for q in inputs.values():
-        bindings._execution_policy(q, True)
-        require(
-            q.at <= time.time_ns()
-            and q.manifest.envelope.license.derive_allowed
-            and q.manifest.envelope.license.cross_device,
-            "source_unavailable",
-        )
+        if q.request.clock != "recorded":
+            raise ApprovalRequired("recorded_clock_required")
+        try:
+            bindings._execution_policy(q, True)
+        except ValueError:
+            raise ApprovalRequired("source_not_eligible") from None
+        if q.at > time.time_ns():
+            raise ApprovalRequired("future_input")
+        license = q.manifest.envelope.license
+        if not license.derive_allowed or not license.cross_device:
+            raise ApprovalRequired("source_license_required")
+
+
+def replay_receipt(root, key):
+    receipt = optional(root / "replayed" / f"{key}.json")
+    if not receipt:
+        raise ApprovalRequired("replay_required")
+    return receipt
+
+
+def replay_candidate(workspace, key):
+    """Reproduce a local declaration and report readiness without approving it."""
+    _read_candidate(workspace.root, key)
+    receipt = workspace.replay_candidate(key)
+    reason = None
+    try:
+        with locked(workspace.root):
+            evidence, _ = _declaration(workspace.root, key)
+            require(evidence["receipt"] == digest(receipt), "binding_changed")
+    except FAILURES as exc:
+        reason = operator_reason(exc)
+    return dict(
+        action="replay-candidate",
+        status="verified",
+        candidate_sha256=key,
+        receipt_sha256=digest(receipt),
+        eligible_for_approval=reason is None,
+        reason=reason,
+    )
 
 
 def _append(transport, prior, pins):
@@ -215,15 +290,18 @@ def _declaration(root, key, approval=None, extension=None):
 
     transport = local(root)
     recipe = _read_candidate(root, key)
-    receipt = load(root / "replayed" / f"{key}.json")
+    receipt = replay_receipt(root, key)
     require(
         receipt["candidate_sha256"] == key
         and receipt["proof"] == recipe["proof"]
-        and receipt["state"] == "verified"
-        and receipt["validation_metrics"]["trades"] > 0
-        and receipt["validation_metrics"]["sharpe"] is not None,
+        and receipt["state"] == "verified",
         "approval_required",
     )
+    metrics = receipt["validation_metrics"]
+    if type(metrics["trades"]) is not int or metrics["trades"] <= 0:
+        raise ApprovalRequired("no_validation_trades")
+    if metrics["sharpe"] is None:
+        raise ApprovalRequired("undefined_validation_sharpe")
     idea, _, inputs = replay._rebuild(transport, recipe)
     _eligible(inputs)
     trial = recipe["trial"]

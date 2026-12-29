@@ -3,6 +3,7 @@
 set -eu
 root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 exec git -C "$root" archive --format=tar HEAD -- \
+    crates/finance-api/tests/subaccount_execution_api.rs \
     python/fertile_finance/runtime/accounts/ibkr.py \
     tests/test_accounts_ledger.py tests/test_accounts_providers.py \
     tests/test_accounts_execution.py tests/unified_fixture.py tests/test_unified_workflow.py \

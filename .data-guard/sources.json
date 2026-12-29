@@ -536,10 +536,22 @@
       "source": "在临时目录中用 tests/unified_fixture.py 的固定整数与十进制公式生成每日 OHLC，另用常值合成价格验证训练损失、特征影响、同值校准与旧记录回读。不含采集行情或模型产物。用 sh scripts/export-study-review-sources.sh 导出源码，运行 PYTHONPATH=python:tests python -B -m unittest test_unified_forecasts 复验。"
     },
     "tests/test_accounts_execution.py": {
-      "sha256": "02ce0d06b53acec94431f115183f2e5bb752fd6a4d0e1b20f4f7f434358a2acf",
+      "sha256": "fc5907cf28df83d996e2566f1ce353ef4271b0bdae98320937f84c786c66e88d",
       "generator": "scripts/export-account-review-sources.sh",
       "seed": "fixed",
       "source": "用固定 XNYS 日历、合成 OHLC、双源表达式、神经参数、临时 SQLite 和本机行情套接字生成完全虚构的账户、策略及行情，使用受控 SDK 替身验证独立通道、止损与成交恢复。运行 PYTHONPATH=python:tests python -B -m unittest test_accounts_execution 可重现。执行 sh scripts/export-account-review-sources.sh 可导出测试源码和合成输入生成器。没有真实行情、账户或凭据。"
+    },
+    "crates/finance-api/tests/subaccount_execution_api.rs": {
+      "sha256": "ce4ce880b9285c347e516b930ee49a7550e222692b28b216680114c9487af942",
+      "generator": "scripts/export-account-review-sources.sh",
+      "seed": "fixed",
+      "source": "固定虚构账户和风控档案由测试代码在临时 SQLite 内生成。使用本机内存 HTTP 服务核验并发换绑、身份修订与授权。以 cargo test --locked -p finance-api --test subaccount_execution_api 重现，无外部账户或订单。"
+    },
+    "tests/test_unified_workflow.py": {
+      "sha256": "ac206ff2d2e5ba7205cff6ddae47afd13b31f983e639e121745667010bfab72d",
+      "generator": "scripts/export-account-review-sources.sh",
+      "seed": "fixed",
+      "source": "使用 tests/unified_fixture.py 的固定合成时序，在两个临时工作区复算双源声明、可见时钟和无成交情形。以 PYTHONPATH=python:tests python -B -m unittest test_unified_workflow 重现，无外部数据和授权。"
     }
   }
 }
