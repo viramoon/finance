@@ -450,6 +450,35 @@ def resolve(root, ident, version, key, *, laboratory):
     return selected
 
 
+def order_result(requested, filled):
+    if filled == requested:
+        return "filled"
+    return "partially_filled_cancelled" if filled else "cancelled"
+
+
+def _valid_order(order):
+    if order is None:
+        return True
+    if not isinstance(order, dict) or order.keys() != {
+        "status",
+        "side",
+        "requested",
+        "filled",
+        "at_ns",
+    }:
+        return False
+    requested, filled = order["requested"], order["filled"]
+    return (
+        type(requested) is int
+        and type(filled) is int
+        and 0 <= filled <= requested < 2**53
+        and requested > 0
+        and order["side"] in ("buy", "sell")
+        and re.fullmatch("[1-9][0-9]{0,18}", order["at_ns"])
+        and order["status"] == order_result(requested, filled)
+    )
+
+
 def _receipt(row, channel):
     fields = {
         "channel",
@@ -470,7 +499,10 @@ def _receipt(row, channel):
         "stop_price",
     }
     require(
-        isinstance(row, dict) and set(row) == fields and row["channel"] == channel,
+        isinstance(row, dict)
+        and set(row) in (fields, fields | {"last_order"})
+        and row["channel"] == channel
+        and _valid_order(row.get("last_order")),
         "invalid_receipt",
     )
     validate_account_alias(row["account_id"])
@@ -494,6 +526,8 @@ def _receipt(row, channel):
             "signal_only",
             "waiting",
             "submitted",
+            "partially_filled_cancelled",
+            "cancelled",
             "holding",
             "filled",
             "blocked",

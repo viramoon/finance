@@ -1,6 +1,5 @@
 """Bounded, single-account portfolio and execution download on the read-only IB endpoint."""
 
-from datetime import datetime, timezone
 from importlib import import_module
 from importlib.metadata import version
 import os
@@ -9,7 +8,6 @@ import threading
 import time
 from types import SimpleNamespace
 from xml.etree.ElementTree import fromstring
-from zoneinfo import ZoneInfo
 
 from ...domain.accounting import (
     Balance,
@@ -26,6 +24,7 @@ from ...domain.accounting import (
     ensure,
     token,
 )
+from ..ibkr_reports import identity as execution_identity, milliseconds
 from .inputs import Snapshot, private_bytes
 
 REQUEST = 8101
@@ -61,16 +60,10 @@ def identity(plan):
 
 
 def _time(raw, default):
-    if re.fullmatch(r"[0-9]{8}-[0-9]{2}:[0-9]{2}:[0-9]{2}", raw):
-        raw = raw.replace("-", " ") + " UTC"
-    fields = raw.split()
-    ensure(len(fields) in (2, 3), "invalid_time")
-    tz = fields[2] if len(fields) == 3 else default
-    zone = ZoneInfo("America/New_York" if tz == "US/Eastern" else tz)
-    naive = datetime.strptime(" ".join(fields[:2]), "%Y%m%d %H:%M:%S")
-    dt = naive.replace(tzinfo=zone)
-    ensure(dt.utcoffset() == dt.replace(fold=1).utcoffset(), "invalid_time")
-    return int(dt.astimezone(timezone.utc).timestamp()) * 1000
+    try:
+        return milliseconds(raw, default)
+    except (ValueError, KeyError, TypeError):
+        raise Invalid("invalid_time") from None
 
 
 def _value(raw):
@@ -126,9 +119,7 @@ def _trade(plan, c, x, fee):
     # IB correction ids differ only in the digits following the final period.
     key = x.execId
     ensure(key and len(key) < 256)
-    prefix, sep, suffix = key.rpartition(".")
-    corrected = bool(sep and suffix.isdigit() and prefix.count(".") >= 2)
-    revision = int(suffix) if corrected else 0
+    prefix, revision = execution_identity(key)
     at = _time(x.time, plan.options.get("timezone", "America/New_York"))
     qty = dec(str(x.shares))
     px = _value(x.price)
@@ -147,10 +138,10 @@ def _trade(plan, c, x, fee):
         )
     )
     seq = 0
-    if corrected and prefix.rsplit(".", 1)[-1].isdigit():
+    if prefix != key and prefix.rsplit(".", 1)[-1].isdigit():
         seq = int(prefix.rsplit(".", 1)[-1])
     return Fill(
-        token("ibkr", prefix if corrected else key),
+        token("ibkr", prefix),
         at,
         item,
         qty if x.side in ("BOT", "BUY") else -qty,

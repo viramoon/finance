@@ -50,3 +50,60 @@ class WorkerBoundary(TestCase):
             gateway._fail.assert_called_with("order_mismatch")
         self.assertEqual(gateway._fail.call_count, 4)
         gateway._collect.assert_not_called()
+
+
+@skipUnless(find_spec("ibapi"), "dedicated execution SDK")
+class CallbackBoundary(TestCase):
+    def start(self, channel):
+        self.fixture = f = harness.AccountWorker()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        f.entity(channel)
+        permit = f.permit(channel)
+        f.now = harness.DAY.opens + harness.SECOND
+        f.publish()
+        return f.native.return_value[1], permit
+
+    def test_live_ioc_conflicting_execution_halts_posting(self):
+        from unittest.mock import patch
+
+        transport, permit = self.start("live")
+        send = transport.placeOrderProtoBuf
+
+        def mismatch(client, msg):
+            callback = client.wrapper.execDetails
+
+            def receive(req, contract, report):
+                contract.secType = "FUT"
+                contract.multiplier = "50"
+                callback(req, contract, report)
+
+            with patch.object(client.wrapper, "execDetails", receive):
+                send(client, msg)
+
+        with patch.object(transport, "placeOrderProtoBuf", mismatch):
+            out = self.fixture.run_once("live", permit)
+        self.assertEqual(out["status"], "reconcile_required", out)
+        self.assertEqual(len(self.fixture.messages), 1)
+        with self.fixture.coordinator.risk_engine._immediate_tx() as db:
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM coordinated_fill_receipts").fetchone()[
+                    0
+                ],
+                0,
+            )
+
+    def test_paper_details_with_conflicting_multiplier_never_reach_adapter(self):
+        from unittest.mock import patch
+
+        transport, permit = self.start("paper")
+        details = transport.reqContractDetails
+
+        def bad(client, req, spec):
+            spec.multiplier = "50"
+            details(client, req, spec)
+
+        with patch.object(transport, "reqContractDetails", bad):
+            result = self.fixture.run_once("paper", permit)
+        self.assertEqual(result["reason"], "contract_mismatch", result)
+        self.assertFalse(self.fixture.messages)

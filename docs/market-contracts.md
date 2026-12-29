@@ -44,6 +44,7 @@
 
 - [资金规则](../python/fertile_finance/domain/capital.py)核对版本、单位、报价、时效、价格档位、币种、汇率和步长。正价线性名义目标按预算除以报价、乘数和汇率之积，向零按步长取整。权利金预算另扣最低费用。目标减持仓、剩余挂单与在途，额外检验两端全部成交的压力。报价和数量按原单位交给模拟适配器。未受支持的非线性合约拒绝。
 - [账本](../python/fertile_finance/domain/contract_ledger.py)按 FIFO、部分成交和累计最低费用核算。期货冻结经核准的初始保证金、费用和缓冲。按官方结算重置成本，只追加新时段变动。冻结、名义、可用资金和超额流动性各自保留。权利金买方扣实际金额与费用。组合保证金证据须绑定账户、交易时段、币种、风险规则、前态和完整候选，不按名义比例猜算。证据不足停止增加风险，已发生的异常回报进入核对流程，不自动发送处置单。
+- [独立订单会话](../python/fertile_finance/runtime/paper_gateway.py)对 Paper、Live 共用的美元 STK 路径校验原生合约详情。委托前发现冲突乘数则阻断。回报附带类别、币种或乘数时，先核对已授权的实际合约，再按执行 ID 处理修订、佣金和断线快照。已发出的委托出现矛盾回报时保留待核对状态，不重复发送。复测用 [合成 SDK 回调](../tests/test_accounts_market_boundary.py)。
 - 策略信号和组合回测进入 [contract_backtest](../python/fertile_finance/runtime/contract_backtest.py)，通过报价、延迟和滑点校验后产生成交事件。模拟、只读决策、回读、重启均用 [contract_account](../python/fertile_finance/runtime/contract_account.py) 校验。用 `compare` 输出各事件的字段、输入差异和缺证据状态。只对相同输入作一致性判断。实盘委托权限独立，旧 STK 路径对衍生品首单、聚合、异常成交一律保护。
 - 子账户持仓的 `quantity_unit`、`multiplier`、`mark_amount` 为可选字段。按带方向原生数量、标记价和乘数计算的报价金额不表示保证金。缺标记、成本或逐腿保证金时保留空值。净值、外部现金流、每日盈亏与收益率仍分开处理。
 

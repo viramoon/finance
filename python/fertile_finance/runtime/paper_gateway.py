@@ -1,4 +1,4 @@
-"""Short-lived IB sessions. The default transport accepts Paper accounts only."""
+"""Shared IBKR order lifecycle. Live and Paper supply separate connection guards."""
 
 from contextlib import ExitStack
 from datetime import datetime
@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 from .execution_checks import Halt, require
 from .execution_layer import Book
+from .ibkr_reports import Execution, Reports
 
 
 def _native():
@@ -172,9 +173,12 @@ class _Session:
         self.held = {}
         self.open = set()
         self.completed = {}
+        self.reports = Reports()
+        self.queried_executions = False
         self.orders = {}
         self.sent = {}
         self.permanent = {}
+        self.averages = {}
         self.done = set()
         self.request_id = 1000000
         self.details = []
@@ -303,7 +307,11 @@ class _Session:
                                 order.action,
                                 order.totalQuantity,
                                 orderState.status,
-                                order.filledQuantity,
+                                None
+                                if getattr(order, "filledQuantity", None)
+                                == constants.UNSET_DECIMAL
+                                else getattr(order, "filledQuantity", None),
+                                getattr(order, "permId", None),
                             )
                         )
 
@@ -311,9 +319,22 @@ class _Session:
                 gateway._done("completed")
 
             def execDetails(self, reqId, contract, execution):
-                receiver = getattr(gateway, "execution_report", None)
-                if receiver is not None:
-                    receiver(contract, execution)
+                if quotes or reqId not in (-1, gateway.request_id):
+                    return
+                with gateway.cv:
+                    try:
+                        gateway.execution_report(
+                            contract, execution, constants.UNSET_DECIMAL
+                        )
+                    except (
+                        Halt,
+                        AttributeError,
+                        ValueError,
+                        TypeError,
+                        ArithmeticError,
+                    ):
+                        gateway._fail("inconsistent_fill")
+                    gateway._notify()
 
             def execDetailsEnd(self, reqId):
                 if reqId == gateway.request_id:
@@ -433,6 +454,15 @@ class _Session:
                     ):
                         gateway._fail("inconsistent_fill")
                         return
+                    if filled and avgFillPrice not in (0, constants.UNSET_DOUBLE):
+                        average = Decimal(str(avgFillPrice))
+                        if (
+                            not average.is_finite()
+                            or average <= 0
+                            or gateway.averages.setdefault(orderId, average) != average
+                        ):
+                            gateway._fail("inconsistent_fill")
+                            return
                     gateway.orders[orderId] = result
                     gateway._notify()
 
@@ -468,11 +498,11 @@ class _Session:
             if self.failure is None:
                 self._set("failure", code)
 
-    def _wait(self, predicate):
+    def _wait(self, predicate, *, timeout=12):
         with self.cv:
             ready = self.cv.wait_for(
-                lambda: self.failure or (predicate() and self.inbox.caught_up()),
-                timeout=12,
+                lambda: self.failure or (self.inbox.caught_up() and predicate()),
+                timeout=timeout,
             )
             if self.failure:
                 raise Halt(self.failure)
@@ -592,19 +622,98 @@ class Gateway(_Session):
         with self.cv:
             return self.held.copy()
 
+    def execution_report(self, contract, report, unset=None):
+        # Compact callbacks may carry only the bound conId. Reject any
+        # additional evidence conflicting with the approved USD STK route,
+        # including on reconnect and on corrected execution revisions.
+        if (
+            getattr(contract, "secType", "") not in ("", "STK")
+            or getattr(contract, "currency", "") not in ("", "USD")
+            or getattr(contract, "multiplier", "") not in ("", "1")
+        ):
+            self._fail("order_mismatch")
+            return
+        self._collect(contract, report, unset)
+
+    def _collect(self, contract, report, unset):
+        self.reports.add(Execution.read(contract, report, unset))
+
+    def load_executions(self):
+        if self.queried_executions:
+            return
+        query = import_module("ibapi.execution").ExecutionFilter()
+        query.acctCode = self.account
+        query.clientId = self.client_id
+        self.request_id += 1
+        self.client.reqExecutions(self.request_id, query)
+        self._wait(lambda: ("executions", self.request_id) in self.done)
+        self.queried_executions = True
+
+    def _full_execution(self, ref, cid, action, amount, oid=None):
+        rows = self.reports.rows(ref)
+        if sum(x.quantity for x in rows) < amount or any(x.pending for x in rows):
+            return False
+        self.reports.validate(
+            rows,
+            self.account,
+            self.client_id,
+            cid,
+            action,
+            amount,
+            order=oid,
+            perm=self.permanent.get(oid),
+        )
+        return True
+
     def reconcile(self, ref, cid, delta):
         if "completed" not in self.done:
             self.client.reqCompletedOrders(True)
-            self._wait(lambda: "completed" in self.done)
-        matches = self.completed.get(ref, [])
+            try:
+                self._wait(lambda: "completed" in self.done)
+            except Halt as exc:
+                # No end marker: never trust a partial completed-order list.
+                # A complete execution snapshot can independently prove a fill.
+                if (
+                    str(exc) != "gateway_timeout"
+                    or ref in self.completed
+                    or not self._current()
+                ):
+                    raise
+        with self.cv:
+            matches = self.completed.get(ref, []).copy()
+        if not matches:
+            # A Gateway can have execution history but no completed-order row.
+            # Only the full requested quantity proves a terminal state by itself.
+            self.load_executions()
+            with self.cv:
+                require(
+                    self._current()
+                    and ref not in self.completed
+                    and self._full_execution(
+                        ref, cid, "BUY" if delta > 0 else "SELL", abs(delta)
+                    ),
+                    "order_unconfirmed",
+                )
+                return "Filled", Decimal(abs(delta))
         require(len(matches) == 1, "order_unconfirmed")
-        con_id, side, amount, status, filled = matches[0]
+        con_id, side, amount, status, filled, _ = matches[0]
         require(
             con_id == cid
             and side == ("BUY" if delta > 0 else "SELL")
             and amount == abs(delta),
             "order_mismatch",
         )
+        # Some completed-order payloads omit filledQuantity. Never turn
+        # an omitted field into a zero-fill cancellation.
+        if filled is None:
+            require(status == "Filled", "order_unconfirmed")
+            self.load_executions()
+            with self.cv:
+                require(
+                    self._current() and self._full_execution(ref, cid, side, amount),
+                    "order_unconfirmed",
+                )
+            filled = amount
         return status, filled
 
     def prepare(self, symbol, cid):
@@ -633,6 +742,7 @@ class Gateway(_Session):
             and venue in exchanges_by_venue
             and contract.currency == "USD"
             and contract.secType == "STK"
+            and getattr(contract, "multiplier", "") in ("", "1")
             and contract.primaryExchange == exchanges_by_venue[venue],
             "contract_mismatch",
         )
@@ -719,5 +829,32 @@ class Gateway(_Session):
                 # Once the SDK is invoked even an exception can mean sent.
                 unsent.pop_all()
                 self.client.placeOrder(oid, self.selected, order)
-        self._wait(lambda: self.orders[oid] is not None)
-        return self.orders[oid]
+
+        # IB may omit the final orderStatus, especially for immediately filled
+        # orders. Never resubmit. A partial fill still needs a terminal callback.
+        def finished():
+            return self.orders[oid] is not None or self._full_execution(
+                ref, cid, order.action, order.totalQuantity, oid
+            )
+
+        try:
+            self._wait(finished, timeout=2)
+        except Halt as exc:
+            if str(exc) != "gateway_timeout":
+                raise
+            with self.cv:
+                self.queried_executions = False
+                self.done.discard("completed")
+                self.completed.clear()
+            self.load_executions()
+            with self.cv:
+                if self._current() and finished():
+                    return self.orders[oid] or ("Filled", order.totalQuantity)
+            result = self.reconcile(ref, cid, delta)
+            with self.cv:
+                require(self._current(), "session_changed")
+                require(self.orders[oid] in (None, result), "inconsistent_fill")
+                return result
+        with self.cv:
+            require(self._current() and finished(), "session_changed")
+            return self.orders[oid] or ("Filled", order.totalQuantity)
