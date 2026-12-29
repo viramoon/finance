@@ -70,6 +70,37 @@ class Model(unittest.TestCase):
         self.assertEqual(nn.predict(model, self.x), nn.predict(model, self.x[-6:]))
         self.assertEqual(set(nn.predict(model, self.x)), set(nn.TARGETS))
 
+    def test_cpu_epoch_history_matches_worker_without_validation_feedback(self):
+        for config in (self.config, dict(self.config, targets=["drawdown"], epochs=1)):
+            data = nn.prepare(self.x, config)
+            saved = deepcopy(data)
+            weights, history = nn.fit_history(config, data)
+            self.assertEqual(data, saved)
+            self.assertEqual(
+                weights, kernel.fit(data["x"], data["y"], nn._spec(config))
+            )
+            self.assertEqual(len(history), config["epochs"])
+            for epoch, point in enumerate(history, 1):
+                point_config: dict = dict(config, epochs=epoch)
+                trained = nn.train(self.x, **point_config)["metrics"]
+                self.assertEqual(
+                    point,
+                    dict(
+                        epoch=epoch,
+                        train_loss=trained["training_huber_loss"],
+                        validation_loss=trained["validation_huber_loss"],
+                    ),
+                )
+            other = nn.prepare(
+                self.x[:51] + [Decimal(300 - i) for i in range(21)], config
+            )
+            alternate, second = nn.fit_history(config, other)
+            self.assertEqual(alternate, weights)
+            self.assertEqual(
+                [p["train_loss"] for p in second], [p["train_loss"] for p in history]
+            )
+            self.assertNotEqual(second, history)
+
     def test_label_intervals_and_units(self):
         # t -> t+3: +20%, -25%, 0%. The realised loss is from the intermediate peak.
         x = self.x[:51] + [Decimal(v) for v in (100, 120, 90, 90)] + self.x[55:]
