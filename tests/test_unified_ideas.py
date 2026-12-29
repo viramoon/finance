@@ -631,6 +631,21 @@ class PrivateAppendices(unittest.TestCase):
         self.assertEqual(len(r.preview()[0]["rows"]), 120)
         r.review(**DECISION)
 
+    def test_large_first_object_creates_and_rechecks_private_storage(self):
+        from fertile_finance.runtime.strategy_library import LibraryError
+        from fertile_finance.runtime.unified import blobs
+
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        values = {"trial": ["first"] * 128}
+        with patch.object(blobs, "BLOCK_BYTES", 128):
+            key = blobs.save(root, values)
+            self.assertEqual(blobs.read(root, key), values)
+            (root / "objects").chmod(0o755)
+            with self.assertRaises(LibraryError):
+                blobs.save(root, values)
+            with self.assertRaises(LibraryError):
+                blobs.read(root, key)
+
     def test_large_block_manifest_detects_corruption_and_legacy_series_still_read(self):
         from fertile_finance.runtime.unified import blobs
         from fertile_finance.runtime.unified.ledger import _save_series

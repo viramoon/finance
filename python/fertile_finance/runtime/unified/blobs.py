@@ -5,7 +5,7 @@ from json import JSONEncoder
 import zlib
 
 from ..lab_files import check, decode, digest, load, store
-from ..strategy_library import _read, _write
+from ..strategy_library import _private, _read, _write
 from .forms import SHA
 
 # Keep the old single-stream reader. New large objects are written in chunks,
@@ -54,7 +54,10 @@ def _json_pieces(value):
 
 def save(folder, value, *, encoded=None):
     """Install immutable blocks before their manifest. No missing-series fallback."""
+    _private(folder, directory=True)
     directory = folder / "objects"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    _private(directory, directory=True)
     chunks = []
     buffer = bytearray()
     size = 0
@@ -86,7 +89,9 @@ def save(folder, value, *, encoded=None):
 
 def read(folder, key):
     check(isinstance(key, str) and SHA.fullmatch(key), "conflict")
+    _private(folder, directory=True)
     directory = folder / "objects"
+    _private(directory, directory=True)
     path = directory / (key + ".chunks")
     if not path.exists():
         return decode(_read_block(directory, key, LEGACY_LIMIT))
