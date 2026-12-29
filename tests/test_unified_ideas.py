@@ -675,6 +675,26 @@ class ReadingEvidence(unittest.TestCase):
             require_cleaning=False,
         )
 
+        def cli(folder, *args):
+            import subprocess
+            import sys
+
+            from fertile_finance.runtime.lab_files import decode
+
+            return decode(
+                subprocess.check_output(
+                    [
+                        sys.executable,
+                        "-B",
+                        "-m",
+                        "fertile_finance.runtime.unified",
+                        "--root",
+                        str(folder),
+                        *args,
+                    ]
+                )
+            )
+
         def handoff(delivery):
             body = load(root / "study-outbox" / delivery["name"])
             store(remote, f"study-inbox/{delivery['sha256']}.json", body)
@@ -768,7 +788,12 @@ class ReadingEvidence(unittest.TestCase):
             self.assertEqual(r.equity(profile["label"], limit=1500), profile["curve"])
             export = ws.export_curve(identifier, 1, 0)
             self.assertLess(export["bytes"], LIMIT)
+            self.assertEqual(cli(root, "export-curve", identifier, "1", "0"), export)
             self.assertEqual(handoff(export), profile)
+            self.assertEqual(
+                cli(remote, "receive-curve", "--approved-sha256", export["sha256"]),
+                profile["curve_digest"],
+            )
             self.assertEqual(
                 second.receive_curve(export["sha256"]), profile["curve_digest"]
             )

@@ -23,15 +23,22 @@ def main():
     sim = commands.add_parser("simulate-neural")
     sim.add_argument("key")
     sim.add_argument("--confirm-local-simulation", action="store_true", required=True)
-    out = commands.add_parser("export-round")
-    out.add_argument("id")
-    out.add_argument("number", type=int)
-    for op in ("receive-round", "bind", "extend"):
+    for op in ("export-round", "export-curve"):
+        out = commands.add_parser(op)
+        out.add_argument("id")
+        out.add_argument("number", type=int)
+        if op == "export-curve":
+            out.add_argument("trial", type=int)
+    for op in ("receive-round", "receive-curve", "bind", "extend"):
         commands.add_parser(op).add_argument("--approved-sha256", required=True)
     cli = parser.parse_args()
     ws = Workspace(cli.root)
     if cli.action == "export-round":
         value = ws.export_round(cli.id, cli.number)
+    elif cli.action == "export-curve":
+        value = ws.export_curve(cli.id, cli.number, cli.trial)
+    elif cli.action == "receive-curve":
+        value = ws.receive_curve(cli.approved_sha256)
     elif cli.action in ("bind", "extend"):
         value = ws.apply_binding(cli.action, cli.approved_sha256)
     elif cli.action == "receive-round":
