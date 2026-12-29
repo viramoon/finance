@@ -3,6 +3,7 @@
 from datetime import datetime, timezone
 from copy import copy
 from decimal import Decimal
+from importlib import import_module
 from importlib.util import find_spec
 import unittest
 from unittest.mock import patch
@@ -30,8 +31,7 @@ class OrderReports(unittest.TestCase):
         return f
 
     def replay(self, parts, *, final=True, zone="Asia/Shanghai", price=Decimal("99.5")):
-        from ibapi import decoder
-
+        decoder = import_module("ibapi.decoder")
         f = self.f
 
         def submit(client, msg):
