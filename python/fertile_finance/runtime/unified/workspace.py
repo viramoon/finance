@@ -2,39 +2,49 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 from dataclasses import dataclass, replace
 from decimal import localcontext
 from pathlib import Path
 from types import MappingProxyType
+from typing import overload
 
 from ...core.research_decimal import RESEARCH_CONTEXT
 from ...domain.research_diagnostics import (
     analyze,
+    _factor_stats,
     describe_trace,
+    equity_view,
     daily_path,
     paired_segments,
     horizon_groups,
     paired_returns,
 )
 from ...domain.strategy_lab import evaluate
+from ...domain.research_execution import compare as simulate
 from ..lab_files import decode, digest, encode, locked, optional, store
 from ..strategy_lab import Lab, select, projection, check_config
 from ..strategy_library import _private
-from . import bindings, predictions, requests
+from . import bindings, factor_search, predictions, requests, presentation
 from .cleaning import read_cleaning
 from .evidence import cleaning_exhibits
-from .data import Query, Source, datasets, from_pin, local, require
-from .forms import factor_value, plain, reference, trial_spec
+from .data import Demand, Query, Source, datasets, from_pin, local, require
+from .forms import factor_value, plain, reference, trial_spec, related
 from .ideas import (
     Idea,
     comparisons,
     fee_report,
     graph,
+    prepared_inputs,
     reports,
+    score_target,
+    target_report,
     resolve_sources,
     split_at,
 )
 from .ledger import Ledger, read_studies, recoverable
+from .search import optimize, report as search_report
 
 RESULT_FIELDS = (
     "strategy_id",
@@ -50,7 +60,11 @@ RESULT_FIELDS = (
 
 
 def sample(q, annual):
-    require(type(annual) is int and 1 <= annual <= 366, "invalid annualization")
+    require(
+        type(annual) is int
+        and 1 <= annual <= (1000000 if q.request.frequency == "1m" else 366),
+        "invalid annualization",
+    )
     r = q.request
     return dict(
         domain=r.domain,
@@ -67,12 +81,28 @@ def sample(q, annual):
     )
 
 
-def _details(hypothesis, method, change, expected):
+def _window(q, annual, dates, split):
+    start = dates[0]
+    end = dates[-1]
+    boundary = dates[split + 1]
+    data = sample(q, annual)
+    data.update(start=start[:10], end=end[:10], validation_start=boundary[:10])
+    if len(start) > 10:
+        data.update(start_at=start, end_at=end, validation_start_at=boundary)
+    elif split >= 0:
+        data.update(first_signal=dates[split], first_settlement=boundary)
+    return data
+
+
+def _details(
+    hypothesis, method, change, expected, plan_digests=(), transfer_requests=()
+):
     return dict(
         hypothesis=plain(hypothesis),
         method=plain(method),
         change=plain(change),
         expected=plain(expected),
+        **related(plan_digests, transfer_requests),
     )
 
 
@@ -93,6 +123,80 @@ class Result:
     study: Study
     intent: str
     intermediate: dict | None = None
+
+    def equity(self, label, *, limit=None):
+        """Reopen one verified private curve. A requested sample preserves both sides of the split."""
+        from ...domain.research_diagnostics import curve_sample
+
+        selected = self.study.result(self.round["number"])
+        labels = selected.metrics.get("labels", [])
+        curves = selected.series.get("equity_curves", [])
+        require(
+            label in labels and len(curves) == len(labels),
+            "no private equity curve for that trial",
+        )
+        curve = curves[labels.index(label)]
+        if limit is None:
+            return curve
+        require(type(limit) is int and limit >= 4, "choose at least four points")
+        data = selected.round["data"]
+        return curve_sample(
+            curve, data.get("validation_start_at", data["validation_start"]), limit
+        )
+
+    def appendix(self, index=0, *, offset=0, limit=None):
+        """Read an exact private table or page, even if Web shows only a sample."""
+        from .presentation import appendix
+
+        return appendix(self, index, offset=offset, limit=limit)
+
+    def render(self, callback):
+        """Retry an optional local report without changing a reviewed result."""
+        from .presentation import render
+
+        return render(callback, self.metrics, self.series, self.intermediate)
+
+    def preview(self):
+        """Recreate a reading copy locally, including after a review, without modifying evidence."""
+        saved = self.study.result(self.round["number"])
+        details = saved.metrics.get("presentation", {})
+        if not details:
+            return saved.round["exhibits"]
+        return presentation.project(
+            saved.series.get("appendices", saved.round["exhibits"])[: details["total"]],
+            details["failures"],
+            condensed=details["condensed"],
+            curves=details.get("curves", ()),
+        )[0]
+
+    def attach(self, callback):
+        """Add a rebuilt appendix before review. Prior failures stay in the audit."""
+        saved = self.study.result(self.round["number"])
+        require(
+            self.intent and self.intent == saved.intent,
+            "reviewed or superseded presentation",
+        )
+        info = saved.metrics.get("presentation", {})
+        tables = saved.series.get("appendices", saved.round["exhibits"])[
+            : info.get("total", 0)
+        ]
+        tables.extend(
+            presentation.render(
+                callback, saved.metrics, saved.series, self.intermediate
+            )
+        )
+        views, stats = presentation.project(
+            tables,
+            info.get("failures", ()),
+            condensed=info.get("condensed", False),
+            curves=info.get("curves", ()),
+        )
+        self.round = self.study._ledger.present(
+            self.intent, self.round["digest"], views, tables, stats
+        )
+        self.series["appendices"] = tables
+        self.metrics["presentation"] = stats
+        return views
 
     def _paths(self):
         # Reopen the verified paths even when caller-owned dictionaries were edited.
@@ -149,6 +253,10 @@ class Result:
             self.study.id == idea.id and plan.get("graph") == idea.plan(),
             "changed calculation",
         )
+        if any(isinstance(s, Demand) for s in idea.data.values()):
+            from .data_requests import pinned_demands
+
+            idea = pinned_demands(self.study.workspace, idea, plan)
         queries = resolve_sources(self.study.workspace.transport, idea)
         require(
             plan["inputs"] == {k: q.pin() for k, q in queries.items()}, "inputs changed"
@@ -156,7 +264,13 @@ class Result:
         forecasts, _ = predictions.resolve(
             self.study.workspace, idea, queries[plan["graph"]["primary"]]
         )
-        rows, values, _ = graph(queries, idea, forecasts)
+        alignment = None
+        if idea.evaluate.factor_search is not None:
+            previous = self.study.metrics(self.round["number"])["factor_search"]
+            require(previous["selected"], "no frozen factor to reproduce")
+            idea = factor_search.selected(idea, previous["selected"]["parameters"])
+            alignment = previous["common_start"]
+        rows, values, _ = graph(queries, idea, forecasts, start=alignment)
         require(
             [r["date"] for r in rows] == self.series.get("dates"),
             "changed intermediate calendar",
@@ -169,7 +283,7 @@ class Result:
         return self.round
 
 
-def _trial(spec, rows, annual, scope, lab=None, validation_split=None):
+def _trial(spec, rows, annual, scope, lab=None, validation_split=None, private=None):
     trace = []
     strategy = dict(spec["strategy"], factor_ids=[f["id"] for f in spec["features"]])
     projected = select(rows, strategy)
@@ -177,9 +291,12 @@ def _trial(spec, rows, annual, scope, lab=None, validation_split=None):
     if lab is not None and spec["registered"]:
         run = lab._evaluate(strategy, spec["config"], trace=trace)
     else:
-        value = evaluate(
+        value = simulate(
             projected,
-            spec["config"],
+            holding_bars=spec.get("holding_bars", 1),
+            sparse=spec.get("sparse", False),
+            minute=len(projected[0]["date"]) > 10,
+            config=spec["config"],
             annual_periods=annual,
             trace=trace,
             validation_split=validation_split,
@@ -194,6 +311,8 @@ def _trial(spec, rows, annual, scope, lab=None, validation_split=None):
     result = {"run_id": digest(run), **{k: run[k] for k in RESULT_FIELDS}}
     split = run["training_periods"]
     summary, path = describe_trace(trace, split)
+    result.update(equity_view(projected, trace, split, private=private))
+    summary["curve"] = result["equity_curve"]
     refs = [reference(f["id"], f["version"]) for f in spec["features"]]
     trial = dict(
         label=spec["label"],
@@ -202,15 +321,23 @@ def _trial(spec, rows, annual, scope, lab=None, validation_split=None):
         path_digest=digest(path),
         **summary,
         horizon_days=spec["horizon_days"],
+        holding_bars=spec.get("holding_bars", 1),
         horizon_groups=horizon_groups(projected, primary, split, spec["horizon_days"]),
         primary_factor=next(f for f in refs if f["id"] == primary),
         replayable=bool(lab is not None and spec["registered"]),
     )
+    if spec.get("sparse"):
+        trial["missing_signals"] = sum(t.missing for t in trace[split:])
+        trial["missing_labels"] = (
+            sum(t.missing for t in trace[split : len(projected) - spec["horizon_days"]])
+            if len(projected) >= spec["horizon_days"]
+            else 0
+        )
     return trial, trace
 
 
 def _compare(
-    q, annual, specs, panels, scope, lab, validation_split=None
+    q, annual, specs, panels, scope, lab, validation_split=None, *, private=None
 ) -> tuple[dict, list]:
     require(
         len(panels) == len(specs) <= 32 and all(panels),
@@ -232,18 +359,11 @@ def _compare(
     trials = []
     traces = []
     for s, p in zip(specs, cropped, strict=True):
-        item, trace = _trial(s, p, annual, scope, lab, validation_split)
+        item, trace = _trial(s, p, annual, scope, lab, validation_split, private)
         traces.append(trace)
         trials.append(item)
     split = trials[0]["result"]["training_periods"]
-    data = {
-        **sample(q, annual),
-        "start": dates[0],
-        "end": dates[-1],
-        "validation_start": dates[split + 1],
-        "first_signal": dates[split],
-        "first_settlement": dates[split + 1],
-    }
+    data = _window(q, annual, dates, split)
     return dict(
         data=data,
         scope=scope,
@@ -318,7 +438,7 @@ class Run:
                     )
             scope = lab.scope if lab else digest(self.plan)
             bars = (
-                q.bars()
+                q.bars(minute=q.request.frequency == "1m")
                 if not registered or any(not s["registered"] for s in specs)
                 else []
             )
@@ -333,37 +453,42 @@ class Run:
                         panels.append(lab.panel["rows"])
                     else:
                         panels.append(_custom_panel(bars, t))
-                display, traces = _compare(q, annual, specs, panels, scope, lab)
+                curves = []
+                display, traces = _compare(
+                    q, annual, specs, panels, scope, lab, private=curves
+                )
                 series = {
+                    "equity_curves": curves,
                     "daily": [
                         daily_path(
                             trace,
                             t["result"]["training_periods"],
-                            display["data"]["first_signal"],
+                            trace[t["result"]["training_periods"] - 1].date,
                         )
                         for t, trace in zip(display["trials"], traces, strict=True)
-                    ]
+                    ],
                 }
                 metrics = {"labels": [t["label"] for t in display["trials"]]}
             else:
                 require(exhibits, "bespoke analysis requires at least one exhibit")
                 display = dict(
-                    data={
-                        **sample(q, annual),
-                        "start": bars[0]["date"],
-                        "end": bars[-1]["date"],
-                        "validation_start": bars[0]["date"],
-                    },
+                    data=_window(q, annual, [b["date"] for b in bars], -1),
                     scope=scope,
                     trials=[],
                     models=[],
                     venue="local_worker",
                 )
-            display["exhibits"] = [
-                *(exhibits or []),
-                *cleaning_exhibits({"primary": q}),
-            ]
-            return ledger.finish(self.key, display, metrics, series=series)
+            return presentation.finish(
+                ledger,
+                self.key,
+                display,
+                metrics,
+                series if series is not None else {},
+                builtins=(
+                    *(lambda v=v: v for v in (exhibits or [])),
+                    lambda: cleaning_exhibits({"primary": q}),
+                ),
+            )
         except Exception as exc:
             ledger.failed(self.key, exc)
             raise
@@ -426,7 +551,11 @@ class Study:
         require(key is not None, "no retained results for this round")
         for pin in plan["inputs"].values() if "inputs" in plan else [plan["query"]]:
             from_pin(self.workspace.transport, pin)
-        return self._ledger.series(key)
+        values = self._ledger.series(key)
+        tables = self._ledger.appendices(number)
+        if tables is not None:
+            values["appendices"] = tables
+        return values
 
     def _paired(self, plan, series):
         prior = len(self.rounds())
@@ -447,6 +576,8 @@ class Study:
             other = self.series(prior)
         except (FileNotFoundError, ValueError):
             return {"available": False, "reason": "前一轮的输入或派生序列已不可用。"}
+        if "daily" not in series or "daily" not in other:
+            return {"available": False, "reason": "事后观察不参与交易收益配对。"}
         current = series["daily"]
         previous = other["daily"]
         if [(v.get("signal_date"), v["date"]) for v in current[0]] != [
@@ -504,7 +635,17 @@ class Study:
         return Run(self, key, q, list(trials), plan)
 
     def register(
-        self, q, *, hypothesis, method, change, expected, annual_periods=None, trials=()
+        self,
+        q,
+        *,
+        hypothesis,
+        method,
+        change,
+        expected,
+        annual_periods=None,
+        trials=(),
+        plan_digests=(),
+        transfer_requests=(),
     ):
         if annual_periods is None:
             if any(isinstance(t, _Registered) for t in trials):
@@ -512,13 +653,15 @@ class Study:
                     annual_periods = Lab(self.workspace.root).panel["annual_periods"]
             else:
                 facts = {}
-                q.sessions(facts=facts)
+                q.sessions(facts=facts, minute=q.request.frequency == "1m")
                 annual_periods = facts["annual_periods"]
         return self._prepare(
             q,
             trials,
             annual_periods,
-            _details(hypothesis, method, change, expected),
+            _details(
+                hypothesis, method, change, expected, plan_digests, transfer_requests
+            ),
             False,
         )
 
@@ -547,8 +690,14 @@ def _walk_forward(rows, graph_plan, annual, split):
         for spec in specs:
             factors = [f["id"] for f in spec["features"]]
             panel = select(section, dict(factor_ids=factors))
-            metrics = evaluate(
-                panel, spec["config"], annual_periods=annual, validation_split=start
+            metrics = simulate(
+                panel,
+                spec["config"],
+                annual_periods=annual,
+                validation_split=start,
+                holding_bars=spec.get("holding_bars", 1),
+                sparse=spec.get("sparse", False),
+                minute=len(section[0]["date"]) > 10,
             )
             values.append(dict(label=spec["label"], **metrics["validation_metrics"]))
         result.append(
@@ -561,6 +710,97 @@ def _walk_forward(rows, graph_plan, annual, split):
             )
         )
     return result
+
+
+def _no_factor(study, key, plan, queries, idea, prepared, summary, attempts):
+    """Record an exhausted search without applying any candidate on validation data."""
+    sessions, _, coverage = prepared
+    main = queries[plan["graph"]["primary"]]
+    annual = plan["sample"]["annual_periods"]
+    dates = [
+        bar["date"] for _, _, bar in sessions if bar["date"] >= summary["common_start"]
+    ]
+    data = _window(main, annual, dates, dates.index(summary["training_through"]))
+    data.pop("first_signal", None)
+    data.pop("first_settlement", None)
+    display = dict(
+        data=data, scope=digest(plan), trials=[], models=[], venue="local_worker"
+    )
+    metrics = dict(
+        usage="no_eligible",
+        annual_periods=annual,
+        coverage=coverage,
+        factor_search=summary,
+    )
+    series = dict(dates=dates, factor_search=attempts)
+    require(
+        digest(plan["graph"]) == digest(idea.plan()),
+        "a calculation mutated its declaration",
+    )
+    for q in queries.values():
+        q.recheck()
+    saved = presentation.finish(
+        study._ledger,
+        key,
+        display,
+        metrics,
+        series,
+        builtins=(
+            lambda: factor_search.report(metrics, series),
+            lambda: cleaning_exhibits(queries),
+        ),
+    )
+    return Result(saved, metrics, series, study, key)
+
+
+def _observe(study, key, plan, queries, idea, rows, split, coverage, intermediate):
+    """Describe matched event-time outcomes without ever entering the trading engine."""
+    graph_plan = plan["graph"]
+    e = graph_plan["evaluation"]
+    main = queries[graph_plan["primary"]]
+    annual = plan["sample"]["annual_periods"]
+    with localcontext(RESEARCH_CONTEXT):
+        hs, series = _factor_stats(
+            rows, e["factor"], split, e["horizons"], annual, observations=True
+        )
+    dates = [v["date"] for v in rows]
+    series["dates"] = dates
+    metrics = dict(
+        usage="observations_only",
+        annual_periods=annual,
+        horizons=hs,
+        coverage=coverage,
+        training_signals=split,
+        validation_periods=len(rows) - 1 - split,
+    )
+    score_target(idea.evaluate, rows, split, annual, metrics, series)
+    data = dict(_window(main, annual, dates, split), observations_only=True)
+    data.pop("first_signal", None)
+    data.pop("first_settlement", None)
+    display = dict(
+        data=data, scope=digest(plan), trials=[], models=[], venue="local_worker"
+    )
+    require(
+        digest(graph_plan) == digest(idea.plan()),
+        "a calculation mutated its declaration",
+    )
+    for q in queries.values():
+        q.recheck()
+    saved = presentation.finish(
+        study._ledger,
+        key,
+        display,
+        metrics,
+        series,
+        builtins=(
+            lambda: target_report(metrics),
+            lambda: reports(idea, queries, graph_plan, metrics, series, rows),
+            lambda: cleaning_exhibits(queries),
+        ),
+        callbacks=idea.evaluate.reports,
+        intermediate=intermediate,
+    )
+    return Result(saved, metrics, series, study, key, intermediate)
 
 
 class Workspace:
@@ -584,6 +824,13 @@ class Workspace:
 
     def datasets(self):
         return datasets(self.transport)
+
+    def estimate_mirror(self, transport, sources):
+        """Estimate new partition bytes after deduplication and cache hits."""
+        from .mirror import estimate
+
+        require(self._transport is None, "destination must use the local mirror")
+        return estimate(self.root, transport, sources)
 
     def mirror(self, transport, sources, **options):
         """Operator import; does not consult or write history, archives or holdout."""
@@ -784,9 +1031,36 @@ class Workspace:
                 raise ValueError("no active data binding")
             return _Registered(spec, lab.scope)
 
-    def test(self, idea: Idea):
+    def panel(self, members: Mapping[str, Idea | Result]) -> dict:
+        """Compare matched cross-sections without authorizing a joint trading portfolio."""
+        from .panel import compare
+
+        require(
+            isinstance(members, Mapping)
+            and len(members) >= 2
+            and all(isinstance(v, (Idea, Result)) for v in members.values()),
+            "provide at least two named ideas or original results",
+        )
+        return compare(self, dict(members))
+
+    @overload
+    def test(self, idea: Idea, *, requests: None = None) -> Result: ...
+
+    @overload
+    def test(self, idea: Idea, *, requests: object) -> Result | dict: ...
+
+    def test(self, idea: Idea, *, requests=None):
         """Record before reading observations, execute locally, return all diagnostics."""
         graph_plan = idea.plan()
+        if "factor_search" in graph_plan["evaluation"]:
+            factor_search.validate(idea, graph_plan["evaluation"]["factor_search"])
+        if any(isinstance(s, Demand) for s in idea.data.values()):
+            from .data_requests import resolve_demands
+
+            resolved = resolve_demands(self, idea, requests)
+            if isinstance(resolved, dict):
+                return resolved
+            idea = resolved
         study = self.study(
             idea.id, title=idea.title, question=idea.question, documents=idea.documents
         )
@@ -795,7 +1069,11 @@ class Workspace:
         e = dict(graph_plan["evaluation"])
         if e["annual_periods"] is None:
             facts = {}
-            main.sessions(facts=facts)
+            main.sessions(
+                facts=facts,
+                minute=main.request.frequency == "1m",
+                observations=idea.evaluate.observations,
+            )
             e["annual_periods"] = facts["annual_periods"]
         plan = dict(
             schema="research-idea.v1",
@@ -806,16 +1084,79 @@ class Workspace:
         ledger = study._ledger
         key = ledger.register(
             plan,
-            _details(idea.hypothesis, idea.method_text(), idea.change, idea.expected),
+            _details(
+                idea.hypothesis,
+                idea.method_text(),
+                idea.change,
+                idea.expected,
+                idea.plan_digests,
+                idea.transfer_requests,
+            ),
             resume=bool(study.pending()),
         )
         try:
             forecasts, summaries = predictions.resolve(self, idea, main)
-            rows, intermediate, coverage = graph(queries, idea, forecasts)
+            original = idea
+            prepared = alignment = factor_info = None
+            factor_records = []
+            if idea.evaluate.factor_search is not None:
+                prepared = prepared_inputs(queries, idea, forecasts)
+                factor_info, factor_records = factor_search.choose(
+                    idea, e["factor_search"], prepared
+                )
+                if not factor_info["selected"]:
+                    return _no_factor(
+                        study,
+                        key,
+                        plan,
+                        queries,
+                        idea,
+                        prepared,
+                        factor_info,
+                        factor_records,
+                    )
+                idea = factor_search.selected(
+                    idea, factor_info["selected"]["parameters"]
+                )
+                graph_plan = idea.plan()
+                e["horizons"] = graph_plan["evaluation"]["horizons"]
+                alignment = factor_info["common_start"]
+            rows, intermediate, coverage = graph(
+                queries, idea, forecasts, prepared=prepared, start=alignment
+            )
             with localcontext(RESEARCH_CONTEXT):
                 split = split_at(rows, e)
-                specs = comparisons(rows, graph_plan, split)
+                if factor_info is not None:
+                    require(
+                        rows[split]["date"] == factor_info["training_through"]
+                        and rows[split + 1]["date"] == factor_info["validation_start"],
+                        "factor selection and evaluation calendars differ",
+                    )
+                if idea.evaluate.observations:
+                    return _observe(
+                        study,
+                        key,
+                        plan,
+                        queries,
+                        idea,
+                        rows,
+                        split,
+                        coverage,
+                        intermediate,
+                    )
+                frozen = graph_plan
+                search_summary = None
+                trials = []
+                if idea.evaluate.search is not None:
+                    frozen, search_summary, trials = optimize(
+                        rows[: split + 1],
+                        graph_plan,
+                        e["annual_periods"],
+                        idea.evaluate.search,
+                    )
+                specs = comparisons(rows, frozen, split)
             scope = digest(plan)
+            curves = []
             display, traces = _compare(
                 main,
                 e["annual_periods"],
@@ -824,6 +1165,7 @@ class Workspace:
                 scope,
                 None,
                 split,
+                private=curves,
             )
             display["models"] = summaries
             configs = [s["config"] for s in specs]
@@ -843,16 +1185,40 @@ class Workspace:
                 configs,
                 traces,
                 costs=e["costs"],
+                holdings=[s.get("holding_bars", 1) for s in specs],
+                single=factor_info is not None,
+                sparse=e.get("sparse", False),
                 focus=focus,
                 panels=[
                     select(rows, dict(factor_ids=[f["id"] for f in s["features"]]))
                     for s in specs
                 ],
             )
+            if search_summary is not None:
+                search_summary["validation_metrics"] = display["trials"][focus][
+                    "result"
+                ]["validation_metrics"]
+                search_summary["validation_start"] = rows[split + 1]["date"]
+                metrics["search"] = search_summary
+                series["search"] = trials
+            score_target(
+                idea.evaluate,
+                rows,
+                split,
+                e["annual_periods"],
+                metrics,
+                series,
+                single=factor_info is not None,
+            )
+            if factor_info is not None:
+                series["factor_search"] = factor_records
+                series["frozen_graph"] = frozen
+                factor_search.scored(original, idea, factor_info, metrics, series)
             with localcontext(RESEARCH_CONTEXT):
                 metrics["walk_forward"] = _walk_forward(
-                    rows, graph_plan, e["annual_periods"], split
+                    rows, frozen, e["annual_periods"], split
                 )
+            metrics["annual_periods"] = e["annual_periods"]
             metrics["labels"] = labels
             for v in metrics["comparisons"] + metrics["cost_comparisons"]:
                 v.update(
@@ -861,30 +1227,34 @@ class Workspace:
                 )
             metrics["coverage"] = coverage
             metrics["paired"] = study._paired(plan, series)
+            series["equity_curves"] = curves
             series["dates"] = [r["date"] for r in rows]
-            display["exhibits"] = reports(
-                idea, queries, graph_plan, metrics, series, rows
-            )
-            display["exhibits"].extend(cleaning_exhibits(queries))
-            # Preserve existing custom reports and round limits, even in older graphs.
-            if len(display["exhibits"]) + len(idea.evaluate.reports) < 24:
-                display["exhibits"].append(fee_report(metrics))
-            for callback in idea.evaluate.reports:
-                from copy import deepcopy
-
-                display["exhibits"].append(
-                    callback(
-                        deepcopy(metrics),
-                        deepcopy({**series, "intermediate": intermediate}),
-                    )
-                )
             require(
-                digest(graph_plan) == digest(idea.plan()),
+                digest(graph_plan) == digest(idea.plan())
+                and (
+                    idea is original or digest(plan["graph"]) == digest(original.plan())
+                ),
                 "a calculation mutated its declared parameters",
             )
             for q in queries.values():
                 q.recheck()
-            result = ledger.finish(key, display, metrics, series=series)
+            result = presentation.finish(
+                ledger,
+                key,
+                display,
+                metrics,
+                series,
+                builtins=(
+                    lambda: factor_search.report(metrics, series),
+                    lambda: search_report(metrics, series),
+                    lambda: target_report(metrics),
+                    lambda: reports(idea, queries, graph_plan, metrics, series, rows),
+                    lambda: cleaning_exhibits(queries),
+                    lambda: fee_report(metrics),
+                ),
+                callbacks=idea.evaluate.reports,
+                intermediate=intermediate,
+            )
             return Result(result, metrics, series, study, key, intermediate)
         except Exception as exc:
             ledger.failed(key, exc)
@@ -916,6 +1286,8 @@ class Workspace:
         change,
         expected,
         documents=None,
+        plan_digests=(),
+        transfer_requests=(),
         **options,
     ):
         """Register a forecast, its benchmark and evaluation before any fitting."""
@@ -926,7 +1298,9 @@ class Workspace:
             self,
             study,
             source,
-            _details(hypothesis, method, change, expected),
+            _details(
+                hypothesis, method, change, expected, plan_digests, transfer_requests
+            ),
             sample,
             **options,
         )
@@ -938,7 +1312,17 @@ class Workspace:
         return Result(*run(self, key))
 
     def replay_neural(
-        self, id, number, *, hypothesis, change, expected, method, **options
+        self,
+        id,
+        number,
+        *,
+        hypothesis,
+        change,
+        expected,
+        method,
+        plan_digests=(),
+        transfer_requests=(),
+        **options,
     ):
         """Vary risk/cost assumptions, keep data, model and prediction benchmark fixed."""
         from .neural import replay
@@ -948,7 +1332,14 @@ class Workspace:
                 self,
                 self.study(id),
                 number,
-                _details(hypothesis, method, change, expected),
+                _details(
+                    hypothesis,
+                    method,
+                    change,
+                    expected,
+                    plan_digests,
+                    transfer_requests,
+                ),
                 **options,
             )
         )
@@ -965,8 +1356,26 @@ class Workspace:
 
         return receive(self, approved_sha256)
 
+    def export_curve(self, id, number, trial) -> dict:
+        """Stage one reviewed trial's bounded detail for separate operator approval."""
+        from .curves import export_curve
+
+        return export_curve(self, id, number, trial)
+
+    def receive_curve(self, approved_sha256):
+        """Attach only an exact previously declared curve to an imported, reviewed round."""
+        from .curves import receive_curve
+
+        return receive_curve(self, approved_sha256)
+
     def propose(self, id, number, **choice) -> dict:
         """Compile a reviewed recipe without changing the operator's catalog."""
         from .recipes import propose
 
         return propose(self, id, number, **choice)
+
+    def replay_candidate(self, approved_sha256):
+        """Verify an explicitly approved development candidate, without catalog or trading writes."""
+        from .replay import replay
+
+        return replay(self, approved_sha256, _trial)

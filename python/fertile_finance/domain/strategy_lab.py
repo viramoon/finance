@@ -3,7 +3,7 @@
 from bisect import bisect_left
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal, DecimalException, localcontext
 import re
 from statistics import mean, stdev
@@ -60,7 +60,16 @@ def _risk(returns: Sequence[Decimal], annual_periods: int) -> dict:
     periods = Decimal(annual_periods)
     deviation = stdev(returns) if len(returns) > 1 else None
     sharpe = mean(returns) * periods.sqrt() / deviation if deviation else None
-    annual = wealth ** (periods / len(returns)) - _ONE
+    exponent = periods / len(returns)
+    # A very short minute sample can extrapolate beyond the decimal contract.
+    # Keep the measured return and drawdowns, mark only annualization undefined.
+    annual = (
+        None
+        if annual_periods > 366
+        and wealth > 1
+        and wealth.ln() * exponent > Decimal(257) * Decimal(10).ln()
+        else wealth**exponent - _ONE
+    )
     return dict(
         total_return=_text(wealth - _ONE),
         annual_return=_text(annual),
@@ -203,11 +212,18 @@ class _Bar:
     low: Decimal
     close: Decimal
     factors: tuple[Decimal, ...]
+    available: bool = True
 
 
-def _ohlc(row: dict, previous: str | None):
+def _ohlc(row: dict, previous: str | None, *, minute=False):
     day = row["date"]
-    if not isinstance(day, str) or date.fromisoformat(day).isoformat() != day:
+    if minute:
+        if not isinstance(day, str) or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{9}Z", day
+        ):
+            raise ValueError("expected a fixed-precision UTC bar instant")
+        datetime.fromisoformat(day)
+    elif not isinstance(day, str) or date.fromisoformat(day).isoformat() != day:
         raise ValueError("expected YYYY-MM-DD")
     if previous is not None and day <= previous:
         raise ValueError("dates must increase strictly")
@@ -219,9 +235,13 @@ def _ohlc(row: dict, previous: str | None):
     return day, opening, high, low, close
 
 
-def _prepare(rows: list[dict]) -> tuple[tuple[str, ...], list[_Bar]]:
-    if not isinstance(rows, list) or not 9 <= len(rows) <= 100_000:
-        raise ValueError("expected 9–100000 ordered daily observations")
+def _prepare(
+    rows: list[dict], *, sparse=False, minute=False, fitting=False
+) -> tuple[tuple[str, ...], list[_Bar]]:
+    if not isinstance(rows, list) or not (6 if fitting else 9) <= len(rows) <= (
+        500_000 if minute else 100_000
+    ):
+        raise ValueError("invalid number of ordered OHLC observations")
     names: tuple[str, ...] = ()
     bars = []
     for row in rows:
@@ -234,7 +254,9 @@ def _prepare(rows: list[dict]) -> tuple[tuple[str, ...], list[_Bar]]:
             "factors",
         }:
             raise ValueError("invalid observation fields")
-        day, opening, _, low, close = _ohlc(row, bars[-1].day if bars else None)
+        day, opening, _, low, close = _ohlc(
+            row, bars[-1].day if bars else None, minute=minute
+        )
         fields = row["factors"]
         if not isinstance(fields, dict) or not 1 <= len(fields) <= 32:
             raise ValueError("expected 1–32 factors")
@@ -244,8 +266,12 @@ def _prepare(rows: list[dict]) -> tuple[tuple[str, ...], list[_Bar]]:
                 raise ValueError("invalid factor identifier")
         elif tuple(fields) != names:
             raise ValueError("factor names or order changed")
+        available = not sparse or all(fields[k] is not None for k in names)
+        values = tuple(
+            _decimal(fields[k], k) for k in names if not sparse or fields[k] is not None
+        )
         bars.append(
-            _Bar(day, opening, low, close, tuple(_decimal(fields[k], k) for k in names))
+            _Bar(day, opening, low, close, values if available else (), available)
         )
     return names, bars
 
@@ -308,6 +334,14 @@ class Period:
     change: Decimal
     exposure: Decimal
     score: Decimal | None
+    held: bool = False
+    closed: bool = False
+    trade_change: Decimal | None = None
+    turnover: Decimal = _ZERO
+    commission: Decimal = _ZERO
+    exit_reason: str | None = None
+    missing: bool = False
+    purged: bool = False
 
 
 def _adjustments(series, bars):
@@ -319,7 +353,7 @@ def _adjustments(series, bars):
 
 
 def _score(rules, bar, adjustment):
-    if not adjustment.permitted:
+    if not adjustment.permitted or not bar.available:
         return None
     score = rules.score(bar.factors)
     if score is not None and adjustment.score_delta:
@@ -412,11 +446,16 @@ def _diagnostics(names: tuple[str, ...], bars: list[_Bar], split: int) -> list[d
     result = []
     raw = [bar.close / bar.opening - _ONE for bar in bars[split + 1 :]]
     for index, name in enumerate(names):
-        training = sorted(bar.factors[index] for bar in bars[:split])
-        cuts = [training[(split * i - 1) // 5] for i in range(1, 5)]
+        training = sorted(bar.factors[index] for bar in bars[:split] if bar.available)
+        if not training:
+            raise ValueError("no complete factor vector before validation")
+        cuts = [training[(len(training) * i - 1) // 5] for i in range(1, 5)]
         buckets: list[list[Decimal]] = [[] for _ in range(5)]
         top = []
         for signal, change in zip(bars[split:-1], raw, strict=True):
+            if not signal.available:
+                top.append(_ZERO)
+                continue
             group = bisect_left(cuts, signal.factors[index])
             buckets[group].append(change)
             top.append(change if group == 4 else _ZERO)
@@ -484,6 +523,11 @@ def _evaluate(
                 history.observe(net)
         returns.append(change)
         if trace is not None:
+            turnover = _ZERO
+            if budget > 0:
+                turn_in = exposure / (_ONE + rules.fee)
+                turn_out = (exposure + change) / (_ONE - rules.fee)
+                turnover = turn_in + turn_out
             trace.append(
                 Period(
                     bars[i + 1].day,
@@ -494,6 +538,12 @@ def _evaluate(
                     change,
                     exposure,
                     score,
+                    held=budget > 0,
+                    closed=budget > 0,
+                    trade_change=change if budget > 0 else None,
+                    turnover=turnover,
+                    commission=turnover * rules.fee,
+                    exit_reason=("stop" if hit else "expiry") if budget > 0 else None,
                 )
             )
 

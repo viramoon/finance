@@ -319,3 +319,312 @@ class Workflow(unittest.TestCase):
         self.ws.test(idea(change="One more")).review(**DECISION)
         with self.assertRaises(Refused):
             dispatch(self.root, "studies", {"cursor": cursor})
+
+
+class DeclarativeReplay(unittest.TestCase):
+    def setUp(self):
+        from fertile_finance.runtime.unified import expression
+
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.remote = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.ws = Workspace(self.root)
+        self.second = Workspace(self.remote)
+        catalog(self.root)
+        catalog(self.remote)
+        data = {}
+        for alias, name in (("zasset", "SYNTH"), ("peer", "SECOND")):
+
+            def alter(rows):
+                for row in rows:
+                    for field in ("open_px", "high_px", "low_px", "close_px"):
+                        row[field] += 7
+
+            domain = "synthetic/" + alias
+            seed(
+                self.root,
+                n=121,
+                domain=domain,
+                instrument=name,
+                mutate=alter if alias == "peer" else None,
+            )
+            q = self.ws.query(
+                domain, instrument=name, start=source().start, end=source().end
+            )
+            publish_cleaning(
+                self.ws.transport,
+                q.manifest,
+                input_rows=122,
+                excluded={"duplicate": 1},
+                checks=["calendar"],
+                input_sha256="b" * 64,
+            )
+            data[alias] = self.ws.source(domain, name)
+        self.request = idea(
+            data=data,
+            steps=[
+                indicator("r", "return", "zasset.close", period=7),
+                indicator("other", "return", "peer.close", period=7),
+                expression("gap", ("sub", "other", ("mul", "r", "0.5")), unit="ratio"),
+            ],
+            evaluate=Evaluation(
+                "gap",
+                horizons=(2, 7, 13, 37),
+                holding_bars=3,
+                strategies=(
+                    strategy("control", {"gap": "1"}, holding_bars=2),
+                    strategy("long", {"gap": "1"}, holding_bars=9),
+                ),
+                focus="control",
+                target="drawdown",
+            ),
+        )
+
+    def test_two_source_expression_freezes_fees_and_paths_across_private_workspaces(
+        self,
+    ):
+        r = self.ws.test(self.request)
+        r.review(**DECISION)
+        info = self.ws.propose("momentum", 1, **CHOICE)
+        candidate = info["candidate"]
+        key = info["sha256"]
+        self.assertEqual(candidate["schema"], "research-replay.v1")
+        self.assertEqual(candidate["primary"], "zasset")
+        self.assertEqual(candidate["trial"]["holding_bars"], 2)
+        self.assertEqual(candidate["steps"][2]["recipe"]["schema"], "expression.v1")
+        self.assertNotIn(b'"rows":', encode(candidate))
+        self.assertNotIn(b'"validation_metrics":', encode(candidate))
+        self.assertNotIn(str(self.root).encode(), encode(candidate))
+        store(self.remote, f"compiled/{key}.json", candidate)
+        self.second.mirror(self.ws.transport, [self.request.data["zasset"]])
+        with self.assertRaises(ValueError):
+            self.second.replay_candidate(key)
+        self.second.mirror(self.ws.transport, [self.request.data["peer"]])
+        receipt = self.second.replay_candidate(key)
+        self.assertEqual(self.second.replay_candidate(key), receipt)
+        self.assertEqual(
+            receipt["validation_metrics"],
+            r.round["trials"][3]["result"]["validation_metrics"],
+        )
+        self.assertEqual(receipt["proof"], candidate["proof"])
+        self.assertEqual(receipt["state"], "verified")
+        self.assertEqual(load(self.remote / "replayed" / (key + ".json")), receipt)
+        self.assertFalse((self.remote / "binding.json").exists())
+        self.assertFalse((self.remote / "studies").exists())
+        self.assertFalse((self.remote / "execution.json").exists())
+        add_recipe(self.remote, candidate)
+        with self.assertRaises(ValueError):
+            self.second.bind(
+                self.request.data["zasset"],
+                strategies=["momentum-rule"],
+                approved_recipes=[key],
+            )
+        self.assertFalse((self.remote / "binding.json").exists())
+
+    def test_declarations_reject_changed_bytes_ids_timing_and_unsupported_operations(
+        self,
+    ):
+        from copy import deepcopy
+
+        r = self.ws.test(self.request)
+        r.review(**DECISION)
+        info = self.ws.propose("momentum", 1, **CHOICE)
+        key = info["sha256"]
+        self.second.mirror(self.ws.transport, list(self.request.data.values()))
+        for field in (
+            "op",
+            "source",
+            "proof",
+            "role",
+            "binding",
+            "label",
+            "holding",
+            "period",
+            "target",
+            "settings",
+            "clock",
+        ):
+            obj = deepcopy(info["candidate"])
+            if field == "op":
+                obj["steps"][-1]["recipe"]["tree"][0] = "eval"
+            if field == "source":
+                obj["inputs"]["peer"]["cleaning_sha256"] = "0" * 64
+            if field == "proof":
+                obj["proof"] = "5" * 64
+            if field == "role":
+                obj["strategy"]["active"] = True
+            if field == "binding":
+                obj["can_activate"] = True
+            if field == "label":
+                obj["trial"]["label"] = "long"
+            if field == "holding":
+                obj["trial"]["holding_bars"] = 1
+            if field == "period":
+                obj["steps"][0]["recipe"]["period"] = 2
+            if field == "target":
+                obj["evaluation"]["target"] = {"local": "f" * 64}
+            if field == "settings":
+                obj["strategy"]["config"]["cost_bps"] = "9"
+            if field == "clock":
+                obj["inputs"]["peer"]["clock"] = "public"
+            edited = digest(obj)
+            self.assertNotEqual(edited, key)
+            store(self.remote, f"compiled/{edited}.json", obj)
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.second.replay_candidate(edited)
+        store(self.remote, f"compiled/{key}.json", info["candidate"])
+        path = self.remote / "compiled" / (key + ".json")
+        path.write_bytes(path.read_bytes() + b" ")
+        with self.assertRaisesRegex(ValueError, "unapproved"):
+            self.second.replay_candidate(key)
+        self.assertFalse((self.remote / "replayed").exists())
+        self.assertFalse((self.remote / "binding.json").exists())
+
+    def test_no_code_objects_or_unbounded_expressions_and_no_private_target_export(
+        self,
+    ):
+        from dataclasses import replace
+        from decimal import Decimal
+        from fertile_finance.runtime.unified import expression
+        from fertile_finance.runtime.unified.ideas import _step
+
+        tree = "a"
+        for _ in range(17):
+            tree = ("abs", tree)
+        for expr in (
+            tree,
+            ("exec", "a"),
+            ("div", "a", "__class__"),
+            ("mul", "a", 0.25),
+            ("max", "a"),
+            ("sum", "a.b", "2"),
+        ):
+            with self.assertRaises(ValueError):
+                expression("f", expr)
+        guarded = expression("f", ("where", ("eq", "a", "0"), "0", ("div", "1", "a")))
+        self.assertEqual(
+            _step(guarded, {"a": [Decimal(0), Decimal(2)]}, 2),
+            [Decimal(0), Decimal("0.5")],
+        )
+        private = replace(
+            self.request,
+            evaluate=replace(
+                self.request.evaluate, target=lambda bars: bars[-1]["close"]
+            ),
+        )
+        self.ws.test(private).review(**DECISION)
+        with self.assertRaisesRegex(ValueError, "local objective"):
+            self.ws.propose("momentum", 1, **CHOICE)
+        self.ws.test(
+            idea(id="local", data={"asset": self.request.data["zasset"]})
+        ).review(**DECISION)
+        label = self.ws.study("local").rounds()[0]["trials"][0]["label"]
+        with self.assertRaisesRegex(ValueError, "custom functions"):
+            self.ws.propose("local", 1, replay=True, **dict(CHOICE, label=label))
+        self.assertFalse((self.root / "compiled").exists())
+
+
+class ExtendedWorkspace(unittest.TestCase):
+    def test_real_lab_commands_project_each_reading_without_execution_or_external_data(
+        self,
+    ):
+        import os
+
+        from fertile_finance.runtime.unified.ledger import LIMIT
+
+        lab = Path(self.enterContext(TemporaryDirectory())).resolve() / "lab"
+        subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(Path(__file__).with_name("unified_fixture.py")),
+                "--extended",
+                str(lab),
+            ],
+            stdout=subprocess.PIPE,
+            check=True,
+        )
+
+        def read(action, request):
+            data = subprocess.check_output(
+                [
+                    sys.executable,
+                    "-B",
+                    "-m",
+                    "fertile_finance.runtime.strategy_lab",
+                    action,
+                ],
+                env={**os.environ, "FERTILE_LAB_ROOT": str(lab)},
+                input=encode(request),
+            )
+            self.assertLessEqual(len(data), LIMIT)
+            return json.loads(data)
+
+        self.assertFalse(load(lab / "binding.json")["local_signals"])
+        self.assertFalse((lab / "execution.json").exists())
+        self.assertFalse(any(p.is_file() for p in (lab / "isolated").rglob("*")))
+        rows = {}
+        page = read("studies", {})
+        while True:
+            for s in page["studies"]:
+                self.assertEqual(s["object_ref"]["kind"], "study_run")
+                self.assertEqual(len(s["rounds"]), 1)
+                rows[s["id"]] = s["rounds"][0]
+            if not page["next_cursor"]:
+                break
+            page = read("studies", dict(cursor=page["next_cursor"]))
+        self.assertEqual(
+            set(rows),
+            {
+                "dense-research",
+                "network-explanation",
+                "late-observation",
+                "minute-research",
+            },
+        )
+        dense = rows["dense-research"]
+        self.assertEqual(len(dense["trials"]), 9)
+        self.assertEqual(len(dense["exhibits"][0]["rows"]), 21)
+        self.assertEqual(len(dense["exhibits"][1]["rows"]), 120)
+        sdk = Workspace(lab)
+        result = sdk.study("dense-research").result()
+        self.assertEqual(len(result.appendix(1)["rows"]), 121)
+        self.assertEqual(result.metrics["factor_search"]["state"], "selected")
+        self.assertEqual(result.metrics["search"]["attempts"], 8)
+        for j, t in enumerate(dense["trials"]):
+            self.assertGreater(len(t["curve"]), 120)
+            detail = read(
+                "study-curve",
+                dict(study="dense-research", number=1, digest=dense["digest"], trial=j),
+            )
+            self.assertEqual(len(detail["curve"]), 1500)
+            self.assertEqual(t["curve_digest"], digest(detail["curve"]))
+        minute = rows["minute-research"]
+        self.assertGreater(minute["trials"][0]["missing_labels"], 0)
+        self.assertIn("validation_start_at", minute["data"])
+        self.assertEqual(rows["late-observation"]["trials"], [])
+        self.assertTrue(rows["late-observation"]["data"]["observations_only"])
+        nn = rows["network-explanation"]
+        self.assertEqual(nn["venue"], "simulated_colab")
+        self.assertEqual(len(nn["plan_digests"]), 1)
+        model = nn["models"][0]
+        self.assertEqual(len(model["loss_curve"]), 8)
+        self.assertEqual(len(model["feature_importance"]), 5)
+        self.assertEqual(
+            {b["output"] for b in model["calibration_bins"]},
+            {"forecast_return", "volatility", "drawdown"},
+        )
+        transfer = read("feedback", {})["transfers"][0]
+        self.assertEqual(dense["transfer_requests"], [transfer["request"]])
+        self.assertEqual(transfer["source_coverage"][0]["state"], "partial")
+        book = read("catalog", {})
+        response = read(
+            "backtest",
+            dict(
+                scope=book["scope"],
+                strategy_id="anchor",
+                version="1",
+                config=book["strategies"][0]["config"],
+            ),
+        )
+        self.assertEqual(len(response["equity_curve"]), 1500)
+        self.assertFalse((lab / "execution.json").exists())

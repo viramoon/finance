@@ -9,6 +9,16 @@ PYTHONPATH=python:tests python -B -m unittest -v \
   test_unified_data test_unified_ideas test_unified_forecasts test_unified_workflow
 ```
 
+在隔离目录验证 Web 读取时，可生成含四个课题的合成工作区。以下命令只写新建的临时目录，使用本机控制器完成隔离的神经训练模拟，不投递真实补采、不启用信号。保持目录私有。
+
+```sh
+export FERTILE_LAB_ROOT="$(mktemp -d)/lab"
+PYTHONPATH=python:tests python -B tests/unified_fixture.py --extended "$FERTILE_LAB_ROOT"
+printf '{}\n' | PYTHONPATH=python python -B -m fertile_finance.runtime.strategy_lab studies
+```
+
+`dense-research` 覆盖两个源、9 个试验、两类搜索、21 和 121 行附表及可按试验读取的 1500 点净值曲线。`minute-research` 演示稀疏分钟，`late-observation` 演示仅事后观察，`network-explanation` 演示三类预测输出。读取时使用服务端返回的实际轮次摘要和序号。`test_unified_workflow.ExtendedWorkspace` 会经独立 Python 进程逐项校验，包含 9 条单独曲线及直接回测。所有数据与进度均为合成测试，授权状态与实际账户无关。
+
 ## 用一个数据域做一次试验
 
 使用工作树外的绝对私有目录，权限 0700，文件 0600。示例域和标的是占位符，按实际审核清单替换。默认时钟为实际收录，日期按 UTC。多版本时要明确原生版本类型或完整对象摘要。
@@ -43,12 +53,89 @@ print(r.round["data"], r.metrics["horizons"], r.compare("过滤", "原始", segm
 print(r.cost_table("原始"))
 ```
 
-- [内置指标](../python/fertile_finance/domain/indicators.py)包括滞后、变化、收益、分位、波动、回撤、ATR、成交量加权、相关和线性组合。窗口以主源会话计。只有缺少相应原语时，才加 `Step("curve", fn, ["trend"], 3)`。纯函数只能读取所声明的当前及过去窗口，例如 `h["trend"][-1]`。自定义函数在可信的研究进程内运行，Python 进程不提供安全沙箱，禁止执行文档、下载物或模型提供的代码。
-- 首个源提供日历、交易与标签，可只引用次源做因子。次源按主收盘时刻向后找可见版本，`max_age_days` 限制沿用。缺失预热可裁去，信号中段缺失会报错。主源支持单标的日线和连续日历、美股实际交易日与收盘检查。更一般的数据可经 `query.rows()` 和已登记的定制分析使用，不能冒充已验证的日线成交。
-- `r.metrics` 包括覆盖、标签到期、相关性、五组表现、组合分数分组、扣费与压力对照、分段和同日比较。`r.round["trials"]` 是 Web 可读的参数、成交漏斗、止损、曲线、五组、回撤 P95、最大回撤、年化和夏普。原始因子分组按 `primary_factor` 指定，缺省为该方案首项。组合分组另看 `score_groups`。高值、低值与每日入场是默认对照。
-- 默认前 70% 收益期校准。指定 `validation_start` 可固定首次验证结算日，`folds` 做扩展窗口复测。连续市场默认年化 365，股票 252。策略按信号日收盘生成决策，下一交易日开盘到收盘，遇止损按[回测约定](strategy-lab.md)退出。多期因子标签、收盘到收盘的预测和下一日开盘到收盘的策略收益分别解释。
-- 有策略时 `validation_start` 是首次结算日，否则为首个独立预测信号日。新轮次分别给 `first_signal`、适用时的 `first_settlement` 和 `first_target`。末尾未到期标签保留为空。分段日均差为当前减对照，使用 Bartlett HAC 近似 95% 区间，不含多重试验校正。已反复查看的开发样本只能作探索。
-- `r.series` 是本机派生路径。Web 曲线最多显示 120 个点，统计按完整路径计算。中间函数可能直接返回原始价格，`r.intermediate` 只留内存。重开后用 `ws.study(idea.id).result(1).recompute(idea)` 验证声明、输入和日期后重新计算。按轮次比较可用 `r.compare(label, previous_label, other=previous, segments=2)`。按名称匹配并检查输入版本、信号日、结算日，禁止静默缩短日期。
+- [内置指标](../python/fertile_finance/domain/indicators.py)包括滞后、变化、收益、分位、波动、回撤、ATR、成交量加权、相关和线性组合。窗口按主源的 K 线计，部分指标还要读取一根起始价格。需要自定义计算时可用下文的 `expression` 或 `Step`。
+- 首个数据源决定交易日历、价格与标签，也允许因子只依赖次源。`r.metrics` 包括覆盖、到期样本、相关性、五组表现、组合分数分组、扣费、分段和同日比较。`r.round["trials"]` 给出参数、漏斗、止损、净值、分组、回撤 P95、最大回撤、年化和夏普。原始因子分组按 `primary_factor` 指定，缺省为该方案首项。组合分组另看 `score_groups`。
+- 默认用前 70% 收益期校准。指定 `validation_start` 可以固定首次验证结算日，`folds=2` 至 `8` 可按扩展窗口复测。连续市场日线默认年化 365，股票日线 252。验证期第一笔决策使用训练末根的收盘信号。预测试验没有调仓时，验证起点为首个独立预测信号日。日线给出适用的 `first_signal`、`first_settlement` 和 `first_target`。
+- `r.series` 保存本机完整派生路径。中间变量可能包含原始价格，`r.intermediate` 只留内存。用 `ws.study(idea.id).result(1).recompute(idea)` 校验原声明、输入、日期后恢复。按名称比较可用 `r.compare(label, previous_label, other=previous, segments=2)`。配对检查输入版本、信号和结算日期。稀疏因子的均值检验和高低组差异区间按原始 K 线距离计算滞后，样本数只计有效配对。Bartlett HAC 近似区间未校正多次选择偏差，反复查看的开发样本只作探索。
+
+## 多源因子、预测目标与持仓期
+
+下例接续 `ws` 和 `src`。将占位域换成获准、已核验的次源。两个数据域可用独立原生版本。先核对每个源的时钟和有效覆盖。
+
+```python
+from dataclasses import replace
+from fertile_finance.runtime.unified import Search, Step, expression
+
+peer = ws.source("examples/peer", "PEER", version="1", max_age_days=3)
+print(ws.audit(peer, require_cleaning=True))
+pair = Idea(
+    id="relative-move", title="跨市场相对变化",
+    question="次源变化能否改善主标的风险判断？",
+    hypothesis="次源相对变化越大，主标的未来波动越高。",
+    expected="比较秩相关、扣费净收益和回撤，检查缺口与不足期数。",
+    data={"asset": src, "peer": peer},
+    steps=[
+        indicator("r", "return", "asset.close", period=7),
+        indicator("other", "return", "peer.close", period=7),
+        expression("gap", ("sub", "other", ("mul", "r", "0.5")), unit="ratio"),
+    ],
+    evaluate=Evaluation(
+        "gap", horizons=(2, 7, 13, 37), target="volatility",
+        holding_bars=3, cost_bps="5", stop_loss="0.02", focus="短期",
+        strategies=(strategy("短期", {"gap": "-1"}, holding_bars=2),
+                    strategy("长期", {"gap": "-1"}, holding_bars=9)),
+    ),
+)
+comparison = ws.test(pair)
+print(comparison.metrics["target_horizons"]["7"])
+print(comparison.metrics["horizons"]["7"])
+print(comparison.compare("短期", "长期", segments=3))
+print(comparison.metrics["trade_stats"])
+```
+
+- `expression` 接受有界嵌套列表或元组。叶子是字段、先前步骤或精确常数。支持 `add/sub/mul/div/min/max`、`abs/neg/log/sqrt`、`gt/ge/lt/le/eq`、`where` 和 `clip`。用 `("where", ("eq", "r", "0"), "0", ("div", "other", "r"))` 显式处理零除。上限为 16 层、256 个节点和 64 个不同输入。窗口由前置指标声明，声明式图可异机复算。
+- 本机自由函数可写成 `Step("twist", lambda h: h["gap"][-1] - h["gap"][0], ["gap"], 4)`。只向函数交付声明的当前和过去窗口。禁止通过全局变量、文件或网络读取未来值。SDK 记录声明和函数摘要，无法为任意 Python 提供沙箱或证明其纯度。不要运行下载物、文档或模型提供的代码。任意函数不交接执行。数值用整数、普通十进制字符串或 `Decimal`，禁用浮点。
+- `horizons` 一次声明 1 至 12 个期限，每个按 1 至 100000 根 K 线计。普通试验另给 1 期收益对照。信号收盘后，收益标签从下一根开盘到第 h 根收盘。尾部未到期数见 `unpriced_tail`。多期标签重叠，禁止把重叠收益连续复利。收益指标和逐个配对读 `metrics["horizons"]` 与 `series["labels_7"]`。
+- `target` 默认 `"return"`，还可用 `"volatility"`（首根开收盘及其后相邻收盘的简单收益平方和开根，未年化）、`"adverse_excursion"`（相对下一开盘的最大不利跌幅，按最低价）、`"drawdown"`（从下一开盘起按收盘路径计算最大回撤）或本机 `target(bars)`。函数只收到未来 h 根只读 OHLC 字典组成的元组，值为 Decimal。它在信号图之外评价。非收益目标另读 `metrics["target_horizons"]` 和 `series["target_labels_7"]`，单位按目标解释。
+- `holding_bars` 独立控制持有上限，取 1 至 100000。策略默认继承 `Evaluation` 设置，也可逐个覆盖。高值、低值与到期再入场对照沿用公共设置。下一开盘入场，不重叠加仓，逐根盯市，到期收盘或止损退出。止损跳空按更低的开盘价成交。开、平仓各扣一次单边费用。训练与验证各自末尾不足整个持有窗时不入场，止损可能提前退出也不放宽这一条件。凯利估计只用训练段完结样本。查看 `series["daily"]`、`metrics["trade_stats"]` 和 `r.equity(label)` 核对实际占用、止损、跳空、资金路径和剔除次数。
+
+## 分开选择因子和策略参数
+
+先声明目标与对照，再看验证段。以下独立例子复用上面的定义，保留相同因子方向。仅用因子搜索或仅用策略搜索都可以。
+
+```python
+factors = Search(
+    space={"period.r": (2, 7, 13), "parameter.gap.0": ("0.25", "0.5", "1"),
+           "horizon": (2, 7, 13)},
+    method="bayes", seed=17, budget=16, objective="rank_ic", min_pairs=30)
+rules = Search(
+    space={"threshold": ("-0.01", "0", "0.01"), "holding_bars": (2, 7, 13),
+           "stop_loss": ("0", "0.02")},
+    method="bayes", seed=37, budget=12, objective="sharpe",
+    min_trades=5, max_drawdown="0.3")
+selection = replace(pair, id="relative-selection",
+                    evaluate=replace(pair.evaluate, factor_search=factors, search=rules))
+chosen = ws.test(selection)
+fit = chosen.metrics["factor_search"]
+print(fit["state"], fit["common_pairs"], fit["last_signal"])
+if fit["selected"]:
+    print(fit["selected"]["parameters"], fit["horizon"], fit["validation"])
+    print(chosen.metrics["search"]["selected"])
+    print(chosen.metrics["search"]["validation_metrics"])
+```
+
+- `Search` 提供 `grid`、`random` 和默认 `bayes`。默认预算 16、种子 17。离散空间最多 12 维、每维最多 256 个不同值，预算 1 至 1024 次，不重复抽取。网格按维度名排序并保持各维取值顺序。贝叶斯近似采用分类 TPE，预热后按训练高分组和其余样本的平滑概率比选点，每五次保留一次随机探索。相同输入、配置与种子可复现，分数并列取先测方案。没有全局最优保证。
+- `factor_search` 只改所选因子的上游。`period.<步骤>` 调指标窗口，`parameter.<步骤>.<序号>` 调已有指标参数或表达式常数，序号从 0 起，表达式按从左到右深度优先计数。`lookback.<步骤>` 调本机函数窗口。`horizon` 指定预测期，未搜索期限时只用 `horizons` 首项。整个搜索固定同一 `target`。最长预热后对齐训练信号，按最长预测期统一截尾，信号不完整的候选不参与排名。默认至少 20 对，`min_pairs` 不低于 3。
+- 因子目标为 `rank_ic`（默认）、`ic`、`abs_rank_ic`、`abs_ic` 或本机 `objective(pairs)`，每项是因子和目标两个 Decimal。只有胜出的定义与一个期限进入验证。不同期限的相关性可以比较，但经济含义与重叠程度不同。比较自定义分数前先确认量纲。没有合格因子时保存 `no_eligible`，不进入验证或交易。
+- `search` 只选择 `focus` 或第一个命名策略的参数。没有命名策略会产生“参数搜索”方案。可调 `threshold`、`stop_loss`、`holding_bars`、与仓位方式相符的 `percent` 或 `amount`、与模式相符的 `weights.<因子>` 或 `gates.<因子>`。可加最少交易数和最大回撤约束。训练目标为 `sharpe`（默认）、`total_return`、`annual_return`、`max_drawdown`、`p95_drawdown`、`calmar` 或本机 `objective(metrics)`，例如 `lambda m: m["total_return"] - 2 * m["max_drawdown"]`。没有合格配置时仍检验登记过的原方案。
+- 两类回调返回精确数字或 `None` 表示未定义。两个回撤目标默认最小化，其余默认最大化，可指定 `direction="min"` 或 `"max"`。顺序尝试、状态与训练分数见 `series["factor_search"]` 和 `series["search"]`。独立验证读 `metrics` 同名项。反复看过的验证区间不可再声称独立。每个示例结果都需单独复核。
+
+## 分钟、缺口、事后观察与多标的
+
+- `ws.source(domain, instrument, version=..., frequency="1m", start=..., end=...)` 按 UTC 日期选取分钟序列，`ws.query(src).sessions(minute=True)` 核对连续市场、美股实际交易时段或 CMES。分钟研究用每根 K 线计期，`validation_start` 可给 UTC 时间戳，`start_at`、`end_at` 和 `validation_start_at` 保留精确时刻。短样本年化会严重放大误差，超出精确表示范围时留空。
+- 次源按主收盘时刻向后找可见版本。`max_age_days` 和 `max_age_seconds` 二选一，限制沿用旧值。默认只裁缺失的预热期，中段缺信号会报错。显式 `sparse=True` 保留主源日历，缺信号不入场，已持仓继续按价格管理。核对 `missing_signals`、`missing_labels` 和 `coverage`。该设置不能修复缺失的成交价。
+- 迟到和补录的历史只能在获准后用 `ws.audit(src, observations=True)`、`ws.mirror(..., observations=True)` 和 `Evaluation(..., observations=True)` 做事后观察。该模式按事件时间对齐截至时点可见的最新修订，不模拟交易、训练选参或生成交易候选。不得把事后观察称为当时可执行。
+- `p = ws.panel({"left": idea_a, "right": idea_b, "other": idea_c})` 也接收本机原始 `Result`，按摘要重读。新声明各自保存轮次，课题与主标的须互异。使用相同固定图、目标、频率、时钟和期限。仅比较验证段信号、各中间收盘和结算时刻都匹配的窗口。读 `p["metrics"]["horizons"]["7"]` 看匹配、未匹配数与平均差异，读 `p["series"]["7"]` 查逐个截面。并列最高或最低值按组平均，至少三个标的才给横截面相关性。逐个复核 `p["results"]`。面板汇总只留本机，不合并交易。
 
 自动跨轮对照见 `r.metrics["paired"]`。先核对主输入、可见时钟、信号和结算日，再配对三个固定对照。每个命名方案按名称和有序输入因子分别匹配，允许调整设置或变更方案排列。新增、移除或输入顺序不同的方案列在 `skipped` 和 Web 表格说明中。可用 `current_index` 和 `prior_index` 定位两轮的原试验。可配对只表示日历与对应关系已核对，仍须检查参数、因子版本和本轮改动。
 
@@ -59,6 +146,30 @@ print(r.cost_table("原始"))
 - `r.cost_table()` 返回各档的主方案与全部对照。`r.cost_table("原始")` 只返回对该方案的比较。每行有双方的累计净收益、同日日均净收益差、样本数和滞后 5 期的 HAC 近似 95% 区间。方向始终是主方案减对照。样本过短时界限为空。旧轮次没有记录费率配对时需明确复测。
 - `row["extremes"]["largest"]` 按日差绝对值降序列出前五个结算日，同值按时间先后。每项保留信号日、带符号的日差及它对全段日均差的贡献。`row["extremes"]["without"]["3"]` 表示去除前三天后剩余日期的日均差。也能去除 1 天或 5 天。没有剩余观测时返回空值。`r.compare(...)` 对跨轮和模型调仓路径提供相同的极端日检查。
 - 剔除只改变统计样本，历史入场与资金路径保持原样。此诊断用于寻找反例，无法证明择时能力。查看 Web 的「不同成本下的同日收益差」即可复核。若自定义证据已用满 24 项，完整配对数据仍在本机 SDK 中。导出的摘要不含逐日价格和模型权重。
+
+## 完整结果与附表
+
+SDK 先保存指标与完整派生序列，原子提交轮次，再调用可选的展示函数。单个回调失败会在 `r.metrics["presentation"]["failures"]` 记下位置，不保存错误原文或原始行情，不计为计算失败。渲染被中断时，重新打开 `r = ws.study(idea.id).result()`，按待复核轮次处理。超过单块容量的私有结果按 4 MiB 分块，校验各块、顺序、总字节与整份摘要。旧版单块仍可读。
+
+```python
+from fertile_finance.runtime.unified import exhibit
+from dataclasses import replace
+
+def extra(metrics, series):
+    return exhibit(title="每日影响", description="对照同日的策略回报。", kind="table",
+                   columns=[("日期", "date"), ("回报", "percent")],
+                   rows=[[x["date"], x["net_return"]] for x in series["daily"][0]])
+
+r = ws.test(replace(idea, id="trend-appendix", evaluate=replace(idea.evaluate, reports=(extra,))))
+page = r.appendix(0, offset=120, limit=120)
+views = r.preview()
+```
+
+回调返回单张表或列表。21 行可全显，121 行保留完整私有表，列宽或体积超限时报告缩减。也可在回调外用 `appendix(...)` 构造长表传给 `run.run(exhibits=[...])`。自定义表在前，标准表随后。完整有效表在私有工作区，交接预览最多 24 项、每项最多 120 行 10 列，按字节预算进一步缩减。线图和条形图保留两端等距采样。表过长、过宽、多表或回调故障时有独立提示。只传已核准的派生数据，带原始行情的中间函数结果不得作为附表。
+
+`r.render(extra)` 只生成本机结果。要在复核前补交表，用 `r.attach(extra)` 写入新展示修订。依赖临时中间值时先用同一声明 `r.recompute(idea)`。已复核结果不能改写，`r.preview()` 可在本机按保存的附表重建受限视图。直接调用 `exhibit` 仍校验单个发布展项的边界。
+
+实验室净值覆盖训练和验证，首个收盘从零开始，基准为同一起点买入持有的累计毛收益。直接回测读 `LabResult.equity_curve`，研究试验读 `LabTrial.curve` 和 `result.validation_start`。两份曲线同时存在时必须相同。旧轮次无分界信息时仍按验证期路径解释。每条阅读曲线最多 1500 点，多策略超预算时按实际大小缩减，保留首尾及切点两侧并注明原始点数和显示点数。`r.equity(label)` 读完整本机路径。`r.equity(label, limit=1500)` 读单条增强曲线。
 
 ## 复核、修改和恢复
 
@@ -82,18 +193,29 @@ r.review(verdict=decision, finding=finding, counterexample=counterexample,
 | 固定模型，只改费用或风险设置 | 完成复核后 `ws.replay_neural(study_id, number, hypothesis=..., method=..., change=..., expected=..., cost_bps="0")`。不拟合。可用于解释被拒方案，不能据此激活 |
 | 复用预测作中间变量 | 把 `ws.forecast(study_id, number, "volatility", name="risk")` 放进 `Idea.steps`。历史对照另设 `component="baseline"`。同一主源、区间和时钟，按信号日复用选择段之后的预测，不向因子提供未来实测、误差或退出日。拒用、阻断、撤销及仅接收摘要的模型不可复用 |
 
+`r.metrics["candidate_scores"]` 记录本机重新选模时每个候选宽度及其训练、选择损失。只有真实的托管模拟计划才自动关联其规范 `plan_digests`。轮次 `models` 中提供具有来源证明的可选读数，原始网络、行情和账户权限不随摘要转移。
+
+- `loss_curve` 是每轮更新后按原始单位计算的 Huber 损失，阈值为一个百分点。`validation_loss` 来自选择段。训练不访问该段，验真时按原始 CPU 步骤确定性复算，并校对最终权重和损失。
+- `feature_importance` 是逐个将输入替换为训练均值后，独立评分段各输出平均绝对误差的增量。正值表示该项被移除后误差增大。相关输入可能相互替代，贡献不能解释为因果关系。
+- `calibration_bins` 按输出分别在独立评分段的已到期预测中分组。按预测值从小到大，最多 20 组，相同预测值留在同组，常量只给一组。数值为该组预测和实测的原单位均值，不假设它们是概率。
+- 重用模型不重新拟合。旧版没有这些证据时保持缺省。活动模型汇总随每页重复，超过 384 KiB 时可省略扩展序列，详情看对应的训练课题。新模型使用固定版本和内容摘要作 `model_artifact` 引用，旧版非标准版本继续使用原标识。
+
 本机默认 `local_worker`。显式 `simulated_colab` 等待操作者本机执行并验证回执。真实托管另走[生产机受控任务](hosted-neural.md)，只有预算和许可符合的较大计算才申请。试算不会自动提交托管任务、选择交易策略或批准订单。
 
 ## 取数与跨机交接
 
-1. 发布方在开发区发布含原生索引、清单和压缩分区的已验证对象，可用 `publish_cleaning` 附输入摘要、规则、剔除原因与计数。操作者将 `RcloneScopedDriveTransport` 限定到获准的 `research/development` 文件夹。用 `remote = Workspace(root, transport=transport)` 和 `remote.source(...)` 选定精确对象，在本机 `ws.mirror(transport, [source], require_cleaning=True)`。传输前按整对象计预算，逐项核对摘要与许可，最后安装本地索引。离线副本无法感知远端撤回，交接前须重新核实当前发布状态。
+1. 发布方在开发区发布含原生索引、清单和压缩分区的已验证对象，可用 `publish_cleaning` 附输入摘要、规则、剔除原因与计数。操作者将 `RcloneScopedDriveTransport` 限定到获准的 `research/development` 文件夹。用 `remote = Workspace(root, transport=transport)` 和 `remote.source(...)` 选定精确对象，在本机 `ws.mirror(transport, [source], require_cleaning=True)`。传输前用 `ws.estimate_mirror(transport, [source])` 核对分区并集。`transfer_bytes` 是扣除已缓存分区后的压缩载荷，`scan_bytes` 是本次切片涉及的分区总字节，`full_object_bytes` 是去重后整对象大小。元数据、清洗凭据和索引另计。只传与时间和标的相交的分区，缓存命中仍校验字节、清单、许可和行数。先在临时目录验收，再合并写入本地索引。分批同步后，`datasets()` 的 `partial`、`partitions` 与 `object_partitions` 标明可用范围，缺任一需要的分区会停止查询。离线副本无法感知远端撤回，交接前须重新核实当前发布状态。
 2. `q.estimate()` 中行数是候选分区扫描上限，超过 50 万行或 128 MiB 结合许可建议托管或缩小范围。`ws.audit(source)` 的 `verified_slice` 为实际切片，区别于发布方全量清洗计数。新数据优先使用 `recorded`。仅有获准的历史假设时才选 `public`。补录、仅研究数据和模拟模型不能用来打开信号。
 3. `ws.export_round(id, number)` 在私有 `study-outbox` 生成有序的复核记录。经审核后，操作者把该记录按批准摘要放到接收方 `study-inbox/<sha>.json`。接收方先镜像所需数据，再用 `ws.receive_round(sha)` 校验每个主次源、许可、摘要、结构、父轮次和顺序。相同记录可重试。只交接结论、引用和受限汇总，不携带行情、权重、Python、交易开关或逐日私有路径。
 4. `ws.propose(id, number, label=..., strategy_id=..., version=..., title=...)` 为已保留的单源内置日线规则生成候选，按引用保存公式和参数。操作者单独审核并通过 Agent 的 `strategy_registry.py include-recipe` 和 `project` 更新主机目录。任意回调不会被解释执行。已核验的冻结模型可由操作者经 [models](../python/fertile_finance/runtime/unified/models.py) 登记再明确映射到特征或风险控制。
 5. 主机用 `ws.stage_binding(source, strategies=[strategy_id], approved_recipes=[sha])` 预览待绑定的数据域、公式、模型和配置，默认禁用信号。复核摘要后用 `ws.apply_binding("bind", request_sha)`。既有锁、持仓或待对账须先处理。目录或版本变化会拒绝旧请求。相同行情前缀只追加新会话用 `ws.stage_extension(source)` 和 `"extend"`，修订、换源、回退要重新研究。已绑定目录也可用 `study.register(ws.active_query(), trials=[ws.trial(strategy_id)], ...)` 对照同一 Web 回测。
-6. Web 管理员看研究、调参并重新回测。回测最优、选用参数、交易授权各有边界。研究摘要不会自动导入可执行配置。见[信号与执行](strategy-lab.md)。
+6. Web 管理员看研究、调参并重新回测。回测最优、选用参数、交易授权各有边界。研究摘要不会自动导入可执行配置。实验室只接受内部模拟和另行授权的 IBKR Paper，不向 Live 发布交易目标。见[信号与执行](strategy-lab.md)。
 
-安装版操作命令以 `python -I -B -m fertile_finance.runtime.unified --root "$FERTILE_LAB_ROOT"` 开头。只读子命令为 `datasets`、`studies`、`study ID`、`recoverable`、`pending ID`。操作者可用 `export-round ID N`、`receive-round --approved-sha256 SHA`、`bind --approved-sha256 SHA` 或 `extend --approved-sha256 SHA`。模拟须显式 `simulate-neural KEY --confirm-local-simulation`。私有工作区的写权限本身是信任边界，不能让研究身份有权改写生产机目录、审批和选择状态。
+有 `curve_digest` 时，先接收已复核的原轮次，再从原工作区用 `ws.export_curve(id, number, trial)` 按零起始试验索引逐条导出。操作者另行批准后将 `study-outbox/<name>` 放入另一私有工作区的 `study-inbox/<sha256>.json`，再调用 `ws.receive_curve(sha256)`。持有者按课题、轮次、整轮摘要和试验索引读取。原轮、许可、试验标签、内容或分界不一致均拒绝增强证据。未交接时仍可读原摘要。该流程只增加阅读证据。
+
+对保留的多源、表达式、自定义持仓、分钟、调参等声明式试验，`ws.propose(...)` 产生 `research-replay.v1`。也可显式加 `replay=True`。只冻结入选定义和设置，不移交搜索函数。操作者核验并复制 `compiled/<sha256>.json` 到另一私有工作区，按相同固定输入镜像，调用 `ws.replay_candidate(sha256)`。SDK 核对当前许可、步骤、配置、完整路径和指标，成功后另存 `replayed/<sha256>.json`。此类候选只能作为研究参考，不得交给 `include-recipe`、绑定或交易执行。课题可另用 `plan_digests`、`transfer_requests` 数组引用实际的计划或数据请求摘要，每项为裸 64 位小写十六进制，不改变原计划。
+
+安装版操作命令以 `python -I -B -m fertile_finance.runtime.unified --root "$FERTILE_LAB_ROOT"` 开头。只读子命令为 `datasets`、`studies`、`study ID`、`recoverable`、`pending ID`。操作者可用 `export-round ID N`、`receive-round --approved-sha256 SHA`、`export-curve ID N TRIAL`、`receive-curve --approved-sha256 SHA`、`bind --approved-sha256 SHA` 或 `extend --approved-sha256 SHA`。模拟须显式 `simulate-neural KEY --confirm-local-simulation`。私有工作区的写权限本身是信任边界，不能让研究身份有权改写生产机目录、审批和选择状态。
 
 ## 缺数与研究恢复
 
@@ -108,12 +230,14 @@ ticket = desk.ensure("study-a", instrument_id="etf:SPY:ARCX",
 
 `desk.list()` 列出本地课题和请求，`desk.resume(ticket["ticket"])` 重启后复验并继续。同一范围内相同需求跨课题合并。可并发 `await desk.wait(key, timeout=300, interval=15)`，其他研究协程继续执行。超时保留等待状态。已过期或阻断的请求在排除原因后显式用 `renew=True` 重新提交。校验通过后使用 `Source(**result["source"])`，只消费固定版本。观察用途见 `usage`，回测前还须 `ws.audit(src, require_cleaning=True)`。[持有机的发布、许可和时点边界](integrations/research-market-requirements.md) 仍适用。
 
+另有显式的研究声明入口。仅在已获准补采时，将对应的 `Source` 换成 `Demand("etf:SPY:ARCX", "2024-01-02", "2024-06-28", frequency="1d")`，调用 `ws.test(idea, requests=desk)`。等待或阻断时返回带 `state` 和按别名列出 `requests` 的字典，值为 `waiting` 或 `blocked`。排除原因后按相同声明续做，全部就绪返回 `Result`。普通 `Source` 缺失或拼写错误不会投递。研究回放只重开固定交付。没有获准补采时记录数据缺口和影响。
+
 ## 研究反馈
 
 每轮分别检查框架与数据，明确通过依据或描述问题、影响和后续措施。SDK 轮次仍由实验记录核验。使用 `runtime.unified.feedback.record` 可补充 `code`、`reproduce`、`workaround`，或单独记录描述性研究与中断。格式为 `research-feedback.v1`，包含 `study`、正整数 `round`、`kind`（sdk、descriptive 或 interruption）、`failure_count` 以及 `feedback.framework` 和 `feedback.data`。每项含 `status`、`observation`、`impact`、`follow_up`。状态为 clear、issue、blocked，只有中断才可使用待查 pending。遇到阻断立即反馈，结束时仍须报告两项。
 
 默认只在私有工作区保存。明确允许同步时，仅把筛选过的记录投递到独立收件区 `data-only/feedback/`，持有机用 `receive` 导入。不得传输原始日志、行情、外部链接、凭证或模型。无自动报障或交易动作。管理端 `feedback` 只读接口按课题、轮次、类型去重，本地 SDK 记录优先，按问题码或归一化观察合并。优先展示阻断、重复、单发和待查，保留总计，最多展示 100 组、每组 12 个来源和 100 项补采进度。只有能核验本机研究记录的来源有可跳转标志。
 
-分钟线的 `late_for_next_open` 为 null，下一开盘口径仅适用于日线。两种频率均提供实际晚于事件收录的行数 `received_after_event`。反馈中心中 `rounds` 按课题与轮次去重，`records` 保留中断和终态两份证据。此前阻断的同一项在终态明确通过或仍有一般问题时，历史阻断计入 `resumed`，表示课题已能继续，原问题是否修复仍须复验。
+旧式补采回执中，分钟线的 `late_for_next_open` 为 null。分钟审计另按实际下一分钟开盘检查，迟到样本只可观察。两种频率均提供实际晚于事件收录的行数 `received_after_event`。反馈中心中 `rounds` 按课题与轮次去重，`records` 保留中断和终态两份证据。此前阻断的同一项在终态明确通过或仍有一般问题时，历史阻断计入 `resumed`，表示课题已能继续，原问题是否修复仍须复验。
 
 启用私有进度后，持有机会在写入终态前记下回执摘要。若实验室暂时不可写，下次检查在原通道和实验室核对同一请求及终态回执，仅重试进度同步。不会重发采集或改写终态。关闭反馈时不补传到其他实验室。

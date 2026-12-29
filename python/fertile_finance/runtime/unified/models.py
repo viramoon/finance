@@ -5,8 +5,10 @@ from pathlib import Path
 
 from ...core.research_decimal import RESEARCH_CONTEXT
 from ...domain import hosted_neural as nn
+from ...domain.forecast_evaluation import explain
 from ...domain.strategy_lab import Adjustment, _decimal
-from ..lab_files import decode, digest, load, locked, store
+from ..lab_files import decode, digest, load, locked, optional, store
+from . import model_evidence
 from .data import require, utc
 from .forms import SHA, numeric, reference, slug
 
@@ -73,11 +75,15 @@ def _import(
             == [q.request.instrument],
             "model plan is not the selected data prefix",
         )
+    prices = [Decimal(row["close"]) for _, _, row in sessions]
+    losses = []
     nn.validate(
         model,
         expected_sha256=expected_sha256,
-        closes=[Decimal(row["close"]) for _, _, row in sessions[:n]],
+        closes=prices[:n],
+        history=losses,
     )
+    evidence = dict(loss_curve=losses, **explain(model, prices))
     loss = model["metrics"]["validation_huber_loss"]
     meta = dict(
         **ref,
@@ -90,7 +96,7 @@ def _import(
         loss_limit=limit,
         meets_threshold=Decimal(loss) <= Decimal(limit),
     )
-    record = dict(
+    record: dict = dict(
         schema="research-model.v1",
         metadata=meta,
         data=q.pin(),
@@ -98,8 +104,14 @@ def _import(
         training_start=utc(sessions[0][0]),
         trained_through=utc(sessions[n - 1][0]),
     )
+    model_evidence.validate(evidence, model["inputs"], model["targets"], loss)
+    q.recheck()
     path = _path(ref)
     with locked(root):
+        # Keep a historical record byte-identical when reimported. Its digest
+        # may already be referenced by a separately approved binding.
+        if optional(root / path / "record.json") != record:
+            record["evidence"] = evidence
         store(root, path + "/model.json", model)
         store(root, path + "/record.json", record)
     return ref
@@ -200,6 +212,17 @@ def _read(root, ref, q):
         == (Decimal(meta["validation_loss"]) <= Decimal(meta["loss_limit"])),
         "model validation metadata mismatch",
     )
+    evidence = record.get("evidence", {})
+    model_evidence.validate(
+        evidence, model["inputs"], model["targets"], meta["validation_loss"]
+    )
+    if "loss_curve" in evidence:
+        points = evidence["loss_curve"]
+        require(
+            len(points) == points[-1]["epoch"] == model["epochs"]
+            and points[-1]["train_loss"] == model["metrics"]["training_huber_loss"],
+            "changed training history",
+        )
     return model, record
 
 
@@ -215,6 +238,7 @@ def link(root, q, strategy, ref, outputs):
     return dict(
         summary={
             **record["metadata"],
+            **record.get("evidence", {}),
             "outputs": spec,
             "strategy_id": slug(strategy["id"]),
             "strategy_version": strategy["version"],
@@ -230,7 +254,9 @@ def resolve(root, q, links, *, signals):
         model, record = _read(root, summary, q)
         require(
             digest(record) == item["record"]
-            and all(summary[k] == v for k, v in record["metadata"].items()),
+            and all(summary[k] == v for k, v in record["metadata"].items())
+            and {k: v for k, v in summary.items() if k in model_evidence.FIELDS}
+            == record.get("evidence", {}),
             "changed model record",
         )
         if signals:
