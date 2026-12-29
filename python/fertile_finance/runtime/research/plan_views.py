@@ -10,7 +10,26 @@ from ...core.read_projection import display_text, publish_bytes
 from ...core.research_plan import check_digest, check_int, encode
 from .dispatch_views import publish_dispatcher_capacity, publish_held_plan
 
-__all__ = ["publish_dispatcher_capacity", "publish_held_plan", "publish_plan_metadata"]
+from .study_reviews import (
+    publish_sdk_result,
+    publish_matrix_result,
+    publish_plan_reviews,
+    revoke_matrix_result,
+    revoke_plan_reviews,
+    approved_result,
+)
+
+__all__ = [
+    "publish_dispatcher_capacity",
+    "publish_held_plan",
+    "publish_plan_metadata",
+    "publish_sdk_result",
+    "publish_matrix_result",
+    "publish_plan_reviews",
+    "revoke_matrix_result",
+    "revoke_plan_reviews",
+    "approved_result",
+]
 
 
 def publish_plan_metadata(

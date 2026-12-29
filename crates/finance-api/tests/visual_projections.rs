@@ -584,3 +584,313 @@ for status in ("node","paused","failure","finished"):
         }
     }
 }
+
+fn replace_evidence(root: &Path, family: &str, key: &str, mutate: impl FnOnce(&mut Value)) {
+    use sha2::{Digest, Sha256};
+    let pointer = root.join(family).join(format!("{key}.json"));
+    let mut head: Value = serde_json::from_slice(&fs::read(&pointer).unwrap()).unwrap();
+    let records = root.join(format!("{family}-records"));
+    let previous = records.join(format!("{}.json", head["entry_sha256"].as_str().unwrap()));
+    let mut entry: Value = serde_json::from_slice(&fs::read(&previous).unwrap()).unwrap();
+    mutate(&mut entry);
+    let raw = serde_json::to_vec(&entry).unwrap();
+    let digest = format!("{:x}", Sha256::digest(&raw));
+    let updated = records.join(format!("{digest}.json"));
+    fs::write(&updated, raw).unwrap();
+    fs::set_permissions(updated, fs::metadata(previous).unwrap().permissions()).unwrap();
+    head["entry_sha256"] = json!(digest);
+    fs::write(pointer, serde_json::to_vec(&head).unwrap()).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires Python 3.12 via FINANCE_F8_TEST_PYTHON"]
+async fn approved_sdk_receipts_have_a_separate_reversible_exact_disposition_chain() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let app = publish(
+        root,
+        "from test_research_study_reviews import sdk_run\nsdk_run(root)",
+    );
+    assert_eq!(get(&app, PLANS).await.1, json!({"items":[]}));
+    let _ = publish(
+        root,
+        r#"
+from test_research_study_reviews import sdk_approval, decode
+k,entry=next(iter(decode((root/"queue/plans_queue.v1.json").read_bytes())["plans"].items()))
+sdk_approval(root,(k,entry["study_run_ref"]["digest"][7:]))
+"#,
+    );
+    let (status, plans) = get(&app, PLANS).await;
+    assert_eq!(status, StatusCode::OK);
+    let row = &plans["items"][0];
+    assert_eq!(
+        row["lifecycle_stage"], "verified_complete",
+        "no visible SDK result"
+    );
+    let canonical: Value =
+        serde_json::from_str(row["plan"]["canonical"].as_str().unwrap()).unwrap();
+    let key = row["plan"]["digest"].as_str().unwrap();
+    assert_eq!(
+        row["object_ref"]["id"],
+        format!(
+            "plans/{}/{}",
+            canonical["research_id"].as_str().unwrap(),
+            canonical["request_id"].as_str().unwrap()
+        )
+    );
+    assert_eq!(row["object_ref"]["digest"], format!("sha256:{key}"));
+    assert_eq!(row["stage_timestamps"].as_array().unwrap().len(), 4);
+    assert!(row.get("dispositions").is_none());
+    let p = &row["progress"];
+    assert_eq!(p["observed_trials"], 4);
+    assert_eq!(p["accepted"], json!([1, 2, 3, 4]));
+    assert_eq!(canonical["search_space"]["trials"], 8);
+    let m = &p["matrix_finding"];
+    assert_eq!(m["top_trials"][0]["score"], "-0.425");
+    assert_eq!(m["top_trials"][0]["parameters"]["lookback_bars"], "5");
+    assert_eq!(m["trial_score_histogram"].as_array().unwrap().len(), 32);
+    assert!(m.get("loss_curve").is_none());
+    let report = p["report"].as_str().unwrap();
+    let run = |cmd: &str| {
+        let _ = publish(
+            root,
+            &format!(
+                r#"
+from test_research_study_reviews import approved_result, publish_plan_reviews, revoke_plan_reviews, revoke_matrix_result, DISPOSITIONS, NOW
+from fertile_finance.runtime.research.plan_views import publish_sdk_result
+request,result=approved_result(root,"{key}","{report}")
+{cmd}"#
+            ),
+        );
+    };
+    run(
+        "publish_plan_reviews(root,request,result,dispositions={r:s for r,s in zip(result.emitted_refs,sorted(DISPOSITIONS))},reviewed_at=NOW+11)",
+    );
+    let reviewed = get(&app, PLANS).await.1;
+    let decisions = reviewed["items"][0]["dispositions"].as_array().unwrap();
+    assert_eq!(decisions.len(), 4);
+    let statuses = decisions
+        .iter()
+        .map(|r| r["status"].as_str().unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        statuses,
+        std::collections::BTreeSet::from([
+            "pending_review",
+            "adopted_to_validation",
+            "rejected_counterexample",
+            "deflated_below_threshold"
+        ])
+    );
+    let pointer = root.join("plan-reviews").join(format!("{key}.json"));
+    let original = fs::read(&pointer).unwrap();
+    for defect in ["object", "status", "digest", "future", "duplicate"] {
+        replace_evidence(root, "plan-reviews", key, |entry| match defect {
+            "object" => {
+                entry["dispositions"][0]["object_ref"]["digest"] =
+                    json!(format!("sha256:{}", "c".repeat(64)))
+            }
+            "status" => entry["dispositions"][0]["status"] = json!("adopted_for_trading"),
+            "digest" => entry["report_sha256"] = json!("d".repeat(64)),
+            "future" => entry["recorded_at"] = json!(4_102_444_800_u64),
+            _ => entry["dispositions"][1] = entry["dispositions"][0].clone(),
+        });
+        let restricted = get(&app, PLANS).await.1;
+        assert_eq!(restricted["items"][0]["progress"], *p);
+        assert!(
+            restricted["items"][0].get("dispositions").is_none(),
+            "{defect}"
+        );
+        fs::write(&pointer, &original).unwrap();
+    }
+    run("revoke_plan_reviews(root,request,result,reviewed_at=NOW+12)");
+    assert_eq!(get(&app, PLANS).await.1, plans);
+    run(
+        "publish_plan_reviews(root,request,result,dispositions={result.emitted_refs[0]:'pending_review'},reviewed_at=NOW+13)",
+    );
+    run(&format!(
+        "publish_sdk_result(root,root,'{key}',expected_result_digest='{report}',approved_at=NOW+14,verdict='simulation')"
+    ));
+    let updated = get(&app, PLANS).await.1;
+    assert!(updated["items"][0].get("dispositions").is_none());
+    let catalog = root.join("catalog/object_catalog.v1.json");
+    let valid_catalog = fs::read(&catalog).unwrap();
+    let _ = publish(
+        root,
+        r#"
+from test_research_study_reviews import CatalogIndex,decode,encode,replace
+file=root/"catalog/object_catalog.v1.json"
+catalog=CatalogIndex.from_manifest_dict(decode(file.read_bytes()))
+restricted=CatalogIndex(replace(e,license=replace(e.license,display_allowed=False)) if e.ref.kind=="dataset_bars" else e for e in catalog.all_envelopes())
+file.write_bytes(encode(restricted.to_manifest_dict()))
+"#,
+    );
+    assert_eq!(get(&app, PLANS).await.1, json!({"items":[]}));
+    fs::write(catalog, valid_catalog).unwrap();
+    run("revoke_matrix_result(root,request,result,reviewed_at=NOW+15)");
+    assert_eq!(get(&app, PLANS).await.1, json!({"items":[]}));
+}
+
+#[tokio::test]
+#[ignore = "requires Python 3.12 via FINANCE_F8_TEST_PYTHON"]
+async fn exact_dense_trials_survive_transport_and_fail_closed_on_bad_receipts() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let app = publish(
+        root,
+        "from test_research_study_reviews import dense\ndense(root)",
+    );
+    let (code, view) = get(&app, PLANS).await;
+    assert_eq!(code, StatusCode::OK);
+    let entry = &view["items"][0];
+    let p = &entry["progress"];
+    assert_eq!(p["observed_trials"], 4096);
+    assert_eq!(p["accepted"].as_array().unwrap().len(), 4096);
+    let matrix = &p["matrix_finding"];
+    let top = matrix["top_trials"].as_array().unwrap();
+    assert_eq!(top.len(), 16);
+    assert_eq!(top[0]["trial_index"], 4096);
+    assert_eq!(top[1]["score"], "0.04149999999999999999999999999999999");
+    let bins = matrix["trial_score_histogram"].as_array().unwrap();
+    assert_eq!(bins.len(), 32);
+    assert_eq!(
+        bins.iter()
+            .map(|b| b["count"].as_u64().unwrap())
+            .sum::<u64>(),
+        4096
+    );
+    let key = entry["plan"]["digest"].as_str().unwrap();
+    let pointer = root.join("plan-findings").join(format!("{key}.json"));
+    let original = fs::read(&pointer).unwrap();
+    for defect in [
+        "rank",
+        "precision",
+        "parameter",
+        "count",
+        "65bins",
+        "epoch",
+        "digest",
+        "raw",
+    ] {
+        replace_evidence(root, "plan-findings", key, |row| {
+            let obs = &mut row["observations"];
+            match defect {
+                "rank" => obs["top_trials"][0]["trial_index"] = json!(4095),
+                "precision" => obs["top_trials"][0]["score"] = json!("4.15e-2"),
+                "parameter" => {
+                    obs["top_trials"][1]["parameters"]["period"] = json!("/host/private")
+                }
+                "count" => obs["trial_score_histogram"][0]["count"] = json!(5000),
+                "65bins" => obs["trial_score_histogram"] = json!(vec![bins[0].clone(); 65]),
+                "epoch" => obs["loss_curve"] = json!([{"epoch":1,"train_loss":"1"}]),
+                "digest" => row["report_sha256"] = json!("e".repeat(64)),
+                _ => obs["top_trials"][0]["score"] = json!(1),
+            }
+        });
+        let stale = get(&app, PLANS).await.1;
+        let receipt = &stale["items"][0]["progress"];
+        assert_eq!(receipt["status"], "complete");
+        assert!(receipt.get("observed_trials").is_none(), "{defect}");
+        assert!(receipt["matrix_finding"].get("top_trials").is_none());
+        fs::write(&pointer, &original).unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Python 3.12 via FINANCE_F8_TEST_PYTHON"]
+async fn actual_controller_neural_replay_requires_explicit_verified_release() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let app = publish(
+        root,
+        "from test_research_study_reviews import neural_approval\nneural_approval(root)",
+    );
+    let (status, plans) = get(&app, PLANS).await;
+    assert_eq!(status, StatusCode::OK);
+    let row = &plans["items"][0];
+    let progress = &row["progress"];
+    assert_eq!(progress["status"], "complete");
+    assert_eq!(progress["observed_trials"], 2);
+    let result = &progress["matrix_finding"];
+    assert_eq!(result["loss_curve"].as_array().unwrap().len(), 8);
+    assert_eq!(
+        result["loss_curve"][7]["validation_loss"],
+        result["primary_metric_value"]
+    );
+    assert_eq!(result["loss_curve"][0]["epoch"], 1);
+    assert_eq!(result["top_trials"][0]["parameters"]["hidden_dim"], "8");
+    assert!(row.get("dispositions").is_none());
+    let digest = row["plan"]["digest"].as_str().unwrap();
+    let runtime = root.join(format!("plan-views/{digest}.json"));
+    let snapshot: Value = serde_json::from_slice(&fs::read(&runtime).unwrap()).unwrap();
+    for (field, value) in [
+        ("withheld", json!(true)),
+        ("observation_digest", json!("e".repeat(64))),
+        ("dispatch_digest", json!("f".repeat(64))),
+    ] {
+        let mut corrupted = snapshot.clone();
+        corrupted[field] = value;
+        fs::write(&runtime, corrupted.to_string()).unwrap();
+        let safe = get(&app, PLANS).await.1;
+        let progress = &safe["items"][0]["progress"];
+        assert_eq!(progress["status"], "review");
+        assert_eq!(progress["reason"], "no_score");
+        assert!(progress.get("matrix_finding").is_none());
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the Finance controller Python environment"]
+async fn sdk_chain_does_not_invent_extra_models_scores_or_catalog_publication() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("workspace");
+    let app = publish(
+        &root,
+        "from test_research_study_reviews import sdk_chain\nsdk_chain(root)",
+    );
+    let (status, catalog) = get(&app, "/api/v1/research/catalog").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(catalog["items"], json!([]));
+    let (status, plans) = get(&app, PLANS).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut visible = std::collections::BTreeSet::new();
+    for row in plans["items"].as_array().unwrap() {
+        let p = &row["progress"];
+        let m = &p["matrix_finding"];
+        let kind = m["task_type"].as_str().unwrap();
+        assert!(visible.insert(kind));
+        assert!(row.get("dispositions").is_none());
+        match kind {
+            "factor_mining" => {
+                let best = &m["top_trials"][0];
+                assert_eq!(p["observed_trials"], 4);
+                assert_eq!(best["score"], "-0.3407407407407407407407407407407407");
+                assert_eq!(m["primary_metric_value"], "-0.340740740741");
+            }
+            "factor_combination_search" => {
+                assert_eq!(p["observed_trials"], 4);
+                assert_eq!(m["top_trials"][0]["parameters"]["weight_1"], "0.48333333");
+                assert_eq!(m["top_trials"][0]["parameters"]["rebalance_horizon"], "1");
+            }
+            "deep_learning_factor" => {
+                assert_eq!(p["observed_trials"], 1);
+                assert_eq!(p["accepted"], json!([1]));
+                assert_eq!(m["loss_curve"].as_array().unwrap().len(), 10);
+                assert!(m.get("trial_score_histogram").is_none());
+                assert!(m.get("top_trials").is_none());
+                let plan: Value =
+                    serde_json::from_str(row["plan"]["canonical"].as_str().unwrap()).unwrap();
+                assert_eq!(plan["search_space"]["trials"], 3);
+            }
+            _ => panic!("no score distribution for correlation tiles"),
+        }
+    }
+    assert_eq!(
+        visible,
+        std::collections::BTreeSet::from([
+            "factor_mining",
+            "factor_combination_search",
+            "deep_learning_factor"
+        ])
+    );
+}

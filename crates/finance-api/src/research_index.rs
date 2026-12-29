@@ -948,7 +948,7 @@ struct RawEnvelopeRecord {
 
 type Slot = (String, String, String);
 
-struct LoadedResearchGraph {
+pub(crate) struct LoadedResearchGraph {
     active_release_id: Option<String>,
     manifest_digest: Option<String>,
     lineage_digest: Option<String>,
@@ -1214,6 +1214,20 @@ fn load_research_graph(
     data_root: &Path,
     research_root: &Path,
 ) -> Result<LoadedResearchGraph, ApiError> {
+    load_graph(data_root, research_root, false)
+}
+
+/// Private SDK catalogs can substantiate an approved result. They are not
+/// standalone editions of the published catalog or lineage endpoints.
+pub(crate) fn load_study_graph(root: &Path) -> Result<LoadedResearchGraph, ApiError> {
+    load_graph(root, root, true)
+}
+
+fn load_graph(
+    data_root: &Path,
+    research_root: &Path,
+    include_sdk: bool,
+) -> Result<LoadedResearchGraph, ApiError> {
     let invalid_err = || {
         error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1288,7 +1302,10 @@ fn load_research_graph(
             Path::new("lineage-index.v1.json"),
             Path::new("catalog/object-catalog.v1.json"),
             Path::new("object-catalog.v1.json"),
-        ] {
+        ]
+        .into_iter()
+        .chain(include_sdk.then_some(Path::new("catalog/object_catalog.v1.json")))
+        {
             match read_bounded_file(root, rel, MAX_INDEX_BYTES) {
                 Ok(Some(bytes)) => {
                     chosen_root = Some(root);

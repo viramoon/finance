@@ -11,46 +11,13 @@ from hashlib import sha256
 from pathlib import Path
 import re
 
-from ...core.epoch import unix_nanos
-from ...core.object_ref import CatalogIndex, Envelope, ObjectRef
+from ...core.object_ref import CatalogIndex, ObjectRef
 from ...core.read_projection import display_text, exact_text, histogram, publish_bytes
 from ...core.research_plan import check_int, decode, encode
 from ...core.study_v4 import VERIFICATION_MODES
 from ...domain.factor_corr_matrix import encode_correlation_tile_payload
 from ...domain.matrix_factor_correlation import ComputedCorrelationMatrixBundle
-
-
-def _display(catalog: CatalogIndex, ref: ObjectRef, checked_ns: int) -> Envelope:
-    unix_nanos(checked_ns)
-    stack = [ref]
-    checked = set()
-    while stack:
-        item = stack.pop()
-        if item in checked:
-            continue
-        current = catalog.get(item)
-        if (
-            current is None
-            or current.visibility_partition != "dev"
-            or current.quality_status not in {"verified", "synthetic"}
-            or current.review_state == "revoked"
-            or current.as_of_ns > checked_ns
-            or not current.license.display_allowed
-            or not current.license.is_active(checked_ns)
-        ):
-            raise ValueError("Unapproved display dependency")
-        for dep in current.dependencies:
-            parent = catalog.get(dep)
-            if parent is None or not current.license.is_compatible_downstream(
-                parent.license
-            ):
-                raise ValueError("Invalid display permission chain")
-            stack.append(dep)
-        checked.add(item)
-    envelope = catalog.get(ref)
-    if envelope is None:
-        raise ValueError("Missing pinned object")
-    return envelope
+from .publication_access import require_display as _display
 
 
 def publish_correlations(

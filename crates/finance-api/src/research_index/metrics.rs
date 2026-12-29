@@ -3,7 +3,21 @@
 use super::*;
 
 impl LoadedResearchGraph {
-    pub(super) fn may_display(&self, reference: &ResearchObjectRef) -> bool {
+    pub(crate) fn verifies_run(
+        &self,
+        run: &ResearchObjectRef,
+        plan: &ResearchObjectRef,
+        outputs: &[ResearchObjectRef],
+    ) -> bool {
+        self.may_display(run)
+            && self.may_display(plan)
+            && self
+                .by_slot
+                .get(&run.slot())
+                .is_some_and(|(_, deps, emitted)| deps.contains(plan) && emitted == outputs)
+    }
+
+    pub(crate) fn may_display(&self, reference: &ResearchObjectRef) -> bool {
         self.displayable.contains(&reference.slot())
             && self
                 .by_slot

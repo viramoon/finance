@@ -220,8 +220,33 @@ class FactorVisualTests(unittest.TestCase):
             )
         self.assertEqual(bins[0]["lower"], "-1.00000000000000000000000000000001")
         self.assertEqual(bins[-1]["upper"], "1.00000000000000000000000000000001")
-        self.assertEqual(
-            histogram(["1", "1"]), [{"lower": "1", "upper": "1", "count": 2}]
-        )
+        # Dense publications retain a single populated bar for a constant.
+        self.assertEqual(histogram([]), [])
+        for series in (
+            ["1", "1"],
+            ["0", "0." + "0" * 31 + "1"],
+            ["9" * 48 + "." + "9" * 32],
+            ["-" + "9" * 48 + "." + "9" * 32],
+        ):
+            with self.subTest(series=series), localcontext() as ctx:
+                ctx.prec = 2
+                bins = histogram(series)
+                self.assertEqual(len(bins), 32)
+                self.assertEqual(sum(b["count"] for b in bins), len(series))
+                self.assertEqual(sum(b["count"] > 0 for b in bins), len(set(series)))
+                for i, b in enumerate(bins):
+                    lo, hi = Decimal(b["lower"]), Decimal(b["upper"])
+                    self.assertLess(lo, hi)
+                    self.assertLessEqual(hi.copy_abs().adjusted(), 47)
+                    self.assertLessEqual(lo.copy_abs().adjusted(), 47)
+                    if i:
+                        self.assertEqual(bins[i - 1]["upper"], b["lower"])
+                    self.assertEqual(
+                        b["count"],
+                        sum(
+                            lo <= Decimal(v) < hi or i == 31 and Decimal(v) == hi
+                            for v in series
+                        ),
+                    )
         with self.assertRaises(ValueError):
             histogram(json.loads("[1.25]"))

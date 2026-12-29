@@ -2,7 +2,9 @@
 mod drive;
 mod evidence;
 mod registry;
+mod reports;
 pub(crate) mod runtime;
+mod trials;
 mod views;
 use views::StudyQuery;
 pub mod v4;
@@ -58,7 +60,7 @@ struct Request {
     baseline: Option<String>,
 }
 
-#[derive(Default, Serialize, ToSchema)]
+#[derive(Clone, Default, Serialize, ToSchema)]
 pub struct StudyPreview {
     pub research_id: String,
     pub version: u32,
@@ -100,28 +102,81 @@ pub struct StudyFinding {
     pub turnover: String,
 }
 
+// These fields are response-only. Old registries and signed manifests
+// cannot inject them. Reject even explicit nulls or empty lists. A serde
+// skip_deserializing attribute would also hide them from OpenAPI.
+fn projection_only<'de, D: serde::Deserializer<'de>, T>(_: D) -> std::result::Result<T, D::Error> {
+    Err(serde::de::Error::custom("Unexpected projected evidence"))
+}
+
 #[derive(Default, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StudyProgress {
-    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "projection_only",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub observed_trials: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "projection_only",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub completed_shards: Option<u32>,
-    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "projection_only",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub total_shards: Option<u32>,
-    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "projection_only",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub failed_shards: Option<u32>,
-    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "projection_only",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub active_venue_tier: Option<String>,
-    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "projection_only",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub lease_expires_at: Option<i64>,
-    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "projection_only",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub frequency: Option<String>,
-    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "projection_only",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub start_date: Option<chrono::NaiveDate>,
-    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "projection_only",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub end_date: Option<chrono::NaiveDate>,
-    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "projection_only",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub instrument_count: Option<u32>,
-    #[serde(default, skip_deserializing, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "projection_only",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub source_coverage: Vec<drive::SourceCoverage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finding: Option<StudyFinding>,
@@ -162,6 +217,12 @@ pub struct StudyAction {
 pub struct StudyEntry {
     #[serde(skip)]
     pub(super) withheld: bool,
+    #[serde(skip)]
+    pub(super) dispatch_digest: Option<String>,
+    #[serde(skip)]
+    pub(super) observation_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dispositions: Vec<reports::StudyDisposition>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stage_timestamps: Vec<runtime::StudyStageTimestamp>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -1,12 +1,9 @@
 //! The controller can only publish short-lived observations. It cannot
 //! register requests, provide performance scores or approve their adoption.
 use super::*;
-use crate::{read_store, research_index::load_capacity_snapshot};
+use crate::research_index::load_capacity_snapshot;
 use chrono::{DateTime, Utc};
-use std::{
-    collections::BTreeSet,
-    path::{Component, PathBuf},
-};
+use std::path::{Component, PathBuf};
 
 const DIRECTORY: &str = "plan-views";
 const MAX_VIEW_BYTES: usize = 256 * 1024;
@@ -76,6 +73,8 @@ struct Snapshot {
     failed_shards: Option<u32>,
     attempts: u32,
     withheld: bool,
+    dispatch_digest: Option<String>,
+    observation_digest: Option<String>,
     bindings: Vec<ObservedLease>,
 }
 
@@ -129,6 +128,12 @@ impl Snapshot {
             || row
                 .claimed_at
                 .is_some_and(|t| !(row.published_at..=row.observed_at).contains(&t))
+            || row.dispatch_digest.is_some() != row.observation_digest.is_some()
+            || row.dispatch_digest.as_deref().is_some_and(|s| !hash_ok(s))
+            || row
+                .observation_digest
+                .as_deref()
+                .is_some_and(|s| !hash_ok(s))
             || row.attempts > 1_000_000
             || row.bindings.len() > 32
         {
@@ -259,6 +264,8 @@ impl Snapshot {
             progress: Some(progress),
             held_reasons: held,
             withheld: self.withheld,
+            dispatch_digest: self.dispatch_digest,
+            observation_digest: self.observation_digest,
             ..Default::default()
         };
         view.bind_reference();
@@ -307,24 +314,11 @@ pub(crate) fn retain_current(
 pub(super) fn visit(
     research_root: &Path,
     accept: &mut impl FnMut(StudyEntry) -> Result<bool>,
-) -> Result<()> {
+) -> Result<bool> {
     let Some(root) = location(research_root) else {
-        return Ok(());
+        return Ok(true);
     };
-    let Ok(Some(dir)) = read_store::private_directory(&root, Path::new(DIRECTORY), false) else {
-        return Ok(());
-    };
-    let entries = rustix::fs::Dir::read_from(&dir).map_err(|_| Problem::Unavailable)?;
-    let mut keys = BTreeSet::new();
-    for entry in entries {
-        let entry = entry.map_err(|_| Problem::Unavailable)?;
-        if let Ok(name) = entry.file_name().to_str()
-            && let Some(key) = name.strip_suffix(".json")
-            && hash_ok(key)
-        {
-            keys.insert(key.to_owned());
-        }
-    }
+    let keys = views::keys(&root, DIRECTORY)?;
     let now = Utc::now();
     let mut live = None;
     for key in keys {
@@ -348,8 +342,8 @@ pub(super) fn visit(
         if let Some(view) = row.entry(request, plan, now, live.as_deref().unwrap_or_default())
             && !accept(view)?
         {
-            break;
+            return Ok(false);
         }
     }
-    Ok(())
+    Ok(true)
 }

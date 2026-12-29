@@ -2018,6 +2018,8 @@ class ParallelColabDispatcher:
                     if isinstance(self.program, neural.NeuralProgram):
                         neural_work = neural.bind(self.program, pulled, shard)
                         trace.inputs = neural_work.key
+                        if projection.capture:
+                            args["record_training"] = projection.record_training
                         calculation, models = neural.execute(neural_work, **args)
                     else:
                         work = bind(
@@ -2421,7 +2423,7 @@ class ParallelColabDispatcher:
                 result_manifest=None,
             )
 
-        projection.queued(len(shards))
+        projection.queued(len(shards), envelopes)
 
         # 4. Read-Verify-Write Short Lease Arbitration BEFORE calling `colab new`!
         claimed_shards: list[tuple[MatrixShardSpec, ShardLeaseRecord]] = []

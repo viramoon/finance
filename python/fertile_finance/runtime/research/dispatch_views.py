@@ -21,7 +21,8 @@ from threading import RLock
 from typing import Any
 
 from ...core.read_projection import display_text, publish_bytes
-from ...core.research_plan import check_int, decode, encode
+from ...core.research_plan import check_int, decode, digest, encode
+from .study_observations import observations, MAX_OBSERVATION_BYTES
 from ...core.study_v4 import GPU_TIERS, StudyRequestV4, check_decimal_str
 from .colab_reaper import (
     DISPATCHER_STATUS_SCHEMA,
@@ -257,6 +258,13 @@ def publish_dispatcher_capacity(
     """Project an actual reaper report, including operator pauses and no-work polls."""
     if projection_root is None:
         return None
+    # The reaper stamps every observation, including no-work passes.
+    # A replayed old status must never receive a fresh observation time.
+    checked = dispatcher_status.get("last_orphan_reap_at")
+    if not isinstance(checked, str) or not _stamp(now_ts - 300) < checked <= _stamp(
+        now_ts
+    ):
+        raise ValueError("Stale recovery report")
     with _private(projection_root / "capacity"):
         # A periodic pass has no proof that an older session still owns its
         # lease, so old bindings never carry forward across a reaper report.
@@ -277,6 +285,8 @@ def _snapshot(
     claimed_at: int | None = None,
     attempts: int = 0,
     bindings: list | None = None,
+    dispatch_digest: str | None = None,
+    observation_digest: str | None = None,
 ) -> Path | None:
     check_int(now, low=1, high=1 << 40)
     if status not in _HELD | {
@@ -350,6 +360,8 @@ def _snapshot(
             attempts=attempts,
             bindings=bindings or [],
             withheld=status in _WITHHOLD,
+            dispatch_digest=dispatch_digest,
+            observation_digest=observation_digest,
         )
         return publish_bytes(path, encode(doc), limit=256 * 1024)
 
@@ -388,11 +400,77 @@ class DispatchProjection:
         self.nodes: dict[str, tuple[str, int]] = {}
         self.running: dict[str, tuple[str, int]] = {}
 
+        self.dispatch_digest: str | None = None
+        self.observation_digest: str | None = None
+        self.capture = False
+        self.histories: dict[str, list[dict]] = {}
+
     @_optional
-    def queued(self, total):
+    def queued(self, total, envelopes):
         if self.root is not None:
             self.total = total
             self._publish("queued")
+            now = self.clock() * 10**9
+            self.capture = self.request.task_type == "deep_learning_factor" and all(
+                entry.ref == ref
+                and entry.visibility_partition == "dev"
+                and entry.quality_status in ("verified", "synthetic")
+                and entry.review_state != "revoked"
+                and entry.license.allows_target("display", at_ns=now)
+                for ref in self.request.all_input_refs()
+                for entry in (envelopes[ref.identity_slot],)
+            )
+
+    @_optional
+    def record_training(self, model_digest, history):
+        with self.lock:
+            if self.capture:
+                self.histories[model_digest] = history
+
+    @_optional
+    def _training_evidence(self, outcome):
+        report = outcome.result_manifest
+        if self.root is None or not self.capture or not report or not report.training:
+            return
+        if outcome.status not in ("simulation_complete", "computation_verified"):
+            return
+        report.validate_against(self.request)
+        selection = report.training
+        key = selection["model_sha256"]
+        if key not in self.histories:
+            return  # Pre-upgrade or reused work carries no local history.
+        history = self.histories[key]
+        if history[-1]["validation_loss"] != selection["validation_huber_loss"]:
+            raise ValueError("Training evidence does not match verified selection")
+        grid = dict(self.request.search_space.param_grid)
+        trials = [
+            dict(
+                trial_index=c["trial"] + 1,
+                score=c["validation_huber_loss"],
+                parameters={"hidden_dim": grid["hidden_dim"][c["trial"]]},
+            )
+            for c in selection["candidates"]
+        ]
+        source = digest(
+            encode(
+                {
+                    **report.to_dict(),
+                    "simulated": outcome.status == "simulation_complete",
+                }
+            )
+        )
+        doc = observations(self.request, source, trials=trials, loss_curve=history)
+        if doc["top_trials"][0]["trial_index"] != selection["trial"] + 1:
+            raise ValueError("Verified selection mismatch")
+        raw = encode({**doc, "model_digest": key})
+        publish_bytes(
+            self.root / "trial-evidence" / f"{self.request.key}.json",
+            raw,
+            immutable=True,
+            limit=MAX_OBSERVATION_BYTES,
+        )
+        self.dispatch_digest = source
+        self.observation_digest = digest(raw)
 
     @_optional
     def claimed(self, lease):
@@ -428,6 +506,7 @@ class DispatchProjection:
             with self.lock:
                 self.running.clear()
                 if outcome is not None:
+                    self._training_evidence(outcome)
                     self.total = outcome.total_shards
                     self.completed = set(outcome.shard_receipts)
                     self.failed.difference_update(self.completed)
@@ -496,6 +575,8 @@ class DispatchProjection:
                 failed=len(self.failed),
                 attempts=attempts,
                 claimed_at=self.claimed_at,
+                dispatch_digest=self.dispatch_digest,
+                observation_digest=self.observation_digest,
                 bindings=bindings,
             )
             if (

@@ -530,6 +530,24 @@ pub struct V4Request {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MatrixFinding {
+    #[serde(
+        default,
+        deserialize_with = "super::projection_only",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub trial_score_histogram: Vec<super::trials::TrialHistogramBin>,
+    #[serde(
+        default,
+        deserialize_with = "super::projection_only",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub top_trials: Vec<super::trials::TopTrial>,
+    #[serde(
+        default,
+        deserialize_with = "super::projection_only",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub loss_curve: Vec<super::trials::EpochLoss>,
     pub schema: String,
     pub task_type: String,
     pub request_digest: String,
@@ -681,7 +699,8 @@ fn valid_request_id(s: &str) -> bool {
 
 fn valid_ident_key(s: &str) -> bool {
     let bytes = s.as_bytes();
-    (1..=64).contains(&bytes.len())
+    crate::read_values::display_text(s, 64)
+        && (1..=64).contains(&bytes.len())
         && bytes[0].is_ascii_lowercase()
         && bytes
             .iter()
@@ -1164,11 +1183,13 @@ pub(super) fn valid_summary(p: &StudyProgress, r: &V4Request, expected_digest: &
         let Some(mf) = p.matrix_finding.as_ref() else {
             return false;
         };
-        if !hash_ok(&p.report)
+        let observed = p.observed_trials.unwrap_or(r.search_space.trials);
+        if !(1..=r.search_space.trials).contains(&observed)
+            || !hash_ok(&p.report)
             || p.reason != "none"
             || !p.pending.is_empty()
-            || p.accepted.len() != r.search_space.trials as usize
-            || p.attempts < r.search_space.trials
+            || p.accepted.len() != observed as usize
+            || p.attempts < observed
             || p.conflicts != 0
             || !mf.valid(r, expected_digest)
             || if synthetic {
@@ -1252,7 +1273,7 @@ pub(super) fn valid_summary(p: &StudyProgress, r: &V4Request, expected_digest: &
 }
 
 impl MatrixFinding {
-    fn valid(&self, r: &V4Request, expected_digest: &str) -> bool {
+    pub(super) fn valid(&self, r: &V4Request, expected_digest: &str) -> bool {
         let Some(primary) = parse_exact_decimal(&self.primary_metric_value, true) else {
             return false;
         };
@@ -1499,6 +1520,9 @@ pub fn synthetic_v4_pair(
                 },
             };
             let finding = MatrixFinding {
+                trial_score_histogram: Vec::new(),
+                top_trials: Vec::new(),
+                loss_curve: Vec::new(),
                 schema: RESULT_SCHEMA_V4.to_owned(),
                 task_type: task_type.to_owned(),
                 request_digest: String::new(),
@@ -1600,6 +1624,9 @@ pub fn synthetic_v4_pair(
                 },
             };
             let finding = MatrixFinding {
+                trial_score_histogram: Vec::new(),
+                top_trials: Vec::new(),
+                loss_curve: Vec::new(),
                 schema: RESULT_SCHEMA_V4.to_owned(),
                 task_type: task_type.to_owned(),
                 request_digest: String::new(),
@@ -1706,6 +1733,9 @@ pub fn synthetic_v4_pair(
                 },
             };
             let finding = MatrixFinding {
+                trial_score_histogram: Vec::new(),
+                top_trials: Vec::new(),
+                loss_curve: Vec::new(),
                 schema: RESULT_SCHEMA_V4.to_owned(),
                 task_type: task_type.to_owned(),
                 request_digest: String::new(),
@@ -1819,6 +1849,9 @@ pub fn synthetic_v4_pair(
                 },
             };
             let finding = MatrixFinding {
+                trial_score_histogram: Vec::new(),
+                top_trials: Vec::new(),
+                loss_curve: Vec::new(),
                 schema: RESULT_SCHEMA_V4.to_owned(),
                 task_type: task_type.to_owned(),
                 request_digest: String::new(),

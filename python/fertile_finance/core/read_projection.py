@@ -43,7 +43,21 @@ def exact_text(value: Decimal | str) -> str:
 
 def histogram(values: Iterable[Decimal | str]) -> list[dict]:
     """Use integer ticks, independent of the caller's Decimal context. Final bin includes its upper bound."""
-    observations = [exact_text(value) for value in values]
+    return histogram_ticks([exact_text(value) for value in values], max_scale=32)
+
+
+def histogram_ticks(
+    observations: list[str], *, max_scale: int, unit_range: bool = False
+) -> list[dict]:
+    """Bin fixed-point texts already validated against the source contract."""
+    if max_scale not in (32, 80) or any(
+        not isinstance(v, str)
+        or not re.fullmatch(
+            rf"-?(?:0|[1-9][0-9]{{0,47}})(?:[.][0-9]{{1,{max_scale}}})?", v
+        )
+        for v in observations
+    ):
+        raise ValueError("Invalid histogram values")
     if not observations:
         return []
     scale = max(len(v.partition(".")[2]) for v in observations)
@@ -60,16 +74,24 @@ def histogram(values: Iterable[Decimal | str]) -> list[dict]:
 
     points = [ticks(v) for v in observations]
     start, stop = min(points), max(points)
-    if start == stop:
-        return [{"lower": text(start), "upper": text(stop), "count": len(points)}]
-    # A 32-way split is exact with five extra decimal places. Keep the
-    # canonical scale cap even when two measurements differ by one last tick.
-    extra = min(5, 32 - scale)
+    # A 32-way split is exact with five extra decimal places. At the
+    # scale ceiling use integral edges so no measurement is rounded.
+    extra = min(5, max_scale - scale)
     scale += extra
     factor = 10**extra
     start *= factor
     stop *= factor
-    count = min(32, stop - start)
+    count = 32
+    unit = 10**scale
+    ceiling = unit if unit_range else (10**48 * unit - 1)
+    if start < -ceiling or stop > ceiling:
+        raise ValueError("Observations outside histogram bounds")
+    # A flat or very narrow sample needs extra plotting space. Extend
+    # only the frame, keeping the original sample and its mass untouched.
+    # The rightmost bin is closed and all other bins are left closed.
+    if stop - start < count:
+        start = min(start, ceiling - count)
+        stop = start + count
     edges = [start + i * (stop - start) // count for i in range(count + 1)]
     bins = [0] * count
     for point in points:

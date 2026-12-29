@@ -2,7 +2,7 @@
 //! can enrich a visible plan but never create one or affect its signature.
 use super::*;
 use crate::{read_store, read_values::display_text, research_index::ResearchObjectRef};
-use std::{io::Read, os::unix::fs::MetadataExt};
+use std::{collections::BTreeSet, io::Read, os::unix::fs::MetadataExt};
 
 #[derive(Default, Deserialize, utoipa::IntoParams)]
 #[serde(deny_unknown_fields)]
@@ -105,12 +105,33 @@ pub(super) fn read(root: &Path, directory: &str, key: &str, max: usize) -> Optio
     (text.len() <= max).then_some(text)
 }
 
+pub(super) fn keys(root: &Path, directory: &str) -> Result<BTreeSet<String>> {
+    let Ok(Some(dir)) = read_store::private_directory(root, Path::new(directory), false) else {
+        return Ok(BTreeSet::new());
+    };
+    let entries = rustix::fs::Dir::read_from(&dir).map_err(|_| Problem::Unavailable)?;
+    let mut keys = BTreeSet::new();
+    for entry in entries {
+        let entry = entry.map_err(|_| Problem::Unavailable)?;
+        if let Ok(name) = entry.file_name().to_str()
+            && let Some(key) = name.strip_suffix(".json")
+            && hash_ok(key)
+        {
+            keys.insert(key.to_owned());
+        }
+    }
+    Ok(keys)
+}
+
 impl StudyEntry {
     pub(super) fn bind_reference(&mut self) {
         let key = &self.plan.digest;
         let mut reference = ResearchObjectRef {
             kind: "study_plan".to_owned(),
-            id: self.plan.research_id.clone(),
+            id: self.plan.request_id.as_ref().map_or_else(
+                || self.plan.research_id.clone(),
+                |id| format!("plans/{}/{id}", self.plan.research_id),
+            ),
             version: self.plan.version.to_string(),
             digest: format!("sha256:{key}"),
         };
@@ -144,6 +165,8 @@ pub(super) fn page(root: &Path, query: StudyQuery) -> Result<StudyIndex> {
     let mut page = StudyIndex::default();
     let mut seeking = query.after.is_some();
     let mut seen = std::collections::BTreeSet::new();
+    let reports = reports::Reports::new(root);
+    let mut bytes = 0;
     let mut accept = |mut item: StudyEntry| -> Result<bool> {
         if !seen.insert(item.plan.digest.clone()) {
             return Ok(true);
@@ -172,15 +195,23 @@ pub(super) fn page(root: &Path, query: StudyQuery) -> Result<StudyIndex> {
         if query.study_id.is_some() && query.study_id != item.study_id {
             return Ok(true);
         }
-        if page.items.len() == limit {
+        reports.enrich(&mut item);
+        bytes += serde_json::to_vec(&item)
+            .map_err(|_| Problem::Unavailable)?
+            .len()
+            + 1;
+        if page.items.len() == limit || (!page.items.is_empty() && bytes > 8 * 1024 * 1024 - 256) {
             page.next_cursor = page.items.last().map(|row| query.cursor(&row.plan.digest));
             return Ok(false);
         }
         page.items.push(item);
         Ok(true)
     };
-    if drive::visit(root, &mut accept)? && registry::visit(root, &mut accept)? {
-        runtime::visit(root, &mut accept)?;
+    if drive::visit(root, &mut accept)?
+        && registry::visit(root, &mut accept)?
+        && runtime::visit(root, &mut accept)?
+    {
+        reports.visit(&mut accept)?;
     }
     if seeking {
         return Err(Problem::Query);

@@ -179,6 +179,27 @@ class DispatchViews(unittest.TestCase):
             "active_plans", decode((self.root / capacity).read_bytes())["dispatcher"]
         )
 
+    def test_stale_reaper_cannot_relabel_old_capacity_as_current(self):
+        test = fake.ColabParallelDispatcherAndLeasesTest()
+        test.setUp()
+        self.addCleanup(test.doCleanups)
+        runtime = test._make_dispatcher(projection_root=self.root)
+        now = int(time.time())
+        status = runtime.reaper.reap_once(now_ts=now).dispatcher_status
+        path = publish_dispatcher_capacity(
+            self.root, status, accepting=True, now_ts=now
+        )
+        assert path is not None
+        raw = path.read_bytes()
+        for when in (now - 1, now + 300):
+            with self.assertLogs(level="WARNING"):
+                self.assertIsNone(
+                    publish_dispatcher_capacity(
+                        self.root, status, accepting=True, now_ts=when
+                    )
+                )
+            self.assertEqual(path.read_bytes(), raw)
+
     def test_projection_failure_never_allocates_or_retries_work(self):
         target = self.root / "invalid"
         target.symlink_to(self.root, target_is_directory=True)
