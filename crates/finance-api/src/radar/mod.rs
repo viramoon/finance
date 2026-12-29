@@ -9,6 +9,7 @@ mod model;
 pub(crate) mod options;
 mod paper;
 pub use paper::paper_index;
+mod quote_stream;
 mod review;
 mod scanner;
 mod session;
@@ -163,7 +164,12 @@ impl Owner {
             return Err("competing IB market owners".into());
         }
         let manager = Self::manager(&cfg, load)?;
-        let cfg = cfg.for_owner();
+        let mut cfg = cfg.for_owner();
+        if let Some(theta) = &mut cfg.theta
+            && theta.quotes.is_some()
+        {
+            theta.quote_dir = Some(root.join("market-radar"));
+        }
         // Different grants use separate journals but the Terminal connection
         // and IB line budget still belong to a single owner per installation.
         let lease = crate::read_store::lock_directory(&root, std::path::Path::new("market-radar"))

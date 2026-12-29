@@ -1,5 +1,21 @@
 # 静态参考合约、期权雷达与私有读接口
 
+## 本机期权预检报价
+
+在已核准的私有 `theta` 配置中可添加以下字段。默认缺省，示例仅展示合成合约。启用需要流权限及非展示许可，不能和 `history_only` 同用。
+
+```yaml
+quotes:
+  non_display: true
+  limit: 16
+  watch:
+    - {root: SYN, expiration: "2027-01-15", strike: "100.125", right: C}
+```
+
+重启后核对专用目录 `market-radar/theta-l1.sock`（0600）。同用户进程可通过 `runtime.pretrade_quotes.Options` 对象向这个目录发请求。用 `portfolio(positions, orders)` 按全量替换持仓和在途清单，初始值由私有 `positions` 和 `orders` 提供。用 `candidate(contract, ttl_seconds)` 登记 1 到 3600 秒的候选，`remove(contract)` 提前撤销该候选。持仓与挂单的并集超限时整次更新拒绝，低优先级候选超限返回 `quote_capacity`。所有清单都按根、到期日、规范化行权价文本、C/P 区分。变动只留在内存，进程重启后需由账户侧重送最新清单。
+
+`latest(contract)` 返回本次确认后的最新 NBBO，`book(contract)` 再按交易时段和新鲜度检查。登记成功只说明接受意图。未确认、等待新报价、断线或过期均无可用报价，确认失败返回 `subscription_rejected`。禁止把这些接口转发到浏览器。字段、许可和未验证的容量限制详见 [ADR-0300](../adr/ADR-0300-private-pretrade-quotes.md)。
+
 [ADR-0298](../adr/ADR-0298-three-source-l1.md) · [三源采集](market-ingest.md) · [行情线](ib-line-budget.md)
 
 ## 生产机的只读入口

@@ -1,0 +1,504 @@
+"""One declaration, tightly dated diagnostics, same-day evidence and iteration."""
+
+from dataclasses import replace
+from decimal import Decimal
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from fertile_finance.domain.indicators import OPS
+from fertile_finance.domain.research_diagnostics import paired_segments
+from fertile_finance.domain.volume_anchor_panel import build_momentum
+from fertile_finance.runtime.lab_files import Refused, encode
+from fertile_finance.runtime.unified import (
+    Evaluation,
+    Step,
+    Workspace,
+    exhibit,
+    indicator,
+    issue,
+    strategy,
+)
+from fertile_finance.runtime.unified.data import Query
+from fertile_finance.runtime.unified.ideas import _step
+from unified_fixture import idea, seed, source
+
+DECISION = dict(
+    verdict="revise",
+    finding="Needs replication",
+    next_step="Repeat with a control",
+    counterexample="The second segment declined",
+    framework="Checked the return paths",
+    data=issue(
+        "Missing vintages", "Cannot infer historical availability", "Check the source"
+    ),
+)
+
+
+def change(h):
+    return h["asset"].close[-1] - h["asset"].close[0]
+
+
+def invalid(h):
+    return h["asset"].open[-1]
+
+
+def combination(**kwargs):
+    return idea(
+        steps=[
+            indicator("trend", "return", "asset.close", period=5),
+            indicator("risk", "drawdown", "asset.close", period=6),
+            indicator("net", "difference", "trend", "risk"),
+        ],
+        evaluate=Evaluation(
+            "net",
+            horizons=(1, 5),
+            validation_start="2021-03-12",
+            folds=3,
+            cost_bps="7",
+            strategies=(
+                strategy(
+                    "control", {"trend": "1", "risk": "-1"}, primary_factor="risk"
+                ),
+                strategy(
+                    "risk only",
+                    {"trend": "1", "risk": "-0.5"},
+                    gates={"risk": "0", "trend": "0"},
+                    cost_bps="9",
+                ),
+            ),
+        ),
+        **kwargs,
+    )
+
+
+class Research(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        seed(self.root, n=121)
+        self.ws = Workspace(self.root)
+
+    def test_fee_grid_replays_both_sides_and_preserves_the_reviewed_path(self):
+        request = combination()
+        r = self.ws.test(request)
+        controls = r.cost_table("每日入场对照")
+        self.assertEqual([x["cost_bps"] for x in controls], ["0", "7", "14"])
+        self.assertEqual(len(r.cost_table()), 4 * 3)
+        direct = r.compare("control", "每日入场对照")
+        for k in ("mean", "low", "high", "lag", "count", "extremes"):
+            self.assertEqual(controls[1][k], direct[k])
+        self.assertEqual(controls[1]["current_label"], "control")
+        self.assertEqual(
+            controls[1]["current_return"],
+            r.round["trials"][3]["result"]["validation_metrics"]["total_return"],
+        )
+        for i, row in enumerate(controls):
+            self.assertEqual(
+                row["prior_return"], r.metrics["cost_sensitivity"][2][i]["total_return"]
+            )
+        self.assertNotEqual(controls[0]["prior_return"], controls[2]["prior_return"])
+        self.assertEqual(
+            len(
+                next(
+                    x
+                    for x in r.round["exhibits"]
+                    if x["title"] == "不同成本下的同日收益差"
+                )["rows"]
+            ),
+            12,
+        )
+        # A trial's regular fee may differ. Both sides of a grid cell must be
+        # priced at that cell's fee, including the reference that specified 9.
+        comparison = r.cost_table("risk only")[1]
+        self.assertEqual(
+            comparison["prior_return"],
+            r.metrics["cost_sensitivity"][4][1]["total_return"],
+        )
+        self.assertNotEqual(
+            comparison["prior_return"],
+            r.round["trials"][4]["result"]["validation_metrics"]["total_return"],
+        )
+        r.metrics["cost_comparisons"].clear()
+        self.assertEqual(r.cost_table("每日入场对照"), controls)
+        with self.assertRaisesRegex(ValueError, "unknown cost comparison"):
+            r.cost_table("missing")
+        self.assertNotIn("focus", request.plan()["evaluation"])
+        with self.assertRaisesRegex(ValueError, "must name"):
+            replace(request.evaluate, focus="missing").spec()
+        with self.assertRaisesRegex(ValueError, "reserved strategy"):
+            replace(
+                request.evaluate, strategies=(strategy("每日入场对照", {"net": "1"}),)
+            ).spec()
+
+    def test_focus_is_declared_and_retained_by_name(self):
+        request = combination()
+        other = replace(
+            request,
+            evaluate=replace(request.evaluate, focus="risk only", costs=("9", "0")),
+        )
+        result = self.ws.test(other)
+        self.assertEqual(other.plan()["evaluation"]["focus"], "risk only")
+        compared = result.cost_table("control")
+        self.assertEqual([v["cost_bps"] for v in compared], ["0", "7", "9"])
+        self.assertTrue(all(v["current_label"] == "risk only" for v in compared))
+        self.assertEqual(
+            compared[2]["current_return"],
+            result.round["trials"][4]["result"]["validation_metrics"]["total_return"],
+        )
+
+    def test_signed_influence_is_stable_on_ties_and_never_drops_missing_days(self):
+        def path(values):
+            return [
+                dict(signal_date=str(i), date=str(i + 1), net_return=v, funded=True)
+                for i, v in enumerate(values)
+            ]
+
+        current = path(["0.12", "-0.12", "0.03", "0.01"])
+        baseline = path(["0"] * 4)
+        summary = paired_segments(current, baseline)
+        self.assertIsNone(summary["low"])
+        top = summary["extremes"]
+        self.assertEqual([v["date"] for v in top["largest"]], ["1", "2", "3", "4"])
+        self.assertEqual(top["largest"][1]["contribution"], "-0.03")
+        self.assertEqual(top["largest"][1]["difference"], "-0.12")
+        self.assertLess(Decimal(top["without"]["1"]), 0)
+        self.assertEqual(top["without"]["3"], "0.01")
+        self.assertIsNone(top["without"]["5"])
+        self.assertEqual(summary["count"], 4)
+        with self.assertRaisesRegex(ValueError, "signal dates"):
+            paired_segments(
+                current, [dict(baseline[0], signal_date="another"), *baseline[1:]]
+            )
+        with self.assertRaisesRegex(ValueError, "validation dates"):
+            paired_segments(current, [dict(baseline[0], date="another"), *baseline[1:]])
+
+    def test_cross_round_pairing_tracks_labels_not_plan_positions(self):
+        base = combination()
+        original = self.ws.test(base)
+        original.review(**DECISION)
+        left, right = base.evaluate.strategies
+        new = strategy("new rule", {"trend": "1"})
+        second = self.ws.test(
+            replace(
+                base,
+                change="Insert a control and reorder",
+                evaluate=replace(base.evaluate, strategies=(right, new, left)),
+            )
+        )
+        pair = second.metrics["paired"]
+        self.assertTrue(pair["available"])
+        self.assertEqual(pair["skipped"], [{"label": "new rule", "reason": "本轮新增"}])
+        self.assertEqual(
+            [x["label"] for x in pair["comparison"]],
+            ["高值", "低值", "每日", "risk only", "control"],
+        )
+        for v in pair["comparison"][3:]:
+            direct = second.compare(v["label"], v["label"], other=original)
+            self.assertEqual(v["mean"], "0")
+            self.assertEqual(v["entries"], direct["entries"])
+            self.assertNotEqual(v["current_index"], v["prior_index"])
+        report = {x["title"]: x for x in second.round["exhibits"]}
+        self.assertIn("new rule", report["同日配对复核"]["description"])
+        self.assertEqual(
+            [v[0] for v in report["同日配对复核"]["rows"]][-2:],
+            ["risk only", "control"],
+        )
+        self.assertEqual(
+            [v[0] for v in report["入场分歧"]["rows"]][-8:],
+            ["risk only"] * 4 + ["control"] * 4,
+        )
+        second.review(**DECISION)
+        reordered = strategy("risk only", {"risk": "-0.5", "trend": "1"})
+        third = self.ws.test(
+            replace(
+                base,
+                change="Remove a control and change ordered inputs",
+                evaluate=replace(base.evaluate, strategies=(reordered, left)),
+            )
+        )
+        latest = third.metrics["paired"]
+        self.assertEqual(
+            [v["label"] for v in latest["comparison"]],
+            ["高值", "低值", "每日", "control"],
+        )
+        self.assertEqual(
+            latest["skipped"],
+            [
+                dict(label="risk only", reason="输入因子或顺序已变"),
+                dict(label="new rule", reason="本轮移除"),
+            ],
+        )
+
+    def test_one_declaration_covers_costs_groups_curves_and_labels(self):
+        r = self.ws.test(combination())
+        metrics, series = r.metrics, r.series
+        self.assertEqual(len(r.round["trials"]), 5)
+        self.assertEqual(
+            [t["result"]["config"]["cost_bps"] for t in r.round["trials"]],
+            ["7"] * 4 + ["9"],
+        )
+        self.assertEqual(r.round["trials"][3]["primary_factor"]["id"], "risk")
+        self.assertEqual(r.round["data"]["annual_periods"], 365)
+        self.assertEqual(r.round["data"]["validation_start"], "2021-03-12")
+        self.assertEqual(r.round["data"]["first_signal"], "2021-03-11")
+        self.assertEqual(r.round["data"]["first_settlement"], "2021-03-12")
+        self.assertEqual(len(metrics["comparisons"]), 10)
+        direct = r.compare("risk only", "control", segments=3)
+        self.assertEqual(sum(x["count"] for x in direct["segments"]), direct["count"])
+        self.assertEqual(direct["mean"], metrics["comparisons"][-1]["mean"])
+        with self.assertRaisesRegex(ValueError, "unknown strategy"):
+            r.compare("other", "control")
+        with self.assertRaisesRegex(ValueError, "segment count"):
+            r.compare("control", "control", segments=0)
+        self.assertEqual(metrics["comparisons"][-1]["current_label"], "risk only")
+        h1, h5 = metrics["horizons"]["1"], metrics["horizons"]["5"]
+        self.assertEqual(h1["unpriced_tail"], 1)
+        self.assertEqual(h5["unpriced_tail"], 5)
+        self.assertEqual(h5["extra_unpriced"], 4)
+        self.assertEqual(h1["signals"], h5["count"] + 5)
+        self.assertEqual(sum(g["count"] for g in h5["groups"]), h5["count"])
+        self.assertEqual(len(series["labels_5"]), h5["count"])
+        self.assertTrue(h5["overlapping"])
+        self.assertEqual(
+            [v["bucket"] for v in metrics["score_groups"][3]["groups"]], [1, 2, 3, 4, 5]
+        )
+        self.assertEqual(metrics["walk_forward"][0]["start"], "2021-03-12")
+        self.assertEqual(len(metrics["walk_forward"]), 3)
+        self.assertEqual(metrics["walk_forward"][-1]["end"], series["dates"][-1])
+        self.assertEqual(
+            metrics["walk_forward"][0]["strategies"][3]["label"], "control"
+        )
+        self.assertEqual(len(series["daily"][0]), h1["count"])
+        self.assertEqual(len(r.recompute(combination())["trend"]), len(series["dates"]))
+        self.assertIn("p95_drawdown", metrics["cost_sensitivity"][1][0])
+        for j, t in enumerate(r.round["trials"][:4]):
+            row = next(
+                a for a in metrics["cost_sensitivity"][j] if a["cost_bps"] == "7"
+            )
+            self.assertEqual(
+                t["result"]["validation_metrics"],
+                {k: v for k, v in row.items() if k != "cost_bps"},
+            )
+        self.assertNotIn(b'"open":', encode(self.ws.studies()))
+
+    def test_review_recovery_and_mandatory_feedback(self):
+        r = self.ws.test(idea())
+        self.assertEqual(r.round["feedback"]["framework"]["status"], "pending")
+        s = Workspace(self.root).study(r.study.id)
+        self.assertIsNone(s.pending())
+        status = s.status()
+        assert status is not None
+        self.assertEqual(status["state"], "review")
+        self.assertEqual(s.result().series, r.series)
+        self.assertEqual(s.result().metrics, r.metrics)
+        self.assertIsNone(s.result().intermediate)
+        self.assertEqual(s.result().recompute(idea()), r.intermediate)
+        self.assertNotIn("intermediate", s.series(1))
+        with self.assertRaisesRegex(ValueError, "changed calculation"):
+            s.result().recompute(combination())
+        with self.assertRaisesRegex(ValueError, "review"):
+            self.ws.test(idea())
+        with self.assertRaises(TypeError):
+            r.review(verdict="revise")
+        with self.assertRaises(ValueError):
+            r.review(**{**DECISION, "framework": ""})
+        with self.assertRaisesRegex(ValueError, "blocked"):
+            r.review(
+                **{
+                    **DECISION,
+                    "verdict": "retain",
+                    "data": issue("gap", "biased", "fix", blocked=True),
+                }
+            )
+        first = s.result().review(**DECISION)
+        self.assertEqual(first["feedback"]["data"]["status"], "issue")
+        self.assertEqual(first["feedback"]["framework"]["status"], "clear")
+        self.assertIsNone(s.status())
+        with self.assertRaises(ValueError):
+            r.review(**DECISION)
+        second = self.ws.test(
+            idea(
+                change="reverse direction",
+                steps=[indicator("trend", "change", "asset.close", period=5)],
+            )
+        )
+        self.assertEqual(second.round["parent"], first["digest"])
+        pair = second.metrics["paired"]
+        self.assertTrue(pair["available"])
+        high = pair["comparison"][0]
+        self.assertEqual(high["label"], "高值")
+        self.assertEqual(
+            sum(g["count"] for g in high["entries"].values()), high["count"]
+        )
+        for v in high["entries"].values():
+            for e in v["examples"]:
+                self.assertLess(e["signal_date"], e["exit_date"])
+        with self.assertRaises(ValueError):
+            s.result(1).review(**DECISION)
+        second.review(**DECISION)
+        self.assertEqual(s.snapshot()["rounds"][0], first)
+        self.assertEqual(self.ws.recoverable(), [])
+
+    def test_change_in_calendar_prevents_silent_pairing(self):
+        self.ws.test(idea()).review(**DECISION)
+        newer = self.ws.test(
+            idea(data={"asset": source(start="2021-01-21")}, change="different range")
+        )
+        self.assertFalse(newer.metrics["paired"]["available"])
+
+    def test_failure_before_retry_leaves_only_a_bounded_reason(self):
+        with patch(
+            "fertile_finance.runtime.unified.workspace.graph",
+            side_effect=ValueError("private info"),
+        ):
+            with self.assertRaises(ValueError):
+                self.ws.test(idea())
+        s = self.ws.study("momentum")
+        status = s.status()
+        assert status is not None
+        self.assertEqual(status["state"], "execution")
+        self.assertNotIn("private info", str(s.pending()))
+        with self.assertRaisesRegex(ValueError, "different intent"):
+            self.ws.test(combination())
+        r = self.ws.test(idea())
+        self.assertEqual(r.round["failure_count"], 1)
+        self.assertEqual(len(r.study.rounds()), 1)
+        r.review(**DECISION)
+        self.assertIsNone(s.status())
+
+    def test_custom_step_only_sees_declared_fields_and_abort_has_feedback(self):
+        bad = idea(steps=[Step("trend", invalid, ["asset.close"], 2)])
+        with self.assertRaisesRegex(AttributeError, "undeclared"):
+            self.ws.test(bad)
+        s = self.ws.study(bad.id)
+        status = s.status()
+        assert status is not None
+        self.assertEqual(status["failures"], ["AttributeError"])
+        result = s.abort(
+            reason="field not declared",
+            counterexample="read attempted",
+            next_step="Declare it",
+            framework=issue("field error", "cannot test", "review", blocked=True),
+            data="checked",
+        )
+        self.assertEqual(result["verdict"], "aborted")
+        self.assertEqual(result["trials"], [])
+        self.assertFalse(self.ws.recoverable())
+        self.assertEqual(
+            len(
+                self.ws.test(
+                    idea(steps=[Step("trend", change, ["asset.close"], 3)])
+                ).study.rounds()
+            ),
+            2,
+        )
+
+    def test_changed_series_not_reusable(self):
+        r = self.ws.test(idea())
+        path = next(self.root.glob("studies/*/objects/*.series"))
+        path.write_bytes(path.read_bytes() + b"corrupted")
+        with self.assertRaises(Refused):
+            r.study.series(1)
+
+    def test_approved_secondary_uses_previous_available_close_and_no_stale_fill(self):
+        seed(self.root, n=121, domain="synthetic/second", instrument="B", offset=1)
+        aux = source(domain="synthetic/second", instrument="B", max_age_days=1)
+        i = idea(
+            data={"asset": source(), "context": aux},
+            steps=[indicator("trend", "last", "context.close")],
+        )
+        r = self.ws.test(i)
+        self.assertEqual(r.series["dates"][0], "2021-01-02")
+        self.assertEqual(Decimal(r.recompute(i)["trend"][0]), Decimal("198.9"))
+        self.assertEqual(r.metrics["coverage"]["context"]["observations"], 120)
+        r.review(**DECISION)
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            self.ws.test(
+                replace(
+                    i, data={"asset": source(), "context": replace(aux, max_age_days=0)}
+                )
+            )
+
+    def test_publishable_charts_are_strictly_bounded(self):
+        def show(**args):
+            return exhibit(
+                **{
+                    **dict(
+                        kind="line",
+                        title="chart",
+                        description="test",
+                        columns=[("name", "text"), ("return", "percent")],
+                        rows=[["one", None], ["two", "0"]],
+                    ),
+                    **args,
+                }
+            )
+
+        self.assertEqual(show()["rows"][0][1], "")
+        for args in (
+            dict(columns=[("txt", "text")]),
+            dict(title="<script>"),
+            dict(rows=[["one", 0.25]]),
+            dict(rows=[["one", "1"]] * 121),
+        ):
+            with self.assertRaises(ValueError):
+                show(**args)
+
+    def test_runtime_graph_rejects_forward_edges_and_bad_configs(self):
+        for sample in (
+            idea(steps=[Step("trend", change, ["not-computed"])]),
+            idea(
+                steps=[Step("trend", change, ["asset.low"])],
+                data={"asset": source(fields=("close",))},
+            ),
+            idea(evaluate=Evaluation("trend", folds=1)),
+            idea(
+                evaluate=Evaluation(
+                    "trend", strategies=(strategy("s", {"missing": "1"}),)
+                )
+            ),
+        ):
+            with self.assertRaises(ValueError):
+                self.ws.test(sample)
+
+    def test_indicator_inventory_runs_over_exact_windows(self):
+        raw = {
+            k: [Decimal(x) for x in values]
+            for k, values in {
+                "a": [2, 3, 4, 5, 6],
+                "b": [1, 2, 3, 4, 5],
+                "c": [2, 2, 4, 4, 5],
+            }.items()
+        }
+        for op, (arity, extra) in OPS.items():
+            inputs = list(raw)[: arity or 2]
+            params = ("1", "2") if op in ("linear", "clip") else ()
+            period = (
+                3
+                if op in ("std", "zscore", "percentile", "correlation") or extra
+                else 1
+            )
+            step = indicator("f", op, *inputs, period=period, parameters=params)
+            values = _step(step, raw, 5)
+            self.assertEqual(values[: step.lookback - 1], [None] * (step.lookback - 1))
+            self.assertTrue(values[-1].is_finite())
+            self.assertEqual(_step(step, raw, 4)[-1], values[-2])
+        with self.assertRaises(ValueError):
+            indicator("f", "read", "a")
+        with self.assertRaises(ValueError):
+            indicator("f", "clip", "a", parameters=("1", "1"))
+        self.assertEqual(
+            _step(indicator("r", "return", "a", period=2), raw, 5)[-1], Decimal("0.5")
+        )
+
+    def test_volume_momentum_prefix_and_flat_volume_ablation(self):
+        bars = Query(self.ws.transport, source()).bars()
+        self.assertEqual(build_momentum(bars)[:-1], build_momentum(bars[:-1]))
+        flat = [dict(b, volume="17") for b in bars]
+        control = build_momentum(flat, volume_weighted=False)
+        weighted = build_momentum(flat)
+        self.assertEqual(
+            [next(iter(r["factors"].values())) for r in weighted],
+            [next(iter(r["factors"].values())) for r in control],
+        )

@@ -58,6 +58,7 @@ pub(super) struct Store {
     planned: NaiveDate,
     latest: NaiveDate,
     turn: u32,
+    promotions: u8,
     health: BackfillHealth,
 }
 
@@ -206,6 +207,7 @@ impl Store {
             latest: planned,
             health: BackfillHealth::from_env(),
             turn: 0,
+            promotions: 0,
         }))
     }
 
@@ -315,7 +317,11 @@ impl Store {
 
     fn reserve(&mut self, now: Clock) -> Result<Option<Job>> {
         let ms = now.utc.timestamp_millis();
-        if self.due()?.is_none_or(|at| at > ms) || !self.health.available(now.utc.timestamp()) {
+        // Offline ledger planning is also used for replay. The connected
+        // Queue requires a signal before reservation and each outbound call.
+        if self.due()?.is_none_or(|at| at > ms)
+            || (self.health.0.is_some() && !self.health.available(now.utc.timestamp()))
+        {
             return Ok(None);
         }
         let filter = self.job_filter();
@@ -360,15 +366,18 @@ impl Store {
             .query_row(
                 &format!("SELECT j.day,j.symbol,j.venue,j.con_id,j.tries,j.expected,j.closed_tries,j.asset
              FROM task_demands d CROSS JOIN jobs j ON j.day=d.day AND j.symbol=d.symbol
-             WHERE j.due_ms<=?1 AND j.day<=?2 AND j.source='ibkr'
+             WHERE ?3<8 AND j.due_ms<=?1 AND j.day<=?2 AND j.source='ibkr'
                AND j.state IN ('waiting','retry','running') {filter}
              ORDER BY d.priority DESC,d.created_ms ASC,j.due_ms ASC,j.day ASC,j.symbol ASC LIMIT 1"),
-                params![ms, limit.to_string()],
+                params![ms, limit.to_string(), self.promotions],
                 decode,
             )
             .optional()?;
-        // Promotions must not consume any of the regular 3:1 turns.
-        if row.is_none() {
+        // Bound promotion bursts without consuming any of the regular 3:1 turns.
+        if row.is_some() {
+            self.promotions += 1;
+        } else {
+            self.promotions = 0;
             self.turn = self.turn.wrapping_add(1);
             if let Some(day) = latest.filter(|_| !self.turn.is_multiple_of(4)) {
                 row = tx
@@ -1081,12 +1090,8 @@ impl Queue {
             && !self.pacing.load(Ordering::Acquire)
     }
 
-    pub async fn healthy(&self) -> bool {
-        let signal = self.health.clone();
-        signal.0.is_none()
-            || tokio::task::spawn_blocking(move || signal.available(Utc::now().timestamp()))
-                .await
-                .unwrap_or(false)
+    pub async fn try_slot(&self) -> Option<std::fs::File> {
+        self.health.acquire().await
     }
 
     pub async fn paced(&self) {
@@ -1144,7 +1149,8 @@ impl Queue {
     }
 
     pub fn ready(&self, within: i64) -> bool {
-        !self.tx.is_closed()
+        self.health.0.is_some()
+            && !self.tx.is_closed()
             && self
                 .due
                 .borrow()
@@ -1188,6 +1194,10 @@ impl Queue {
                         super::retry_busy(&stop, || store.defer(&job, now.utc.timestamp_millis()))?
                     }
                     Command::Reserve(reply) => {
+                        if store.health.0.is_none() {
+                            let _ = reply.send(None);
+                            continue;
+                        }
                         let _ = reply.send(super::retry_busy(&stop, || {
                             store.reserve(Clock::at(Utc::now(), &store.cfg))
                         })?);

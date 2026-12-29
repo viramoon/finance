@@ -94,7 +94,7 @@ finance/
 
 ## 协作与检查
 
-一个任务对应一个 issue，使用 issue-<号>-<简述> 分支和 PR，CI 通过后合并，禁止直接推送 main。PR 需含 Closes #<号>、测试结果和逐条验收自检；开发问题在原分支解决，文档随行为在同一 PR 更新。文档 CI 检查必需文件、非空内容、YAML、相对链接及 PR 描述。[Finance CI](docs/ci.md) 按实际改动选择 Python 独立单测、API 构建与导出、Nautilus 源码构建和端到端验收，统一核对计划与结果。没有真实交易验证。
+一个任务对应一个 issue，使用 issue-<号>-<简述> 分支和 PR，CI 通过后合并，禁止直接推送 main。PR 需含 Closes #<号>、测试结果和逐条验收自检；开发问题在原分支解决，文档随行为在同一 PR 更新。文档 CI 检查必需文件、非空内容、YAML、相对链接及 PR 描述。[Finance CI](docs/ci.md) 在 PR 和 main 推送时合并文档、数据防护、静态检查、单测与相关契约验证。准备 bumpversion 时手动运行完整验证和独立双模式 Wheel。没有真实交易验证。
 
 Nautilus CI 从 runner 的 Ubuntu 官方源安装系统编译依赖。文档 CI 离线验证 apt 源隔离和失败传播。[源码构建 CI](docs/build.md#源码构建-ci-的系统编译依赖)
 

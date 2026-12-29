@@ -34,7 +34,7 @@ fertile/deploy/toolchain.env 为维护源，finance 的 toolchain.env、rust-too
 
 ## 更新检查和升级
 
-[只读工作流](../.github/workflows/nautilus-upstream.yml) 每周一 04:17 UTC、手动及相关 PR 运行。也可以在已加载固定工具链的 finance 根执行以下命令。在仓库外新建空目录存放报告。
+[只读工作流](../.github/workflows/nautilus-upstream.yml) 每周一 04:17 UTC、手动及[完整验证](ci.md#bumpversion-与手动完整验证)时运行。也可以在已加载固定工具链的 finance 根执行以下命令。在仓库外新建空目录存放报告。
 
 ```bash
 out=$(mktemp -d)

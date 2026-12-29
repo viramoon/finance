@@ -1,7 +1,5 @@
 name: Nautilus 源码构建
 on:
-  push:
-    branches: [ha-runthrough]
   workflow_dispatch:
   workflow_call:
     outputs:
@@ -143,6 +141,7 @@ jobs:
           "$RUNNER_TEMP/paper/bin/python" -m pip install -r scripts/requirements-paper.txt
           PYTHONPATH=python "$RUNNER_TEMP/paper/bin/python" -B -m unittest discover -s tests -p test_target_execution.py -v
           PYTHONPATH=python "$RUNNER_TEMP/paper/bin/python" -B -m unittest discover -s tests -p test_live_execution.py -v
+          PYTHONPATH=python "$RUNNER_TEMP/paper/bin/python" -B -m unittest discover -s tests -p test_pretrade_execution.py -v
           PYTHONPATH=python "$RUNNER_TEMP/paper/bin/python" -B -m unittest discover -s tests -p 'test_accounts*.py' -v
       - name: Python 静态检查
         run: |

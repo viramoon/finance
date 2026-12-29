@@ -2162,6 +2162,65 @@ class DriveResearchSnapshotPublisher:
                 ),
             )
 
+    def dev_bar_manifests(self):
+        """Discover by authenticated lineage, independently of object-ID layout."""
+        transport = self._dev_transport
+        index = _catalog_index_relpath()
+        if not transport.exists(index):
+            return
+        data = decode(transport.get_bytes(index, max_bytes=16 * 1024 * 1024))
+        if (
+            not isinstance(data, dict)
+            or data.get("schema") != RESEARCH_SNAPSHOT_INDEX_SCHEMA
+            or not isinstance(data.get("datasets"), dict)
+        ):
+            raise RemoteSnapshotIntegrityError("Invalid remote snapshot index")
+        for entry in data["datasets"].values():
+            if (
+                not isinstance(entry, dict)
+                or entry.get("visibility_partition") != "dev"
+            ):
+                continue
+            ref = ObjectRef.from_dict(entry["ref"])
+            if ref.kind != "dataset_bars" or not ref.id.startswith("feeds/"):
+                continue
+            path = _check_clean_relpath(entry["manifest_relpath"])
+            manifest = PublishedSnapshotManifest.decode_and_verify(
+                transport.get_bytes(path, max_bytes=32 * 1024 * 1024)
+            )
+            if (
+                manifest.envelope.ref != ref
+                or manifest.manifest_digest != entry["manifest_digest"]
+                or manifest.envelope.visibility_partition != "dev"
+            ):
+                raise RemoteSnapshotIntegrityError("Mismatched dev bar manifest")
+            yield manifest
+
+    @property
+    def development(self) -> ResearchSnapshotTransport:
+        """The dedicated development endpoint. No access to evaluation data."""
+        return self._dev_transport
+
+    def check_exchange(self, *targets: ResearchSnapshotTransport) -> None:
+        """Do not expose either publication root through a transfer channel."""
+        for target in targets:
+            assert_disjoint_targets(self._dev_transport, target)
+            assert_disjoint_targets(self._holdout_transport, target)
+
+    def verify_dev_input(self, ref: ObjectRef, now_ns: int, *, data_only: bool = False):
+        """Read through the ordinary license, manifest and partition checks."""
+        result = pull_research_partitions(
+            self._dev_transport,
+            ref,
+            execution_venue="research_node_cross_device"
+            if data_only
+            else "hosted_colab",
+            at_ns=now_ns,
+        )
+        if not result.rows:
+            raise RemoteSnapshotIntegrityError("Pinned dev dataset is empty")
+        return result.rows
+
     def publish_dataset(
         self,
         *,
@@ -2839,6 +2898,8 @@ class ScopedPullResult:
 def _resolve_pinned_manifest(
     transport: ResearchSnapshotTransport,
     pinned_ref: ObjectRef,
+    *,
+    on_metadata: Callable[[int], None] | None = None,
 ) -> PublishedSnapshotManifest:
     expected_relpath = _manifest_relpath_for_ref(
         pinned_ref.kind, pinned_ref.id, pinned_ref.version
@@ -2849,6 +2910,8 @@ def _resolve_pinned_manifest(
         raw_index_bytes = transport.get_bytes(
             _catalog_index_relpath(), max_bytes=16 * 1024 * 1024
         )
+        if on_metadata is not None:
+            on_metadata(len(raw_index_bytes))
         try:
             raw_index = decode(raw_index_bytes)
         except Exception as exc:
@@ -2890,6 +2953,8 @@ def _resolve_pinned_manifest(
             f"Pinned dataset manifest not found on target for {pinned_ref.canonical_uri}"
         )
 
+    if on_metadata is not None:
+        on_metadata(len(manifest_bytes))
     manifest = PublishedSnapshotManifest.decode_and_verify(manifest_bytes)
     if (
         expected_manifest_digest is not None
@@ -2907,6 +2972,40 @@ def _resolve_pinned_manifest(
             f"Pinned ObjectRef digest mismatch: expected {pinned_ref.digest}, got {manifest.envelope.ref.digest}"
         )
     return manifest
+
+
+def _read_verified_partition(
+    transport: ResearchSnapshotTransport,
+    manifest: PublishedSnapshotManifest,
+    part: PartitionDescriptor,
+    select_columns: Sequence[str],
+    *,
+    on_bytes: Callable[[int], None] | None = None,
+) -> list[dict[str, Any]]:
+    """Only after checking the manifest, dev scope and current license."""
+    # Pull blob and verify SHA-256 + byte length fail-closed against pinned manifest!
+    raw_blob = transport.get_bytes(part.relpath, max_bytes=part.size_bytes)
+    if on_bytes is not None:
+        on_bytes(len(raw_blob))
+    actual_sha = format_sha256_digest(raw_blob)
+    if len(raw_blob) != part.size_bytes or actual_sha != part.sha256:
+        raise RemoteSnapshotIntegrityError(
+            f"Partition {part.partition_id} SHA-256 verification failed: "
+            f"expected {part.sha256} ({part.size_bytes}B), got {actual_sha} ({len(raw_blob)}B)"
+        )
+
+    decoded_rows = decode_columnar_partition(
+        raw_blob,
+        manifest.columns,
+        partition_format=part.format,
+        select_columns=select_columns,
+    )
+    if len(decoded_rows) != part.row_count:
+        raise RemoteSnapshotIntegrityError(
+            f"Partition {part.partition_id} decoded row count {len(decoded_rows)} != manifest {part.row_count}"
+        )
+
+    return decoded_rows
 
 
 def pull_research_partitions(
@@ -3049,28 +3148,11 @@ def pull_research_partitions(
                 skipped_ids.append(part.partition_id)
                 continue
 
-        # Pull blob and verify SHA-256 + byte length fail-closed against pinned manifest!
-        raw_blob = transport.get_bytes(part.relpath, max_bytes=part.size_bytes)
-        bytes_transferred += len(raw_blob)
-        actual_sha = format_sha256_digest(raw_blob)
-        if len(raw_blob) != part.size_bytes or actual_sha != part.sha256:
-            raise RemoteSnapshotIntegrityError(
-                f"Partition {part.partition_id} SHA-256 verification failed: "
-                f"expected {part.sha256} ({part.size_bytes}B), got {actual_sha} ({len(raw_blob)}B)"
-            )
-
-        pulled_ids.append(part.partition_id)
-        decoded_rows = decode_columnar_partition(
-            raw_blob,
-            manifest.columns,
-            partition_format=part.format,
-            select_columns=decode_cols_list,
+        decoded_rows = _read_verified_partition(
+            transport, manifest, part, decode_cols_list
         )
-        if len(decoded_rows) != part.row_count:
-            raise RemoteSnapshotIntegrityError(
-                f"Partition {part.partition_id} decoded row count {len(decoded_rows)} != manifest {part.row_count}"
-            )
-
+        bytes_transferred += part.size_bytes
+        pulled_ids.append(part.partition_id)
         for row in decoded_rows:
             if start_ns is not None or end_ns is not None:
                 ev_ns = _extract_event_ts_ns(row)

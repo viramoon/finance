@@ -1,6 +1,6 @@
 """Only speak v3 CSV to the loopback Terminal. No credentials or HTTP redirects."""
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 import csv
 from dataclasses import dataclass
 from datetime import date
@@ -11,6 +11,7 @@ from urllib.parse import urlencode
 
 from ...core.source_events import observe
 from ..ingest_snapshots import RequestError
+from ..backfill import dispatch
 from .store import DAY, MS, VARIANTS, check_managed_grants, midnight, require_space
 
 from ...core.object_ref import check_pinned_version
@@ -159,13 +160,18 @@ class Terminal:
         self.stop = stop
         self.next = 0
 
-    @contextmanager
     def rows(self, path, params):
+        return self._rows(path, params, live=False)
+
+    def live_rows(self, path, params):
+        return self._rows(path, params, live=True)
+
+    @contextmanager
+    def _rows(self, path, params, *, live):
         wait = self.next - monotonic_ns()
         if self.stop.is_set() or (wait > 0 and self.stop.wait(wait / 10**9)):
             raise InterruptedError
         check_managed_grants()
-        self.next = monotonic_ns() + self.cfg.interval_ms * 10**6
         # Finish download before opening any SQLite write transaction. A
         # private anonymous temporary file bounds Python memory even on SPX.
         with TemporaryFile(dir=self.base) as temp:
@@ -174,6 +180,7 @@ class Terminal:
             query = urlencode({**params, "format": "csv"})
             deadline = monotonic_ns() + 180 * 10**9
             with (
+                nullcontext() if live else dispatch("thetadata"),
                 observe("thetadata") as facts,
                 closing(
                     http.client.HTTPConnection(
@@ -181,6 +188,7 @@ class Terminal:
                     )
                 ) as conn,
             ):
+                self.next = monotonic_ns() + self.cfg.interval_ms * 10**6
                 conn.request(
                     "GET",
                     "/v3/option/" + path + "?" + query,

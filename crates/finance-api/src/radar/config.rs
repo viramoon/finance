@@ -33,6 +33,11 @@ pub struct Config {
 #[derive(Clone, Debug, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Theta {
+    /// Separate opt-in for local, non-display quote diagnostics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) quotes: Option<super::quote_stream::Plan>,
+    #[serde(skip)]
+    pub(super) quote_dir: Option<std::path::PathBuf>,
     pub access: ProductPolicy,
     /// An independent, opt-in long-lived record, including sub-threshold trades.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -212,6 +217,9 @@ impl Config {
             ensure!(
                 permitted(&t.access, "thetadata", "options")
                     && !(t.history_only && t.capture_trades)
+                    && t.quotes
+                        .as_ref()
+                        .is_none_or(|plan| !t.history_only && plan.valid())
                     && t.http_port != 0
                     && t.stream_port != 0
                     && t.http_port != t.stream_port
@@ -254,8 +262,7 @@ impl Config {
     }
 }
 
-/// Sampled by the supervisor out of the market-data process. An unset
-/// variable preserves the standalone collector's existing local policy.
+/// Sampled by the supervisor. No observation means no discretionary I/O.
 #[derive(Clone, Debug)]
 pub(super) struct BackfillHealth(pub Option<std::path::PathBuf>);
 
@@ -276,6 +283,15 @@ struct Sample {
     ibkr_ready: bool,
     #[serde(rename = "theta_ready")]
     _theta_ready: bool,
+    #[serde(default, deserialize_with = "present_flag")]
+    databento_ready: Option<bool>,
+    #[serde(default, deserialize_with = "present_flag")]
+    realtime_ready: Option<bool>,
+}
+
+// v1 omits the new fields. An explicit null is not an omitted flag.
+fn present_flag<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(input).map(Some)
 }
 
 impl BackfillHealth {
@@ -291,11 +307,20 @@ impl BackfillHealth {
     /// suspend background work. They must never suppress live subscriptions.
     pub fn available(&self, now: i64) -> bool {
         let Some(path) = self.0.as_ref() else {
-            return true;
+            return false;
         };
         Self::read(path).is_ok_and(|s| {
             const GIB: u64 = 1 << 30;
-            s.schema == "production-backfill.v1"
+            let valid = match s.schema.as_str() {
+                "production-backfill.v1" => {
+                    s.databento_ready.is_none() && s.realtime_ready.is_none()
+                }
+                "production-backfill.v2" => {
+                    s.databento_ready.is_some() && s.realtime_ready == Some(true)
+                }
+                _ => false,
+            };
+            valid
                 && s.observed > 0
                 && s.observed <= now
                 && now < s.valid_until
@@ -310,6 +335,23 @@ impl BackfillHealth {
                 && s.clock_error <= 1
                 && s.ibkr_ready
         })
+    }
+
+    pub async fn acquire(&self) -> Option<std::fs::File> {
+        let signal = self.clone();
+        tokio::task::spawn_blocking(move || signal.try_slot(chrono::Utc::now().timestamp()))
+            .await
+            .ok()?
+    }
+
+    /// Same nonblocking flock as Python. The signal itself is atomically
+    /// replaced, so its inode cannot be used for interprocess exclusion.
+    pub fn try_slot(&self, now: i64) -> Option<std::fs::File> {
+        let root = std::path::Path::new("/");
+        let run = self.0.as_ref()?.strip_prefix(root).ok()?.parent()?;
+        let _parent = crate::read_store::private_directory(root, run, false).ok()??;
+        let slot = crate::read_store::lock_directory(root, &run.join("history-slot")).ok()?;
+        self.available(now).then_some(slot)
     }
 
     fn read(path: &std::path::Path) -> Result<Sample> {

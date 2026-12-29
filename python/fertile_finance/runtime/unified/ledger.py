@@ -1,0 +1,477 @@
+"""Append-only research intents, execution evidence and independent reviews.
+
+The mutable head is installed last. Interrupted writes are unreferenced, so the
+reader can never combine part of one attempt with another review.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from hashlib import sha256
+import zlib
+import time
+
+from ..lab_files import decode, check, digest, encode, load, locked, optional, store
+from ..strategy_library import _private, _read as _bytes, _write
+from .data import require, utc
+from .forms import ID, SHA, feedback, plain, reference, slug, validated_exhibits
+
+LIMIT = 3 * 1024**2
+EMPTY = dict(status="pending", observation="", impact="", follow_up="")
+REVIEW = {"reject", "revise", "retain", "inconclusive"}
+
+
+def _object(root, path, value):
+    key = digest(value)
+    require(len(encode(value)) <= 4 * 1024**2, "private study object too large")
+    store(root, f"{path}/objects/{key}.json", value)
+    return key
+
+
+def _read(folder, key):
+    check(isinstance(key, str) and SHA.fullmatch(key), "conflict")
+    item = load(folder / "objects" / (key + ".json"))
+    check(key == digest(item), "conflict")
+    return item
+
+
+def _head(folder):
+    return optional(folder / "head.json") or {"rounds": [], "pending": None}
+
+
+def _summary(header, rows):
+    return {**header, "rounds": rows}
+
+
+def _checked(row):
+    return {**row, "digest": digest(row)}
+
+
+def _round(folder, node):
+    intent = _read(folder, node["intent"])
+    outcome = _read(folder, node["outcome"])
+    check(outcome["intent"] == node["intent"], "conflict")
+    review = node.get("review")
+    if review is None:
+        decision = dict(
+            verdict="pending",
+            finding="",
+            counterexample="",
+            next_step="",
+            feedback=dict(framework=EMPTY, data=EMPTY),
+        )
+    else:
+        decision = _read(folder, review)
+        check(decision.pop("outcome") == node["outcome"], "conflict")
+    record = _checked({**intent["display"], **outcome["display"], **decision})
+    check(record["digest"] == node["digest"], "conflict")
+    return record
+
+
+def _history(folder, head):
+    rows = []
+    parent = None
+    for i, node in enumerate(head["rounds"], 1):
+        r = _round(folder, node)
+        check(r["number"] == i and r["parent"] == parent, "conflict")
+        check(r["verdict"] != "pending" or i == len(head["rounds"]), "conflict")
+        parent = r["digest"]
+        rows.append(r)
+    return rows
+
+
+def _folders(root):
+    parent = root / "studies"
+    if parent.exists() or parent.is_symlink():
+        _private(parent, directory=True)
+        for f in sorted(parent.iterdir()):
+            check(ID.fullmatch(f.name), "conflict")
+            _private(f, directory=True)
+            if (f / "header.json").exists():
+                yield f
+
+
+def _header(folder):
+    hdr = load(folder / "header.json")
+    check(
+        hdr["id"] == folder.name
+        and set(hdr) == {"id", "title", "question", "documents"},
+        "conflict",
+    )
+    return hdr
+
+
+def _root(scope, models, studies, more=None):
+    return dict(
+        schema="strategy-studies.v1",
+        scope=scope,
+        studies=studies,
+        models=models,
+        next_cursor=more,
+    )
+
+
+def read_studies(root, scope, models, *, cursor=None, paged=True):
+    """Read under the caller's lab lock. Pages are bounded at complete rounds."""
+    states = []
+    queue = []
+    headers = {}
+    for f in _folders(root):
+        h = _header(f)
+        head = _head(f)
+        nodes = head["rounds"]
+        if not nodes:
+            continue
+        states.append([h, [n["digest"] for n in nodes]])
+        headers[f.name] = h
+        for n, node in enumerate(nodes):
+            queue.append(
+                (
+                    node["registered_at"],
+                    f.name,
+                    n,
+                    f,
+                    node,
+                    nodes[n - 1]["digest"] if n else None,
+                )
+            )
+    stamp = digest([scope, models, states])
+    queue.sort(reverse=True)
+    if cursor is not None:
+        check(isinstance(cursor, str) and SHA.fullmatch(cursor))
+        offset = next(
+            (
+                i
+                for i, t in enumerate(queue)
+                if digest([stamp, t[4]["digest"]]) == cursor
+            ),
+            None,
+        )
+        check(offset is not None, "conflict")
+        queue = queue[offset:]
+    size = len(encode(_root(scope, models, []))) + 256
+    rows: dict[str, list] = {}
+    more = None
+    for registered, id, n, f, node, parent in queue:
+        r = _round(f, node)
+        check(
+            r["number"] == n + 1
+            and r["registered_at"] == registered
+            and r["parent"] == parent,
+            "conflict",
+        )
+        extra = len(encode(r)) + 2
+        if id not in rows:
+            extra += len(encode(_summary(headers[id], []))) + 2
+        if paged and (
+            size + extra > LIMIT
+            or (id not in rows and len(rows) == 50)
+            or len(rows.get(id, [])) == 64
+        ):
+            check(rows, "conflict")
+            more = digest([stamp, r["digest"]])
+            break
+        size += extra
+        rows.setdefault(id, []).append(r)
+    result = _root(
+        scope,
+        models,
+        [
+            _summary(headers[k], sorted(v, key=lambda x: x["number"]))
+            for k, v in rows.items()
+        ],
+        more,
+    )
+    check(not paged or len(encode(result)) <= LIMIT, "conflict")
+    return result
+
+
+def recoverable(root):
+    """Discover interrupted attempts and reviews without reading arbitrary logs."""
+    out = []
+    with locked(root):
+        for folder in _folders(root):
+            head = _head(folder)
+            node = head["pending"]
+            state = "execution"
+            if not node:
+                if not head["rounds"] or head["rounds"][-1].get("review"):
+                    continue
+                node = head["rounds"][-1]
+                state = "review"
+            intent = _read(folder, node["intent"])
+            out.append(
+                dict(
+                    id=folder.name,
+                    intent=node["intent"],
+                    state=state,
+                    registered_at=intent["display"]["registered_at"],
+                    failures=[_read(folder, k)["kind"] for k in node["failures"]],
+                )
+            )
+    return out
+
+
+MAX_SERIES = 128 * 1024**2
+
+
+def _save_series(folder, series):
+    # Only derived labels, diagnostics and paths. Never copy a user's intermediate
+    # factors: a custom identity function might return the underlying price.
+    raw = encode({k: v for k, v in series.items() if k != "intermediate"})
+    if len(raw) > MAX_SERIES:
+        return None
+    key = sha256(raw).hexdigest()
+    target = folder / "objects" / (key + ".series")
+    if target.exists():
+        _load_series(folder, key)
+    else:
+        _write(target, zlib.compress(raw, level=4))
+    return key
+
+
+def _load_series(folder, key):
+    require(
+        isinstance(key, str) and SHA.fullmatch(key),
+        "no retained derived series for this round",
+    )
+    block = _bytes(folder / "objects" / (key + ".series"), MAX_SERIES + 1024**2)
+    reader = zlib.decompressobj()
+    raw = reader.decompress(block, MAX_SERIES + 1)
+    check(
+        len(raw) <= MAX_SERIES
+        and reader.eof
+        and not reader.unused_data
+        and sha256(raw).hexdigest() == key,
+        "conflict",
+    )
+    return decode(raw)
+
+
+class Ledger:
+    def __init__(self, root: Path, id, *, title=None, question=None, documents=None):
+        self.root = root
+        self.path = "studies/" + slug(id)
+        self.folder = root / self.path
+        with locked(root):
+            if title is not None or question is not None or documents is not None:
+                refs = [reference(**d) for d in (documents or [])]
+                require(
+                    len(refs) <= 32 and len(set(map(digest, refs))) == len(refs),
+                    "invalid document links",
+                )
+                header = dict(
+                    id=id,
+                    title=plain(title, 256),
+                    question=plain(question),
+                    documents=refs,
+                )
+                store(root, self.path + "/header.json", header)
+            self.header = _header(self.folder)
+
+    def put(self, value):
+        return _object(self.root, self.path, value)
+
+    def head(self, head):
+        store(self.root, self.path + "/head.json", head, replace=True)
+
+    def snapshot(self):
+        with locked(self.root):
+            return _summary(self.header, _history(self.folder, _head(self.folder)))
+
+    def rounds(self):
+        return self.snapshot()["rounds"]
+
+    def pending(self):
+        with locked(self.root):
+            node = _head(self.folder)["pending"]
+            if not node:
+                return None
+            return {
+                **_read(self.folder, node["intent"]),
+                "intent": node["intent"],
+                "failures": [_read(self.folder, k) for k in node["failures"]],
+            }
+
+    def register(self, plan, details, *, resume=False):
+        with locked(self.root):
+            head = _head(self.folder)
+            rows = _history(self.folder, head)
+            prev = rows[-1] if rows else None
+            require(
+                not prev or prev["verdict"] != "pending",
+                "review the completed round first",
+            )
+            pending = head["pending"]
+            if pending:
+                intent = _read(self.folder, pending["intent"])
+                require(
+                    resume and digest(plan) == digest(intent["plan"]),
+                    "different intent pending; resume it or record an abort",
+                )
+                require(
+                    not details
+                    or details == {k: intent["display"][k] for k in details},
+                    "research intent changed",
+                )
+                return pending["intent"]
+            require(not resume, "no pending intent to resume")
+            display = dict(
+                number=len(rows) + 1,
+                parent=prev["digest"] if prev else None,
+                registered_at=utc(time.time_ns()),
+                **details,
+            )
+            key = self.put(dict(header=digest(self.header), plan=plan, display=display))
+            head["pending"] = dict(intent=key, failures=[])
+            self.head(head)
+            return key
+
+    def failed(self, key, exc):
+        # Never copy arbitrary exception strings, source, file paths or private records.
+        with locked(self.root):
+            head = _head(self.folder)
+            pending = head["pending"]
+            if pending and pending["intent"] == key:
+                pending["failures"].append(
+                    self.put(
+                        dict(
+                            intent=key,
+                            at=utc(time.time_ns()),
+                            kind=type(exc).__name__[:96],
+                        )
+                    )
+                )
+                self.head(head)
+
+    def _commit(self, head, node, review=None):
+        if review:
+            node["review"] = self.put(dict(outcome=node["outcome"], **review))
+        intent = _read(self.folder, node["intent"])
+        result = _read(self.folder, node["outcome"])
+        preview = {
+            **intent["display"],
+            **result["display"],
+            **(
+                review
+                or dict(
+                    verdict="pending",
+                    finding="",
+                    counterexample="",
+                    next_step="",
+                    feedback=dict(framework=EMPTY, data=EMPTY),
+                )
+            ),
+        }
+        require(
+            len(encode(_summary(self.header, [preview]))) < LIMIT - 128 * 1024,
+            "one complete round exceeds the Web page budget",
+        )
+        node["digest"] = digest(preview)
+        record = _round(self.folder, node)
+        self.head(head)
+        return record
+
+    def _finish(self, head, key, display, metrics, review=None, series=None):
+        node = head["pending"]
+        require(node and node["intent"] == key, "intent no longer pending")
+        intent = _read(self.folder, key)
+        require(intent["header"] == digest(self.header), "changed research question")
+        display = dict(display, failure_count=len(node["failures"]))
+        node["outcome"] = self.put(
+            dict(
+                intent=key,
+                failures=node["failures"],
+                display=display,
+                metrics=self.put(metrics),
+                series=_save_series(self.folder, series) if series else None,
+            )
+        )
+        node["registered_at"] = intent["display"]["registered_at"]
+        head["pending"] = None
+        head["rounds"].append(node)
+        return self._commit(head, node, review)
+
+    def finish(self, key, display, metrics, series=None):
+        validated_exhibits(display["exhibits"])
+        with locked(self.root):
+            return self._finish(
+                _head(self.folder), key, display, metrics, series=series
+            )
+
+    def retained(self, number):
+        with locked(self.root):
+            require(
+                type(number) is int and number > 0, "expected a positive round number"
+            )
+            node = _head(self.folder)["rounds"][number - 1]
+            _round(self.folder, node)
+            outcome = _read(self.folder, node["outcome"])
+            return _read(self.folder, node["intent"])["plan"], outcome.get("series")
+
+    def series(self, key):
+        return _load_series(self.folder, key)
+
+    def metrics(self, number):
+        with locked(self.root):
+            require(
+                type(number) is int and number > 0, "expected a positive round number"
+            )
+            node = _head(self.folder)["rounds"][number - 1]
+            return _read(self.folder, _read(self.folder, node["outcome"])["metrics"])
+
+    def abort(self, *, reason, framework, data, next_step, counterexample):
+        decision = dict(
+            verdict="aborted",
+            finding=plain(reason),
+            counterexample=plain(counterexample),
+            next_step=plain(next_step),
+            feedback=feedback(framework, data, "aborted"),
+        )
+        with locked(self.root):
+            head = _head(self.folder)
+            require(head["pending"], "no pending execution to abort")
+            key = head["pending"]["intent"]
+            intent = _read(self.folder, key)
+            sample = intent["plan"]["sample"]
+            display = dict(
+                scope=digest(intent["plan"]),
+                data={**sample, "validation_start": sample["start"]},
+                trials=[],
+                models=[],
+                venue="local_worker",
+                exhibits=[],
+            )
+            return self._finish(head, key, display, {}, decision)
+
+    def review(
+        self,
+        *,
+        verdict,
+        finding,
+        counterexample,
+        next_step,
+        framework,
+        data,
+        intent=None,
+    ):
+        require(verdict in REVIEW, "unknown review decision")
+        decision = dict(
+            verdict=verdict,
+            finding=plain(finding),
+            counterexample=plain(counterexample),
+            next_step=plain(next_step),
+            feedback=feedback(framework, data, verdict),
+        )
+        with locked(self.root):
+            head = _head(self.folder)
+            require(
+                head["rounds"] and not head["pending"], "no completed round to review"
+            )
+            node = head["rounds"][-1]
+            require(
+                not node.get("review") and (intent is None or intent == node["intent"]),
+                "round already reviewed or superseded",
+            )
+            _round(self.folder, node)
+            return self._commit(head, node, decision)

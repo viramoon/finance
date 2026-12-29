@@ -58,6 +58,28 @@ def _ts_ns(iso_utc: str) -> int:
 
 
 class IngestWatermarksStatusTests(unittest.TestCase):
+    def test_dated_future_gaps_are_preserved_for_ib_only(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "minutes-v1.sqlite"
+            with closing(sqlite3.connect(db_path)) as db, db:
+                db.executescript((SQL_DIR / "market-minutes.sql").read_text())
+                db.executemany(
+                    """INSERT INTO jobs(day,symbol,venue,asset,source,expected,state,cause)
+                       VALUES ('2025-11-28',?,'CME','future','ibkr',1380,'retry','pacing')""",
+                    [(s,) for s in ("6E-20251215", "6E-20250230", "6E", "9X-20251215")],
+                )
+            db_path.chmod(0o600)
+            (row,) = summarize_production_watermarks(root, sources=("ib",))
+            self.assertEqual(row["sample_gap_symbols"], ["6E-20251215"])
+        self.assertTrue(valid_gap_symbol("6E-20251215"))
+        self.assertEqual(
+            sanitize_gap_symbols(
+                ["6E-20251215", "ES-20251219", "SPX"], allow_futures=False
+            ),
+            ["SPX"],
+        )
+
     def test_closed_token_validators_match_web_production_rules(self) -> None:
         for good_slug in ("rate_limit", "settled_sparse", "pacing", "not-entitled-v2"):
             self.assertTrue(valid_cause_slug(good_slug), good_slug)

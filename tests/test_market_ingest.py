@@ -64,6 +64,9 @@ def series(source: str, channel: str):
 
 class MarketIngestTests(unittest.TestCase):
     def setUp(self):
+        from history_health import supervisor
+
+        self.health = supervisor(self)
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.base = radar_root(self.root, create=True)
         self.u = self.private(
@@ -128,7 +131,11 @@ class MarketIngestTests(unittest.TestCase):
             capture_output=True,
             timeout=60,
             text=True,
-            env={"FINANCE_PYTHON": sys.executable, "PATH": os.defpath},
+            env={
+                "FINANCE_PYTHON": sys.executable,
+                "PATH": os.defpath,
+                "FINANCE_BACKFILL_HEALTH": str(self.health),
+            },
         )
 
     def test_legacy_drive_recovers_only_verified_licensed_partitions(self):

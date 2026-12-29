@@ -91,6 +91,9 @@ def state(book, ms, age=2000):
 
 class HistoryTest(unittest.TestCase):
     def setUp(self):
+        from history_health import supervisor
+
+        supervisor(self)
         self.home = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.db = self.enterContext(closing(sqlite3.connect(":memory:")))
         self.cfg = Settings("synthetic", ("SYN",))

@@ -24,7 +24,7 @@ use finance_collector::{
         exact, valid_root,
     },
 };
-use finance_ib::market::option_market_time;
+use finance_ib::market::{future_spec, option_market_time};
 use regex::Regex;
 use rusqlite::{Connection, OptionalExtension, params};
 use rust_decimal::Decimal;
@@ -370,21 +370,16 @@ pub(crate) fn normalize_cause_slug(raw: &str) -> String {
     }
 }
 
-pub(crate) fn valid_gap_symbol(symbol: &str) -> bool {
-    (1..=24).contains(&symbol.len())
-        && symbol.as_bytes()[0].is_ascii_uppercase()
+fn valid_gap_symbol(symbol: &str, source: WatermarkSource) -> bool {
+    valid_root(symbol)
         && !symbol.ends_with(['.', '-'])
-        && !symbol.contains("..")
-        && symbol
-            .bytes()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, b'.' | b'-'))
-        && !symbol
-            .strip_prefix("DU")
-            .or_else(|| symbol.strip_prefix('U'))
-            .is_some_and(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()))
+        && (source == WatermarkSource::Ib || future_spec(symbol).is_none())
 }
 
-fn sanitize_gap_symbols(candidates: impl IntoIterator<Item = String>) -> Vec<String> {
+fn sanitize_gap_symbols(
+    candidates: impl IntoIterator<Item = String>,
+    source: WatermarkSource,
+) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for raw in candidates {
@@ -392,7 +387,7 @@ fn sanitize_gap_symbols(candidates: impl IntoIterator<Item = String>) -> Vec<Str
             continue;
         }
         let token = raw.split(':').next().unwrap_or("").trim();
-        if valid_gap_symbol(token) && seen.insert(token.to_owned()) {
+        if valid_gap_symbol(token, source) && seen.insert(token.to_owned()) {
             out.push(token.to_owned());
             if out.len() >= MAX_GAP_SYMBOLS {
                 break;
@@ -1055,7 +1050,7 @@ fn summarize_ib_source(
         while let Some(r) = rows.next()? {
             let day_str: String = r.get(0)?;
             let symbol: String = r.get(1)?;
-            if !valid_gap_symbol(&symbol) {
+            if !valid_gap_symbol(&symbol, WatermarkSource::Ib) {
                 continue;
             }
             let Ok(session_date) = day_str.parse::<NaiveDate>() else {
@@ -1184,7 +1179,7 @@ fn summarize_ib_source(
         next_retry_due_ms: effective_due_ms,
         next_retry_at: retry_dt_from_ms(effective_due_ms, now.utc),
         backlog_by_cause: finalize_backlog(raw_backlog),
-        sample_gap_symbols: sanitize_gap_symbols(gap_candidates),
+        sample_gap_symbols: sanitize_gap_symbols(gap_candidates, WatermarkSource::Ib),
     }))
 }
 
@@ -1328,7 +1323,7 @@ fn summarize_options_source(
         while let Some(r) = rows.next()? {
             let day_s: String = r.get(0)?;
             let root_sym: String = r.get(1)?;
-            if !valid_gap_symbol(&root_sym) {
+            if !valid_gap_symbol(&root_sym, WatermarkSource::Options) {
                 continue;
             }
             let Ok(session_date) = day_s.parse::<NaiveDate>() else {
@@ -1435,7 +1430,7 @@ fn summarize_options_source(
         next_retry_due_ms,
         next_retry_at: retry_dt_from_ms(next_retry_due_ms, now.utc),
         backlog_by_cause: finalize_backlog(raw_backlog),
-        sample_gap_symbols: sanitize_gap_symbols(gap_candidates),
+        sample_gap_symbols: sanitize_gap_symbols(gap_candidates, WatermarkSource::Options),
     }))
 }
 
@@ -1565,7 +1560,7 @@ fn summarize_tape_source(
             let day_s: String = r.get(0)?;
             let raw_sym: String = r.get(1)?;
             let sym = raw_sym.split(':').next().unwrap_or("").to_owned();
-            if !valid_gap_symbol(&sym) {
+            if !valid_gap_symbol(&sym, WatermarkSource::Tape) {
                 continue;
             }
             let Ok(session_date) = day_s.parse::<NaiveDate>() else {
@@ -1685,7 +1680,7 @@ fn summarize_tape_source(
         next_retry_due_ms: None,
         next_retry_at: None,
         backlog_by_cause: finalize_backlog(raw_backlog),
-        sample_gap_symbols: sanitize_gap_symbols(gap_candidates),
+        sample_gap_symbols: sanitize_gap_symbols(gap_candidates, WatermarkSource::Tape),
     }))
 }
 
@@ -1830,7 +1825,7 @@ pub(crate) async fn radar_watermarks(
     if !(1..=usize::from(MAX_DRILLDOWN_LIMIT)).contains(&drilldown_limit)
         || q.symbol
             .as_deref()
-            .is_some_and(|s| !valid_root(s) || !valid_gap_symbol(s))
+            .is_some_and(|s| !valid_gap_symbol(s, q.source.unwrap_or(WatermarkSource::Ib)))
         || q.start
             .is_some_and(|s| s < NaiveDate::from_ymd_opt(2007, 1, 1).unwrap() || s > now.day)
         || q.end.is_some_and(|e| e > now.day)
@@ -2025,9 +2020,8 @@ pub(crate) async fn radar_option_overlay(
     let now = Clock::at(Utc::now(), &cfg);
 
     let max_contracts = usize::from(q.max_contracts.unwrap_or(DEFAULT_OVERLAY_CONTRACTS));
-    if !valid_root(&q.symbol)
-        || q.symbol.starts_with("VX-")
-        || !valid_gap_symbol(&q.symbol)
+    if q.symbol.starts_with("VX-")
+        || !valid_gap_symbol(&q.symbol, WatermarkSource::Options)
         || q.session_date < NaiveDate::from_ymd_opt(2012, 1, 1).unwrap()
         || q.session_date > now.day
         || q.expiry.is_some_and(|exp| exp < q.session_date)
@@ -2553,4 +2547,92 @@ pub(crate) fn routes() -> Router<AppState> {
             "/api/v1/market/radar/option-overlay",
             get(radar_option_overlay),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::radar::tests::cfg;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[tokio::test]
+    async fn dated_cme_gap_reaches_samples_and_filtered_partition_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        read_store::private_directory(root, Path::new("market-radar"), true).unwrap();
+        let path = root.join("market-radar/minutes-v1.sqlite");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(include_str!("../../../../sql/market-minutes.sql"))
+            .unwrap();
+        db.execute_batch(
+            "INSERT INTO handoff VALUES(1,1,NULL,'synthetic','hash','2025-11-28','2025-11-28','2025-11-28','roster',0,1,'{}');
+             INSERT INTO jobs(day,symbol,venue,asset,source,expected,state,cause,tries)
+             VALUES ('2025-11-28','6E-20251215','CME','future','ibkr',1380,'retry','pacing',2);"
+        ).unwrap();
+        drop(db);
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        let ctx = RadarReaderContext {
+            root: root.into(),
+            config: cfg(),
+            limit: Arc::new(tokio::sync::Semaphore::new(1)),
+        };
+        let read = |source, symbol: &str| {
+            radar_watermarks(
+                State(AppState {
+                    data_root: root.into(),
+                    research_root: root.join("research"),
+                }),
+                Some(Extension(Some(ctx.clone()))),
+                None,
+                Ok(Query(RadarWatermarksQuery {
+                    source,
+                    symbol: Some(symbol.into()),
+                    start: None,
+                    end: None,
+                    limit: None,
+                })),
+            )
+        };
+        for source in [Some(WatermarkSource::Ib), None] {
+            let Json(response) = read(source, "6E-20251215")
+                .await
+                .map_err(|err| err.0)
+                .unwrap();
+            assert_eq!(response.sources[0].sample_gap_symbols, ["6E-20251215"]);
+            assert_eq!(response.partitions.len(), 1);
+            let row = &response.partitions[0];
+            assert_eq!(row.symbol, "6E-20251215");
+            assert_eq!(row.attempt_count, 2);
+            assert_eq!(row.failure_cause.as_deref(), Some("pacing"));
+        }
+        for invalid in ["6E", "6E-20250230", "9X-20251215", "SYN.", "DU123"] {
+            assert_eq!(
+                read(None, invalid).await.unwrap_err().0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+        for symbol in ["6E-20251215", "ES-20251219", "VXM-20251217"] {
+            let query = OptionOverlayQuery {
+                symbol: symbol.into(),
+                session_date: "2025-11-28".parse().unwrap(),
+                minute: None,
+                bar_close_ns: None,
+                expiry: None,
+                max_contracts: None,
+            };
+            assert_eq!(
+                radar_option_overlay(Some(Extension(Some(ctx.clone()))), None, Ok(Query(query)))
+                    .await
+                    .unwrap_err()
+                    .0,
+                StatusCode::BAD_REQUEST
+            );
+            for source in [WatermarkSource::Options, WatermarkSource::Tape] {
+                assert_eq!(
+                    read(Some(source), symbol).await.unwrap_err().0,
+                    StatusCode::BAD_REQUEST
+                );
+            }
+        }
+    }
 }

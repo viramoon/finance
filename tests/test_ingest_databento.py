@@ -76,6 +76,9 @@ def second(symbol, n):
 
 class Equities(unittest.TestCase):
     def setUp(self):
+        from history_health import supervisor
+
+        supervisor(self)
         self.base = Path(self.enterContext(TemporaryDirectory()))
         self.config = self.base / "config"
         storage_paths = dict(

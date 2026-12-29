@@ -13,6 +13,7 @@ import sys
 from threading import Event, Thread
 
 from ..core.source_events import record
+from ..data_layer.backfill import Deferred
 from ..data_layer.history_archive import History, PublicationBudget
 from ..data_layer.ingest_archive import SeedValidationRequired, publish
 from ..data_layer.ingest_minutes import MINUTES, NY, initialize, ledger, radar_root
@@ -322,6 +323,9 @@ def run(args):
                         if report["due"] or (args.follow and latest(root) > day)
                         else 60
                     )
+                except Deferred as exc:
+                    report = {"day": str(day), "waiting": str(exc)}
+                    delay = 3
                 except (
                     OSError,
                     http.client.HTTPException,

@@ -21,6 +21,7 @@ from zipfile import BadZipFile, ZipFile
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from .backfill import dispatch
 from .collector_store import ensure_dir, fsync_dir
 from ..core.epoch import EPOCH, unix_nanos
 from ..core.history_paths import history_path, validate_history_root
@@ -39,16 +40,26 @@ _NS_PER_DAY = CRYPTO_INTERVAL_MS["1d"] * _NS_PER_MS
 _IO_BLOCK_BYTES = 1024 * 1024
 _MAX_CANDLE_BYTES = 8 * _IO_BLOCK_BYTES
 _TRADE_BATCH_ROWS = 64 * 1024
-_TRADE_HEADER = ("id", "price", "qty", "quoteqty", "time", "isbuyermaker", "isbestmatch")
-_TRADE_SCHEMA = pa.schema([
-    pa.field("trade_id", pa.string(), nullable=False),
-    pa.field("ts_ns", pa.int64(), nullable=False),
-    pa.field("price", pa.string(), nullable=False),
-    pa.field("quantity", pa.string(), nullable=False),
-    pa.field("quote_quantity", pa.string(), nullable=False),
-    pa.field("is_buyer_maker", pa.bool_(), nullable=False),
-    pa.field("is_best_match", pa.bool_(), nullable=False),
-])
+_TRADE_HEADER = (
+    "id",
+    "price",
+    "qty",
+    "quoteqty",
+    "time",
+    "isbuyermaker",
+    "isbestmatch",
+)
+_TRADE_SCHEMA = pa.schema(
+    [
+        pa.field("trade_id", pa.string(), nullable=False),
+        pa.field("ts_ns", pa.int64(), nullable=False),
+        pa.field("price", pa.string(), nullable=False),
+        pa.field("quantity", pa.string(), nullable=False),
+        pa.field("quote_quantity", pa.string(), nullable=False),
+        pa.field("is_buyer_maker", pa.bool_(), nullable=False),
+        pa.field("is_best_match", pa.bool_(), nullable=False),
+    ]
+)
 
 
 class BinanceDisabled(ValueError):
@@ -61,7 +72,11 @@ class BinanceDisabled(ValueError):
 class CryptoHTTPError(ValueError):
     def __init__(self, venue: str, status_code: int):
         self.status_code = status_code
-        self.status = "region_restricted" if venue == "binance" and status_code == 451 else "http_error"
+        self.status = (
+            "region_restricted"
+            if venue == "binance" and status_code == 451
+            else "http_error"
+        )
         super().__init__(f"{venue} HTTP {status_code} ({self.status})")
 
 
@@ -73,6 +88,8 @@ def _require_binance(enabled: bool) -> None:
 @contextmanager
 def _public_http(method: str, url: str, body: bytes | None = None):
     endpoint = urlsplit(url)
+    if not endpoint.hostname or endpoint.scheme != "https":
+        raise ValueError("expected HTTPS crypto endpoint")
     connection = HTTPSConnection(endpoint.hostname, timeout=30)
     target = endpoint.path
     if endpoint.query:
@@ -84,7 +101,9 @@ def _public_http(method: str, url: str, body: bytes | None = None):
         connection.request(method, target, body=body, headers=headers)
         yield connection.getresponse()
     except HTTPException as exc:
-        raise ValueError(f"historical HTTP transport failure ({type(exc).__name__})") from None
+        raise ValueError(
+            f"historical HTTP transport failure ({type(exc).__name__})"
+        ) from None
     finally:
         connection.close()
 
@@ -109,7 +128,10 @@ def _binance_pair(symbol: str) -> str:
 
 def _check_ohlcv(values) -> tuple[str, ...]:
     fields = ("open", "high", "low", "close", "volume")
-    texts = tuple(DecimalText(value, field=field) for field, value in zip(fields, values, strict=True))
+    texts = tuple(
+        DecimalText(value, field=field)
+        for field, value in zip(fields, values, strict=True)
+    )
     open_, high, low, close, volume = (text.decimal for text in texts)
     if not (0 < low <= min(open_, close) <= max(open_, close) <= high and volume >= 0):
         raise ValueError("invalid crypto candle OHLCV")
@@ -119,7 +141,13 @@ def _check_ohlcv(values) -> tuple[str, ...]:
 class CryptoBars:
     """Public candle backfill. Query bounds are aligned candle opens in UTC milliseconds."""
 
-    def __init__(self, venue: str, *, binance_enabled: bool = False, http: Callable = _public_http):
+    def __init__(
+        self,
+        venue: str,
+        *,
+        binance_enabled: bool = False,
+        http: Callable = _public_http,
+    ):
         if venue not in _CANDLE_LIMIT:
             raise ValueError("expected hyperliquid or binance")
         self.venue = venue
@@ -133,18 +161,32 @@ class CryptoBars:
             return f"{symbol}-USD-PERP.HYPERLIQUID"
         return f"{_binance_pair(symbol)}.BINANCE"
 
-    def _request(self, symbol: str, interval: str, start: int, end: int, step: int) -> list:
+    def _request(
+        self, symbol: str, interval: str, start: int, end: int, step: int
+    ) -> list:
         if self.venue == "hyperliquid":
-            body = json.dumps({
-                "type": "candleSnapshot",
-                "req": {"coin": symbol, "interval": interval, "startTime": start, "endTime": end - 1},
-            }).encode("ascii")
+            body = json.dumps(
+                {
+                    "type": "candleSnapshot",
+                    "req": {
+                        "coin": symbol,
+                        "interval": interval,
+                        "startTime": start,
+                        "endTime": end - 1,
+                    },
+                }
+            ).encode("ascii")
             request = self._http("POST", _HYPERLIQUID_INFO, body)
         else:
-            query = urlencode({
-                "symbol": _binance_pair(symbol), "interval": interval,
-                "startTime": start, "endTime": end - 1, "limit": (end - start) // step,
-            })
+            query = urlencode(
+                {
+                    "symbol": _binance_pair(symbol),
+                    "interval": interval,
+                    "startTime": start,
+                    "endTime": end - 1,
+                    "limit": (end - start) // step,
+                }
+            )
             request = self._http("GET", f"{_BINANCE_KLINES}?{query}")
         with request as response:
             _require_ok(self.venue, response)
@@ -158,9 +200,17 @@ class CryptoBars:
 
     def _unpack(self, row, symbol: str, interval: str) -> tuple:
         if self.venue == "hyperliquid":
-            if isinstance(row, dict) and row.get("s") == symbol and row.get("i") == interval:
+            if (
+                isinstance(row, dict)
+                and row.get("s") == symbol
+                and row.get("i") == interval
+            ):
                 try:
-                    return row["t"], row["T"], tuple(row[key] for key in ("o", "h", "l", "c", "v"))
+                    return (
+                        row["t"],
+                        row["T"],
+                        tuple(row[key] for key in ("o", "h", "l", "c", "v")),
+                    )
                 except KeyError:
                     pass
         elif isinstance(row, list) and len(row) == 12:
@@ -168,7 +218,13 @@ class CryptoBars:
         raise ValueError(f"malformed {self.venue} candle")
 
     def fetch(
-        self, symbol: str, interval: str, start_ms: int, end_ms: int, *, now_ms: int,
+        self,
+        symbol: str,
+        interval: str,
+        start_ms: int,
+        end_ms: int,
+        *,
+        now_ms: int,
     ) -> list[dict]:
         """Return sorted collector rows for closed candles in the half-open open range."""
         if self.venue == "binance":
@@ -180,28 +236,43 @@ class CryptoBars:
         for value in (start_ms, end_ms, now_ms):
             unix_nanos(value * _NS_PER_MS if type(value) is int else None)
         if start_ms >= end_ms or start_ms % step or end_ms % step:
-            raise ValueError("crypto candle bounds must be increasing aligned UTC open times")
+            raise ValueError(
+                "crypto candle bounds must be increasing aligned UTC open times"
+            )
         end_ms = min(end_ms, now_ms - now_ms % step)
         by_open = {}
         for first in range(start_ms, end_ms, step * self.page_limit):
             last = min(end_ms, first + step * self.page_limit)
-            for row in self._request(symbol, interval, first, last, step):
+            with dispatch(self.venue):
+                rows = self._request(symbol, interval, first, last, step)
+            for row in rows:
                 opened, vendor_close, values = self._unpack(row, symbol, interval)
                 if type(opened) is not int or opened < 0 or opened % step:
                     raise ValueError(f"invalid {self.venue} candle open time")
                 if not first <= opened < last:
                     continue
                 closed = opened + step
-                valid_closes = (closed - 1, closed) if self.venue == "hyperliquid" else (closed - 1,)
+                valid_closes = (
+                    (closed - 1, closed)
+                    if self.venue == "hyperliquid"
+                    else (closed - 1,)
+                )
                 if type(vendor_close) is not int or vendor_close not in valid_closes:
                     raise ValueError(f"invalid {self.venue} candle close time")
                 open_, high, low, close, volume = _check_ohlcv(values)
                 bar = {
-                    "instrument": instrument, "ts_ns": unix_nanos(closed * _NS_PER_MS),
-                    "open": open_, "high": high, "low": low, "close": close, "volume": volume,
+                    "instrument": instrument,
+                    "ts_ns": unix_nanos(closed * _NS_PER_MS),
+                    "open": open_,
+                    "high": high,
+                    "low": low,
+                    "close": close,
+                    "volume": volume,
                 }
                 if by_open.setdefault(opened, bar) != bar:
-                    raise ValueError(f"conflicting {self.venue} candles at the same open time")
+                    raise ValueError(
+                        f"conflicting {self.venue} candles at the same open time"
+                    )
         return [by_open[opened] for opened in sorted(by_open)]
 
 
@@ -214,13 +285,15 @@ class TradeImportReport:
 
 
 def _get_archive_checksum(url: str, filename: str, http: Callable) -> str:
-    with http("GET", url + ".CHECKSUM") as response:
+    with dispatch("binance"), http("GET", url + ".CHECKSUM") as response:
         _require_ok("binance", response)
         raw = response.read(513)
     parts = raw.split()
     encoded = filename.encode("ascii")
     if (
-        len(raw) > 512 or len(parts) != 2 or not re.fullmatch(b"[a-fA-F0-9]{64}", parts[0])
+        len(raw) > 512
+        or len(parts) != 2
+        or not re.fullmatch(b"[a-fA-F0-9]{64}", parts[0])
         or parts[1] not in (encoded, b"*" + encoded)
     ):
         raise ValueError("invalid Binance archive checksum file")
@@ -229,7 +302,7 @@ def _get_archive_checksum(url: str, filename: str, http: Callable) -> str:
 
 def _download_archive(url: str, target: Path, checksum: str, http: Callable) -> None:
     digest = hashlib.sha256()
-    with http("GET", url) as response:
+    with dispatch("binance"), http("GET", url) as response:
         _require_ok("binance", response)
         with target.open("wb") as output:
             while chunk := response.read(_IO_BLOCK_BYTES):
@@ -247,7 +320,9 @@ def _archive_bool(value: str) -> bool:
 
 
 def _trade_row(fields: list[str], start_ns: int, ns_per_unit: int) -> dict:
-    trade_id, price_text, size_text, quote_text, timestamp, buyer_maker, best_match = fields
+    trade_id, price_text, size_text, quote_text, timestamp, buyer_maker, best_match = (
+        fields
+    )
     ts_ns = unix_nanos(U64Text(timestamp).integer * ns_per_unit)
     if not start_ns <= ts_ns < start_ns + _NS_PER_DAY:
         raise ValueError("trade outside archive day")
@@ -274,7 +349,11 @@ def _trade_batches(source, day: date):
     batch = []
     reader = csv.reader(source, strict=True)
     for line, fields in enumerate(reader, start=1):
-        if line == 1 and tuple(field.strip().lower().replace("_", "") for field in fields) == _TRADE_HEADER:
+        if (
+            line == 1
+            and tuple(field.strip().lower().replace("_", "") for field in fields)
+            == _TRADE_HEADER
+        ):
             continue
         try:
             row = _trade_row(fields, start_ns, ns_per_unit)
@@ -282,7 +361,9 @@ def _trade_batches(source, day: date):
             if trade_id <= previous_id:
                 raise ValueError("trade IDs must strictly increase")
         except ValueError as exc:
-            raise ValueError(f"invalid Binance archive trade on CSV line {line}: {exc}") from None
+            raise ValueError(
+                f"invalid Binance archive trade on CSV line {line}: {exc}"
+            ) from None
         previous_id = trade_id
         batch.append(row)
         if len(batch) == _TRADE_BATCH_ROWS:
@@ -293,7 +374,11 @@ def _trade_batches(source, day: date):
 
 
 def _write_trade_day(
-    archive: Path, staged_parquet: Path, day: date, schema: pa.Schema, csv_name: str,
+    archive: Path,
+    staged_parquet: Path,
+    day: date,
+    schema: pa.Schema,
+    csv_name: str,
 ) -> int:
     count = 0
     try:
@@ -309,7 +394,9 @@ def _write_trade_day(
                     writer.write_table(pa.Table.from_pylist(batch, schema=schema))
                     count += len(batch)
     except (BadZipFile, csv.Error, UnicodeError) as exc:
-        raise ValueError(f"unreadable Binance trade archive ({type(exc).__name__})") from None
+        raise ValueError(
+            f"unreadable Binance trade archive ({type(exc).__name__})"
+        ) from None
     if not count:
         raise ValueError("empty Binance trade archive")
     with staged_parquet.open("rb") as committed:
@@ -322,21 +409,33 @@ def _check_existing_trade_day(path: Path, metadata: dict[bytes, bytes]) -> None:
         schema = existing.schema_arrow
         fields = schema.metadata or {}
         if (
-            schema.remove_metadata() != _TRADE_SCHEMA or existing.metadata.num_rows == 0
+            schema.remove_metadata() != _TRADE_SCHEMA
+            or existing.metadata.num_rows == 0
             or any(fields.get(key) != value for key, value in metadata.items())
             or re.fullmatch(b"[a-f0-9]{64}", fields.get(b"archive_sha256", b"")) is None
         ):
-            raise ValueError("existing Binance trade partition has incompatible metadata")
+            raise ValueError(
+                "existing Binance trade partition has incompatible metadata"
+            )
 
 
 def import_binance_trades(
-    data_root: Path, symbol: str, start_date: date, end_date: date, *,
-    binance_enabled: bool = False, http: Callable = _public_http,
+    data_root: Path,
+    symbol: str,
+    start_date: date,
+    end_date: date,
+    *,
+    binance_enabled: bool = False,
+    http: Callable = _public_http,
 ) -> TradeImportReport:
     """Import inclusive UTC archive dates. Each published partition is a resume marker."""
     _require_binance(binance_enabled)
     _require_symbol(symbol)
-    if type(start_date) is not date or type(end_date) is not date or not EPOCH <= start_date <= end_date:
+    if (
+        type(start_date) is not date
+        or type(end_date) is not date
+        or not EPOCH <= start_date <= end_date
+    ):
         raise ValueError("expected an increasing inclusive range of UTC archive dates")
     unix_nanos((end_date - EPOCH).days * _NS_PER_DAY + _NS_PER_DAY - 1)
 
@@ -384,8 +483,12 @@ def import_binance_trades(
                     missing.append(day_text)
                     continue
                 try:
-                    schema = _TRADE_SCHEMA.with_metadata({**metadata, b"archive_sha256": checksum.encode("ascii")})
-                    count += _write_trade_day(archive, staged_parquet, day, schema, stem + ".csv")
+                    schema = _TRADE_SCHEMA.with_metadata(
+                        {**metadata, b"archive_sha256": checksum.encode("ascii")}
+                    )
+                    count += _write_trade_day(
+                        archive, staged_parquet, day, schema, stem + ".csv"
+                    )
                 finally:
                     archive.unlink(missing_ok=True)
                 os.replace(staged_parquet, output)

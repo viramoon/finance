@@ -1,0 +1,27 @@
+name: Finance 完整验证
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# The formal Wheel producer stays independent so that its run identity is verifiable.
+jobs:
+  api:
+    uses: ./.github/workflows/api.yml
+  source:
+    uses: ./.github/workflows/nautilus-source.yml
+  review:
+    uses: ./.github/workflows/nautilus-upstream.yml
+  summary:
+    needs: [api, source, review]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: 核对全部工作流的末步完成标记
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq -e 'keys == ["api", "review", "source"] and all(.[]; .result == "success" and .outputs.checked == "success")' <<< "$RESULTS"
+          echo "Finance ${GITHUB_SHA}" >> "$GITHUB_STEP_SUMMARY"

@@ -1,5 +1,9 @@
 # Finance 模块地图与故障入口
 
+研究想法从[开发数据、指标库与预测](unified-research.md)开始。实现由 runtime/unified 负责，测试用 test_unified_data、test_unified_ideas、test_unified_forecasts、test_unified_workflow。
+
+[本机下单前报价](adr/ADR-0300-private-pretrade-quotes.md)由 `runtime/pretrade_quotes.py`、`finance-api/src/radar/quote_stream.rs` 负责。核对本机双边报价运行 `test_pretrade_execution.py` 和 `cargo test --locked -p finance-api --lib quote_stream`。
+
 当前行情分工见 [ADR-0298](adr/ADR-0298-three-source-l1.md)。Theta 独占期权，IB 仅参考，Databento 独占股票和 ETF。生产机沿用总仓安装脚本。
 
 [四仓与部署](https://github.com/viramoon/fertile/blob/main/docs/agent-map.md) · [操作手册](../RUNBOOK.md) · [数学索引](math-index.md) · [研究样例和数据字典](study-evidence.md) · [许可](data-guard.md) · [架构](architecture.md)
@@ -53,6 +57,8 @@ sequenceDiagram
 
 ## 研究输入、分发与审核
 
+新研究草稿可声明[逐标的行情需求](integrations/research-market-requirements.md)。在数据持有机核验覆盖和口径，齐备后按原有 v4 协议冻结引用。
+
 |模块与入口|数据、权限和消费者|验证及恢复|
 |---|---|---|
 |需配置 · [历史拉取](historical-pull.md)、`data_layer/historical_{pull,catalog,crypto,equity,factors,records,research}`|按来源分代的历史 catalog，`convert_research_csv,session_calendar,replay_session` 负责中立转换、日历和冻结回放。FRED 版本和 French 日频按截止筛选。`research_catalog` 的 `dataset.json` 是经核准的日线数据集，`research_snapshot` 另编译研究快照|`historical_catalog`、`fred_vintages`、`replay_session`。同观测日仍多版时先按可见性解决，不覆盖旧代。时间、拆股与来源证据不全先隔离|
@@ -96,4 +102,4 @@ sequenceDiagram
 
 - `Cargo.lock`、`uv.lock`、`toolchain.env` 和 `rust-toolchain.toml` 固定依赖。`scripts/{build,native-build,smoke,setup-llvm,nautilus-audit,nautilus-wheel-ci}.sh`、`nautilus_*.py`、`sync-toolchain`、`verify-source` 负责构建身份和验收。[Nautilus](nautilus.md) 仅按已合入的公开嵌套指针构建，补丁登记见 `patches/nautilus.json`。[Rust ibapi 补丁](adr/ADR-0038-ibapi-market-data.md) 在公开仓库 viramoon/rust-ibapi 维护，workspace 以完整 Git 提交锁定。上游变更独立评审。禁止在研究 PR 修改 vendor、认证或手工改生成文件。
 - [配置](../config/README.md)、[策略](../strategies/README.md) 及 [研究数据](../catalog/README.md) 分开。历史月频动量的 `inputs,signals,ledger,metrics,run` 只维护原研究和注册，不作为运行策略。`adapters/mm_api`、`nodes` 中只含说明的条目仍为计划。`scripts/finance-*` 提供实有 CLI，私有探针和故障演练仅在独立获准环境执行。
-- [Finance CI](ci.md) 通过 `.github/workflows/ci.yml` 按需调用 api、nautilus-source、nautilus-wheel、nautilus-upstream，每次检查 data-guard、docs-check。`scripts/data_guard.py`、`export-*-review-*.sh`、`generate_synthetic_fixtures.py` 及 `.data-guard` 只核准来源可复现的合成文件。另跑 `scripts/check_python_static.py format` 和 `types`。API 契约由 `finance-api export-openapi` 与 `export-read-stream` 导出。上游合入后生成 Web 客户端，再更新 Frontend 与总仓指针。检查需用真实匹配版本，不能从未合入分支生成正式下游快照。
+- [Finance CI](ci.md) 在 `.github/workflows/ci.yml` 的同一作业检查文档、数据防护、静态、单测及相关契约。准备 bumpversion 时手动运行 full.yml 汇总 API、源码与上游审计，独立运行 nautilus-wheel.yml。`scripts/data_guard.py`、`export-*-review-*.sh`、`generate_synthetic_fixtures.py` 及 `.data-guard` 只核准来源可复现的合成文件。另跑 `scripts/check_python_static.py format` 和 `types`。API 契约由 `finance-api export-openapi` 与 `export-read-stream` 导出。上游合入后生成 Web 客户端，再更新 Frontend 与总仓指针。检查需用真实匹配版本，不能从未合入分支生成正式下游快照。

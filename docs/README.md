@@ -21,7 +21,7 @@
 
 ## 文档检查
 
-所有 PR 都要在描述中写明 `Closes #<号>` 和测试结果。文档工作流检查引入的 Git 对象、必需文件、文档非空、相对链接和 YAML。可在仓库根目录运行 `python -B -m unittest discover -s .github/tests -v` 复核门禁和源码构建工作流。
+所有 PR 都要在描述中写明 `Closes #<号>` 和测试结果。文档工作流检查引入的 Git 对象、必需文件、文档非空、相对链接和 YAML。安装 PyYAML 和 jq 后，可在仓库根目录运行 `python -B -m unittest discover -s .github/tests -v` 复核门禁和源码构建工作流。
 
 对于 `issue-<正整数>-init` 分支，PR 基准必须是检出合并提交的第一父提交，并提供完整的 40 位提交号。以该基准到合并结果的差异为准，只允许变更普通、不可执行的 `.md`、`.yaml` 和 `.yml` 文件。重命名同时检查原路径与新路径，禁止符号链接和子模块。未改动的业务代码不参与这项范围检查。
 
@@ -80,6 +80,8 @@ fertile 以 git submodule 引入 finance、web、frontend，agent 单独维护�
 - [分布式研究与验收](distributed-research.md) · [独立复算和预算边界](adr/ADR-0198-distributed-research.md) · [中断工作的本地预留](adr/ADR-0218-local-reservations.md)
 - [逐次执行与资源回执](execution-receipts.md) · [ADR-0267](adr/ADR-0267-execution-receipts.md)
 - [同预算搜索与反例](research-search.md)
+- [内部开发数据、因子、神经网络与逐轮研究](unified-research.md) · [托管与本机演练](hosted-neural.md) · [范围决策](adr/ADR-0333-unified-research.md)
+- [策略实验室、参数回测、信号及受控执行](strategy-lab.md)
 - [全市场覆盖核对与席位预演](research-coverage.md)
 - [Paper 故障回放与证据比较](paper-replay.md)
 - [跨市场、期权与流动性指标](market-context-metrics.md)

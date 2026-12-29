@@ -15,7 +15,7 @@ import stat
 import sys
 import time
 
-from . import execution, paper_gateway
+from . import execution, paper_gateway, pretrade_quotes
 from .execution_checks import Halt, require
 from .replay_wait import file_waiter
 
@@ -154,7 +154,7 @@ class Live:
         require(row is not None and int(row[0]) > self.armed_ns, "preapproval_signal")
 
 
-def follow(root, policy, plan, live, *, wait_for_input=None):
+def follow(root, policy, plan, live, market, *, wait_for_input=None):
     account, name, limits = live.identity
     directory = root / "finance-state/decisions"
     source_path = directory / "decisions.sqlite3"
@@ -185,11 +185,16 @@ def follow(root, policy, plan, live, *, wait_for_input=None):
         ctx.prec = 80
         with closing(sqlite3.connect(path)) as db:
             execution.initialize(db)
-            # Probe both independent sessions under exclusive ledger ownership.
+            # Probe the order channel and book under exclusive ledger ownership.
             # Unconfirmed orders require a separate reconciliation action.
             execution._active_decision(source, limits.plan_sha256)
             execution.preflight(
-                root, policy, next(iter(limits.contracts)), minute_plan=plan, live=live
+                root,
+                policy,
+                next(iter(limits.contracts)),
+                market,
+                minute_plan=plan,
+                live=live,
             )
             approved = execution._approved_minute(root, limits, source)
             execution._active_decision(source, limits.plan_sha256)
@@ -200,7 +205,7 @@ def follow(root, policy, plan, live, *, wait_for_input=None):
                 account,
                 limits,
                 True,
-                None,
+                market,
                 False,
                 300,
                 True,
@@ -214,6 +219,12 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     cli.add_argument("--policy", required=True, type=Path)
     cli.add_argument("--minute-plan", type=Path)
+    cli.add_argument(
+        "--quote-source", choices=("equs-mini", "ibkr-frozen"), default="equs-mini"
+    )
+    cli.add_argument(
+        "--quote-file", type=Path, help="private EQUS.MINI non-display grant"
+    )
     group = cli.add_mutually_exclusive_group(required=True)
     group.add_argument("--check", action="store_true")
     group.add_argument("--probe", action="store_true")
@@ -234,16 +245,27 @@ def main():
             require(args.minute_plan is not None, "live_minute_required")
             if args.follow:
                 live.authorize(sys.stdin.fileno())
+                market = pretrade_quotes.select(args.quote_source, args.quote_file)
                 with file_waiter(
                     root / "finance-state/decisions/decisions.sqlite3"
                 ) as wait:
                     follow(
-                        root, args.policy, args.minute_plan, live, wait_for_input=wait
+                        root,
+                        args.policy,
+                        args.minute_plan,
+                        live,
+                        market,
+                        wait_for_input=wait,
                     )
                 return 0
             symbol = next(iter(live.identity[2].contracts)) if args.probe else None
             result = execution.preflight(
-                root, args.policy, symbol, minute_plan=args.minute_plan, live=live
+                root,
+                args.policy,
+                symbol,
+                minute_plan=args.minute_plan,
+                live=live,
+                quote_selection=(args.quote_source, args.quote_file),
             )
         print(json.dumps(result), flush=True)
         return 0
