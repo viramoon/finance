@@ -65,6 +65,8 @@ class Controller:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS market_outbox(
                     generation TEXT PRIMARY KEY, asof INTEGER, body BLOB NOT NULL);
+                CREATE TABLE IF NOT EXISTS market_transition(
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1),signature TEXT, generation TEXT);
                 CREATE TABLE IF NOT EXISTS market_head(
                     singleton INTEGER PRIMARY KEY CHECK(singleton=1),generation TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS research_roll(
@@ -127,11 +129,6 @@ class Controller:
                     continue
                 require(evidence.identity not in seen, "duplicate_line")
                 seen[evidence.identity] = evidence
-                event = asdict(evidence)
-                db.execute(
-                    "INSERT OR IGNORE INTO market_observations VALUES(?,?,?)",
-                    (fingerprint(event), evidence.at, canonical(event)),
-                )
             capacity = plan.capacity.resident
             permitted = {
                 uid: s
@@ -310,6 +307,36 @@ class Controller:
             if old.get("asof") == at:
                 require(payload == old, "concurrent_generation")
                 return old
+            # Keep every transition, including the proof of the first live tick,
+            # plus the latest unchanged heartbeat. A TTL refresh is not a roll.
+            signature = fingerprint(
+                [
+                    {k: v for k, v in payload.items() if k not in ("asof", "expires")},
+                    [
+                        {k: v for k, v in asdict(seen[u]).items() if k != "at"}
+                        for u in sorted(seen)
+                    ],
+                ]
+            )
+            last_transition = db.execute(
+                "SELECT signature,generation FROM market_transition WHERE singleton=1"
+            ).fetchone()
+            if last_transition:
+                db.execute(
+                    "DELETE FROM market_outbox WHERE generation=(SELECT generation FROM market_head) AND generation<>?",
+                    (last_transition[1],),
+                )
+            if not last_transition or last_transition[0] != signature:
+                db.execute(
+                    "INSERT OR REPLACE INTO market_transition VALUES(1,?,?)",
+                    (signature, generation),
+                )
+                for evidence in seen.values():
+                    event = asdict(evidence)
+                    db.execute(
+                        "INSERT OR IGNORE INTO market_observations VALUES(?,?,?)",
+                        (fingerprint(event), evidence.at, canonical(event)),
+                    )
             db.execute(
                 "INSERT OR IGNORE INTO market_outbox VALUES(?,?,?)",
                 (generation, at, canonical(payload)),

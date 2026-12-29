@@ -114,6 +114,7 @@ def _history(evidence, scope, queue, selection, grants, now, ledger):
     all_specs = {s.contract_id: s for s in queue.catalog.find(now, source="ibkr")}
     allowed = authorized(all_specs.values(), grants, account, api, now, "history")
     keys = set()
+    permitted = []
     blocked = {}
     for uid, params in evidence.get("history", {}).items():
         if uid not in all_specs or uid not in allowed:
@@ -143,6 +144,18 @@ def _history(evidence, scope, queue, selection, grants, now, ledger):
             )
             require(terms.license_id == scope, "wrong_license")
             keys.add(queue.enqueue(spec, terms, now, urgent=uid in selection.desired))
+            first, last = terms.bounds(spec, now)
+            permitted.append(
+                (
+                    spec.name,
+                    uid,
+                    spec.version,
+                    spec.source_id,
+                    str(first),
+                    str(last),
+                    min(terms.valid_until, terms.query_until),
+                )
+            )
         except (KeyError, ValueError, TypeError) as exc:
             blocked[uid] = (
                 str(exc) if isinstance(exc, Unverified) else "invalid_history_scope"
@@ -168,8 +181,15 @@ def _history(evidence, scope, queue, selection, grants, now, ledger):
                 owner=True,
             )
     window, more, conflicts = queue.window(selection.desired, now, keys)
-    return window, dict(
-        queued=more, conflicts=len(conflicts), blocked=len(blocked), window=len(window)
+    return (
+        permitted,
+        window,
+        dict(
+            queued=more,
+            conflicts=len(conflicts),
+            blocked=len(blocked),
+            window=len(window),
+        ),
     )
 
 
@@ -201,6 +221,11 @@ def refresh(path: Path, intent: dict, evidence: dict, now: int) -> dict[str, Any
             CREATE TABLE IF NOT EXISTS ib_line_snapshot(id INTEGER PRIMARY KEY CHECK(id=1),
                 observed_ns INTEGER,session TEXT,body TEXT);
             CREATE TABLE IF NOT EXISTS owner_report(generation TEXT PRIMARY KEY,body BLOB);
+            CREATE TRIGGER IF NOT EXISTS expire_owner_heartbeat AFTER DELETE ON market_outbox
+                BEGIN DELETE FROM owner_report WHERE generation=OLD.generation; END;
+            CREATE TABLE IF NOT EXISTS owner_history(
+                generation TEXT, name TEXT, identity TEXT, version TEXT, source_id TEXT,
+                first TEXT, last TEXT, expires INTEGER, PRIMARY KEY(generation,identity));
         """)
         details = dict(
             db.execute(
@@ -288,7 +313,7 @@ def refresh(path: Path, intent: dict, evidence: dict, now: int) -> dict[str, Any
         liquid=liquid,
         refused=rejected,
     )
-    window, history = _history(
+    permitted, window, history = _history(
         evidence,
         intent["license"],
         HistoryQueue(catalog),
@@ -337,9 +362,24 @@ def refresh(path: Path, intent: dict, evidence: dict, now: int) -> dict[str, Any
         target_names=[selection.eligible[uid].name for uid in selection.desired],
     )
     with closing(catalog.connect()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        generation = fingerprint(plan)
+        require(
+            db.execute("SELECT generation FROM market_head").fetchone()
+            == (generation,),
+            "superseded_plan",
+        )
+        # A finished page exits the registration window. It can still have
+        # authorized local evidence. Never issue new requests from this table.
+        db.execute("DELETE FROM owner_history")
+        if not intent.get("disabled"):
+            db.executemany(
+                "INSERT INTO owner_history VALUES(?,?,?,?,?,?,?,?)",
+                [(generation, *row) for row in permitted],
+            )
         db.execute(
             "INSERT OR IGNORE INTO owner_report VALUES(?,?)",
-            (fingerprint(plan), canonical(report)),
+            (generation, canonical(report)),
         )
     return report
 

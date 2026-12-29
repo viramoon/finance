@@ -173,6 +173,38 @@ class Owner(TestCase):
         refresh(self.path, self.intent, payload, NOW + 11)
         self.assertFalse(Controller(self.catalog).current()["history"])
 
+    def test_local_permission_outlives_the_page_but_not_a_revocation(self):
+        with closing(self.catalog.connect()) as db, db:
+            db.execute(
+                "INSERT INTO history_receipts SELECT key,start,'complete','verified' FROM history_ranges"
+            )
+        report = refresh(self.path, self.intent, self.values, NOW + SECOND)
+        self.assertEqual(report["history"]["window"], 0)
+        with closing(self.catalog.connect()) as db:
+            self.assertEqual(
+                db.execute(
+                    "SELECT name,source_id,first,last FROM owner_history JOIN market_head USING(generation)"
+                ).fetchall(),
+                [("ES-20270319", "42", "2026-12-28", "2026-12-28")],
+            )
+        refresh(self.path, self.intent, self.values | {"grants": []}, NOW + 2 * SECOND)
+        with closing(self.catalog.connect()) as db:
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM owner_history").fetchone()[0], 0
+            )
+
+    def test_unchanged_heartbeat_does_not_copy_a_full_plan_indefinitely(self):
+        for i in range(1, 9):
+            refresh(self.path, self.intent, self.values, NOW + i * SECOND)
+        with closing(self.catalog.connect()) as db:
+            for table in ("market_outbox", "owner_report"):
+                self.assertEqual(
+                    db.execute("SELECT COUNT(*) FROM " + table).fetchone()[0], 3
+                )
+            self.assertEqual(
+                Controller(self.catalog).current()["asof"], NOW + 8 * SECOND
+            )
+
 
 if __name__ == "__main__":
     bootstrap(Path(sys.argv[1]))
