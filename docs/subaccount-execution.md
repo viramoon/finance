@@ -4,10 +4,76 @@
 
 本手册说明单实体账户内多策略虚拟子账户委托协调器（[subaccount_coordinator.py](../python/fertile_finance/runtime/subaccount_coordinator.py)）、Paper 与 Live 联合对账模块（[subaccount_reconcile.py](../python/fertile_finance/runtime/accounts/subaccount_reconcile.py)）以及供已认证本机 Web 网关调用的回环查询与控制接口（[subaccounts.rs](../crates/finance-api/src/accounts/subaccounts.rs)）。全链路金额、股数、分配比例、手续费、滑点、损益与风控边界均采用精确 `Decimal`、`int` 或 `MoneyText` 十进制文本，严禁 `float`、`f32` 或 `f64`。
 
+## 从账户绑定运行
+
+[原执行命令的账户模式](../python/fertile_finance/runtime/account_execution.py)由主机监督。主机和 Web 共用 `$FERTILE_DATA_ROOT/private-subaccounts/subaccounts.sqlite3`。每次按通道筛选实体，从其各子账户读取 `strategy_id`、`strategy_version`、`strategy_digest` 和 `binding_revision`。同一通道内相同本地报价只读一次，提交前独立复核。无需在 Paper 配置中为每个标的另建策略。
+
+| 来源 | 可绑定摘要 | 复算和新增数据 |
+| --- | --- | --- |
+| [实验室](strategy-lab.md) | 持有者选定的回测 `run_id` | 按确切登记范围、因子顺序、参数、校准期和获准模型重算。受控数据域沿用已审批的 `stage_extension` 与 `apply_binding`。旧私有面板须由操作人核准标的、数据使用和本地信号，只能消费已经复算的面板，独立 `next.json` 不能更新账户输入 |
+| [跨源声明](unified-research.md) | 本机复现完整路径并独立批准的 `research-replay.v1` 规范字节摘要 | 复核声明、验证成交、收益路径证明、来源和实际可见时钟。按原目标和所有依赖重算声明图。保留每个输入的许可、投影、最大年龄、时间粒度和起点。只接受经审批的完整追加向量，拒绝换源、历史修订、回退和缺失必要依赖 |
+| [分钟角色计划](paper-strategies.md) | 已固定且历史证据匹配的 v2 运行绑定 SHA-256 | 通过原编译器复验，按目标和每个参考角色从同一获准的本机 EQUS.MINI 分钟账本读取当日连续已收盘前缀。核对身份、场所、资产类别和可见时钟，按原分钟评估器预热，执行计划的持有、退出、冷却、限额和尾盘规则 |
+
+实验室只切换当前预览时，其他标的已选回测仍按原登记复核。新增数据的审核请求按确切输入标的选择已核准的来源，只能追加该来源的连续前缀。重新登记同一交易标的（含 NYSE 与 XNYS、NASDAQ 与 XNAS、ARCA 与 ARCX 等场所别名）会使该标的的旧登记失效。别名只用于识别需要撤销的旧登记，不能替换输入、路由和合约键。登记另一标的不能恢复此前未选定或已撤销的版本。
+
+跨源声明先在目标机独立复算。操作人核对冻结声明原始字节的 SHA-256，把文件放到私有工作区的 `compiled/<sha256>.json`，按原版本镜像所有获准输入，执行下列命令。
+
+```sh
+"$WEB_STRATEGY_LAB_PYTHON" -I -B -m fertile_finance.runtime.unified --root "$FERTILE_LAB_ROOT" replay-candidate --approved-sha256 "$CANDIDATE_SHA"
+```
+
+成功时仅留下 SDK 的 `replayed/<sha256>.json` 复算回执。输出 `status=verified`、声明与回执摘要、`eligible_for_approval` 和 `reason`。复现成功仍可能没有审批资格。该命令不会审批、选择、绑定或开启账户。复算失败、审批受阻时，命令以 2 退出，在标准错误写入仅有 `action`、`status=blocked`、`reason` 的 JSON。请按原因处理后重新核验。
+
+| 原因 | 操作 |
+| --- | --- |
+| `invalid_candidate_digest`、`candidate_missing`、`candidate_mismatch` | 核实已审核的完整小写摘要和本机声明原始字节。不可改写冻结文件 |
+| `source_unavailable`、`source_license_required`、`source_not_eligible` | 核对固定输入的版本、许可、清洗证据和执行用途，不切换数据源 |
+| `replay_required` | 审批前在目标机运行上述独立复算 |
+| `recorded_clock_required`、`future_input` | 核实每个输入的实际可见时钟。`public` 允许回放，不能审批。未来数据不能执行 |
+| `no_validation_trades`、`undefined_validation_sharpe` | 检查验证段成交与指标。缺失的证据不能用零代替 |
+| `binding_changed`、`verification_failed` | 重新核对冻结声明、完整收益路径与证明，保持停用 |
+
+在私有运行环境中另行确认审批。下列前两行按来源择一。审批不启动账户。第三行的 `PRIVATE_INPUTS` 是本用户 0600 的 JSON，只含 `strategy_digest` 与 `inputs`。前者为原声明摘要，后者按原输入别名映射到每个已获批本机查询的完整 `Query.pin()`。独立核对 UTF-8、按键排序、紧凑编码、尾随一个换行的规范 JSON 的 SHA-256 后传给 `UPDATE_SHA`。第四行撤销指定摘要，保留已发生的成交和持仓。
+
+```sh
+"$WEB_STRATEGY_LAB_PYTHON" -I -B -m fertile_finance.runtime.strategy_lab_execution approve --kind declaration --approved-sha256 "$CANDIDATE_SHA"
+"$WEB_STRATEGY_LAB_PYTHON" -I -B -m fertile_finance.runtime.strategy_lab_execution approve --kind minute --approved-sha256 "$PLAN_SHA"
+"$WEB_STRATEGY_LAB_PYTHON" -I -B -m fertile_finance.runtime.strategy_lab_execution extend --input "$PRIVATE_INPUTS" --approved-sha256 "$UPDATE_SHA"
+"$WEB_STRATEGY_LAB_PYTHON" -I -B -m fertile_finance.runtime.strategy_lab_execution revoke --approved-sha256 "$STRATEGY_DIGEST"
+```
+
+1. 仅持有者可查询 `strategy_lab account-strategies`。请求为空对象，返回可绑定选项及按通道投影的最近回执。策略模板、目录登记、裸研究输出、任意 Python、后验观测、未选中的回测和原始模型没有发单权。选定后在实体下绑定或安全换绑。任何自动监听都不会扩大行情产品和订阅范围。
+2. 主机设置 `FERTILE_ENABLE_ACCOUNTS=1`、绝对路径 `FERTILE_DATA_ROOT` 和 `FERTILE_LAB_ROOT`，分别运行 `scripts/finance-execute --subaccounts` 和 `scripts/finance-execute-live --subaccounts`。必须追加 `--watch` 或 `--execute`，主机全程保留匿名 stdin 管道。`--watch` 只读本机获准行情并登记假设目标，不接收凭据、不加载委托 SDK、不连接券商。关闭子账户后不再计算该策略目标。实体存在其他委托时，风控仍可读取已许可且具备合约路由的剩余持仓估值。此时不运行停用策略、不读取其额外依赖，也不扩大订阅。缺少必要估值仍阻断委托。
+3. 账户模式的可写适配器支持 IBKR SMART 的美元美股和 ETF 整股多头，按受审合约逐项核对，不限制股票名称。确认非展示执行用途后，使用已有 `$FERTILE_LAB_ROOT/execution-grant.json` 的 [EQUS.MINI mbp-1 许可](target-execution.md)。主机在 `private-subaccounts` 写入 0600 的 `routes-paper.json` 或 `routes-live.json`，字段为 `schema=account-routes.v1`、`channel`、`account_id`、`contracts` 及许可原始字节摘要 `quote_sha256`。合约按完整交易标的映射到唯一正整数 `conId`。缺少适配、参考、合法行情或路由时阻断，没有其他来源兜底。报价和历史收盘的授权不能相互代替。独立的 [Web3 适配器](../python/fertile_finance/runtime/web3_venues.py)沿用策略组、账户槽位和自己的风控与场所权限，不使用上述 IBKR 路由和许可。
+4. `--execute` 由主机在独立预检和授权后传入单次 `account-worker.v1`，范围限本通道和该实体。进程重新核对目标、风险、路由和许可，并独占原账户委托账本，成功后才返回 `ready`。断管、额外输入、目标或授权变化时停发。重启先恢复观察，必须重新核验授权。Paper 仅用本机 4003，Live 仅用 4004。4001 和 4002 始终只读。同通道只要已有子账户策略绑定，旧目标跟随和单次窗口即停止新单，停用或仅观察期间仍然有效。原独立委托可以继续只读检查和核对。
+5. 日线只在最后一个完整会话后下一正式交易日的首分钟入场。声明分钟信号按已知收盘边界进入下一分钟，跨休市等待下一会话。策略决定是否入场、预算、止损和持有期。凯利只观察训练段内完整结束的模拟交易。预算基于子账户可用资金，计入约定费用后按实际卖一价向下取整。止损按实际成交均价核定，触发时按当时买一价尝试退出。日线持有期含成交当日，最后一个交易日尾盘一分钟发出退出目标。分钟声明按正常时段累计已持分钟，跨休市不累计，遇最后一根收盘柱在收市前五秒尝试退出。流动性、停牌、信号和限额可能影响成交，退出目标不保证成交。
+6. 持有者回执在 `account-receipts/{paper,live}.json` 按通道原子更新。只按相符的通道、两级别名、三元组和修订号查看。`at_ns` 和 `signal_ns` 为十进制 UTC 纳秒文本，过期快照不证明进程在线。`target` 是目标，`held` 为内部实际持仓，无法确定单一止损时 `stop_price` 为空。停用和撤销不会额外发平仓单。提交后缺回报或断线时执行进程退出，观察只展示待对账。经重新授权后先按父单引用、终态、成交和费用核对，未确定时保留预留，不盲目重发。当前余额、持仓和已确认逐笔以原账本为准。
+
+### 重新启用、佣金与对账
+
+- 实体重新启用时推进其所有子账户的信号截止时刻。单独启用子账户只推进该子账户。重新选定策略摘要或重新核准声明时，从新生效时刻开始，重复确认相同有效选择不会改变时刻。即使撤销和恢复发生在合约预检期间，也不会补发旧目标。持仓仍可按重新生效后的新鲜报价触发止损。
+- 原委托入口在提交前再次核对全账户实际持仓及盘口。分钟计划比对目标当日 EQUS.MINI 分钟记录与盘口的供应商标识，IBKR 合约号只用于券商路由。报价价格未变但时刻、序列、代次或标识变化，已消费的信号均不会重发。
+- 每笔子账户买入预留策略费用估计、1 美元和每股 0.01 美元三者中的较高值。后两项是可调整的本机预算假设，不能作为券商费用上限。持有者可在私有目录 `$FERTILE_LAB_ROOT` 用权限 0600 的 `account-fee-reserve.json` 指定两个正十进制字符串，例如 `{"minimum_usd":"1.00","per_share_usd":"0.01"}`。无效设置暂停新增买入，卖出仍按原风控检查。可用资金不足时向下调整整股数量或拒绝委托。
+- 成交以券商实际股数和费用为准。没有佣金字段时保留待核对，只有明确回报零费用才能记为零。实际买入佣金超过预留但现金足够时，记入成交、费用和持仓，并以 `commission_over_reserve` 暂停该实体新增风险。实际费用超过全部可用现金时，账本禁止透支，保留在途与 `coordinator_conflicts` 中的实际成交证据。操作人须核实券商原始回报、费用和资金分配，再通过原协调器按同一成交身份补记并显式对账。不能将此类成交当作未送达，也不能重发订单。
+
+| 常见原因 | 处置 |
+| --- | --- |
+| `unknown_strategy`、`approval_required`、`binding_changed` | 检查已选定摘要、审批、登记范围、修订和来源，不自动改用其他版本 |
+| `source_unavailable`、`waiting_for_bar`、`stale_input` | 核对目标和全部参考输入的采集范围、时点、历史连续性及新数据审批 |
+| `quote_not_authorized`、`local_quote_unavailable`、`stale_quote` | 核对非展示用途、本机许可和新鲜的双边价量，禁止补订或换源 |
+| `unsupported_execution_asset`、`contract_not_approved`、`contract_mismatch` | 核对实际交易品种、场所、币种及该实体批准的合约编号 |
+| `authorization_required`、`expired` | 核对账户许可、授权时限和开关，不能补发授权前的入场信号 |
+| `wrong_quote_source`、`quote_changed`、`quote_changed_before_send` | 核实供应商标识与最新盘口。只等待新的合法信号 |
+| `invalid_fee_reserve`、`insufficient_cash` | 检查私有预留参数、策略成本与子账户可用资金 |
+| `commission_over_reserve` | 实际佣金超过预留。重启观察后仍须先核对成交、费用和资金，再重新授权 |
+| `position_changed`、`position_mismatch`、`reconcile_required` | 暂停新单，先核对全部真实持仓、未知委托、成交、费用和内部归属 |
+
+在有[锁定 SDK](../scripts/requirements-paper.txt)的测试环境运行 `PYTHONPATH=python:tests python -B -m unittest test_accounts_execution`。使用合成数据、本地行情套接字和内存券商替身，包含两个原启动命令的独立进程验收。提供相同提交编译出的 `FINANCE_STRATEGY_BIN` 绝对路径时，还会通过 Rust 编译器注册、同步、绑定并复核分钟模板。仅有 SDK 的环境使用相同规范输入及编译结果替身。设计取舍见 [ADR-0386](adr/ADR-0386-account-strategy-execution.md)。
+
 ## 配置、信号与发单三层分离及 Paper / Live 物理隔离
 
 1. **默认关闭与重启去武装**：所有新建实体账户、虚拟子账户与策略绑定默认处于 `disabled` 或 `signal_only`（`execution_enabled = False`）。处于 `signal_only` 时，协调器仅记录目标信号与 `signal_hypothetical` 观察快照，向场所适配器发出的委托数恒为 `0`。进程重启、崩溃恢复、策略目录同步（`sync_strategy_catalog`）或券商网关重连（`handle_broker_reconnect`）绝不自动开启委托执行。
-2. **Paper 与 Live 完全隔离并行**：Paper 与 Live 分别持有独立的实体账户别名、隔离的场所适配器、本机 SQLite 账本与授权状态，严禁共享适配器或跨环境复用会话。
+2. **Paper 与 Live 完全隔离并行**：Paper 与 Live 分别持有独立的实体账户别名、隔离的场所适配器、按实体分区的账本记录与授权状态，严禁共享适配器或跨环境复用会话。
    - 受管行情网关始终保持只读（`ReadOnlyApi=yes`）。
    - Live 通道除绑定父子双层 `RiskProfile` 并通过离线/只读预检（`preflight_passed = True`）外，还必须持有带操作人、签发时刻、父风控摘要绑定且未过期的短期授权（`LiveExecutionGrant`，最长 8 小时，同时校验墙钟与单调时钟）。
    - 仅开启 Paper 执行而关闭 Live 时，Live 通道发单数严格为 `0`；两套通道并行运行时信号、追踪号、预留与成交互不串扰。
@@ -15,7 +81,8 @@
 ```mermaid
 flowchart TD
     S["子账户策略信号意图"] --> M{"执行模式与换绑状态"}
-    M -->|"disabled / signal_only"| H["记录 signal_hypothetical（0 委托）"]
+    M -->|"disabled"| D0["停止该绑定监听"]
+    M -->|"signal_only"| H["记录 signal_hypothetical（0 委托）"]
     M -->|"execution_enabled 且 steady"| C{"同周期同标的冲突检查"}
     C -->|"存在反向买卖冲突"| D["暂缓并记 opposite_direction_conflict_deferred"]
     C -->|"全部同向"| R["子层 + 父层双层风控原子预检与预留"]
@@ -85,6 +152,13 @@ flowchart TD
 | `POST /api/v1/execution/stop-new-orders` | `execution_stop_new_orders` | 一键触发或解除 `sub_account` / `entity` / `global` 三级停发新单围栏，持久化落盘并同步返回作用域内全部未结挂单与剩余持仓 |
 
 持仓按独立观测时刻更新。迟到的成交保留原成交时间，不能覆盖更新的盯市价。仅记信号或持仓不变也刷新净值峰值与日初基线。HTTP 风控预览、正式绑定和持仓详情均将未成交买入预留计入总敞口，预览和绑定检查当前回撤。实体出入金等额调整日初和峰值基线，调减前核对已分配资本及父子风控档案。
+
+### 绑定和换绑确认
+
+- 初次保存策略必须给出 `strategy_id`、`strategy_version` 和 `strategy_digest`。只有完整三元组相同时才允许幂等重试，已绑定的同版本不同参数必须走换绑。
+- 启用虚拟子账户时，`mode` 请求顶层需带 `strategy_version_ref`（`<id>@v<version>`）、`strategy_digest`（64 位小写十六进制）和 `binding_revision`（当前正整数）。账本在同一事务内核验并打开开关。缺失或陈旧的确认返回 `409 confirmation_mismatch`。实体级启用不接受这三项。关闭或降为仅观察无需以上字段，也不能夹带签发临时许可的 `live_grant`，独立停发围栏始终可用。
+- `strategy-switch` 的三种动作均需提交当前 `binding_revision` 和目标三元组 `new_strategy`。`begin` 仅允许从已有稳定绑定发起，不覆盖已开始的交接。完整目标可从原切换回执和子账户的 `pending_strategy_ref`、`pending_strategy_digest` 重新核对。`complete`、`abort` 必须复述该目标。修订或目标变化时返回 `409 switch_state_changed_read_first`，请重新读取、确认后再请求，切勿自动重试另一目标。
+- 完成和中止均递增修订，清除上次信号并保持开关关闭。完成后新策略仅观察。中止时保留原绑定并仅观察，旧账本缺少原绑定时保持禁用。恢复原策略也须以新修订重新确认。
 
 ## 离线合成验收
 

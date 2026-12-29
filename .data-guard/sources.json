@@ -230,7 +230,7 @@
       "source": "使用 protocol/v1/examples.json 的固定合成事件与手写序号、修订及价格，在临时根生成并替换合成 Parquet 行，校验最新查询、目录代际切换、挂起批次重试和旧索引回填。执行 sh scripts/export-projection-review-source.sh 可导出当前提交的测试源码和输入。"
     },
     "python/fertile_finance/runtime/execution.py": {
-      "sha256": "25d9b90574a4ff3776ba1b5d8b0404919a02e24468ef23d6c18cd77cb38d759c",
+      "sha256": "0012d76a9bd1e9b7c2ed5c4d2a685216d2bdd09b3130d0846582e348d0114f3a",
       "generator": "scripts/export-execution-review-source.sh",
       "seed": "fixed",
       "source": "连续注册两个 SQLite 回调的参数个数触发数值表检查。仅含执行器代码，无行情或账户记录。用 sh scripts/export-execution-review-source.sh 导出当前提交的执行器与合成账本回归。"
@@ -546,6 +546,36 @@
       "generator": "scripts/export-view-review-sources.sh",
       "seed": "fixed",
       "source": "用固定的合成计划、日期、供应商回执和临时 SQLite 账本，验证来源核对、分页、排除和无授权时的缺省。使用 sh scripts/export-view-review-sources.sh 导出本提交源码并核对 SHA-256。"
+    },
+    "tests/test_accounts_execution.py": {
+      "sha256": "508e3c525a6b0c1d4f109ebdbaec5acfd2deea654ff2819088e0a40848d69a0b",
+      "generator": "scripts/export-account-review-sources.sh",
+      "seed": "fixed",
+      "source": "用固定 XNYS 日历、合成 OHLC、双源表达式、神经参数、临时 SQLite 和本机行情套接字生成完全虚构的账户、策略及行情，使用受控 SDK 替身验证独立通道、止损与成交恢复。运行 PYTHONPATH=python:tests python -B -m unittest test_accounts_execution 可重现。执行 sh scripts/export-account-review-sources.sh 可导出测试源码和合成输入生成器。没有真实行情、账户或凭据。"
+    },
+    "crates/finance-api/tests/subaccount_execution_api.rs": {
+      "sha256": "9a53d57bda42bda37635b79fa96b178a95d1c69290db0013d8966315fba6cb60",
+      "generator": "scripts/export-account-review-sources.sh",
+      "seed": "fixed",
+      "source": "固定虚构账户和风控档案由测试代码在临时 SQLite 内生成。使用本机内存 HTTP 服务核验并发换绑、身份修订与授权。以 cargo test --locked -p finance-api --test subaccount_execution_api 重现，无外部账户或订单。"
+    },
+    "tests/test_unified_workflow.py": {
+      "sha256": "ef685da9b239a0b474fb1bcfc68f5eeca4bb35e84f72044f566277e5f3b86f15",
+      "generator": "scripts/export-account-review-sources.sh",
+      "seed": "fixed",
+      "source": "使用 tests/unified_fixture.py 的固定合成时序，在两个临时工作区复算双源声明、可见时钟和无成交情形。以 PYTHONPATH=python:tests python -B -m unittest test_unified_workflow 重现，无外部数据和授权。"
+    },
+    "tests/test_subaccount_coordinator_and_reconcile.py": {
+      "sha256": "e6f84c8678ba269aa9b94fa3dd10ae2353bb2edbe529c4fef022567844adccff",
+      "generator": "scripts/export-account-review-sources.sh",
+      "seed": "fixed",
+      "source": "临时 SQLite、固定合成报价和离线券商替身，显式对齐开关、信号和报价的合成时钟。以 PYTHONPATH=python:tests python -B -m unittest test_subaccount_coordinator_and_reconcile 重现，不含真实订单、账户或市场数据。"
+    },
+    "tests/test_subaccount_regressions.py": {
+      "sha256": "583fe6a065092f839193872ef759218069b4bdc28bc9880c2bb1933866fb8b71",
+      "generator": "scripts/export-account-review-sources.sh",
+      "seed": "fixed",
+      "source": "临时 SQLite、固定合成报价和离线券商替身，显式对齐开关、信号和报价的合成时钟。以 PYTHONPATH=python:tests python -B -m unittest test_subaccount_regressions 重现，不含真实订单、账户或市场数据。"
     }
   }
 }

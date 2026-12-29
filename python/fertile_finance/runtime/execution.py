@@ -712,6 +712,43 @@ def _buy_gate(db, limits, intent, price, position_limit, *, history=None):
     return None
 
 
+def account_path(root):
+    """Verify the existing private ledger, including sidecars, without creating it."""
+    from .strategy_library import _private
+    from .subaccount_coordinator import default_subaccounts_db_path
+
+    path = default_subaccounts_db_path(root, create_dir=False)
+    if not os.path.lexists(path):
+        return None
+    _private(path)
+    for ext in ("-shm", "-wal", "-journal"):
+        sidecar = Path(str(path) + ext)
+        if os.path.lexists(sidecar):
+            _private(sidecar)
+    return path
+
+
+def require_standalone(root, channel):
+    """A stopped account binding still owns its channel. Never fall back to orders."""
+    try:
+        path = account_path(root)
+        if path is None:
+            return
+        with closing(
+            sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)
+        ) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            managed = db.execute(
+                """SELECT 1 FROM subaccount_strategy_bindings b
+                JOIN entity_accounts e USING(account_id)
+                WHERE b.strategy_id IS NOT NULL AND e.environment=? LIMIT 1""",
+                (channel,),
+            ).fetchone()
+            require(not managed, "account_binding_required")
+    except (OSError, ValueError, sqlite3.Error):
+        raise Halt("account_binding_required") from None
+
+
 class PaperVenue:
     """Apply broker constraints to an already selected market book."""
 
@@ -727,8 +764,10 @@ class PaperVenue:
         intraday=False,
         position_limit=None,
         history=None,
+        standalone=None,
     ):
         self.history = history
+        self.standalone = standalone
         self.intraday = intraday
         self.position_limit = position_limit
         self.blocked = False
@@ -751,6 +790,8 @@ class PaperVenue:
             self.limits.validate(t)
 
         def validate():
+            if self.standalone is not None:
+                self.standalone()
             if self.intraday:
                 _active_decision(self.source, self.limits.plan_sha256, offset=t.offset)
             else:
@@ -831,7 +872,10 @@ def paper(
     approved=None,
     history=None,
     expected_positions=None,
+    standalone=None,
 ):
+    if standalone is not None:
+        standalone()
     _check_window(db, limits, approved)
     reconcile_pending(db, broker)
     snapshot = _decision_snapshot(source) if _has_heartbeat(source) else None
@@ -938,6 +982,7 @@ def paper(
             intraday=intraday,
             position_limit=position_limit,
             history=history,
+            standalone=standalone,
         )
         route(intent, market, venue)
         count += int(not venue.blocked)
@@ -1160,6 +1205,7 @@ def _follow_paper(
     *,
     live=None,
     wait_for_input=None,
+    standalone=None,
 ):
     from .paper_gateway import Gateway, IBQuotes, endpoint, clients
 
@@ -1310,6 +1356,8 @@ def _follow_paper(
                 progress.beat("checking", offset)
                 before = db.total_changes
                 try:
+                    if standalone is not None:
+                        standalone()
                     with quiet_sdk(), ExitStack() as stack:
                         gateway = stack.enter_context(Gateway(account))
                         feed = (
@@ -1330,6 +1378,7 @@ def _follow_paper(
                             intraday=intraday,
                             approved=approved,
                             history=history,
+                            standalone=standalone,
                         )
                 except Halt as exc:
                     # Only a closed session found BEFORE any write can wait.
@@ -1548,6 +1597,7 @@ def run(
                 intraday,
                 approved,
                 wait_for_input=wait_for_input,
+                standalone=lambda: require_standalone(root, "paper"),
             )
             return
         seen = None

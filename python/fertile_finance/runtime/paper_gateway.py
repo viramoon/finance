@@ -310,6 +310,32 @@ class _Session:
             def completedOrdersEnd(self):
                 gateway._done("completed")
 
+            def execDetails(self, reqId, contract, execution):
+                receiver = getattr(gateway, "execution_report", None)
+                if receiver is not None:
+                    receiver(contract, execution)
+
+            def execDetailsEnd(self, reqId):
+                if reqId == gateway.request_id:
+                    gateway._done(("executions", reqId))
+
+            def commissionAndFeesReportProtoBuf(self, value):
+                # The pinned decoder supplies 0.0 to its second callback even
+                # when the wire field is absent. Keep absence distinct from zero.
+                self.incomplete_fee = not all(
+                    value.HasField(k)
+                    for k in ("execId", "commissionAndFees", "currency")
+                )
+
+            def commissionAndFeesReport(self, commissionAndFeesReport):
+                receiver = getattr(gateway, "fee_report", None)
+                if receiver is not None:
+                    if getattr(self, "incomplete_fee", False):
+                        self.incomplete_fee = False
+                        gateway._fail("missing_fee_report")
+                    else:
+                        receiver(commissionAndFeesReport)
+
             def contractDetails(self, reqId, contractDetails):
                 with gateway.cv:
                     if reqId == gateway.request_id:

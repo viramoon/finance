@@ -74,6 +74,7 @@ def _checked(read, *, option=False):
                 ask,
                 bid_size,
                 ask_size,
+                quote.get("instrument_id"),
             ), fresh
         except ERRORS:
             raise Halt("invalid_quote") from None
@@ -83,7 +84,17 @@ def _checked(read, *, option=False):
     def verify():
         require(get()[0] == values, "quote_changed")
 
-    return Book(values[4], values[5], verify, fresh, values[6], values[7], option)
+    return Book(
+        values[4],
+        values[5],
+        verify,
+        fresh,
+        values[6],
+        values[7],
+        option,
+        min(values[2], values[3]),
+        values[8],
+    )
 
 
 @dataclass(frozen=True)
@@ -99,6 +110,38 @@ class Equity:
     @property
     def source(self):
         return "equs-mini-mbp-1:" + self.digest
+
+    @staticmethod
+    def supports(symbol):
+        return isinstance(symbol, str) and bool(
+            re.fullmatch(
+                r"[A-Z][A-Z0-9-]{0,15}\.(XNYS|XNAS|ARCX|ARCA|NASDAQ|NYSE)", symbol
+            )
+        )
+
+    @classmethod
+    def instrument(cls, name):
+        """Normalize reviewed data requests for this feed. Preserve other IDs."""
+        parts = name.split(":")
+        if len(parts) == 3 and parts[0] in ("stock", "etf"):
+            symbol = ".".join(parts[1:])
+            if cls.supports(symbol):
+                return symbol
+        return name
+
+    @property
+    def series(self):
+        from ..data_layer.history_partitions import Series
+
+        return Series(
+            "databento",
+            "equs.mini",
+            "bars.1m",
+            self.license,
+            self.version,
+            30,
+            "raw_unadjusted",
+        )
 
     @classmethod
     def open(cls, path: Path):
@@ -134,25 +177,10 @@ class Equity:
 
     def book(self, symbol: str) -> Book:
         from ..data_layer import databento_l1
-        from ..data_layer.history_partitions import Series
 
-        require(
-            isinstance(symbol, str)
-            and re.fullmatch(
-                r"[A-Z][A-Z0-9-]{0,15}\.(XNYS|XNAS|ARCX|ARCA|NASDAQ|NYSE)", symbol
-            ),
-            "unsupported_execution_asset",
-        )
+        require(self.supports(symbol), "unsupported_execution_asset")
         ticker = symbol.split(".")[0]
-        series = Series(
-            "databento",
-            "equs.mini",
-            "bars.1m",
-            self.license,
-            self.version,
-            30,
-            "raw_unadjusted",
-        )
+        series = self.series
 
         def read():
             require(Equity.open(self.grant) == self, "quote_not_authorized")

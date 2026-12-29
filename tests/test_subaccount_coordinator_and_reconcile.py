@@ -1708,6 +1708,8 @@ class QuoteVerificationTests(unittest.TestCase):
         self.coord.set_subaccount_execution_mode(
             "paper_agg", "sub_a", "execution_enabled"
         )
+        # These quote tests generate new signals after both switches are armed.
+        self.now = time.time_ns()
 
     def cycle(self, now, symbol, *quotes):
         return self.coord.coordinate_cycle(

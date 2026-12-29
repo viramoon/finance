@@ -1,7 +1,7 @@
-"""Research-only, non-overlapping, long-or-cash multi-bar simulation.
+"""Pure, non-overlapping, long-or-cash multi-bar accounting.
 
-These comparisons produce no order, binding, next signal or activation handle.
-The approved one-day evaluator is shared for the unmodified daily case.
+Research comparisons produce no binding, order or activation handle. The separate
+next_decision call reuses their causal history for a vetted runtime selection.
 """
 
 from dataclasses import dataclass
@@ -15,6 +15,7 @@ from .strategy_lab import (
     _Kelly,
     _Rules,
     _diagnostics,
+    _decision,
     _order,
     _parse,
     _period_return,
@@ -72,11 +73,11 @@ class _Position:
         return marked, change, exposure, turnover, net, total, reason
 
 
-def _simulate(bars, rules, split, holding_bars):
+def _simulate(bars, rules, split, holding_bars, *, history=None):
     """The last training fill is bars[split]. Validation starts with no open position."""
     if type(holding_bars) is not int or not 1 <= holding_bars <= 100000:
         raise ValueError("expected 1–100000 holding bars")
-    history = _Kelly()
+    history = history if history is not None else _Kelly()
     equity = rules.cash
     position = None
     trace = []
@@ -220,3 +221,30 @@ def training_evaluator(rows, *, annual_periods, sparse, minute):
             return _summary(periods, annual_periods)
 
     return measure
+
+
+def next_decision(
+    rows, config, *, training_periods, holding_bars, equity, sparse=False, minute=False
+):
+    """Use the exact frozen training simulation. Actual positions remain with the caller."""
+    with localcontext(RESEARCH_CONTEXT):
+        names, bars = _prepare(rows, minute=minute, sparse=sparse)
+        rules = _parse(config, len(names))
+        if not (
+            type(training_periods) is int
+            and 5 <= training_periods <= len(bars) - 2
+            and isinstance(equity, Decimal)
+            and equity.is_finite()
+            and equity > 0
+        ):
+            raise ValueError("expected frozen training boundary and positive equity")
+        history = _Kelly()
+        if rules.sizing in ("kelly", "half_kelly"):
+            _simulate(
+                bars[: training_periods + 1],
+                rules,
+                training_periods,
+                holding_bars,
+                history=history,
+            )
+        return _decision(rules, bars[-1], equity, history, Adjustment())

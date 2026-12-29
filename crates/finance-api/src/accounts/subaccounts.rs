@@ -794,6 +794,7 @@ pub struct VirtualSubAccountView {
     pub strategy_version_ref: Option<String>,
     pub strategy_digest: Option<String>,
     pub pending_strategy_ref: Option<String>,
+    pub pending_strategy_digest: Option<String>,
     pub legacy_strategy_ref: Option<String>,
     pub legacy_positions: BTreeMap<String, MoneyText>,
     pub risk_profile: Option<BoundRiskProfileView>,
@@ -1072,6 +1073,13 @@ pub struct SetExecutionModeRequest {
     pub sub_account_id: Option<String>,
     /// "disabled", "signal_only", or "execution_enabled"
     pub mode: String,
+    /// Required together when enabling a child. Read all three from the same snapshot.
+    #[serde(default)]
+    pub strategy_version_ref: Option<String>,
+    #[serde(default)]
+    pub strategy_digest: Option<String>,
+    #[serde(default)]
+    pub binding_revision: Option<u32>,
     #[serde(default)]
     pub live_grant: Option<LiveGrantSpec>,
 }
@@ -1083,6 +1091,10 @@ pub struct StrategySwitchRequest {
     /// "begin", "complete", or "abort"
     pub action: String,
     pub operator: String,
+    /// Current revision required for begin, complete and abort.
+    #[serde(default)]
+    pub binding_revision: Option<u32>,
+    /// Required for all actions. Complete and abort must repeat the pending target.
     #[serde(default)]
     pub new_strategy: Option<StrategyBindingSpec>,
     /// Required for "complete": "retain_legacy" or "transfer_to_new_binding"
@@ -2021,6 +2033,7 @@ fn load_entity_view(
         let mut strat_ref = strat_ref_col;
         let mut strat_dig = None;
         let mut pending_ref = None;
+        let mut pending_digest = None;
         let mut legacy_ref = None;
         let mut legacy_pos = BTreeMap::new();
         let mut latest_sig = None;
@@ -2031,7 +2044,8 @@ fn load_entity_view(
                 .query_row(
                     "SELECT binding_revision, strategy_id, strategy_version, strategy_digest,
                             execution_mode, switch_state, pending_strategy_id, pending_strategy_version,
-                            legacy_strategy_ref, legacy_positions_json, last_signal_json, block_reason
+                            legacy_strategy_ref, legacy_positions_json, last_signal_json, block_reason,
+                            pending_strategy_digest
                        FROM subaccount_strategy_bindings
                       WHERE account_id = ?1 AND sub_account_id = ?2",
                     params![account_id, sid],
@@ -2049,6 +2063,7 @@ fn load_entity_view(
                             r.get::<_, String>(9)?,
                             r.get::<_, Option<String>>(10)?,
                             r.get::<_, Option<String>>(11)?,
+                            r.get::<_, Option<String>>(12)?,
                         ))
                     },
                 )
@@ -2064,6 +2079,7 @@ fn load_entity_view(
             switch_state = brow.5;
             if let (Some(p_id), Some(p_ver)) = (brow.6, brow.7) {
                 pending_ref = Some(format!("{p_id}@v{p_ver}"));
+                pending_digest = brow.12;
             }
             legacy_ref = brow.8;
             let parsed_leg: BTreeMap<String, String> =
@@ -2151,6 +2167,7 @@ fn load_entity_view(
             strategy_version_ref: strat_ref,
             strategy_digest: strat_dig,
             pending_strategy_ref: pending_ref,
+            pending_strategy_digest: pending_digest,
             legacy_strategy_ref: legacy_ref,
             legacy_positions: legacy_pos,
             risk_profile: child_prof
@@ -3344,22 +3361,23 @@ fn bind_profile_or_strategy_sync(
     let mut existing_binding = false;
     if let Some(st) = &req.strategy {
         let s_ref = format!("{}@v{}", st.strategy_id, st.strategy_version);
-        let cur_strat: Option<(Option<String>, Option<String>, Option<String>)> = tx
+        // Retry of an exact binding is a no-op, even during a handoff. Never
+        // treat a partial or pending binding as a fresh allocation to overwrite.
+        let identity = tx
             .query_row(
-                "SELECT strategy_id, strategy_version, strategy_digest
+                "SELECT strategy_id IS NULL AND strategy_version IS NULL AND strategy_digest IS NULL
+                        AND pending_strategy_id IS NULL AND pending_strategy_version IS NULL
+                        AND pending_strategy_digest IS NULL AND switch_state = 'steady',
+                        COALESCE(strategy_id = ?3 AND strategy_version = ?4 AND strategy_digest = ?5, 0)
                    FROM subaccount_strategy_bindings
                   WHERE account_id = ?1 AND sub_account_id = ?2",
-                params![account_id, sid],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                params![account_id, sid, st.strategy_id, st.strategy_version, st.strategy_digest],
+                |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)),
             )
             .optional()
             .map_err(|_| unavailable())?;
-        existing_binding = matches!(cur_strat, Some((Some(_), Some(_), Some(_))));
-        if let Some((Some(old_id), Some(old_ver), Some(old_dig))) = cur_strat
-            && (old_id != st.strategy_id
-                || old_ver != st.strategy_version
-                || old_dig != st.strategy_digest)
-        {
+        existing_binding = identity.is_some_and(|(_, same)| same);
+        if identity == Some((false, false)) {
             return Err(conflict(
                 "strategy_switch_required",
                 "Sub-account already has an active strategy binding; use strategy-switch FSM",
@@ -3552,7 +3570,24 @@ fn set_execution_mode_sync(
         .ok_or_else(|| not_found("unknown_entity_account", "Entity account not found"))?;
 
     let arm = req.mode == "execution_enabled";
+    if arm
+        && req.sub_account_id.is_none()
+        && (req.strategy_version_ref.is_some()
+            || req.strategy_digest.is_some()
+            || req.binding_revision.is_some())
+    {
+        return Err(conflict(
+            "confirmation_mismatch",
+            "An entity confirmation cannot identify a strategy",
+        ));
+    }
     if let Some(grant) = &req.live_grant {
+        if !arm {
+            return Err(bad_request(
+                "live_grant_requires_enable",
+                "Stopping or observing must not issue a Live grant",
+            ));
+        }
         if env != "live" {
             return Err(bad_request(
                 "live_environment_required",
@@ -3668,16 +3703,28 @@ fn set_execution_mode_sync(
             .optional()
             .map_err(|_| unavailable())?
             .ok_or_else(|| not_found("unknown_sub_account", "Virtual sub-account not found"))?;
-        let b_info: Option<(Option<String>, String)> = tx
+        let b_info: Option<(Option<String>, String, bool)> = tx
             .query_row(
-                "SELECT strategy_id, switch_state FROM subaccount_strategy_bindings
+                "SELECT strategy_id, switch_state,
+                        COALESCE(binding_revision = ?3 AND binding_revision > 0
+                             AND strategy_id || '@v' || strategy_version = ?4
+                             AND strategy_digest = ?5
+                             AND pending_strategy_id IS NULL AND pending_strategy_version IS NULL
+                             AND pending_strategy_digest IS NULL, 0)
+                   FROM subaccount_strategy_bindings
                   WHERE account_id = ?1 AND sub_account_id = ?2",
-                params![account_id, sid],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                params![
+                    account_id,
+                    sid,
+                    req.binding_revision,
+                    req.strategy_version_ref,
+                    req.strategy_digest
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .map_err(|_| unavailable())?;
-        if let Some((_, ref sw)) = b_info
+        if let Some((_, ref sw, _)) = b_info
             && sw != "steady"
         {
             return Err(conflict(
@@ -3694,6 +3741,14 @@ fn set_execution_mode_sync(
             ));
         }
         if arm {
+            if !b_info.is_some_and(|(_, _, confirmed)| confirmed)
+                || !req.strategy_digest.as_deref().is_some_and(valid_hex64)
+            {
+                return Err(conflict(
+                    "confirmation_mismatch",
+                    "Read the current strategy, digest and binding revision before enabling",
+                ));
+            }
             if c_dig.is_none() {
                 return Err(conflict(
                     "missing_child_risk_profile",
@@ -3750,6 +3805,17 @@ fn set_execution_mode_sync(
             .map_err(|_| unavailable())?;
         }
     }
+    if arm {
+        // The coordinator rechecks this same floor immediately before sending,
+        // even if both switches are back on by the end of broker preflight.
+        tx.execute(
+            "UPDATE subaccount_strategy_bindings
+                SET last_consumed_signal_ns = MAX(last_consumed_signal_ns, ?1)
+              WHERE account_id = ?2 AND (?3 IS NULL OR sub_account_id = ?3)",
+            params![ts.max(now_ns()), account_id, req.sub_account_id],
+        )
+        .map_err(|_| unavailable())?;
+    }
 
     let view = load_entity_view(&tx, account_id, ts)?;
     tx.commit().map_err(|_| unavailable())?;
@@ -3798,20 +3864,95 @@ fn strategy_switch_sync(
     let marks = load_marks(&tx, account_id)?;
     let lots = load_bucket_lots(&tx, account_id, &req.sub_account_id, &marks)?;
 
+    // The same IMMEDIATE transaction reads the version, validates the proposed
+    // transition and writes it. A browser precheck alone cannot serialize sessions.
+    let switch_changed = || {
+        conflict(
+            "switch_state_changed_read_first",
+            "Read the binding revision and exact pending strategy before confirming",
+        )
+    };
+    struct PendingSwitchRow {
+        binding_revision: u32,
+        strategy_id: Option<String>,
+        strategy_version: Option<String>,
+        strategy_digest: Option<String>,
+        switch_state: String,
+        pending_id: Option<String>,
+        pending_version: Option<String>,
+        pending_digest: Option<String>,
+        legacy_ref: Option<String>,
+        legacy_positions: String,
+        last_consumed_signal_ns: i64,
+    }
+    let brow: PendingSwitchRow = tx
+        .query_row(
+            "SELECT binding_revision, strategy_id, strategy_version, switch_state,
+                            pending_strategy_id, pending_strategy_version, pending_strategy_digest,
+                            legacy_strategy_ref, last_consumed_signal_ns, legacy_positions_json,
+                            strategy_digest
+                       FROM subaccount_strategy_bindings
+                      WHERE account_id = ?1 AND sub_account_id = ?2",
+            params![account_id, req.sub_account_id],
+            |r| {
+                Ok(PendingSwitchRow {
+                    binding_revision: r.get(0)?,
+                    strategy_id: r.get(1)?,
+                    strategy_version: r.get(2)?,
+                    switch_state: r.get(3)?,
+                    pending_id: r.get(4)?,
+                    pending_version: r.get(5)?,
+                    pending_digest: r.get(6)?,
+                    legacy_ref: r.get(7)?,
+                    last_consumed_signal_ns: r.get(8)?,
+                    legacy_positions: r.get(9)?,
+                    strategy_digest: r.get(10)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|_| unavailable())?
+        .ok_or_else(switch_changed)?;
+
+    if brow.binding_revision == 0 || req.binding_revision != Some(brow.binding_revision) {
+        return Err(switch_changed());
+    }
+    let next_revision = brow
+        .binding_revision
+        .checked_add(1)
+        .ok_or_else(switch_changed)?;
+    let st = req.new_strategy.as_ref().ok_or_else(switch_changed)?;
+    if !valid_strategy_id(&st.strategy_id)
+        || !valid_strategy_version(&st.strategy_version)
+        || !valid_hex64(&st.strategy_digest)
+    {
+        return Err(bad_request(
+            "invalid_new_strategy",
+            "Invalid new_strategy identifier, version, or digest",
+        ));
+    }
+    if req.action == "begin" {
+        if brow.switch_state != "steady"
+            || brow.pending_id.is_some()
+            || brow.pending_version.is_some()
+            || brow.pending_digest.is_some()
+            || brow.strategy_id.is_none()
+            || brow.strategy_version.is_none()
+            || brow.strategy_digest.is_none()
+        {
+            return Err(switch_changed());
+        }
+    } else if !matches!(
+        brow.switch_state.as_str(),
+        "awaiting_handoff" | "pausing_old_binding"
+    ) || brow.pending_id.as_ref() != Some(&st.strategy_id)
+        || brow.pending_version.as_ref() != Some(&st.strategy_version)
+        || brow.pending_digest.as_ref() != Some(&st.strategy_digest)
+    {
+        return Err(switch_changed());
+    }
     match req.action.as_str() {
         "begin" => {
-            let st = req.new_strategy.as_ref().ok_or_else(|| {
-                bad_request("missing_new_strategy", "new_strategy is required for begin")
-            })?;
-            if !valid_strategy_id(&st.strategy_id)
-                || !valid_strategy_version(&st.strategy_version)
-                || !valid_hex64(&st.strategy_digest)
-            {
-                return Err(bad_request(
-                    "invalid_new_strategy",
-                    "Invalid new_strategy identifier, version, or digest",
-                ));
-            }
             let next_state = if in_flight.is_empty() {
                 "awaiting_handoff"
             } else {
@@ -3824,21 +3965,15 @@ fn strategy_switch_sync(
             )
             .map_err(|_| unavailable())?;
             tx.execute(
-                "INSERT INTO subaccount_strategy_bindings (
-                    account_id, sub_account_id, binding_revision,
-                    execution_mode, switch_state,
-                    pending_strategy_id, pending_strategy_version, pending_strategy_digest,
-                    legacy_positions_json, last_consumed_signal_ns,
-                    block_reason, updated_ns
-                 ) VALUES (?1, ?2, 1, 'pausing_old_binding', ?3, ?4, ?5, ?6, '{}', ?7, 'strategy_switch_pausing', ?7)
-                 ON CONFLICT(account_id, sub_account_id) DO UPDATE SET
-                    execution_mode = 'pausing_old_binding',
-                    switch_state = excluded.switch_state,
-                    pending_strategy_id = excluded.pending_strategy_id,
-                    pending_strategy_version = excluded.pending_strategy_version,
-                    pending_strategy_digest = excluded.pending_strategy_digest,
-                    block_reason = 'strategy_switch_pausing',
-                    updated_ns = excluded.updated_ns",
+                "UPDATE subaccount_strategy_bindings
+                    SET execution_mode = 'pausing_old_binding',
+                        switch_state = ?3,
+                        pending_strategy_id = ?4,
+                        pending_strategy_version = ?5,
+                        pending_strategy_digest = ?6,
+                        block_reason = 'strategy_switch_pausing',
+                        updated_ns = ?7
+                  WHERE account_id = ?1 AND sub_account_id = ?2",
                 params![
                     account_id,
                     req.sub_account_id,
@@ -3870,61 +4005,6 @@ fn strategy_switch_sync(
                     "Cannot complete strategy switch while open in-flight orders remain",
                 ));
             }
-            struct PendingSwitchRow {
-                binding_revision: u32,
-                strategy_id: Option<String>,
-                strategy_version: Option<String>,
-                switch_state: String,
-                pending_id: Option<String>,
-                pending_version: Option<String>,
-                pending_digest: Option<String>,
-                legacy_ref: Option<String>,
-                legacy_positions: String,
-                last_consumed_signal_ns: i64,
-            }
-            let brow: PendingSwitchRow = tx
-                .query_row(
-                    "SELECT binding_revision, strategy_id, strategy_version, switch_state,
-                            pending_strategy_id, pending_strategy_version, pending_strategy_digest,
-                            legacy_strategy_ref, last_consumed_signal_ns, legacy_positions_json
-                       FROM subaccount_strategy_bindings
-                      WHERE account_id = ?1 AND sub_account_id = ?2",
-                    params![account_id, req.sub_account_id],
-                    |r| {
-                        Ok(PendingSwitchRow {
-                            binding_revision: r.get(0)?,
-                            strategy_id: r.get(1)?,
-                            strategy_version: r.get(2)?,
-                            switch_state: r.get(3)?,
-                            pending_id: r.get(4)?,
-                            pending_version: r.get(5)?,
-                            pending_digest: r.get(6)?,
-                            legacy_ref: r.get(7)?,
-                            last_consumed_signal_ns: r.get(8)?,
-                            legacy_positions: r.get(9)?,
-                        })
-                    },
-                )
-                .optional()
-                .map_err(|_| unavailable())?
-                .ok_or_else(|| {
-                    conflict("no_active_strategy_switch", "No active strategy switch")
-                })?;
-
-            if brow.switch_state == "steady" {
-                return Err(conflict(
-                    "no_active_strategy_switch",
-                    "Sub-account is not currently switching strategies",
-                ));
-            }
-            let (Some(p_id), Some(p_ver), Some(p_dig)) =
-                (brow.pending_id, brow.pending_version, brow.pending_digest)
-            else {
-                return Err(conflict(
-                    "missing_pending_strategy",
-                    "Pending strategy missing",
-                ));
-            };
             let old_ref = match (brow.strategy_id, brow.strategy_version) {
                 (Some(i), Some(v)) => Some(format!("{i}@v{v}")),
                 _ => None,
@@ -3955,9 +4035,8 @@ fn strategy_switch_sync(
                 } else {
                     (None, "{}".to_owned())
                 };
-            let new_rev = brow.binding_revision.saturating_add(1);
             let cutoff_ns = brow.last_consumed_signal_ns.max(ts);
-            let new_ref = format!("{p_id}@v{p_ver}");
+            let new_ref = format!("{}@v{}", st.strategy_id, st.strategy_version);
 
             tx.execute(
                 "UPDATE subaccount_strategy_bindings
@@ -3973,14 +4052,15 @@ fn strategy_switch_sync(
                         legacy_strategy_ref = ?5,
                         legacy_positions_json = ?6,
                         last_consumed_signal_ns = ?7,
+                        last_signal_json = NULL,
                         block_reason = NULL,
                         updated_ns = ?8
                   WHERE account_id = ?9 AND sub_account_id = ?10",
                 params![
-                    new_rev,
-                    p_id,
-                    p_ver,
-                    p_dig,
+                    next_revision,
+                    st.strategy_id,
+                    st.strategy_version,
+                    st.strategy_digest,
                     leg_ref,
                     leg_json,
                     cutoff_ns,
@@ -3999,32 +4079,17 @@ fn strategy_switch_sync(
             .map_err(|_| unavailable())?;
         }
         "abort" => {
-            let cur: Option<(Option<String>, String)> = tx
-                .query_row(
-                    "SELECT strategy_id, switch_state FROM subaccount_strategy_bindings
-                      WHERE account_id = ?1 AND sub_account_id = ?2",
-                    params![account_id, req.sub_account_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-                .map_err(|_| unavailable())?;
-            let Some((s_id, sw)) = cur else {
-                return Err(conflict(
-                    "no_active_strategy_switch",
-                    "No active strategy switch",
-                ));
-            };
-            if sw == "steady" {
-                return Err(conflict(
-                    "no_active_strategy_switch",
-                    "No active strategy switch",
-                ));
-            }
-            let restored = if s_id.is_some() {
+            let restored = if brow.strategy_id.is_some() {
                 "signal_only"
             } else {
                 "disabled"
             };
+            tx.execute(
+                "UPDATE virtual_sub_accounts SET execution_enabled = 0, updated_ns = ?1
+                  WHERE account_id = ?2 AND sub_account_id = ?3",
+                params![ts, account_id, req.sub_account_id],
+            )
+            .map_err(|_| unavailable())?;
             tx.execute(
                 "UPDATE subaccount_strategy_bindings
                     SET execution_mode = ?1,
@@ -4032,10 +4097,13 @@ fn strategy_switch_sync(
                         pending_strategy_id = NULL,
                         pending_strategy_version = NULL,
                         pending_strategy_digest = NULL,
+                        binding_revision = ?5,
+                        last_consumed_signal_ns = MAX(last_consumed_signal_ns, ?2),
+                        last_signal_json = NULL,
                         block_reason = NULL,
                         updated_ns = ?2
                   WHERE account_id = ?3 AND sub_account_id = ?4",
-                params![restored, ts, account_id, req.sub_account_id],
+                params![restored, ts, account_id, req.sub_account_id, next_revision],
             )
             .map_err(|_| unavailable())?;
         }

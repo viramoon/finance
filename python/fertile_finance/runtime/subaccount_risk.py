@@ -561,6 +561,11 @@ class SubAccountRiskEngine:
         self, db_path: Path | str, *, reset_execution_on_startup: bool = True
     ) -> None:
         exact_bool(reset_execution_on_startup, field="reset_execution_on_startup")
+        self._connect(db_path)
+        self._disarm_execution_on_startup(all_environments=reset_execution_on_startup)
+
+    def _connect(self, db_path: Path | str) -> None:
+        """Open the ledger without inheriting any process-local execution grants."""
         self._lock = threading.RLock()
         self._live_grants: dict[str, LiveExecutionGrant] = {}
         self._db_path = self._prepare_db_path(db_path)
@@ -572,7 +577,6 @@ class SubAccountRiskEngine:
         )
         self._conn.row_factory = sqlite3.Row
         self._initialize_schema()
-        self._disarm_execution_on_startup(all_environments=reset_execution_on_startup)
 
     @staticmethod
     def _prepare_db_path(db_path: Path | str) -> str:
@@ -2297,6 +2301,14 @@ class SubAccountRiskEngine:
                     rem_notional = (
                         Decimal(rem_before - f_qty) * res.limit_price * res.multiplier
                     )
+                    # A minimum commission can be charged entirely on the first
+                    # partial fill. Release enough of this order's fee reserve
+                    # without touching the limit notional of outstanding shares.
+                    covered = min(
+                        res.reserved_cash - rem_notional,
+                        Decimal(f_qty) * f_px * res.multiplier + fee_dec,
+                    )
+                    slice_release = max(slice_release, covered)
                 signed_qty = Decimal(f_qty)
             else:
                 slice_release = ZERO

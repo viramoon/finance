@@ -46,7 +46,7 @@ import re
 import sqlite3
 import stat
 import time
-from typing import Any, Protocol
+from typing import Any, Protocol, runtime_checkable
 import uuid
 
 from ..domain.accounting import fmt
@@ -83,6 +83,7 @@ from .subaccount_risk import (
 EXECUTION_MODES = frozenset({"disabled", "signal_only", "execution_enabled"})
 SWITCH_STATES = frozenset({"steady", "pausing_old_binding", "awaiting_handoff"})
 HANDOFF_MODES = frozenset({"retain_legacy", "transfer_to_new_binding"})
+_MAX_BINDING_REVISION = 0xFFFF_FFFF  # Shared ledger revisions are u32 in the API.
 QUARANTINE_SCOPES = frozenset({"symbol", "account"})
 ATTRIBUTION_VENUES = frozenset(
     {"signal_hypothetical", "backtest", "simulation", "paper", "live"}
@@ -194,6 +195,7 @@ class QuoteSnapshot:
     ask_size: int
     observed_ns: int
     realtime: bool
+    instrument_id: int | None
 
     def __init__(
         self,
@@ -204,6 +206,7 @@ class QuoteSnapshot:
         ask_size: int,
         observed_ns: int,
         realtime: bool = True,
+        instrument_id: int | None = None,
     ) -> None:
         sym = validate_symbol(symbol)
         bid_px = exact_decimal(bid, field="bid", allow_negative=False, allow_zero=False)
@@ -225,6 +228,11 @@ class QuoteSnapshot:
         object.__setattr__(self, "ask_size", a_sz)
         object.__setattr__(self, "observed_ns", obs)
         object.__setattr__(self, "realtime", rt)
+        if instrument_id is not None:
+            exact_int(
+                instrument_id, field="instrument_id", min_value=1, max_value=2**32 - 1
+            )
+        object.__setattr__(self, "instrument_id", instrument_id)
 
     @property
     def mid_price(self) -> Decimal:
@@ -429,7 +437,7 @@ def _require_fill(value: object) -> BrokerFillFact:
     return value
 
 
-class BrokerVenueAdapter(Protocol):
+class OrderAdapter(Protocol):
     """Isolated per-entity execution venue adapter boundary."""
 
     @property
@@ -447,6 +455,11 @@ class BrokerVenueAdapter(Protocol):
     def current_quote(self, symbol: str) -> QuoteSnapshot | None: ...
 
     def submit_order(self, order: BrokerOrderRequest) -> str: ...
+
+
+@runtime_checkable
+class BrokerVenueAdapter(OrderAdapter, Protocol):
+    """Venues supporting recovery by snapshot. IOC venues require final reports."""
 
     def fetch_open_orders(self) -> tuple[BrokerOpenOrderFact, ...]: ...
 
@@ -719,6 +732,7 @@ class FillSettlementReceipt:
     attribution_source: str
     duplicate_ignored: bool
     allocations: tuple[ChildFillAllocation, ...]
+    fee_over_reserve: bool = False
 
 
 @dataclass(frozen=True)
@@ -1057,8 +1071,22 @@ class SubAccountCoordinator:
         self.risk_engine = SubAccountRiskEngine(
             db_path, reset_execution_on_startup=reset_execution_on_startup
         )
-        self._adapters: dict[str, BrokerVenueAdapter] = {}
+        self._adapters: dict[str, OrderAdapter] = {}
         self._init_coordinator_tables(reset_on_startup=reset_execution_on_startup)
+
+    @classmethod
+    def _join_supervisor(cls, db_path: Path) -> "SubAccountCoordinator":
+        """Attach a child to the running owner, without resetting its other channel.
+
+        Only the host owns startup/reconnect resets. A child receives no adapter
+        or grant here. A persisted Live grant is never sufficient to restore one.
+        """
+        worker = cls.__new__(cls)
+        worker.risk_engine = SubAccountRiskEngine.__new__(SubAccountRiskEngine)
+        worker.risk_engine._connect(db_path)
+        worker._adapters = {}
+        worker.risk_engine._conn.executescript(COORDINATOR_SCHEMA_SQL)
+        return worker
 
     def close(self) -> None:
         self._adapters.clear()
@@ -1123,9 +1151,7 @@ class SubAccountCoordinator:
                     (now,),
                 )
 
-    def attach_venue_adapter(
-        self, account_id: str, adapter: BrokerVenueAdapter
-    ) -> None:
+    def attach_venue_adapter(self, account_id: str, adapter: OrderAdapter) -> None:
         """Bind an isolated venue adapter to one entity account without auto-arming."""
         aid = validate_account_alias(account_id)
         if adapter.account_id != aid:
@@ -1497,7 +1523,7 @@ class SubAccountCoordinator:
                 raise LedgerError("unknown_sub_account", sid)
             cur = db.execute(
                 """
-                SELECT strategy_id, strategy_version, strategy_digest, switch_state
+                SELECT *
                   FROM subaccount_strategy_bindings
                  WHERE account_id = ? AND sub_account_id = ?
                 """,
@@ -1513,6 +1539,22 @@ class SubAccountCoordinator:
                 raise CoordinatorError(
                     "strategy_switch_required",
                     f"{aid}/{sid} already bound to {cur['strategy_id']}@v{cur['strategy_version']}; use begin_strategy_switch",
+                )
+            if cur is not None and (
+                cur["switch_state"] != "steady"
+                or any(
+                    cur[field] is not None
+                    for field in (
+                        "strategy_version",
+                        "strategy_digest",
+                        "pending_strategy_id",
+                        "pending_strategy_version",
+                        "pending_strategy_digest",
+                    )
+                )
+            ):
+                raise CoordinatorError(
+                    "switch_state_changed_read_first", f"{aid}/{sid}"
                 )
             db.execute(
                 """
@@ -1743,8 +1785,8 @@ class SubAccountCoordinator:
             else exact_int(now_ns, field="now_ns", min_value=1)
         )
         enable = mode == "execution_enabled"
-        if enable:
-            with self.risk_engine._immediate_tx() as db:
+        with self.risk_engine._immediate_tx() as db:
+            if enable:
                 ent = self.risk_engine._require_entity_row_tx(db, aid)
                 if not ent["risk_profile_digest"]:
                     raise CoordinatorError("missing_parent_risk_profile", aid)
@@ -1768,7 +1810,24 @@ class SubAccountCoordinator:
                         raise CoordinatorError("live_preflight_required", aid)
                     if not bool(conn["read_only_market_gateway"]):
                         raise CoordinatorError("read_only_market_gateway_required", aid)
-        self.risk_engine.set_entity_execution_enabled(aid, enable, now_ns=ts)
+            self.risk_engine.set_entity_execution_enabled(aid, enable, now_ns=ts)
+            if enable:
+                self._advance_execution_cutoff(
+                    db, aid, None, ts if now_ns is not None else time.time_ns()
+                )
+
+    @staticmethod
+    def _advance_execution_cutoff(db, aid, sid, ts):
+        # An off/on transition can occur while a broker is preparing a contract.
+        # Keep this floor separate from ordinary signal and accounting updates.
+        db.execute(
+            """
+            UPDATE subaccount_strategy_bindings
+               SET last_consumed_signal_ns = MAX(last_consumed_signal_ns, ?)
+             WHERE account_id = ? AND (? IS NULL OR sub_account_id = ?)
+            """,
+            (ts, aid, sid, sid),
+        )
 
     def set_subaccount_execution_mode(
         self,
@@ -1822,8 +1881,9 @@ class SubAccountCoordinator:
                 if self.risk_engine._matching_active_fences_tx(db, aid, sid):
                     raise CoordinatorError("stop_new_orders_active", f"{aid}/{sid}")
 
-        self.risk_engine.set_subaccount_execution_enabled(aid, sid, enable, now_ns=ts)
-        with self.risk_engine._immediate_tx() as db:
+            self.risk_engine.set_subaccount_execution_enabled(
+                aid, sid, enable, now_ns=ts
+            )
             db.execute(
                 """
                 UPDATE subaccount_strategy_bindings
@@ -1832,6 +1892,10 @@ class SubAccountCoordinator:
                 """,
                 (mode, ts, aid, sid),
             )
+            if enable:
+                self._advance_execution_cutoff(
+                    db, aid, sid, ts if now_ns is not None else time.time_ns()
+                )
 
     def trigger_stop_new_orders(
         self,
@@ -1921,26 +1985,39 @@ class SubAccountCoordinator:
                 """,
                 (ts, aid, sid),
             )
-            db.execute(
+            changed = db.execute(
                 """
-                INSERT INTO subaccount_strategy_bindings (
-                    account_id, sub_account_id, binding_revision,
-                    execution_mode, switch_state,
-                    pending_strategy_id, pending_strategy_version, pending_strategy_digest,
-                    legacy_positions_json, last_consumed_signal_ns,
-                    block_reason, updated_ns
-                ) VALUES (?, ?, 1, 'pausing_old_binding', ?, ?, ?, ?, '{}', ?, 'strategy_switch_pausing', ?)
-                ON CONFLICT(account_id, sub_account_id) DO UPDATE SET
-                    execution_mode = 'pausing_old_binding',
-                    switch_state = excluded.switch_state,
-                    pending_strategy_id = excluded.pending_strategy_id,
-                    pending_strategy_version = excluded.pending_strategy_version,
-                    pending_strategy_digest = excluded.pending_strategy_digest,
-                    block_reason = 'strategy_switch_pausing',
-                    updated_ns = excluded.updated_ns
+                UPDATE subaccount_strategy_bindings
+                   SET execution_mode = 'pausing_old_binding',
+                       switch_state = ?,
+                       pending_strategy_id = ?,
+                       pending_strategy_version = ?,
+                       pending_strategy_digest = ?,
+                       block_reason = 'strategy_switch_pausing',
+                       updated_ns = ?
+                 WHERE account_id = ? AND sub_account_id = ?
+                   AND binding_revision >= 1 AND binding_revision < ?
+                   AND switch_state = 'steady'
+                   AND strategy_id IS NOT NULL AND strategy_version IS NOT NULL
+                   AND strategy_digest IS NOT NULL
+                   AND pending_strategy_id IS NULL AND pending_strategy_version IS NULL
+                   AND pending_strategy_digest IS NULL
                 """,
-                (aid, sid, next_state, v_sid, v_sver, v_sdig, ts, ts),
-            )
+                (
+                    next_state,
+                    v_sid,
+                    v_sver,
+                    v_sdig,
+                    ts,
+                    aid,
+                    sid,
+                    _MAX_BINDING_REVISION,
+                ),
+            ).rowcount
+            if changed != 1:
+                raise CoordinatorError(
+                    "switch_state_changed_read_first", f"{aid}/{sid}"
+                )
             return self._load_switch_snapshot_tx(db, aid, sid, ts)
 
     def inspect_strategy_switch(
@@ -2048,6 +2125,10 @@ class SubAccountCoordinator:
                 legacy_ref = None
 
             new_rev = int(b_row["binding_revision"]) + 1
+            if not 1 < new_rev <= _MAX_BINDING_REVISION:
+                raise CoordinatorError(
+                    "switch_state_changed_read_first", f"{aid}/{sid}"
+                )
             prev_signal_ns = int(b_row["last_consumed_signal_ns"])
             cutoff_ns = max(prev_signal_ns, ts)
             legacy_json = _canonical_json(
@@ -2069,6 +2150,7 @@ class SubAccountCoordinator:
                        legacy_strategy_ref = ?,
                        legacy_positions_json = ?,
                        last_consumed_signal_ns = ?,
+                       last_signal_json = NULL,
                        block_reason = NULL,
                        updated_ns = ?
                  WHERE account_id = ? AND sub_account_id = ?
@@ -2117,7 +2199,7 @@ class SubAccountCoordinator:
         with self.risk_engine._immediate_tx() as db:
             b_row = db.execute(
                 """
-                SELECT strategy_id, switch_state FROM subaccount_strategy_bindings
+                SELECT strategy_id, switch_state, binding_revision FROM subaccount_strategy_bindings
                  WHERE account_id = ? AND sub_account_id = ?
                 """,
                 (aid, sid),
@@ -2127,10 +2209,17 @@ class SubAccountCoordinator:
             restored_mode = (
                 "signal_only" if b_row["strategy_id"] is not None else "disabled"
             )
+            if not 0 < int(b_row["binding_revision"]) < _MAX_BINDING_REVISION:
+                raise CoordinatorError(
+                    "switch_state_changed_read_first", f"{aid}/{sid}"
+                )
             db.execute(
                 """
                 UPDATE subaccount_strategy_bindings
                    SET execution_mode = ?,
+                       binding_revision = binding_revision + 1,
+                       last_signal_json = NULL,
+                       last_consumed_signal_ns = MAX(last_consumed_signal_ns, ?),
                        switch_state = 'steady',
                        pending_strategy_id = NULL,
                        pending_strategy_version = NULL,
@@ -2139,7 +2228,14 @@ class SubAccountCoordinator:
                        updated_ns = ?
                  WHERE account_id = ? AND sub_account_id = ?
                 """,
-                (restored_mode, ts, aid, sid),
+                (restored_mode, ts, ts, aid, sid),
+            )
+            db.execute(
+                """
+                UPDATE virtual_sub_accounts SET execution_enabled = 0, updated_ns = ?
+                 WHERE account_id = ? AND sub_account_id = ?
+                """,
+                (ts, aid, sid),
             )
             return self._load_switch_snapshot_tx(db, aid, sid, ts)
 
@@ -2239,7 +2335,7 @@ class SubAccountCoordinator:
 
     @staticmethod
     def _last_signal(db, binding, symbol):
-        # last_consumed_signal_ns on the binding is the switch cutoff.
+        # The binding floor covers handoffs and both execution switches.
         # Preserve the conservative cutoff on upgrade from a shared watermark.
         row = db.execute(
             "SELECT consumed_ns FROM signal_watermarks WHERE account_id=? AND sub_account_id=? AND symbol=?",
@@ -2265,6 +2361,8 @@ class SubAccountCoordinator:
         cycle_id: str | None = None,
         now_ns: int | None = None,
         pre_send_hook: Callable[[CoordinatedParentOrder], None] | None = None,
+        execution_scope: frozenset[str] | None = None,
+        expected_bindings: Mapping[str, tuple[str, str, str, int]] | None = None,
     ) -> CycleCoordinationReport:
         """Coordinate one multi-sub-account target cycle for a single entity account."""
         aid = validate_account_alias(account_id)
@@ -2376,6 +2474,18 @@ class SubAccountCoordinator:
                     """,
                     (aid, sid),
                 ).fetchone()
+
+                if expected_bindings is not None and (
+                    b_row is None
+                    or expected_bindings.get(sid)
+                    != (
+                        b_row["strategy_id"],
+                        b_row["strategy_version"],
+                        b_row["strategy_digest"],
+                        b_row["binding_revision"],
+                    )
+                ):
+                    raise CoordinatorError("binding_changed")
 
                 total_held_dec = sub.position_quantity(sym)
                 if total_held_dec != int(total_held_dec):
@@ -2491,14 +2601,20 @@ class SubAccountCoordinator:
                     )
                     continue
 
+                # A worker observes all bound strategies. Enabling a child while
+                # it computes an observation cannot turn that observation into an order.
+                observe_only = (
+                    execution_scope is not None and sid not in execution_scope
+                )
                 if (
-                    not entity_enabled
+                    observe_only
+                    or not entity_enabled
                     or not bool(sub_row["execution_enabled"])
                     or exec_mode in {"disabled", "signal_only"}
                 ):
                     why = (
                         "signal_only_mode"
-                        if exec_mode == "signal_only"
+                        if exec_mode == "signal_only" or observe_only
                         else (
                             "entity_execution_disabled"
                             if not entity_enabled
@@ -2999,7 +3115,7 @@ class SubAccountCoordinator:
         *,
         approved_legs: Sequence[tuple[int, OrderReservationRecord]],
         initial_quote: QuoteSnapshot,
-        adapter: BrokerVenueAdapter | None,
+        adapter: OrderAdapter | None,
         now_ns: int | None,
     ) -> str | None:
         if adapter is None:
@@ -3119,7 +3235,7 @@ class SubAccountCoordinator:
 
                 b_row = db.execute(
                     """
-                    SELECT binding_revision, switch_state, execution_mode
+                    SELECT binding_revision, switch_state, execution_mode, last_consumed_signal_ns
                       FROM subaccount_strategy_bindings
                      WHERE account_id = ? AND sub_account_id = ?
                     """,
@@ -3132,6 +3248,8 @@ class SubAccountCoordinator:
                         return "strategy_switch_started_before_send"
                     if str(b_row["execution_mode"]) != "execution_enabled":
                         return "execution_mode_disarmed_before_send"
+                    if res.signal_ns <= b_row["last_consumed_signal_ns"]:
+                        return "stale_signal_before_send"
 
             if (
                 initial_quote.observed_ns > now_ns
@@ -3191,6 +3309,7 @@ class SubAccountCoordinator:
         *,
         quarantine_scope: str = "symbol",
         now_ns: int | None = None,
+        check_fee_reserve: bool = False,
     ) -> FillSettlementReceipt:
         """Idempotently settle a broker fill, apportioning partial fills & cent fees or quarantining unknown manual trades."""
         aid = validate_account_alias(account_id)
@@ -3209,7 +3328,13 @@ class SubAccountCoordinator:
         with self.risk_engine._immediate_tx() as db, localcontext(LEDGER_CONTEXT):
             try:
                 with self.risk_engine._immediate_tx():
-                    return self._settle_fill(aid, fill, quarantine_scope, ts)
+                    return self._settle_fill(
+                        aid,
+                        fill,
+                        quarantine_scope,
+                        ts,
+                        check_fee_reserve=check_fee_reserve,
+                    )
             except (CoordinatorError, LedgerError, RiskError) as exc:
                 self._record_conflict(db, aid, ts, exc.code, [fill])
                 error = exc
@@ -3231,7 +3356,13 @@ class SubAccountCoordinator:
         )
 
     def _settle_fill(
-        self, aid: str, fill: BrokerFillFact, quarantine_scope: str, ts: int
+        self,
+        aid: str,
+        fill: BrokerFillFact,
+        quarantine_scope: str,
+        ts: int,
+        *,
+        check_fee_reserve: bool = False,
     ) -> FillSettlementReceipt:
         # 1. Check duplicate broker_fill_id idempotency.
         with self.risk_engine._immediate_tx() as db:
@@ -3640,6 +3771,27 @@ class SubAccountCoordinator:
                         (ts, aid, child.sub_account_id),
                     )
 
+            over_budget = False
+            if check_fee_reserve and fill.side == "buy":
+                # Preserve the realized quantity and fee. Compare total charges
+                # against each leg's original budget even after a partial fill or
+                # a supervisor restart, then fence the account in this same write.
+                for leg in updated_children:
+                    audit = db.execute(
+                        """SELECT inputs_json FROM risk_audit_log
+                           WHERE tracking_id = ? AND decision = 'allowed'
+                           ORDER BY audit_id DESC LIMIT 1""",
+                        (leg.child_tracking_id,),
+                    ).fetchone()
+                    if audit is None or leg.apportioned_fee > Decimal(
+                        json.loads(audit["inputs_json"])["estimated_fee"]
+                    ):
+                        self._record_conflict(
+                            db, aid, ts, "commission_over_reserve", [fill]
+                        )
+                        over_budget = True
+                        break
+
         return FillSettlementReceipt(
             broker_fill_id=fill.broker_fill_id,
             account_id=aid,
@@ -3653,6 +3805,7 @@ class SubAccountCoordinator:
             attribution_source=venue_bucket,
             duplicate_ignored=False,
             allocations=tuple(child_allocs),
+            fee_over_reserve=over_budget,
         )
 
     @staticmethod
@@ -3783,6 +3936,8 @@ class SubAccountCoordinator:
         adapter = self._adapters.get(aid)
         if adapter is None:
             raise CoordinatorError("venue_adapter_missing", aid)
+        if not isinstance(adapter, BrokerVenueAdapter):
+            raise CoordinatorError("terminal_report_required", aid)
         ts = (
             time.time_ns()
             if now_ns is None

@@ -55,6 +55,8 @@ class Book:
     bid_size: Decimal | None = None
     ask_size: Decimal | None = None
     diagnostic_only: bool = False
+    observed_ns: int | None = None
+    instrument_id: int | None = None
 
     def side(self, delta: int):
         require(delta and 0 < self.bid <= self.ask, "invalid_quote")

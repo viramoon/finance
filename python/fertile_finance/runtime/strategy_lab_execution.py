@@ -1,4 +1,4 @@
-"""Operator-bound, one-session Strategy Lab consumer. Never authorizes Live."""
+"""Manage reviewed account declarations and the legacy one-session sandbox."""
 
 from __future__ import annotations
 
@@ -88,7 +88,7 @@ def _window(lab, spec, signal):
     """Admit only the first session after the last completely observed bar."""
     day = date.fromisoformat(signal["decision"]["as_of"])
     instrument = spec["instrument"]
-    if instrument == "BTCUSDT":
+    if re.fullmatch(r"[A-Z][A-Z0-9]{1,31}", instrument):
         check(spec["channel"] == "simulate")
         check(lab.binding.get("instrument") == instrument)
         rows = lab.current_rows()
@@ -132,10 +132,11 @@ def _paper_authority(root, state):
     check(os.environ.get("FERTILE_ENABLE_ACCOUNTS") == "1", "forbidden")
     spec = state["plan"]["spec"]
     check(spec["channel"] == "paper")
+    data = Path(os.environ["FERTILE_DATA_ROOT"])
+    execution.require_standalone(data, "paper")
     account, name, limits = execution._paper_setup(
         root / "execution-policy.json", strict=True
     )
-    data = Path(os.environ["FERTILE_DATA_ROOT"])
     _private(data, directory=True)
     check(
         sha256(str(data).encode()).hexdigest() == spec["data_root_sha256"]
@@ -173,12 +174,12 @@ def _plan(root, spec):
     lab = Lab(root)
     signal = reviewed_signal(lab, spec)
     session, stamp, opens, closes = _window(lab, spec, signal)
-    # BTC spot is a simulation at the first fresh quote. US equity admission
+    # Continuous spot simulation enters at the first fresh quote. US equity admission
     # is limited to the first minute of the next actual regular session.
     deadline = min(
         stamp + spec["max_signal_age_seconds"] * SECOND,
         closes - 60 * SECOND,
-        opens + (DAY if spec["instrument"] == "BTCUSDT" else 60 * SECOND),
+        opens + (DAY if stamp == opens else 60 * SECOND),
     )
     now = time.time_ns()
     expires = U64Text(spec["expires_ns"]).integer
@@ -436,6 +437,9 @@ def _consume(source, db, state, target, market, paper):
                 expected_offset=target.offset,
                 inspect_idle=True,
                 expected_positions={cid: state["held"]},
+                standalone=lambda: execution.require_standalone(
+                    Path(os.environ["FERTILE_DATA_ROOT"]), "paper"
+                ),
             )
     row = db.execute(
         "SELECT status,filled,delta,price,previous,target FROM executions WHERE ref=?",
@@ -541,6 +545,41 @@ def run_once(root):
         return execution_view(root, state)
 
 
+def approve(root, key, kind):
+    """Only this operator action can admit a reproduced declarative candidate."""
+    from .account_strategies import (
+        _declaration,
+        _minute,
+        _read_candidate,
+        replay_receipt,
+    )
+    from .execution_checks import require
+
+    require(
+        HASH.fullmatch(key) and kind in ("declaration", "minute"), "unknown_strategy"
+    )
+    receipt = None
+    if kind == "declaration":
+        from .unified.workspace import Workspace
+
+        _read_candidate(root, key)
+        receipt = replay_receipt(root, key)
+        require(Workspace(root).replay_candidate(key) == receipt, "approval_required")
+    with locked(root):
+        if kind == "declaration":
+            evidence, chosen = _declaration(root, key)
+            require(evidence["receipt"] == digest(receipt), "approval_required")
+        else:
+            chosen = _minute(key)
+            evidence = dict(schema="account-minute.v1", selection=chosen.metadata)
+        if optional(root / f"account-approvals/{key}.json") != evidence:
+            store(
+                root, f"selections/activated/{key}.json", time.time_ns(), replace=True
+            )
+            store(root, f"account-approvals/{key}.json", evidence, replace=True)
+        return chosen.metadata
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -548,6 +587,13 @@ def main(argv=None):
         sub.add_parser(name, allow_abbrev=False).add_argument(
             "--input", type=Path, required=True
         )
+    for name in ("approve", "revoke", "extend"):
+        cmd = sub.add_parser(name, allow_abbrev=False)
+        cmd.add_argument("--approved-sha256", required=True)
+        if name == "approve":
+            cmd.add_argument("--kind", choices=("declaration", "minute"), required=True)
+        if name == "extend":
+            cmd.add_argument("--input", type=Path, required=True)
     sub.add_parser("run", allow_abbrev=False).add_argument(
         "--follow", action="store_true"
     )
@@ -555,6 +601,17 @@ def main(argv=None):
     os.umask(0o077)
     try:
         root = Path(os.environ["FERTILE_LAB_ROOT"])
+        if args.command in ("approve", "revoke", "extend"):
+            from . import account_strategies as selections
+
+            if args.command == "approve":
+                result = approve(root, args.approved_sha256, args.kind)
+            elif args.command == "revoke":
+                result = selections.revoke(root, args.approved_sha256)
+            else:
+                result = selections.extend(root, load(args.input), args.approved_sha256)
+            sys.stdout.buffer.write(encode(result))
+            return 0
         if args.command != "run":
             result = bind(root, load(args.input, 65536), preview=args.command == "plan")
             sys.stdout.buffer.write(encode(result))
@@ -565,7 +622,14 @@ def main(argv=None):
                 sys.stdout.buffer.write(encode(result))
                 return 2 if result["status"] in ("blocked", "reconcile_required") else 0
             time.sleep(1)
-    except ERRORS:
+    except Exception as exc:
+        if args.command in ("approve", "revoke", "extend"):
+            from .account_strategies import operator_error
+
+            sys.stderr.buffer.write(operator_error(args.command, exc))
+            return 2
+        if not isinstance(exc, ERRORS):
+            raise
         print("strategy_execution_unavailable", file=sys.stderr)
         return 2
 

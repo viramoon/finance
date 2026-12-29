@@ -12,7 +12,13 @@ import time
 from secrets import token_hex
 
 from ..domain.research_diagnostics import equity_view
-from ..domain.strategy_lab import evaluate, next_signal, validate_config, validate_rows
+from ..domain.strategy_lab import (
+    evaluate,
+    next_signal,
+    select,
+    validate_config,
+    validate_rows,
+)
 from .unified import bindings
 from .unified.forms import identified
 from .unified.ledger import read_studies
@@ -85,18 +91,107 @@ def projection(root):
     return book
 
 
-def select(rows, strategy):
-    return [
-        {**row, "factors": {k: row["factors"][k] for k in strategy["factor_ids"]}}
-        for row in rows
-    ]
+def _registration_key(binding):
+    """Compare aliases for supersession only. Pins and route keys remain exact."""
+    from .pretrade_quotes import Equity
+
+    name = binding.get("instrument")
+    if not name:
+        return None
+    symbol = Equity.instrument(name)
+    if not Equity.supports(symbol):
+        return name
+    ticker, venue = symbol.split(".")
+    return ticker, {"NYSE": "XNYS", "NASDAQ": "XNAS", "ARCA": "ARCX"}.get(venue, venue)
 
 
 class Lab:
-    def __init__(self, root):
+    @staticmethod
+    def install(root, binding):
+        """Change the preview. Retain explicit selections on other instruments."""
+        old = optional(root / "binding.json") or {}
+        instrument = _registration_key(binding)
+        # Registration is an operator action. A new generation on the same
+        # instrument retires every earlier approval for it, including archives.
+        for path in (root / "selections/sources").glob("*.json"):
+            saved = load(path)
+            if saved and (
+                _registration_key(saved) == instrument
+                or saved["catalog"] != binding["catalog"]
+            ):
+                store(root, f"selections/sources/{path.name}", None, replace=True)
+        if (
+            old.get("instrument")
+            and _registration_key(old) != instrument
+            and old.get("local_signals") is True
+            and old["catalog"] == binding["catalog"]
+        ):
+            scope = digest([ENGINE, old])
+            if any(
+                optional(
+                    root / f"selections/{digest([scope, ident, version])}-active.json"
+                )
+                for ident, version in old["allowed"]
+            ):
+                if "query" in old:
+                    ext = bindings.extension(root, old)
+                    if ext is not None:
+                        store(
+                            root,
+                            f"selections/extensions/{digest(old)}.json",
+                            ext,
+                            replace=True,
+                        )
+                store(root, f"selections/sources/{scope}.json", old, replace=True)
+        store(root, "binding.json", binding, replace=True)
+
+    @classmethod
+    def for_run(cls, root, key):
+        check(isinstance(key, str) and HASH.fullmatch(key))
+        run = optional(root / "strategies/backtests" / f"{key}.json")
+        if run is None:
+            raise Refused("not_found")
+        scope = run["scope"]
+        check(digest(run) == key and HASH.fullmatch(scope), "conflict")
+        current = optional(root / "binding.json") or {}
+        if digest([ENGINE, current]) == scope:
+            return cls(root, binding=current)
+        saved = optional(root / f"selections/sources/{scope}.json")
+        check(
+            saved
+            and digest([ENGINE, saved]) == scope
+            and _registration_key(saved) != _registration_key(current),
+            "conflict",
+        )
+        return cls(root, binding=saved)
+
+    @classmethod
+    def sources(cls, root):
+        current = optional(root / "binding.json") or {}
+        if current:
+            yield current
+        for path in sorted((root / "selections/sources").glob("*.json")):
+            saved = optional(path)
+            if (
+                saved
+                and _registration_key(saved) != _registration_key(current)
+                and digest([ENGINE, saved]) == path.stem
+            ):
+                yield saved
+
+    @classmethod
+    def for_instrument(cls, root, instrument):
+        for record in cls.sources(root):
+            if record.get("instrument") == instrument:
+                return cls(root, binding=record)
+        raise ValueError("no current domain binding")
+
+    def __init__(self, root, *, binding=None):
         self.root = root
         self.book = projection(root)
-        self.binding = optional(root / "binding.json") or {}
+        self.binding = (
+            binding if binding is not None else optional(root / "binding.json") or {}
+        )
         self.panel = {}
         self.enabled = False
         self.scope = None
@@ -144,10 +239,36 @@ class Lab:
         )
         return record
 
+    def selected_runs(self, strategy):
+        """One current preview, with independently selected exact runs in this scope."""
+        if not self._ready(strategy) or not self.enabled:
+            return None, []
+        value = optional(self.root / self._path(strategy, "active"))
+        if value is None:
+            return None, []
+        if isinstance(value, str):
+            # A pre-account single selection retains its exact identity.
+            check(HASH.fullmatch(value), "conflict")
+            return value, [value]
+        check(isinstance(value, dict) and set(value) == {"active", "runs"}, "conflict")
+        runs = value["runs"]
+        check(
+            isinstance(runs, list)
+            and all(isinstance(k, str) and HASH.fullmatch(k) for k in runs)
+            and len(set(runs)) == len(runs) <= 512
+            and (value["active"] is None or value["active"] in runs),
+            "conflict",
+        )
+        return value["active"], runs
+
     def _selection(self, strategy, key):
         if not self._ready(strategy) or (key == "active" and not self.enabled):
             return None
-        run_id = optional(self.root / self._path(strategy, key))
+        run_id = (
+            self.selected_runs(strategy)[0]
+            if key == "active"
+            else optional(self.root / self._path(strategy, key))
+        )
         if run_id is None:
             return None
         run = self._run(strategy, run_id)
@@ -249,6 +370,7 @@ class Lab:
         check(request["confirm"] is True and self.enabled, "forbidden")
         run_id = request["run_id"]
         run = self._run(strategy, run_id)
+        active, runs = self.selected_runs(strategy)
         if on:
             check(
                 run["validation_sharpe"] is not None
@@ -256,13 +378,26 @@ class Lab:
                 "conflict",
             )
             check(self._evaluate(strategy, run["config"]) == run, "conflict")
+            active = run_id
+            if run_id not in runs:
+                check(len(runs) < 512, "conflict")
+                store(
+                    self.root,
+                    f"selections/activated/{run_id}.json",
+                    time.time_ns(),
+                    replace=True,
+                )
+                runs.append(run_id)
         else:
-            prior = self._selection(strategy, "active")
-            check(prior is None or prior["run_id"] == run_id, "conflict")
+            check(active is None or run_id in runs, "conflict")
+            if run_id in runs:
+                runs.remove(run_id)
+            if active == run_id:
+                active = None
         store(
             self.root,
             self._path(strategy, "active"),
-            run_id if on else None,
+            dict(active=active, runs=runs) if runs else None,
             replace=True,
         )
         return {
@@ -588,6 +723,15 @@ def execution_control(root, action, request):
 
 def dispatch(root, action, request) -> dict:
     with locked(root):
+        if action == "account-strategies":
+            from .account_strategies import catalog
+            from .execution_checks import Halt
+
+            check(request == {})
+            try:
+                return catalog(root, laboratory=Lab)
+            except Halt:
+                raise Refused("unavailable") from None
         if action in ("execution", "execution-start", "execution-stop"):
             return execution_control(root, action, request)
         if action == "feedback":
@@ -628,6 +772,8 @@ def dispatch(root, action, request) -> dict:
                 ):
                     pass
             return read_studies(root, scope, models, cursor=request.get("cursor"))
+        if action == "deactivate" and isinstance(request, dict) and "run_id" in request:
+            return Lab.for_run(root, request["run_id"]).handle(action, request)
         return Lab(root).handle(action, request)
 
 

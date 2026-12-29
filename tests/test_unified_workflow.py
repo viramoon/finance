@@ -158,6 +158,40 @@ class Workflow(unittest.TestCase):
         with self.assertRaises(Refused):
             dispatch(self.root, "activate", selection)
 
+    def test_selected_other_instrument_keeps_its_own_approved_prefix(self):
+        ws = self.ws
+        ws.bind(source(), strategies=["anchor"], allow_signals=True)
+        lab = Lab(self.root)
+        cfg = config(weights=["1"], threshold="-1", percent="0.3", stop_loss="0.02")
+        run = dispatch(self.root, "backtest", dict(**SPEC, scope=lab.scope, config=cfg))
+        key = run["run_id"]
+        dispatch(self.root, "activate", dict(**SPEC, confirm=True, run_id=key))
+        seed(self.root, n=363, version="2")
+        ws.extend(source(version="2", end="2021-12-29"))
+        seed(self.root, domain="synthetic/other", instrument="OTHER")
+        ws.bind(
+            source(domain="synthetic/other", instrument="OTHER"),
+            strategies=["anchor"],
+            allow_signals=True,
+        )
+        next_scope = Lab(self.root).scope
+        self.assertEqual(
+            Lab.for_run(self.root, key).current_rows()[-1]["date"], "2021-12-29"
+        )
+        seed(self.root, n=365, version="3")
+        step = ws.stage_extension(source(version="3", end="2021-12-31"))
+        ws.apply_binding("extend", step["sha256"])
+        self.assertEqual(
+            Lab.for_run(self.root, key).current_rows()[-1]["date"], "2021-12-31"
+        )
+        self.assertEqual(Lab(self.root).scope, next_scope)
+        self.assertEqual(Lab(self.root).current_rows()[-1]["date"], "2021-12-28")
+        with self.assertRaisesRegex(ValueError, "stale"):
+            ws.apply_binding("extend", step["sha256"])
+        ws.bind(source(), strategies=["anchor"], allow_signals=False)
+        with self.assertRaises(Refused):
+            Lab.for_run(self.root, key)
+
     def test_revised_sample_or_clock_fails_and_rewind_does_not_move_head(self):
         ws = self.ws
         ws.bind(source(), strategies=["anchor"])
@@ -378,6 +412,122 @@ class DeclarativeReplay(unittest.TestCase):
                 target="drawdown",
             ),
         )
+
+    def test_managed_replay_preflight_is_separate_from_operator_approval(self):
+        from dataclasses import replace
+        import os
+
+        def command(action, key, *, blocked=False):
+            if action == "replay-candidate":
+                module = "fertile_finance.runtime.unified"
+                args = ["--root", str(self.remote), action]
+            else:
+                module = "fertile_finance.runtime.strategy_lab_execution"
+                args = [action]
+                if action == "approve":
+                    args += ["--kind", "declaration"]
+            result = subprocess.run(
+                [sys.executable, "-B", "-m", module, *args, "--approved-sha256", key],
+                env={
+                    "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "python"),
+                    "FERTILE_LAB_ROOT": str(self.remote),
+                },
+                capture_output=True,
+                timeout=60,
+            )
+            self.assertEqual(result.returncode, 2 if blocked else 0, result.stderr)
+            self.assertNotIn(os.fsencode(self.remote), result.stdout + result.stderr)
+            self.assertNotIn(b"Traceback", result.stderr)
+            if blocked:
+                self.assertFalse(result.stdout)
+                outcome = json.loads(result.stderr)
+                self.assertEqual(set(outcome), {"action", "status", "reason"})
+                self.assertEqual(
+                    (outcome["action"], outcome["status"]), (action, "blocked")
+                )
+                return outcome["reason"]
+            return json.loads(result.stdout)
+
+        self.assertEqual(
+            command("replay-candidate", "0" * 64, blocked=True), "candidate_missing"
+        )
+        self.assertEqual(
+            command("replay-candidate", "../secret", blocked=True),
+            "invalid_candidate_digest",
+        )
+        accepted = None
+        for name, clock, threshold, expected in (
+            ("recorded", "recorded", "-1", None),
+            ("public", "public", "-1", "recorded_clock_required"),
+            ("cash", "recorded", "100", "no_validation_trades"),
+        ):
+            with self.subTest(name=name):
+                selected = strategy(
+                    "control", {"gap": "1"}, threshold=threshold, holding_bars=2
+                )
+                request = replace(
+                    self.request,
+                    id=name,
+                    data={
+                        **self.request.data,
+                        "peer": replace(self.request.data["peer"], clock=clock),
+                    },
+                    evaluate=replace(self.request.evaluate, strategies=(selected,)),
+                )
+                self.ws.test(request).review(**DECISION)
+                info = self.ws.propose(name, 1, **CHOICE)
+                key = info["sha256"]
+                store(self.remote, f"compiled/{key}.json", info["candidate"])
+                self.assertEqual(
+                    command("approve", key, blocked=True), "replay_required"
+                )
+                if name == "recorded":
+                    self.assertEqual(
+                        command("replay-candidate", key, blocked=True),
+                        "source_unavailable",
+                    )
+                    self.assertFalse(
+                        (self.remote / "replayed" / f"{key}.json").exists()
+                    )
+                    self.second.mirror(
+                        self.ws.transport,
+                        list(self.request.data.values()),
+                        require_cleaning=True,
+                    )
+                    wrong = "a" * 64
+                    store(self.remote, f"compiled/{wrong}.json", {"wrong": "bytes"})
+                    self.assertEqual(
+                        command("replay-candidate", wrong, blocked=True),
+                        "candidate_mismatch",
+                    )
+                outcome = command("replay-candidate", key)
+                receipt = load(self.remote / "replayed" / f"{key}.json")
+                self.assertEqual(
+                    outcome,
+                    dict(
+                        action="replay-candidate",
+                        status="verified",
+                        candidate_sha256=key,
+                        receipt_sha256=digest(receipt),
+                        eligible_for_approval=expected is None,
+                        reason=expected,
+                    ),
+                )
+                if expected:
+                    self.assertEqual(command("approve", key, blocked=True), expected)
+                else:
+                    accepted = key
+        for path in (
+            "binding.json",
+            "account-approvals",
+            "execution.json",
+            "account-receipts",
+        ):
+            self.assertFalse((self.remote / path).exists())
+        self.assertIsNotNone(accepted)
+        self.assertEqual(command("approve", accepted)["strategy_digest"], accepted)
+        self.assertEqual(command("revoke", accepted)["status"], "revoked")
+        self.assertFalse(dispatch(self.remote, "account-strategies", {})["strategies"])
 
     def test_two_source_expression_freezes_fees_and_paths_across_private_workspaces(
         self,

@@ -1,5 +1,9 @@
 # 目标仓位执行
 
+持有者按[账户绑定](subaccount-execution.md)运行时，主机用本页两条执行命令的 `--subaccounts` 模式。Paper 与 Live 共用绑定、数据校验和目标计算逻辑。实际委托仍分通道授权。下面的单计划锁、独立审批及会话迁移适用于原独立跟随。同通道已有子账户策略绑定时，旧独立跟随会以 `account_binding_required` 拒绝新单。停用仍然保留绑定，原有预检与对账可继续。
+
+## 独立目标跟随
+
 v2 的 `plan_sha256` 必须是已核验模板的本机绑定摘要。只在授权合约表中保留绑定的唯一交易目标。参考角色、更多交易合约及原模板摘要均不能用于扩大权限。重新分配任何参考或切换回测记录都会改变摘要，须重新审阅并固定。
 
 执行账本首次启动 v2 跟随后会锁定完整计划。若账本中已有其他计划的执行记录或绑定标记，会在网关预检和跟随前报 `plan_changed`。不同计划的字节偏移不能比较，禁止在同一个窗口热切。原绑定正常恢复须保留原输入、决策、执行账本和会话审批。
@@ -10,7 +14,7 @@ v2 的 `plan_sha256` 必须是已核验模板的本机绑定摘要。只在授�
 2. 全部旧读写进程停止后，将原会话的完整输入、决策库和账户执行库（含 SQLite 辅助文件）、原绑定及许可证明作为一套私有档案保存。保留访问权限和备份限制，用旧的决策库核对旧订单。
 3. 下一交易日再用单独窗口复核原账户预算、唯一合约和新的绑定摘要，核验数据与空仓，运行预检。禁止清空账本重置同一日额度、同时开两个写入端或只替换决策库。
 
-[PaperStrategy 分钟计划](paper-strategies.md)依赖已停用的 IB 股票采集，当前不要新启分钟跟随。复核旧会话时须核对同步记录、同账户日内买入次数与金额预算。到达预算、持仓估值上限时拒绝买入并继续跟随，减仓仍需接受单笔和报价检查。收盘前的主动零目标不能保证成交。
+原独立 [PaperStrategy 分钟计划](paper-strategies.md)依赖已停用的 IB 股票采集，当前不要新启分钟跟随。复核旧会话时须核对同步记录、同账户日内买入次数与金额预算。到达预算、持仓估值上限时拒绝买入并继续跟随，减仓仍需接受单笔和报价检查。收盘前的主动零目标不能保证成交。
 
 设置日内买入预算后，跟随进程首次核算时按账户校验完整执行账本，后续从已校验的最大行号继续。已撤销或部分成交的买入仍按整笔限价金额和一次尝试计入。累计值只在独占连接内存中保留，临时触发器监测对已校验行的修改。重启、纽约跨日、时钟回退、修改旧行或其他连接提交变更后均重新全表核验。核验中发现外部提交时以 `inconsistent_ledger` 停止。不要并行写同一个账本。
 
@@ -228,7 +232,7 @@ IBKR 的 [Paper 说明](https://www.interactivebrokers.com/campus/glossary-terms
 
 协调器按标的分别保留估值与观测时间。下单前复核持仓估值和信号时效，复读同一标的的双边价量与时间。无报价、报价变动或已过期时停发该笔新单，释放尚未发送的预留。用 `test_subaccount_coordinator_and_reconcile` 的离线替身核验。
 
-在单实体账户划分多虚拟子账户的场景下，领域账本 [domain/subaccount_ledger.py](../python/fertile_finance/domain/subaccount_ledger.py) 与持久化风控引擎 [runtime/subaccount_risk.py](../python/fertile_finance/runtime/subaccount_risk.py) 在委托发往场所适配器前提供精确十进制的双层拦截与隔离能力（多子账户同标的净额协调器与 HTTP 管理面由后续阶段独立承接，当前 `finance-api` 仍无 HTTP 下单接口）：
+在单实体账户划分多虚拟子账户的场景下，领域账本 [domain/subaccount_ledger.py](../python/fertile_finance/domain/subaccount_ledger.py) 与持久化风控引擎 [runtime/subaccount_risk.py](../python/fertile_finance/runtime/subaccount_risk.py) 在委托发往场所适配器前提供精确十进制的双层拦截与隔离能力（[多子账户协调和 HTTP 管理面](subaccount-execution.md)只接受既定管理操作，`finance-api` 没有 HTTP 下单接口）：
 
 - **研究权重至精确整股目标转换守卫**：研究模型输出的浮点、张量或文本权重必须先经 `convert_research_weights_to_targets` 校验有限性（拒绝 `NaN`、`Inf`）、单标的上下界、总敞口/净敞口权重上限与最小交易手数（`lot_size`），按保守向零取整转换为精确 `Decimal` 权重与 `int` 整股目标意图；进入账本与风控引擎后，所有金额、价格、数量、预留与阈值一律拒绝 `float`。
 - **版本化父子双层风控档案与严格支配规则**：实体（父）与虚拟子账户（子）分别绑定带规范 JSON SHA-256 `digest` 的不可变 `RiskProfile`（支持上线前无副作用预览、绑定与版本切换），包含 `max_order_notional`、`max_symbol_notional` / `max_symbol_weight`、`max_gross_exposure`、`max_daily_buy_notional`、`max_daily_orders`、`max_daily_loss`、`max_drawdown_bps`、`max_quote_age_ns`、`max_signal_age_ns` 及 `emergency_disabled`。其中 `max_drawdown_bps` 基于实体与子账户各自的**实际已实现损益加实时盯市（MTM）权益峰值**计算，不以模型 K 线收盘曲线代替。绑定或调整子风控档案时，任何放宽父实体上限或超过子账户 `allocated_capital` 的阈值一律按 `parent_child_dominance_violation` 拒绝。

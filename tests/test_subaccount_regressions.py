@@ -203,7 +203,10 @@ class PreflightTests(AccountCase):
         self.coord.bind_subaccount_risk_profile(
             AID, "sub_b", fixture._child_profile("child-b", "50000")
         )
-        self.coord.set_subaccount_execution_mode(AID, "sub_b", "execution_enabled")
+        self.coord.set_subaccount_execution_mode(
+            AID, "sub_b", "execution_enabled", now_ns=self.now
+        )
+        self.now += 1
 
     def test_long_broker_identity_across_two_legs_and_retry(self):
         self.add_second_account()
@@ -274,6 +277,8 @@ class PreflightTests(AccountCase):
         self.assertEqual(len(self.broker.submitted_orders), 1)
 
     def test_two_symbols_independent_and_no_future_watermark(self):
+        # The deliberately stale quote must still be newer than activation.
+        self.now += 101 * 10**9
         q = self.quote()
         q2 = self.quote(B)
 
@@ -532,7 +537,9 @@ class BindingTests(AccountCase):
         order = self.send().parent_orders[0]
         self.settle(self.fill(order, filled_quantity=2))
         self.switch("beta")
-        self.coord.set_subaccount_execution_mode(AID, "sub_a", "execution_enabled")
+        self.coord.set_subaccount_execution_mode(
+            AID, "sub_a", "execution_enabled", now_ns=self.now
+        )
         second = self.send(sym=B).parent_orders[0]
         self.settle(self.fill(second, "new", filled_quantity=2))
         with self.assertRaisesRegex(CoordinatorError, "mixed_legacy_ownership"):

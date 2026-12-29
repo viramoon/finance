@@ -19,6 +19,13 @@ _NUMBER = re.compile(r"-?(?:0|[1-9][0-9]{0,17})(?:\.[0-9]{1,16})?")
 _ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 
 
+def select(rows, strategy):
+    return [
+        {**row, "factors": {k: row["factors"][k] for k in strategy["factor_ids"]}}
+        for row in rows
+    ]
+
+
 def _decimal(value: object, field: str) -> Decimal:
     if not isinstance(value, str) or not _NUMBER.fullmatch(value):
         raise ValueError(f"{field}: expected exact decimal text")
