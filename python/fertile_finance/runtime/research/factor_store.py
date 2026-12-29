@@ -230,12 +230,14 @@ class DurableFactorCatalog:
             raise ValueError("Supply an offline reviewer role")
         timestamp(record["recorded_ns"])
         item = record["action"]
-        if set(item) == {"register"}:
+        if set(item) in ({"register"}, {"register", "approval_horizon"}):
             definition = _thaw(item["register"], FactorDefinition)
             key = definition.factor_id, definition.version
             if key in keys:
                 raise ValueError("Definition already registered")
-            catalog.register(definition)
+            catalog.register(
+                definition, approval_horizon=item.get("approval_horizon", 1)
+            )
             keys.add(key)
             return
         if set(item) != {
@@ -336,14 +338,23 @@ class DurableFactorCatalog:
         return key
 
     def register(
-        self, definition: FactorDefinition, *, expected: str, reviewer: str
+        self,
+        definition: FactorDefinition,
+        *,
+        expected: str,
+        reviewer: str,
+        approval_horizon: int = 1,
     ) -> str:
         with self.store.locked():
             current = self._view(check_digest(expected))
+            # Validate before omitting the default: True compares equal to 1.
+            current.catalog.register(definition, approval_horizon=approval_horizon)
             if (definition.factor_id, definition.version) in current.keys:
-                current.catalog.register(definition)
                 return expected
-            return self._append(current, reviewer, {"register": _freeze(definition)})
+            action = {"register": _freeze(definition)}
+            if approval_horizon != 1:
+                action["approval_horizon"] = approval_horizon
+            return self._append(current, reviewer, action)
 
     def transition(
         self,
