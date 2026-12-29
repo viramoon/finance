@@ -277,11 +277,38 @@ class BundleExecutionLimitsTests(unittest.TestCase):
         self.assertEqual(self.net(source), {A: 101, B: 200})
 
     def test_higher_priority_is_fixed_before_lower_priority(self):
+        # Only one eligible name per sleeve. Half the gross limit is left
+        # after the first sleeve receives its entire 15% allocation.
+        plan = compile_plan(
+            gross="0.3", sleeves=(("second", 2, "0.3"), ("first", 1, "0.15"))
+        )
+        source = self.frame(plan, members=(A, B), exited={"first": [B], "second": [A]})
+        self.assertEqual(
+            self.raw(source),
+            {
+                (A, "first"): "150",
+                (B, "first"): "0",
+                (A, "second"): "0",
+                (B, "second"): "300",
+            },
+        )
+        self.assertEqual(self.net(source), {A: 150, B: 150})
+
+    def test_same_session_exits_do_not_dilute_the_higher_priority_target(self):
         plan = compile_plan(
             gross="0.3", sleeves=(("second", 2, "0.6"), ("first", 1, "0.3"))
         )
         source = self.frame(plan, members=(A, B), exited={"first": [B], "second": [A]})
-        self.assertEqual(self.net(source), {A: 150, B: 150})
+        self.assertEqual(
+            self.raw(source),
+            {
+                (A, "first"): "300",
+                (B, "first"): "0",
+                (A, "second"): "0",
+                (B, "second"): "600",
+            },
+        )
+        self.assertEqual(self.net(source), {A: 300, B: 0})
 
     def test_partial_publication_failure_rolls_back_raw_and_executable_rows(self):
         plan = compile_plan(gross="0.4")
