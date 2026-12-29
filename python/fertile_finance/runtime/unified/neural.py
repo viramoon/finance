@@ -13,6 +13,7 @@ from . import models
 from .data import PRICE, Query, from_pin, require
 from .forms import SHA, numeric, reference
 from .forecast_reports import exhibits
+from . import presentation
 from .evidence import cleaning_exhibits
 from .effects import impact, prespecify, views, compare_effects
 from .ledger import Ledger
@@ -408,7 +409,6 @@ def run(workspace, key):
                 )
             ],
             venue=plan["venue"],
-            exhibits=exhibits(summary, paths) + cleaning_exhibits({"primary": q}),
         )
         if plan.get("effects"):
             summary["effects"], paths["effects"] = impact(
@@ -416,9 +416,20 @@ def run(workspace, key):
             )
             display["models"][0]["effects"] = plan["effects"]["roles"]
             compare_effects(ledger, summary, paths)
-            display["exhibits"].extend(views(summary, paths))
+
         q.recheck()
-        saved = ledger.finish(key, display, summary, series=paths)
+        saved = presentation.finish(
+            ledger,
+            key,
+            display,
+            summary,
+            paths,
+            builtins=(
+                lambda: exhibits(summary, paths),
+                lambda: cleaning_exhibits({"primary": q}),
+                lambda: views(summary, paths) if plan.get("effects") else [],
+            ),
+        )
         return saved, summary, paths, workspace.study(ledger.header["id"]), key
     except Exception as exc:
         ledger.failed(key, exc)

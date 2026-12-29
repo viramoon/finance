@@ -1,5 +1,6 @@
 """Research declarations and the bounded, non-executable Web contract."""
 
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal, localcontext
@@ -56,10 +57,11 @@ def numeric(v) -> str:
             v.is_finite() and abs(v.adjusted()) <= 256, "invalid finite decimal result"
         )
         txt = _text(v)
-        if txt is None:
+        if txt is None or len(txt) > 320:
             raise ValueError("missing decimal")
         return txt
     if type(v) is int:
+        require(len(str(v)) <= 320, "numeric output too large")
         return str(v)
     require(
         isinstance(v, str)
@@ -95,11 +97,15 @@ def _cell(raw, unit):
     return value
 
 
+_private_view = ContextVar("private_view", default=False)
+
+
 def exhibit(*, title, description, kind, columns, rows):
     require(
         kind in ("line", "bar", "table", "metrics")
-        and 1 <= len(columns) <= 10
-        and 1 <= len(rows) <= 120,
+        and len(columns) > 0
+        and len(rows) > 0
+        and (_private_view.get() or (len(columns) <= 10 and len(rows) <= 120)),
         "invalid exhibit bounds",
     )
     cols = [dict(name=plain(c, 128), unit=u) for c, u in columns]
@@ -125,6 +131,24 @@ def exhibit(*, title, description, kind, columns, rows):
         columns=cols,
         rows=data,
     )
+
+
+def appendix(**fields):
+    """Construct an unbounded local table outside a report callback."""
+    token = _private_view.set(True)
+    try:
+        return exhibit(**fields)
+    finally:
+        _private_view.reset(token)
+
+
+def report_identity(fn):
+    # An optional rendering callback can close over plotting/library objects.
+    # Never make its serializability a prerequisite for saving the computation.
+    try:
+        return fingerprint(fn)
+    except Exception:
+        return digest({"local_only": "untracked_report"})
 
 
 def validated_exhibits(items):

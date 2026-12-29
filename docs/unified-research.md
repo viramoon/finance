@@ -60,6 +60,28 @@ print(r.cost_table("原始"))
 - `row["extremes"]["largest"]` 按日差绝对值降序列出前五个结算日，同值按时间先后。每项保留信号日、带符号的日差及它对全段日均差的贡献。`row["extremes"]["without"]["3"]` 表示去除前三天后剩余日期的日均差。也能去除 1 天或 5 天。没有剩余观测时返回空值。`r.compare(...)` 对跨轮和模型调仓路径提供相同的极端日检查。
 - 剔除只改变统计样本，历史入场与资金路径保持原样。此诊断用于寻找反例，无法证明择时能力。查看 Web 的「不同成本下的同日收益差」即可复核。若自定义证据已用满 24 项，完整配对数据仍在本机 SDK 中。导出的摘要不含逐日价格和模型权重。
 
+## 完整结果与附表
+
+SDK 先保存指标与完整派生序列，原子提交轮次，再调用可选的展示函数。单个回调失败会在 `r.metrics["presentation"]["failures"]` 记下位置，不保存错误原文或原始行情，不计为计算失败。渲染被中断时，重新打开 `r = ws.study(idea.id).result()`，按待复核轮次处理。超过单块容量的私有结果按 4 MiB 分块，校验各块、顺序、总字节与整份摘要。旧版单块仍可读。
+
+```python
+from fertile_finance.runtime.unified import exhibit
+from dataclasses import replace
+
+def extra(metrics, series):
+    return exhibit(title="每日影响", description="对照同日的策略回报。", kind="table",
+                   columns=[("日期", "date"), ("回报", "percent")],
+                   rows=[[x["date"], x["net_return"]] for x in series["daily"][0]])
+
+r = ws.test(replace(idea, evaluate=replace(idea.evaluate, reports=(extra,))))
+page = r.appendix(0, offset=120, limit=120)
+views = r.preview()
+```
+
+回调返回单张表或列表。也可在回调外用 `appendix(...)` 构造长表传给 `run.run(exhibits=[...])`。自定义表在前，标准表随后。完整有效表在私有工作区，交接预览最多 24 项、每项最多 120 行 10 列，按字节预算进一步缩减。线图和条形图保留两端等距采样。表过长、过宽、多表或回调故障时有独立提示。只传已核准的派生数据，带原始行情的中间函数结果不得作为附表。
+
+`r.render(extra)` 只生成本机结果。要在复核前补交表，用 `r.attach(extra)` 写入新展示修订。依赖临时中间值时先用同一声明 `r.recompute(idea)`。已复核结果不能改写，`r.preview()` 可在本机按保存的附表重建受限视图。直接调用 `exhibit` 仍校验单个发布展项的边界。
+
 ## 复核、修改和恢复
 
 研究者决定保留、拒用、证据不足或改动一个条件，填写发现、反例、下一步，分别记录实际观察到的框架与数据问题。确认无问题时写具体检查项。发现问题用 `issue(观察, 影响, 后续行动, blocked=True或False)`，任一阻断不允许保留。

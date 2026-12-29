@@ -7,12 +7,11 @@ reader can never combine part of one attempt with another review.
 from __future__ import annotations
 
 from pathlib import Path
-from hashlib import sha256
-import zlib
 import time
 
-from ..lab_files import decode, check, digest, encode, load, locked, optional, store
-from ..strategy_library import _private, _read as _bytes, _write
+from ..lab_files import check, digest, encode, load, locked, optional, store
+from ..strategy_library import _private
+from . import blobs
 from .data import require, utc
 from .forms import ID, SHA, feedback, plain, reference, slug, validated_exhibits
 
@@ -22,14 +21,18 @@ REVIEW = {"reject", "revise", "retain", "inconclusive"}
 
 
 def _object(root, path, value):
+    raw = encode(value)
+    if len(raw) > blobs.BLOCK_BYTES:
+        return blobs.save(root / path, value, encoded=raw)
     key = digest(value)
-    require(len(encode(value)) <= 4 * 1024**2, "private study object too large")
     store(root, f"{path}/objects/{key}.json", value)
     return key
 
 
 def _read(folder, key):
     check(isinstance(key, str) and SHA.fullmatch(key), "conflict")
+    if (folder / "objects" / (key + ".chunks")).exists():
+        return blobs.read(folder, key)
     item = load(folder / "objects" / (key + ".json"))
     check(key == digest(item), "conflict")
     return item
@@ -212,40 +215,9 @@ def recoverable(root):
     return out
 
 
-MAX_SERIES = 128 * 1024**2
-
-
 def _save_series(folder, series):
-    # Only derived labels, diagnostics and paths. Never copy a user's intermediate
-    # factors: a custom identity function might return the underlying price.
-    raw = encode({k: v for k, v in series.items() if k != "intermediate"})
-    if len(raw) > MAX_SERIES:
-        return None
-    key = sha256(raw).hexdigest()
-    target = folder / "objects" / (key + ".series")
-    if target.exists():
-        _load_series(folder, key)
-    else:
-        _write(target, zlib.compress(raw, level=4))
-    return key
-
-
-def _load_series(folder, key):
-    require(
-        isinstance(key, str) and SHA.fullmatch(key),
-        "no retained derived series for this round",
-    )
-    block = _bytes(folder / "objects" / (key + ".series"), MAX_SERIES + 1024**2)
-    reader = zlib.decompressobj()
-    raw = reader.decompress(block, MAX_SERIES + 1)
-    check(
-        len(raw) <= MAX_SERIES
-        and reader.eof
-        and not reader.unused_data
-        and sha256(raw).hexdigest() == key,
-        "conflict",
-    )
-    return decode(raw)
+    # Never retain ephemeral factors, which may be identical to raw prices.
+    return blobs.save(folder, {k: v for k, v in series.items() if k != "intermediate"})
 
 
 class Ledger:
@@ -363,10 +335,6 @@ class Ledger:
                 )
             ),
         }
-        require(
-            len(encode(_summary(self.header, [preview]))) < LIMIT - 128 * 1024,
-            "one complete round exceeds the Web page budget",
-        )
         node["digest"] = digest(preview)
         record = _round(self.folder, node)
         self.head(head)
@@ -384,7 +352,9 @@ class Ledger:
                 failures=node["failures"],
                 display=display,
                 metrics=self.put(metrics),
-                series=_save_series(self.folder, series) if series else None,
+                series=_save_series(self.folder, series)
+                if series is not None
+                else None,
             )
         )
         node["registered_at"] = intent["display"]["registered_at"]
@@ -399,6 +369,36 @@ class Ledger:
                 _head(self.folder), key, display, metrics, series=series
             )
 
+    def present(self, key, previous, exhibits, tables, stats):
+        """Attach views only if this is still the exact unreviewed result."""
+        validated_exhibits(exhibits)
+        with locked(self.root):
+            head = _head(self.folder)
+            node = head["rounds"][-1]
+            require(
+                node["intent"] == key
+                and not node.get("review")
+                and node["digest"] == previous,
+                "reviewed or superseded presentation",
+            )
+            _round(self.folder, node)
+            outcome = _read(self.folder, node["outcome"])
+            outcome["display"]["exhibits"] = exhibits
+            outcome["presentation"] = stats
+            if tables:
+                outcome["appendices"] = blobs.save(self.folder, tables)
+            else:
+                outcome.pop("appendices", None)
+            node["outcome"] = self.put(outcome)
+            return self._commit(head, node)
+
+    def appendices(self, number):
+        with locked(self.root):
+            node = _head(self.folder)["rounds"][number - 1]
+            _round(self.folder, node)
+            key = _read(self.folder, node["outcome"]).get("appendices")
+            return blobs.read(self.folder, key) if key else None
+
     def retained(self, number):
         with locked(self.root):
             require(
@@ -410,7 +410,7 @@ class Ledger:
             return _read(self.folder, node["intent"])["plan"], outcome.get("series")
 
     def series(self, key):
-        return _load_series(self.folder, key)
+        return blobs.read(self.folder, key)
 
     def metrics(self, number):
         with locked(self.root):
@@ -418,7 +418,11 @@ class Ledger:
                 type(number) is int and number > 0, "expected a positive round number"
             )
             node = _head(self.folder)["rounds"][number - 1]
-            return _read(self.folder, _read(self.folder, node["outcome"])["metrics"])
+            outcome = _read(self.folder, node["outcome"])
+            result = _read(self.folder, outcome["metrics"])
+            if "presentation" in outcome:
+                result["presentation"] = outcome["presentation"]
+            return result
 
     def abort(self, *, reason, framework, data, next_step, counterexample):
         decision = dict(

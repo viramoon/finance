@@ -502,3 +502,149 @@ class Research(unittest.TestCase):
             [next(iter(r["factors"].values())) for r in weighted],
             [next(iter(r["factors"].values())) for r in control],
         )
+
+
+class PrivateAppendices(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        seed(self.root, n=90)
+        self.ws = Workspace(self.root)
+
+    @staticmethod
+    def block(n, width=2, kind="table"):
+        return exhibit(
+            title=f"u{n}x{width}",
+            description="test",
+            kind=kind,
+            columns=[(str(j), "decimal") for j in range(width)],
+            rows=[
+                [Decimal(i) + Decimal(j) / 100 for j in range(width)] for i in range(n)
+            ],
+        )
+
+    def run_with_reports(self, *reports):
+        return self.ws.test(idea(evaluate=Evaluation("trend", reports=reports)))
+
+    def test_21_rows_121_rows_and_wide_table_survive_reopen_export_and_review(self):
+        r = self.run_with_reports(
+            lambda m, s: [
+                self.block(21),
+                self.block(121, kind="line"),
+                self.block(201, 26),
+            ]
+        )
+        self.assertEqual(len(r.round["exhibits"][0]["rows"]), 21)
+        chart = r.round["exhibits"][1]["rows"]
+        self.assertEqual(len(chart), 120)
+        self.assertEqual(chart[-1], ["120", "120.01"])
+        self.assertEqual(len(r.round["exhibits"][2]["columns"]), 10)
+        self.assertEqual(r.metrics["presentation"]["trimmed"], 2)
+        state = r.study.status()
+        assert state is not None
+        self.assertEqual(state["state"], "review")
+        reopened = Workspace(self.root).study("momentum").result()
+        self.assertEqual(reopened.preview(), r.round["exhibits"])
+        self.assertEqual(len(reopened.appendix(1)["rows"]), 121)
+        page = reopened.appendix(2, offset=199, limit=2)
+        self.assertEqual(len(page["columns"]), 26)
+        self.assertEqual(page["rows"][-1][-1], "200.25")
+        reopened.review(**DECISION)
+        frozen = reopened.round
+        with self.assertRaisesRegex(ValueError, "reviewed"):
+            reopened.attach(lambda m, s: self.block(21))
+        self.assertEqual(self.ws.study("momentum").rounds(), [frozen])
+        self.assertLess(self.ws.export_round("momentum", 1)["bytes"], 3 * 1024**2)
+
+    def test_rendering_failures_are_isolated_and_sanitized_after_commit(self):
+        status = []
+
+        def broken(m, s):
+            status.append(self.ws.recoverable()[0]["state"])
+            m.clear()
+            s.clear()
+            raise RuntimeError("private-error-path")
+
+        r = self.run_with_reports(broken, lambda m, s: self.block(22))
+        self.assertEqual(status, ["review"])
+        self.assertEqual(r.round["failure_count"], 0)
+        self.assertIn("labels", r.metrics)
+        self.assertEqual(
+            r.metrics["presentation"]["failures"], [{"source": "custom", "index": 0}]
+        )
+        self.assertNotIn("private-error-path", str(r.metrics) + str(r.round))
+        old = r.round["digest"]
+        self.assertEqual(len(r.render(lambda m, s: self.block(124))[0]["rows"]), 124)
+        self.assertEqual(old, r.round["digest"])
+        r.attach(lambda m, s: self.block(125))
+        self.assertNotEqual(old, r.round["digest"])
+        restored = r.study.result()
+        self.assertEqual(r.metrics, restored.metrics)
+        self.assertEqual(restored.series["appendices"][-1]["rows"][-1][0], "124")
+        self.assertEqual(restored.preview(), r.round["exhibits"])
+
+    def test_interrupted_renderer_cannot_undo_calculation(self):
+        def interrupt(*_):
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_with_reports(interrupt)
+        restored = Workspace(self.root).study("momentum").result()
+        state = restored.study.status()
+        assert state is not None
+        self.assertEqual(state["state"], "review")
+        restored.attach(lambda m, s: self.block(len(s["daily"][0])))
+        self.assertTrue(restored.series["daily"])
+        restored.review(**DECISION)
+        self.assertFalse(self.ws.recoverable())
+
+    def test_oversized_pages_and_count_preserve_private_tables(self):
+        def render(m, s):
+            return [
+                exhibit(
+                    title=f"table {j}",
+                    description="large",
+                    kind="table",
+                    columns=[("label", "text")],
+                    rows=[["x" * 510]] * 120,
+                )
+                for j in range(56)
+            ]
+
+        r = self.run_with_reports(render)
+        self.assertLessEqual(len(r.round["exhibits"]), 24)
+        self.assertGreater(r.metrics["presentation"]["omitted"], 0)
+        self.assertLess(len(encode(self.ws.studies())), 3 * 1024**2)
+        self.assertEqual(r.study.result().appendix(55)["title"], "table 55")
+        r.review(**DECISION)
+        self.assertLess(self.ws.export_round("momentum", 1)["bytes"], 3 * 1024**2)
+
+    def test_bad_preview_does_not_remove_an_available_private_table(self):
+        with patch(
+            "fertile_finance.runtime.unified.presentation.project",
+            side_effect=RuntimeError("private"),
+        ):
+            r = self.run_with_reports(lambda m, s: self.block(121))
+        self.assertEqual(
+            r.metrics["presentation"]["failures"], [{"source": "preview", "index": 0}]
+        )
+        self.assertEqual(r.study.result().appendix(0)["title"], "u121x2")
+        self.assertEqual(len(r.preview()[0]["rows"]), 120)
+        r.review(**DECISION)
+
+    def test_large_block_manifest_detects_corruption_and_legacy_series_still_read(self):
+        from fertile_finance.runtime.unified import blobs
+        from fertile_finance.runtime.unified.ledger import _save_series
+
+        root = self.root
+        (root / "objects").mkdir(mode=0o700)
+        first = _save_series(root, {"x": "test", "intermediate": "secret"})
+        self.assertEqual(blobs.read(root, first), {"x": "test"})
+        values = {"x": ["test-大" * 60] * 15}
+        with patch.object(blobs, "BLOCK_BYTES", 128):
+            key = _save_series(root, values)
+        self.assertEqual(blobs.read(root, key), values)
+        manifest = root / "objects" / (key + ".chunks")
+        self.assertTrue(manifest.exists())
+        manifest.write_bytes(manifest.read_bytes().replace(b'"size":', b'"size":1'))
+        with self.assertRaises(Refused):
+            blobs.read(root, key)

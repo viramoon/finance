@@ -17,6 +17,7 @@ from .forms import (
     exhibit,
     factor_value,
     fingerprint,
+    report_identity,
     numeric,
     plain,
     reference,
@@ -177,7 +178,7 @@ class Evaluation:
             costs=[_text(f) for f in costs],
             stop_loss=numeric(self.stop_loss),
             percent=numeric(self.percent),
-            reports=[fingerprint(f) for f in self.reports],
+            reports=[report_identity(f) for f in self.reports],
             strategies=[
                 s.spec(
                     dict(

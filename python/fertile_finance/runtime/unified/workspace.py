@@ -20,7 +20,7 @@ from ...domain.strategy_lab import evaluate
 from ..lab_files import decode, digest, encode, locked, optional, store
 from ..strategy_lab import Lab, select, projection, check_config
 from ..strategy_library import _private
-from . import bindings, predictions, requests
+from . import bindings, predictions, requests, presentation
 from .cleaning import read_cleaning
 from .evidence import cleaning_exhibits
 from .data import Query, Source, datasets, from_pin, local, require
@@ -93,6 +93,56 @@ class Result:
     study: Study
     intent: str
     intermediate: dict | None = None
+
+    def appendix(self, index=0, *, offset=0, limit=None):
+        """Read an exact private table or page, even if Web shows only a sample."""
+        from .presentation import appendix
+
+        return appendix(self, index, offset=offset, limit=limit)
+
+    def render(self, callback):
+        """Retry an optional local report without changing a reviewed result."""
+        from .presentation import render
+
+        return render(callback, self.metrics, self.series, self.intermediate)
+
+    def preview(self):
+        """Recreate a reading copy locally, including after a review, without modifying evidence."""
+        saved = self.study.result(self.round["number"])
+        details = saved.metrics.get("presentation", {})
+        if not details:
+            return saved.round["exhibits"]
+        return presentation.project(
+            saved.series.get("appendices", saved.round["exhibits"])[: details["total"]],
+            details["failures"],
+            condensed=details["condensed"],
+        )[0]
+
+    def attach(self, callback):
+        """Add a rebuilt appendix before review. Prior failures stay in the audit."""
+        saved = self.study.result(self.round["number"])
+        require(
+            self.intent and self.intent == saved.intent,
+            "reviewed or superseded presentation",
+        )
+        info = saved.metrics.get("presentation", {})
+        tables = saved.series.get("appendices", saved.round["exhibits"])[
+            : info.get("total", 0)
+        ]
+        tables.extend(
+            presentation.render(
+                callback, saved.metrics, saved.series, self.intermediate
+            )
+        )
+        views, stats = presentation.project(
+            tables, info.get("failures", ()), condensed=info.get("condensed", False)
+        )
+        self.round = self.study._ledger.present(
+            self.intent, self.round["digest"], views, tables, stats
+        )
+        self.series["appendices"] = tables
+        self.metrics["presentation"] = stats
+        return views
 
     def _paths(self):
         # Reopen the verified paths even when caller-owned dictionaries were edited.
@@ -359,11 +409,17 @@ class Run:
                     models=[],
                     venue="local_worker",
                 )
-            display["exhibits"] = [
-                *(exhibits or []),
-                *cleaning_exhibits({"primary": q}),
-            ]
-            return ledger.finish(self.key, display, metrics, series=series)
+            return presentation.finish(
+                ledger,
+                self.key,
+                display,
+                metrics,
+                series if series is not None else {},
+                builtins=(
+                    *(lambda v=v: v for v in (exhibits or [])),
+                    lambda: cleaning_exhibits({"primary": q}),
+                ),
+            )
         except Exception as exc:
             ledger.failed(self.key, exc)
             raise
@@ -426,7 +482,11 @@ class Study:
         require(key is not None, "no retained results for this round")
         for pin in plan["inputs"].values() if "inputs" in plan else [plan["query"]]:
             from_pin(self.workspace.transport, pin)
-        return self._ledger.series(key)
+        values = self._ledger.series(key)
+        tables = self._ledger.appendices(number)
+        if tables is not None:
+            values["appendices"] = tables
+        return values
 
     def _paired(self, plan, series):
         prior = len(self.rounds())
@@ -869,29 +929,26 @@ class Workspace:
             metrics["coverage"] = coverage
             metrics["paired"] = study._paired(plan, series)
             series["dates"] = [r["date"] for r in rows]
-            display["exhibits"] = reports(
-                idea, queries, graph_plan, metrics, series, rows
-            )
-            display["exhibits"].extend(cleaning_exhibits(queries))
-            # Preserve existing custom reports and round limits, even in older graphs.
-            if len(display["exhibits"]) + len(idea.evaluate.reports) < 24:
-                display["exhibits"].append(fee_report(metrics))
-            for callback in idea.evaluate.reports:
-                from copy import deepcopy
-
-                display["exhibits"].append(
-                    callback(
-                        deepcopy(metrics),
-                        deepcopy({**series, "intermediate": intermediate}),
-                    )
-                )
             require(
                 digest(graph_plan) == digest(idea.plan()),
                 "a calculation mutated its declared parameters",
             )
             for q in queries.values():
                 q.recheck()
-            result = ledger.finish(key, display, metrics, series=series)
+            result = presentation.finish(
+                ledger,
+                key,
+                display,
+                metrics,
+                series,
+                builtins=(
+                    lambda: reports(idea, queries, graph_plan, metrics, series, rows),
+                    lambda: cleaning_exhibits(queries),
+                    lambda: fee_report(metrics),
+                ),
+                callbacks=idea.evaluate.reports,
+                intermediate=intermediate,
+            )
             return Result(result, metrics, series, study, key, intermediate)
         except Exception as exc:
             ledger.failed(key, exc)

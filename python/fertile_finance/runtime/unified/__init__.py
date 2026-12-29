@@ -2,7 +2,7 @@
 
 from .data import Source
 from .predictions import Forecast
-from .forms import Feature, Trial, config, exhibit, issue
+from .forms import Feature, Trial, appendix, config, exhibit, issue
 from .ideas import Evaluation, Idea, Step, Strategy, indicator, strategy
 from typing import TYPE_CHECKING
 
@@ -32,6 +32,7 @@ __all__ = [
     "strategy",
     "Trial",
     "Workspace",
+    "appendix",
     "config",
     "exhibit",
     "issue",
