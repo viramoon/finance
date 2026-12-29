@@ -8,6 +8,8 @@ from .hosted_neural_kernel import (
     MAX_BARS,
     MAX_WORK,
     SCALE,
+    _gradients,
+    _update,
     fit,
     integer,
     require,
@@ -228,6 +230,41 @@ def _assemble(config, data, weights):
         validation_mae=mae,
     )
     return validate(model)
+
+
+def fit_history(config, data):
+    """Replay one fit locally and measure each epoch without changing the pinned worker.
+
+    Accepts the trusted output of prepare(). Only standardized training samples
+    enter updates. Losses are measured separately, in the unstandardized units
+    used for final candidate selection. They never alter the number of epochs.
+    """
+    check_config(config)
+    require(
+        len(data["x"])
+        == config["train_bars"] - config["warmup"] - config["horizon"] + 1
+        and len(data["valid_x"]) == config["validation_bars"] - config["horizon"]
+        and len(data["y"][0]) == len(config["targets"])
+    )
+    spec = _spec(config)
+    weights = fit(data["x"], data["y"], {**spec, "epochs": 1})
+    inputs = [row + [SCALE] for row in data["x"]]
+    model = dict(
+        targets=config["targets"],
+        normalization=data["normalization"],
+        weights=weights,
+    )
+    points = []
+    for epoch in range(1, spec["epochs"] + 1):
+        if epoch > 1:
+            hidden, output = weights["hidden"], weights["output"]
+            first, second = _gradients(inputs, data["y"], hidden, output)
+            _update(hidden, first, spec["rate"], len(inputs))
+            _update(output, second, spec["rate"], len(inputs))
+        train, _ = _metrics(model, data["x"], data["train_y"])
+        validation, _ = _metrics(model, data["valid_x"], data["valid_y"])
+        points.append(dict(epoch=epoch, train_loss=train, validation_loss=validation))
+    return weights, points
 
 
 def train(
