@@ -356,16 +356,16 @@
       "source": "使用本地临时目录、模拟双副本、固定时刻和虚构合约，检查读回、不可变索引、空间保护、策略预热及恢复。使用 sh scripts/export-history-review-sources.sh 导出审查源码。"
     },
     "crates/finance-api/src/radar/coverage.rs": {
-      "sha256": "3feb5afd538f2ebeae6bfaf2eeda69124085c15b2510a6fd997b38d87ad8c16f",
+      "sha256": "cd0848020ee950c31d078392c1d8f751b6822813e09544528b9200eaff75341c",
       "generator": "scripts/export-ingest-review-sources.sh",
       "seed": "fixed",
-      "source": "分钟覆盖 DTO 和本地查询源码，只含时段边界与固定状态，无行情样本。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
+      "source": "分钟覆盖 DTO 和本地查询源码，只含时段边界与固定状态，无行情样本。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。缺口投影仅读已知时段和授权证据。"
     },
     "crates/finance-api/src/radar/coverage/tests.rs": {
-      "sha256": "eed1bf10cffcdf81718558fda76566c1f7c6624cc977fa7cfae8e8c335b01919",
+      "sha256": "92ffb7245c18c900b41c587f2cc1ef7527f4e8faa488bf8412d9945ce33b4c6c",
       "generator": "scripts/export-ingest-review-sources.sh",
       "seed": "fixed",
-      "source": "用内存 SQLite、虚构标的和固定价格验证授权、覆盖和分钟边界。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
+      "source": "用内存 SQLite、虚构标的和固定价格验证授权、覆盖和分钟边界。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。同时核对半开区间缺口和未知证据缺省。"
     },
     "python/fertile_finance/core/study_request.py": {
       "sha256": "f04df09807b964dfe92e6f77c9cae9aa7a72662470a78b5a3ad6ef21b8594964",
@@ -530,7 +530,7 @@
       "source": "手工合成特征与线性及神经网络权重，检查大数抵消、微小差值和开仓阈值，不含采集数据。"
     },
     "tests/test_factor_views.py": {
-      "sha256": "448fa53417569ac53324c99580af40e255d0006127d2404cf3ae39749449bba6",
+      "sha256": "f8143b4f12f18e3426cda84dfabd2bd37d8cc532e75c0223aa7d050487103c4e",
       "generator": "scripts/export-view-review-sources.sh",
       "seed": "fixed",
       "source": "仅用固定开发样本、虚构合约、十进制价格和手写矩阵，在临时目录验证许可、固定版本、分箱和摘要。使用 sh scripts/export-view-review-sources.sh 导出本提交源码并核对 SHA-256。"

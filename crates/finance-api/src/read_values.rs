@@ -38,6 +38,36 @@ pub(crate) fn display_text(value: &str, max: usize) -> bool {
         && !UNSAFE.is_match(value)
 }
 
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+
+/// Half-open UTC interval backed by explicit session or research evidence.
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GapSpan {
+    pub start: DateTime<Utc>,
+    pub end: DateTime<Utc>,
+    pub reason: GapReason,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GapReason {
+    MarketClosed,
+    SettledSparse,
+    PendingBackfill,
+    NotSubscribed,
+}
+
+pub(crate) fn valid_spans(spans: &[GapSpan]) -> bool {
+    spans.len() <= 4096
+        && spans.iter().all(|s| {
+            s.start.timestamp() >= 0 && s.start < s.end && s.end.timestamp_nanos_opt().is_some()
+        })
+        && spans.windows(2).all(|p| p[0].end <= p[1].start)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

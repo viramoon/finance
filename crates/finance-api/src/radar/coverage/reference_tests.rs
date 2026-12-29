@@ -49,9 +49,16 @@ fn overnight_offsets_and_signed_breadth_survive_coverage_reads() {
     assert_eq!(&v.days[0].minutes[..3], "bff");
     assert_eq!(v.bars.len(), 1);
     assert_eq!(v.bars[0].minute, 0);
+    assert!(v.gap_spans.is_empty());
     let close = "2025-12-01T22:00:03Z";
     let v = read("ES-20251219", close);
     assert_eq!(v.bars[1].minute, 1379);
+    assert_eq!(
+        serde_json::to_value(&v.gap_spans).unwrap(),
+        serde_json::json!([
+            {"start":"2025-11-30T23:01:00Z","end":"2025-12-01T21:59:00Z","reason":"pending_backfill"}
+        ])
+    );
     let legacy = read("VX-20251217", close);
     assert_eq!(legacy.days[0].start_minute, 570);
     assert_eq!(legacy.bars[0].minute, 570);

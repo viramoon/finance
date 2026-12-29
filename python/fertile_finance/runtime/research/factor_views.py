@@ -15,6 +15,7 @@ from ...core.epoch import unix_nanos
 from ...core.object_ref import CatalogIndex, Envelope, ObjectRef
 from ...core.read_projection import display_text, exact_text, histogram, publish_bytes
 from ...core.research_plan import check_int, decode, encode
+from ...core.study_v4 import VERIFICATION_MODES
 from ...domain.factor_corr_matrix import encode_correlation_tile_payload
 from ...domain.matrix_factor_correlation import ComputedCorrelationMatrixBundle
 
@@ -246,3 +247,106 @@ def publish_screener(
             }
         ),
     )
+
+
+_GAPS = {"market_closed", "settled_sparse", "pending_backfill", "not_subscribed"}
+
+
+def _measured_at(value: datetime, cutoff_ns: int) -> str:
+    if not isinstance(value, datetime) or value.utcoffset() is None:
+        raise ValueError("Expected UTC evidence")
+    stamp = value.astimezone(UTC)
+    elapsed = stamp - datetime(1970, 1, 1, tzinfo=UTC)
+    instant = (
+        (elapsed.days * 86_400 + elapsed.seconds) * 1_000_000 + elapsed.microseconds
+    ) * 1000
+    if not 0 <= instant <= cutoff_ns:
+        raise ValueError("Evidence outside as-of interval")
+    return stamp.isoformat().replace("+00:00", "Z")
+
+
+def publish_lineage_metadata(
+    release_root: Path,
+    *,
+    catalog: CatalogIndex,
+    checked_ns: int,
+    validation: Mapping[ObjectRef, Mapping] | None = None,
+    combination_weights: Mapping[ObjectRef, Mapping[ObjectRef, str | Decimal]]
+    | None = None,
+    gap_counts: Mapping[ObjectRef, Mapping[str, int]] | None = None,
+    gap_spans: Mapping[ObjectRef, Sequence[tuple[datetime, datetime, str]]]
+    | None = None,
+) -> Path:
+    """Stage an immutable release's dev evidence. No holdout fields or free-form metadata.
+
+    The release owner supplies actual development results, edge weights and
+    evidence intervals independently. Do not infer counts from duration or
+    turn absent validation into success. Never overwrite another publication.
+    """
+    entries: dict[str, dict] = {}
+    for ref, values in (validation or {}).items():
+        _display(catalog, ref, checked_ns)
+        required = {
+            "primary_metric",
+            "validation_score",
+            "validation_passed",
+            "verification_mode",
+        }
+        if not (
+            required <= values.keys() <= required | {"deflated_score"}
+            and isinstance(values["validation_passed"], bool)
+            and values["verification_mode"] in VERIFICATION_MODES
+        ):
+            raise ValueError("Expected explicit development validation evidence")
+        metrics = {
+            "primary_metric": _slug(values["primary_metric"]),
+            "validation_passed": values["validation_passed"],
+            "validation_score": exact_text(values["validation_score"]),
+            "verification_mode": values["verification_mode"],
+            "holdout_revealed": False,
+            "holdout_reveal_count": 0,
+        }
+        if "deflated_score" in values:
+            metrics["multiple_testing_deflated_score"] = exact_text(
+                values["deflated_score"]
+            )
+        entries.setdefault(ref.canonical_uri, {})["validation_and_holdout"] = metrics
+    for ref, weights in (combination_weights or {}).items():
+        env = _display(catalog, ref, checked_ns)
+        if any(dep not in env.dependencies for dep in weights):
+            raise ValueError("Unknown weight edge")
+        entries.setdefault(ref.canonical_uri, {})["combination_weights"] = {
+            dep.canonical_uri: exact_text(weight) for dep, weight in weights.items()
+        }
+    for ref, counts in (gap_counts or {}).items():
+        _display(catalog, ref, checked_ns)
+        if not counts.keys() <= _GAPS:
+            raise ValueError("Unrecognised gap")
+        for n in counts.values():
+            check_int(n, low=0, high=2**53 - 1)
+        check_int(sum(counts.values()), low=0, high=2**53 - 1)
+        entries.setdefault(ref.canonical_uri, {})["data_gaps"] = [
+            {"gap_class": reason, "count": n} for reason, n in sorted(counts.items())
+        ]
+    for ref, spans in (gap_spans or {}).items():
+        env = _display(catalog, ref, checked_ns)
+        rows = []
+        previous = None
+        for start, end, reason in spans:
+            begin = _measured_at(start, env.as_of_ns)
+            finish = _measured_at(end, env.as_of_ns)
+            if (
+                reason not in _GAPS
+                or start >= end
+                or len(rows) >= 4096
+                or (previous is not None and previous > start)
+            ):
+                raise ValueError("Invalid or overlapping gap")
+            rows.append({"start": begin, "end": finish, "reason": reason})
+            previous = end
+        entries.setdefault(ref.canonical_uri, {})["gap_spans"] = rows
+    path = release_root / "catalog/object-metadata.v1.json"
+    if not entries:
+        raise ValueError("No evidence supplied")
+    wire = encode({"objects": entries})
+    return publish_bytes(path, wire, immutable=True)

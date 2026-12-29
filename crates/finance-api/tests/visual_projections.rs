@@ -114,6 +114,28 @@ async fn python_cross_sections_and_kernel_matrix_are_authorised_and_digest_check
         get(&app, &format!("{uri}&column_start=4")).await.0,
         StatusCode::BAD_REQUEST
     );
+    let (status, lineage) = get(
+        &app,
+        "/api/v1/research/lineage?kind=factor_corr_matrix&id=corr%2Fdemo&version=1",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{lineage}");
+    let factor = lineage["forward_dependencies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["object_ref"] == page["rows"][0])
+        .unwrap();
+    assert_eq!(
+        factor["validation_score"],
+        "0.12345678901234567890123456789012"
+    );
+    assert_eq!(factor["deflated_score"], "0.0625");
+    assert_eq!(factor["gap_count"], 2);
+    assert_eq!(
+        factor["metadata"]["gap_spans"][0]["reason"],
+        "settled_sparse"
+    );
     let screener = "/api/v1/factors/screener";
     let (status, ranking) = get(&app, screener).await;
     assert_eq!(status, StatusCode::OK, "{ranking}");

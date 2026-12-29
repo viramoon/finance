@@ -17,6 +17,7 @@ from fertile_finance.domain.matrix_factor_correlation import (
 )
 from fertile_finance.runtime.research.factor_views import (
     publish_correlations,
+    publish_lineage_metadata,
     publish_screener,
 )
 import test_matrix_factor_mining_and_corr as _fixture
@@ -103,6 +104,30 @@ def publish(root):
             rankings=rankings,
             sections={ref: {"full": scores}},
         )
+    publish_lineage_metadata(
+        root,
+        catalog=catalog,
+        checked_ns=when * 10**9,
+        validation={
+            ref: {
+                "primary_metric": "rank_ic",
+                "validation_score": "0.12345678901234567890123456789012",
+                "deflated_score": "0.0625",
+                "validation_passed": False,
+                "verification_mode": "exact_decimal",
+            }
+        },
+        gap_counts={ref: {"settled_sparse": 2}},
+        gap_spans={
+            ref: [
+                (
+                    datetime.fromtimestamp(0, UTC),
+                    datetime.fromtimestamp(1, UTC),
+                    "settled_sparse",
+                )
+            ]
+        },
+    )
     return publish_correlations(root, bundle, catalog=catalog, checked_ns=when * 10**9)
 
 
@@ -120,9 +145,49 @@ class FactorVisualTests(unittest.TestCase):
             self.assertEqual(len(json.loads(path.read_bytes())["observations"]), 5)
             self.assertEqual(publish(root).read_bytes(), path.read_bytes())
 
+    def test_lineage_rejects_unreleased_results_and_unpinned_edges(self):
+        bundle, catalog = bundle_and_catalog()
+        first = bundle.matrix.factor_refs[0]
+        with TemporaryDirectory() as folder:
+            for values in [
+                {
+                    "validation": {
+                        first: {
+                            "primary_metric": "rank_ic",
+                            "validation_score": "0.1",
+                            "verification_mode": "exact_decimal",
+                            "validation_passed": True,
+                            "holdout_score": "1",
+                        }
+                    }
+                },
+                {"combination_weights": {first: {bundle.matrix_ref: "0.2"}}},
+                {"gap_counts": {first: {"inferred": 1}}},
+                {
+                    "gap_spans": {
+                        first: [
+                            (
+                                datetime.fromtimestamp(1, UTC),
+                                datetime.fromtimestamp(0, UTC),
+                                "settled_sparse",
+                            )
+                        ]
+                    }
+                },
+            ]:
+                with self.assertRaises(ValueError):
+                    publish_lineage_metadata(
+                        Path(folder),
+                        catalog=catalog,
+                        checked_ns=1_770_000_000_000_000_000,
+                        **values,
+                    )
+            self.assertFalse(list(Path(folder).iterdir()))
+
     def test_held_or_revoked_dependency_cannot_be_published(self):
         bundle, catalog = bundle_and_catalog()
         first = catalog.get(bundle.matrix.factor_refs[0])
+        assert first is not None
         for change in (
             {"visibility_partition": "holdout"},
             {"review_state": "revoked"},
@@ -158,4 +223,4 @@ class FactorVisualTests(unittest.TestCase):
             histogram(["1", "1"]), [{"lower": "1", "upper": "1", "count": 2}]
         )
         with self.assertRaises(ValueError):
-            histogram([1.25])
+            histogram(json.loads("[1.25]"))

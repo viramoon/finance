@@ -11,6 +11,7 @@ use axum::{
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use regex::Regex;
 pub mod correlations;
+mod metrics;
 mod sections;
 use crate::read_values::display_text;
 use rust_decimal::Decimal;
@@ -817,6 +818,8 @@ pub struct ResearchArtifactMetadata {
     pub sample_interval: Option<SampleIntervalSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub data_gaps: Vec<DataGapSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gap_spans: Vec<crate::read_values::GapSpan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validation_and_holdout: Option<ValidationHoldoutSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -829,6 +832,15 @@ pub struct ResearchArtifactMetadata {
 
 impl ResearchArtifactMetadata {
     fn valid(&self) -> bool {
+        if !crate::read_values::valid_spans(&self.gap_spans)
+            || self.title.as_deref().is_some_and(|t| !display_text(t, 256))
+            || self
+                .hypothesis
+                .as_deref()
+                .is_some_and(|t| !display_text(t, 2048))
+        {
+            return false;
+        }
         if let Some(src) = &self.source_reference {
             // Never permit raw host filesystem paths in source_reference!
             if src.source_ref.starts_with('/')
@@ -844,7 +856,16 @@ impl ResearchArtifactMetadata {
             return false;
         }
         if let Some(vh) = &self.validation_and_holdout {
-            if !vh.holdout_revealed && (vh.holdout_score.is_some() || vh.holdout_reveal_count > 0) {
+            if vh
+                .primary_metric
+                .as_deref()
+                .is_some_and(|t| !display_text(t, 96))
+                || !vh.holdout_revealed
+                    && (vh.holdout_score.is_some()
+                        || vh.holdout_reveal_count > 0
+                        || vh.holdout_revealed_at.is_some())
+                || vh.holdout_revealed_at.is_some_and(|at| at > Utc::now())
+            {
                 return false;
             }
             if vh.holdout_revealed && vh.holdout_reveal_count == 0 {
@@ -941,6 +962,7 @@ struct LoadedResearchGraph {
     reverse_consumers: BTreeMap<Slot, Vec<ResearchObjectRef>>,
     legacy_aliases: BTreeMap<Slot, Vec<String>>,
     metadata_by_slot: BTreeMap<Slot, ResearchArtifactMetadata>,
+    displayable: BTreeSet<Slot>,
 }
 
 impl LoadedResearchGraph {
@@ -953,6 +975,7 @@ impl LoadedResearchGraph {
             reverse_consumers: BTreeMap::new(),
             legacy_aliases: BTreeMap::new(),
             metadata_by_slot: BTreeMap::new(),
+            displayable: BTreeSet::new(),
         }
     }
 
@@ -1386,9 +1409,7 @@ fn load_research_graph(
         {
             return Err(invalid_err());
         }
-        if let Some((existing, _, _)) = by_slot.get(&slot)
-            && existing.object_ref.digest != raw.object_ref.digest
-        {
+        if by_slot.contains_key(&slot) {
             return Err(invalid_err());
         }
 
@@ -1464,8 +1485,11 @@ fn load_research_graph(
                 let Some(slot) = parse_metadata_key_to_slot(k) else {
                     continue;
                 };
-                if !by_slot.contains_key(&slot) {
+                let Some((env, _, _)) = by_slot.get(&slot) else {
                     continue;
+                };
+                if k.contains('#') && k != &env.canonical_uri {
+                    return Err(invalid_err());
                 }
                 let meta: ResearchArtifactMetadata =
                     serde_json::from_value(v.clone()).map_err(|_| invalid_err())?;
@@ -1474,16 +1498,6 @@ fn load_research_graph(
                 }
                 metadata_by_slot.insert(slot, meta);
             }
-        }
-    }
-
-    // Synthesize fallback metadata from drive_library_migration compat-record.v1.json if available
-    for (slot, (env, _, _)) in &by_slot {
-        if !metadata_by_slot.contains_key(slot)
-            && let Some(meta) =
-                synthesize_compat_metadata(base_root, release_prefix.as_deref(), &env.object_ref)
-        {
-            metadata_by_slot.insert(slot.clone(), meta);
         }
     }
 
@@ -1534,7 +1548,7 @@ fn load_research_graph(
         reverse_consumers.insert(slot.clone(), consumers);
     }
 
-    Ok(LoadedResearchGraph {
+    let mut graph = LoadedResearchGraph {
         active_release_id,
         manifest_digest,
         lineage_digest,
@@ -1542,7 +1556,28 @@ fn load_research_graph(
         reverse_consumers,
         legacy_aliases,
         metadata_by_slot,
-    })
+        displayable: BTreeSet::new(),
+    };
+    graph.resolve_permissions(Utc::now().timestamp_nanos_opt().ok_or_else(invalid_err)?);
+    for (slot, (env, _, _)) in &graph.by_slot {
+        if !graph.displayable.contains(slot) {
+            continue;
+        }
+        if let Some(metadata) = graph.metadata_by_slot.get(slot) {
+            if metadata.gap_spans.iter().any(|span| {
+                span.end
+                    .timestamp_nanos_opt()
+                    .is_none_or(|end| end > env.as_of_ns)
+            }) {
+                return Err(invalid_err());
+            }
+        } else if let Some(meta) =
+            synthesize_compat_metadata(base_root, release_prefix.as_deref(), &env.object_ref)
+        {
+            graph.metadata_by_slot.insert(slot.clone(), meta);
+        }
+    }
+    Ok(graph)
 }
 
 fn parse_offset_cursor(cursor: Option<&str>) -> Option<usize> {
@@ -1765,6 +1800,16 @@ pub struct ResearchLineageNeighbor {
     pub envelope: Option<ResearchEnvelopeView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<ResearchArtifactMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub combination_weight: Option<ResearchDecimalText>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deflated_score: Option<ResearchDecimalText>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_score: Option<ResearchDecimalText>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_metric: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, ToSchema)]
@@ -1890,7 +1935,7 @@ pub(crate) async fn research_lineage(
         while let Some((from_ref, cur_ref, dist)) = queue.pop_front() {
             edge_set.insert(ResearchLineageEdge {
                 edge_type: "depends_on".to_owned(),
-                from: from_ref,
+                from: from_ref.clone(),
                 to: cur_ref.clone(),
             });
             let cur_slot = cur_ref.slot();
@@ -1901,20 +1946,13 @@ pub(crate) async fn research_lineage(
                 .by_slot
                 .get(&cur_slot)
                 .filter(|(env, _, _)| env.object_ref.digest == cur_ref.digest);
-            let env_opt = target_entry.map(|(env, _, _)| env.clone());
-            let meta_opt = if env_opt.is_some() {
-                graph.metadata_by_slot.get(&cur_slot).cloned()
-            } else {
-                None
-            };
-            forward_neighbors.push(ResearchLineageNeighbor {
-                object_ref: cur_ref.clone(),
-                distance: dist,
-                relation: "depends_on".to_owned(),
-                tainted_license: tainted_slots.contains(&cur_slot),
-                envelope: env_opt,
-                metadata: meta_opt,
-            });
+            forward_neighbors.push(graph.neighbor(
+                &cur_ref,
+                &from_ref,
+                dist,
+                "depends_on",
+                tainted_slots.contains(&cur_slot),
+            ));
             if transitive && let Some((_env, next_deps, _)) = target_entry {
                 for next_dep in next_deps {
                     queue.push_back((cur_ref.clone(), next_dep.clone(), dist.saturating_add(1)));
@@ -1964,24 +2002,17 @@ pub(crate) async fn research_lineage(
                 .by_slot
                 .get(&consumer_slot)
                 .filter(|(env, _, _)| env.object_ref.digest == consumer_ref.digest);
-            let env_opt = target_entry.map(|(env, _, _)| env.clone());
-            let meta_opt = if env_opt.is_some() {
-                graph.metadata_by_slot.get(&consumer_slot).cloned()
-            } else {
-                None
-            };
-            reverse_neighbors.push(ResearchLineageNeighbor {
-                object_ref: consumer_ref.clone(),
-                distance: dist,
-                relation: if is_direct_output {
-                    "produced_output".to_owned()
+            reverse_neighbors.push(graph.neighbor(
+                &consumer_ref,
+                &upstream_ref,
+                dist,
+                if is_direct_output {
+                    "produced_output"
                 } else {
-                    "consumed_by".to_owned()
+                    "consumed_by"
                 },
-                tainted_license: tainted_slots.contains(&consumer_slot),
-                envelope: env_opt,
-                metadata: meta_opt,
-            });
+                tainted_slots.contains(&consumer_slot),
+            ));
             if transitive
                 && target_entry.is_some()
                 && let Some(next_consumers) = graph.reverse_consumers.get(&consumer_slot)

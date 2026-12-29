@@ -3,57 +3,6 @@
 use super::*;
 use sha2::{Digest, Sha256};
 
-impl LoadedResearchGraph {
-    pub(super) fn may_display(&self, reference: &ResearchObjectRef, now: i64) -> bool {
-        let mut stack = vec![(reference, false)];
-        let mut visiting = BTreeSet::new();
-        let mut verified = BTreeSet::new();
-        while let Some((item, finished)) = stack.pop() {
-            if finished {
-                visiting.remove(item);
-                verified.insert(item);
-                continue;
-            }
-            if verified.contains(item) {
-                continue;
-            }
-            let Some((env, deps, _)) = self.by_slot.get(&item.slot()) else {
-                return false;
-            };
-            if !visiting.insert(item)
-                || &env.object_ref != item
-                || env.visibility_partition != "dev"
-                || !matches!(env.quality_status.as_str(), "verified" | "synthetic")
-                || !matches!(
-                    env.review_state.as_str(),
-                    "draft"
-                        | "research_only"
-                        | "candidate"
-                        | "approved"
-                        | "rejected"
-                        | "archived"
-                        | "awaiting_data"
-                )
-                || env.as_of_ns > now
-                || !env.license.display_allowed
-                || !env.license.is_active(now)
-            {
-                return false;
-            }
-            stack.push((item, true));
-            for dep in deps {
-                if !self.by_slot.get(&dep.slot()).is_some_and(|(parent, _, _)| {
-                    env.license.compatible_downstream(&parent.license)
-                }) {
-                    return false;
-                }
-                stack.push((dep, false));
-            }
-        }
-        true
-    }
-}
-
 #[derive(Deserialize, IntoParams)]
 #[serde(deny_unknown_fields)]
 #[into_params(parameter_in=Query)]
@@ -262,10 +211,7 @@ fn read(app: &AppState, q: CorrelationQuery) -> Result<FactorCorrelations, ApiEr
         .get(&reference.slot())
         .filter(|(e, _, _)| e.object_ref == reference)
         .ok_or_else(missing)?;
-    if !graph.may_display(
-        &reference,
-        Utc::now().timestamp_nanos_opt().ok_or_else(invalid)?,
-    ) {
+    if !graph.may_display(&reference) {
         return Err(error(
             StatusCode::FORBIDDEN,
             "factor_display_denied",

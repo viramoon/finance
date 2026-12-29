@@ -123,7 +123,7 @@ pub(super) fn resolve(
             graph = Some(load_research_graph(data_root, research_root)?);
         }
         let current = graph.as_ref().ok_or_else(invalid)?;
-        if !current.may_display(&item.object_ref, now)
+        if !current.may_display(&item.object_ref)
             || !current
                 .by_slot
                 .get(&item.object_ref.slot())

@@ -73,9 +73,12 @@ def histogram(values: Iterable[Decimal | str]) -> list[dict]:
     ]
 
 
-def publish_bytes(path: Path, payload: bytes, *, limit: int = 8 * 1024 * 1024) -> Path:
+def publish_bytes(
+    path: Path, payload: bytes, *, limit: int = 8 * 1024 * 1024, immutable: bool = False
+) -> Path:
     if (
         not path.is_absolute()
+        or ".." in path.parts
         or any(p.is_symlink() for p in (path, *path.parents))
         or len(payload) > limit
     ):
@@ -86,7 +89,21 @@ def publish_bytes(path: Path, payload: bytes, *, limit: int = 8 * 1024 * 1024) -
         pending.flush()
         os.fsync(pending.fileno())
         pending.close()
-        os.replace(pending.name, path)
+        if immutable:
+            try:
+                os.link(pending.name, path)
+            except FileExistsError:
+                if (
+                    not path.is_file()
+                    or path.is_symlink()
+                    or path.stat().st_size != len(payload)
+                ):
+                    raise ValueError("Conflicting immutable projection") from None
+                with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as old:
+                    if old.read(len(payload) + 1) != payload:
+                        raise ValueError("Conflicting immutable projection")
+        else:
+            os.replace(pending.name, path)
         fd = os.open(path.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             os.fsync(fd)
