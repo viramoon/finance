@@ -108,13 +108,15 @@ def numeric(v) -> str:
     return v
 
 
-def factor_value(v):
+def factor_value(v) -> str:
     with localcontext(RESEARCH_CONTEXT):
         d = Decimal(numeric(v))
         require(
             d.copy_abs() < Decimal("1e18"), "factor scale outside strategy precision"
         )
         txt = _text(d.quantize(Decimal("1e-16")))
+        if txt is None:
+            raise ValueError("non-finite factor")
         _decimal(txt, "factor")
         return txt
 

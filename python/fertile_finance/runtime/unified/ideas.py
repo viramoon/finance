@@ -175,6 +175,7 @@ class Evaluation:
     target: str | Callable = "return"
     search: Search | None = None
     observations: bool = False
+    factor_search: Search | None = None
 
     def __post_init__(self):
         if self.search is not None and not self.strategies:
@@ -271,6 +272,12 @@ class Evaluation:
             **({"sparse": True} if self.sparse else {}),
             **({"focus": self.focus} if self.focus is not None else {}),
         )
+        if self.factor_search is not None:
+            require(
+                not self.observations and type(self.factor_search) is Search,
+                "invalid factor search or descriptive-only inputs",
+            )
+            settings["factor_search"] = self.factor_search.factor_spec()
         if self.search is not None:
             require(type(self.search) is Search, "expected a Search declaration")
             index = labels.index(self.focus) if self.focus is not None else 0
@@ -347,12 +354,19 @@ class Idea:
         if self.evaluate.observations:
             auto = "事后观察。仅使用截至时点已可见的开发记录，按事件时间对齐最新修订，可能包含事后入库数据。仅报告关联，不模拟交易或推荐策略。"
             return self.method + "\n" + auto if self.method else auto
+        if self.evaluate.factor_search is not None:
+            auto += "因子仅在共同预热后的训练信号上选择，训练尾部按最长候选期限截断。只验证胜出的因子和期限。"
         if self.evaluate.search is not None:
             auto += "参数仅用训练前缀选择，验证前冻结。无合格参数时保留原方案。"
         if self.evaluate.target != "return":
             auto += "所选评价目标独立分析，同时保留毛收益基准。"
-        if self.evaluate.holding_bars != 1 or any(
-            s.holding_bars for s in self.evaluate.strategies
+        if (
+            self.evaluate.holding_bars != 1
+            or any(s.holding_bars for s in self.evaluate.strategies)
+            or (
+                self.evaluate.search is not None
+                and "holding_bars" in self.evaluate.search.space
+            )
         ):
             auto = auto.replace(
                 "交易按次日开盘至当日收盘并扣双边费用，跨期标签仅作诊断。",
@@ -525,8 +539,8 @@ def _step(node, series, n):
     return result
 
 
-def graph(queries, idea, forecasts=None):
-    """No frame containing future rows, labels or execution state reaches any step."""
+def prepared_inputs(queries, idea, forecasts):
+    """Load each pinned source once; keep model outputs separate from observations."""
     key = next(iter(queries))
     audit = []
     sessions = queries[key].sessions(
@@ -567,7 +581,17 @@ def graph(queries, idea, forecasts=None):
             if not forecasts or node.id not in forecasts:
                 raise ValueError("missing frozen forecast")
             series[node.id] = forecast_values(forecasts[node.id], sessions)
-        else:
+    return sessions, series, coverage
+
+
+def graph(queries, idea, forecasts=None, *, prepared=None, start=None):
+    """No frame containing future rows, labels or execution state reaches any step."""
+    sessions, sources, coverage = (
+        prepared if prepared is not None else prepared_inputs(queries, idea, forecasts)
+    )
+    series = dict(sources)
+    for node in idea.steps:
+        if not isinstance(node, Forecast):
             series[node.id] = _step(node, series, len(sessions))
     keys = list(
         dict.fromkeys(
@@ -579,9 +603,13 @@ def graph(queries, idea, forecasts=None):
     )
     rows = []
     for i, (_, _, bar) in enumerate(sessions):
+        if start is not None and bar["date"] < start:
+            continue
         if any(series[k][i] is None for k in keys) and not (
             idea.evaluate.sparse
-            and (rows or series[idea.evaluate.factor][i] is not None)
+            and (
+                rows or start is not None or series[idea.evaluate.factor][i] is not None
+            )
         ):
             require(
                 not rows,
@@ -598,6 +626,7 @@ def graph(queries, idea, forecasts=None):
             }
         )
     require(len(rows) >= 9, "insufficient overlap after warmup")
+    require(start is None or rows[0]["date"] == start, "factor search calendar changed")
     return (
         rows,
         {node.id: series[node.id][-len(rows) :] for node in idea.steps},
@@ -683,7 +712,18 @@ def comparisons(rows, graph_plan, split) -> list[dict]:
     return result
 
 
-def score_target(evaluation, rows, split, annual, metrics, series):
+def target_function(target):
+    if not callable(target):
+        return target
+
+    def measure(bars):
+        with localcontext(RESEARCH_CONTEXT):
+            return Decimal(numeric(target(bars)))
+
+    return measure
+
+
+def score_target(evaluation, rows, split, annual, metrics, series, *, single=False):
     """Additional, explicitly named diagnostics; the standard return control remains available."""
     target = evaluation.target
     metrics["target"] = "custom" if callable(target) else target
@@ -691,17 +731,16 @@ def score_target(evaluation, rows, split, annual, metrics, series):
         return
     if callable(target):
         metrics["target_digest"] = fingerprint(target)
-
-        def measure(bars):
-            with localcontext(RESEARCH_CONTEXT):
-                return Decimal(numeric(target(bars)))
-
-        fn = measure
-    else:
-        fn = target
+    fn = target_function(target)
     with localcontext(RESEARCH_CONTEXT):
         targets, points = _factor_stats(
-            rows, evaluation.factor, split, evaluation.horizons, annual, target=fn
+            rows,
+            evaluation.factor,
+            split,
+            evaluation.horizons,
+            annual,
+            target=fn,
+            single=single,
         )
     metrics["target_horizons"] = targets
     series.update({"target_" + key: value for key, value in points.items()})
@@ -1057,16 +1096,17 @@ def reports(idea, queries, plan, metrics, series, rows):
         "只复利次日开收盘毛收益，非本组日期空仓。全量计算，图表等距取样。",
         "line",
         [("日期", "date")] + [(f"Q{i}", "percent") for i in range(1, 6)],
-        thin(series["groups"]),
+        thin(series.get("groups", [])),
     )
     add(
         "滚动 IC",
-        "过去 60 个已结算的次日收益与对应因子值的相关性。",
+        f"过去 60 个已结算的 {next(iter(hs))} 期收益与对应因子值的相关性。",
         "line",
         [("结算日", "date"), ("IC", "decimal")],
-        thin(series["rolling_ic"]),
+        thin(series.get("rolling_ic", [])),
     )
     split = metrics["training_signals"]
+    bounds = next(iter(hs.values()))["cuts"]
     name = idea.evaluate.factor
     add(
         "因子取值与训练边界",
@@ -1080,7 +1120,7 @@ def reports(idea, queries, plan, metrics, series, rows):
         ],
         thin(
             [
-                [r["date"], r["factors"][name], hs["1"]["cuts"][0], hs["1"]["cuts"][-1]]
+                [r["date"], r["factors"][name], bounds[0], bounds[-1]]
                 for r in rows[split:-1]
             ]
         ),

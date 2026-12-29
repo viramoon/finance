@@ -235,11 +235,12 @@ def _factor_stats(
     *,
     target: str | Callable = "return",
     observations=False,
+    single=False,
 ):
     metrics = {}
     series = {}
     val_n = len(rows) - split - 1
-    for h in sorted({1, *horizons}):
+    for h in sorted(set(horizons) if single else {1, *horizons}):
         cuts, groups, pairs, indices = _forward(rows, name, split, h, target=target)
         x = [v for v, _, _ in pairs]
         y = [v for _, v, _ in pairs]
@@ -288,6 +289,14 @@ def _factor_stats(
             for point in series[f"labels_{h}"]:
                 point["target_value"] = point.pop("forward_return")
             continue
+        if not observations and (h == 1 or single):
+            series["rolling_ic"] = [
+                [
+                    rows[indices[i] + h]["date"],
+                    _text(_correlation(x[i - 59 : i + 1], y[i - 59 : i + 1])),
+                ]
+                for i in range(59, len(y))
+            ]
         if observations or h != 1:
             continue
         # Compound only non-overlapping one-session legs. Flat when outside a bucket.
@@ -305,13 +314,6 @@ def _factor_stats(
                 *[by_day[k][i][0] if groups[k] else None for k in range(5)],
             ]
             for i in range(val_n)
-        ]
-        series["rolling_ic"] = [
-            [
-                rows[indices[i] + 1]["date"],
-                _text(_correlation(x[i - 59 : i + 1], y[i - 59 : i + 1])),
-            ]
-            for i in range(59, len(y))
         ]
         series["intraday"] = _series([v for _, v in labels(rows, split, 1, "return")])
     return metrics, series
@@ -400,6 +402,7 @@ def analyze(
     costs,
     panels,
     holdings,
+    single=False,
     sparse=False,
     focus=0,
 ):
@@ -410,7 +413,9 @@ def analyze(
     labels or turn an empty high/low group into a zero spread.
     """
     with localcontext(RESEARCH_CONTEXT):
-        metrics, series = _factor_stats(rows, name, split, horizons, annual_periods)
+        metrics, series = _factor_stats(
+            rows, name, split, horizons, annual_periods, single=single
+        )
         if not (
             len(configs) == len(panels) == len(traces) and 0 <= focus < len(configs)
         ):

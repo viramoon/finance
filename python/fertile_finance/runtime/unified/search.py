@@ -62,12 +62,13 @@ class Search:
     method: str = "bayes"
     budget: int = 16
     seed: int = 17
-    objective: str | Callable = "sharpe"
+    objective: str | Callable | None = None
     direction: str | None = None
     min_trades: int = 1
     max_drawdown: str | None = None
+    min_pairs: int = 20
 
-    def spec(self, rule):
+    def _validate(self):
         require(
             self.method in ("bayes", "grid", "random")
             and type(self.budget) is int
@@ -82,11 +83,70 @@ class Search:
             and 1 <= self.min_trades <= 500000,
             "invalid search direction or trade minimum",
         )
+        require(
+            isinstance(self.space, dict)
+            and 1 <= len(self.space) <= 12
+            and all(
+                isinstance(k, str) and type(v) in (tuple, list) and 1 <= len(v) <= 256
+                for k, v in self.space.items()
+            ),
+            "choose 1–12 discrete dimensions with 1–256 levels each",
+        )
+
+    def factor_spec(self):
+        self._validate()
+        require(
+            type(self.min_pairs) is int
+            and 3 <= self.min_pairs <= 500000
+            and self.max_drawdown is None
+            and self.min_trades == 1,
+            "use a factor pair minimum, not trading constraints",
+        )
+        objective = self.objective if self.objective is not None else "rank_ic"
+        if callable(objective):
+            objective = {"local": fingerprint(objective)}
+        else:
+            require(
+                objective in ("ic", "rank_ic", "abs_ic", "abs_rank_ic"),
+                "choose a comparable factor score",
+            )
+        space = {}
+        for key, values in self.space.items():
+            if key == "horizon" or key.startswith(("period.", "lookback.")):
+                require(
+                    all(type(v) is int and 1 <= v <= 100000 for v in values),
+                    "invalid factor window",
+                )
+                levels = list(values)
+            else:
+                require(
+                    key.startswith("parameter."),
+                    "only factor windows, parameters and horizons may vary",
+                )
+                levels = [_text(_decimal(numeric(v), key)) for v in values]
+            require(len(levels) == len(set(levels)), "duplicate search level")
+            space[key] = levels
+        return dict(
+            space=space,
+            method=self.method,
+            budget=self.budget,
+            seed=self.seed,
+            objective=objective,
+            direction=self.direction or "max",
+            min_pairs=self.min_pairs,
+        )
+
+    def spec(self, rule):
+        self._validate()
+        require(
+            type(self.min_pairs) is int and self.min_pairs == 20,
+            "use a trade minimum for strategy search",
+        )
         if callable(self.objective):
             objective = {"local": fingerprint(self.objective)}
         else:
-            require(self.objective in OBJECTIVES, "invalid training objective")
-            objective = self.objective
+            objective = self.objective if self.objective is not None else "sharpe"
+            require(objective in OBJECTIVES, "invalid training objective")
         direction = self.direction or (
             "min" if objective in ("max_drawdown", "p95_drawdown") else "max"
         )
@@ -94,18 +154,8 @@ class Search:
         require(
             cap is None or 0 <= Decimal(cap) <= 1, "drawdown cap must be a fraction"
         )
-        require(
-            isinstance(self.space, dict) and 1 <= len(self.space) <= 12,
-            "choose 1–12 discrete dimensions",
-        )
         choices = {}
         for key, raw in self.space.items():
-            require(
-                isinstance(key, str)
-                and isinstance(raw, (list, tuple))
-                and 1 <= len(raw) <= 256,
-                "invalid parameter grid",
-            )
             if key == "holding_bars":
                 require(
                     all(type(v) is int and 1 <= v <= 100000 for v in raw),
@@ -137,6 +187,8 @@ def _objective(objective, metrics):
         with localcontext(RESEARCH_CONTEXT):
             result = objective(MappingProxyType(exact))
         return None if result is None else numeric(result)
+    if objective is None:
+        objective = "sharpe"
     if objective == "calmar":
         depth = Decimal(metrics["max_drawdown"])
         value = metrics["annual_return"]

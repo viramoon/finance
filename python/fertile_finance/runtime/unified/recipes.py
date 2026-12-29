@@ -70,6 +70,7 @@ def propose(workspace, id, number, *, label, strategy_id, version, title, replay
         or trial.get("holding_bars", 1) != 1
         or spec.get("sparse")
         or spec.get("search")
+        or spec.get("factor_search")
         or spec.get("target")
         or spec.get("validation_start")
         or row["data"]["frequency"] != "1d"

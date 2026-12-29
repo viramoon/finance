@@ -24,7 +24,7 @@ from ...domain.research_execution import compare as simulate
 from ..lab_files import decode, digest, encode, locked, optional, store
 from ..strategy_lab import Lab, select, projection, check_config
 from ..strategy_library import _private
-from . import bindings, predictions, requests, presentation
+from . import bindings, factor_search, predictions, requests, presentation
 from .cleaning import read_cleaning
 from .evidence import cleaning_exhibits
 from .data import Demand, Query, Source, datasets, from_pin, local, require
@@ -34,6 +34,7 @@ from .ideas import (
     comparisons,
     fee_report,
     graph,
+    prepared_inputs,
     reports,
     score_target,
     target_report,
@@ -261,7 +262,13 @@ class Result:
         forecasts, _ = predictions.resolve(
             self.study.workspace, idea, queries[plan["graph"]["primary"]]
         )
-        rows, values, _ = graph(queries, idea, forecasts)
+        alignment = None
+        if idea.evaluate.factor_search is not None:
+            previous = self.study.metrics(self.round["number"])["factor_search"]
+            require(previous["selected"], "no frozen factor to reproduce")
+            idea = factor_search.selected(idea, previous["selected"]["parameters"])
+            alignment = previous["common_start"]
+        rows, values, _ = graph(queries, idea, forecasts, start=alignment)
         require(
             [r["date"] for r in rows] == self.series.get("dates"),
             "changed intermediate calendar",
@@ -703,6 +710,47 @@ def _walk_forward(rows, graph_plan, annual, split):
     return result
 
 
+def _no_factor(study, key, plan, queries, idea, prepared, summary, attempts):
+    """Record an exhausted search without applying any candidate on validation data."""
+    sessions, _, coverage = prepared
+    main = queries[plan["graph"]["primary"]]
+    annual = plan["sample"]["annual_periods"]
+    dates = [
+        bar["date"] for _, _, bar in sessions if bar["date"] >= summary["common_start"]
+    ]
+    data = _window(main, annual, dates, dates.index(summary["training_through"]))
+    data.pop("first_signal", None)
+    data.pop("first_settlement", None)
+    display = dict(
+        data=data, scope=digest(plan), trials=[], models=[], venue="local_worker"
+    )
+    metrics = dict(
+        usage="no_eligible",
+        annual_periods=annual,
+        coverage=coverage,
+        factor_search=summary,
+    )
+    series = dict(dates=dates, factor_search=attempts)
+    require(
+        digest(plan["graph"]) == digest(idea.plan()),
+        "a calculation mutated its declaration",
+    )
+    for q in queries.values():
+        q.recheck()
+    saved = presentation.finish(
+        study._ledger,
+        key,
+        display,
+        metrics,
+        series,
+        builtins=(
+            lambda: factor_search.report(metrics, series),
+            lambda: cleaning_exhibits(queries),
+        ),
+    )
+    return Result(saved, metrics, series, study, key)
+
+
 def _observe(study, key, plan, queries, idea, rows, split, coverage, intermediate):
     """Describe matched event-time outcomes without ever entering the trading engine."""
     graph_plan = plan["graph"]
@@ -990,6 +1038,8 @@ class Workspace:
     def test(self, idea: Idea, *, requests=None):
         """Record before reading observations, execute locally, return all diagnostics."""
         graph_plan = idea.plan()
+        if "factor_search" in graph_plan["evaluation"]:
+            factor_search.validate(idea, graph_plan["evaluation"]["factor_search"])
         if any(isinstance(s, Demand) for s in idea.data.values()):
             from .data_requests import resolve_demands
 
@@ -1032,9 +1082,42 @@ class Workspace:
         )
         try:
             forecasts, summaries = predictions.resolve(self, idea, main)
-            rows, intermediate, coverage = graph(queries, idea, forecasts)
+            original = idea
+            prepared = alignment = factor_info = None
+            factor_records = []
+            if idea.evaluate.factor_search is not None:
+                prepared = prepared_inputs(queries, idea, forecasts)
+                factor_info, factor_records = factor_search.choose(
+                    idea, e["factor_search"], prepared
+                )
+                if not factor_info["selected"]:
+                    return _no_factor(
+                        study,
+                        key,
+                        plan,
+                        queries,
+                        idea,
+                        prepared,
+                        factor_info,
+                        factor_records,
+                    )
+                idea = factor_search.selected(
+                    idea, factor_info["selected"]["parameters"]
+                )
+                graph_plan = idea.plan()
+                e["horizons"] = graph_plan["evaluation"]["horizons"]
+                alignment = factor_info["common_start"]
+            rows, intermediate, coverage = graph(
+                queries, idea, forecasts, prepared=prepared, start=alignment
+            )
             with localcontext(RESEARCH_CONTEXT):
                 split = split_at(rows, e)
+                if factor_info is not None:
+                    require(
+                        rows[split]["date"] == factor_info["training_through"]
+                        and rows[split + 1]["date"] == factor_info["validation_start"],
+                        "factor selection and evaluation calendars differ",
+                    )
                 if idea.evaluate.observations:
                     return _observe(
                         study,
@@ -1089,6 +1172,7 @@ class Workspace:
                 traces,
                 costs=e["costs"],
                 holdings=[s.get("holding_bars", 1) for s in specs],
+                single=factor_info is not None,
                 sparse=e.get("sparse", False),
                 focus=focus,
                 panels=[
@@ -1104,8 +1188,18 @@ class Workspace:
                 metrics["search"] = search_summary
                 series["search"] = trials
             score_target(
-                idea.evaluate, rows, split, e["annual_periods"], metrics, series
+                idea.evaluate,
+                rows,
+                split,
+                e["annual_periods"],
+                metrics,
+                series,
+                single=factor_info is not None,
             )
+            if factor_info is not None:
+                series["factor_search"] = factor_records
+                series["frozen_graph"] = frozen
+                factor_search.scored(original, idea, factor_info, metrics, series)
             with localcontext(RESEARCH_CONTEXT):
                 metrics["walk_forward"] = _walk_forward(
                     rows, frozen, e["annual_periods"], split
@@ -1122,7 +1216,10 @@ class Workspace:
             series["equity_curves"] = curves
             series["dates"] = [r["date"] for r in rows]
             require(
-                digest(graph_plan) == digest(idea.plan()),
+                digest(graph_plan) == digest(idea.plan())
+                and (
+                    idea is original or digest(plan["graph"]) == digest(original.plan())
+                ),
                 "a calculation mutated its declared parameters",
             )
             for q in queries.values():
@@ -1134,6 +1231,7 @@ class Workspace:
                 metrics,
                 series,
                 builtins=(
+                    lambda: factor_search.report(metrics, series),
                     lambda: search_report(metrics, series),
                     lambda: target_report(metrics),
                     lambda: reports(idea, queries, graph_plan, metrics, series, rows),

@@ -10,7 +10,7 @@ from ...domain.research_diagnostics import daily_path
 from ...domain.research_expression import formula
 from ..lab_files import decode, digest, encode, locked, store
 from ..strategy_library import _private, _read
-from .data import from_pin, require
+from .data import day_ns, from_pin, parse_utc, require, utc
 from .forms import SHA, plain, reference, slug
 from .ideas import (
     Idea,
@@ -155,9 +155,17 @@ def _rebuild(transport, recipe):
             "horizon_days",
             "training_periods",
             "validation_periods",
-        },
+        }
+        | (info.keys() & {"alignment_start"}),
         "invalid trial description",
     )
+    if "alignment_start" in info:
+        value = info["alignment_start"]
+        require(isinstance(value, str), "invalid alignment")
+        if "T" in value:
+            require(utc(parse_utc(value)) == value, "invalid UTC alignment")
+        else:
+            day_ns(value)
     plain(info["label"], 192)
     slug(info["primary_factor"])
     require(
@@ -240,7 +248,8 @@ def _proof(recipe, trial, daily, curve):
 
 def candidate(study, history, row, plan, trial, strategy_id, version, title):
     """Freeze the reviewed settings, not the search process, report callbacks or raw rows."""
-    graph_plan = plan["graph"]
+    series = study.series(row["number"])
+    graph_plan = series.get("frozen_graph", plan["graph"])
     nodes = graph_plan["steps"]
     for item in nodes:
         _step(item)
@@ -251,6 +260,7 @@ def candidate(study, history, row, plan, trial, strategy_id, version, title):
     )
     spec.update(reports=[], annual_periods=row["data"]["annual_periods"])
     spec.pop("search", None)
+    spec.pop("factor_search", None)
     result = trial["result"]
     for rule in spec["strategies"]:
         if rule["label"] == trial["label"]:
@@ -266,6 +276,8 @@ def candidate(study, history, row, plan, trial, strategy_id, version, title):
         training_periods=result["training_periods"],
         validation_periods=result["validation_periods"],
     )
+    if "frozen_graph" in series:
+        choice["alignment_start"] = row["data"].get("start_at", row["data"]["start"])
     strategy = dict(
         **reference(strategy_id, version),
         title=plain(title, 192),
@@ -287,7 +299,6 @@ def candidate(study, history, row, plan, trial, strategy_id, version, title):
         evaluation=spec,
         trial=choice,
     )
-    series = study.series(row["number"])
     require(
         "equity_curves" in series, "this historical round has no complete path proof"
     )
@@ -315,7 +326,7 @@ def replay(workspace, key, evaluate):
     recipe = decode(raw)
     require(encode(recipe) == raw, "expected a canonical research replay")
     idea, plan, inputs = _rebuild(workspace.transport, recipe)
-    rows, _, _ = graph(inputs, idea)
+    rows, _, _ = graph(inputs, idea, start=recipe["trial"].get("alignment_start"))
     e = plan["evaluation"]
     info = recipe["trial"]
     rule = recipe["strategy"]
