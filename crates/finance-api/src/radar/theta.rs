@@ -187,6 +187,9 @@ async fn listen(
     let url = format!("ws://127.0.0.1:{}/v1/events", options.stream_port);
     let threshold = positive_price(&options.premium).expect("validated premium");
     let mut tape = Tape::default();
+    let root = options.quote_dir.as_deref().and_then(|dir| dir.parent());
+    let mut terms = root.and_then(super::option_terms::Reader::open);
+    let mut checked = Instant::now();
     let mut quotes = match super::quote_stream::Stream::open(&cfg) {
         Ok(quotes) => quotes,
         Err(_) => {
@@ -261,6 +264,12 @@ async fn listen(
                 _=stop.changed()=>{stopping=true;break}
                 _=clock.tick()=>{
                     if last.elapsed()>Duration::from_secs(10){break}
+                    if checked.elapsed()>=Duration::from_secs(1) {
+                        if !terms.as_mut().is_some_and(|r|r.refresh().is_ok()){
+                            terms=root.and_then(super::option_terms::Reader::open);
+                        }
+                        checked=Instant::now();
+                    }
                     if subscribed && let Some(r)=&mut recording && !r.send(day,Edge::Batch).await{return}
                     if subscribed && !flush(&tx,day,&mut batch).await{return}
                     now=Clock::at(Utc::now(),&cfg);
@@ -290,7 +299,11 @@ async fn listen(
                     let before=recording.as_ref().map(|r|(r.recorder.rejected,r.recorder.prints.len()));
                     let state=if subscribed {
                         let sink=recording.as_mut().map(|r|(&mut r.recorder,Utc::now().timestamp_nanos_opt().expect("current time")));
-                        tape.ingest_recording(&bytes,&rules,&mut batch,sink)
+                        tape.ingest_verified(&bytes,&rules,&mut batch,sink,|name,ms|{
+                            let midnight=super::watermarks::eastern_minute_utc(day,0).ok()?.timestamp_nanos_opt()?;
+                            let term=terms.as_mut()?.at(name,midnight.checked_add(i64::from(ms)*1_000_000)?)?;
+                            Some((term.multiplier,term.version))
+                        })
                     }else{Tape::handshake(&bytes)};
                     if subscribed && let Some(r)=&mut recording{
                         if state==FrameState::Invalid && let Some((rejected,prints))=before {

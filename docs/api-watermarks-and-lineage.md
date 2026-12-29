@@ -86,7 +86,7 @@
   1. 逐笔成交配对（`pairs`）、期权分钟柱（`option_bars`）与分钟 Greeks（`greeks`）要求事件与到达时间均满足 `quote_ts_ns <= bar_close_ns`，被拦截记录计入 `activity_summary.excluded_future_quotes`；
   2. 持仓量（`contracts`）要求具备明确发布时间 `oi_ns` 且满足 `oi_available_ts_ns <= bar_close_ns`（缺失 `oi_ns` 或 T+1 早晨发布的记录一律剔除并计入 `activity_summary.excluded_future_oi`）。
 - 显式截止可取分钟起点到终点，含两端。闭合前 `underlying_bar` 为 null，参考价只取截止时已可见的最新 Greeks 现价。没有现价时保留空偏斜，按合约键排序。
-- 同一逐笔仅在当时可见的版本中按 live、ordered、strict、inclusive 选一次。更正、冲突及量价不一致的记录剔除。单份历史配对或方向不稳定的成交计入张数和可核准金额，不计净方向。按 `theta.multipliers` 配置计算权利金，普通根默认 100。含数字且未核准乘数的根仅保留张数和方向，不贡献金额，因此金额合计 0 也可能表示无可核准的金额。
+- 同一逐笔仅在当时可见的版本中按 live、ordered、strict、inclusive 选一次。更正、冲突及量价不一致的记录剔除。单份历史配对或方向不稳定的成交计入张数和可核准金额，不计净方向。逐合约查当时条款。缺乘数时保留张数和方向，金额不可用，单列已知小计与缺价数。查询契约见[实际合约与时点条款](market-contracts.md)。
 - 成交、闭合分钟、Greeks 和按合约取最新可见交易日的持仓量先汇总，再用 `max_contracts` 限制链表。每次请求最多读取 500000 条匹配输入、累计 50000 份不同合约。超过任一上限返回 503，不提供截断汇总。
 
 ---

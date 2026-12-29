@@ -109,3 +109,16 @@ END;
 -- Provider cooldown survives an option writer restart.
 CREATE TABLE IF NOT EXISTS terminal_pause(
  id INTEGER PRIMARY KEY CHECK(id=1), until_ns INTEGER NOT NULL);
+-- Product-specific observation. Never equate this set to the entire listed market.
+CREATE TABLE IF NOT EXISTS observed_series(
+ day TEXT NOT NULL,product TEXT NOT NULL,name TEXT NOT NULL,root TEXT NOT NULL,expiry TEXT NOT NULL,
+ underlying TEXT NOT NULL,seen_ns INTEGER NOT NULL,PRIMARY KEY(day,product,name)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS series_history ON observed_series(root,day,seen_ns);
+CREATE TABLE IF NOT EXISTS amount_repairs(
+ day TEXT NOT NULL,root TEXT NOT NULL,generation TEXT NOT NULL,reason TEXT NOT NULL,
+ completed_ns INTEGER,PRIMARY KEY(day,root,generation)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS amount_versions(
+ version TEXT PRIMARY KEY) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS amount_cursor(
+ id INTEGER PRIMARY KEY CHECK(id=1), source TEXT NOT NULL, newest INTEGER NOT NULL,
+ count INTEGER NOT NULL, version TEXT NOT NULL);

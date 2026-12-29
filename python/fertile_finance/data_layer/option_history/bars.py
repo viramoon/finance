@@ -3,6 +3,7 @@
 from datetime import date
 from decimal import Decimal
 
+from ..option_terms import observe
 from .rows import EMPTY, at, count, fixed, identity
 from .store import MS, last_trade, midnight
 
@@ -54,6 +55,7 @@ def import_bars(db, job, rows, acquired):
             raise ValueError("out of range minute")
         if contract[0] == day and last_trade(root, d) < d:
             continue
+        observe(db, day, root, contract, kind, acquired)
         volume, trades = count(row["volume"], limit=10**13), count(row["count"])
         if bool(volume) != bool(trades) or trades > volume:
             raise ValueError("inconsistent volume")

@@ -10,7 +10,7 @@ fertile 的主项目与 submodule，基于 NautilusTrader 的交易与数据系�
 
 本仓库按 [issue #1 方案 v2](https://github.com/viramoon/finance/issues/1#issuecomment-6834604073) 初始化。当前提供 [Nautilus 源码构建](docs/build.md)、实时与长期采集（`finance-collector`、`finance-binance`、`finance-hyperliquid`、`finance-market-wal`、`finance-ingest`、`finance-options`、`finance-macro`）、`finance-projector`、上游离线回测批任务、[配置策略回测](docs/backtest-jobs.md#配置策略作业)、[只读实时决策](docs/decision-process.md) 及 [行情与回测 HTTP API](docs/api.md)（无下单接口）。可选用默认关闭的独立执行入口（`scripts/finance-execute` 本地模拟与专用 `4003` Paper、`scripts/finance-execute-live` 需显式临时授权的 `4004` Live，均使用本机 SQLite 决策与执行恢复账本），详见 [目标仓位执行](docs/target-execution.md)。开发从 [AGENTS.md](AGENTS.md) 开始。
 
-[三源采集](docs/integrations/market-ingest.md)按资产分工。Databento 独占股票与 ETF，SUMMARY 用于盘后综合量，MINI 用于实时和日内回测。ThetaData Options Pro 独占期权。IBKR 仅订阅[静态参考合约](docs/integrations/market-radar.md)，包括到期月期货、指数和市场宽度。长期以 1m 为主，秒级只进本地白名单，冻结多档深度。见 [ADR-0298](docs/adr/ADR-0298-three-source-l1.md)。
+[三源采集](docs/integrations/market-ingest.md)按资产分工。Databento 独占股票与 ETF，SUMMARY 用于盘后综合量，MINI 用于实时和日内回测。ThetaData Options Pro 独占期权。IBKR 只订阅有证据的定月期货和现金指数，市场宽度由成分数据计算。参阅[合约准入、换月、历史与资金](docs/market-contracts.md)。长期以 1m 为主，秒级只进本地白名单，冻结多档深度。见 [ADR-0298](docs/adr/ADR-0298-three-source-l1.md)。
 
 生产机使用总仓的 `sudo ./install.sh production`。在授权文件就绪后，已有雷达宿主管理独立 EQUS 写者，原 Theta 和参考合约归档保持独立。旧 collector 的 IB 模式、股票轮询、OPRA 和深度分配均已冻结。普通 collector 仅可回放。
 

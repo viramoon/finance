@@ -287,19 +287,43 @@ pub(super) fn calculate(
         "breadth allows up to 1000 members and 32000 member bars",
     )?;
     let volume_unit = input.members[0].volume_unit.clone();
+    let anchor = input.members[0].series.clone();
+    let official = anchor.source.as_str() == "databento";
+    let summary = anchor.product.as_str() == "equs.summary";
+    if official || summary || anchor.product.as_str() == "equs.mini" {
+        require(
+            official && matches!(anchor.product.as_str(), "equs.summary" | "equs.mini"),
+            "equity breadth requires its original Databento product",
+        )?;
+    }
     let mut members = Vec::with_capacity(input.members.len());
     let mut seen = HashSet::with_capacity(input.members.len());
     let mut totals: Vec<Totals> = input.sessions.iter().map(|_| Totals::default()).collect();
     for member in input.members {
         require(
-            seen.insert(member.series.instrument_id.clone()) && member.volume_unit == volume_unit,
-            "breadth members must be unique and use a common volume unit",
+            seen.insert(member.series.instrument_id.clone())
+                && member.volume_unit == volume_unit
+                && member.series.source == anchor.source
+                && member.series.product == anchor.product
+                && member.series.basis == anchor.basis
+                && member.series.unit == anchor.unit,
+            "breadth members require unique IDs, common source, product, adjustment basis and units",
         )?;
         if !member.bars.is_empty() {
             validate_times(member.bars.iter().map(|bar| bar.time), as_of)?;
         }
         let mut window = Window::default();
         for bar in &member.bars {
+            if summary {
+                let date = |t| {
+                    finance_ib::market::option_market_date(t)
+                        .map_err(|_| MetricError::InvalidInput("invalid Eastern session date"))
+                };
+                require(
+                    date(bar.time.first_available_ts)? > date(bar.time.observed_at)?,
+                    "SUMMARY breadth requires a T+1 publication clock",
+                )?;
+            }
             let close = bar.close.value();
             require(
                 bar.low.value() <= close

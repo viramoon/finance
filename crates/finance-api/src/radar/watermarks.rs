@@ -2,7 +2,9 @@
 //! gap-to-partition receipt drilldown, and point-in-time underlying + option overlay read views.
 
 mod option_days;
+mod overlay_reference;
 use option_days::summarize_options_source;
+use overlay_reference::{Identity, Lookup, SeriesQuery};
 
 use super::{
     ApiError, Config, ErrorBody, ReadSources, invalid,
@@ -255,8 +257,12 @@ pub struct OptionOverlayActivitySummary {
     pub visible_put_oi: RadarDecimalText,
     pub total_visible_oi: RadarDecimalText,
     pub put_call_oi_ratio: Option<RadarDecimalText>,
-    pub call_premium: RadarDecimalText,
-    pub put_premium: RadarDecimalText,
+    pub call_premium: Option<RadarDecimalText>,
+    pub put_premium: Option<RadarDecimalText>,
+    pub known_premium: Option<RadarDecimalText>,
+    pub priced_contracts: Option<RadarDecimalText>,
+    pub unpriced_contracts: Option<RadarDecimalText>,
+    pub amount_reason: Option<String>,
     pub net_signed_volume: RadarDecimalText,
     pub excluded_future_quotes: u64,
     pub excluded_future_oi: u64,
@@ -273,6 +279,14 @@ pub struct OptionOverlaySkewSummary {
 
 #[derive(Clone, Debug, Serialize, ToSchema)]
 pub struct OptionOverlayContractRow {
+    pub spec_version: Option<String>,
+    pub unpriced_contracts: Option<RadarDecimalText>,
+    pub known_premium: Option<RadarDecimalText>,
+    pub amount_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listing_root: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contract_id: Option<String>,
     pub expiry: NaiveDate,
     pub strike: RadarDecimalText,
     pub right: String,
@@ -291,6 +305,10 @@ pub struct OptionOverlayContractRow {
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct OptionTermPoint {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listing_root: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contract_id: Option<String>,
     pub expiry: NaiveDate,
     pub atm_strike: RadarDecimalText,
     pub atm_iv: RadarDecimalText,
@@ -298,6 +316,10 @@ pub struct OptionTermPoint {
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct OptionSmilePoint {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listing_root: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contract_id: Option<String>,
     pub expiry: NaiveDate,
     pub strike: RadarDecimalText,
     pub right: String,
@@ -306,6 +328,13 @@ pub struct OptionSmilePoint {
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct OptionOverlayResponse {
+    pub underlying_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listing_root: Option<String>,
+    pub asset_class: Option<String>,
+    pub reference_source: Option<String>,
+    pub reference_available_ns: Option<i64>,
+    pub missing_reason: Option<String>,
     pub underlying_access: ProductPolicy,
     pub options_access: ProductPolicy,
     pub symbol: String,
@@ -399,7 +428,8 @@ pub(crate) fn normalize_cause_slug(raw: &str) -> String {
 fn valid_gap_symbol(symbol: &str, source: WatermarkSource) -> bool {
     valid_root(symbol)
         && !symbol.ends_with(['.', '-'])
-        && (source == WatermarkSource::Ib || future_spec(symbol).is_none())
+        && (!finance_ib::market::dated_candidate(symbol)
+            || (source == WatermarkSource::Ib && future_spec(symbol).is_some()))
 }
 
 fn sanitize_gap_symbols(
@@ -1961,6 +1991,11 @@ pub(crate) async fn radar_watermarks(
 
 #[derive(Default)]
 struct ContractOverlayAcc {
+    listing_root: Option<String>,
+    native: Option<String>,
+    unpriced: Decimal,
+    version: Option<String>,
+    missing_prints: bool,
     bid: Option<Decimal>,
     ask: Option<Decimal>,
     last_trade_price: Option<Decimal>,
@@ -1995,27 +2030,31 @@ fn option_surface(
             points
                 .entry(*expiry)
                 .or_insert_with(Vec::new)
-                .push((strike, right, iv));
+                .push((strike, right, iv, acc));
         }
     }
     let mut terms = Vec::new();
     let mut smile = Vec::new();
     for (expiry, mut marks) in points.into_iter().take(128) {
         if let Some(spot) = spot.filter(|v| *v > Decimal::ZERO) {
-            marks.sort_by_key(|(strike, right, _)| ((*strike - spot).abs(), *strike, *right));
-            let (strike, _, iv) = marks[0];
+            marks.sort_by_key(|(strike, right, _, _)| ((*strike - spot).abs(), *strike, *right));
+            let (strike, _, iv, acc) = marks[0];
             terms.push(OptionTermPoint {
+                listing_root: acc.listing_root.clone(),
+                contract_id: acc.native.clone(),
                 expiry,
                 atm_strike: RadarDecimalText::from_decimal(strike),
                 atm_iv: RadarDecimalText::from_decimal(iv),
             });
         }
         marks.truncate(64);
-        marks.sort_by_key(|(strike, right, _)| (*strike, *right));
+        marks.sort_by_key(|(strike, right, _, _)| (*strike, *right));
         smile.extend(
             marks
                 .into_iter()
-                .map(|(strike, right, iv)| OptionSmilePoint {
+                .map(|(strike, right, iv, acc)| OptionSmilePoint {
+                    listing_root: acc.listing_root.clone(),
+                    contract_id: acc.native.clone(),
                     expiry,
                     strike: RadarDecimalText::from_decimal(strike),
                     right: right.to_owned(),
@@ -2186,7 +2225,7 @@ fn load_underlying_overlay_bar(
     get,
     path = "/api/v1/market/radar/option-overlay",
     operation_id = "radar_option_overlay",
-    params(OptionOverlayQuery),
+    params(SeriesQuery),
     responses(
         (status = 200, body = OptionOverlayResponse),
         (status = 400, body = ErrorBody),
@@ -2199,13 +2238,21 @@ pub(crate) async fn radar_option_overlay(
     ext_sources: Option<ReadSources>,
     query: Result<Query<OptionOverlayQuery>, QueryRejection>,
 ) -> Result<Json<OptionOverlayResponse>, ApiError> {
-    let q = parse(query)?;
+    compute_overlay(ext_ctx, ext_sources, parse(query)?, None).await
+}
+
+async fn compute_overlay(
+    ext_ctx: Option<Extension<Option<RadarReaderContext>>>,
+    ext_sources: Option<ReadSources>,
+    q: OptionOverlayQuery,
+    identity: Option<Identity>,
+) -> Result<Json<OptionOverlayResponse>, ApiError> {
     let ctx = extract_reader_context(ext_ctx, ext_sources)?;
     let cfg = ctx.config.clone();
     let now = Clock::at(Utc::now(), &cfg);
 
     let max_contracts = usize::from(q.max_contracts.unwrap_or(DEFAULT_OVERLAY_CONTRACTS));
-    if q.symbol.starts_with("VX-")
+    if finance_ib::market::dated_candidate(&q.symbol)
         || !valid_gap_symbol(&q.symbol, WatermarkSource::Options)
         || q.session_date < NaiveDate::from_ymd_opt(2012, 1, 1).unwrap()
         || q.session_date > now.day
@@ -2243,7 +2290,11 @@ pub(crate) async fn radar_option_overlay(
     };
     let session_midnight_ns = bar_open_ns - i64::from(bar_minute) * 60_000_000_000_i64;
 
-    let ib_policy = cfg.ib.as_ref().ok_or_else(unavailable)?.access.clone();
+    let ib_policy = match identity.as_ref().map(|i| i.asset.as_str()) {
+        None | Some("index") => cfg.ib.as_ref().map(|ib| ib.access.clone()),
+        _ => cfg.mini.clone(),
+    }
+    .ok_or_else(unavailable)?;
     let theta_policy = cfg.theta.as_ref().ok_or_else(unavailable)?.access.clone();
     if !ib_policy.display_live || !theta_policy.display_live {
         return Err(error(
@@ -2262,26 +2313,27 @@ pub(crate) async fn radar_option_overlay(
 
     tokio::task::spawn_blocking(move || -> Result<OptionOverlayResponse> {
         let _permit = permit;
-        let ib_db = options::open_ledger(&data_root, "minutes-v1.sqlite")?;
-        let ib_granted: bool = ib_db.query_row(
-            "SELECT version = 1 AND ib_license = ?1 FROM handoff WHERE id = 1",
-            [ib_policy.license.as_str()],
-            |r| r.get(0),
-        )?;
-        ensure!(ib_granted, "IB history grant mismatch");
-
         let opt_db = options::open(&data_root, theta_policy.access_license_str())?;
-
-        ensure!(!options::detail_cold(&opt_db, &q.session_date.to_string(), &q.symbol)?,
-            "option detail needs hydration");
-        let underlying_bar = load_underlying_overlay_bar(
-            &ib_db,
-            &q.symbol,
-            q.session_date,
-            bar_minute,
-            effective_close_ns,
-        )?;
-
+        ensure!(!options::detail_cold(&opt_db,&q.session_date.to_string(),&q.symbol)?,"option detail needs hydration");
+        let v2=opt_db.query_row("SELECT json_extract(settings,'$[0]')='terms.v2' FROM option_owner WHERE id=1",[],|r|r.get::<_,bool>(0))?;
+        let strict=identity.is_some();
+        let mut evidence=super::option_terms::Reader::open(&data_root);
+        let (underlying_bar,reference_available_ns,asset_class,mut reference_source,mut missing_reason)=if let Some(id)=&identity{
+            let result=Lookup{root:&data_root,policy:&ib_policy,day:q.session_date,identity:id,minute:bar_minute,close:computed_close_ns,cutoff:effective_close_ns}.read();
+            let source=if id.asset=="index"{"ibkr.index"}else{"databento.equs.mini"};
+            match result{
+                Ok(Some(found))=>(Some(found.bar),Some(found.available),Some(found.asset),Some(source.to_owned()),None),
+                other=>(None,None,Some(id.asset.clone()),Some(source.to_owned()),
+                    Some(if id.asset=="unknown"{"unknown_underlying"}else if other.is_err(){"reference_unverified"}else{"not_visible_at_cutoff"}.into()))
+            }
+        }else{
+            // An untyped request can read only an unconverted, isolated v1 archive.
+            ensure!(!v2 && cfg.mini.is_none() && evidence.is_none(),"series identity required");
+            let ib_db=options::open_ledger(&data_root,"minutes-v1.sqlite")?;
+            let granted:bool=ib_db.query_row("SELECT version=1 AND ib_license=? FROM handoff WHERE id=1",[ib_policy.license.as_str()],|r|r.get(0))?;
+            ensure!(granted,"IB history grant mismatch");
+            (load_underlying_overlay_bar(&ib_db,&q.symbol,q.session_date,bar_minute,effective_close_ns)?,None,None,Some("legacy_v1".into()),None)
+        };
         let day_str = q.session_date.to_string();
         let expiry_filter = q.expiry.map(|d| d.to_string());
         let mut contracts_map: BTreeMap<(NaiveDate, i64, String), ContractOverlayAcc> =
@@ -2289,7 +2341,7 @@ pub(crate) async fn radar_option_overlay(
         let mut excluded_future_quotes: u64 = 0;
         let mut excluded_future_oi: u64 = 0;
         let mut remaining = MAX_OVERLAY_INPUT_ROWS;
-        let multiplier = cfg.theta.as_ref().and_then(|t| t.multipliers.get(&q.symbol)).copied()
+        let legacy_multiplier = cfg.theta.as_ref().and_then(|t| t.multipliers.get(&q.symbol)).copied()
             .or_else(|| (!q.symbol.bytes().any(|b| b.is_ascii_digit())).then_some(100));
 
         // 1. Point-in-time option prints & quote pairings: strictly quote_ts_ns <= bar_close_ns!
@@ -2316,6 +2368,9 @@ pub(crate) async fn radar_option_overlay(
                 if expiry < q.session_date || !matches!(right.as_str(), "C" | "P") || strike_mills <= 0 {
                     continue;
                 }
+                let native=format!("{}:{expiry}:{strike_mills}:{right}",q.symbol);
+                let term=evidence.as_mut().and_then(|r|r.at(&native,event));
+                let multiplier=if strict{term.as_ref().map(|t|t.multiplier)}else{legacy_multiplier};
                 let entry = contracts_map
                     .entry((expiry, strike_mills, right))
                     .or_default();
@@ -2328,7 +2383,7 @@ pub(crate) async fn radar_option_overlay(
                 let decimal = |key:&str| sample[key].as_str().and_then(|s| Decimal::from_str_exact(s).ok());
                 let price = decimal("price").context("invalid print price")?;
                 let size = decimal("size").context("invalid print size")?;
-                ensure!(price >= Decimal::ZERO && size > Decimal::ZERO, "invalid print");
+                ensure!(price > Decimal::ZERO && size > Decimal::ZERO && size.fract().is_zero(), "invalid print");
                 let order = (ms, r.get(10)?, r.get(11)?, r.get(4)?);
                 if entry.last_print.is_none_or(|prev| order > prev) {
                     entry.last_print = Some(order);
@@ -2339,8 +2394,10 @@ pub(crate) async fn radar_option_overlay(
                 if let Some(mult) = multiplier {
                     let premium = price.checked_mul(size).and_then(|v| v.checked_mul(Decimal::from(mult))).context("premium overflow")?;
                     entry.premium = entry.premium.checked_add(premium).context("premium overflow")?;
+                }else if strict {
+                    entry.unpriced=entry.unpriced.checked_add(size).context("quantity overflow")?;
                 }
-                entry.volume += size;
+                entry.volume=entry.volume.checked_add(size).context("quantity overflow")?;
                 if signed {
                     match sample["side"].as_str() {
                         Some("buy") => entry.signed_volume += size,
@@ -2395,7 +2452,12 @@ pub(crate) async fn radar_option_overlay(
                 }
                 let entry = contracts_map.entry(key.clone()).or_default();
                 if trades_i > 0 {
-                    entry.volume += Decimal::from(vol_i.max(0));
+                    ensure!(vol_i>=trades_i,"invalid option bar count");
+                    if strict{
+                        entry.unpriced+=Decimal::from(vol_i);
+                        entry.missing_prints=true;
+                    }
+                    entry.volume += Decimal::from(vol_i);
                     entry.trade_count = entry
                         .trade_count
                         .saturating_add(u64::try_from(trades_i).unwrap_or(0));
@@ -2513,11 +2575,21 @@ pub(crate) async fn radar_option_overlay(
         }
 
         ensure!(contracts_map.len() <= MAX_OVERLAY_UNIQUE_CONTRACTS, "overlay contract limit exceeded");
-        let reference_spot_dec = underlying_bar
-            .as_ref()
-            .and_then(|b| Decimal::from_str(b.close.as_str()).ok())
-            .or_else(|| contracts_map.values().filter_map(|acc| Some((acc.greek_event_ns?, acc.greek_spot?))).max_by_key(|x| x.0).map(|x| x.1));
-
+        for ((expiry,mills,right),acc) in &mut contracts_map{
+            let native=format!("{}:{expiry}:{mills}:{right}",q.symbol);
+            acc.version=evidence.as_mut().and_then(|r|r.at(&native,effective_close_ns)).map(|v|v.version);
+            if strict{acc.native=Some(native);acc.listing_root=Some(q.symbol.clone());}
+        }
+        let reference_spot_dec=underlying_bar.as_ref().and_then(|b|Decimal::from_str(b.close.as_str()).ok()).or_else(||{
+            if strict {return None;}
+            // Only the labeled archive projection can show an indicative v1 Greek.
+            let (_,spot)=contracts_map.values().filter_map(|a|Some((a.greek_event_ns?,a.greek_spot?))).max_by_key(|t|t.0)?;
+            reference_source=Some("legacy_v1.indicative_greek".into());
+            missing_reason=Some("no_visible_bar".into());
+            Some(spot)
+        });
+        let (mut unpriced_calls,mut unpriced_puts)=(Decimal::ZERO,Decimal::ZERO);
+        let missing_prints=contracts_map.values().any(|a|a.missing_prints);
         let mut call_vol = Decimal::ZERO;
         let mut put_vol = Decimal::ZERO;
         let mut call_oi = Decimal::ZERO;
@@ -2530,13 +2602,15 @@ pub(crate) async fn radar_option_overlay(
             net_signed += acc.signed_volume;
             if right == "C" {
                 call_vol += acc.volume;
-                call_prem += acc.premium;
+                call_prem=call_prem.checked_add(acc.premium).context("premium overflow")?;
+                unpriced_calls+=acc.unpriced;
                 if let Some(oi) = acc.visible_oi {
                     call_oi += oi;
                 }
             } else {
                 put_vol += acc.volume;
-                put_prem += acc.premium;
+                put_prem=put_prem.checked_add(acc.premium).context("premium overflow")?;
+                unpriced_puts+=acc.unpriced;
                 if let Some(oi) = acc.visible_oi {
                     put_oi += oi;
                 }
@@ -2616,6 +2690,10 @@ pub(crate) async fn radar_option_overlay(
                     _ => None,
                 };
                 OptionOverlayContractRow {
+                    contract_id:acc.native,listing_root:acc.listing_root,spec_version:acc.version,
+                    unpriced_contracts: Some(RadarDecimalText::from_decimal(acc.unpriced)),
+                    known_premium:(acc.volume>acc.unpriced).then(|| RadarDecimalText::from_decimal(acc.premium)),
+                    amount_reason:(!acc.unpriced.is_zero()).then(||if acc.missing_prints{"missing_prints".into()}else{"unknown_multiplier".into()}),
                     expiry,
                     strike: RadarDecimalText::from_decimal(Decimal::new(strike_mills, 3)),
                     right,
@@ -2634,7 +2712,11 @@ pub(crate) async fn radar_option_overlay(
             })
             .collect();
 
+        let unpriced=unpriced_calls+unpriced_puts;
+        let priced=call_vol+put_vol-unpriced;
         Ok(OptionOverlayResponse {
+            underlying_id:identity.map(|id|id.underlying),
+            listing_root:Some(q.symbol.clone()),asset_class,reference_source,reference_available_ns,missing_reason,
             underlying_access: ib_policy,
             options_access: theta_policy,
             symbol: q.symbol,
@@ -2653,8 +2735,12 @@ pub(crate) async fn radar_option_overlay(
                 visible_put_oi: RadarDecimalText::from_decimal(put_oi),
                 total_visible_oi: RadarDecimalText::from_decimal(call_oi + put_oi),
                 put_call_oi_ratio: ratio_8dp(put_oi, call_oi),
-                call_premium: RadarDecimalText::from_decimal(call_prem),
-                put_premium: RadarDecimalText::from_decimal(put_prem),
+                call_premium: unpriced_calls.is_zero().then(||RadarDecimalText::from_decimal(call_prem)),
+                put_premium: unpriced_puts.is_zero().then(||RadarDecimalText::from_decimal(put_prem)),
+                known_premium:(priced>Decimal::ZERO).then(||RadarDecimalText::from_decimal(call_prem+put_prem)),
+                priced_contracts:Some(RadarDecimalText::from_decimal(priced)),
+                unpriced_contracts:Some(RadarDecimalText::from_decimal(unpriced)),
+                amount_reason:(!unpriced.is_zero()).then(||if missing_prints{"missing_prints".into()}else{"unknown_multiplier".into()}),
                 net_signed_volume: RadarDecimalText::from_decimal(net_signed),
                 excluded_future_quotes,
                 excluded_future_oi,
@@ -2692,7 +2778,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/v1/market/radar/watermarks", get(radar_watermarks))
         .route(
             "/api/v1/market/radar/option-overlay",
-            get(radar_option_overlay),
+            get(overlay_reference::handler),
         )
 }
 

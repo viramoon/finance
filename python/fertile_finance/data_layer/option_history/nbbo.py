@@ -20,6 +20,7 @@ from ...core.research_plan import (
     encode,
     verify,
 )
+from ..option_terms import OptionTerms
 from ..ingest_snapshots import RequestError
 from ..backfill import Deferred
 from .rows import EMPTY, at, count, fixed, identity
@@ -216,7 +217,14 @@ class NbboHistory:
             start, end = cfg.bounds(job.day, job.contract.root)
             if not start <= job.lo < job.hi <= end:
                 return Read("outside_session", key)
-            if cfg.multiplier(job.contract.root) != job.multiplier:
+            if cfg.contract_catalog is not None:
+                terms = OptionTerms(cfg.contract_catalog).window(
+                    job.contract.contract_id, job.stamp(job.lo), job.stamp(job.hi)
+                )
+                if terms.multiplier != job.multiplier or not terms.version:
+                    return Read("unknown_multiplier", key)
+                key = digest(encode([key, terms.version]))
+            elif cfg.multiplier(job.contract.root) != job.multiplier:
                 return Read("unknown_multiplier", key)
             coverage = self.coverage(job)
             coverage.validate(job)

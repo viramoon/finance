@@ -4,6 +4,9 @@ from collections import defaultdict
 from dataclasses import dataclass
 from fractions import Fraction
 from heapq import heapify, heappop, heappush
+from decimal import localcontext
+from ..core.contract_spec import MONEY, amount
+from .capital import require_cash_model, target
 
 
 type Claim = tuple[str, str]  # instrument ID, recipe ID
@@ -146,6 +149,7 @@ def allocate(
     by_priority = defaultdict(list)
     uses = defaultdict(list)
     for key in sorted(claims):
+        require_cash_model(key[0])
         by_priority[priorities[key[1]]].append(key)
     for i, limit in enumerate(limits):
         for key, unit_cost in limit.unit_costs.items():
@@ -174,3 +178,21 @@ def allocate(
             if admitted[key] < claims[key]:
                 reasons[key] = blocked.get(key, "whole_share_rounding")
     return admitted, reasons
+
+
+def contract_target(spec, order, at, currency, capital, weight, *, kind, buffer):
+    """Round a signed claim once, before testing exact portfolio candidates."""
+    with localcontext(MONEY):
+        price = order.quote.price(spec, at)
+        fx = order.fx.checked(spec, currency, at)
+        stop = spec.normalize(order.stop, at) if order.stop is not None else None
+        return target(
+            spec,
+            price,
+            fx,
+            amount(capital, positive=True) * amount(weight),
+            kind=kind,
+            fee=order.fee,
+            stop=stop,
+            buffer=buffer,
+        )

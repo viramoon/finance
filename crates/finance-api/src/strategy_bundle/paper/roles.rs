@@ -64,9 +64,7 @@ fn instrument(value: &str, asset: &str) -> bool {
     if crate::radar::is_reference_index(ticker) {
         asset == "index" && venue == "INDEX"
     } else {
-        matches!(asset, "stock" | "etf")
-            && super::super::compile::paper_instrument_valid(value)
-            && !ticker.starts_with("VX-")
+        matches!(asset, "stock" | "etf") && super::super::compile::paper_instrument_valid(value)
     }
 }
 

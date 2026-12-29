@@ -301,6 +301,7 @@ class AccountBroker:
             require(
                 "reconcile_required" not in self.failures.values(), "reconcile_required"
             )
+            self.validate_instrument(order.symbol, self.authority)
             require(
                 order.account_id == self.account_id
                 and order.environment == self.environment

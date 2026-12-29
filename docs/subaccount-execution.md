@@ -1,5 +1,7 @@
 # 多虚拟子账户委托协调、安全换绑与联合对账
 
+[首单与聚合保护](market-contracts.md)在预留和发送前核对资产。非股票成交不可按股票全款入账。可选持仓字段区分原生数量、乘数和报价金额。
+
 [账户与内部账本](accounts.md) · [目标仓位执行](target-execution.md) · [分钟 Paper 策略库](paper-strategies.md) · [HTTP API](api.md)
 
 本手册说明单实体账户内多策略虚拟子账户委托协调器（[subaccount_coordinator.py](../python/fertile_finance/runtime/subaccount_coordinator.py)）、Paper 与 Live 联合对账模块（[subaccount_reconcile.py](../python/fertile_finance/runtime/accounts/subaccount_reconcile.py)）以及供已认证本机 Web 网关调用的回环查询与控制接口（[subaccounts.rs](../crates/finance-api/src/accounts/subaccounts.rs)）。全链路金额、股数、分配比例、手续费、滑点、损益与风控边界均采用精确 `Decimal`、`int` 或 `MoneyText` 十进制文本，严禁 `float`、`f32` 或 `f64`。

@@ -583,3 +583,38 @@ fn thin_and_nonfirm_updates_clear_the_book_without_losing_trades() {
         assert_eq!(pulse.signed_trades, 0);
     }
 }
+
+#[test]
+fn verified_trade_preserves_unknown_volume_and_never_clusters_across_terms() {
+    let mut tape = Tape::default();
+    let mut batch = Batch::default();
+    let rules = FlowRules {
+        day: day(),
+        now_ms: 36002000,
+        threshold: D::from(100),
+        multipliers: &BTreeMap::from([("QQQ1".to_owned(), 100)]),
+        zero: &HashSet::new(),
+        next_session: None,
+    };
+    for (seq, point) in [(1, None), (1, Some(100)), (2, Some(50))] {
+        let raw = trade(36000001, seq, 1, 18, "1.25")
+            .replace("SYNTH", "QQQ1")
+            .replace("\"size\":250", "\"size\":2");
+        tape.ingest_verified(raw.as_bytes(), &rules, &mut batch, None, |native, _| {
+            assert_eq!(native, "QQQ1:2027-03-19:25000:C");
+            point.map(|n| (n, "verified".into()))
+        });
+    }
+    let pulse = &batch.pulses["QQQ1"];
+    assert_eq!(
+        (
+            pulse.trades,
+            pulse.priced_contracts,
+            pulse.unpriced_contracts,
+            pulse.gross
+        ),
+        (2, 2, 2, D::from(125))
+    );
+    assert_eq!(batch.alerts.len(), 1);
+    assert_eq!(batch.alerts[0].premium_estimate, "125");
+}

@@ -13,6 +13,7 @@ import re
 import sqlite3
 import stat
 
+from ..core.market_policy import FUTURES
 from .backfill import healthy as healthy
 from .history_partitions import MINUTE
 from .history_storage import external
@@ -89,7 +90,7 @@ def reference(symbol: str):
         return "index"
     if future_spec(symbol):
         return "future"
-    if re.fullmatch(r"(?:VX|VXM|ES|NQ|RTY|SOFR|6E|YM|ZN|ZB|GC|CL)-[0-9]*", symbol):
+    if "-" in symbol and symbol.partition("-")[0] in FUTURES:
         raise Blocked("invalid")
     return None
 

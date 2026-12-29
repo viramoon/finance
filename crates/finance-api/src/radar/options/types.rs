@@ -27,8 +27,10 @@ pub struct PairComparison {
     pub same_quote: u64,
     pub signed: u64,
     pub agreed: u64,
-    pub premium: String,
-    pub agreed_premium: String,
+    pub premium: Option<String>,
+    pub agreed_premium: Option<String>,
+    #[serde(default)]
+    pub unpriced: u64,
     pub coverage: Option<String>,
     pub quote_rate: Option<String>,
     pub signed_rate: Option<String>,
@@ -40,6 +42,8 @@ pub struct PairComparison {
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 pub struct OptionSession {
+    pub priced_contracts: Option<u64>,
+    pub unpriced_contracts: Option<u64>,
     pub pending: bool,
     pub session_date: NaiveDate,
     pub prior_date: NaiveDate,
@@ -82,6 +86,15 @@ pub struct OptionCell {
     pub strike: String,
     pub right: String,
     pub last_trade: NaiveDate,
+    pub verified_last_trade: Option<NaiveDate>,
+    pub native_id: Option<String>,
+    pub underlying_id: Option<String>,
+    pub contract_id: Option<String>,
+    pub spec_version: Option<String>,
+    pub multiplier: Option<u32>,
+    pub unpriced: Option<String>,
+    pub known_premium: Option<String>,
+    pub amount_reason: Option<String>,
     pub oi: Option<String>,
     pub previous: Option<String>,
     pub change: Option<String>,
@@ -154,6 +167,12 @@ pub struct QuoteMatch {
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct OptionPrint {
+    pub native_id: Option<String>,
+    pub contract_id: Option<String>,
+    pub underlying_id: Option<String>,
+    pub spec_version: Option<String>,
+    pub multiplier: Option<u32>,
+    pub amount_reason: Option<String>,
     pub ms: u32,
     pub expiry: NaiveDate,
     pub strike: String,
@@ -171,6 +190,9 @@ pub struct OptionPrint {
 }
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 pub struct MinuteFlow {
+    pub known_premium: Option<String>,
+    pub unpriced: Option<String>,
+    pub priced: Option<String>,
     pub volume: String,
     pub premium: Option<String>,
     pub buy: Option<String>,

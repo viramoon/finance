@@ -286,3 +286,29 @@ async fn signed_tick_and_zero_breadth_do_not_relax_normal_prices() {
     .await
     .unwrap();
 }
+
+#[test]
+fn release_policy_covers_numeric_and_physical_futures_without_stock_fallback() {
+    for (root, venue, symbol, multiplier) in [
+        ("ZT", "CBOT", "ZT", "2000"),
+        ("ZF", "CBOT", "ZF", "1000"),
+        ("6J", "CME", "JPY", "12500000"),
+        ("6B", "CME", "GBP", "62500"),
+        ("HG", "COMEX", "HG", "25000"),
+        ("SI", "COMEX", "SI", "5000"),
+        ("NG", "NYMEX", "NG", "10000"),
+    ] {
+        let name = format!("{root}-20270319");
+        let got = query(&name, Some(venue)).unwrap();
+        assert_eq!(got.security_type, SecurityType::Future);
+        assert_eq!(got.symbol.as_str(), symbol);
+        assert_eq!(got.multiplier, multiplier);
+        assert!(crate::market::resident_future(&name));
+        assert!(query(&format!("{root}-202703"), None).is_err());
+    }
+    assert!(!crate::market::resident_future("VXM-20270319"));
+    for symbol in ["TICK-NYSE", "AD-NASD", "XSP"] {
+        assert!(!crate::market::resident_index(symbol));
+        assert!(crate::market::index_venue(symbol).is_some());
+    }
+}

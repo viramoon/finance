@@ -1,5 +1,7 @@
 # StrategyBundle v1 策略配置
 
+[合约信号与资金复算](market-contracts.md)需要版本化规格、可成交报价、费用和风险证据。普通股票目标和历史策略包不获得衍生品交易权。
+
 `StrategyBundle` 把离线研究所需的策略组件、数据与时钟、组合预算、风控和模拟执行模型固化为一份可校验、可编译为 JSON 的声明。当前引擎标识为 `nautilus_cash_equity`，模式为 `backtest`，标的为整股 USD 权益。组合配置选择现金或保证金账户。[回测作业接口](backtest-jobs.md) 接受内联配置与登记版本，也支持既有的 `DemoStrategy` 与 `SmaCrossover`。
 
 `finance-strategy compile-legacy-sma` 单独为现有的 `SmaCrossover` 生成单标的观察计划。计划版本、共享求值和回放方式见 [实时决策接口](decision-process.md)。

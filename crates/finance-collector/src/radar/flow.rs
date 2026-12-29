@@ -68,6 +68,10 @@ pub struct Pulse {
     #[serde(default)]
     pub eligible_zero_volume: u64,
     pub gross: D,
+    #[serde(default)]
+    pub priced_contracts: u64,
+    #[serde(default)]
+    pub unpriced_contracts: u64,
     pub alert_count: u32,
     pub last_ms: Option<u32>,
     pub catalyst_ms: Option<u32>,
@@ -189,6 +193,7 @@ pub struct Tape {
     books: HashMap<Key, (u32, Option<Book>)>,
     pruned_ms: Option<u32>,
     windows: HashMap<Key, [Window; 2]>,
+    versions: HashMap<Key, String>,
     seen: HashSet<PrintId>,
     queue: VecDeque<PrintId>,
 }
@@ -265,7 +270,9 @@ impl Tape {
         self.books.clear();
         self.pruned_ms = None;
         self.windows.clear();
+        self.versions.clear();
     }
+    /// Decode a v1 replay. Managed streams must use ingest_verified.
     pub fn ingest(&mut self, line: &[u8], rules: &FlowRules<'_>, out: &mut Batch) -> FrameState {
         self.ingest_recording(line, rules, out, None)
     }
@@ -276,6 +283,27 @@ impl Tape {
         out: &mut Batch,
         recording: Option<(&mut capture::Recorder, i64)>,
     ) -> FrameState {
+        // V1 archived replay only. No live collector is wired to this method.
+        self.ingest_verified(line, rules, out, recording, |name, _| {
+            let root = name.split_once(':')?.0;
+            let m = rules
+                .multipliers
+                .get(root)
+                .copied()
+                .or_else(|| (!root.bytes().any(|b| b.is_ascii_digit())).then_some(100))?;
+            Some((m, "v1".to_owned()))
+        })
+    }
+
+    /// Look up the actual series after recording. A missing amount cannot be a zero.
+    pub fn ingest_verified(
+        &mut self,
+        line: &[u8],
+        rules: &FlowRules<'_>,
+        out: &mut Batch,
+        recording: Option<(&mut capture::Recorder, i64)>,
+        resolve: impl FnOnce(&str, u32) -> Option<(u32, String)>,
+    ) -> FrameState {
         if self.session != Some(rules.day) {
             *self = Self {
                 session: Some(rules.day),
@@ -283,7 +311,7 @@ impl Tape {
             };
         }
         let state = self
-            .parse(line, rules, out, recording)
+            .parse(line, rules, out, recording, resolve)
             .unwrap_or(FrameState::Invalid);
         if state == FrameState::Invalid {
             out.invalid += 1
@@ -299,6 +327,7 @@ impl Tape {
         rules: &FlowRules<'_>,
         out: &mut Batch,
         recording: Option<(&mut capture::Recorder, i64)>,
+        resolve: impl FnOnce(&str, u32) -> Option<(u32, String)>,
     ) -> Option<FrameState> {
         let f: Frame = serde_json::from_slice(line).ok()?;
         if let Some(state) = control(&f.header) {
@@ -393,17 +422,6 @@ impl Tape {
             return None;
         }
         let price = decimal(t.price)?;
-        let Some(multiplier) = rules
-            .multipliers
-            .get(c.root)
-            .copied()
-            .or_else(|| (!c.root.bytes().any(|b| b.is_ascii_digit())).then_some(100))
-        else {
-            return Some(FrameState::Ignored);
-        };
-        let premium = price
-            .checked_mul(D::from(t.size))?
-            .checked_mul(D::from(multiplier))?;
         let id = (key.clone(), ts, t.sequence, t.exchange);
         if !self.seen.insert(id.clone()) {
             return Some(FrameState::Ignored);
@@ -424,6 +442,7 @@ impl Tape {
                 }
                 if pair.iter().all(|w| w.prints.is_empty()) {
                     self.windows.remove(&old.0);
+                    self.versions.remove(&old.0);
                 }
             }
         }
@@ -432,7 +451,7 @@ impl Tape {
         out.first_ms = Some(out.first_ms.unwrap_or(ts).min(ts));
         out.last_ms = Some(out.last_ms.unwrap_or(ts).max(ts));
         pulse.trades += 1;
-        pulse.gross = pulse.gross.saturating_add(premium);
+        pulse.last_ms = pulse.last_ms.max(Some(ts));
         let zero = rules.zero.contains(&(c.root.to_owned(), key.expiry))
             || rules.next_session.is_some_and(|next| {
                 if super::morning_settlement(c.root) {
@@ -479,9 +498,30 @@ impl Tape {
             pulse.fresh_books += u64::from(book.is_some());
             pulse.signed_trades += u64::from(side != TakerSide::Unknown);
         }
+        let name = format!("{}:{}:{}:{}", c.root, key.expiry, c.strike, c.right);
+        let Some((multiplier, version)) =
+            resolve(&name, ts).filter(|(m, v)| (1..=1_000_000).contains(m) && !v.is_empty())
+        else {
+            pulse.unpriced_contracts = pulse.unpriced_contracts.saturating_add(t.size);
+            self.windows.remove(&key);
+            self.versions.remove(&key);
+            return Some(FrameState::Trade);
+        };
+        let premium = price
+            .checked_mul(D::from(t.size))?
+            .checked_mul(D::from(multiplier))?;
+        pulse.priced_contracts = pulse.priced_contracts.saturating_add(t.size);
+        pulse.gross = pulse.gross.checked_add(premium)?;
         let cluster = match side {
             TakerSide::Unknown => None,
             _ => {
+                if self
+                    .versions
+                    .insert(key.clone(), version.clone())
+                    .is_some_and(|v| v != version)
+                {
+                    self.windows.remove(&key);
+                }
                 let pair = self.windows.entry(key.clone()).or_default();
                 pair[usize::from(side == TakerSide::Sell)].record(&t, premium, rules.threshold)
             }

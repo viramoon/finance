@@ -27,6 +27,8 @@ pub struct Config {
     #[serde(default)]
     pub sessions: BTreeMap<NaiveDate, u16>,
     pub local: Option<ProductPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mini: Option<ProductPolicy>,
     pub theta: Option<Theta>,
     pub ib: Option<Broker>,
 }
@@ -218,6 +220,12 @@ impl Config {
             ensure!(
                 permitted(local, "local", "ohlcv"),
                 "invalid private local OHLCV grant"
+            );
+        }
+        if let Some(mini) = &self.mini {
+            ensure!(
+                permitted(mini, "databento", "equs.mini"),
+                "invalid MINI display grant"
             );
         }
         if let Some(t) = &self.theta {

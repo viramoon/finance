@@ -20,6 +20,15 @@ from .execution_checks import Halt, require
 from .replay_wait import file_waiter
 
 
+def review_contract(book, event, catalog):
+    """Dry decision and observed facts only. No order method or Live capability is returned."""
+    from .contract_account import step
+    from ..core.contract_spec import canonical
+
+    next_book, record = step(book, event, catalog)
+    return next_book, json.loads(canonical(record))
+
+
 def _settings(account):
     require(
         os.environ.get("FERTILE_MARKET_SOURCE") == "ib"

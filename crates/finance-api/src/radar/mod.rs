@@ -4,8 +4,10 @@ mod config;
 pub(crate) mod coverage;
 mod ib;
 pub(crate) mod interest;
+mod managed;
 mod minute_sync;
 mod model;
+mod option_terms;
 pub(crate) mod options;
 mod paper;
 pub use paper::paper_index;
@@ -165,9 +167,16 @@ impl Owner {
         }
         let manager = Self::manager(&cfg, load)?;
         let mut cfg = cfg.for_owner();
-        if let Some(theta) = &mut cfg.theta
-            && theta.quotes.is_some()
-        {
+        // Never request retired breadth, Micro or XSP lines on a real peer.
+        // Their original identifiers remain readable for historical journals.
+        if cfg.ib.is_some() {
+            let approved = |s: &String| {
+                finance_ib::market::resident_index(s) || finance_ib::market::resident_future(s)
+            };
+            cfg.core.retain(approved);
+            cfg.locked.retain(approved);
+        }
+        if let Some(theta) = &mut cfg.theta {
             theta.quote_dir = Some(root.join("market-radar"));
         }
         // Different grants use separate journals but the Terminal connection

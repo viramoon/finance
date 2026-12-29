@@ -15,6 +15,7 @@ from ..ingest_continuity import hydrate
 from ..ingest_minutes import NY, OPTIONS, ledger
 from ..ingest_snapshots import RequestError
 from ..task_demands import Blocked, attach_mailbox, option_bounds
+from ..option_terms import observe
 from .analysis import dirty, rebuild
 from . import bars
 from .rows import (
@@ -241,6 +242,7 @@ def import_rows(db, cfg, job, items, ns):
                     )
                     if db.execute("SELECT changes()").fetchone()[0] != 1:
                         raise ValueError("duplicate end-of-day")
+            observe(db, day, root, vals, kind, ns)
             n += 1
         dirty(db, day, root)
         if kind == "oi":
@@ -255,6 +257,7 @@ def import_rows(db, cfg, job, items, ns):
         for row in items:
             try:
                 key, body = historical(row, d, root, kind, lo, hi, ns)
+                observe(db, day, root, key[1:4], kind, ns)
             except EmptyTrade:
                 # Keep a reject per source and trade across retries/splits.
                 # Malformed identities and unrelated errors still roll back.
@@ -735,6 +738,7 @@ def read_live(db, cfg, base, d, root, *, force=False, now=None):
                         seen += 1
                         try:
                             k, sample = live(row, d, root)
+                            observe(db, day, root, k[1:4], "live", row["received_ns"])
                         except (KeyError, TypeError, ValueError, ArithmeticError):
                             # Invalid input stays in the raw evidence. Report it
                             # and continue without granting it a side or a value.

@@ -229,3 +229,48 @@ fn previous_only_gaps_do_not_extend_the_observation_window() {
     let result = observed.finish().unwrap();
     assert_eq!((result.days, result.last, result.pending_days), (1, day, 0));
 }
+
+#[test]
+fn tape_receipts_bind_each_native_strike_and_the_print_clock() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("market-radar");
+    fs::create_dir(&dir).unwrap();
+    for path in [home.path(), &dir] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/market_radar_fixture.py");
+    assert!(
+        std::process::Command::new("python3")
+            .args(["-I", "-S", "-B"])
+            .arg(script)
+            .arg(&dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(SCHEMA).unwrap();
+    for (day, mills, want) in [
+        ("2025-11-26", 6000000, Some(50)),
+        ("2025-11-26", 6001000, None),
+        ("2025-11-24", 6000000, None),
+    ] {
+        let sample = json!({"price":"1.25","size":"2","available_ns":"1764167460000000000","side":"missing"});
+        db.execute(
+            "INSERT INTO pairs(day,root,ms,expiry,strike,right,seq,exchange,condition,ordered)
+          VALUES(?,'SPXW',34200000,'2027-03-19',?,'C',1,1,0,?)",
+            params![day, mills, sample.to_string()],
+        )
+        .unwrap();
+        let q: PrintQuery = serde_json::from_value(json!({"root":"SPXW","session_date":day,
+            "expiry":"2027-03-19","strike":strike(mills),"right":"C"}))
+        .unwrap();
+        let mut page = q.page(&db, access()).unwrap();
+        page.bind_terms(home.path()).unwrap();
+        let row = &page.rows[0];
+        assert_eq!(row.native_id, Some(format!("SPXW:2027-03-19:{mills}:C")));
+        assert_eq!(row.multiplier, want);
+        assert_eq!(row.spec_version.is_some(), want.is_some());
+        assert_eq!(row.amount_reason.is_some(), want.is_none());
+    }
+}

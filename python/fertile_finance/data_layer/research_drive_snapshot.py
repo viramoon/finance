@@ -1111,7 +1111,9 @@ def option_quote_from_row(row: Mapping[str, Any]) -> OptionQuoteRecord:
         "first_available_ts_ns",
         "recorded_ts_ns",
     )
-    if any(row.get(name) is None for name in fields):
+    if "multiplier" not in row or any(
+        row.get(name) is None for name in fields if name != "multiplier"
+    ):
         raise DatasetContractError("incomplete option quote columns")
     attrs = {name: row[name] for name in fields}
     schema = row.get("evidence_schema")
@@ -1419,16 +1421,25 @@ def _parse_contract_metadata(
 def extract_options_ledger_rows(
     sqlite_path: Path,
     *,
-    multiplier: Decimal = Decimal("100"),
+    multiplier: Decimal | None = None,
+    catalog: Path | None = None,
     multipliers: Mapping[str, int] | None = None,
     audit: list[dict] | None = None,
 ) -> list[dict[str, Any]]:
     """Bridge sealed option prints & paired quotes from options-v1.sqlite / tape-v1.sqlite."""
     if not sqlite_path.is_file() or sqlite_path.is_symlink():
         raise TransportUnavailableError(f"Invalid options ledger path: {sqlite_path}")
-    standard = parse_exact_decimal(
-        multiplier, field_name="multiplier", allow_zero=False
-    )
+    from .option_terms import OptionTerms
+
+    if catalog is not None and (multipliers is not None or multiplier is not None):
+        raise DatasetContractError("conflicting terms sources")
+    terms = OptionTerms(catalog)
+    # Explicit v1 root-map replay is isolated from managed publication.
+    standard = Decimal(100) if multipliers else None
+    if multiplier is not None:
+        standard = parse_exact_decimal(
+            multiplier, field_name="multiplier", allow_zero=False
+        )
     approved = {}
     for key, value in (multipliers or {}).items():
         if type(value) is not int or not 1 <= value <= 1_000_000:
@@ -1529,9 +1540,15 @@ def extract_options_ledger_rows(
                     raise DatasetContractError("empty ordinary option trade")
                 audit.append(dict(**evidence, reason="empty_trade"))
                 continue
-            mult_dec = approved.get(
-                root, None if any(c.isdigit() for c in root) else standard
+            term = terms.at(
+                f"{root}:{expiry_iso}:{int(strike_dec * 1000)}:{right}", exchange_ts_ns
             )
+            if catalog is not None or (not multipliers and multiplier is None):
+                mult_dec = Decimal(term.multiplier) if term.multiplier else None
+            else:
+                mult_dec = approved.get(
+                    root, None if any(c.isdigit() for c in root) else standard
+                )
             if audit is not None:
                 if mult_dec is None:
                     audit.append(dict(**evidence, reason="unknown_multiplier"))

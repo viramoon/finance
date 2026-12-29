@@ -1,0 +1,34 @@
+{
+  "version": "market-policy.v1",
+  "capacity": {"resident": 95, "reserve": 5, "history": 100, "overlap": 1},
+  "futures": {
+    "ES":   {"venue":"CME",   "symbol":"ES",    "class":"ES",  "model":"quarter", "risk":"linear", "depth":4,  "point":"50",       "ticks":["0.25"]},
+    "NQ":   {"venue":"CME",   "symbol":"NQ",    "class":"NQ",  "model":"quarter", "risk":"linear", "depth":4,  "point":"20",       "ticks":["0.25"]},
+    "RTY":  {"venue":"CME",   "symbol":"RTY",   "class":"RTY", "model":"quarter", "risk":"linear", "depth":2,  "point":"50",       "ticks":["0.10"]},
+    "YM":   {"venue":"CBOT",  "symbol":"YM",    "class":"YM",  "model":"quarter", "risk":"linear", "depth":2,  "point":"5",        "ticks":["1"]},
+    "VX":   {"venue":"CFE",   "symbol":"VIX",   "class":"VX",  "model":"standard","risk":"linear", "depth":9,  "point":"1000",     "ticks":["0.05"]},
+    "ZT":   {"venue":"CBOT",  "symbol":"ZT",    "class":"ZT",  "model":"quarter", "risk":"bond", "depth":2,  "point":"2000",     "ticks":["0.00390625"]},
+    "ZF":   {"venue":"CBOT",  "symbol":"ZF",    "class":"ZF",  "model":"quarter", "risk":"bond", "depth":2,  "point":"1000",     "ticks":["0.0078125"]},
+    "ZN":   {"venue":"CBOT",  "symbol":"ZN",    "class":"ZN",  "model":"quarter", "risk":"bond", "depth":2,  "point":"1000",     "ticks":["0.015625"]},
+    "ZB":   {"venue":"CBOT",  "symbol":"ZB",    "class":"ZB",  "model":"quarter", "risk":"bond", "depth":2,  "point":"1000",     "ticks":["0.03125"]},
+    "SOFR": {"venue":"CME",   "symbol":"SOFR3", "legacy_symbol":"SOFR", "class":"SR3", "model":"rate3m",  "risk":"rate", "depth":16, "point":"2500",     "ticks":["0.005","0.0025"], "symbols":["SOFR3","SR3"]},
+    "6E":   {"venue":"CME",   "symbol":"EUR",   "class":"6E",  "model":"fx",      "risk":"reference", "depth":6,  "point":"125000",   "ticks":["0.00005"]},
+    "6J":   {"venue":"CME",   "symbol":"JPY",   "class":"6J",  "model":"fx",      "risk":"reference", "depth":2,  "point":"12500000", "ticks":["0.0000005"]},
+    "6B":   {"venue":"CME",   "symbol":"GBP",   "class":"6B",  "model":"fx",      "risk":"reference", "depth":2,  "point":"62500",    "ticks":["0.0001"]},
+    "GC":   {"venue":"COMEX", "symbol":"GC",    "class":"GC",  "model":"metal",   "risk":"reference", "depth":9,  "point":"100",      "ticks":["0.10"], "months":[2,4,6,8,10,12]},
+    "HG":   {"venue":"COMEX", "symbol":"HG",    "class":"HG",  "model":"metal",   "risk":"reference", "depth":2,  "point":"25000",    "ticks":["0.0005"], "months":[3,5,7,9,12]},
+    "SI":   {"venue":"COMEX", "symbol":"SI",    "class":"SI",  "model":"metal",   "risk":"reference", "depth":2,  "point":"5000",     "ticks":["0.005"], "months":[3,5,7,9,12]},
+    "CL":   {"venue":"NYMEX", "symbol":"CL",    "class":"CL",  "model":"serial",  "risk":"reference", "depth":18, "point":"1000",     "ticks":["0.01"]},
+    "NG":   {"venue":"NYMEX", "symbol":"NG",    "class":"NG",  "model":"serial",  "risk":"reference", "depth":3,  "point":"10000",    "ticks":["0.001"]},
+    "VXM":  {"venue":"CFE",   "symbol":"VXM",   "class":"VXM", "model":"legacy",  "risk":"reference", "depth":0,  "point":"100",      "ticks":[]}
+  },
+  "indexes": {"SPX":"CBOE","NDX":"NASDAQ","RUT":"CBOE","INDU":"DJI","VIX":"CBOE","VVIX":"CBOE"},
+  "legacy_indexes": {"XSP":"CBOE","TICK-NASD":"NASDAQ","TRIN-NASD":"NASDAQ","AD-NASD":"NASDAQ","VOL-NASD":"NASDAQ","TICK-NYSE":"NYSE","TRIN-NYSE":"NYSE","AD-NYSE":"NYSE","VOL-NYSE":"NYSE"},
+  "fallback": [
+    {"missing":"VVIX","add":[["HG",1]]},
+    {"missing":"SOFR","add":[["NG",3],["HG",2],["SI",1],["6J",1],["6B",1]]}
+  ],
+  "aliases":{"SPXW":"SPX","SPXPM":"SPX","SPXQ":"SPX","NDXP":"NDX","VIXW":"VIX","RUTW":"RUT"},
+  "morning":["SPX","VIX","VIXW","NDX","RUT"],
+  "focus_series":{"SPX":["SPXW"],"VIX":["VIX","VIXW"]}
+}

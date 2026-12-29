@@ -323,8 +323,8 @@ class _Session:
                     return
                 with gateway.cv:
                     try:
-                        gateway.reports.add(
-                            Execution.read(contract, execution, constants.UNSET_DECIMAL)
+                        gateway.execution_report(
+                            contract, execution, constants.UNSET_DECIMAL
                         )
                     except (
                         Halt,
@@ -492,6 +492,22 @@ class _Session:
         with self.cv:
             self.done.add(key)
             self._notify()
+
+    def execution_report(self, contract, report, unset=None):
+        # Compact callbacks may carry only the bound conId. Reject any
+        # additional evidence conflicting with the approved USD STK route,
+        # including on reconnect and on corrected execution revisions.
+        if (
+            getattr(contract, "secType", "") not in ("", "STK")
+            or getattr(contract, "currency", "") not in ("", "USD")
+            or getattr(contract, "multiplier", "") not in ("", "1")
+        ):
+            self._fail("order_mismatch")
+            return
+        self._collect(contract, report, unset)
+
+    def _collect(self, contract, report, unset):
+        self.reports.add(Execution.read(contract, report, unset))
 
     def _fail(self, code):
         with self.cv:
@@ -726,6 +742,7 @@ class Gateway(_Session):
             and venue in exchanges_by_venue
             and contract.currency == "USD"
             and contract.secType == "STK"
+            and getattr(contract, "multiplier", "") in ("", "1")
             and contract.primaryExchange == exchanges_by_venue[venue],
             "contract_mismatch",
         )

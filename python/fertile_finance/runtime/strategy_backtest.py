@@ -7,6 +7,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP, localcontext
 from fractions import Fraction
+from ..domain.capital import require_cash_model, notional
 from itertools import groupby
 
 from .portfolio_backtest import (
@@ -654,7 +655,8 @@ class _ConfiguredStrategy(_PortfolioStrategy):
         }
         supplied = defaultdict(int)
         for (instrument, recipe), quantity in reductions.items():
-            cash_at_close[recipe] -= quantity * prices[instrument]
+            require_cash_model(instrument)
+            cash_at_close[recipe] -= notional(quantity, prices[instrument])
             supplied[instrument] -= quantity
         tiers = defaultdict(dict)
         for key, qty in sorted(buys.items()):
@@ -1440,3 +1442,12 @@ def run_config_strategy_backtest(
             tuple(strategy.review_observations),
             input_manifest=session.manifest,
         )
+
+
+def run_contract_strategy_backtest(initial, catalog, timeline, *, evidence=None):
+    """Run explicit contract signals, reported fills and observations in strategy order."""
+    from .portfolio_backtest import run_contract_portfolio_backtest
+
+    return run_contract_portfolio_backtest(
+        initial, catalog, timeline, evidence=evidence
+    )

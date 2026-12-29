@@ -156,7 +156,14 @@ pub struct RadarRow {
     pub flow_at: Option<u32>,
     pub alert_count: u32,
     pub zero_volume: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub gross_premium: String,
+    pub known_premium: Option<String>,
+    #[serde(default)]
+    pub priced_contracts: String,
+    #[serde(default)]
+    pub unpriced_contracts: String,
+    pub amount_reason: Option<String>,
     pub selected_since: Option<u32>,
     pub state: LineState,
     pub price: Option<String>,
@@ -269,6 +276,7 @@ pub(super) type Minutes = BTreeMap<u16, Bar>;
 pub(super) type Expiring = HashSet<(String, NaiveDate)>;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Targets {
+    pub managed: Option<super::managed::Plan>,
     pub line_limited: bool,
     pub day: NaiveDate,
     pub lines: Vec<String>,

@@ -5,7 +5,7 @@ mod chain;
 mod option_minutes;
 mod radar;
 mod scanner;
-pub use radar::RadarContract;
+pub use radar::{Binding, Details, RadarContract, discovery};
 pub use scanner::{ScannerCode, ScannerListing, ScannerStream};
 
 use super::{

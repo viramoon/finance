@@ -6,6 +6,8 @@ from decimal import Decimal as D
 from typing import TypedDict
 import json
 
+from ...core.option_contract import tape_time_ns
+from ..option_terms import OptionTerms
 from .rows import CORRECTIONS, dump, firm
 from .store import VARIANTS, exact
 
@@ -32,6 +34,7 @@ STATS = (
     "agreed_weight",
     "largest",
     "squares",
+    "unpriced",
 )
 COUNTS = (
     "trades",
@@ -45,7 +48,17 @@ COUNTS = (
     "signed",
     "unusual",
 )
-AMOUNTS = ("volume", "premium", "buy", "sell", "dealer", "unknown")
+AMOUNTS = (
+    "volume",
+    "premium",
+    "buy",
+    "sell",
+    "dealer",
+    "unknown",
+    "unpriced",
+    "priced",
+    "known_premium",
+)
 SIDES = {"buy", "sell"}
 
 
@@ -98,7 +111,12 @@ def compare(v, a, b, ms, multiplier):
     if a["side"] not in SIDES or b["side"] not in SIDES:
         return
     v["signed"] += 1
-    weight = D(a["price"]) * int(a["size"]) * (multiplier or 0)
+    if not multiplier:
+        v["unpriced"] += 1
+        if a["side"] == b["side"]:
+            v["agreed"] += 1
+        return
+    weight = D(a["price"]) * int(a["size"]) * multiplier
     v["weighted"] += weight
     v["squares"] += weight * weight
     v["largest"] = max(v["largest"], weight)
@@ -132,15 +150,22 @@ def merge_audit(values):
                 same_quote=int(s["same_quote"]),
                 signed=int(s["signed"]),
                 agreed=int(s["agreed"]),
-                premium=exact(s["weighted"]),
-                agreed_premium=exact(s["agreed_weight"]),
+                unpriced=int(s["unpriced"]),
+                premium=None if s["unpriced"] else exact(s["weighted"]),
+                agreed_premium=None if s["unpriced"] else exact(s["agreed_weight"]),
                 coverage=ratio(s["matched"], s["other"]),
                 quote_rate=ratio(s["same_quote"], s["quoted"]),
                 signed_rate=ratio(s["signed"], s["matched"]),
                 agreement=ratio(s["agreed"], s["signed"]),
-                weighted=ratio(s["agreed_weight"], s["weighted"]),
-                max_weight=ratio(s["largest"], s["weighted"]),
-                effective=ratio(s["weighted"] ** 2, s["squares"]),
+                weighted=None
+                if s["unpriced"]
+                else ratio(s["agreed_weight"], s["weighted"]),
+                max_weight=None
+                if s["unpriced"]
+                else ratio(s["largest"], s["weighted"]),
+                effective=None
+                if s["unpriced"]
+                else ratio(s["weighted"] ** 2, s["squares"]),
             )
         )
     return {**merged["counts"], "comparisons": comparisons}
@@ -189,7 +214,8 @@ def assess(row, multiplier, current):
 
 def rebuild(db, cfg, day: str, root: str, lo: int, hi: int):
     """Recompute changed whole minutes plus a trailing minute for 500 ms sweep clusters."""
-    mult = cfg.multiplier(root)
+    reader = OptionTerms(cfg.contract_catalog)
+    start_ns = tape_time_ns(day, 0)
     minimum = D(cfg.premium)
     first = lo // 60000
     end = min(1440, (hi + 59999) // 60000 + 1)
@@ -226,14 +252,17 @@ def rebuild(db, cfg, day: str, root: str, lo: int, hi: int):
         m = r["ms"]
         minute = m // 60000
         key = (r["expiry"], r["strike"], r["right"])
+        name = f"{root}:{key[0]}:{key[1]}:{key[2]}"
+        terms = cfg.terms(reader, name, start_ns + m * 1_000_000)
+        mult = terms.multiplier
         result = metrics[minute] if m >= start else None
         best, quality = assess(r, mult, result)
         vol = int(best["size"])
-        premium = D(best["price"]) * vol * (mult or 0)
+        premium = D(best["price"]) * vol * mult if mult else None
         signed = quality in ("ordered", "consistent")
         cluster = None
-        if signed and mult:
-            identity = (key, best["side"])
+        if signed and premium is not None:
+            identity = (key, terms.version, best["side"])
             if identity not in windows:
                 windows[identity] = (deque(), Counter(), D(0))
             legs, venues, total = windows[identity]
@@ -261,7 +290,11 @@ def rebuild(db, cfg, day: str, root: str, lo: int, hi: int):
             continue
         stats = result["counts"]
         usable = quality not in ("conflict", "correction")
-        large = usable and (premium >= minimum or cluster is not None)
+        large = (
+            usable
+            and premium is not None
+            and (premium >= minimum or cluster is not None)
+        )
         if (large, cluster, quality) != (r["unusual"], r["cluster"], r["quality"]):
             if m >= end * 60000 - 500 and (
                 r["cluster"] is not None or cluster is not None
@@ -285,9 +318,15 @@ def rebuild(db, cfg, day: str, root: str, lo: int, hi: int):
         stats["unusual"] += int(large)
         totals = groups[(*key, minute)]
         totals["volume"] += vol
-        totals["premium"] += premium
+        if premium is None:
+            totals["unpriced"] += vol
+        else:
+            totals["priced"] += vol
+            totals["premium"] += premium
+            totals["known_premium"] += premium
+            if signed:
+                totals[best["side"]] += premium
         if signed:
-            totals[best["side"]] += premium
             totals["dealer"] += D(best["dealer"])
         else:
             totals["unknown"] += vol
@@ -302,7 +341,7 @@ def rebuild(db, cfg, day: str, root: str, lo: int, hi: int):
                 dump(
                     {
                         k: exact(v)
-                        if mult or k not in ("premium", "buy", "sell")
+                        if k not in ("premium", "buy", "sell") or not totals["unpriced"]
                         else None
                         for k, v in totals.items()
                     }
