@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 from dataclasses import dataclass, replace
 from decimal import localcontext
 from pathlib import Path
@@ -1028,6 +1030,18 @@ class Workspace:
             if not lab.scope:
                 raise ValueError("no active data binding")
             return _Registered(spec, lab.scope)
+
+    def panel(self, members: Mapping[str, Idea | Result]) -> dict:
+        """Compare matched cross-sections without authorizing a joint trading portfolio."""
+        from .panel import compare
+
+        require(
+            isinstance(members, Mapping)
+            and len(members) >= 2
+            and all(isinstance(v, (Idea, Result)) for v in members.values()),
+            "provide at least two named ideas or original results",
+        )
+        return compare(self, dict(members))
 
     @overload
     def test(self, idea: Idea, *, requests: None = None) -> Result: ...

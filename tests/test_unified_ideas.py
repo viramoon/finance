@@ -1418,3 +1418,113 @@ class FactorSelection(unittest.TestCase):
             with self.subTest(space=space), self.assertRaises(ValueError):
                 self.ws.test(self.selection(factor_search=Search(space)))
         self.assertEqual(self.ws.recoverable(), [])
+
+
+class CrossSectionPanel(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.ws = Workspace(self.root)
+
+    def instrument(self, name, level, n=181, offset=0):
+        def varied(rows):
+            for i, row in enumerate(rows):
+                row["low_px"] -= Decimal(level) / 10
+                row["close_px"] = (
+                    row["open_px"] + Decimal((i * 7 + level * 3) % 19 - 9) / 10
+                )
+
+        domain = "synthetic/" + name
+        seed(
+            self.root,
+            n=n,
+            domain=domain,
+            instrument=name.upper(),
+            mutate=varied,
+            offset=offset,
+        )
+        return idea(
+            id="panel-" + name,
+            data={"asset": source(domain=domain, instrument=name.upper())},
+            steps=[indicator("trend", "return", "asset.close", period=5)],
+            evaluate=Evaluation(
+                "trend",
+                horizons=(2, 7),
+                target="adverse_excursion",
+                validation_start="2021-04-01",
+            ),
+        )
+
+    def test_exact_validation_windows_with_counts_and_reopen(self):
+        a, b, c = (
+            self.instrument("a", 1),
+            self.instrument("b", 2),
+            self.instrument("c", 3, n=160),
+        )
+        panel = self.ws.panel({"a": a, "b": b, "c": c})
+        summary = panel["metrics"]
+        self.assertEqual(summary["target"], "adverse_excursion")
+        self.assertEqual(list(summary["horizons"]), ["2", "7"])
+        h = summary["horizons"]["7"]
+        self.assertEqual(h["matched"], 64)
+        self.assertEqual(h["coverage"]["a"], dict(available=85, unmatched=21))
+        self.assertEqual(h["coverage"]["c"], dict(available=64, unmatched=0))
+        self.assertGreater(h["ic_count"], 0)
+        self.assertIsNotNone(h["mean_rank_ic"])
+        self.assertEqual(len(panel["series"]["7"]), 64)
+        row = panel["series"]["7"][0]
+        self.assertEqual(row["signal"], "2021-03-31")
+        self.assertEqual(row["exit"], "2021-04-07")
+        originals = panel["results"]
+        for alias, r in originals.items():
+            before = r.series["target_labels_7"][0]
+            self.assertEqual(
+                row["values"][alias],
+                dict(value=before["value"], target=before["target_value"]),
+            )
+        originals["a"].series["target_labels_7"][0]["target_value"] = "9"
+        again = self.ws.panel(originals)
+        self.assertEqual(again["metrics"], summary)
+        self.assertEqual(again["series"], panel["series"])
+        pair = self.ws.panel({k: v for k, v in originals.items() if k != "c"})
+        self.assertEqual(pair["metrics"]["horizons"]["7"]["matched"], 85)
+        self.assertIsNone(pair["metrics"]["horizons"]["7"]["mean_rank_ic"])
+        self.assertTrue(all(row["ic"] is None for row in pair["series"]["2"]))
+        self.assertTrue(all(len(v.study.rounds()) == 1 for v in originals.values()))
+
+    def test_same_day_different_close_cannot_be_compared(self):
+        a, b = self.instrument("a", 1), self.instrument("b", 2, offset=-1)
+        panel = self.ws.panel({"a": a, "b": b})
+        h = panel["metrics"]["horizons"]["7"]
+        self.assertEqual(h["matched"], 0)
+        self.assertEqual(h["coverage"]["a"]["unmatched"], 85)
+        self.assertEqual(h["state"], "no_common_window")
+        self.assertIsNone(h["mean_ic"])
+        self.assertEqual(panel["series"]["7"], [])
+
+    def test_mixed_targets_and_duplicate_instruments_are_rejected_before_scoring(self):
+        a, b = self.instrument("a", 1), self.instrument("b", 2)
+        for request in (
+            {"a": a},
+            {"a": a, "b": replace(a, id="clone")},
+            {"a": a, "b": replace(b, id=a.id)},
+            {
+                "a": a,
+                "b": replace(b, evaluate=replace(b.evaluate, target="volatility")),
+            },
+            {"a": a, "b": replace(b, evaluate=replace(b.evaluate, horizons=(1, 7)))},
+        ):
+            with self.assertRaises(ValueError):
+                self.ws.panel(request)
+        self.assertEqual(self.ws.recoverable(), [])
+
+    def test_ties_are_averaged_without_resolving_by_future_outcome(self):
+        from fertile_finance.domain.research_diagnostics import cross_section
+
+        readings = [
+            dict(value="1", target="3"),
+            dict(value="1", target="1"),
+            dict(value="2", target="0"),
+        ]
+        self.assertEqual(cross_section(readings), cross_section(reversed(readings)))
+        self.assertEqual(cross_section(readings)["high_minus_low"], "-2")
+        self.assertIsNone(cross_section(readings[:2])["high_minus_low"])

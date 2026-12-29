@@ -625,3 +625,23 @@ def paired_segments(current, prior, *, segments=2, lag=5):
             for a, b in zip(edges[:-1], edges[1:], strict=True)
         ],
     }
+
+
+def cross_section(observations):
+    """Compare the same completed forecast window across distinct instruments."""
+    points = [(Decimal(r["value"]), Decimal(r["target"])) for r in observations]
+    if len(points) < 2:
+        raise ValueError("need at least two instruments")
+    x = [v for v, _ in points]
+    y = [v for _, v in points]
+    lo, hi = min(x), max(x)
+    # Break no tie by order or by a future outcome. With two observations
+    # non-constant sample correlations would be identically +1 or -1.
+    upper = [value for signal, value in points if signal == hi]
+    lower = [value for signal, value in points if signal == lo]
+    with localcontext(RESEARCH_CONTEXT):
+        return dict(
+            high_minus_low=_text(mean(upper) - mean(lower)) if lo != hi else None,
+            ic=_text(_correlation(x, y)) if len(x) >= 3 else None,
+            rank_ic=_text(_correlation(_rank(x), _rank(y))) if len(x) >= 3 else None,
+        )
