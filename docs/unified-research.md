@@ -56,7 +56,7 @@ print(r.cost_table("原始"))
 - [内置指标](../python/fertile_finance/domain/indicators.py)包括滞后、变化、收益、分位、波动、回撤、ATR、成交量加权、相关和线性组合。窗口按主源的 K 线计，部分指标还要读取一根起始价格。需要自定义计算时可用下文的 `expression` 或 `Step`。
 - 首个数据源决定交易日历、价格与标签，也允许因子只依赖次源。`r.metrics` 包括覆盖、到期样本、相关性、五组表现、组合分数分组、扣费、分段和同日比较。`r.round["trials"]` 给出参数、漏斗、止损、净值、分组、回撤 P95、最大回撤、年化和夏普。原始因子分组按 `primary_factor` 指定，缺省为该方案首项。组合分组另看 `score_groups`。
 - 默认用前 70% 收益期校准。指定 `validation_start` 可以固定首次验证结算日，`folds=2` 至 `8` 可按扩展窗口复测。连续市场日线默认年化 365，股票日线 252。验证期第一笔决策使用训练末根的收盘信号。预测试验没有调仓时，验证起点为首个独立预测信号日。日线给出适用的 `first_signal`、`first_settlement` 和 `first_target`。
-- `r.series` 保存本机完整派生路径。中间变量可能包含原始价格，`r.intermediate` 只留内存。用 `ws.study(idea.id).result(1).recompute(idea)` 校验原声明、输入、日期后恢复。按名称比较可用 `r.compare(label, previous_label, other=previous, segments=2)`。配对检查输入版本、信号和结算日期。Bartlett HAC 近似区间未校正多次选择偏差，反复查看的开发样本只作探索。
+- `r.series` 保存本机完整派生路径。中间变量可能包含原始价格，`r.intermediate` 只留内存。用 `ws.study(idea.id).result(1).recompute(idea)` 校验原声明、输入、日期后恢复。按名称比较可用 `r.compare(label, previous_label, other=previous, segments=2)`。配对检查输入版本、信号和结算日期。稀疏因子的均值检验和高低组差异区间按原始 K 线距离计算滞后，样本数只计有效配对。Bartlett HAC 近似区间未校正多次选择偏差，反复查看的开发样本只作探索。
 
 ## 多源因子、预测目标与持仓期
 

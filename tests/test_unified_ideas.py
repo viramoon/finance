@@ -981,6 +981,62 @@ class HeldAndTargets(unittest.TestCase):
         r.review(**DECISION)
         self.ws.export_round("momentum", 1)
 
+    def test_sparse_hac_uses_the_original_bar_positions_in_both_estimates(self):
+        from statistics import mean
+
+        def sparse(h):
+            c = h["asset"].close[-1]
+            return None if c > 217 else c
+
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        seed(root, n=362)
+        r = Workspace(root).test(
+            idea(
+                steps=[Step("trend", sparse, ["asset.close"])],
+                evaluate=Evaluation("trend", sparse=True, horizons=(4,)),
+            )
+        )
+        report = r.metrics["horizons"]["4"]
+        times = {p["signal_date"]: i for i, p in enumerate(r.series["daily"][2])}
+        returns = {
+            times[p["signal"]]: Decimal(p["forward_return"])
+            for p in r.series["labels_4"]
+        }
+        n = len(returns)
+        self.assertGreater(max(returns) - min(returns) + 1, n)
+
+        def norm(values, lag):
+            variance = sum(
+                (
+                    a * b * (1 - Decimal(abs(i - j)) / (lag + 1))
+                    for i, a in values.items()
+                    for j, b in values.items()
+                    if abs(i - j) <= lag
+                ),
+                Decimal(0),
+            )
+            return variance.sqrt()
+
+        center = mean(returns.values())
+        weighted = norm({i: v - center for i, v in returns.items()}, 3)
+        self.assertAlmostEqual(
+            Decimal(report["mean_return_t_hac"]), center * n / weighted, places=24
+        )
+
+        influence = {}
+        for group, sign in ((1, -1), (5, 1)):
+            keys = [
+                times[p["signal"]] for p in r.series["labels_4"] if p["bucket"] == group
+            ]
+            level = mean(returns[i] for i in keys)
+            influence.update({i: sign * (returns[i] - level) / len(keys) for i in keys})
+        width = Decimal("1.96") * norm(influence, 5)
+        spread = report["spread_interval"]
+        self.assertEqual(spread["count"], n)
+        self.assertAlmostEqual(
+            Decimal(spread["high"]) - Decimal(spread["mean"]), width, places=24
+        )
+
     def test_forward_targets_are_typed_local_diagnostics_and_never_trading_returns(
         self,
     ):

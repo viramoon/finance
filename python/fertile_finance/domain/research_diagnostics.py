@@ -3,7 +3,7 @@
 from bisect import bisect_left
 from collections.abc import Callable
 from decimal import Decimal, localcontext
-from heapq import nsmallest
+from heapq import merge, nsmallest
 from statistics import mean, stdev
 
 from ..core.research_decimal import RESEARCH_CONTEXT
@@ -43,27 +43,30 @@ def _correlation(x, y):
     return min(ONE, max(-ONE, cov / scale.sqrt()))
 
 
-def _bartlett(influence, lag):
-    # Bartlett weights equal the overlap of two rectangular windows. Sum
-    # squared moving sums with zero padding, avoiding O(n*lag) long horizons.
-    n = len(influence)
+def _bartlett(influence, lag, *, indices=None):
+    # A signal affects lag + 1 consecutive bar positions. Integrate the
+    # squared moving sum between entries and expirations in time order.
+    # Absent signals have zero influence without increasing the sample size.
+    ticks = range(len(influence)) if indices is None else indices
+    arrivals = zip(ticks, influence, strict=True)
+    departures = ((i + lag + 1, -x) for i, x in zip(ticks, influence, strict=True))
     total = window = ZERO
-    for i in range(n + lag):
-        if i < n:
-            window += influence[i]
-        if i > lag:
-            window -= influence[i - lag - 1]
-        total += window * window
+    last = 0
+    for i, change in merge(arrivals, departures, key=lambda item: item[0]):
+        if i > last:
+            total += window * window * (i - last)
+        window += change
+        last = i
     return total / (lag + 1)
 
 
-def _hac_average_t(x, lag):
+def _hac_average_t(x, lag, *, indices=None):
     """Bartlett HAC t for the *mean label return*, with lag at least overlap."""
     if len(x) < max(3, 2 * lag + 1):
         return None
     center = mean(x)
     u = [v - center for v in x]
-    var = _bartlett(u, lag)
+    var = _bartlett(u, lag, indices=indices)
     return center * len(x) / var.sqrt() if var > 0 else None
 
 
@@ -260,12 +263,12 @@ def _factor_stats(
             overlapping=h > 1,
             ic=_text(_correlation(x, y)),
             rank_ic=_text(_correlation(_rank(x), _rank(y))),
-            mean_return_t_hac=_text(_hac_average_t(y, h - 1)),
+            mean_return_t_hac=_text(_hac_average_t(y, h - 1, indices=indices)),
             hac_lag=h - 1,
             factor=_distribution(x),
             forward_return=_distribution(y),
             high_minus_low=_text(spread),
-            spread_interval=spread_interval(pairs, h),
+            spread_interval=spread_interval(pairs, h, indices=indices),
             cuts=[_text(c) for c in cuts],
             groups=by_group,
         )
@@ -487,7 +490,7 @@ def analyze(
         }, series
 
 
-def _interval(center, influence, lag):
+def _interval(center, influence, lag, *, indices=None):
     """Approximate 95% HAC interval for a prespecified contrast; no search correction."""
     n = len(influence)
     if n < max(10, 2 * lag + 1):
@@ -498,7 +501,7 @@ def _interval(center, influence, lag):
             "count": n,
             "lag": lag,
         }
-    total = _bartlett(influence, lag)
+    total = _bartlett(influence, lag, indices=indices)
     width = Decimal("1.96") * max(total, ZERO).sqrt() / n
     return dict(
         mean=_text(center),
@@ -509,7 +512,7 @@ def _interval(center, influence, lag):
     )
 
 
-def spread_interval(pairs, horizon):
+def spread_interval(pairs, horizon, *, indices=None):
     """Difference of two conditional means on an unchanged time axis."""
     high = [y for _, y, k in pairs if k == 4]
     low = [y for _, y, k in pairs if k == 0]
@@ -524,7 +527,7 @@ def spread_interval(pairs, horizon):
         else ZERO
         for _, y, k in pairs
     ]
-    interval = _interval(a - b, influence, max(5, horizon - 1))
+    interval = _interval(a - b, influence, max(5, horizon - 1), indices=indices)
     if min(len(high), len(low)) < 5:
         interval.update(low=None, high=None)
     return interval
