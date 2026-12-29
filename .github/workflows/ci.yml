@@ -59,6 +59,10 @@ jobs:
             test_python_layers test_event_returns test_event_predictions test_macro_events \
             test_research_data_contracts test_market_protocol test_option_snapshot_identity \
             test_nautilus_governance
+          (umask 022 && PYTHONPATH=python:tests python -B -S -m unittest -v \
+            test_distributed_evidence.EvidenceTest.test_cross_language_wire_and_daily_byte_identity \
+            test_factor_horizons.HorizonTests.test_public_api_preserves_daily_evidence_and_isolates_custom_horizons \
+            test_research_study_reviews.DisplayReviews.test_training_readback_and_absent_display_permission)
           PYTHONPATH=python:tests python -B -m unittest -v test_target_execution test_live_execution
           PYTHONPATH=python:tests python -B -m unittest -v \
             test_unified_data test_unified_data_only test_research_market_inputs test_unified_ideas test_unified_forecasts test_unified_workflow \

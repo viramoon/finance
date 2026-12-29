@@ -86,6 +86,34 @@ fn option_evidence_is_contract_specific_and_cut_off_at_last_close() {
     assert_eq!(v.bars[0].close, "1.23456789");
     assert_eq!(v.bars[0].trades.as_deref(), Some("2"));
     assert_eq!(&v.days[4].minutes[..4], "plff");
+    let spans = serde_json::to_value(&v.gap_spans).unwrap();
+    assert_eq!(
+        spans[0],
+        json!({"start":"2025-11-27T14:30:00Z","end":"2025-11-27T21:15:00Z","reason":"market_closed"})
+    );
+    assert_eq!(
+        spans[1],
+        json!({"start":"2025-11-28T14:31:00Z","end":"2025-11-28T14:32:00Z","reason":"settled_sparse"})
+    );
+    assert_eq!(
+        spans[2],
+        json!({"start":"2025-11-28T14:33:00Z","end":"2025-11-28T14:40:00Z","reason":"settled_sparse"})
+    );
+    assert_eq!(
+        spans[3],
+        json!({"start":"2025-11-28T18:15:00Z","end":"2025-11-28T21:15:00Z","reason":"market_closed"})
+    );
+    assert_eq!(
+        spans.as_array().unwrap().last().unwrap(),
+        &json!({"start":"2025-12-01T14:31:00Z","end":"2025-12-01T14:32:00Z","reason":"pending_backfill"})
+    );
+    db.execute("UPDATE work SET reason='denied' WHERE state='blocked'", [])
+        .unwrap();
+    let spans = serde_json::to_value(read(query(true)).gap_spans).unwrap();
+    assert_eq!(
+        spans[3],
+        json!({"start":"2025-11-28T14:40:00Z","end":"2025-11-28T18:15:00Z","reason":"not_subscribed"})
+    );
     let mut q = query(true);
     q.detail = Some(clock().day);
     assert_eq!(read(q).bars.len(), 1);

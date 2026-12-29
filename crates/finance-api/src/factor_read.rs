@@ -1,5 +1,7 @@
 //! The read API serves an explicitly published F8 snapshot without running research code.
 
+mod series;
+use crate::research_index::ResearchObjectRef;
 use crate::{ApiError, AppState, ErrorBody, error, read_store};
 use axum::{
     Json, Router,
@@ -158,6 +160,8 @@ enum FactorDetails {
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 struct FactorReadItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    object_ref: Option<ResearchObjectRef>,
     factor_id: String,
     version: String,
     state: FactorState,
@@ -259,10 +263,17 @@ struct FactorWindowBounds {
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 struct FactorWindowSummary {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rolling_ic_series: Vec<series::FactorIcPoint>,
+    /// At least one axis has older observations outside the retained 1,500.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    series_truncated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    quantile_equity_series: Vec<series::FactorEquityPoint>,
     window: FactorWindowBounds,
     factor_coverage: Option<FactorDecimal>,
     scored_coverage: Option<FactorDecimal>,
-    /// Information coefficient distributions keyed by horizon in sessions (`1`, `5`, `20`).
+    /// Information coefficient distributions keyed by positive session horizon.
     ic: BTreeMap<String, FactorDistribution>,
     /// Cross-sectional rank correlation distributions keyed by peer `factor_id@version`.
     redundancy: BTreeMap<String, FactorDistribution>,
@@ -274,6 +285,11 @@ struct FactorWindowSummary {
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 struct FactorEvaluationItem {
+    #[serde(default, skip_serializing)]
+    #[schema(ignore)]
+    series_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    object_ref: Option<ResearchObjectRef>,
     factor_id: String,
     version: String,
     data_version: String,
@@ -342,6 +358,7 @@ impl Snapshot {
         let mut factors = BTreeMap::new();
         for factor in &self.factors {
             if !factor.valid()
+                || !factor.valid_reference()
                 || factors
                     .insert((factor.factor_id.as_str(), factor.version.as_str()), factor)
                     .is_some()
@@ -373,6 +390,7 @@ impl Snapshot {
                     let identity = (Some(&peer.data_version), &peer.access);
                     *identities.entry(key).or_insert(identity) == identity
                 })
+                && report.valid_projection()
         })
     }
 }
@@ -570,7 +588,7 @@ pub(crate) async fn evaluations(
     {
         return Err(invalid_query());
     }
-    let snapshot = read_snapshot(app).await?;
+    let snapshot = read_snapshot(app.clone()).await?;
     if snapshot.as_ref().is_some_and(|snapshot| {
         !snapshot.factors.iter().any(|item| {
             item.factor_id == id
@@ -601,6 +619,7 @@ pub(crate) async fn evaluations(
         query.after.as_deref(),
         |item| format!("{}@{}", item.version, item.evaluation_id),
     );
+    let (items, next_cursor) = series::load_page(app.data_root, items, next_cursor).await?;
     Ok(Json(FactorEvaluationPage {
         schema_version: 1,
         as_of,
@@ -639,32 +658,29 @@ pub(crate) async fn evaluation(
     if !valid_key(&id, &query.version) || !FACTOR_ID.is_match(&evaluation_id) {
         return Err(invalid_query());
     }
-    read_snapshot(app)
-        .await?
-        .and_then(|snapshot| {
-            snapshot
-                .evaluations
-                .into_iter()
-                .find(|item| {
-                    item.factor_id == id
-                        && item.version == query.version
-                        && item.evaluation_id == evaluation_id
-                })
-                .map(|item| {
-                    Json(FactorEvaluationDetail {
-                        schema_version: 1,
-                        as_of: snapshot.as_of,
-                        item,
-                    })
-                })
+    let missing = || {
+        error(
+            StatusCode::NOT_FOUND,
+            "factor_evaluation_not_found",
+            "No published evaluation for this version",
+        )
+    };
+    let snapshot = read_snapshot(app.clone()).await?.ok_or_else(missing)?;
+    let summary = snapshot
+        .evaluations
+        .into_iter()
+        .find(|item| {
+            item.factor_id == id
+                && item.version == query.version
+                && item.evaluation_id == evaluation_id
         })
-        .ok_or_else(|| {
-            error(
-                StatusCode::NOT_FOUND,
-                "factor_evaluation_not_found",
-                "No published evaluation for this version",
-            )
-        })
+        .ok_or_else(missing)?;
+    let (mut items, _) = series::load_page(app.data_root, vec![summary], None).await?;
+    Ok(Json(FactorEvaluationDetail {
+        schema_version: 1,
+        as_of: snapshot.as_of,
+        item: items.pop().ok_or_else(snapshot_invalid)?,
+    }))
 }
 
 pub(crate) fn routes() -> Router<AppState> {

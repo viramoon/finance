@@ -460,3 +460,51 @@ async fn factor_report_and_list_refuse_linked_snapshot_ancestors() {
         }
     }
 }
+
+#[tokio::test]
+async fn factor_projection_rejects_aliases_out_of_range_and_unreleased_series() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(dir.path());
+    let mut sample = snapshot();
+    let window = &mut sample["evaluations"][0]["windows"][0];
+    window["rolling_ic_series"] = json!([{"date":"2026-01-05","horizon":1,"ic":PRECISE}]);
+    window["quantile_equity_series"] = json!([{"date":"2026-01-06","quantile":2,"equity":"1.004"}]);
+    write_snapshot(dir.path(), &sample);
+    let endpoint = "/api/v1/factors/synthetic.factor/evaluations";
+    assert_eq!(get(&app, endpoint).await.0, StatusCode::OK);
+    for (path, value) in [
+        ("/window/phase", json!("out_of_sample")),
+        ("/rolling_ic_series/0/ic", json!(1)),
+        (
+            "/rolling_ic_series/0/ic",
+            json!("-1.000000000000000000000000000001"),
+        ),
+        ("/rolling_ic_series/0/horizon", json!(55)),
+        ("/quantile_equity_series/0/quantile", json!(3)),
+        ("/quantile_equity_series/0/date", json!("2026-01-09")),
+        ("/quantile_equity_series/0/equity", json!("-1")),
+    ] {
+        let mut changed = sample.clone();
+        *changed["evaluations"][0]["windows"][0]
+            .pointer_mut(path)
+            .unwrap() = value;
+        write_snapshot(dir.path(), &changed);
+        assert_eq!(
+            get(&app, endpoint).await.0,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{path}"
+        );
+    }
+    for key in ["factors", "evaluations"] {
+        let mut changed = sample.clone();
+        changed[key][0]["object_ref"] = json!({
+            "kind":"factor_definition","id":"synthetic.factor","version":"2.0.0",
+            "digest":format!("sha256:{}", "1".repeat(64))
+        });
+        write_snapshot(dir.path(), &changed);
+        assert_eq!(
+            get(&app, endpoint).await.0,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+}

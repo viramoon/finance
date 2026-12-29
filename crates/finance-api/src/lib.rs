@@ -18,6 +18,7 @@ pub mod paper_strategies;
 pub mod radar;
 mod read_store;
 pub mod read_stream;
+mod read_values;
 pub mod research;
 pub mod research_index;
 pub mod research_plans;
@@ -327,6 +328,7 @@ fn router_with_read_sources_and_accounts(
         factor_read::evaluations,
         factor_read::evaluation,
         research_index::factor_screener,
+        research_index::correlations::factor_correlations,
         market_context_metrics::calculate,
         decision_read::signals,
         binance_read::binance_status,

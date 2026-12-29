@@ -339,3 +339,224 @@ fn batch_two_openapi_exposes_new_operations_and_preserves_legacy_types() {
         "#/components/schemas/CompiledPlan"
     );
 }
+
+#[test]
+fn owner_projection_contract_is_optional_exact_and_query_only() {
+    use finance_api::ApiDoc;
+    use utoipa::OpenApi;
+
+    let spec = serde_json::to_value(ApiDoc::openapi()).unwrap();
+    let schemas = &spec["components"]["schemas"];
+    // Check emitted OpenAPI, not only response serialisation. In particular
+    // serde's skip_deserializing would hide all derived observations.
+    for (name, fields) in [
+        ("FactorReadItem", "object_ref"),
+        ("FactorEvaluationItem", "object_ref"),
+        (
+            "FactorWindowSummary",
+            "rolling_ic_series quantile_equity_series series_truncated",
+        ),
+        ("FactorUniverseScreener", "histogram_bins"),
+        ("StudyIndex", "next_cursor"),
+        (
+            "StudyEntry",
+            "study_id round_number parent_plan_digest title hypothesis_summary stage_timestamps held_reasons dispositions object_ref",
+        ),
+        (
+            "StudyProgress",
+            "completed_shards total_shards failed_shards active_venue_tier lease_expires_at observed_trials frequency start_date end_date instrument_count source_coverage",
+        ),
+        (
+            "MatrixFinding",
+            "trial_score_histogram top_trials loss_curve",
+        ),
+        ("EpochLoss", "validation_loss"),
+        ("ColabDispatcherCapacityView", "active_plans"),
+        ("ResearchNodeCapacityView", "active_plans"),
+        (
+            "ResearchLineageNeighbor",
+            "primary_metric validation_score deflated_score gap_count combination_weight",
+        ),
+        ("ResearchArtifactMetadata", "gap_spans"),
+        ("MinuteCoverage", "gap_spans"),
+        ("OptionOverlayResponse", "term_structure smile_points"),
+        ("AccountDay", "net_cash_flow twr_return_pct"),
+        (
+            "EntityAccountDetail",
+            "daily_attribution_series daily_attribution_next_cursor",
+        ),
+    ] {
+        let schema = &schemas[name];
+        for field in fields.split_whitespace() {
+            assert!(schema["properties"].get(field).is_some(), "{name}.{field}");
+            assert!(
+                !schema["required"]
+                    .as_array()
+                    .is_some_and(|keys| keys.iter().any(|v| v == field)),
+                "{name}.{field}"
+            );
+        }
+    }
+
+    for (name, fields, target) in [
+        ("StudyEntry", "object_ref", "ResearchObjectRef"),
+        ("StudyDisposition", "object_ref", "ResearchObjectRef"),
+        ("FactorReadItem", "object_ref", "ResearchObjectRef"),
+        ("FactorEvaluationItem", "object_ref", "ResearchObjectRef"),
+        (
+            "FactorCorrelations",
+            "corr_matrix_ref rows columns",
+            "ResearchObjectRef",
+        ),
+        ("FactorCorrelations", "cells", "CorrelationCell"),
+        ("FactorWindowSummary", "rolling_ic_series", "FactorIcPoint"),
+        (
+            "FactorWindowSummary",
+            "quantile_equity_series",
+            "FactorEquityPoint",
+        ),
+        ("FactorUniverseScreener", "histogram_bins", "HistogramBin"),
+        ("FactorIcPoint", "ic", "FactorDecimal"),
+        ("FactorEquityPoint", "equity", "FactorDecimal"),
+        ("CorrelationCell", "correlation", "ResearchDecimalText"),
+        ("HistogramBin", "lower upper", "ResearchDecimalText"),
+        ("StudyEntry", "stage_timestamps", "StudyStageTimestamp"),
+        ("StudyEntry", "dispositions", "StudyDisposition"),
+        (
+            "ColabDispatcherCapacityView",
+            "active_plans",
+            "ActivePlanBinding",
+        ),
+        (
+            "ResearchNodeCapacityView",
+            "active_plans",
+            "ActivePlanBinding",
+        ),
+        ("StudyProgress", "source_coverage", "SourceCoverage"),
+        (
+            "MatrixFinding",
+            "trial_score_histogram",
+            "TrialHistogramBin",
+        ),
+        ("MatrixFinding", "top_trials", "TopTrial"),
+        ("MatrixFinding", "loss_curve", "EpochLoss"),
+        ("TrialHistogramBin", "lower upper", "TrialDecimalText"),
+        ("TopTrial", "score", "TrialDecimalText"),
+        (
+            "EpochLoss",
+            "train_loss validation_loss",
+            "TrialDecimalText",
+        ),
+        ("OptionOverlayResponse", "term_structure", "OptionTermPoint"),
+        ("OptionOverlayResponse", "smile_points", "OptionSmilePoint"),
+        ("OptionSmilePoint", "iv strike", "RadarDecimalText"),
+        ("OptionTermPoint", "atm_iv atm_strike", "RadarDecimalText"),
+        (
+            "ResearchLineageNeighbor",
+            "validation_score deflated_score combination_weight",
+            "ResearchDecimalText",
+        ),
+        ("AccountDay", "net_cash_flow twr_return_pct", "MoneyText"),
+        (
+            "EntityAccountDetail",
+            "daily_attribution_series",
+            "DailyAttribution",
+        ),
+        (
+            "DailyAttribution",
+            "attribution",
+            "AttributionBreakdownView",
+        ),
+        ("MinuteCoverage", "gap_spans", "GapSpan"),
+        ("ResearchArtifactMetadata", "gap_spans", "GapSpan"),
+    ] {
+        let reference = format!("#/components/schemas/{target}");
+        assert!(!schemas[target].is_null(), "{target}");
+        for field in fields.split_whitespace() {
+            let property = &schemas[name]["properties"][field];
+            let target = property.get("items").unwrap_or(property);
+            assert!(
+                target["$ref"] == reference
+                    || target["oneOf"]
+                        .as_array()
+                        .is_some_and(|alts| alts.iter().any(|a| a["$ref"] == reference)),
+                "{name}.{field}"
+            );
+        }
+    }
+    for exact in [
+        "FactorDecimal",
+        "ResearchDecimalText",
+        "TrialDecimalText",
+        "RadarDecimalText",
+        "MoneyText",
+    ] {
+        assert_eq!(schemas[exact]["type"], "string", "{exact}");
+    }
+    assert_eq!(
+        schemas["ResearchObjectRef"]["required"],
+        json!(["kind", "id", "version", "digest"])
+    );
+    assert_eq!(
+        schemas["ResearchObjectRef"]["properties"]["digest"]["pattern"],
+        "^sha256:[0-9a-f]{64}$"
+    );
+    assert_eq!(
+        schemas["TopTrial"]["properties"]["parameters"]["additionalProperties"]["type"],
+        "string"
+    );
+    let trial_pattern =
+        regex::Regex::new(schemas["TrialDecimalText"]["pattern"].as_str().unwrap()).unwrap();
+    assert!(trial_pattern.is_match(&format!("0.{}", "1".repeat(80))));
+    assert!(!trial_pattern.is_match(&format!("0.{}", "1".repeat(81))));
+    assert!(!trial_pattern.is_match("1e-15"));
+    for (path, names) in [
+        (
+            "/api/v1/factors/correlations",
+            "corr_matrix_ref row_start column_start limit",
+        ),
+        (
+            "/api/v1/factors/screener",
+            "factor_id version universe after limit",
+        ),
+        (
+            "/api/v1/research/plans",
+            "schema state study_id limit after",
+        ),
+        (
+            "/api/v1/accounts/subaccounts/{account_id}",
+            "daily_sub_account_id daily_limit daily_after",
+        ),
+    ] {
+        let route = &spec["paths"][path];
+        let query = route["get"]["parameters"].as_array().unwrap();
+        for key in names.split_whitespace() {
+            let param = query
+                .iter()
+                .find(|p| p["name"] == key && p["in"] == "query")
+                .unwrap();
+            assert_eq!(param["required"], key == "corr_matrix_ref", "{path} {key}");
+        }
+        if path.contains("/research/") || path.contains("/factors/") {
+            for method in ["post", "put", "delete", "patch"] {
+                assert!(route.get(method).is_none());
+            }
+        }
+        if path.contains("/factors/") {
+            assert!(route["get"]["responses"].get("403").is_some());
+        }
+    }
+    assert!(
+        schemas["FactorUniverseScreener"]["properties"]
+            .get("section_sha256")
+            .is_none()
+    );
+    assert!(
+        schemas["FactorEvaluationItem"]["properties"]
+            .get("series_sha256")
+            .is_none()
+    );
+    for field in ["dispatch_digest", "observation_digest", "withheld"] {
+        assert!(schemas["StudyEntry"]["properties"].get(field).is_none());
+    }
+}

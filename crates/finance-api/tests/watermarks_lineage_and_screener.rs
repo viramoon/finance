@@ -790,6 +790,20 @@ async fn radar_option_overlay_enforces_license_and_blocks_future_quotes_and_t_pl
     assert_eq!(skew["put_25d_proxy_iv"], "0.215");
     assert_eq!(skew["call_25d_proxy_iv"], "0.165");
     assert_eq!(skew["put_call_iv_skew"], "0.05");
+    assert_eq!(
+        overlay["term_structure"],
+        json!([
+            {"expiry":"2025-12-19","atm_strike":"500","atm_iv":"0.18"}
+        ])
+    );
+    assert_eq!(
+        overlay["smile_points"],
+        json!([
+            {"expiry":"2025-12-19","strike":"475","right":"P","iv":"0.215"},
+            {"expiry":"2025-12-19","strike":"500","right":"C","iv":"0.18"},
+            {"expiry":"2025-12-19","strike":"525","right":"C","iv":"0.165"}
+        ])
+    );
 
     for row in overlay["chain"].as_array().unwrap() {
         if let Some(qts) = row["quote_ts_ns"].as_i64() {
@@ -812,6 +826,8 @@ async fn radar_option_overlay_enforces_license_and_blocks_future_quotes_and_t_pl
         assert!(before["underlying_bar"].is_null());
         if delta > 1 {
             assert!(before["skew_summary"]["reference_spot"].is_null());
+            assert!(before.get("term_structure").is_none());
+            assert!(before.get("smile_points").is_none());
         } else {
             // A Greek published by now may independently supply a spot.
             assert_eq!(before["skew_summary"]["reference_spot"], "500.5");
@@ -1391,6 +1407,7 @@ async fn research_catalog_and_lineage_traverse_active_pointer_metadata_dependenc
                     "bar_count": 62,
                     "calendar": "XNYS"
                 },
+                "gap_spans": [{"start":"2024-02-12T14:31:00Z","end":"2024-02-12T14:33:00Z","reason":"settled_sparse"}],
                 "data_gaps": [
                     {
                         "gap_class": "settled_sparse",
@@ -1544,6 +1561,12 @@ async fn research_catalog_and_lineage_traverse_active_pointer_metadata_dependenc
         "A1:F42"
     );
 
+    assert_eq!(dag_neighbor["gap_count"], 2);
+    assert_eq!(
+        dag_neighbor["metadata"]["gap_spans"][0]["reason"],
+        "settled_sparse"
+    );
+    assert!(dag_neighbor.get("validation_score").is_none());
     // Reverse consumers show Study 2, factor_corr_matrix, AND downstream strategy_template!
     let rev_ids: Vec<&str> = lin["reverse_consumers"]
         .as_array()
@@ -1565,6 +1588,12 @@ async fn research_catalog_and_lineage_traverse_active_pointer_metadata_dependenc
         .iter()
         .find(|n| n["object_ref"]["id"] == "studies/combo_opt_v2")
         .unwrap();
+    assert_eq!(study2_neighbor["primary_metric"], "net_sharpe");
+    assert_eq!(study2_neighbor["validation_score"], "1.62500000");
+    assert_eq!(study2_neighbor["deflated_score"], "1.41000000");
+    assert_eq!(study2_neighbor["combination_weight"], "0.65000000");
+    assert!(study2_neighbor.get("gap_count").is_none());
+    assert!(study2_neighbor.get("holdout_score").is_none());
     assert_eq!(
         study2_neighbor["metadata"]["combination_weights"]["alpha/rev_5d_panel@1.0.0"],
         "0.65000000"
@@ -1593,6 +1622,40 @@ async fn research_catalog_and_lineage_traverse_active_pointer_metadata_dependenc
     assert_eq!(st_conflict, StatusCode::CONFLICT);
 
     // A stale digest of the same slot must not consume the live path.
+    let location = research_root.join("releases/rel_20261226_v1/catalog/lineage-index.v1.json");
+    let endpoint = "/api/v1/research/lineage?kind=study_run&id=studies/combo_opt_v2&version=1";
+    let (status, result) = get_json(&app, endpoint).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        result["forward_dependencies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["object_ref"] == panel_ref)
+            .unwrap()["combination_weight"],
+        "0.65000000"
+    );
+    for (field, value) in [
+        ("visibility_partition", "holdout"),
+        ("review_state", "revoked"),
+    ] {
+        let mut graph = lineage_doc.clone();
+        graph["catalog_manifest"]["entries"][0][field] = json!(value);
+        write_private_json(&location, &graph);
+        let (status, result) = get_json(&app, endpoint).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert!(result["root"].get("metadata").is_none());
+        assert!(!result.to_string().contains("1.49000000"));
+        assert!(!result.to_string().contains("0.65000000"));
+    }
+    let mut graph = lineage_doc.clone();
+    graph["object_metadata"]["study_run/studies/combo_opt_v2@1"]["validation_and_holdout"]["holdout_revealed"] =
+        json!(false);
+    write_private_json(&location, &graph);
+    let (status, result) = get_json(&app, endpoint).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!result.to_string().contains("1.49000000"));
+
     let mut stale = dag_ref.clone();
     stale["digest"] = json!(format!("sha256:{}", "1".repeat(64)));
     for deps in [

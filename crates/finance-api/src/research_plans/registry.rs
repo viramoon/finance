@@ -8,6 +8,7 @@ mod fixtures;
 
 const DIR: &str = "research-v2";
 const DB: &str = "research-v2/requests.sqlite";
+#[cfg(test)]
 const CAPACITY: i64 = 64;
 const MAX_CHANGES: u32 = 128;
 
@@ -52,6 +53,8 @@ impl StudyEntry {
         self.revision = c.revision;
         self.actions.push(c);
         self.progress = None;
+        self.stage_timestamps.retain(|v| v.stage == "registered");
+        self.held_reasons.clear();
         if self.lifecycle_stage.is_some() {
             self.lifecycle_stage = Some("registered".to_owned());
         }
@@ -279,11 +282,11 @@ fn valid_summary(p: &StudyProgress, r: &Request) -> bool {
 }
 
 fn load(db: &Connection, key: &str) -> Result<StudyEntry> {
-    let (body, id, version): (String, String, u32) = db
+    let (body, id, version, created): (String, String, u32, i64) = db
         .query_row(
-            "SELECT canonical,research_id,version FROM requests WHERE digest=?1",
+            "SELECT canonical,research_id,version,created FROM requests WHERE digest=?1",
             [key],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?
         .ok_or(Problem::Missing)?;
@@ -311,7 +314,11 @@ fn load(db: &Connection, key: &str) -> Result<StudyEntry> {
         plan,
         actions: Vec::new(),
         progress: None,
+        ..Default::default()
     };
+    if is_v4 {
+        view.stage("registered", created);
+    }
     let mut rows = db.prepare(
         "SELECT revision,action,value,created FROM controls WHERE digest=?1 ORDER BY revision",
     )?;
@@ -347,35 +354,53 @@ fn load(db: &Connection, key: &str) -> Result<StudyEntry> {
             view.lifecycle_stage =
                 Some(v4::derive_lifecycle_stage(&view.state, Some(&p)).to_owned());
         }
+        let mut p = p;
+        if is_v4 && let Some(matrix) = &p.matrix_finding {
+            p.total_shards = Some(matrix.total_shards);
+            p.completed_shards = Some(matrix.completed_shards);
+            view.stage("verified_complete", p.synced_at);
+        } else if is_v4
+            && p.status == "running"
+            && chrono::Utc::now().timestamp() - p.synced_at > runtime::STALE_AFTER
+        {
+            p.status = "review".to_owned();
+            p.reason = "unverified".to_owned();
+            view.held_reasons.push("unverified".to_owned());
+        }
         view.progress = Some(p);
     }
+    view.bind_reference();
     Ok(view)
 }
 
-pub(super) fn list(root: &Path) -> Result<StudyIndex> {
+pub(super) fn visit(
+    root: &Path,
+    accept: &mut impl FnMut(StudyEntry) -> Result<bool>,
+) -> Result<bool> {
     let Some(mut db) = open(root)? else {
-        return Ok(StudyIndex { items: vec![] });
+        return Ok(true);
     };
     let tx = db.transaction()?;
-    let mut rows =
-        tx.prepare("SELECT digest FROM requests ORDER BY created DESC, digest LIMIT ?1")?;
-    let mut items = Vec::new();
+    let mut rows = tx.prepare("SELECT digest FROM requests ORDER BY created DESC, digest")?;
+    let mut valid = false;
     let mut incompatible = 0;
-    for key in rows.query_map([CAPACITY + 1], |row| row.get::<_, String>(0))? {
-        if items.len() + incompatible >= CAPACITY as usize {
-            return Err(Problem::Unavailable);
-        }
+    for key in rows.query_map([], |row| row.get::<_, String>(0))? {
         match load(&tx, &key?) {
-            Ok(entry) => items.push(entry),
+            Ok(entry) => {
+                valid = true;
+                if !accept(entry)? {
+                    return Ok(false);
+                }
+            }
             Err(Problem::Invalid) => incompatible += 1,
             Err(other) => return Err(other),
         }
     }
     if incompatible != 0 {
         eprintln!("research list: {incompatible} incompatible V4 plans omitted");
-        if items.is_empty() {
+        if !valid {
             return Err(Problem::Unavailable);
         }
     }
-    Ok(StudyIndex { items })
+    Ok(true)
 }

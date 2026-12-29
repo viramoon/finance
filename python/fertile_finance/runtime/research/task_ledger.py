@@ -10,6 +10,7 @@ import stat
 
 from ...data_layer.history_partitions import canonical, document
 from ...data_layer.research_bars import Need
+from ...data_layer.task_demands import reference
 from .storage import Local
 from .task_package import Task, digest
 
@@ -38,6 +39,12 @@ CREATE TABLE IF NOT EXISTS task_status(
     verified INTEGER NOT NULL DEFAULT 0, required INTEGER NOT NULL DEFAULT 0,
     excluded INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
     report TEXT NOT NULL DEFAULT ''
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS task_source_status(
+    manifest_sha256 TEXT NOT NULL, source TEXT NOT NULL,
+    required INTEGER NOT NULL, verified INTEGER NOT NULL, failed INTEGER NOT NULL,
+    excluded INTEGER NOT NULL, code TEXT,
+    PRIMARY KEY(manifest_sha256,source)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS latest_status ON task_status(updated DESC,manifest_sha256);
 CREATE TABLE IF NOT EXISTS parts(
@@ -116,6 +123,38 @@ def journal(local: Local):
             )
             local.flush()
             yield Ledger(db)
+
+
+_PUBLIC_CAUSES = frozenset(
+    {
+        "permission",
+        "not_entitled",
+        "denied",
+        "parameters",
+        "oversized",
+        "contract",
+        "invalid",
+        "unlisted",
+        "outside_lifecycle",
+        "retry_exhausted",
+        "unreported",
+        "unconfigured",
+        "resources",
+        "offline",
+        "failed",
+        "timeout",
+    }
+)
+
+
+def _source(provider, symbol):
+    # Legacy IB equity rows count towards the overall ledger only. They are
+    # not IB reference products and may not be relabelled as Databento.
+    if provider == "ibkr" and reference(symbol):
+        return "ibkr_reference"
+    if provider in {"databento", "thetadata", "drive_macro"}:
+        return provider
+    return "unmapped"
 
 
 class Ledger:
@@ -220,6 +259,33 @@ class Ledger:
             (sha,),
         )
 
+        self._source_counts(sha)
+
+    def _source_counts(self, sha):
+        # The API may read this table but never the source symbols, object
+        # names, remote identifiers or evidence columns in parts.
+        totals = {}
+        for source, symbol, state, cause, n in self.db.execute(
+            """SELECT source,symbol,state,cause,count(*) FROM parts WHERE task=?
+                GROUP BY source,symbol,state,cause ORDER BY source,symbol,state,cause""",
+            (sha,),
+        ):
+            key = _source(source, symbol)
+            counts = totals.setdefault(key, [0, 0, 0, 0, None])
+            counts[0] += n if state != "excluded" else 0
+            counts[1] += n if state == "verified" else 0
+            counts[2] += n if state == "failed" else 0
+            counts[3] += n if state == "excluded" else 0
+            if state in {"failed", "excluded"} and cause in _PUBLIC_CAUSES:
+                counts[4] = cause
+        self.db.execute(
+            "DELETE FROM task_source_status WHERE manifest_sha256=?", (sha,)
+        )
+        self.db.executemany(
+            "INSERT INTO task_source_status VALUES(?,?,?,?,?,?,?)",
+            ((sha, key, *values) for key, values in totals.items()),
+        )
+
     def pending(self, sha, limit):
         # Long equity windows must not postpone registering the first option
         # day (or vice versa). Each queue keeps its own oldest-check order.
@@ -304,7 +370,7 @@ class Ledger:
             # Readers may export the very next committed snapshot, even when
             # polling is interrupted before progress(). A symbol exclusion
             # affects every day; normal verification only changes one row.
-            if phase == "excluded" or prior[0] == "excluded":
+            if phase in {"excluded", "failed"} or prior[0] in {"excluded", "failed"}:
                 self._counts(task.sha)
             else:
                 delta = int(phase == "verified") - int(prior[0] == "verified")
@@ -312,6 +378,14 @@ class Ledger:
                     "UPDATE task_status SET verified=verified+? WHERE manifest_sha256=?",
                     (delta, task.sha),
                 )
+                count = db.execute(
+                    """UPDATE task_source_status SET verified=verified+?
+                    WHERE manifest_sha256=? AND source=?""",
+                    (delta, task.sha, _source(need.source, need.symbol)),
+                ).rowcount
+                if not count:
+                    # First post-upgrade write of an in-flight legacy task.
+                    self._source_counts(task.sha)
             db.execute(
                 "UPDATE task_status SET updated=? WHERE manifest_sha256=?",
                 (now, task.sha),

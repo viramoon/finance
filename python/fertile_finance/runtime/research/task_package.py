@@ -11,6 +11,7 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 from zlib import error as ZlibError
 
 from ...core.historical_types import future_spec
+from ...core.read_projection import display_text
 from ...data_layer.history_partitions import document, futures_days, sessions
 from ...data_layer.option_history.store import root_name
 from ...data_layer.research_bars import Need
@@ -152,7 +153,7 @@ def parse(raw: bytes, expected: str) -> Task:
         or m["schema"] != "colab-task.v1"
     ):
         raise ValueError("unknown task schema")
-    name = m["task_id"]
+    name = display_text(m["task_id"], 64)
     if (
         not isinstance(name, str)
         or not re.fullmatch("[A-Za-z0-9][A-Za-z0-9_-]{0,63}", name)

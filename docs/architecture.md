@@ -15,11 +15,15 @@ Ken French / FRED 存档 → 历史适配器 → catalog/historical → Python �
 经审核的 NYSE CSV → 独立研究 catalog → finance-backtest-worker → 共享策略求值 → 历史模拟
 F1 闭合 bar 回放 / 配置策略会话快照 / 分钟策略输入 → finance-decision → 共享策略求值 → decisions.sqlite3
 decisions.sqlite3 → 默认关闭的独立执行入口（finance-execute 模拟或 4003 Paper / finance-execute-live 显式临时授权 4004 Live）→ simulate*.sqlite3 / paper-*.sqlite3 / live-*.sqlite3
+开发端受权评价和结果复核 → 本机不可变记录及当前指针 → finance-api 复核权限
+生产调度器 → 独立运行快照和租约 → finance-api 只读核对
 浏览器 → web → HTTP / WS / SSE → finance-api（只读行情、回测作业、研究计划、因子快照与决策信号，无下单接口）
 上游 CSV 示例 → 回测批任务 → 原子 latest.json
 ```
 
 `finance-collector`（含独立采集入口 `finance-binance`、`finance-hyperliquid`、`finance-market-wal`）、`finance-ingest`、`finance-options`、`finance-macro`、`finance-projector`、`finance-backtest-worker`、`finance-decision`、默认关闭的只读对账 `finance-accounts` 与 `finance-api` 均可独立运行，示例回测是批任务。委托执行由默认关闭的独立入口 `finance-execute` 与 `finance-execute-live` 承担；`nodes/` 下仅含说明的通用常驻交易节点仍为设计占位。查询或 API 故障不影响采集、决策与执行主循环，采集停止或心跳超期时触发行情与信号陈旧保护，并在执行侧落实发单前预留幂等和风控核验。
+
+[研究与账户读快照](research-views.md)把表示运行状态的临时数据与表示研究结论的审批分开。读取者只在已有许可和固定版本范围内提供报告、血缘、矩阵切片和账户统计。签名原文、调度权限、采信、交易资格各自独立。
 
 回测 worker 通过本地 SQLite 作业队列租约横向扩展。实时决策从持久断点重启，与 `SmaCrossover`、`StrategyBundle` 回测及 [PaperStrategy 分钟绑定](paper-strategies.md)共用对应的闭合行情求值器，向 `decisions.sqlite3` 追加目标。配置策略的会话输入包含点时成分及只读组合快照，回测继续使用原有成交模型。独立的 [finance-execute 与 finance-execute-live](target-execution.md) 默认关闭，按已提交目标分别执行内部仓位模拟、专用 IBKR Paper 委托或经显式临时授权的独立 Live 委托。输入与数据目录见 [实时决策接口](decision-process.md)。
 

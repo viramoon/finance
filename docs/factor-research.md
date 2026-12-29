@@ -16,13 +16,13 @@ F8 提供 Python 研究接口。调用方显式传入固定快照或合成数据
 
 ## 报告与复算
 
-`fertile_finance.factor_evaluation.evaluate_factor(factor, sessions, windows, *, cost_bps, quantiles=5, peers=())` 生成 `FactorEvaluation`。每个 `EvaluationSession(session, decision_ts, closes)` 含交易会话日期、决策时间和截至该时刻可用的收盘价映射。会话日期与决策时间的 UTC 日期一致。价格使用正数 `Decimal`，采用固定且一致的复权口径。按升序提供研究日历的完整会话序列，缺行情的会话保留日期和缺口。
+`fertile_finance.factor_evaluation.evaluate_factor(factor, sessions, windows, *, cost_bps, quantiles=5, peers=(), horizons=(1, 5, 20))` 生成 `FactorEvaluation`。每个 `EvaluationSession(session, decision_ts, closes)` 含交易会话日期、决策时间和截至该时刻可用的收盘价映射。会话日期与决策时间的 UTC 日期一致。价格使用正数 `Decimal`，采用固定且一致的复权口径。按升序提供研究日历的完整会话序列，缺行情的会话保留日期和缺口。
 
 `EvaluationWindow(name, phase, start, end)` 指定含首尾的会话范围。依次提供 `train`、`validation` 和一个或多个 `out_of_sample` 窗，各窗不重叠，未来收益的价格端点限在同一窗内。调用者在样本外验证前冻结定义、参数和研究协议。此接口使用给定得分计算指标。
 
 | 报告字段 | 计算口径 |
 | --- | --- |
-| `ic`、`ic_pairs` | 在 PIT 截面上配对有得分及两端价格的标的，以平均秩处理并列，计算得分与未来收益的 Spearman 相关。期限为 1、5、20 个输入会话。窗口汇总包含均值、样本标准差和 ICIR（均值除以样本标准差）。 |
+| `ic`、`ic_pairs` | 在 PIT 截面上配对有得分及两端价格的标的，以平均秩处理并列，计算得分与未来收益的 Spearman 相关。期限缺省为 1、5、20 个输入会话。可给 `evaluate_factor` 或 `evaluate_fixed_window` 显式传入 `horizons=(2, 7, 13, 37)` 等互异的正整数期限。期限只影响 IC 评价，不改变逐期组合估值或既有独立准入门槛。窗口汇总包含均值、样本标准差和 ICIR（均值除以样本标准差）。 |
 | `quantiles`、`benchmark` | 按可用得分升序切分等权分位组，同分按标的 ID 排序，不能均分的余数依次分给靠前组。得分和当期定价均可用的标的数少于组数时，各分位组保留现金。基准是决策时有定价的合格成分等权组合。 |
 | `gross_information`、`net_information` | 最高分组相对基准的逐期收益差均值除以样本标准差，再乘以 √252。分别比较两边的费前和费后收益。 |
 | `factor_coverage`、`scored_coverage` | 将可用得分数、可用得分且有当期定价的标的数分别除以全部合格成分数，在窗内先合计分子与分母。逐期提供缺值原因、得分分布与期限配对数。 |
@@ -87,9 +87,15 @@ assert review.catalog.get(*key).state == ResearchState.OBSERVE_ONLY
 
 关联已获准的真实日线研究时，可将上例中本次迁移的 `evidence_ref` 换成 `study=raw_report_bytes`。要求数据版本与 `plan.source_sha256` 相同，来源为已审核的 Parquet，结论没有被否定。输入完整的 `study-evidence.v2`，按候选重建冻结、胜出窗口、回执和报告，逐字节相符后产生 `study:<报告 SHA-256>`。仍需在原评价环境验证数据、授权与 CPU 回放，离线内容核对不认证操作者或市场数据真实性。需要 `FactorEvaluation` 的步骤仍须另给同定义的评价记录。[单资产事件](study-evidence.md) 的命中与收益不具备截面资格。
 
+### 公开入口和旧工作器的兼容性
+
+在 `fertile_finance.factor_evaluation` 调用 `evaluate_factor` 或 `evaluate_fixed_window`。公开入口复用原来的逐日估值和证据类型，自选 IC 由 `domain/factor_horizons.py` 在每个独立窗口内部按实际会话计算。原有期限与自选期限可并用，缺少未来会话的配对不会跨窗借值。未传期限时返回原评价，费用、基准、分组和审批口径保持一致。
+
+分布式日线协议的工作器直接封装 `domain/factor_evaluation.py` 的原始源字节，旧报告以其固定摘要核验。该归档不装入本地自选期限和展示投影。复核兼容性时同时运行 `test_distributed_evidence` 和 `test_factor_horizons`。
+
 ## 发布 API 读快照
 
-离线调用方用 `publish_factor_read_snapshot` 把已审核的版本和评价摘要发布到显式指定的 `data_root`。每次发布替换完整快照，API 读取 `finance-state/factor-research/read-v1.json`。首次发布前 API 返回空列表。快照上限 4 MiB，发布临时文件以 `0600` 创建并原子替换，API 进程需要可读权限。部署按产品许可安排文件可见范围。[REST 契约](api.md#首批读契约)
+离线调用方用 `publish_factor_read_snapshot` 把已审核的版本和评价摘要发布到显式指定的 `data_root`。每次发布替换完整快照，API 读取 `finance-state/factor-research/read-v1.json`。首次发布前 API 返回空列表。索引上限 4 MiB，大评价按 SHA-256 拆入 `evaluations`，在原授权通过后按需加载，每条至多 16 MiB。训练、验证按每个期限和分组独立保留最近 1,500 个可计量的逐期值，超量标记 `series_truncated`。没有逐期留出揭示凭据时不展示留出曲线。参见[序列、截面和矩阵](research-views.md#评价筛选和矩阵)。发布临时文件以 `0600` 创建并原子替换，API 进程需要可读权限。部署按产品许可安排文件可见范围。[REST 契约](api.md#首批读契约)
 
 ```python
 from fertile_finance.factor_read import (
