@@ -8,14 +8,18 @@ from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
 
+from ...core.market_policy import FUTURES
 from ...data_layer.history_archive import History
 from ...data_layer.history_storage import Drive as Crypt, private
 from ...data_layer.research_pool import Object
 from .storage import Drive, Local, _name
 
 MANIFEST = re.compile(r"manifest-([0-9a-f]{64})\.json")
+_NUMERIC = "|".join(re.escape(r) + "-" for r in FUTURES if r[0].isdigit())
 PART = re.compile(
-    r"(?:ibkr\.underlying|thetadata\.options|databento\.equs\.(?:summary|mini))\.1[md]/(?:[A-Z]|6E-)[A-Z0-9.-]{0,23}/[0-9]{4}-[0-9]{2}-[0-9]{2}\.parquet(?:\.json)?"
+    r"(?:ibkr\.underlying|thetadata\.options|databento\.equs\.(?:summary|mini))\.1[md]/(?:[A-Z]|"
+    + _NUMERIC
+    + r")[A-Z0-9.-]{0,23}/[0-9]{4}-[0-9]{2}-[0-9]{2}\.parquet(?:\.json)?"
 )
 ID = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_-]{9,159}")
 

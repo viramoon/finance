@@ -1,4 +1,6 @@
-# IBKR 静态参考额度与旧接口
+# IBKR 参考额度与旧接口
+
+受管生产按[共享峰值、交接预留和有限历史](../market-contracts.md)动态求解。额定 100、最多常驻 95，实际可用更少时收紧。历史登记窗口和同时在途请求独立限制。以下静态条目只用于兼容旧配置。
 
 [ADR-0298](../adr/ADR-0298-three-source-l1.md) · [私有配置](market-radar.md) · [分钟采集](market-ingest.md)
 
@@ -6,7 +8,7 @@
 
 账户最多 100 条共享线，TWS 和其他客户端计入 reserve。静态额度为 lines 减 reserve，core、locked 的获准参考合约去重后必须能容纳。IB 历史请求另受配速限制。股票、ETF、OPRA、TotalView 分配均为零，不能借用余量。保留旧合法 profile 的解析，实际写者不启用扫描或动态池。
 
-总仓 scripts/production_policy.py 原第 623 行的 scanner={} 及 scripts/market_seats.py 五池只作升级兼容。最终只发静态参考清单、起点及总额、预留。修改授权后按总仓生命周期受控重启，保留 Theta、私有 socket 和两套归档触发条件。
+总仓 scripts/production_policy.py 原第 623 行的 scanner={} 及 scripts/market_seats.py 五池只作升级兼容。旧主机只发静态参考清单、起点及总额、预留。修改授权后按总仓生命周期受控重启，保留 Theta、私有 socket 和两套归档触发条件。
 
 ## 共享事件与覆盖查询
 

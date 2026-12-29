@@ -129,7 +129,12 @@ impl Archive {
 pub(super) struct Journal(pub(super) Connection, pub(super) std::path::PathBuf);
 impl Journal {
     fn name(config: &Config) -> Result<String> {
-        let id = Sha256::digest(serde_json::to_vec(&config.policies())?);
+        // Never mix legacy alert amounts with verified contract versions.
+        let id = if config.theta.is_some() {
+            Sha256::digest(serde_json::to_vec(&("terms.v2", config.policies()))?)
+        } else {
+            Sha256::digest(serde_json::to_vec(&config.policies())?)
+        };
         Ok(format!("market-radar/{id:x}.sqlite"))
     }
     pub fn reader(root: &Path, config: &Config) -> Result<Self> {

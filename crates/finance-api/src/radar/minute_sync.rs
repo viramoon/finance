@@ -52,6 +52,7 @@ fn refusal(cause: &str) -> MarketError {
 }
 
 pub(super) struct Store {
+    managed: Option<Vec<super::managed::Page>>,
     db: Connection,
     reader: Arc<std::sync::Mutex<Connection>>,
     cfg: Arc<Config>,
@@ -192,12 +193,20 @@ impl Store {
                 |r| r.get::<_, String>(0),
             )?
             .parse()?;
-        references::reconcile(&mut db, &cfg, latest)?;
+        let mut cfg = cfg;
+        let managed = super::managed::current(&cfg, super::managed::now()).map(|p| p.history);
+        if let Some(rows) = &managed {
+            let today = windows::day_limit(Clock::at(Utc::now(), &cfg));
+            references::window(&mut db, Arc::make_mut(&mut cfg), rows, today)?;
+        } else {
+            references::reconcile(&mut db, &cfg, latest)?;
+        }
         let reader = read_store::open(root, Path::new(DB))
             .map_err(|_| anyhow::anyhow!("cannot open history permissions"))?
             .context("missing history permissions")?;
         reader.busy_timeout(std::time::Duration::from_millis(100))?;
         Ok(Some(Self {
+            managed,
             db,
             reader: Arc::new(std::sync::Mutex::new(reader)),
             cfg,
@@ -217,6 +226,22 @@ impl Store {
         } else {
             now.day
         };
+        if let Some(snapshot) = &self.managed {
+            let Some(plan) = super::managed::current(&self.cfg, super::managed::now()) else {
+                return Ok(());
+            };
+            if snapshot != &plan.history || self.latest < limit {
+                references::window(
+                    &mut self.db,
+                    Arc::make_mut(&mut self.cfg),
+                    &plan.history,
+                    limit,
+                )?;
+                self.managed = Some(plan.history);
+                self.latest = limit;
+            }
+            return Ok(());
+        }
         // Limit each pass so a long outage cannot monopolize the writer.
         // Seed today's jobs before walking years of dated membership. The
         // contiguous watermark must still visit every intervening day.
@@ -295,7 +320,11 @@ impl Store {
     }
 
     fn job_filter(&self) -> &'static str {
-        if self.cfg.references_only {
+        if self.managed.is_some() {
+            "AND j.asset IN ('index','future') AND j.source='ibkr' AND EXISTS(
+              SELECT 1 FROM finite_window w WHERE w.name=j.symbol AND j.day BETWEEN w.first AND w.last
+              AND (j.con_id IS NULL OR j.con_id=w.con_id))"
+        } else if self.cfg.references_only {
             "AND asset IN ('index','future') AND source='ibkr'"
         } else {
             ""
@@ -306,7 +335,7 @@ impl Store {
         Ok(self.db.query_row(
             &format!(
                 "SELECT max(pause_until,shared_ms,background_ms,
-                        (SELECT min(due_ms) FROM jobs WHERE due_ms IS NOT NULL {}))
+                        (SELECT min(due_ms) FROM jobs j WHERE due_ms IS NOT NULL {}))
             FROM handoff JOIN history_gate USING(id) WHERE id=1",
                 self.job_filter()
             ),
@@ -382,7 +411,7 @@ impl Store {
             if let Some(day) = latest.filter(|_| !self.turn.is_multiple_of(4)) {
                 row = tx
                     .query_row(
-                        &format!("SELECT day,symbol,venue,con_id,tries,expected,closed_tries,asset FROM jobs
+                        &format!("SELECT day,symbol,venue,con_id,tries,expected,closed_tries,asset FROM jobs j
                      WHERE due_ms<=?1 AND day=?2 {filter} ORDER BY due_ms,symbol LIMIT 1"),
                         params![ms, day.to_string()],
                         decode,
@@ -392,7 +421,7 @@ impl Store {
             if row.is_none() {
                 row = tx
                     .query_row(
-                        &format!("SELECT day,symbol,venue,con_id,tries,expected,closed_tries,asset FROM jobs
+                        &format!("SELECT day,symbol,venue,con_id,tries,expected,closed_tries,asset FROM jobs j
                      WHERE due_ms<=?1 AND day<=?2 {filter} ORDER BY due_ms,day,symbol LIMIT 1"),
                         params![ms, limit.to_string()],
                         decode,
@@ -563,6 +592,39 @@ impl Store {
         if !matches!(ready, Ok(0)) {
             return Ok(ready);
         }
+        if self.managed.is_some() {
+            let Some(plan) = super::managed::current(&self.cfg, super::managed::now()) else {
+                return Ok(Err(MarketError::InvalidRequest));
+            };
+            let Some(page) = plan.page(&request.symbol, request.day) else {
+                return Ok(Err(MarketError::NotEntitled));
+            };
+            if plan.history_slots == 0
+                || !request
+                    .identity
+                    .as_ref()
+                    .is_some_and(|id| id.matches(&page.binding.venue, Some(page.binding.con_id)))
+            {
+                return Ok(Err(MarketError::UnconfirmedContract));
+            }
+            let key = params![page.binding.con_id, request.day.to_string()];
+            let last: Option<i64> = tx
+                .query_row(
+                    "SELECT sent FROM finite_sent WHERE con_id=? AND day=?",
+                    key,
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(t) = last
+                && t + 15_000 > ms
+            {
+                return Ok(Ok(t + 15_000 - ms));
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO finite_sent VALUES(?,?,?)",
+                params![page.binding.con_id, request.day.to_string(), ms],
+            )?;
+        }
         if self.cfg.references_only {
             let day = Clock::at(
                 DateTime::from_timestamp_millis(ms).context("invalid request clock")?,
@@ -591,7 +653,8 @@ impl Store {
                     .as_ref()
                     .and_then(|b| b.full_market.as_ref())
                     .context("history disabled")?
-                    .interval_ms;
+                    .interval_ms
+                    .max(if self.managed.is_some() { 10_001 } else { 0 });
             tx.execute(
                 "UPDATE handoff SET pause_until=max(pause_until,?1) WHERE id=1",
                 [next_background],

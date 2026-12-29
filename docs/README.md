@@ -1,5 +1,7 @@
 # 文档与知识放置规则
 
+[合约准入、换月与逐笔对账](market-contracts.md) · [ADR-0389](adr/ADR-0389-contract-evidence.md)
+
 [四仓总览](https://github.com/viramoon/fertile/blob/main/docs/agent-map.md) · [模块与排错](agent-map.md) · [数学与统计](math-index.md) · [研究卡、投影与独立复核](study-evidence.md) · [ADR-0203](adr/ADR-0203-study-evidence.md)
 
 [分钟 Paper 策略库与排障](paper-strategies.md) · [ADR-0171](adr/ADR-0171-paper-strategies.md) · [ADR-0178 研究模板与运行绑定](adr/ADR-0178-paper-roles.md)

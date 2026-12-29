@@ -339,7 +339,14 @@ def _checkpoint(
         if old and kind == "minutes" and old["handoff"][0][4] != owner["handoff"][0][4]:
             raise ValueError("different history handoff")
         if old and kind == "study" and old["option_owner"] != owner["option_owner"]:
-            raise ValueError("different study settings")
+            prior = old["option_owner"]
+            new = owner["option_owner"]
+            if not (
+                len(prior) == len(new) == 1
+                and prior[0][:3] == new[0][:3]
+                and canonical(["terms.v2", prior[0][3]]).decode() == new[0][3]
+            ):
+                raise ValueError("different study settings")
         _watch(db, kind)
         if target is None:
             pending = db.execute(

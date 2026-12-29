@@ -1,8 +1,8 @@
 # IB Gateway 只读接入
 
-**现行边界**　按 [ADR-0298](../adr/ADR-0298-three-source-l1.md)，真实 IB 行情只允许静态参考合约。下文涉及旧股票、期权、深度的订阅、下载及行情探针均已冻结，仅保留历史协议与合成回放。连接探针、只读账户和独立执行边界保持原约定。
+**现行边界**　按 [ADR-0298](../adr/ADR-0298-three-source-l1.md)，真实 IB 行情只允许核验过的参考合约。现行选月、指数范围与预算见 [ADR-0389](../adr/ADR-0389-contract-evidence.md)。下文涉及旧股票、期权、深度的订阅、下载及行情探针均已冻结，仅保留历史协议与合成回放。连接探针、只读账户和独立执行边界保持原约定。
 
-finance-ib 使用自维护仓库 viramoon/rust-ibapi 的 3.2.0 补丁版本，Cargo 固定完整提交。Nautilus 仍按自己的锁文件构建。获准的静态参考合约由雷达进程管理。Nautilus 负责回测和 Parquet catalog。IBKR 连接层提供账户清单验证、Gateway 配置读取、server time 和行情读取。finance-ib 只提供只读 IBKR 接口。[Paper 执行器](../target-execution.md) 使用隔离的 Gateway 和独立客户端。[SDK 补丁](../adr/ADR-0038-ibapi-market-data.md)
+finance-ib 使用自维护仓库 viramoon/rust-ibapi 的 3.2.0 补丁版本，Cargo 固定完整提交。Nautilus 仍按自己的锁文件构建。获准的实际参考合约由雷达进程管理。Nautilus 负责回测和 Parquet catalog。IBKR 连接层提供账户清单验证、Gateway 配置读取、server time 和行情读取。finance-ib 只提供只读 IBKR 接口。[Paper 执行器](../target-execution.md) 使用隔离的 Gateway 和独立客户端。[SDK 补丁](../adr/ADR-0038-ibapi-market-data.md)
 
 ## 模式与账户校验
 
@@ -113,7 +113,7 @@ TotalView 已停用。下文仅解释合成回放事件。任何要求五档的�
 
 ## 重连与排查
 
-先核对锁定版本和 [静态参考清单](market-radar.md)，再检查许可、数据时钟、连接代次及请求间隔。保留 [历史分钟归档](../historical-pull.md#已收盘的-ibkr-分钟归档)、检查点与原始精度，禁止以删除历史限速状态恢复采集。
+先核对锁定版本和 [参考计划](market-radar.md)，再检查许可、数据时钟、连接代次及请求间隔。保留 [历史分钟归档](../historical-pull.md#已收盘的-ibkr-分钟归档)、检查点与原始精度，禁止以删除历史限速状态恢复采集。
 
 ## 纸账户断网演练
 

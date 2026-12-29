@@ -1,6 +1,7 @@
 //! Dedicated verified, read-only IB session. The admission plan is a target,
 //! never evidence of connectivity, entitlements, or an active line.
 mod scans;
+use super::managed;
 use super::minute_sync::{self, Command, Identity, Job, Queue};
 use super::{Config, model::*, session::Clock};
 use chrono::{DateTime, NaiveDate, Timelike, Utc};
@@ -52,6 +53,7 @@ async fn listen(
     tx: Sender,
     mut cancel: oneshot::Receiver<()>,
     started: std::time::Instant,
+    proof: watch::Sender<managed::Proof>,
 ) -> Result<Release> {
     let send = |e| {
         let local = finance_ib::market::option_market_date(Utc::now()).unwrap_or(day);
@@ -94,6 +96,11 @@ async fn listen(
                         Default::default(),
                     );
                 }
+                managed::update(
+                    &proof,
+                    if real { "confirmed" } else { "delayed" },
+                    managed::now(),
+                );
                 delayed = !real;
                 if real {
                     stale_at = Instant::now() + Duration::from_secs(180);
@@ -103,6 +110,7 @@ async fn listen(
                 (!real).then_some(LineEvent::Delayed)
             }
             Ok(Some(MarketEvent::Quote { delayed: true, .. })) => {
+                managed::update(&proof, "delayed", managed::now());
                 real = false;
                 delayed = true;
                 stale_at = stale_at.min(Instant::now() + Duration::from_secs(10));
@@ -137,6 +145,15 @@ async fn listen(
                     }
                     _ => v.value() >= 0.into(),
                 });
+                if value.is_some()
+                    && matches!(
+                        field,
+                        QuoteField::LastPrice | QuoteField::BidPrice | QuoteField::AskPrice
+                    )
+                    && let Some(ns) = received_at.timestamp_nanos_opt()
+                {
+                    managed::update(&proof, "realtime", ns);
+                }
                 if value.is_some() {
                     stale_at = Instant::now() + Duration::from_secs(180);
                 }
@@ -208,6 +225,17 @@ async fn listen(
             Default::default(),
         );
     }
+    managed::update(
+        &proof,
+        if silent {
+            "silent"
+        } else if denied {
+            "denied"
+        } else {
+            "releasing"
+        },
+        managed::now(),
+    );
     let cancelled = line.cancel().await;
     let _ = send(if denied {
         LineEvent::Denied
@@ -218,6 +246,7 @@ async fn listen(
     cancelled.and(result).map(|()| release)
 }
 struct Active {
+    proof: watch::Receiver<managed::Proof>,
     contract: RadarContract,
     cancel: oneshot::Sender<()>,
     task: JoinHandle<Result<Release>>,
@@ -361,6 +390,7 @@ async fn fetch(
     queue: Queue,
     period: Duration,
     busy: Arc<AtomicBool>,
+    managed_page: Option<managed::Page>,
 ) -> Fetch {
     let result = async {
         if busy.load(Ordering::Acquire) || !queue.background_ready() {
@@ -373,7 +403,11 @@ async fn fetch(
             let Some(_slot) = queue.try_slot().await else {
                 return Ok(None);
             };
-            peer.radar_history_contract(&job.symbol, &job.venue).await?
+            if let Some(page) = &managed_page {
+                peer.selected_reference(&page.binding, page.expired).await?
+            } else {
+                peer.radar_history_contract(&job.symbol, &job.venue).await?
+            }
         };
         let identity = Identity::confirmed(&target).ok_or(MarketError::UnconfirmedContract)?;
         if !identity.matches(&job.venue, job.con_id) {
@@ -513,6 +547,8 @@ async fn session(
     let gate = &lane.gate;
     let options = cfg.ib.as_ref().unwrap();
     let mut day = plans.borrow().day;
+    let mut poller = managed::Poller::new();
+    let mut refusals = BTreeMap::new();
     let mut lines = BTreeMap::<String, Active>::new();
     let mut pages = JoinSet::<Page>::new();
     let mut background = JoinSet::<Fetch>::new();
@@ -608,7 +644,26 @@ async fn session(
                 }
                 _=pace.tick()=>{}
             }
-            let plan=plans.borrow_and_update().clone();
+            let mut plan=plans.borrow_and_update().clone();
+            let mut budget=cfg.budget.available();
+            let mut slots=3;
+            if let Some(managed)=&plan.managed {
+                let ns=managed::now();
+                budget=managed.ceiling;
+                slots=managed.history_slots;
+                if managed.expires<=ns {
+                    plan.lines.clear();
+                    slots=0;
+                }else {
+                    plan.lines.retain(|s|managed.live(s).is_some_and(|b|b.valid(ns)));
+                    refusals.retain(|s,_|blocked.contains_key(s)&& !lines.contains_key(s));
+                    poller.tick(market.clone(),managed,|session|{
+                        lines.values().filter_map(|line|
+                            line.contract.binding().map(|b|managed::observed(b,*line.proof.borrow(),session)))
+                        .chain(refusals.values().map(|(b,status)|managed::observed(b,*status,session))).collect()
+                    });
+                }
+            }
             let idle=!plan.run && background.is_empty() && pending.is_none()
                 && !queue.is_some_and(|q|q.ready(60_000));
             if *stop.borrow()||tx.is_closed()||idle{return Ok(())}
@@ -622,7 +677,7 @@ async fn session(
             }
             // Old journals and replay plans have no authority on this peer.
             if plan.scan || !plan.backfill.is_empty() || !plan.scanner_ids.is_empty()
-                || plan.lines.iter().any(|s| !cfg.live_reference(s, day)) {
+                || plan.managed.is_none() && plan.lines.iter().any(|s| !cfg.live_reference(s, day)) {
                 return Err(MarketError::InvalidConfiguration);
             }
             if scanner_started && !plan.scan {
@@ -633,9 +688,15 @@ async fn session(
                 scanning.spawn(scans::run(market.clone(),day,scan.clone(),tx.clone(),scan_stop.clone()));
             }
             // Wait for the previous request to be cancelled before reusing a slot.
-            if let Some(s)=lines.iter().find(|(s,l)| !plan.lines.contains(*s)||l.task.is_finished()).map(|(s,_)|s.clone()){
+            if let Some(s)=lines.iter().find(|(s,l)| !plan.lines.contains(*s)||l.task.is_finished()||
+                    l.contract.binding()!=plan.managed.as_ref().and_then(|p|p.live(s))).map(|(s,_)|s.clone()){
                 let active=lines.remove(&s).unwrap();
-                if active.task.is_finished(){blocked.insert(s,Instant::now());}
+                if active.task.is_finished(){
+                    if let Some(b)=active.contract.binding(){
+                        refusals.insert(s.clone(),(b.clone(),*active.proof.borrow()));
+                    }
+                    blocked.insert(s,Instant::now());
+                }
                 match active.close().await?{
                     Release::Limit=>{
                         busy.store(true,Ordering::Release);
@@ -673,7 +734,8 @@ async fn session(
                     }
                     let admission=async{
                         let target=result?;
-                        if lines.values().any(|v|v.contract.con_id()==target.con_id()){
+                        if target.binding()!=plan.managed.as_ref().and_then(|p|p.live(&s)) ||
+                            lines.values().any(|v|v.contract.con_id()==target.con_id()){
                             return Err(MarketError::UnconfirmedContract);
                         }
                         let started=std::time::Instant::now();
@@ -681,13 +743,17 @@ async fn session(
                             observations::emit(Source::IbkrSubscription,Outcome::from(error),Some(started),Default::default());
                         })?;
                         let (cancel,rx)=oneshot::channel();
-                        let task=tokio::spawn(listen(subscription,day,s.clone(),tx.clone(),rx,started));
-                        Ok(Active{contract:target,cancel,task})
+                        let (publish,proof)=watch::channel(managed::Proof("confirmed",managed::now()));
+                        let task=tokio::spawn(listen(subscription,day,s.clone(),tx.clone(),rx,started,publish));
+                        Ok(Active{contract:target,cancel,task,proof})
                     }.await;
                     match admission {
                         Ok(active)=>{lines.insert(s.clone(),active);}
                         Err(MarketError::NotEntitled|MarketError::UnconfirmedContract|MarketError::InvalidRequest|MarketError::Timeout|MarketError::ExpiredContract)=>{
                             blocked.insert(s.clone(),Instant::now());
+                            if let Some(b)=plan.managed.as_ref().and_then(|p|p.live(&s)){
+                                refusals.insert(s.clone(),(b.clone(),managed::Proof("denied",managed::now())));
+                            }
                             let _=tx.send(Event::Line(day,s,LineEvent::Denied)).await;
                         }
                         Err(e)=>return Err(e),
@@ -697,23 +763,28 @@ async fn session(
             // Contract metadata is independent of finite history. No failed
             // lookup or backlog can starve already subscribed instruments.
             if confirming.is_empty()&&let Some(s)=plan.lines.iter().find(|s|!lines.contains_key(*s)&&!blocked.contains_key(*s)){
-                if lines.len()>=cfg.budget.available(){return Err(MarketError::InvalidConfiguration)}
+                if lines.len()>=budget{return Err(MarketError::InvalidConfiguration)}
                 let peer=market.clone();
                 let venue=options.venues.get(s).cloned();
                 let symbol=s.clone();
                 busy.store(true,Ordering::Release);
+                let bound=plan.managed.as_ref().and_then(|p|p.live(&symbol)).cloned();
                 confirming.spawn(async move{
-                    let result=peer.radar_contract(&symbol,venue.as_deref()).await;
+                    let result=if let Some(binding)=bound{
+                        peer.selected_reference(&binding,false).await
+                    }else{
+                        peer.radar_contract(&symbol,venue.as_deref()).await
+                    };
                     (symbol,result)
                 });
             }
-            let hold=Instant::now()<limited_until || pressure(&plan,lines.len(),cfg.budget.available(),!confirming.is_empty());
+            let hold=Instant::now()<limited_until || pressure(&plan,lines.len(),budget,!confirming.is_empty());
             busy.store(hold,Ordering::Release);
             let now=Clock::at(Utc::now(),cfg);
-            if now.day!=day||pages.len()+background.len()>=3||Instant::now()<page_at||queue.is_some_and(|q|!q.can_dispatch()){continue}
+            if now.day!=day||pages.len()+background.len()>=slots||Instant::now()<page_at||queue.is_some_and(|q|!q.can_dispatch()){continue}
             let at=Instant::now();
             let due=lines.iter()
-                .filter(|(s,_)|now.monitor() && now.settled()>570 && finance_ib::market::REFERENCE_INDEX_ROOTS.contains(&s.as_str()) && !current.contains(*s) && !plan.history_stopped.contains(*s) && attempted.due(s,at))
+                .filter(|(s,_)|now.monitor() && now.settled()>570 && plan.managed.is_none() && finance_ib::market::REFERENCE_INDEX_ROOTS.contains(&s.as_str()) && !current.contains(*s) && !plan.history_stopped.contains(*s) && attempted.due(s,at))
                 .min_by_key(|(s,_)|attempted.requested.get(*s).copied());
             let (name,target,backfill)=if let Some((s,active))=due{
                 attempted.requested.insert(s.clone(),at);
@@ -731,11 +802,12 @@ async fn session(
                     match rx.try_recv(){
                         Err(oneshot::error::TryRecvError::Empty)=>continue,
                         Ok(Some(job))=>{
-                            if job.day==day && !current.insert(job.symbol.clone()) {
+                            let binding=plan.managed.as_ref().and_then(|p|p.page(&job.symbol,job.day)).cloned();
+                            if plan.managed.is_some() && binding.is_none() || job.day==day && !current.insert(job.symbol.clone()) {
                                 let _=q.tx.send(Command::Defer(job)).await;
                             } else {
                                 page_at=Instant::now()+Duration::from_millis(400);
-                                background.spawn(fetch(market.clone(),job,gate.clone(),q.clone(),Duration::from_millis(opts.interval_ms as u64),busy.clone()));
+                                background.spawn(fetch(market.clone(),job,gate.clone(),q.clone(),Duration::from_millis(opts.interval_ms as u64),busy.clone(),binding));
                             }
                         }
                         _=>{}

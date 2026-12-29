@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 from ..core.market_protocol import U64Text
 from ..data_layer.history_storage import external, private
+from ..core.market_policy import cash_instrument
 from .execution_checks import Halt, require
 from .execution_layer import Book, money
 
@@ -113,11 +114,7 @@ class Equity:
 
     @staticmethod
     def supports(symbol):
-        return isinstance(symbol, str) and bool(
-            re.fullmatch(
-                r"[A-Z][A-Z0-9-]{0,15}\.(XNYS|XNAS|ARCX|ARCA|NASDAQ|NYSE)", symbol
-            )
-        )
+        return isinstance(symbol, str) and cash_instrument(symbol)
 
     @classmethod
     def instrument(cls, name):
@@ -222,6 +219,15 @@ class Option:
     strike: str
     right: str
 
+    @property
+    def native_id(self):
+        self.key()
+        from ..core.option_contract import OptionContract
+
+        return OptionContract(
+            self.root, self.expiration, int(Decimal(self.strike) * 1000), self.right
+        ).contract_id
+
     def key(self):
         require(
             isinstance(self.root, str)
@@ -320,6 +326,29 @@ class Options:
             "wrong_quote_source",
         )
         return row
+
+    def verified_book(
+        self, contract: Option, *, catalog: Path, version: str, multiplier: int
+    ) -> Book:
+        """Prove the same identity and terms at the tick and at each reservation check."""
+        from ..data_layer.option_terms import OptionTerms
+
+        def checked():
+            row = self.latest(contract)
+            at = U64Text(row["quote"]["ts_event"]).integer
+            terms = OptionTerms(catalog).window(
+                contract.native_id, at, time.time_ns() + 1
+            )
+            require(
+                terms.version == version
+                and terms.multiplier == multiplier
+                and type(multiplier) is int
+                and bool(version),
+                "unknown_multiplier",
+            )
+            return row
+
+        return _checked(checked, option=True)
 
     def book(self, contract: Option) -> Book:
         require(isinstance(contract, Option), "invalid_contract")

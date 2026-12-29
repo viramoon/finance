@@ -43,6 +43,7 @@ def listing(symbol: str, venue: str, asset: str, con_id: str = "") -> Listing:
     if (
         not SYMBOL.fullmatch(symbol)
         or symbol in INDICES
+        or re.search(r"-[0-9]{6,8}$", symbol)
         or ("-" in symbol and symbol.partition("-")[0] in FUTURE_VENUES)
         or re.fullmatch(r"D?U[0-9]+", symbol)
         or not re.fullmatch(r"[A-Z][A-Z0-9]{0,15}", venue)

@@ -2,7 +2,10 @@
 
 mod ib;
 mod reference;
-pub use reference::{breadth_components, future_spec, index_venue, signed_reference};
+pub use reference::{
+    breadth_components, dated_candidate, future_spec, index_venue, listing_underlying,
+    morning_series, resident_future, resident_index, signed_reference,
+};
 
 use crate::historical::OptionMinuteBar;
 use async_trait::async_trait;
@@ -13,8 +16,8 @@ use std::{ops::Range, path::Path};
 
 pub(crate) use ib::request_notice_kind as market_notice_kind;
 pub use ib::{
-    PaperDepthSubscription, PaperMarket, RadarContract, ScannerCode, ScannerListing, ScannerStream,
-    option_market_date, option_market_time,
+    Binding, Details, PaperDepthSubscription, PaperMarket, RadarContract, ScannerCode,
+    ScannerListing, ScannerStream, discovery, option_market_date, option_market_time,
 };
 
 /// Cash index identities recognized by the radar contract adapter.

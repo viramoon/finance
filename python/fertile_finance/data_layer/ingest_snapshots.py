@@ -18,6 +18,7 @@ from urllib.parse import urlencode
 import zlib
 
 from .backfill import dispatch
+from ..core.option_contract import ALIASES
 from ..core.source_events import observe
 from ..core.market_protocol import DecimalText, U64Text
 from .history_archive import History, PublicationBudget
@@ -391,10 +392,8 @@ def daily_coverage(base: Path, start: date, end: date) -> list[dict]:
 # Match finance_collector::radar::underlying. The contract identifier retains
 # the exchange root even when the strategy reads one underlying partition.
 ROOT_GROUPS = {
-    "SPX": ("SPX", "SPXW", "SPXPM", "SPXQ"),
-    "VIX": ("VIX", "VIXW"),
-    "NDX": ("NDX", "NDXP"),
-    "RUT": ("RUT", "RUTW"),
+    symbol: (symbol, *(root for root, target in ALIASES.items() if target == symbol))
+    for symbol in sorted(set(ALIASES.values()))
 }
 _UNDERLYING = (
     "CASE root "

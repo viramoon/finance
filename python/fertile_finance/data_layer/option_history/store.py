@@ -14,16 +14,19 @@ import sqlite3
 import shutil
 import stat
 
+from ...core.market_policy import POLICY
 from ...core.market_protocol import DecimalText
 from ...core.option_contract import ALIASES as ALIASES, ROOT
 from ..history_partitions import TOKEN, canonical, document, sessions
 from ..history_storage import directory, external, file_version, private
+from ..option_terms import OptionTerms, Terms
+from . import repair
 from ..ingest_minutes import OPTIONS, ledger, session_for
 
 NAME = "options-v1.sqlite"
 LEASE = "options-writer"
 SCHEMA = Path(__file__).resolve().parents[4] / "sql/option-research.sql"
-MORNING = {"SPX", "VIX", "VIXW", "NDX", "RUT"}
+MORNING = set(POLICY["morning"])
 VARIANTS = ("live", "ordered", "strict", "inclusive")
 MS = 1_000_000
 DAY = 86_400_000
@@ -95,10 +98,21 @@ class Settings:
     all_details: bool = False
     archive_config: str | None = None
 
+    # None is the old in-memory replay format. File-loaded plans are always strict,
+    # even when an older host did not provide a terms database.
+    contract_catalog: str | None = field(default=None, compare=False)
+
     def multiplier(self, root: str):
+        if self.contract_catalog is not None:
+            return None
         return self.multipliers.get(
             root, None if any(x.isdigit() for x in root) else 100
         )
+
+    def terms(self, reader: OptionTerms, name: str, at: int):
+        if self.contract_catalog is not None:
+            return reader.at(name, at)
+        return Terms(self.multiplier(name.partition(":")[0]), reason="legacy_replay")
 
     @classmethod
     def load(cls, path: Path):
@@ -112,8 +126,22 @@ class Settings:
         for flag in ("record_local", "derive_non_display", "display_live"):
             if obj.pop(flag, None) is not True:
                 raise ValueError("local option license required")
+        path_value = obj.setdefault("contract_catalog", "")
+        if not isinstance(path_value, str) or (
+            path_value
+            and (
+                not Path(path_value).is_absolute()
+                or Path(path_value).name != "contracts.sqlite"
+                or Path(path_value).resolve() != Path(path_value)
+            )
+        ):
+            raise ValueError("invalid terms path")
         roots = obj.get("focus")
-        if not isinstance(roots, list) or not 1 <= len(roots) <= 500:
+        if (
+            not isinstance(roots, list)
+            or len(roots) > 500
+            or (not roots and not obj.get("all_roots"))
+        ):
             raise ValueError("expected option focus list")
         obj["focus"] = tuple(root_name(x) for x in roots)
         hot = obj.get("intraday_ohlc", [])
@@ -177,6 +205,13 @@ class Settings:
         return canonical(identity)
 
     def projection_version(self):
+        return (
+            self.legacy_version()
+            if self.contract_catalog is None
+            else canonical(["terms.v2", self.legacy_version()]).decode()
+        )
+
+    def legacy_version(self):
         return canonical(
             [
                 self.premium,
@@ -394,7 +429,16 @@ def research(base: Path, cfg: Settings, *, write: bool):
             row = db.execute(
                 "SELECT license,settings FROM option_owner WHERE id=1 AND version=1"
             ).fetchone()
-            if not row or tuple(row) != (cfg.license, cfg.projection_version()):
+            if row and write and cfg.contract_catalog is not None:
+                with db:
+                    repair.update(db, cfg, tuple(row))
+                row = db.execute(
+                    "SELECT license,settings FROM option_owner WHERE id=1 AND version=1"
+                ).fetchone()
+            accepted = {cfg.projection_version()}
+            if not write:
+                accepted.add(canonical(["terms.v2", cfg.legacy_version()]).decode())
+            if not row or row[0] != cfg.license or row[1] not in accepted:
                 raise ValueError("incompatible option owner or settings")
             if write:
                 apply_scope(db, cfg)

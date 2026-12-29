@@ -184,7 +184,7 @@ WAL 的 `records[].event` 和投影的 `record.event` 保留原始 `schema_versi
 
 `GET /api/v1/factors/screener` 在排行给出全截面直方图。以 `factor_id`、`version` 与 `universe` 下推取单组明细。`GET /api/v1/factors/correlations` 按固定 `corr_matrix_ref`、`row_start`、`column_start` 和 `limit` 只读矩阵上三角。评价序列、授权、大报告分页和错误码见[私有研究与账户读快照](research-views.md)。
 
-`GET /api/v1/market/radar/option-overlay` 可带同期可见的 `term_structure` 与 `smile_points`。`GET /api/v1/market/radar/coverage` 及研究元数据可带 UTC 半开区间 `gap_spans`。只有明确时段和许可证据才能给出缺口原因，查询不启动新订阅。
+`GET /api/v1/market/radar/option-overlay` 的底层、交易根、资产类别、参考来源和金额覆盖见[合约手册](market-contracts.md)。响应可带同期可见的 `term_structure` 与 `smile_points`。`GET /api/v1/market/radar/coverage` 及研究元数据可带 UTC 半开区间 `gap_spans`。只有明确时段和许可证据才能给出缺口原因，查询不启动新订阅。
 
 ## 主图行情与指标
 
@@ -365,7 +365,7 @@ GET /api/v1/backtests/by-key 使用提交时的同一 `Idempotency-Key` 请求�
 
 ## 市场雷达
 
-参考行兼容新增可选 `l1`，字段、宽度和时钟见[静态参考合约](integrations/market-radar.md#静态参考合约)。旧筛选继续解析，冻结的扫描与股票池不产生新结果。
+参考行兼容新增可选 `l1`，字段、宽度和时钟见[参考合约](integrations/market-radar.md)。旧筛选继续解析，冻结的扫描与股票池不产生新结果。
 
 私有接口 `GET /api/v1/market/radar` 和 `GET /api/v1/market/radar/interest` 由显式配置的本地投影提供。筛选、分页、授权、两日公布值和盘后复盘口径见[市场雷达](integrations/market-radar.md)。
 

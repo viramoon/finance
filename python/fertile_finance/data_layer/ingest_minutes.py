@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from ..core.market_policy import FUTURES
 from ..core.epoch import unix_nanos
 from ..core.atomic_file import create_new
 from ..core.historical_types import future_spec as future_spec
@@ -498,7 +499,8 @@ def _dbn_minutes(path, session, symbol, raw_symbol, instrument_id):
         not raw_symbol
         or not (
             code := re.fullmatch(
-                ("SR3" if root == "SOFR" else root) + r"([FGHJKMNQUVXZ])([0-9]{1,2})",
+                re.escape(FUTURES.get(root, {}).get("class", root))
+                + r"([FGHJKMNQUVXZ])([0-9]{1,2})",
                 raw_symbol,
             )
         )
@@ -511,7 +513,7 @@ def _dbn_minutes(path, session, symbol, raw_symbol, instrument_id):
         raise ValueError("unsupported expiry")
     # These contracts expire in their quoted delivery month. Others (e.g.
     # CL and SR3) may expire in a different month and require reviewed mapping.
-    if root in {"ES", "NQ", "RTY", "YM", "6E", "ZN", "ZB", "GC"} and (
+    if FUTURES[root]["model"] in {"quarter", "fx", "metal"} and (
         code[1] != "FGHJKMNQUVXZ"[spec[1].month - 1]
         or not str(spec[1].year).endswith(code[2])
     ):

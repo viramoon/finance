@@ -886,8 +886,9 @@ def _validate_option_identity(
     expiry_date: str,
     strike: Decimal | str | int,
     right: str,
-    multiplier: Decimal | str | int,
-) -> tuple[Decimal, Decimal]:
+    multiplier: Decimal | str | int | None,
+    quote_evidence: bool = False,
+) -> tuple[Decimal, Decimal | None]:
     _check_stable_id(contract_id, field_name="contract_id")
     _check_root_symbol(listing_root)
     _check_stable_id(underlying_id, field_name="underlying_id")
@@ -897,6 +898,8 @@ def _validate_option_identity(
     strike_dec = parse_exact_decimal(
         strike, field_name="strike", allow_negative=False, allow_zero=False
     )
+    if quote_evidence and multiplier is None:
+        return strike_dec, None
     mult_dec = parse_exact_decimal(
         multiplier, field_name="multiplier", allow_negative=False, allow_zero=False
     )
@@ -1007,7 +1010,7 @@ class OptionQuoteRecord:
     expiry_date: str
     strike: Decimal
     right: str
-    multiplier: Decimal
+    multiplier: Decimal | None
     bid_px: Decimal
     ask_px: Decimal
     bid_size: Decimal | None
@@ -1043,6 +1046,7 @@ class OptionQuoteRecord:
             strike=self.strike,
             right=self.right,
             multiplier=self.multiplier,
+            quote_evidence=True,
         )
         bid = parse_exact_decimal(
             self.bid_px, field_name="bid_px", allow_negative=False, allow_zero=True
@@ -1105,6 +1109,8 @@ class OptionQuoteRecord:
             return "unsealed"
         if self.conflict is not False or self.correction is not False:
             return "unknown_audit"
+        if self.multiplier is None:
+            return "unknown_multiplier"
         if self.quote_kind != "nbbo":
             return "not_independent"
         if self.bid_px <= 0 or self.ask_px <= 0:

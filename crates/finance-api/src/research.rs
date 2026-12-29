@@ -124,6 +124,22 @@ mod tests {
     }
 
     #[test]
+    fn dated_names_cannot_become_equity_jobs() {
+        for name in [
+            "ES-20270319",
+            "HG-202702",
+            "6J-20270319",
+            "ALT-20270930",
+            "VX-WEEK",
+            "INDU",
+        ] {
+            let symbol = format!("{name}.XNYS");
+            assert!(!tradable_instrument(&symbol), "{symbol}");
+        }
+        assert!(tradable_instrument("BRK-B.XNYS"));
+    }
+
+    #[test]
     fn window_json_supports_existing_jobs_and_new_decimal_metrics() {
         let previous = json!({
             "requested_years": 50,
@@ -274,7 +290,10 @@ pub fn instrument_valid(id: &str) -> bool {
 // Historical reviews validate identifier syntax only. A new job must also
 // reject known reference indices mislabeled as XNYS equities.
 pub(crate) fn tradable_instrument(id: &str) -> bool {
-    instrument_valid(id) && !crate::radar::is_reference_index(id.trim_end_matches(".XNYS"))
+    let ticker = id.trim_end_matches(".XNYS");
+    instrument_valid(id)
+        && !crate::radar::is_reference_index(ticker)
+        && !finance_ib::market::dated_candidate(ticker)
 }
 
 fn catalog_error(err: impl std::fmt::Display) -> ApiError {

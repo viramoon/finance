@@ -49,6 +49,8 @@ import time
 from typing import Any, Protocol, runtime_checkable
 import uuid
 
+from ..core.market_policy import cash_instrument
+from ..domain.capital import notional
 from ..domain.accounting import fmt
 from ..domain.subaccount_ledger import (
     LEDGER_CONTEXT,
@@ -3160,10 +3162,12 @@ class SubAccountCoordinator:
             if parent_prof is None:
                 return "missing_parent_risk_profile"
             with localcontext(LEDGER_CONTEXT):
-                total_notional = (
-                    parent_order.limit_price
-                    * parent_order.multiplier
-                    * parent_order.total_quantity
+                if not cash_instrument(parent_order.symbol):
+                    return "unverified_instrument"
+                total_notional = notional(
+                    parent_order.total_quantity,
+                    parent_order.limit_price,
+                    parent_order.multiplier,
                 )
                 if total_notional > parent_prof.max_order_notional:
                     return "parent_max_order_notional_exceeded"
@@ -3444,23 +3448,29 @@ class SubAccountCoordinator:
                 ).fetchone()
 
         # 2. Unknown or missing tracking_id -> route to external_unassigned & quarantine scope!
-        if parent_row is None:
+        if parent_row is None or not cash_instrument(fill.symbol):
+            # Record the original callback and quarantine it without inventing a
+            # stock position/cash debit for a derivative or unknown identity.
+            unresolved = not cash_instrument(fill.symbol)
+            if unresolved:
+                quarantine_scope = "account"
             signed_qty = (
                 Decimal(fill.filled_quantity)
                 if fill.side == "buy"
                 else -Decimal(fill.filled_quantity)
             )
-            self.risk_engine.record_external_manual_fill(
-                aid,
-                fill_id=fill.broker_fill_id,
-                at_ms=fill.at_ms,
-                symbol=fill.symbol,
-                quantity=signed_qty,
-                fill_price=fill.fill_price,
-                fee=ZERO if fill.broker_fee is None else fill.broker_fee,
-                quarantine=(quarantine_scope == "account"),
-                now_ns=ts,
-            )
+            if not unresolved:
+                self.risk_engine.record_external_manual_fill(
+                    aid,
+                    fill_id=fill.broker_fill_id,
+                    at_ms=fill.at_ms,
+                    symbol=fill.symbol,
+                    quantity=signed_qty,
+                    fill_price=fill.fill_price,
+                    fee=ZERO if fill.broker_fee is None else fill.broker_fee,
+                    quarantine=(quarantine_scope == "account"),
+                    now_ns=ts,
+                )
             with self.risk_engine._immediate_tx() as db:
                 db.execute(
                     """

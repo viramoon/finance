@@ -23,6 +23,8 @@ import threading
 import time
 from typing import Iterator
 
+from ..core.market_policy import cash_instrument
+from ..domain.capital import notional
 from ..domain.accounting import Instrument, fmt
 from ..domain.subaccount_ledger import (
     BPS_DIVISOR,
@@ -1835,7 +1837,7 @@ class SubAccountRiskEngine:
                 )
 
         with self._immediate_tx() as db, localcontext(LEDGER_CONTEXT):
-            order_notional = Decimal(qty) * limit_px * mult
+            order_notional = notional(Decimal(qty), limit_px, mult)
             required_cash = order_notional + est_fee if side == "buy" else ZERO
             day_key = _utc_day_key(now)
 
@@ -1948,6 +1950,11 @@ class SubAccountRiskEngine:
 
             if dup is not None:
                 return block("duplicate_tracking_id")
+
+            # This reservation book settles by moving gross stock cash. Never let
+            # an unverified first leg establish terms for the entire account.
+            if not cash_instrument(sym) or mult < ONE:
+                return block("unverified_instrument")
 
             # All holdings and reservations for the same instrument must
             # agree on the multiplier before calculating or reserving risk.

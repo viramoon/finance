@@ -8,7 +8,7 @@ use super::{
     session::{Clock, prior},
     store::{Archive, Journal},
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::NaiveDate;
 use finance_collector::radar::{
     bars::{self, Scan},
@@ -442,7 +442,12 @@ impl State {
             f.eligible_zero_volume = f
                 .eligible_zero_volume
                 .saturating_add(p.eligible_zero_volume);
-            f.gross = f.gross.saturating_add(p.gross);
+            f.gross = f
+                .gross
+                .checked_add(p.gross)
+                .context("option premium overflow")?;
+            f.priced_contracts = f.priced_contracts.saturating_add(p.priced_contracts);
+            f.unpriced_contracts = f.unpriced_contracts.saturating_add(p.unpriced_contracts);
             f.last_ms = f.last_ms.max(p.last_ms);
             f.alert_count = f.alert_count.saturating_add(p.alert_count);
             if p.catalyst_ms.is_some() && p.catalyst_ms >= f.catalyst_ms {
@@ -1053,16 +1058,25 @@ impl State {
         let mut slots = std::collections::BTreeMap::new();
         self.overflow = 0;
         self.ranked.clear();
-        for symbol in self
-            .cfg
-            .locked
-            .iter()
-            .chain(self.cfg.core.difference(&self.cfg.locked))
-        {
-            if !self.cfg.live_reference(symbol, self.day) {
-                continue;
+        target.managed =
+            super::managed::current(&self.cfg, now.utc.timestamp_nanos_opt().unwrap_or(i64::MAX));
+        let mut limit = capacity;
+        let symbols: Vec<_> = if let Some(plan) = &target.managed {
+            if self.limit.is_none() {
+                limit = plan.ceiling;
             }
-            let locked = self.cfg.locked.contains(symbol);
+            plan.lines.iter().map(|b| b.name.clone()).collect()
+        } else {
+            self.cfg
+                .locked
+                .iter()
+                .chain(self.cfg.core.difference(&self.cfg.locked))
+                .filter(|symbol| self.cfg.live_reference(symbol, self.day))
+                .cloned()
+                .collect()
+        };
+        for symbol in &symbols {
+            let locked = target.managed.is_none() && self.cfg.locked.contains(symbol);
             let group = if locked {
                 RadarGroup::Locked
             } else {
@@ -1079,7 +1093,7 @@ impl State {
             if self.pool.blocked_until.contains_key(symbol) {
                 continue;
             }
-            if slots.len() >= capacity {
+            if slots.len() >= limit {
                 self.overflow += 1;
                 continue;
             }
@@ -1103,13 +1117,12 @@ impl State {
             }
         }
         self.pool.slots = slots;
-        target.run = !target.lines.is_empty();
+        target.run = !target.lines.is_empty()
+            || target.managed.as_ref().is_some_and(|p| !p.roots.is_empty());
         let mut others = self
             .universe
             .iter()
-            .filter(|(s, c)| {
-                !self.cfg.live_reference(s, self.day) && (c.expiring || c.flow.alert_count > 0)
-            })
+            .filter(|(s, c)| !symbols.contains(s) && (c.expiring || c.flow.alert_count > 0))
             .map(|(s, c)| {
                 (
                     s.clone(),
@@ -1264,7 +1277,15 @@ impl State {
                 flow_at: c.flow.last_ms,
                 alert_count: c.flow.alert_count,
                 zero_volume: c.flow.zero_volume.to_string(),
-                gross_premium: exact(c.flow.gross),
+                gross_premium: if c.flow.unpriced_contracts == 0 {
+                    exact(c.flow.gross)
+                } else {
+                    String::new()
+                },
+                known_premium: (c.flow.priced_contracts > 0).then(|| exact(c.flow.gross)),
+                priced_contracts: c.flow.priced_contracts.to_string(),
+                unpriced_contracts: c.flow.unpriced_contracts.to_string(),
+                amount_reason: (c.flow.unpriced_contracts > 0).then(|| "unknown_multiplier".into()),
                 selected_since: selected.map(|a| a.since_ms),
                 state,
                 price: quote.map(|v| v.1.clone()),

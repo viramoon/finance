@@ -1,0 +1,361 @@
+"""Bounded host refresh. Reads private evidence, never opens a broker connection."""
+
+import argparse
+from contextlib import closing
+from datetime import date
+import json
+from pathlib import Path
+import sqlite3
+import time
+from typing import Any
+
+from ..core.contract_spec import (
+    SECOND,
+    Unverified,
+    canonical,
+    fingerprint,
+    require,
+    time_ns,
+)
+from ..core.market_policy import FUTURES, INDEXES, POLICY_ID
+from ..data_layer.contract_catalog import ContractCatalog
+from ..data_layer.reference_details import discover
+from ..data_layer.reference_queue import HistoryQueue, HistoryScope
+from ..domain.reference_plan import Capacity, Grant, authorized, select
+from .reference_controller import Controller, Receipt
+
+
+def _input(path: Path):
+    require(
+        path.is_file()
+        and path.absolute() == path.resolve()
+        and not path.stat().st_mode & 0o077
+        and path.stat().st_nlink == 1
+        and path.stat().st_size <= 32 * 1024 * 1024,
+        "missing_evidence",
+    )
+    return json.loads(path.read_bytes())
+
+
+def _grant_ends(grants, account, api, specs, now, monitors):
+    result = {}
+    for purpose in ("realtime", "monitor"):
+        eligible = authorized(specs, grants, account, api, now, purpose)
+        for s in specs:
+            uid = s.contract_id
+            if uid in eligible and (purpose == "realtime" or uid in monitors):
+                checks = [g for g in grants if g.permits(s, account, api, purpose, now)]
+                result[uid] = max(checks, key=lambda g: g.observed_ns).expires_ns
+    return result
+
+
+def _advance(queue, window, ledger, now):
+    if not ledger.is_file() or ledger.is_symlink():
+        return
+    # A session cannot be closed by the absence of a job. Closed holidays must
+    # be proved by the actual versioned venue calendar, never weekday arithmetic.
+    with closing(
+        sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True, timeout=1)
+    ) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.row_factory = sqlite3.Row
+        for page in window:
+            day = page["since"]
+            record = db.execute(
+                """SELECT j.state,j.con_id,j.expected,j.actual,j.updated_ns,j.cause,j.daily,j.symbol,j.asset
+                FROM jobs j JOIN handoff h ON h.id=1 AND h.version=1 AND h.ib_license=?
+                WHERE j.day=? AND j.symbol=? AND j.venue=? AND j.source='ibkr'""",
+                (page["scope"], day, page["name"], page["venue"]),
+            ).fetchone()
+            if (
+                record is None
+                or record["con_id"] != page["con_id"]
+                or record["asset"] != queue.catalog.version(page["version"]).asset
+                or not record["updated_ns"]
+                or record["updated_ns"] > now
+            ):
+                continue
+            state, cause = record["state"], record["cause"]
+            proof = fingerprint(dict(record))
+            if state in ("complete", "sparse"):
+                from ..data_layer.ingest_minutes import reference_session, MINUTE
+                from ..data_layer.ingest_archive import _settled_sparse_presence
+
+                try:
+                    session = reference_session(date.fromisoformat(day), page["name"])
+                    expected = (session.closes - session.opens) // MINUTE
+                    if (
+                        expected != record["expected"]
+                        or record["updated_ns"] < session.closes
+                    ):
+                        continue
+                    _settled_sparse_presence(record, expected)
+                except (TypeError, ValueError, KeyError, ArithmeticError):
+                    continue
+                queue.finish(
+                    page["key"],
+                    day,
+                    now,
+                    "complete" if record["actual"] else "no_trades",
+                    proof,
+                    owner=True,
+                )
+            elif state == "blocked" and cause in (
+                "outside_lifecycle",
+                "not_entitled",
+                "contract",
+            ):
+                result = "no_permission" if cause == "not_entitled" else "unavailable"
+                queue.finish(page["key"], day, now, result, proof, owner=True)
+
+
+def _history(evidence, scope, queue, selection, grants, now, ledger):
+    account, api = evidence["account"], evidence["api"]
+    all_specs = {s.contract_id: s for s in queue.catalog.find(now, source="ibkr")}
+    allowed = authorized(all_specs.values(), grants, account, api, now, "history")
+    keys = set()
+    blocked = {}
+    for uid, params in evidence.get("history", {}).items():
+        if uid not in all_specs or uid not in allowed:
+            blocked[uid] = "no_permission"
+            continue
+        spec = all_specs[uid]
+        try:
+            g = max(
+                (g for g in grants if g.permits(spec, account, api, "history", now)),
+                key=lambda g: g.observed_ns,
+            )
+            terms = HistoryScope(
+                **(
+                    params
+                    | {
+                        key: date.fromisoformat(params[key])
+                        for key in (
+                            "listing",
+                            "permitted",
+                            "earliest",
+                            "requested",
+                            "last",
+                        )
+                    }
+                    | {"valid_until": min(g.expires_ns, params["valid_until"])}
+                )
+            )
+            require(terms.license_id == scope, "wrong_license")
+            keys.add(queue.enqueue(spec, terms, now, urgent=uid in selection.desired))
+        except (KeyError, ValueError, TypeError) as exc:
+            blocked[uid] = (
+                str(exc) if isinstance(exc, Unverified) else "invalid_history_scope"
+            )
+    before = queue.window(selection.desired, now, keys)[0]
+    _advance(queue, before, ledger, now)
+    for page in queue.window(selection.desired, now, keys)[0]:
+        closure = (
+            evidence.get("closures", {}).get(page["identity"], {}).get(page["since"])
+        )
+        if (
+            closure
+            and time_ns(closure["available_ns"]) <= now
+            and closure["evidence"]
+            and closure["calendar"] == queue.catalog.version(page["version"]).calendar
+        ):
+            queue.finish(
+                page["key"],
+                page["since"],
+                now,
+                "no_trades",
+                closure["evidence"],
+                owner=True,
+            )
+    window, more, conflicts = queue.window(selection.desired, now, keys)
+    return window, dict(
+        queued=more, conflicts=len(conflicts), blocked=len(blocked), window=len(window)
+    )
+
+
+def refresh(path: Path, intent: dict, evidence: dict, now: int) -> dict[str, Any]:
+    require(
+        intent["schema"] == "market-intent.v1"
+        and intent["policy"] == POLICY_ID
+        and intent["generation"]
+        and intent["account"]
+        and evidence["schema"] == "reference-evidence.v1"
+        and evidence["account"] == intent["account"]
+        and evidence["api"] == intent["api"]
+        and time_ns(evidence["observed_ns"])
+        <= time_ns(now)
+        < time_ns(evidence["expires_ns"]),
+        "missing_account_evidence",
+    )
+    account, api = evidence["account"], evidence["api"]
+    roots = sorted(
+        {r for r in intent["roots"] if r in INDEXES or FUTURES.get(r, {}).get("depth")}
+    )
+    catalog = ContractCatalog(path)
+    controller = Controller(catalog)
+    previous = controller.current()
+    unresolved = {}
+    with closing(catalog.connect()) as db:
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS ib_details(root TEXT PRIMARY KEY,observed_ns INTEGER,body BLOB);
+            CREATE TABLE IF NOT EXISTS ib_line_snapshot(id INTEGER PRIMARY KEY CHECK(id=1),
+                observed_ns INTEGER,session TEXT,body TEXT);
+            CREATE TABLE IF NOT EXISTS owner_report(generation TEXT PRIMARY KEY,body BLOB);
+        """)
+        details = dict(
+            db.execute(
+                "SELECT root,body FROM ib_details WHERE observed_ns BETWEEN ? AND ?",
+                (now - 900 * SECOND, now),
+            )
+        )
+        snapshot = db.execute(
+            "SELECT session,body FROM ib_line_snapshot WHERE observed_ns BETWEEN ? AND ?",
+            (now - 15 * SECOND, now),
+        ).fetchone()
+    verified = set()
+    for root in roots:
+        if root not in details:
+            unresolved[root] = "waiting_details"
+            continue
+        accepted, rejected = discover(
+            catalog,
+            root,
+            json.loads(details[root]),
+            evidence.get("calendars", {}).get(root, []),
+            now,
+        )
+        if rejected or not accepted:
+            unresolved[root] = "invalid_details" if rejected else "empty_details"
+        verified.update(s.contract_id for s in accepted)
+    session, rows = snapshot or ("waiting", "[]")
+    observed = [Receipt(**row) for row in json.loads(rows)]
+    # Only the current line and revision can suspend a request. A stale
+    # negative callback must not veto a new contract with the same display name.
+    previous_lines = {line["identity"]: line for line in previous.get("lines", [])}
+    rejected = {
+        r.identity
+        for r in observed
+        if r.state in ("denied", "delayed", "silent")
+        and r.session == session
+        and (prior := previous_lines.get(r.identity)) is not None
+        and prior["version"] == r.version
+        and str(prior["con_id"]) == r.con_id
+        and prior["requested_ns"] <= r.at <= now
+    }
+    active = previous.get("active", [])
+    monitors = list(
+        dict.fromkeys(
+            uid
+            for field in ("positions", "orders", "in_flight")
+            for uid in evidence.get(field, [])
+        )
+    )
+    specs = [
+        s
+        for s in catalog.find(now, source="ibkr")
+        if s.contract_id in verified
+        or s.contract_id in active
+        or s.contract_id in monitors
+    ]
+    grants = [Grant(**row) for row in evidence["grants"]]
+    ends = _grant_ends(grants, account, api, specs, now, monitors)
+    # In absence of measurements count each finite page as one shared line.
+    capacity = Capacity(
+        min(intent["lines"], evidence["total"]),
+        evidence["other_peak"],
+        max(5, intent["reserve"]),
+    )
+    slots = min(3, max(0, capacity.total - capacity.other_peak - capacity.physical))
+    if evidence.get("history_lines") == "independent" and evidence.get("measurement"):
+        slots = 3
+    liquid = [
+        uid
+        for uid, q in evidence.get("liquid", {}).items()
+        if q.get("type") == "realtime"
+        and q.get("evidence")
+        and now - 90 * SECOND <= q["observed_ns"] <= now
+    ]
+    selection = select(
+        roots=roots,
+        specs=specs,
+        grants=grants,
+        account=account,
+        api=api,
+        at=now,
+        capacity=capacity,
+        monitors=monitors,
+        active=active,
+        liquid=liquid,
+        refused=rejected,
+    )
+    window, history = _history(
+        evidence,
+        intent["license"],
+        HistoryQueue(catalog),
+        selection,
+        grants,
+        now,
+        path.with_name("minutes-v1.sqlite"),
+    )
+    plan = controller.step(
+        selection,
+        at=now,
+        session=session,
+        observations=observed,
+        grant_ends=ends,
+        roots=roots,
+        history=window,
+        history_slots=slots,
+        intent=intent["generation"],
+        max_age=min(90 * SECOND, evidence["expires_ns"] - now),
+        disabled=intent.get("disabled", False),
+    )
+    report = dict(
+        asof=now,
+        expires=plan["expires"],
+        generation=plan["intent"],
+        policy=POLICY_ID,
+        configured=len(roots),
+        resolved=len(verified),
+        licensed=len(ends),
+        monitors=len(monitors),
+        monitoring_evidence=bool(evidence.get("monitoring_evidence")),
+        unavailable_monitors=len(
+            set(monitors) - (set(selection.monitors) & set(plan["targets"]))
+        ),
+        review=unresolved,
+        counts=plan["counts"],
+        allocation=plan["coverage"],
+        history_slots=plan["history_slots"],
+        constraints=dict(plan["reasons"]),
+        depth=selection.depth,
+        target_futures_met=plan["counts"]["realtime_futures"] >= 80,
+        unresolved_lines=len(rejected),
+        gaps=len(plan["gaps"]),
+        history=history,
+        trade_enabled=False,
+        target_names=[selection.eligible[uid].name for uid in selection.desired],
+    )
+    with closing(catalog.connect()) as db, db:
+        db.execute(
+            "INSERT OR IGNORE INTO owner_report VALUES(?,?)",
+            (fingerprint(plan), canonical(report)),
+        )
+    return report
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    for flag in ("catalog", "intent", "evidence"):
+        p.add_argument("--" + flag, type=Path, required=True)
+    args = p.parse_args()
+    try:
+        refresh(
+            args.catalog, _input(args.intent), _input(args.evidence), time.time_ns()
+        )
+    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+        raise SystemExit("reference_evidence_pending") from None
+
+
+if __name__ == "__main__":
+    main()

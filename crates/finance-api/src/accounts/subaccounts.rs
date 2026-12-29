@@ -446,6 +446,11 @@ impl ScaledDec {
         Self(&self.0 - &other.0)
     }
 
+    fn quote_amount(&self, price: &Self, multiplier: &Self) -> Self {
+        // Keep the entire signed product until the fixed-scale reporting boundary.
+        Self((&self.0 * &price.0 * &multiplier.0) / (scale_factor() * scale_factor()))
+    }
+
     fn mul_nonneg_floor(&self, other: &Self) -> Self {
         Self((&self.0 * &other.0) / scale_factor())
     }
@@ -768,6 +773,14 @@ pub struct SubAccountHoldingView {
     pub asset: String,
     pub currency: String,
     pub quantity: MoneyText,
+    /// Native whole-contract units or shares. No margin inference from entry cost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantity_unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multiplier: Option<MoneyText>,
+    /// Signed local quote value. For options this is premium, not underlying exposure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark_amount: Option<MoneyText>,
     pub cost_basis: MoneyText,
     pub mark_price: Option<MoneyText>,
     pub market_value: Option<MoneyText>,
@@ -1597,10 +1610,17 @@ fn load_bucket_lots(
             .map_err(|_| unavailable())?;
         let px = ScaledDec::parse(&r.get::<_, String>(5).map_err(|_| unavailable())?)
             .map_err(|_| unavailable())?;
-        let basis = qty.mul_nonneg_floor(&px).mul_nonneg_floor(&mult);
-        let locked = qty.abs().mul_nonneg_floor(&px).mul_nonneg_floor(&mult);
+        let basis = qty.quote_amount(&px, &mult);
+        let locked = basis.abs();
 
         let entry = by_sym.entry(sym).or_default();
+        if !mult.is_positive()
+            || entry.mult.as_ref().is_some_and(|prior| {
+                prior != &mult || entry.asset != asset || entry.currency != cur
+            })
+        {
+            return Err(unavailable());
+        }
         entry.asset = asset;
         entry.currency = cur;
         entry.mult = Some(mult);
@@ -1640,25 +1660,40 @@ fn load_bucket_lots(
         }
         let cost = acc.cost.unwrap_or_else(ScaledDec::zero);
         let locked = acc.locked.unwrap_or_else(ScaledDec::zero);
-        let mult = acc.mult.unwrap_or_else(ScaledDec::one);
+        let mult = acc.mult.ok_or_else(unavailable)?;
+        let quantity_unit = match acc.asset.as_str() {
+            "stock" | "etf" => Some("share".to_owned()),
+            "future" | "option" | "fop" => Some("contract".to_owned()),
+            _ => None,
+        };
         total_cost = total_cost.add(&cost);
         total_locked = total_locked.add(&locked);
         qty_map.insert(sym.clone(), qty.clone());
 
         if let Some(mark) = marks.get(&sym) {
-            let mv = qty.mul_nonneg_floor(mark).mul_nonneg_floor(&mult);
+            let mv = qty.quote_amount(mark, &mult);
             let unreal = mv.sub(&cost);
             total_gross = total_gross.add(&mv.abs());
-            total_mv = total_mv.add(&mv);
+            // A future's signed quote amount is not cash equity. The legacy
+            // lot view cannot prove its settlement basis or margin balance.
+            let funded = !matches!(acc.asset.as_str(), "future" | "fop");
+            if funded {
+                total_mv = total_mv.add(&mv);
+            } else {
+                all_marked = false;
+            }
             total_unreal = total_unreal.add(&unreal);
             holdings.push(SubAccountHoldingView {
                 symbol: sym,
                 asset: acc.asset,
                 currency: acc.currency,
                 quantity: qty.to_money_text()?,
+                quantity_unit,
+                multiplier: Some(mult.to_money_text()?),
+                mark_amount: Some(mv.to_money_text()?),
                 cost_basis: cost.to_money_text()?,
                 mark_price: Some(mark.to_money_text()?),
-                market_value: Some(mv.to_money_text()?),
+                market_value: funded.then(|| mv.to_money_text()).transpose()?,
                 unrealized_pnl: Some(unreal.to_money_text()?),
             });
         } else {
@@ -1669,6 +1704,9 @@ fn load_bucket_lots(
                 asset: acc.asset,
                 currency: acc.currency,
                 quantity: qty.to_money_text()?,
+                quantity_unit,
+                multiplier: Some(mult.to_money_text()?),
+                mark_amount: None,
                 cost_basis: cost.to_money_text()?,
                 mark_price: None,
                 market_value: None,
@@ -4694,4 +4732,36 @@ pub(super) fn routes() -> Router<AppState> {
             post(execution_stop_new_orders),
         )
         .layer(DefaultBodyLimit::max(MAX_CONTROL_BODY))
+}
+
+#[cfg(test)]
+mod contract_display {
+    use super::*;
+
+    #[test]
+    fn units_do_not_scale_native_quantity_or_derive_margin() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE sub_account_lots(account_id TEXT,bucket_id TEXT,lot_id INTEGER,instrument_symbol TEXT,asset TEXT,currency TEXT,multiplier TEXT,remaining_qty TEXT,entry_price TEXT);
+         INSERT INTO sub_account_lots VALUES('parent','child',1,'leg','future','USD','50','1','6000');
+         INSERT INTO sub_account_lots VALUES('parent','child',2,'call','option','USD','100','1','5');").unwrap();
+        let marks = BTreeMap::from([
+            ("leg".to_owned(), ScaledDec::parse("6000.25").unwrap()),
+            ("call".to_owned(), ScaledDec::parse("5.25").unwrap()),
+        ]);
+        let result = load_bucket_lots(&db, "parent", "child", &marks)
+            .ok()
+            .expect("valid contract lots");
+        assert!(result.market_value.is_none());
+        let holdings = serde_json::to_value(result.holdings).unwrap();
+        assert!(holdings[1]["market_value"].is_null());
+        assert_eq!(holdings[0]["mark_amount"], "525");
+        assert_eq!(holdings[0]["unrealized_pnl"], "25");
+        assert_eq!(holdings[1]["quantity"], "1");
+        assert_eq!(holdings[1]["quantity_unit"], "contract");
+        assert_eq!(holdings[1]["multiplier"], "50");
+        assert_eq!(holdings[1]["mark_amount"], "300012.5");
+        assert_eq!(holdings[1]["unrealized_pnl"], "12.5");
+        db.execute("INSERT INTO sub_account_lots VALUES('parent','child',3,'leg','future','USD','1','1','6000')",[]).unwrap();
+        assert!(load_bucket_lots(&db, "parent", "child", &marks).is_err());
+    }
 }

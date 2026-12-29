@@ -6,8 +6,10 @@ from decimal import Decimal as D
 import json
 from time import time_ns
 
+from ...core.option_contract import tape_time_ns
+from ..option_terms import OptionTerms
 from ..ingest_continuity import hydrate
-from .analysis import amounts, merge_audit
+from .analysis import amounts, merge_audit, rebuild
 from .exposure import exposure, flip
 from .rows import dump
 from .store import close_minute, exact, last_trade, prior, writable
@@ -41,7 +43,18 @@ def materialize(db, cfg, day, root):
     previous = str(prior(d))
     hydrate(db, cfg, day, root)
     hydrate(db, cfg, previous, root)
-    mult = cfg.multiplier(root)
+    reader = OptionTerms(cfg.contract_catalog)
+    if (
+        cfg.contract_catalog is not None
+        and db.execute(
+            "SELECT 1 FROM amount_repairs WHERE day=? AND root=? AND completed_ns IS NULL",
+            (day, root),
+        ).fetchone()
+    ):
+        with db:
+            rebuild(db, cfg, day, root, 0, 86_400_000)
+    points = set()
+    unpriced = priced = 0
     evidence = db.execute(
         "SELECT * FROM source_days LEFT JOIN stream_status USING(day,root) WHERE day=? AND root=?",
         (day, root),
@@ -92,11 +105,25 @@ def materialize(db, cfg, day, root):
     projected = []
     for contract in keys:
         expiry, strike, right = contract
-        end = str(last_trade(root, date.fromisoformat(expiry)))
+        name = f"{root}:{expiry}:{strike}:{right}"
+        terms = cfg.terms(
+            reader,
+            name,
+            tape_time_ns(
+                day, max(end_ms - 1, 0) if end_ms else close_minute(d) * 60_000 - 1
+            ),
+        )
+        mult = terms.multiplier
+        points.add(mult)
+        end = terms.last or str(last_trade(root, date.fromisoformat(expiry)))
         curr = by_key.get(contract)
         oi = curr["oi"] if curr else None
         prev = older.get(contract)
         flow = totals.get(contract)
+        complete = bool(flow and not flow["unpriced"])
+        if flow:
+            unpriced += int(flow["unpriced"])
+            priced += int(flow["priced"])
         greek = (
             json.loads(curr["eod"] or curr["latest"])
             if curr and (curr["eod"] or curr["latest"])
@@ -155,6 +182,17 @@ def materialize(db, cfg, day, root):
                     )
                 )
         row = dict(
+            native_id=name,
+            spec_version=terms.version,
+            contract_id=terms.contract_id,
+            underlying_id=terms.underlying_id,
+            verified_last_trade=terms.last,
+            multiplier=mult,
+            amount_reason=("unknown_multiplier" if flow and not complete else None),
+            unpriced=exact(flow["unpriced"]) if flow else None,
+            known_premium=exact(flow["known_premium"])
+            if flow and flow["priced"]
+            else None,
             expiry=expiry,
             strike=exact(D(strike) / 1000),
             right=right,
@@ -167,9 +205,9 @@ def materialize(db, cfg, day, root):
             volume=eod_volume or (exact(flow["volume"]) if flow else None),
             tape_volume=exact(flow["volume"]) if flow else None,
             eod_volume=eod_volume,
-            premium=exact(flow["premium"]) if flow and mult else None,
-            buy=exact(flow["buy"]) if flow and mult else None,
-            sell=exact(flow["sell"]) if flow and mult else None,
+            premium=exact(flow["premium"]) if flow and complete else None,
+            buy=exact(flow["buy"]) if flow and complete else None,
+            sell=exact(flow["sell"]) if flow and complete else None,
             dealer=exact(flow["dealer"])
             if flow and flow["volume"] > flow["unknown"]
             else None,
@@ -202,7 +240,9 @@ def materialize(db, cfg, day, root):
         crossings=[],
         prior_date=previous,
         business_date=previous,
-        multiplier=mult,
+        multiplier=next(iter(points)) if len(points) == 1 else None,
+        priced_contracts=priced,
+        unpriced_contracts=unpriced,
         generated_ns=str(time_ns()),
         sources=state,
         interruptions=evidence["interruptions"] if evidence else None,
@@ -234,11 +274,25 @@ def materialize(db, cfg, day, root):
         db.execute(
             "INSERT OR REPLACE INTO reports VALUES(?,?,?)", (day, root, dump(body))
         )
+        if cfg.contract_catalog is not None:
+            db.execute(
+                "UPDATE amount_repairs SET completed_ns=? WHERE day=? AND root=? AND completed_ns IS NULL",
+                (time_ns(), day, root),
+            )
         db.execute("DELETE FROM dirty WHERE day=? AND root=?", (day, root))
     return body
 
 
 def publish(db, cfg, limit=100):
+    if cfg.contract_catalog is not None:
+        from .repair import update
+
+        with db:
+            owner = db.execute(
+                "SELECT license,settings FROM option_owner WHERE id=1 AND version=1"
+            ).fetchone()
+            if owner:
+                update(db, cfg, tuple(owner))
     rows = db.execute(
         "SELECT day,root FROM dirty ORDER BY day DESC,root LIMIT ?", (limit,)
     ).fetchall()

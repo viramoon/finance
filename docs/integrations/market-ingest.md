@@ -60,7 +60,7 @@ sudo ./install.sh production
 
 ## 指数和按到期日指定的波动率期货
 
-IB 仅从 `ib.full_market.references` 中逐合约起始日生成任务。许可、交易所、实际到期日及乘数必须匹配，实时清单另见[静态参考合约](market-radar.md)。指数按 XNYS。期货用扩展时段，按收盘交易日分区，常规窗口从纽约前日 18 时到当日 17 时，提前收盘按期货日历。各到期月独立，不以自动换月填空。历史截止到期日前，到期超过 24 个月返回 `outside_lifecycle`。
+受管 IB 从[独立队列](../market-contracts.md)领取有限窗口。旧版从 `ib.full_market.references` 逐合约起始日生成任务。许可、交易所、实际到期及乘数必须匹配。指数按 XNYS。期货用扩展时段，按收盘交易日分区，常规窗口从纽约前日 18 时到当日 17 时，提前收盘按期货日历。各到期月独立，不以自动换月填空。历史截止到期日前，到期超过 24 个月返回 `outside_lifecycle`。
 
 一次性离线交接示例（仅限已获授权的旧合约）。CSV 用 `symbol,ts_event,open,high,low,close,volume` 和 UTC 起始纳秒。DBN 或 DBN.ZST 须另传 `--dbn-symbol`、`--instrument-id` 并使用 fixed-1e9。
 

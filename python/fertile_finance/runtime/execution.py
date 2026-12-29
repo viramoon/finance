@@ -26,6 +26,8 @@ import stat
 import sys
 import time
 
+from ..core.market_policy import cash_instrument
+from ..domain.capital import notional
 from ..domain.strategy_evaluation import _unique_object
 from . import diagnostics, trial, pretrade_quotes
 from .replay_wait import file_waiter
@@ -84,9 +86,8 @@ class Limits:
         )
         for name, con_id in self.contracts.items():
             require(
-                re.fullmatch(
-                    r"[A-Z][A-Z0-9-]{0,15}\.(XNYS|XNAS|ARCX|ARCA|NASDAQ|NYSE)", name
-                )
+                isinstance(name, str)
+                and cash_instrument(name)
                 and type(con_id) is int
                 and 0 < con_id < 2**31 - 1,
                 "invalid_contract",
@@ -142,7 +143,7 @@ class Limits:
         )
         require(
             abs(delta) <= self.max_shares
-            and abs(delta) * limit <= money(self.max_order_usd),
+            and notional(abs(delta), limit) <= money(self.max_order_usd),
             "order_limit",
         )
         return limit
@@ -747,6 +748,60 @@ def require_standalone(root, channel):
             require(not managed, "account_binding_required")
     except (OSError, ValueError, sqlite3.Error):
         raise Halt("account_binding_required") from None
+
+
+class IsolatedContractVenue:
+    """A durable local receiver. It has no IB client, socket, credentials or live flag."""
+
+    def __init__(self, path, catalog, initial):
+        from .contract_account import AccountJournal
+
+        self.journal = AccountJournal(path, catalog, initial)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS simulated_receipts(seq INTEGER PRIMARY KEY,order_id TEXT UNIQUE,payload BLOB)"
+            )
+
+    def post(self, event):
+        from ..core.contract_spec import canonical, require as check
+
+        receipt = self.journal.post(event)
+        route = receipt["details"].get("route")
+        if receipt["status"] == "applied" and route is not None:
+            order = event.order
+            check(
+                order
+                and order.version == route["version"]
+                and order.contract_id == route["contract_id"]
+                and order.quote.source_id == route["source_id"]
+                and Decimal(route["limit"]) == order.quote.raw
+                and route["quantity"] == abs(receipt["details"]["delta"]),
+                "route_identity",
+            )
+            raw = canonical(route)
+            with closing(sqlite3.connect(self.journal.path)) as db, db:
+                db.execute(
+                    "INSERT OR IGNORE INTO simulated_receipts(order_id,payload) VALUES (?,?)",
+                    (order.id, raw),
+                )
+                check(
+                    db.execute(
+                        "SELECT payload FROM simulated_receipts WHERE order_id=?",
+                        (order.id,),
+                    ).fetchone()
+                    == (raw,),
+                    "route_conflict",
+                )
+        return receipt
+
+    def received(self):
+        with closing(sqlite3.connect(self.journal.path)) as db:
+            return [
+                json.loads(row[0])
+                for row in db.execute(
+                    "SELECT payload FROM simulated_receipts ORDER BY seq"
+                )
+            ]
 
 
 class PaperVenue:

@@ -47,7 +47,7 @@ pub(super) fn matches(
 ) -> bool {
     let Some(kind) = reference_kind(symbol) else {
         return !cfg.references_only
-            && !symbol.starts_with("VX-")
+            && !finance_ib::market::dated_candidate(symbol)
             && matches!(asset, "stock" | "etf");
     };
     asset == kind
@@ -58,7 +58,10 @@ pub(super) fn matches(
                     .as_ref()
                     .and_then(|m| m.references.get(symbol))
                     .is_some_and(|start| {
-                        day >= *start && expiry(symbol).is_none_or(|end| day < end)
+                        day >= *start
+                            && expiry(symbol).is_none_or(|end| {
+                                day < end || (day == end && super::super::managed::path().is_some())
+                            })
                     })
         })
 }
@@ -189,5 +192,56 @@ pub(super) fn reconcile(db: &mut Connection, cfg: &Config, planned: NaiveDate) -
         )?;
     }
     tx.commit()?;
+    Ok(())
+}
+
+// The active set is connection-local. Never mark a rotated page unselected.
+// Completed, leased and retry records retain their original keys and clocks.
+pub(super) fn window(
+    db: &mut Connection,
+    cfg: &mut Config,
+    pages: &[super::super::managed::Page],
+    limit: NaiveDate,
+) -> Result<()> {
+    ensure!(pages.len() <= 100, "oversized managed history");
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS finite_window(
+        name TEXT PRIMARY KEY,first TEXT,last TEXT,con_id INTEGER) WITHOUT ROWID;
+        DELETE FROM finite_window;
+        CREATE TABLE IF NOT EXISTS finite_sent(
+        con_id INTEGER,day TEXT,sent INTEGER,PRIMARY KEY(con_id,day)) WITHOUT ROWID;",
+    )?;
+    let mut references = BTreeMap::new();
+    for p in pages {
+        let b = &p.binding;
+        let name = b.name.as_str();
+        let end = p.until.min(limit);
+        if p.since > end {
+            continue;
+        }
+        let ib = cfg.ib.as_ref().context("IB disabled")?;
+        ensure!(
+            venue(ib, name) == b.venue && reference_kind(name).is_some(),
+            "wrong scope venue"
+        );
+        tx.execute(
+            "INSERT INTO finite_window VALUES(?,?,?,?)",
+            params![name, p.since.to_string(), end.to_string(), b.con_id],
+        )?;
+        references.insert(name.to_string(), p.since);
+        // Production cursors advance across a bounded partition at a time.
+        for day in p.since.iter_days().take_while(|d| *d <= end).take(64) {
+            if windows::close(day, name, cfg) > OPEN {
+                insert(&tx, windows::end(day, name, cfg)?, name, &b.venue)?;
+            }
+        }
+    }
+    tx.commit()?;
+    cfg.ib
+        .as_mut()
+        .and_then(|b| b.full_market.as_mut())
+        .context("history disabled")?
+        .references = references;
     Ok(())
 }

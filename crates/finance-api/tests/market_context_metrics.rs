@@ -275,3 +275,86 @@ async fn served_route_returns_exact_liquidity_values_and_openapi() {
     assert!(api["paths"]["/api/v1/research/market-metrics"]["post"].is_object());
     assert!(api["components"]["schemas"]["MetricInput"].is_object());
 }
+
+#[test]
+fn frozen_breadth_uses_member_histories_and_observed_publication_clocks() {
+    // A Friday followed by the next two actual sessions. Only the T+1 release
+    // makes each closing SUMMARY bar available to the corresponding prefix.
+    let days = [2, 5, 6];
+    let releases = [5, 6, 7];
+    let setup = |prior: &str, n: usize| {
+        let member = |id: &str, prices: [&str; 3]| {
+            let mut identity = series(id, "usd", "adjusted");
+            identity["source"] = json!("databento");
+            identity["product"] = json!("equs.summary");
+            let bars = (0..n)
+                .map(|i| {
+                    let mut b = bar(days[i], prices[i], "100");
+                    b["time"]["first_available_ts"] = json!(date(releases[i]));
+                    b
+                })
+                .collect::<Vec<_>>();
+            json!({"series":identity,"volume_unit":"shares","bars":bars})
+        };
+        let mut r = request(
+            "breadth",
+            json!({
+                "universe":"frozen-v1","roster_available_at":date(1),
+                "sessions":days[..n].iter().copied().map(date).collect::<Vec<_>>(),
+                "high_low_period":2,"moving_average_period":3,
+                "members":[member("A.XNYS",[prior,"10","11"]),member("B.XNYS",["12","10","9"])]
+            }),
+        );
+        r["as_of"] = json!(date(releases[n - 1]));
+        r
+    };
+    let full = result(setup("9", 3));
+    for i in 0..3 {
+        let prefix = result(setup("9", i + 1));
+        assert_eq!(prefix["frames"][i], full["frames"][i]);
+        assert_eq!(
+            prefix["frames"][i]["inputs_available_through"],
+            date(releases[i])
+        );
+        assert_eq!(prefix["frames"][i]["observed"], 2);
+        assert_eq!(
+            prefix["frames"][i]["moving_average_covered"],
+            if i == 2 { 2 } else { 0 }
+        );
+        assert_eq!(
+            prefix["frames"][i]["above_moving_average_ratio"].is_null(),
+            i < 2
+        );
+    }
+    let changed = result(setup("15", 3));
+    let a = &full["frames"][2];
+    let b = &changed["frames"][2];
+    for k in ["advances", "declines", "volume_covered", "trin"] {
+        assert_eq!(a[k], b[k]);
+    }
+    assert_eq!(a["trin"], "1");
+    assert_eq!(a["above_moving_average_ratio"], "0.5");
+    assert_eq!(b["above_moving_average_ratio"], "0");
+    let signal = |frame: &Value| {
+        frame["moving_average_covered"] == 2 && frame["above_moving_average"].as_u64().unwrap() >= 1
+    };
+    assert!(signal(a));
+    assert!(!signal(b));
+    for (path, bad) in [
+        ("/as_of", json!(date(6))),
+        (
+            "/input/data/members/0/bars/2/time/first_available_ts",
+            json!(date(6)),
+        ),
+        ("/input/data/members/0/series/product", json!("equs.mini")),
+        ("/input/data/members/0/series/basis", json!("unadjusted")),
+        ("/input/data/roster_available_at", json!(date(5))),
+    ] {
+        let mut v = setup("9", 3);
+        *v.pointer_mut(path).unwrap() = bad;
+        assert!(matches!(
+            evaluate(serde_json::from_value(v).unwrap()),
+            Err(MetricError::InvalidInput(_))
+        ));
+    }
+}

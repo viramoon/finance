@@ -21,6 +21,8 @@ import math
 import re
 from typing import Any
 
+from ..core.market_policy import cash_instrument
+from .capital import notional, whole_units, target
 from .accounting import (
     ALIAS,
     ASSETS,
@@ -1246,6 +1248,8 @@ class EntityLedger:
         )
         if asset not in ASSETS:
             raise LedgerError("invalid_asset", asset)
+        if asset not in ("stock", "etf") or not cash_instrument(sym):
+            raise LedgerError("unverified_instrument", sym)
 
         with localcontext(LEDGER_CONTEXT):
             if release > sub.reserved_cash:
@@ -1253,7 +1257,7 @@ class EntityLedger:
                     "excess_reservation_release",
                     f"{sid}: release {release} > reserved {sub.reserved_cash}",
                 )
-            cash_delta = -(qty * px * mult) - fee_dec
+            cash_delta = -notional(qty, px, mult) - fee_dec
             projected_available = sub.available_cash + release + cash_delta
             if projected_available < ZERO:
                 raise LedgerError(
@@ -1321,6 +1325,8 @@ class EntityLedger:
         )
         if asset not in ASSETS:
             raise LedgerError("invalid_asset", asset)
+        if asset not in ("stock", "etf") or not cash_instrument(sym):
+            raise LedgerError("unverified_instrument", sym)
 
         with localcontext(LEDGER_CONTEXT):
             ext = self.external_unassigned
@@ -1346,7 +1352,7 @@ class EntityLedger:
                 fee=fee_dec,
                 allow_short=True,
             )
-            cash_delta = -(qty * px * mult) - fee_dec
+            cash_delta = -notional(qty, px, mult) - fee_dec
             ext.cash += cash_delta
             ext.fees_paid += fee_dec
             for m in matches:
@@ -1576,6 +1582,11 @@ def convert_research_weights_to_targets(
     allocatable_capital: Decimal | int | str,
     reference_prices: Mapping[str, Decimal | int | str],
     multipliers: Mapping[str, Decimal | int | str] | None = None,
+    catalog=None,
+    decision_ns: int | None = None,
+    quotes=None,
+    fx_rates=None,
+    account_currency: str = "USD",
     lot_size: int = 1,
     min_weight: Decimal | int | str = ZERO,
     max_weight: Decimal | int | str = ONE,
@@ -1664,7 +1675,6 @@ def convert_research_weights_to_targets(
             )
 
         intents: dict[str, ConvertedTargetIntent] = {}
-        lot_dec = Decimal(lot)
         total_share_notional = ZERO
         for sym, w in sorted(exact_weights.items()):
             if sym not in price_map:
@@ -1686,17 +1696,57 @@ def convert_research_weights_to_targets(
                 )
             )
             target_notional = capital * w
-            unit_lot_cost = px * mult * lot_dec
-            lots_abs = (target_notional.copy_abs() / unit_lot_cost).to_integral_value(
-                rounding=ROUND_DOWN
-            )
-            shares_abs = int(lots_abs) * lot
+            conversion = ONE
+            if catalog is not None:
+                if (
+                    decision_ns is None
+                    or not quotes
+                    or sym not in quotes
+                    or not fx_rates
+                    or sym not in fx_rates
+                ):
+                    raise TargetConversionError("missing_conversion_evidence", sym)
+                try:
+                    spec = catalog.unique(decision_ns, name=sym)
+                    if (
+                        spec.asset not in ("stock", "etf", "future")
+                        or spec.name != sym
+                        or decision_ns >= spec.open_end
+                    ):
+                        raise TargetConversionError("unsupported_asset", sym)
+                    if quotes[sym].price(spec, decision_ns) != px or lot % spec.step:
+                        raise TargetConversionError("quote_or_step_mismatch", sym)
+                    conversion = fx_rates[sym].checked(
+                        spec, account_currency, decision_ns
+                    )
+                    if (
+                        multipliers is not None
+                        and sym in multipliers
+                        and mult != spec.point()
+                    ):
+                        raise TargetConversionError(
+                            "instrument_multiplier_mismatch", sym
+                        )
+                    mult = spec.point()
+                    shares_abs = (
+                        abs(target(spec, px, conversion, target_notional).units)
+                        // lot
+                        * lot
+                    )
+                except ValueError as exc:
+                    raise TargetConversionError(
+                        getattr(exc, "code", str(exc)), sym
+                    ) from exc
+            else:
+                if not cash_instrument(sym) or mult < ONE:
+                    raise TargetConversionError("unverified_instrument", sym)
+                shares_abs = abs(whole_units(target_notional, px * mult, lot))
             if shares_abs > share_cap:
                 raise TargetConversionError(
                     "target_shares_exceeded", f"{sym}: {shares_abs} > {share_cap}"
                 )
             signed_shares = -shares_abs if w < ZERO else shares_abs
-            total_share_notional += Decimal(shares_abs) * px * mult
+            total_share_notional += notional(Decimal(shares_abs), px, mult, conversion)
             intents[sym] = ConvertedTargetIntent(
                 symbol=sym,
                 exact_weight=w,

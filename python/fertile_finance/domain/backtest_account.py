@@ -8,6 +8,7 @@ from fractions import Fraction
 import re
 from typing import Hashable, TypeVar
 
+from .capital import notional, require_cash_model
 from ..core.research_decimal import EXACT_RESEARCH_CONTEXT
 from ..data_layer.research_catalog import ResearchError
 
@@ -125,8 +126,12 @@ def margin_status(
     initial: bool,
 ) -> MarginStatus:
     with localcontext(EXACT_RESEARCH_CONTEXT):
+        for instrument in positions:
+            require_cash_model(instrument)
         values = [
-            quantity * prices[key] for key, quantity in positions.items() if quantity
+            notional(quantity, prices[key])
+            for key, quantity in positions.items()
+            if quantity
         ]
         equity = cash + sum(values, Decimal(0))
         gross = sum((abs(value) for value in values), Decimal(0))

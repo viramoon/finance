@@ -1,5 +1,6 @@
 //! Session-bound handles for reference indices and individually dated futures.
 //! A radar line has a distinct identity from an OPRA contract.
+mod selected;
 use super::{BarTimestamp, ExactHistoricalBar};
 use super::{Contract, ContractDetails, SecurityType};
 use super::{
@@ -9,6 +10,7 @@ use crate::historical::OptionMinuteBar;
 use crate::market::{index_venue, option_market_date, reference::dated_future};
 use chrono::{DateTime, NaiveDate, Utc};
 use finance_market_protocol::ClosedBar;
+pub use selected::{Binding, Details, discovery};
 use std::{
     sync::{Arc, Weak},
     time::Duration,
@@ -20,8 +22,25 @@ pub struct RadarContract {
     peer: Weak<PaperPeer>,
     contract: Contract,
     stock_venue: Option<String>,
+    binding: Option<Binding>,
 }
 impl RadarContract {
+    pub fn binding(&self) -> Option<&Binding> {
+        self.binding.as_ref()
+    }
+    fn check_clock(&self) -> Result<(), MarketError> {
+        if let Some(binding) = &self.binding {
+            if !binding.valid(
+                Utc::now()
+                    .timestamp_nanos_opt()
+                    .ok_or(MarketError::InvalidRequest)?,
+            ) {
+                return Err(MarketError::ExpiredContract);
+            }
+            return Ok(());
+        }
+        lifecycle(&self.contract, option_market_date(Utc::now())?)
+    }
     pub fn con_id(&self) -> i32 {
         self.contract.contract_id
     }
@@ -52,7 +71,7 @@ impl RadarContract {
 
 pub(super) fn query(name: &str, venue: Option<&str>) -> Result<Contract, MarketError> {
     if !(1..=24).contains(&name.len())
-        || (!name.as_bytes()[0].is_ascii_uppercase() && !name.starts_with("6E-"))
+        || (!name.as_bytes()[0].is_ascii_uppercase() && dated_future(name).is_none())
         || !name
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
@@ -83,7 +102,7 @@ pub(super) fn query(name: &str, venue: Option<&str>) -> Result<Contract, MarketE
         contract.symbol = name.into();
         contract.security_type = SecurityType::Index;
         contract.exchange = venue.unwrap_or(default).into();
-    } else if name.starts_with("VX-") || name.starts_with("VXM-") || name.starts_with("6E-") {
+    } else if crate::market::dated_candidate(name) {
         return Err(MarketError::InvalidRequest);
     } else {
         // IB stock class separators use a space, e.g. a US class B share.
@@ -202,6 +221,7 @@ impl PaperMarket {
         Ok(RadarContract {
             contract: request,
             stock_venue,
+            binding: None,
             peer: Arc::downgrade(&self.peer),
         })
     }
@@ -214,7 +234,7 @@ impl PaperMarket {
         if target.contract.include_expired {
             return Err(MarketError::InvalidRequest);
         }
-        lifecycle(&target.contract, option_market_date(Utc::now())?)?;
+        target.check_clock()?;
         self.open_l1(&target.contract, Product::EquityL1, None)
             .await
     }
@@ -227,7 +247,7 @@ impl PaperMarket {
         as_of: DateTime<Utc>,
     ) -> Result<Vec<OptionMinuteBar>, MarketError> {
         target.verify(self)?;
-        lifecycle(&target.contract, option_market_date(Utc::now())?)?;
+        target.check_clock()?;
         let anchor = OffsetDateTime::from_unix_timestamp(as_of.timestamp())
             .map_err(|_| MarketError::InvalidRequest)?;
         let stop = u64::try_from(anchor.unix_timestamp_nanos())

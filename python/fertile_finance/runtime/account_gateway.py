@@ -69,6 +69,15 @@ class _Gateway(paper_gateway.Gateway):
             self._notify()
 
     def execution_report(self, contract, report):
+        # Older compact callbacks only carry the bound conId. Any additional
+        # contract fields must agree with the already verified USD STK route.
+        if (
+            getattr(contract, "secType", "") not in ("", "STK")
+            or getattr(contract, "currency", "") not in ("", "USD")
+            or getattr(contract, "multiplier", "") not in ("", "1")
+        ):
+            self._fail("order_mismatch")
+            return
         self._collect(
             self.reports,
             report.execId,
@@ -310,6 +319,7 @@ class AccountBroker:
             require(
                 "reconcile_required" not in self.failures.values(), "reconcile_required"
             )
+            self.validate_instrument(order.symbol, self.authority)
             require(
                 order.account_id == self.account_id
                 and order.environment == self.environment

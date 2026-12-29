@@ -235,7 +235,7 @@ pub(super) fn paper_instrument_valid(instrument_id: &str) -> bool {
     else {
         return false;
     };
-    crate::research::instrument_valid(&format!("{symbol}.XNYS"))
+    crate::research::tradable_instrument(&format!("{symbol}.XNYS"))
 }
 
 fn sma_plan(

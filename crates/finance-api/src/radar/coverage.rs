@@ -191,11 +191,12 @@ impl CoverageQuery {
     fn valid(&self, today: NaiveDate) -> bool {
         let valid_contract = match (&self.expiry, &self.strike, self.right.as_deref()) {
             (None, None, None) => {
-                !self.symbol.starts_with("VX-") || reference_kind(&self.symbol).is_some()
+                !finance_ib::market::dated_candidate(&self.symbol)
+                    || reference_kind(&self.symbol).is_some()
             }
             (Some(exp), Some(s), Some("C" | "P")) => {
                 future_spec(&self.symbol).is_none()
-                    && !self.symbol.starts_with("VX-")
+                    && !finance_ib::market::dated_candidate(&self.symbol)
                     && *exp >= NaiveDate::from_ymd_opt(2007, 1, 1).unwrap()
                     && *exp <= NaiveDate::from_ymd_opt(9999, 12, 31).unwrap()
                     && s.len() <= 32

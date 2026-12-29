@@ -8,6 +8,10 @@ from decimal import Decimal, ROUND_DOWN, localcontext
 from fractions import Fraction
 from typing import Literal
 
+from .contract_backtest import (
+    run_contract_portfolio_backtest as run_contract_portfolio_backtest,
+)
+from ..domain.capital import require_cash_model, whole_units
 from ..core.research_decimal import EXACT_RESEARCH_CONTEXT, RESEARCH_CONTEXT
 
 # Nautilus computes its fixed-point Decimal scale when loading its native types.
@@ -443,7 +447,8 @@ class _PortfolioStrategy(Strategy):
             target_value = exact_equity * Fraction(targets.get(key, 0))
             if abs(current * price - target_value) <= drift_limit:
                 continue
-            quantity = int(target_value / price) - current
+            require_cash_model(key)
+            quantity = whole_units(target_value, price) - current
             if quantity:
                 changes[key] = quantity
         self.pending = (day, event.ts_event, changes)

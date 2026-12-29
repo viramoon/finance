@@ -12,6 +12,9 @@ from typing import TYPE_CHECKING
 from ..core.portfolio_contracts import DataGap
 from ..core.research_decimal import EXACT_RESEARCH_CONTEXT
 from ..core.research_errors import ResearchError
+from ..core.contract_spec import require, amount
+from .contract_ledger import Event
+from .capital import whole_units, require_cash_model
 from .strategy_allocation import Claim, Limit, allocate
 from .strategy_indicators import IndicatorEvaluator, RustIndicatorEvaluator
 from .strategy_plan import BUNDLE_PLAN_VERSION, CASH_RISK, SHORT_ALLOCATOR, plan_decimal
@@ -68,6 +71,8 @@ class _SleeveRules:
 
 
 def mark_equity(cash, bars, members, holdings):
+    for key in set(members) | set(holdings):
+        require_cash_model(key)
     if any(shares and key not in bars for key, shares in holdings.items()):
         return None
     if not any(key in bars for key in members) and not any(holdings.values()):
@@ -351,7 +356,7 @@ class BundleSignalEvaluator:
                 budget / len(candidates), Fraction(equity) * sleeve.maximum_asset
             )
             for key in candidates:
-                targets[key] = value // Fraction(bars[key].close.as_decimal())
+                targets[key] = whole_units(value, bars[key].close.as_decimal())
                 if not targets[key]:
                     self.filter_counts["budget_too_small"] += 1
                 reasons[key] = "recipe_entry"
@@ -401,7 +406,7 @@ class BundleSignalEvaluator:
         for key in ranked:
             current = state.shares.get(key, 0)
             target = (
-                value // Fraction(bars[key].close.as_decimal())
+                whole_units(value, bars[key].close.as_decimal())
                 if key in selected
                 else 0
             )
@@ -602,3 +607,28 @@ class BundleSignalEvaluator:
         ):
             gaps.append(DataGap(day, key, "missing_factor"))
         return BundleSignal(equity, holdings, targets, reasons, tuple(gaps))
+
+
+@dataclass(frozen=True, kw_only=True)
+class ContractSignal:
+    """Explicit target model for the contract event runner. The ticket carries no quantity."""
+
+    request: Event
+    capital: Decimal
+    weight: Decimal
+    model: str
+    buffer: Decimal = Decimal(0)
+
+    def __post_init__(self):
+        require(
+            self.request.kind == "reserve"
+            and self.request.order is not None
+            and self.request.order.target == 0
+            and self.request.margin is None,
+            "signal_ticket",
+        )
+        amount(self.capital, positive=True)
+        require(
+            abs(amount(self.weight)) <= 1 and amount(self.buffer) >= 0, "signal_budget"
+        )
+        require(self.model in {"notional", "stop", "premium"}, "budget_model")

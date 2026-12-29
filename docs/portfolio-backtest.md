@@ -1,5 +1,7 @@
 # 多标的组合回测
 
+实际合约用[独立的合约组合入口](market-contracts.md)锁定时点规格、成交和组合保证金。以下股票入口保留原有计价规则，不能接收衍生品。
+
 `fertile_finance.portfolio_backtest` 用 Nautilus 的多标的能力运行目标权重和横截面组合。一个 `BacktestEngine` 接收全部标的和日线，按 XNYS 的会话时钟模拟 USD 权益交易。接口供 Python 研究脚本和 notebook 调用，HTTP 作业由 [注册策略](backtest-jobs.md) 提供。
 
 单腿期权按独立报价限制容量、跨会话保留未决持仓的离线示例见[按可见一档回放长仓期权](option-quote-replay.md)。

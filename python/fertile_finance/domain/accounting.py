@@ -4,6 +4,7 @@ Currency values are Decimal, including the cost carried on a partial match.
 No order generation, I/O or exchange assumptions live in this module.
 """
 
+from .capital import notional
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -462,7 +463,7 @@ def _match(lot, closing, marks):
             and entry.instrument.asset == fill.instrument.asset,
             "instrument_changed",
         )
-        gross = (fill.price - entry.price) * qty * fill.instrument.multiplier
+        gross = notional(qty, fill.price - entry.price, fill.instrument.multiplier)
     best, worst, samples = marks.excursions(entry, fill, qty)
     return Match(entry, fill, qty, gross, fee, slip, best, worst, samples)
 

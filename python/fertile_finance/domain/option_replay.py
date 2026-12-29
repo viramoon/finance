@@ -15,6 +15,7 @@ from ..core.option_timeline import Observation, QuoteTimeline
 from ..core.research_dataset import parse_exact_decimal
 from ..core.research_decimal import EXACT_RESEARCH_CONTEXT
 from ..core.research_plan import check_digest, check_int, digest, encode
+from .capital import notional
 from .backtest_liquidity import clip_volume
 
 ZERO = Decimal(0)
@@ -281,7 +282,7 @@ class _Account:
         if n == 0:
             return {"reason": "consumed", "capacity": 0}
         fee = self.spec.fees.fee(n)
-        value = n * price * self.spec.multiplier
+        value = notional(n, price, self.spec.multiplier)
         delta = (value if side == "sell" else -value) - fee
         if self.cash + delta < 0:
             return {"reason": "insufficient_cash", "capacity": available}
