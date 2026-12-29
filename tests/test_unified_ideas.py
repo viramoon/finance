@@ -648,3 +648,135 @@ class PrivateAppendices(unittest.TestCase):
         manifest.write_bytes(manifest.read_bytes().replace(b'"size":', b'"size":1'))
         with self.assertRaises(Refused):
             blobs.read(root, key)
+
+
+class ReadingEvidence(unittest.TestCase):
+    def test_nine_and_thirty_two_trials_keep_full_private_paths_and_bounded_pages(self):
+        from fertile_finance.runtime.strategy_lab import dispatch
+        from fertile_finance.runtime.lab_files import digest
+        from fertile_finance.runtime.unified.ledger import LIMIT
+        from unified_fixture import catalog
+
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        catalog(root)
+        seed(root, n=1532)
+        ws = Workspace(root)
+        book = dispatch(root, "catalog", {})
+        for kind, field in [
+            ("factor_definition", "factors"),
+            ("strategy_template", "strategies"),
+        ]:
+            self.assertEqual(book[field][0]["object_ref"]["kind"], kind)
+        for count in (9, 32):
+            identifier = f"comparison-{count}"
+            e = Evaluation(
+                "trend",
+                strategies=tuple(
+                    strategy(
+                        f"rule-{j}", {"trend": "1"}, threshold=str(Decimal(j) / 1000)
+                    )
+                    for j in range(count - 3)
+                ),
+                costs=("5",),
+                cost_bps="5",
+            )
+            request = idea(
+                id=identifier,
+                data={"asset": source(end="2025-04-01")},
+                evaluate=e,
+                plan_digests=("a" * 64,),
+                transfer_requests=("b" * 64,),
+            )
+            r = ws.test(request)
+            row = r.round
+            self.assertEqual(row["plan_digests"], ["a" * 64])
+            self.assertEqual(row["transfer_requests"], ["b" * 64])
+            self.assertEqual(len(row["trials"]), count)
+            self.assertTrue(r.metrics["presentation"]["condensed"])
+            self.assertEqual(r.metrics["presentation"]["failures"], [])
+            paths = Workspace(root).study(identifier).result().series["equity_curves"]
+            sample = row["data"]
+            for t, original in zip(row["trials"], paths, strict=True):
+                run = t["result"]
+                self.assertEqual(t["curve"], run["equity_curve"])
+                self.assertEqual(len(original), 1527)
+                self.assertEqual(original[0]["total_return"], "0")
+                self.assertEqual(original[0]["benchmark_return"], "0")
+                self.assertEqual(original[0]["date"], sample["start"])
+                self.assertEqual(original[-1]["date"], sample["end"])
+                self.assertEqual(
+                    original[-1]["total_return"], run["metrics"]["total_return"]
+                )
+                self.assertEqual(t["curve"][0], original[0])
+                self.assertEqual(t["curve"][-1], original[-1])
+                boundary = run["training_periods"] + 1
+                self.assertEqual(original[boundary]["date"], run["validation_start"])
+                self.assertLessEqual(len(t["curve"]), 1500)
+                self.assertIn(original[boundary - 1], t["curve"])
+                self.assertIn(original[boundary], t["curve"])
+            r.review(**DECISION)
+            self.assertLess(ws.export_round(identifier, 1)["bytes"], LIMIT)
+        page = dispatch(root, "studies", {})
+        seen = set()
+        while True:
+            self.assertLessEqual(len(encode(page)), LIMIT)
+            for study in page["studies"]:
+                obj = study["object_ref"]
+                self.assertEqual(obj["kind"], "study_run")
+                self.assertEqual(
+                    obj["digest"],
+                    "sha256:" + digest(ws.study(study["id"])._ledger.header),
+                )
+                seen.add(study["id"])
+            if not page["next_cursor"]:
+                break
+            page = dispatch(root, "studies", dict(cursor=page["next_cursor"]))
+        self.assertEqual(seen, {"comparison-9", "comparison-32"})
+
+    def test_delivery_rejects_missing_split_wrong_final_or_count_and_unsafe_links(self):
+        from fertile_finance.runtime.unified.exchange import validate
+        from fertile_finance.runtime.lab_files import digest, load
+        from copy import deepcopy
+
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        seed(root, n=103)
+        ws = Workspace(root)
+        for bad in (("a" * 64, "a" * 64), ("invalid",), ("a" * 64 + "b",)):
+            with self.assertRaises(ValueError):
+                ws.test(idea(plan_digests=bad))
+        for bad_text in (
+            "查看 /workspace/data/private",
+            "token=unsafe",
+            "DU1234567",
+            "eval('oops')",
+        ):
+            with self.assertRaises(ValueError):
+                ws.test(idea(expected=bad_text))
+        r = ws.test(idea(plan_digests=("c" * 64,)))
+        r.review(**DECISION)
+        delivery = ws.export_round("momentum", 1)
+        payload = load(root / "study-outbox" / delivery["name"])
+        for bad in ("missing_split", "wrong_total", "count", "int", "link", "future"):
+            edited = deepcopy(payload)
+            row = edited["round"]
+            t = row["trials"][0]
+            if bad == "missing_split":
+                t["curve"] = [
+                    p
+                    for p in t["curve"]
+                    if p["date"] != row["data"]["validation_start"]
+                ]
+                t["result"]["equity_curve"] = t["curve"]
+            if bad == "wrong_total":
+                t["result"]["metrics"]["total_return"] = "999"
+            if bad == "count":
+                t["horizon_groups"][0]["count"] += 1
+            if bad == "int":
+                t["curve"][0]["drawdown"] = 0
+            if bad == "link":
+                row["plan_digests"].append("bad")
+            if bad == "future":
+                t["curve"][-1]["date"] = "2099-01-01"
+            row["digest"] = digest({k: v for k, v in row.items() if k != "digest"})
+            with self.assertRaises(ValueError):
+                validate(edited, ws.transport)

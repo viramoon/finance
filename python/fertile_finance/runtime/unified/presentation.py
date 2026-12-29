@@ -4,7 +4,7 @@ from copy import deepcopy
 
 from ..lab_files import encode
 from .data import require
-from .forms import exhibit, validated_exhibits, _private_view
+from .forms import exhibit, identified, validated_exhibits, _private_view
 
 # Leave space on the 3 MiB page for the study, review, input pins and active
 # models. The full numeric result is stored separately from this projection.
@@ -104,7 +104,7 @@ def _evidence(display, series):
         return display, False
     # A collection of full 1500-point curves can exceed a page. Save the
     # original trial/model summaries privately before reducing the view.
-    from ...domain.research_diagnostics import thin
+    from ...domain.research_diagnostics import curve_sample
 
     series["trial_details"] = display["trials"]
     series["model_details"] = display["models"]
@@ -112,15 +112,10 @@ def _evidence(display, series):
     for limit in (600, 250, 100, 30, 5):
         for trial, original in zip(view["trials"], display["trials"], strict=True):
             curve = original["curve"]
-            selected = thin(curve, limit)
             boundary = display["data"].get(
                 "validation_start_at", display["data"]["validation_start"]
             )
-            for point in curve:
-                if point.get("at", point["date"]) == boundary and point not in selected:
-                    selected.append(point)
-                    selected.sort(key=lambda p: p.get("at", p["date"]))
-                    break
+            selected = curve_sample(curve, boundary, limit)
             trial["curve"] = selected
             if "equity_curve" in trial["result"]:
                 trial["result"]["equity_curve"] = selected
@@ -146,6 +141,10 @@ def finish(
     intermediate=None,
 ):
     """Commit the calculation first. Even an interrupted renderer leaves a reviewable round."""
+    display = {
+        **display,
+        "models": [identified("model_artifact", m) for m in display["models"]],
+    }
     view, condensed = _evidence(display, series)
     pending = notice("附表尚未生成。如需重建，请在原工作区重开结果。")
     saved = ledger.finish(key, {**view, "exhibits": [pending]}, metrics, series=series)

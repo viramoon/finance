@@ -5,6 +5,7 @@ import re
 
 from ..lab_files import check, decode, digest, encode, load, locked, store, Refused
 from ..strategy_library import _private
+from .data import day_ns
 from .forms import plain, SHA
 from .ledger import _folders, _head, _history
 
@@ -114,11 +115,31 @@ def receive(root, inbox, *, limit=32):
 
 
 def transfer(root, plan, outcome):
-    """Owner-only status projection, without the instrument or its source."""
+    """One DataPlan has a single approved route. Do not disclose the instrument."""
+    from ...data_layer.market_requirements import requirements
+
+    kind = requirements([plan.requirement])[0].asset.kind
+    source = {
+        "stock": "databento",
+        "etf": "databento",
+        "index": "ibkr_reference",
+        "future": "ibkr_reference",
+    }[kind]
     entry = {
         k: outcome[k] for k in ("request", "state", "code", "required", "verified")
     }
-    entry["expires_at"] = plan.expires_at
+    progress = {k: entry[k] for k in ("required", "verified", "state", "code")}
+    if entry["state"] == "pending" and 0 < entry["verified"] < entry["required"]:
+        progress["state"] = "partial"
+    entry.update(
+        expires_at=plan.expires_at,
+        frequency=plan.frequency,
+        start_date=plan.start_date,
+        end_date=plan.end_date,
+        instrument_count=1,
+        source_coverage=[dict(source=source, **progress)],
+    )
+    _check_transfer(plan.key, entry)
     with locked(root):
         store(root, f"market-progress/{plan.key}.json", entry, replace=True)
 
@@ -258,27 +279,71 @@ def groups(notes):
     return {k: totals[k] for k in ("rounds", "records", "failures", *DISPLAY)}, results
 
 
+def _check_transfer(key, row):
+    from ..research.market_inputs import REASONS
+
+    base = {"request", "state", "code", "required", "verified", "expires_at"}
+    extra = {
+        "frequency",
+        "start_date",
+        "end_date",
+        "instrument_count",
+        "source_coverage",
+    }
+    check(key == row["request"] and set(row) in (base, base | extra))
+    check(
+        row["state"] in ("ready", "pending", "blocked")
+        and row["code"] in (*REASONS, "verified")
+    )
+    check(
+        all(
+            type(row[k]) is int and 0 <= row[k] < 2**53
+            for k in ("required", "verified", "expires_at")
+        )
+    )
+    check(0 < row["required"] <= 100000 and row["verified"] <= row["required"])
+    check(
+        (row["state"] == "ready") == (row["code"] == "verified")
+        and (row["state"] != "ready" or row["verified"] == row["required"])
+        and (row["state"] == "pending")
+        == (row["code"] in ("missing", "syncing", "deferred"))
+    )
+    if set(row) == base:
+        return
+    check(
+        row["frequency"] in ("1d", "1m")
+        and type(row["instrument_count"]) is int
+        and row["instrument_count"] == 1
+        and day_ns(row["start_date"]) <= day_ns(row["end_date"])
+    )
+    coverage = row["source_coverage"]
+    check(isinstance(coverage, list) and len(coverage) == 1)
+    piece = coverage[0]
+    check(
+        set(piece) == {"source", "required", "verified", "state", "code"}
+        and piece["source"] in ("databento", "ibkr_reference")
+    )
+    state = (
+        "partial"
+        if row["state"] == "pending" and 0 < row["verified"] < row["required"]
+        else row["state"]
+    )
+    check(
+        piece["state"] == state
+        and piece["code"] == row["code"]
+        and all(
+            type(piece[k]) is int and piece[k] == row[k]
+            for k in ("required", "verified")
+        )
+    )
+
+
 def report(root):
     """Read only under the strategy lab lock. Keep counts even when bounding detail."""
     counts, issues = groups(_notes(root))
     transfers = []
     for key, row in _files(root, "market-progress"):
-        check(
-            key == row["request"]
-            and set(row)
-            == {"request", "state", "code", "required", "verified", "expires_at"}
-        )
-        check(
-            row["state"] in ("ready", "pending", "blocked")
-            and IDENT.fullmatch(row["code"])
-        )
-        check(
-            all(
-                type(row[k]) is int and 0 <= row[k] < 2**53
-                for k in ("required", "verified", "expires_at")
-            )
-        )
-        check(row["verified"] <= row["required"])
+        _check_transfer(key, row)
         transfers.append(row)
     transfers.sort(
         key=lambda t: (t["state"] == "ready", -t["expires_at"], t["request"])

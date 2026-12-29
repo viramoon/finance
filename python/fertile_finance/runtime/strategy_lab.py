@@ -11,8 +11,10 @@ import sys
 import time
 from secrets import token_hex
 
+from ..domain.research_diagnostics import equity_view
 from ..domain.strategy_lab import evaluate, next_signal, validate_config, validate_rows
 from .unified import bindings
+from .unified.forms import identified
 from .unified.ledger import read_studies
 from .strategy_library import _read, LibraryError
 from .lab_files import (
@@ -162,7 +164,7 @@ class Lab:
             data.update(rows=len(rows), start=rows[0]["date"], end=rows[-1]["date"])
         strategies = [
             dict(
-                s,
+                identified("strategy_template", s),
                 ready=self._ready(s),
                 best=self._selection(s, "best"),
                 active=self._selection(s, "active"),
@@ -176,7 +178,8 @@ class Lab:
             scope=self.scope,
             can_activate=self.enabled,
             factors=[
-                dict(f, gate_only=f["id"] == REGIME) for f in self.book["factors"]
+                dict(identified("factor_definition", f), gate_only=f["id"] == REGIME)
+                for f in self.book["factors"]
             ],
         )
 
@@ -201,7 +204,8 @@ class Lab:
         )
 
     def backtest(self, strategy, config):
-        run = self._evaluate(strategy, config)
+        trace = []
+        run = self._evaluate(strategy, config, trace=trace)
         run_id = digest(run)
         store(self.root, f"strategies/backtests/{run_id}.json", run)
         store(
@@ -224,6 +228,7 @@ class Lab:
             store(self.root, self._path(strategy, "best"), run_id, replace=True)
         return {
             "run_id": run_id,
+            **equity_view(self.panel["rows"], trace, run["training_periods"]),
             **{
                 k: run[k]
                 for k in (

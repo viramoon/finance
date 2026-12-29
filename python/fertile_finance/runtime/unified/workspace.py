@@ -11,6 +11,7 @@ from ...core.research_decimal import RESEARCH_CONTEXT
 from ...domain.research_diagnostics import (
     analyze,
     describe_trace,
+    equity_view,
     daily_path,
     paired_segments,
     horizon_groups,
@@ -24,7 +25,7 @@ from . import bindings, predictions, requests, presentation
 from .cleaning import read_cleaning
 from .evidence import cleaning_exhibits
 from .data import Query, Source, datasets, from_pin, local, require
-from .forms import factor_value, plain, reference, trial_spec
+from .forms import factor_value, plain, reference, trial_spec, related
 from .ideas import (
     Idea,
     comparisons,
@@ -67,12 +68,15 @@ def sample(q, annual):
     )
 
 
-def _details(hypothesis, method, change, expected):
+def _details(
+    hypothesis, method, change, expected, plan_digests=(), transfer_requests=()
+):
     return dict(
         hypothesis=plain(hypothesis),
         method=plain(method),
         change=plain(change),
         expected=plain(expected),
+        **related(plan_digests, transfer_requests),
     )
 
 
@@ -219,7 +223,7 @@ class Result:
         return self.round
 
 
-def _trial(spec, rows, annual, scope, lab=None, validation_split=None):
+def _trial(spec, rows, annual, scope, lab=None, validation_split=None, private=None):
     trace = []
     strategy = dict(spec["strategy"], factor_ids=[f["id"] for f in spec["features"]])
     projected = select(rows, strategy)
@@ -244,6 +248,8 @@ def _trial(spec, rows, annual, scope, lab=None, validation_split=None):
     result = {"run_id": digest(run), **{k: run[k] for k in RESULT_FIELDS}}
     split = run["training_periods"]
     summary, path = describe_trace(trace, split)
+    result.update(equity_view(projected, trace, split, private=private))
+    summary["curve"] = result["equity_curve"]
     refs = [reference(f["id"], f["version"]) for f in spec["features"]]
     trial = dict(
         label=spec["label"],
@@ -260,7 +266,7 @@ def _trial(spec, rows, annual, scope, lab=None, validation_split=None):
 
 
 def _compare(
-    q, annual, specs, panels, scope, lab, validation_split=None
+    q, annual, specs, panels, scope, lab, validation_split=None, *, private=None
 ) -> tuple[dict, list]:
     require(
         len(panels) == len(specs) <= 32 and all(panels),
@@ -282,7 +288,7 @@ def _compare(
     trials = []
     traces = []
     for s, p in zip(specs, cropped, strict=True):
-        item, trace = _trial(s, p, annual, scope, lab, validation_split)
+        item, trace = _trial(s, p, annual, scope, lab, validation_split, private)
         traces.append(trace)
         trials.append(item)
     split = trials[0]["result"]["training_periods"]
@@ -383,8 +389,12 @@ class Run:
                         panels.append(lab.panel["rows"])
                     else:
                         panels.append(_custom_panel(bars, t))
-                display, traces = _compare(q, annual, specs, panels, scope, lab)
+                curves = []
+                display, traces = _compare(
+                    q, annual, specs, panels, scope, lab, private=curves
+                )
                 series = {
+                    "equity_curves": curves,
                     "daily": [
                         daily_path(
                             trace,
@@ -392,7 +402,7 @@ class Run:
                             display["data"]["first_signal"],
                         )
                         for t, trace in zip(display["trials"], traces, strict=True)
-                    ]
+                    ],
                 }
                 metrics = {"labels": [t["label"] for t in display["trials"]]}
             else:
@@ -564,7 +574,17 @@ class Study:
         return Run(self, key, q, list(trials), plan)
 
     def register(
-        self, q, *, hypothesis, method, change, expected, annual_periods=None, trials=()
+        self,
+        q,
+        *,
+        hypothesis,
+        method,
+        change,
+        expected,
+        annual_periods=None,
+        trials=(),
+        plan_digests=(),
+        transfer_requests=(),
     ):
         if annual_periods is None:
             if any(isinstance(t, _Registered) for t in trials):
@@ -578,7 +598,9 @@ class Study:
             q,
             trials,
             annual_periods,
-            _details(hypothesis, method, change, expected),
+            _details(
+                hypothesis, method, change, expected, plan_digests, transfer_requests
+            ),
             False,
         )
 
@@ -873,7 +895,14 @@ class Workspace:
         ledger = study._ledger
         key = ledger.register(
             plan,
-            _details(idea.hypothesis, idea.method_text(), idea.change, idea.expected),
+            _details(
+                idea.hypothesis,
+                idea.method_text(),
+                idea.change,
+                idea.expected,
+                idea.plan_digests,
+                idea.transfer_requests,
+            ),
             resume=bool(study.pending()),
         )
         try:
@@ -883,6 +912,7 @@ class Workspace:
                 split = split_at(rows, e)
                 specs = comparisons(rows, graph_plan, split)
             scope = digest(plan)
+            curves = []
             display, traces = _compare(
                 main,
                 e["annual_periods"],
@@ -891,6 +921,7 @@ class Workspace:
                 scope,
                 None,
                 split,
+                private=curves,
             )
             display["models"] = summaries
             configs = [s["config"] for s in specs]
@@ -928,6 +959,7 @@ class Workspace:
                 )
             metrics["coverage"] = coverage
             metrics["paired"] = study._paired(plan, series)
+            series["equity_curves"] = curves
             series["dates"] = [r["date"] for r in rows]
             require(
                 digest(graph_plan) == digest(idea.plan()),
@@ -980,6 +1012,8 @@ class Workspace:
         change,
         expected,
         documents=None,
+        plan_digests=(),
+        transfer_requests=(),
         **options,
     ):
         """Register a forecast, its benchmark and evaluation before any fitting."""
@@ -990,7 +1024,9 @@ class Workspace:
             self,
             study,
             source,
-            _details(hypothesis, method, change, expected),
+            _details(
+                hypothesis, method, change, expected, plan_digests, transfer_requests
+            ),
             sample,
             **options,
         )
@@ -1002,7 +1038,17 @@ class Workspace:
         return Result(*run(self, key))
 
     def replay_neural(
-        self, id, number, *, hypothesis, change, expected, method, **options
+        self,
+        id,
+        number,
+        *,
+        hypothesis,
+        change,
+        expected,
+        method,
+        plan_digests=(),
+        transfer_requests=(),
+        **options,
     ):
         """Vary risk/cost assumptions, keep data, model and prediction benchmark fixed."""
         from .neural import replay
@@ -1012,7 +1058,14 @@ class Workspace:
                 self,
                 self.study(id),
                 number,
-                _details(hypothesis, method, change, expected),
+                _details(
+                    hypothesis,
+                    method,
+                    change,
+                    expected,
+                    plan_digests,
+                    transfer_requests,
+                ),
                 **options,
             )
         )

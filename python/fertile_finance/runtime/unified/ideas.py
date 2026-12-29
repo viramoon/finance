@@ -150,7 +150,7 @@ class Evaluation:
             type(self.folds) is int and (self.folds == 0 or 2 <= self.folds <= 8),
             "choose 2..8 walk-forward folds or none",
         )
-        require(len(self.strategies) <= 6, "at most six named comparisons per idea")
+        require(len(self.strategies) <= 29, "at most 29 named comparisons per idea")
         labels = [s.label for s in self.strategies]
         require(
             len(set(labels + ["高值", "低值", "每日", "日期"])) == len(labels) + 4
@@ -208,6 +208,8 @@ class Idea:
     method: str = ""
     change: str = "首轮探索"
     documents: list[dict] = field(default_factory=list)
+    plan_digests: tuple[str, ...] = ()
+    transfer_requests: tuple[str, ...] = ()
 
     def plan(self) -> dict:
         require(

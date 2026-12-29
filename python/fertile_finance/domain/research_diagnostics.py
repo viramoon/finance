@@ -105,6 +105,51 @@ def thin(rows, limit=120):
     return [rows[i * (len(rows) - 1) // (limit - 1)] for i in range(limit)]
 
 
+def _stamp(field, stamp):
+    result = {field: stamp[:10]}
+    if len(stamp) > 10:
+        result["at" if field == "date" else field + "_at"] = stamp
+    return result
+
+
+def curve_sample(curve, boundary, limit):
+    """Always retain the initial close, both sides of the split and final settlement."""
+    if len(curve) <= limit:
+        return curve
+
+    def key(p):
+        return p.get("at", p["date"])
+
+    i = next(i for i, p in enumerate(curve) if key(p) == boundary)
+    chosen = {0, i - 1, i, len(curve) - 1}
+    others = [j for j in range(len(curve)) if j not in chosen]
+    n = limit - len(chosen)
+    chosen.update(others[(2 * j + 1) * len(others) // (2 * n)] for j in range(n))
+    return [curve[j] for j in sorted(chosen)]
+
+
+def equity_view(rows, trace, split, *, private=None):
+    """Whole-window mark-to-market and independent primary buy-and-hold, both from close zero."""
+    boundary = rows[split + 1]["date"]
+    with localcontext(RESEARCH_CONTEXT):
+        initial = Decimal(rows[0]["close"])
+        values = _series([ZERO] + [t.change for t in trace])
+        curve = [
+            dict(
+                **_stamp("date", bar["date"]),
+                total_return=change,
+                drawdown=depth,
+                benchmark_return=_text(Decimal(bar["close"]) / initial - ONE),
+            )
+            for bar, (change, depth) in zip(rows, values, strict=True)
+        ]
+    if private is not None:
+        private.append(curve)
+    return dict(
+        equity_curve=curve_sample(curve, boundary, 1500), validation_start=boundary[:10]
+    )
+
+
 def describe_trace(trace, split):
     """The validation funnel, stops and path come from the actual evaluator loop."""
     with localcontext(RESEARCH_CONTEXT):
@@ -120,8 +165,8 @@ def describe_trace(trace, split):
             seq = val[i * len(val) // n : (i + 1) * len(val) // n]
             parts.append(
                 dict(
-                    start=seq[0].date,
-                    end=seq[-1].date,
+                    **_stamp("start", seq[0].date),
+                    **_stamp("end", seq[-1].date),
                     trades=sum(t.funded for t in seq),
                     total_return=_text(_drawdowns([t.change for t in seq])[0] - ONE),
                 )

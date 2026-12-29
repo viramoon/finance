@@ -13,7 +13,16 @@ from ..lab_files import check, digest, encode, load, locked, optional, store
 from ..strategy_library import _private
 from . import blobs
 from .data import require, utc
-from .forms import ID, SHA, feedback, plain, reference, slug, validated_exhibits
+from .forms import (
+    ID,
+    SHA,
+    identified,
+    feedback,
+    plain,
+    reference,
+    slug,
+    validated_exhibits,
+)
 
 LIMIT = 3 * 1024**2
 EMPTY = dict(status="pending", observation="", impact="", follow_up="")
@@ -43,7 +52,7 @@ def _head(folder):
 
 
 def _summary(header, rows):
-    return {**header, "rounds": rows}
+    return {**identified("study_run", header), "rounds": rows}
 
 
 def _checked(row):
@@ -116,6 +125,7 @@ def _root(scope, models, studies, more=None):
 
 def read_studies(root, scope, models, *, cursor=None, paged=True):
     """Read under the caller's lab lock. Pages are bounded at complete rounds."""
+    models = [identified("model_artifact", m) for m in models]
     states = []
     queue = []
     headers = {}

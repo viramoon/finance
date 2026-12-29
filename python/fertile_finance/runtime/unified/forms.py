@@ -10,6 +10,7 @@ import marshal
 import re
 from typing import Callable
 
+from ...core.object_ref import ObjectContractError, ObjectRef
 from ...core.research_decimal import RESEARCH_CONTEXT
 from ...domain.strategy_lab import _decimal, _text, validate_config
 from ..lab_files import digest
@@ -29,7 +30,11 @@ def plain(value, limit=4096, *, empty=False):
         and (empty or value.strip())
         and all(c in "\t\n\r" or c.isprintable() or c == "\u3000" for c in value)
         and not re.search(
-            r"(?i)https?://|javascript:|file://|<\s*[/!]?[a-z][^>]*>", value
+            r"(?i)https?://|javascript:|file://|<\s*[/!]?[a-z][^>]*>"
+            r"|\b(?:bearer\s+|password\s*[:=]|token\s*[:=]|api[_-]?key\s*[:=]|d?u[0-9]{6,}\b)"
+            r"|(?:/(?:home|workspace|run|etc|tmp|root|var|Users|mnt|opt)/|[a-z]:\\|\.\./)"
+            r"|\b(?:eval|exec|__import__)\s*\(|\.(?:pkl|pickle)\b",
+            value,
         ),
         "expected bounded plain research text",
     )
@@ -49,6 +54,37 @@ def reference(id, version):
         isinstance(version, str) and VER.fullmatch(version), "expected a fixed version"
     )
     return dict(id=slug(id), version=version)
+
+
+def identified(kind, definition):
+    """Reference the immutable definition, excluding changing Web status fields."""
+    sha = definition["digest"] if kind == "model_artifact" else digest(definition)
+    try:
+        ref = ObjectRef(
+            kind, definition["id"], definition.get("version", "1"), "sha256:" + sha
+        )
+    except ObjectContractError:
+        # Some historical catalogs used versions outside the pinned identity grammar.
+        return definition
+    return {**definition, "object_ref": ref.to_dict()}
+
+
+RELATED = ("plan_digests", "transfer_requests")
+
+
+def related(plan_digests=(), transfer_requests=()):
+    result = {}
+    for name, seq in zip(RELATED, (plan_digests, transfer_requests), strict=True):
+        require(
+            type(seq) in (list, tuple)
+            and len(seq) <= 128
+            and all(isinstance(s, str) and SHA.fullmatch(s) for s in seq)
+            and len(seq) == len(set(seq)),
+            "expected up to 128 unique SHA-256 links per collection",
+        )
+        if seq:
+            result[name] = list(seq)
+    return result
 
 
 def numeric(v) -> str:

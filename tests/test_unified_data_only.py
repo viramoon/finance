@@ -216,6 +216,52 @@ class PureData(unittest.TestCase):
         self.assertEqual(self.client.resume(new["ticket"])["rows"], 210)
         self.assertFalse(Volume(f.base / "holdout").list_files())
 
+    def test_coverage_uses_the_verified_route_and_does_not_trust_arbitrary_fields(self):
+        from fertile_finance.runtime.strategy_lab import dispatch
+        from fertile_finance.runtime.unified.feedback import transfer
+        from fertile_finance.runtime.lab_files import Refused, store
+
+        now = int(time())
+        plan = DataPlan(**self.line, created_at=now, expires_at=now + 3600)
+        outcome = dict(
+            request=plan.key, state="pending", code="missing", required=1, verified=0
+        )
+        transfer(self.work.root, plan, outcome)
+        view = dispatch(self.work.root, "feedback", {})["transfers"][0]
+        self.assertEqual(
+            view["source_coverage"],
+            [
+                dict(
+                    source="databento",
+                    state="pending",
+                    code="missing",
+                    required=1,
+                    verified=0,
+                )
+            ],
+        )
+        self.assertEqual(view["frequency"], "1m")
+        self.assertEqual(view["start_date"], plan.start_date)
+        self.assertEqual(view["end_date"], plan.end_date)
+        self.assertNotIn(b"EXAMPLE", encode(view))
+        path = f"market-progress/{plan.key}.json"
+        for extra in [
+            dict(source="EXAMPLE"),
+            dict(code="model_name"),
+            dict(verified=2),
+            dict(state="ready"),
+            dict(instrument_id="EXAMPLE"),
+        ]:
+            edited = dict(
+                view, source_coverage=[dict(view["source_coverage"][0], **extra)]
+            )
+            store(self.work.root, path, edited, replace=True)
+            with self.assertRaises(Refused):
+                dispatch(self.work.root, "feedback", {})
+        old = dict(outcome, expires_at=plan.expires_at)
+        store(self.work.root, path, old, replace=True)
+        self.assertEqual(dispatch(self.work.root, "feedback", {})["transfers"], [old])
+
     def test_feedback_projection_does_not_grant_or_block_access(self):
         from fertile_finance.runtime.strategy_lab import dispatch
 
