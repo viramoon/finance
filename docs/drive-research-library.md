@@ -44,6 +44,8 @@
   - 当运行时存在 `pyarrow` 时，自动编码为 Zstd 压缩 Parquet（`format="parquet"`、`encoding_backend="pyarrow_parquet_zstd"`），所有价格、成交量、成交额、行权价、乘数、持仓量与因子值均采用精确 `pa.decimal128(precision, scale)`；
   - 在纯标准库环境（`python3 -B -S`）下，自动回退至确定性列式压缩块（`format="matrix_block"`、`encoding_backend="stdlib_columnar_block"`、`FCBLK1` 魔数 + Zlib 规范 JSON 列数组），数值以规范 `Decimal` 十进制字符串保存；传入任何 `float` 均立即抛出 `PrecisionViolationError`。
 
+研究端读取已核验的 Parquet 分区时只解码所选列，发布端读取获准的日线面板时每批最多处理 1024 行。两处都从内存字节读取，在本次调用内关闭预取和列并行，成功、校验拒绝或读取异常时均释放读取器和输入缓冲区。这样短进程退出时不会留下仍在读取该缓冲区的后台任务。其他任务的 Arrow 线程池设置保持不变。
+
 ### 许可门禁与三阶段幂等发布协议
 
 1. **前置许可门禁（License Gate）**：写入任何字节前执行 `_enforce_license_gate` 与 `validate_dataset_export`。导出至 `research_node_cross_device` 要求 `cross_device=True` 且 `derive_allowed=True`；导出至 `hosted_colab` 额外要求 `hosted_colab=True` 且许可在有效期内、未撤销。违规时抛出携带结构化 `.diagnostics` 的 `SnapshotLicenseGateError`，目标目录保持零写入。
@@ -222,11 +224,12 @@ PYTHONPATH=python python3 -B -S -m fertile_finance.data_layer.drive_library_migr
 
 ## 4. 本地离线验证命令
 
-单测与故障注入用例位于 [`tests/test_drive_research_snapshot_and_migration.py`](../tests/test_drive_research_snapshot_and_migration.py)，同时覆盖无第三方依赖的纯标准库环境与安装 `pyarrow` 的 Zstd Parquet 环境：
+单测与故障注入用例位于 [`tests/test_drive_research_snapshot_and_migration.py`](../tests/test_drive_research_snapshot_and_migration.py)。先激活已安装 `pyarrow` 的独立环境。第一条命令用 `-S` 验证纯标准库路径。第二条检查真实 Parquet 读取参数和关闭行为，应通过两项测试。若显示跳过，请核对当前解释器是否能导入 `pyarrow`。
 
 ```bash
 PYTHONPATH=python python3 -B -S -m unittest discover -s tests -p "test_drive_research_snapshot_and_migration.py" -v
-PYTHONPATH=python /tmp/fertile-venv-b3/bin/python -B -m unittest discover -s tests -p "test_drive_research_snapshot_and_migration.py" -v
+PYTHONPATH=python:tests python3 -B -m unittest -v test_drive_research_snapshot_and_migration.ResearchParquetReadTests
+PYTHONPATH=python python3 -B -m unittest discover -s tests -p "test_drive_research_snapshot_and_migration.py" -v
 python3 -B scripts/check_python_layers.py
 python3 -B scripts/data_guard.py --show-paths staged
 ```

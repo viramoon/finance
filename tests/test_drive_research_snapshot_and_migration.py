@@ -1,8 +1,11 @@
 """Unit and fault-injection tests for Drive research snapshot publishing and library migration."""
 
-from contextlib import closing, redirect_stdout
+from contextlib import closing, contextmanager, redirect_stdout
 import csv
+from datetime import UTC, datetime
 from decimal import Decimal
+from importlib import import_module
+from importlib.util import find_spec
 import io
 import json
 import os
@@ -22,6 +25,7 @@ from fertile_finance.core.object_ref import (
     VersionConflictError,
 )
 from fertile_finance.core.research_dataset import (
+    ColumnSpec,
     EquityBarRecord,
     HoldoutContaminationError,
     MacroEarningsRecord,
@@ -56,6 +60,7 @@ from fertile_finance.data_layer.research_drive_snapshot import (
     TransportUnavailableError,
     assert_disjoint_targets,
     build_factor_panel_columns,
+    decode_columnar_partition,
     ensure_sanitized_publisher_config,
     extract_macro_archive_records,
     extract_minutes_ledger_bars,
@@ -63,6 +68,7 @@ from fertile_finance.data_layer.research_drive_snapshot import (
     has_pyarrow,
     pull_research_partitions,
 )
+from fertile_finance.data_layer.research_snapshot import parquet_panel
 
 
 DAY_NS = 86_400_000_000_000
@@ -232,6 +238,110 @@ class _SimulatedRcloneDriveBackend:
             return subprocess.CompletedProcess(cmd, 0, stdout=raw, stderr=b"")
 
         raise AssertionError(f"Unhandled rclone subcommand {subcmd}")
+
+
+@unittest.skipUnless(find_spec("pyarrow"), "Requires PyArrow")
+class ResearchParquetReadTests(unittest.TestCase):
+    def setUp(self):
+        pa = import_module("pyarrow")
+        self.pq = import_module("pyarrow.parquet")
+        self.price = Decimal("12345678901234567.1234567890123456")
+        self.when = datetime(2025, 1, 2, 21, tzinfo=UTC)
+        table = pa.table(
+            {
+                "decision_ts": [self.when],
+                "asset_id": ["SYN"],
+                "close": pa.array([self.price], type=pa.decimal128(34, 16)),
+                "observation_ts": [self.when],
+                "first_available_ts": [self.when],
+                "is_member": [True],
+                "membership_effective_ts": [self.when],
+                "membership_available_ts": [self.when],
+            }
+        )
+        self.payload = self.encode(table)
+        self.incomplete = self.encode(table.drop(["close"]))
+
+    def encode(self, table):
+        sink = io.BytesIO()
+        self.pq.write_table(table, sink)
+        return sink.getvalue()
+
+    @contextmanager
+    def track(self, method, *, fail=False, **options):
+        from unittest.mock import Mock, patch
+
+        original = self.pq.ParquetFile
+        opened = []
+
+        def open_file(source, **kwargs):
+            file = original(source, **kwargs)
+            read = Mock(wraps=getattr(file, method))
+            if fail:
+                read.side_effect = OSError("interrupted Parquet read")
+            setattr(file, method, read)
+            file.close = Mock(wraps=file.close)
+            opened.append((file, read))
+            return file
+
+        # Keep the source alive even on constructor failure. GC must not close it for us.
+        with patch.object(self.pq, "ParquetFile", side_effect=open_file) as factory:
+            yield
+        factory.assert_called_once()
+        source = factory.call_args.args[0]
+        self.assertEqual(
+            (factory.call_args.kwargs.get("pre_buffer"), source.closed), (False, True)
+        )
+        if opened:
+            ((file, read),) = opened
+            file.close.assert_called_once()
+            self.assertTrue(file.closed)
+            if options:
+                read.assert_called_once_with(use_threads=False, **options)
+            else:
+                read.assert_not_called()
+
+    def test_projected_partition(self):
+        def decode_price(payload):
+            return decode_columnar_partition(
+                payload,
+                [
+                    ColumnSpec("asset_id", "string"),
+                    ColumnSpec("close", "decimal128", precision=34, scale=16),
+                ],
+                partition_format="parquet",
+                select_columns=("close",),
+            )
+
+        with self.subTest("success"), self.track("read", columns=["close"]):
+            self.assertEqual(decode_price(self.payload), [{"close": self.price}])
+        with (
+            self.subTest("interrupt"),
+            self.track("read", columns=["close"], fail=True),
+        ):
+            with self.assertRaises(RemoteSnapshotIntegrityError) as error:
+                decode_price(self.payload)
+            self.assertIsInstance(error.exception.__cause__, OSError)
+        for payload in (self.incomplete, b"PAR1brokenPAR1"):
+            with self.subTest(size=len(payload)), self.track("read"):
+                with self.assertRaises(RemoteSnapshotIntegrityError):
+                    decode_price(payload)
+
+    def test_approved_panel(self):
+        ts = self.when.isoformat()
+        mark = ["SYN", str(self.price), ts, ts, True, ts, ts]
+        with self.subTest("success"), self.track("iter_batches", batch_size=1024):
+            self.assertEqual(parquet_panel(self.payload), [[ts, [mark]]])
+        with (
+            self.subTest("interrupt"),
+            self.track("iter_batches", batch_size=1024, fail=True),
+        ):
+            with self.assertRaises(OSError):
+                parquet_panel(self.payload)
+        for payload in (self.incomplete, b"PAR1brokenPAR1"):
+            with self.subTest(size=len(payload)), self.track("iter_batches"):
+                with self.assertRaises(ValueError):
+                    parquet_panel(payload)
 
 
 class DriveResearchSnapshotTests(unittest.TestCase):
