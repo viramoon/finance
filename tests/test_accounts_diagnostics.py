@@ -70,6 +70,25 @@ class DiagnosticsTest(unittest.TestCase):
         self.assertNotIn(SYMBOL, json.dumps(rows))
         self.assertNotIn(digest, json.dumps(rows))
 
+    def test_v1_keeps_single_gateway_for_history_only(self):
+        self.assertIn("single_gateway", diagnostics.CODES)
+        for code in (
+            "single_gateway",
+            "unlisted",
+            "gateway_backlog",
+            "invalid_gateway_message",
+        ):
+            diagnostics.log("account", code)
+        self.assertEqual(
+            [(row["v"], row["code"]) for row in self.rows()],
+            [
+                (1, "unknown"),
+                (1, "unknown"),
+                (1, "gateway_backlog"),
+                (1, "invalid_gateway_message"),
+            ],
+        )
+
     def test_minimum_schema_and_debug_durations(self):
         os.environ["FERTILE_RUN_MODE"] = "normal"
         diagnostics.log("feed", "published")

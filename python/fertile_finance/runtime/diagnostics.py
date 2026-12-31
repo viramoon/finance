@@ -54,7 +54,7 @@ duplicate_account duplicate_key future_snapshot gateway_error gateway_offline hi
 instrument_changed invalid_alias invalid_configuration invalid_currency invalid_data
 invalid_label invalid_number invalid_opening invalid_size invalid_time missing_multiplier
 opening_only permissions provider_response rate_limit read_only_required regressed_snapshot
-response_limit sdk_version source_changed unsafe_file unsafe_ledger
+response_limit sdk_version single_gateway source_changed unsafe_file unsafe_ledger
 unsafe_root unsupported_instrument unsupported_margin unsupported_operation
 storage private_file unreachable ambiguous_sequence history_backfill price_revision_pending snapshot_changed
 invalid_data_root invalid_feed_file missing_instrument no_new_regular_minute paper_feed_unavailable
@@ -70,6 +70,8 @@ entry_votes exit_votes session_buy_count session_buy_budget position_value_limit
 inconsistent_minute invalid_paper_strategy minute_policy_required ledger_clock inconsistent_ledger strategy_not_verified
 """.split()
 )
+# The v1 archive reader still needs codes from before the Paper/Live split.
+_EMITTED_CODES = CODES - {"single_gateway"}
 SOURCES = frozenset(
     "ibkr binance_spot binance_usdm hyperliquid hyperliquid_spot statement".split()
 )
@@ -164,7 +166,7 @@ def log(
             at_ms=time.time_ns() // 1_000_000,
             mode=level,
             phase=phase,
-            code=code if code in CODES else "unknown",
+            code=code if code in _EMITTED_CODES else "unknown",
         )
         if trace and re.fullmatch(r"[0-9a-f]{32}", trace):
             record["trace"] = trace
