@@ -585,6 +585,102 @@ class SecondaryFields(unittest.TestCase):
             ),
         )
 
+    def test_compare_uses_the_two_frozen_missing_policies(self):
+        old = replace(self.extra, _legacy_joint_mask=True)
+        first = self.ws.test(old)
+        first.review(**DECISION)
+        second = self.ws.test(old)
+        self.assertNotIn("secondary_missing_change", second.metrics["paired"])
+        second.review(**DECISION)
+        third = self.ws.test(self.extra)
+        pair = third.metrics["paired"]
+        change = {"prior": "joint", "current": "field"}
+        self.assertTrue(pair["available"])
+        self.assertEqual(pair["secondary_missing_change"], change)
+        self.assertEqual(len(pair["comparison"]), 5)
+        price = pair["comparison"][3]["entries"]
+        self.assertEqual(price["current_only"]["count"], 10)
+        note = next(t for t in third.preview() if t["title"] == "同日配对复核")
+        self.assertIn("次源缺值规则已变", note["description"])
+        self.assertIn("整行", note["description"])
+        self.assertIn("逐列", note["description"])
+        third.review(**DECISION)
+        fourth = self.ws.test(self.extra)
+        self.assertNotIn("secondary_missing_change", fourth.metrics["paired"])
+        self.assertNotIn("次源缺值规则已变", str(fourth.preview()))
+        fourth.metrics["paired"].clear()
+        manual = fourth.compare("same", "same", other=first)
+        self.assertEqual(manual["secondary_missing_change"], change)
+        self.assertEqual(manual["entries"], price)
+        reverse = first.compare("same", "same", other=fourth)
+        self.assertEqual(
+            reverse["secondary_missing_change"], {"prior": "field", "current": "joint"}
+        )
+        self.assertNotIn(
+            "secondary_missing_change", third.compare("same", "additional")
+        )
+        self.assertEqual(fourth.study.result(1).round, first.round)
+
+    def test_single_column_or_unpaired_does_not_claim_a_rule_change(self):
+        first = self.ws.test(replace(self.base, _legacy_joint_mask=True))
+        first.review(**DECISION)
+        second = self.ws.test(self.extra)
+        self.assertNotIn("secondary_missing_change", second.metrics["paired"])
+        self.assertNotIn("次源缺值规则已变", str(second.preview()))
+        second.review(**DECISION)
+        other = self.ws.test(
+            replace(
+                self.extra,
+                _legacy_joint_mask=True,
+                evaluate=replace(self.extra.evaluate, validation_start="2021-03-15"),
+            )
+        )
+        self.assertFalse(other.metrics["paired"]["available"])
+        self.assertNotIn("secondary_missing_change", other.metrics["paired"])
+        self.assertNotIn("次源缺值规则已变", str(other.preview()))
+
+    def test_scope_notice_retains_the_warning_when_custom_tables_fill_preview(self):
+        def many(m, s):
+            return [PrivateAppendices.block(i) for i in range(1, 26)]
+
+        self.ws.test(replace(self.extra, _legacy_joint_mask=True)).review(**DECISION)
+        r = self.ws.test(
+            replace(self.extra, evaluate=replace(self.extra.evaluate, reports=(many,)))
+        )
+        self.assertEqual(r.metrics["presentation"]["failures"], [])
+        self.assertEqual(len(r.round["exhibits"]), 24)
+        self.assertNotIn("同日配对复核", [t["title"] for t in r.round["exhibits"]])
+        notice = r.round["exhibits"][-1]
+        self.assertEqual(notice["title"], "附表展示范围")
+        self.assertIn("次源缺值规则已变", notice["description"])
+        r.metrics["paired"].clear()
+        self.assertEqual(r.attach(many)[-1]["description"], notice["description"])
+        r.review(**DECISION)
+        self.assertEqual(r.study.result().preview(), r.round["exhibits"])
+
+    def test_long_skipped_labels_do_not_hide_the_standard_evidence(self):
+        def many(prefix, legacy):
+            rules = tuple(
+                strategy(f"{prefix}{i:02}" + "甲" * 93, {"price": "1"})
+                for i in range(20)
+            )
+            return replace(
+                self.extra,
+                _legacy_joint_mask=legacy,
+                evaluate=replace(self.extra.evaluate, strategies=rules),
+            )
+
+        self.ws.test(many("a", True)).review(**DECISION)
+        r = self.ws.test(many("b", False))
+        self.assertEqual(r.metrics["presentation"]["failures"], [])
+        skipped = r.metrics["paired"]["skipped"]
+        self.assertEqual(len(skipped), 40)
+        view = next(t for t in r.preview() if t["title"] == "同日配对复核")
+        self.assertIn("次源缺值规则已变", view["description"])
+        self.assertIn(skipped[0]["label"], view["description"])
+        self.assertIn("skipped", view["description"])
+        self.assertLessEqual(len(view["description"]), 4096)
+
     def test_unrelated_column_does_not_change_signals_controls_or_labels(self):
         before = self.ws.test(self.base)
         before.review(**DECISION)

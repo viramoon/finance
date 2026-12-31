@@ -26,6 +26,7 @@ from .data import (
     parse_utc,
 )
 from .predictions import Forecast, values as forecast_values
+from .presentation import paired_description
 from .search import Search
 from .forms import (
     config,
@@ -293,6 +294,36 @@ class Evaluation:
         return settings
 
 
+def _multi_column_secondary(primary, nodes):
+    fields = {}
+    for node in nodes:
+        for name in node["needs"]:
+            alias, dot, column = name.partition(".")
+            if dot and alias != primary:
+                fields.setdefault(alias, set()).add(column)
+    return any(len(columns) > 1 for columns in fields.values())
+
+
+def _missing_policy(plan):
+    graph = plan.get("graph")
+    if plan.get("schema") != "research-idea.v1" or not graph:
+        return None
+    if not _multi_column_secondary(graph["primary"], graph["steps"]):
+        return None
+    evaluation = graph["evaluation"]
+    if "secondary_missing" not in evaluation:
+        return "joint"
+    return "field" if evaluation["secondary_missing"] == "field" else None
+
+
+def secondary_missing_change(prior, current):
+    """Report a known change of declaration, without inferring its effect."""
+    before, after = _missing_policy(prior), _missing_policy(current)
+    if before and after and before != after:
+        return {"secondary_missing_change": {"prior": before, "current": after}}
+    return {}
+
+
 @dataclass(frozen=True)
 class Idea:
     id: str
@@ -326,7 +357,6 @@ class Idea:
         # The primary always supplies the trading calendar, fills and labels.
         primary = next(iter(self.data))
         used = {primary}
-        secondary = {alias: set() for alias in self.data if alias != primary}
         for name in self.data:
             slug(name)
         require(
@@ -350,8 +380,6 @@ class Idea:
                         "unknown source or field",
                     )
                     used.add(alias)
-                    if alias != primary:
-                        secondary[alias].add(col)
                 else:
                     require(
                         dep in known, "each intermediate must follow all dependencies"
@@ -366,7 +394,7 @@ class Idea:
             "strategy refers to an unknown step",
         )
         evaluation = self.evaluate.spec()
-        if not self._legacy_joint_mask and any(len(v) > 1 for v in secondary.values()):
+        if not self._legacy_joint_mask and _multi_column_secondary(primary, nodes):
             evaluation["secondary_missing"] = "field"
         return dict(steps=nodes, evaluation=evaluation, primary=primary)
 
@@ -1377,11 +1405,9 @@ def reports(idea, queries, plan, metrics, series, rows):
     pair = metrics.get("paired")
     if pair and pair.get("available"):
         matched = [(labels[v["current_index"]], v) for v in pair["comparison"]]
-        skipped = "、".join(f"「{v['label']}」{v['reason']}" for v in pair["skipped"])
-        note = f" 未配对的方案有{skipped}。" if skipped else ""
         add(
             "同日配对复核",
-            f"本轮减第 {pair['prior']} 轮，逐日扣费收益差的日均值。Bartlett HAC 近似 95% 区间，滞后 5 期。只比较主数据、时钟与验证日期一致的轮次。{note}",
+            paired_description(pair),
             "table",
             [
                 ("方向", "text"),
