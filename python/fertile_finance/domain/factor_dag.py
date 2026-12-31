@@ -28,6 +28,7 @@ from ..core.research_dataset import (
 from ..core.research_decimal import RESEARCH_CONTEXT
 from ..core.research_plan import check_int, decode, encode
 from .research_factors import FactorParameter
+from .research_stats import _doubled_average_ranks
 
 
 FACTOR_DAG_SCHEMA = "factor-dag.v1"
@@ -1589,25 +1590,23 @@ def _eval_dag_node(
     if op in CROSS_SECTIONAL_OPERATORS:
         for t in range(t_len):
             if op == "cs_rank":
-                pairs = [
-                    (aid, tensors[node.args[0]][aid][t])
-                    for aid in asset_ids
-                    if tensors[node.args[0]][aid][t] is not None
-                ]
-                m = len(pairs)
+                source = tensors[node.args[0]]
+                rank_assets: list[str] = []
+                rank_values: list[Decimal] = []
+                for aid in asset_ids:
+                    value = source[aid][t]
+                    if value is not None:
+                        rank_assets.append(aid)
+                        rank_values.append(value)
+                m = len(rank_values)
                 if m == 1:
-                    result[pairs[0][0]][t] = Decimal("0.5")
+                    result[rank_assets[0]][t] = Decimal("0.5")
                 elif m > 1:
-                    vals = [v for _, v in pairs if v is not None]
-                    for aid, val in pairs:
-                        assert val is not None
-                        less = sum(1 for v in vals if v < val)
-                        equal = sum(1 for v in vals if v == val)
-                        avg = ctx.add(
-                            Decimal(less),
-                            ctx.divide(Decimal(equal - 1), Decimal(2)),
-                        )
-                        result[aid][t] = ctx.divide(avg, Decimal(m - 1))
+                    # The shared helper returns twice each one-based midrank.
+                    ranks = _doubled_average_ranks(rank_values)
+                    denominator = Decimal(2 * (m - 1))
+                    for aid, rank in zip(rank_assets, ranks, strict=True):
+                        result[aid][t] = ctx.divide(Decimal(rank - 2), denominator)
             elif op == "cs_zscore":
                 ddof = int(resolved_params.get("ddof", 1))  # type: ignore[arg-type]
                 pairs = [

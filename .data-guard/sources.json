@@ -619,6 +619,12 @@
       "seed": "fixed",
       "source": "从固定合成时钟、期货时段、单价、合约及许可在内存生成账页，验证首尾分钟、身份冲突、许可过期、未知校验摘要及只读截止。运行 cargo test --offline --locked -p finance-api --lib radar::coverage::reference_tests 和 sh scripts/export-ingest-review-sources.sh 复核源码。"
     },
+    "tests/test_matrix_rank_windows.py": {
+      "sha256": "63331b981a96928fd78f03d8072a4240679c4363d485ab3c828fe8a2231a35f1",
+      "generator": "tests/test_matrix_factor_mining_and_corr.py",
+      "seed": "173, 42",
+      "source": "用 _build_synthetic_bars_panel 和 _make_factor_def 构造固定维度的内存面板，另以常量、种子 173 的整数矩阵和抽检种子 42 核对平均秩、空值、分窗计数与抽检顺序。运行 PYTHONPATH=python:tests python3 -B -m unittest test_matrix_rank_windows 复验。无外部数据。"
+    },
     "tests/test_unified_ideas.py": {
       "sha256": "b912113d2024ec5e6bec5a7d41d7735ae3a5dd97e9fa0e4abe56d62e874669c1",
       "generator": "scripts/export-study-review-sources.sh",
