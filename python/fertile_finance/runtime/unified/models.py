@@ -7,7 +7,7 @@ from ...core.research_decimal import RESEARCH_CONTEXT
 from ...domain import hosted_neural as nn
 from ...domain.forecast_evaluation import explain
 from ...domain.strategy_lab import Adjustment, _decimal
-from ..lab_files import decode, digest, load, locked, optional, store
+from ..lab_files import decode, digest, encode, load, locked, optional, store
 from . import model_evidence
 from .data import require, utc
 from .forms import SHA, numeric, reference, slug
@@ -66,9 +66,17 @@ def _import(
         "expected nonnegative maximum loss",
     )
     if plan is not None:
+        from ...core.study_v4 import parse_pinned_object_ref
+
         w = plan["windows"]
+        pinned = parse_pinned_object_ref(
+            q.ref, allowed_kinds=("dataset_bars",), field_name="dataset_refs"
+        )
+        # Historic intents captured the original envelope. Both references must
+        # be exactly that representation or both its canonical v4 encoding.
+        pair = encode([plan["universe_ref"], plan["dataset_refs"]])
         require(
-            plan["dataset_refs"] == [q.ref.to_dict()]
+            pair in (encode([r, [r]]) for r in (q.ref.to_dict(), pinned.to_dict()))
             and int(w["train"]["start_ns"]) == sessions[0][0]
             and int(w["validation"]["end_ns"]) == sessions[n - 1][0]
             and plan["search_space"]["param_grid"].get("instrument")

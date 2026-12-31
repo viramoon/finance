@@ -140,6 +140,9 @@ def make_plan(
         cpu_fallback=False,
         gpu_policy=v4.GpuPolicyV4(0, (), False, block),
     )
+    # Apply the same reference rules as v4 submission before exposing a digest.
+    # In particular, a manifest may store a numeric version as a string.
+    plan = v4.StudyRequestV4.from_dict(plan.to_canonical_dict())
     configurations(plan)
     return plan
 
@@ -191,6 +194,8 @@ def _check_approval(root, program):
 def approve(root, plan, *, confirm_local_simulation):
     """Explicit local operator action, never honored as a remote program or grant."""
     require(confirm_local_simulation is True)
+    # Do not issue an approval for bytes that the controller cannot read back.
+    v4.StudyRequestV4.load(plan.canonical_bytes(), plan.key)
     with Local(root, create=False).locked():
         program = _program(root, plan)
         Local(root / "in")

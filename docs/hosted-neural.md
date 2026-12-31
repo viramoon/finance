@@ -15,7 +15,7 @@ PYTHONPATH=python:tests python3 -B -m unittest test_hosted_neural test_neural_sh
 
 需要跨会话重放时，持有者在工作树外设一个权限为 0700 的绝对路径 `root`。将获准的本机 `LocalDirectoryTransport` 开发快照放在 `root/dev/`。控制端先核对来源、许可、单一标的、价格口径、交易日历和前后边界，保留计划对应的原始清单与版本。演练只读 `dev/`，禁止软链接、完整盘挂载和留出集。
 
-1. 按[演示脚本](../tests/neural_sim_demo.py)将真实的 `PublishedSnapshotManifest`、标的、所选日线的有序 `exchange_ts_ns` 数组及研究参数交给 `neural_sim.make_plan`。它返回未批准的本机 `StudyRequestV4`。输入长度必须恰好等于训练、隔离、验证期数之和。另留一段未观察的数据评估主策略。
+1. 按[演示脚本](../tests/neural_sim_demo.py)将真实的 `PublishedSnapshotManifest`、标的、所选日线的有序 `exchange_ts_ns` 数组及研究参数交给 `neural_sim.make_plan`。它返回未批准的本机 `StudyRequestV4`。输入长度必须恰好等于训练、隔离、验证期数之和。另留一段未观察的数据评估主策略。保存本次 v4 的 `plan.key`。用 `StudyRequestV4.load(plan.canonical_bytes(), plan.key)` 可在审批前验证读回。对同一计划，`ResearchAgentSDK.estimate` 的 `data.request_digest` 与本地登记返回的 `data.digest` 应一致，按该摘要用 `track` 核对本地队列。估算和登记均不批准执行。
 2. 操作者独立核对计划后，在控制端调用 `neural_sim.approve(root, plan, confirm_local_simulation=True)`。它封存 `in/plans/<plan.key>.json` 和 `approvals/<plan.key>.json`，授权只适用于该本机练习。计划或程序有改动时不得覆盖旧证据，用新计划重新审核。
 3. 在同一台机器调用 `neural_sim.run(root, plan.key)`，或从下一会话执行下面的命令。控制端重读审批，验证来源，按分片获取租约。在隔离的 Python 子进程中运行冻结的训练程序，清空子进程环境，禁用用户包与启动脚本。只有符合权限的本机 CPU 计划才能进入此入口。
 
@@ -25,6 +25,8 @@ PYTHONPATH=python python3 -B -m fertile_finance.runtime.research.neural_sim \
 ```
 
 输出 `simulated=true`、`status=simulation_complete`、训练和验证指标、模型摘要、相对路径与 `sessions_started`。分片标为 `local_cpu`。本机使用模拟生命周期，未连接托管服务。模拟回执的 `computation_verified` 不会变成正式核验。凭证保存在 `state/`，产物在 `out/simulation/computations/<program>/`。完全相同且未过期的计划再次执行时，已核验分片不启动新进程。缺失证明、被改写的回执或模型导致拒绝。失败时先查会话记录和隔离目录，禁止用删除凭证的方式强制重跑。
+
+清单版本为字符串 `"1"` 时，v4 按既有引用规则把版本写为整数 `1`，开发清单仍保留原文。语义版本如 `"1.0.0"` 保持原样。模型导入核对计划里的研究范围和数据引用，两者须同时匹配清单原文或同时匹配对应的 v4 表示，标识和数据摘要也须一致。旧统一登记保留原计划字节、意向和冻结模型。若旧版直接构造的计划无法按原摘要读回，保留计划和审批原件，重新构造并独立审批，禁止移动或改名复用旧批准。
 
 通过[统一入口登记委托](colab-research.md#演练一次研究委托)时，操作者使用研究登记摘要。研究员用 `ws.test_neural(plan.key)` 接收已完成的演练。多宽度计划会复核原计划、审批、全部分片、正常释放记录和每个候选的模型摘要。核验通过后，`result.metrics["candidate_scores"]` 按登记顺序给出宽度、训练损失、验证损失和选中标记，「模型宽度对照」展示相同读数。任何候选的证据缺失都应先核对原件。接收时不会再派单。只复用冻结权重的后续轮次没有新一轮选参记录。
 
