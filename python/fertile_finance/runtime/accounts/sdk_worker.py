@@ -14,6 +14,7 @@ if __name__ == "__main__" and not __package__:
 
 from fertile_finance.domain.accounting import Invalid, ensure, token
 from fertile_finance.runtime.accounts import ibkr, inputs
+from fertile_finance.runtime.accounts.errors import category
 
 
 def run(python, plan, *, check=False):
@@ -61,8 +62,6 @@ def run(python, plan, *, check=False):
 
 
 def main(argv):
-    from fertile_finance.runtime.accounts.__main__ import category
-
     logging.disable(logging.CRITICAL)
     try:
         ensure(argv in ([], ["--onboard"]), "invalid_configuration")
