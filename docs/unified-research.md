@@ -435,6 +435,10 @@ ticket = desk.ensure("study-a", start_date="2024-01-02", end_date="2024-06-28",
 
 ## 研究反馈
 
+补采摘要的 `verified / required` 统计核验项。同一标的、数据集、来源、产品、频率和版本在同一交易日只计一项。一个期权根在同一天申请合约链和希腊值，需核验两项。四项全部发布后，还要按原票据在研究端复验数据和用途。
+
+只读 `feedback` 为多标的、混合频率、事件或期权进度返回 `coverage_unit="partition"`。它依据已核对的范围生成这一字段，不写回进度文件和交付回执。旧的仅总量记录和常规单标的行情保持原格式。缺少范围时不要推断来源，也不能把计数当作不同交易日的数量。来源小计逐项相加须与总量相同，每个来源至少对应一个标的。
+
 每轮分别检查框架与数据，明确通过依据或描述问题、影响和后续措施。SDK 轮次仍由实验记录核验。使用 `runtime.unified.feedback.record` 可补充 `code`、`reproduce`、`workaround`，或单独记录描述性研究与中断。格式为 `research-feedback.v1`，包含 `study`、正整数 `round`、`kind`（sdk、descriptive 或 interruption）、`failure_count` 以及 `feedback.framework` 和 `feedback.data`。每项含 `status`、`observation`、`impact`、`follow_up`。状态为 clear、issue、blocked，只有中断才可使用待查 pending。遇到阻断立即反馈，结束时仍须报告两项。
 
 默认只在私有工作区保存。明确允许同步时，仅把筛选过的记录投递到独立收件区 `market/feedback/`，持有机用 `receive` 导入。不得传输原始日志、行情、外部链接、凭证或模型。无自动报障或交易动作。管理端 `feedback` 只读接口按课题、轮次、类型去重，本地 SDK 记录优先，按问题码或归一化观察合并。优先展示阻断、重复、单发和待查，保留总计，最多展示 100 组、每组 12 个来源和 100 项补采进度。只有能核验本机研究记录的来源有可跳转标志。

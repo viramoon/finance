@@ -333,7 +333,11 @@ def _check_transfer(key, row):
         and day_ns(row["start_date"]) <= day_ns(row["end_date"])
     )
     coverage = row["source_coverage"]
-    check(isinstance(coverage, list) and 1 <= len(coverage) <= 3)
+    # A single asset kind resolves to just one provider.
+    check(
+        isinstance(coverage, list)
+        and 1 <= len(coverage) <= min(3, row["instrument_count"])
+    )
     for piece in coverage:
         check(
             set(piece) == {"source", "required", "verified", "state", "code"}
@@ -360,6 +364,14 @@ def report(root):
     transfers = []
     for key, row in _files(root, "market-progress"):
         _check_transfer(key, row)
+        # Derive the unit only for extended scopes, never from a stored hint.
+        # One option root on one date can require several different datasets.
+        if "source_coverage" in row and (
+            row["instrument_count"] > 1
+            or row["frequency"] in ("mixed", "event")
+            or row["source_coverage"][0]["source"] == "thetadata"
+        ):
+            row = dict(row, coverage_unit="partition")
         transfers.append(row)
     transfers.sort(
         key=lambda t: (t["state"] == "ready", -t["expires_at"], t["request"])

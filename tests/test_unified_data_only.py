@@ -417,6 +417,72 @@ sys.exit(code)
         store(self.work.root, path, old, replace=True)
         self.assertEqual(dispatch(self.work.root, "feedback", {})["transfers"], [old])
 
+    def test_feedback_reports_partitions_without_rewriting_or_trusting_stored_units(
+        self,
+    ):
+        from fertile_finance.runtime.strategy_lab import dispatch
+        from fertile_finance.runtime.unified.feedback import transfer
+        from fertile_finance.runtime.lab_files import (
+            Refused,
+            decode as lab_decode,
+            store,
+        )
+
+        day = self.line["start_date"]
+        now = int(time())
+        root = self.work.root
+        option = "option:TEMP:OPRA"
+        chain = dict(fixture.line("1d", option), dataset="option_chain")
+        event = dict(fixture.line("event", option), dataset="option_trade_quote")
+        index = fixture.line("1m", "index:SPX:CBOE")
+        cases = [
+            ([self.line], "1m", 1, False),
+            ([self.daily], "1d", 1, False),
+            ([self.line, fixture.line("1m", fixture.OTHER)], "1m", 2, True),
+            ([chain, dict(chain, dataset="option_greeks")], "1d", 1, True),
+            ([event], "event", 1, True),
+            ([self.line, index, chain], "mixed", 3, True),
+        ]
+        for lines, frequency, count, extended in cases:
+            with self.subTest(frequency=frequency, count=count):
+                plan = MarketRequest(day, day, lines, now, now + 3600)
+                rows = [
+                    dict(state="ready", code="verified", required=1, verified=1)
+                    for _ in plan.groups
+                ]
+                self.assertEqual(len(rows), len(lines))
+                outcome = dict(
+                    request=plan.key,
+                    state="ready",
+                    code="verified",
+                    required=len(rows),
+                    verified=len(rows),
+                    datasets=rows,
+                )
+                transfer(root, plan, outcome)
+                path = f"market-progress/{plan.key}.json"
+                saved = (root / path).read_bytes()
+                view = dispatch(root, "feedback", {})
+                (item,) = [r for r in view["transfers"] if r["request"] == plan.key]
+                self.assertEqual(item["instrument_count"], count)
+                self.assertEqual(item["frequency"], frequency)
+                self.assertEqual(item["verified"], len(lines))
+                self.assertEqual((root / path).read_bytes(), saved)
+                expected = lab_decode(saved)
+                if extended:
+                    expected["coverage_unit"] = "partition"
+                self.assertEqual(item, expected)
+                self.assertNotIn(b"TEMP", encode(view))
+                self.assertNotIn(b"option_chain", encode(view))
+        store(
+            root, path, dict(lab_decode(saved), coverage_unit="partition"), replace=True
+        )
+        with self.assertRaises(Refused):
+            dispatch(root, "feedback", {})
+        store(root, path, dict(lab_decode(saved), instrument_count=1), replace=True)
+        with self.assertRaises(Refused):
+            dispatch(root, "feedback", {})
+
     def test_explicit_demand_resumes_same_ticket_without_promoting_backfill_to_trading(
         self,
     ):
