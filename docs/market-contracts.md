@@ -18,6 +18,8 @@
 2. [ContractCatalog](../python/fertile_finance/data_layer/contract_catalog.py) 在私有 `contracts.sqlite` 追加 [ContractSpec](../python/fertile_finance/core/contract_spec.py)。按来源和不可变 ID 识别实际合约。保留原串、底层 ID、可读名、交易类、交易所、时区、日历、合约月、实际到期、最后交易、通知和交割界限、档位、计价及交割证据。按生效区间与首次已知、接收、修订时刻过滤，先取当时最新版本再筛别名与失效日期。用 `unique` 取得唯一结果，冲突隔离。保留原始月和成交成本。
 3. 期货显示名用核准的最后交易日，月份和实际到期分存。期权用 `listing_root:YYYY-MM-DD:strike_millis:C/P`。用 [OptionIdentity](../python/fertile_finance/core/option_contract.py) 保留 OSI 定宽、紧凑式及来源原串。SPXW 与 SPX 可共用底层，不共用合约。代码复用、改名和带标点的股票依稳定证券 ID 与有效映射处理。
 
+合约定义中的 `aliases` 和 `missing` 使用字符串数组。创建规格时复制两份清单，调用方修改原列表不会增删别名或解除缺项限制。传入单个字符串、对象或嵌套清单时拒绝导入。每个不可变规格只在首次读取版本时计算摘要，重复的逐笔投影复用该值。新修订和目录回读各自重新计算，摘要口径与存储格式不变。
+
 ### 发现与交接
 
 宿主提供有版本、有限期的私有证据。IBKR ContractDetails 配合独立交易所日历，逐项核对 FUT 或 IND、实际时段、币种、交易所、类别、合约月、最后交易和到期、点值、档位、唯一 conId。SDK 的最小跳动提示只能否决不匹配项，计算采用十进制规格。只给月份、合成组合、冲突或无正式规则均保留缺口。详见 [reference_details](../python/fertile_finance/data_layer/reference_details.py) 和 [owner 合成输入](../tests/test_reference_owner.py)。

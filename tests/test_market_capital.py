@@ -7,7 +7,15 @@ from typing import Any
 from tempfile import TemporaryDirectory
 import unittest
 
-from fertile_finance.core.contract_spec import Unverified, Tick, treasury_quote, amount
+from fertile_finance.core.contract_spec import (
+    ContractSpec,
+    Unverified,
+    Tick,
+    amount,
+    canonical,
+    fingerprint,
+    treasury_quote,
+)
 from fertile_finance.core.option_contract import OptionIdentity, OptionContract
 from fertile_finance.data_layer.contract_catalog import ContractCatalog
 from fertile_finance.domain.capital import (
@@ -78,6 +86,38 @@ class CapitalTest(unittest.TestCase):
             self.catalog.unique(NOW, name=self.es.name, source_id="42"), self.es
         )
         self.assertNotEqual(self.catalog.version(self.es.version), newer)
+
+    def test_contract_terms_are_independent_of_mutable_inputs(self):
+        aliases = ["original"]
+        missing = ["exercise"]
+        spec = option(ident=73, aliases=aliases, missing=missing)
+        record = spec.as_record()
+        version = spec.version
+        aliases.append("other")
+        missing.clear()
+        with self.assertRaisesRegex(Unverified, "incomplete_spec"):
+            spec.option_point(spec.name, NOW)
+        self.assertEqual(spec.as_record(), record)
+        self.assertEqual(spec.version, fingerprint(record))
+        self.assertEqual(ContractSpec.decode(canonical(record)).version, version)
+        revised = replace(spec, revision_ns=NOW, missing=())
+        self.assertNotEqual(revised.version, version)
+        self.assertEqual(revised.version, fingerprint(revised.as_record()))
+        self.catalog.append([spec, revised])
+        self.assertEqual(self.catalog.version(version), spec)
+        self.assertFalse(self.catalog.find(NOW, name="other"))
+
+    def test_contract_metadata_rejects_malformed_collections(self):
+        record = self.opt.as_record()
+        for field, value in (
+            ("aliases", "ABC"),
+            ("aliases", {"ABC": 1}),
+            ("missing", ""),
+            ("missing", [[]]),
+            ("series", ["standard"]),
+        ):
+            with self.subTest(field=field, value=value), self.assertRaises(Unverified):
+                ContractSpec.decode(canonical(record | {field: value}))
 
     def test_exact_names_and_independent_deliverables(self):
         values = [
