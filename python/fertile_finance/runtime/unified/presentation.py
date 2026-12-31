@@ -50,17 +50,49 @@ def _preview(item, n):
     }
 
 
-def notice(message):
+def _paired_notice(pair):
+    change = (
+        pair.get("secondary_missing_change") if pair and pair.get("available") else None
+    )
+    if change == {"prior": "joint", "current": "field"}:
+        rules = "对照轮按整行判断，本轮逐列判断。"
+    elif change == {"prior": "field", "current": "joint"}:
+        rules = "对照轮逐列判断，本轮按整行判断。"
+    else:
+        return ""
+    return f"次源缺值规则已变。对已选中的有效记录，{rules}请核对信号覆盖，不能仅凭配对差异判断策略优劣。"
+
+
+def paired_description(pair):
+    text = (
+        f"本轮减第 {pair['prior']} 轮，逐日扣费收益差的日均值。"
+        "Bartlett HAC 近似 95% 区间，滞后 5 期。只比较主数据、时钟与验证日期一致的轮次。"
+        + _paired_notice(pair)
+    )
+    skipped = [f"「{v['label']}」{v['reason']}" for v in pair["skipped"]]
+    # Up to 58 unmatched labels of 96 characters each. Keep complete entries.
+    # A byte-limited preview can still prepend its row/column counts.
+    limit = 4096 - len("预览 32 / 32 行，5 / 5 列。")
+    for n in range(len(skipped), -1, -1):
+        note = " 未配对的方案有" + "、".join(skipped[:n]) + "。" if n else ""
+        if n < len(skipped):
+            note += f'另有 {len(skipped) - n} 项未列出，完整清单见 result.metrics["paired"]["skipped"]。'
+        if len(text) + len(note) <= limit:
+            return text + note
+    return text
+
+
+def notice(message, paired_note=""):
     return exhibit(
         kind="table",
         title="附表展示范围",
-        description="完整计算已另存于原研究工作区。",
+        description="完整计算已另存于原研究工作区。" + paired_note,
         columns=[("状态", "text")],
         rows=[[message]],
     )
 
 
-def project(items, failures=(), *, condensed=False, curves=()):
+def project(items, failures=(), *, condensed=False, curves=(), paired=None):
     """Build a bounded copy without rerunning the experiment or a user function."""
     views = []
     trimmed = []
@@ -103,10 +135,14 @@ def project(items, failures=(), *, condensed=False, curves=()):
             trimmed.pop()
         extra = " 已精简试验视图，完整记录见本地结果。" if condensed else ""
         views.extend(details)
+        warning = _paired_notice(paired)
+        if warning and any(warning in v["description"] for v in views):
+            warning = ""
         views.append(
             notice(
                 f"完整附表 {len(items)} 项，预览 {sum(trimmed)} 项，未展示 {len(items) - len(trimmed)} 项，生成失败 {len(failures)} 项。"
-                "在本机用 result.appendix 读取原表，用 result.render 重建。" + extra
+                "在本机用 result.appendix 读取原表，用 result.render 重建。" + extra,
+                warning,
             )
         )
     stats = dict(
@@ -218,7 +254,9 @@ def finish(
         "models": [identified("model_artifact", m) for m in display["models"]],
     }
     view, condensed = _evidence(display, series)
-    pending = notice("附表尚未生成。如需重建，请在原工作区重开结果。")
+    paired = metrics.get("paired")
+    warning = _paired_notice(paired)
+    pending = notice("附表尚未生成。如需重建，请在原工作区重开结果。", warning)
     saved = ledger.finish(key, {**view, "exhibits": [pending]}, metrics, series=series)
     complete = []
     stats: dict
@@ -242,10 +280,12 @@ def finish(
                 # A traceback or exception string may contain raw data or private paths.
                 failures.append(dict(source=source, index=i))
     try:
-        views, stats = project(complete, failures, condensed=condensed, curves=sizes)
+        views, stats = project(
+            complete, failures, condensed=condensed, curves=sizes, paired=paired
+        )
     except Exception:
         failures.append(dict(source="preview", index=0))
-        views = [notice("附表预览失败。可从原工作区的完整附表重建。")]
+        views = [notice("附表预览失败。可从原工作区的完整附表重建。", warning)]
         stats = dict(
             total=len(complete),
             trimmed=0,

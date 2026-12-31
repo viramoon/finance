@@ -39,6 +39,7 @@ from .ideas import (
     prepared_inputs,
     reports,
     score_target,
+    secondary_missing_change,
     target_report,
     resolve_sources,
     split_at,
@@ -167,6 +168,7 @@ class Result:
             details["failures"],
             condensed=details["condensed"],
             curves=details.get("curves", ()),
+            paired=saved.metrics.get("paired"),
         )[0]
 
     def attach(self, callback):
@@ -190,6 +192,7 @@ class Result:
             info.get("failures", ()),
             condensed=info.get("condensed", False),
             curves=info.get("curves", ()),
+            paired=saved.metrics.get("paired"),
         )
         self.round = self.study._ledger.present(
             self.intent, self.round["digest"], views, tables, stats
@@ -230,9 +233,15 @@ class Result:
             label in paths and reference in controls,
             "unknown strategy or model effect label",
         )
+        change = {}
+        if other is not None:
+            before, _ = other.study._ledger.retained(other.round["number"])
+            after, _ = self.study._ledger.retained(self.round["number"])
+            change = secondary_missing_change(before, after)
         return dict(
             current_label=label,
             prior_label=reference,
+            **change,
             **paired_segments(
                 paths[label], controls[reference], segments=segments, lag=lag
             ),
@@ -609,6 +618,7 @@ class Study:
         return {
             "available": True,
             "prior": prior,
+            **secondary_missing_change(p, plan),
             "skipped": skipped,
             "comparison": [
                 dict(

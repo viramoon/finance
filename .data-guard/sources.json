@@ -626,10 +626,10 @@
       "source": "用 _build_synthetic_bars_panel 和 _make_factor_def 构造固定维度的内存面板，另以常量、种子 173 的整数矩阵和抽检种子 42 核对平均秩、空值、分窗计数与抽检顺序。运行 PYTHONPATH=python:tests python3 -B -m unittest test_matrix_rank_windows 复验。无外部数据。"
     },
     "tests/test_unified_ideas.py": {
-      "sha256": "b912113d2024ec5e6bec5a7d41d7735ae3a5dd97e9fa0e4abe56d62e874669c1",
+      "sha256": "ee453b4aa327b03ffbd913da44943f3e806ac3a2ce2885e7370fadeec977f322",
       "generator": "scripts/export-study-review-sources.sh",
       "seed": "fixed",
-      "source": "使用 tests/unified_fixture.py 的合成时序、固定十进制权重和预设缺口，检查同源不同字段的覆盖、旧轮次重放及长依赖说明。用 sh scripts/export-study-review-sources.sh 导出源码，运行 PYTHONPATH=python:tests python -B -m unittest test_unified_ideas 复验。"
+      "source": "使用 tests/unified_fixture.py 的合成时序、固定十进制权重和预设缺口，检查同源不同字段的覆盖、旧轮次重放、跨轮缺值规则及长清单的展示范围。用 sh scripts/export-study-review-sources.sh 导出源码，运行 PYTHONPATH=python:tests python -B -m unittest test_unified_ideas 复验。"
     }
   }
 }
