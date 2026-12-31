@@ -19,6 +19,15 @@ pub fn index_venue(symbol: &str) -> Option<&'static str> {
         .as_str()
 }
 
+/// Supported names for new role assignments, excluding retired replay-only names.
+pub fn resident_index_roots() -> impl Iterator<Item = &'static str> {
+    POLICY["indexes"]
+        .as_object()
+        .expect("release index policy")
+        .keys()
+        .map(String::as_str)
+}
+
 pub fn resident_index(symbol: &str) -> bool {
     POLICY["indexes"].get(symbol).is_some()
 }

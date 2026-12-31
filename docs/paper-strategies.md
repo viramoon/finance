@@ -40,7 +40,7 @@ scripts/finance-strategies pin --id "$ID" --version "$VERSION" \
 
 参考 [ADR-0178](adr/ADR-0178-paper-roles.md) 和[合成数据示例](../tests/test_minute_roles.py)。模板使用 `fertile.finance/paper-strategy/v2`，保留 v1 的 `kind`、`metadata`、组合和风险规则，增加顶层 `evidence`。模板发布时无需决定未来交易对象。
 
-核对运行输入时，读取最新模板预览的 `supported_index_roots`。只有列表内的根可用作 `.INDEX` 参考，也不可把它们填给股票或 ETF 角色。该范围由当前合约适配器提供，不含用户的订阅和行情授权。它随软件能力变化，不改变策略规范字节。旧服务缺少此字段时，先升级再在浏览器生成草稿。以部署端重新校验和审批为准。
+核对运行输入时，读取最新模板预览的 `supported_index_roots`。只有列表内的根可用作 `.INDEX` 参考，也不可把它们填给股票或 ETF 角色。预览和历史绑定共同读取市场策略表 `market_policy.json` 的指数根，包括 `INDU.INDEX` 的根 `INDU`。该列表不表示用户已订阅或取得行情授权。Paper 与 Live 子账户当前只核验 EQUS.MINI 的美股与 ETF 分钟数据，带指数角色的绑定可供历史回放，不能获得账户执行审批。它随软件能力变化，不改变策略规范字节。旧服务缺少此字段时，先升级再在浏览器生成草稿。以部署端重新校验和审批为准。
 
 | 位置 | 规则 |
 | --- | --- |

@@ -6,6 +6,8 @@
 
 本手册说明单实体账户内多策略虚拟子账户委托协调器（[subaccount_coordinator.py](../python/fertile_finance/runtime/subaccount_coordinator.py)）、Paper 与 Live 联合对账模块（[subaccount_reconcile.py](../python/fertile_finance/runtime/accounts/subaccount_reconcile.py)）以及供已认证本机 Web 网关调用的回环查询与控制接口（[subaccounts.rs](../crates/finance-api/src/accounts/subaccounts.rs)）。全链路金额、股数、分配比例、手续费、滑点、损益与风控边界均采用精确 `Decimal`、`int` 或 `MoneyText` 十进制文本，严禁 `float`、`f32` 或 `f64`。
 
+主机通过[受管双通道](accounts.md#生产机双通道)核对 IBKR 身份并登记实体。首次建账不授予任何执行许可。已核验的原始身份映射到稳定的匿名别名。资金不足以核验时新建零本金账户并等待对账。再次登录不覆盖既有分配、风险或持仓。Live 首次执行预检需要持有者另外核对实体、策略、资金、合约和报价授权。
+
 ## 从账户绑定运行
 
 [原执行命令的账户模式](../python/fertile_finance/runtime/account_execution.py)由主机监督。主机和 Web 共用 `$FERTILE_DATA_ROOT/private-subaccounts/subaccounts.sqlite3`。每次按通道筛选实体，从其各子账户读取 `strategy_id`、`strategy_version`、`strategy_digest` 和 `binding_revision`。同一通道内相同本地报价只读一次，提交前独立复核。无需在 Paper 配置中为每个标的另建策略。
@@ -14,7 +16,7 @@
 | --- | --- | --- |
 | [实验室](strategy-lab.md) | 持有者选定的回测 `run_id` | 按确切登记范围、因子顺序、参数、校准期和获准模型重算。受控数据域沿用已审批的 `stage_extension` 与 `apply_binding`。旧私有面板须由操作人核准标的、数据使用和本地信号，只能消费已经复算的面板，独立 `next.json` 不能更新账户输入 |
 | [跨源声明](unified-research.md) | 本机复现完整路径并独立批准的 `research-replay.v1` 规范字节摘要 | 复核声明、验证成交、收益路径证明、来源和实际可见时钟。按原目标和所有依赖重算声明图。保留每个输入的许可、投影、最大年龄、时间粒度和起点。只接受经审批的完整追加向量，拒绝换源、历史修订、回退和缺失必要依赖 |
-| [分钟角色计划](paper-strategies.md) | 已固定且历史证据匹配的 v2 运行绑定 SHA-256 | 通过原编译器复验，按目标和每个参考角色从同一获准的本机 EQUS.MINI 分钟账本读取当日连续已收盘前缀。核对身份、场所、资产类别和可见时钟，按原分钟评估器预热，执行计划的持有、退出、冷却、限额和尾盘规则 |
+| [分钟角色计划](paper-strategies.md) | 已固定且历史证据匹配的 v2 运行绑定 SHA-256 | 通过原编译器复验。目标和每个参考角色均须为美股或 ETF，含指数的绑定在账户审批前以 `unsupported_execution_asset` 阻断。按角色从同一获准的本机 EQUS.MINI 分钟账本读取当日连续已收盘前缀。核对身份、场所、资产类别和可见时钟，按原分钟评估器预热，执行计划的持有、退出、冷却、限额和尾盘规则 |
 
 实验室只切换当前预览时，其他标的已选回测仍按原登记复核。新增数据的审核请求按确切输入标的选择已核准的来源，只能追加该来源的连续前缀。重新登记同一交易标的（含 NYSE 与 XNYS、NASDAQ 与 XNAS、ARCA 与 ARCX 等场所别名）会使该标的的旧登记失效。别名只用于识别需要撤销的旧登记，不能替换输入、路由和合约键。登记另一标的不能恢复此前未选定或已撤销的版本。
 
@@ -47,7 +49,7 @@
 1. 仅持有者可查询 `strategy_lab account-strategies`。请求为空对象，返回可绑定选项及按通道投影的最近回执。策略模板、目录登记、裸研究输出、任意 Python、后验观测、未选中的回测和原始模型没有发单权。选定后在实体下绑定或安全换绑。任何自动监听都不会扩大行情产品和订阅范围。
 2. 主机设置 `FERTILE_ENABLE_ACCOUNTS=1`、绝对路径 `FERTILE_DATA_ROOT` 和 `FERTILE_LAB_ROOT`，分别运行 `scripts/finance-execute --subaccounts` 和 `scripts/finance-execute-live --subaccounts`。必须追加 `--watch` 或 `--execute`，主机全程保留匿名 stdin 管道。`--watch` 只读本机获准行情并登记假设目标，不接收凭据、不加载委托 SDK、不连接券商。关闭子账户后不再计算该策略目标。实体存在其他委托时，风控仍可读取已许可且具备合约路由的剩余持仓估值。此时不运行停用策略、不读取其额外依赖，也不扩大订阅。缺少必要估值仍阻断委托。
 3. 账户模式的可写适配器支持 IBKR SMART 的美元美股和 ETF 整股多头，按受审合约逐项核对，不限制股票名称。确认非展示执行用途后，使用已有 `$FERTILE_LAB_ROOT/execution-grant.json` 的 [EQUS.MINI mbp-1 许可](target-execution.md)。主机在 `private-subaccounts` 写入 0600 的 `routes-paper.json` 或 `routes-live.json`，字段为 `schema=account-routes.v1`、`channel`、`account_id`、`contracts` 及许可原始字节摘要 `quote_sha256`。合约按完整交易标的映射到唯一正整数 `conId`。缺少适配、参考、合法行情或路由时阻断，没有其他来源兜底。报价和历史收盘的授权不能相互代替。独立的 [Web3 适配器](../python/fertile_finance/runtime/web3_venues.py)沿用策略组、账户槽位和自己的风控与场所权限，不使用上述 IBKR 路由和许可。
-4. `--execute` 由主机在独立预检和授权后传入单次 `account-worker.v1`，范围限本通道和该实体。进程重新核对目标、风险、路由和许可，并独占原账户委托账本，成功后才返回 `ready`。断管、额外输入、目标或授权变化时停发。重启先恢复观察，必须重新核验授权。Paper 仅用本机 4003，Live 仅用 4004。4001 和 4002 始终只读。同通道只要已有子账户策略绑定，旧目标跟随和单次窗口即停止新单，停用或仅观察期间仍然有效。原独立委托可以继续只读检查和核对。
+4. `--execute` 由主机在独立预检和授权后传入单次 `account-worker.v1`，范围限本通道和该实体。进程重新核对目标、风险、路由和许可，并独占原账户委托账本，成功后才返回 `ready`。断管、额外输入、目标或授权变化时停发。重启先恢复观察，必须重新核验授权。Paper 仅用本机 4003，Live 仅用 4004。4001 和 4002 始终只读。同通道只要已在双通道核验建账或已有子账户策略绑定，旧目标跟随和单次窗口即停止新单，停用或仅观察期间仍然有效。原独立委托可以继续只读检查和核对。
 5. 日线只在最后一个完整会话后下一正式交易日的首分钟入场。声明分钟信号按已知收盘边界进入下一分钟，跨休市等待下一会话。策略决定是否入场、预算、止损和持有期。凯利只观察训练段内完整结束的模拟交易。预算基于子账户可用资金，计入约定费用后按实际卖一价向下取整。止损按实际成交均价核定，触发时按当时买一价尝试退出。日线持有期含成交当日，最后一个交易日尾盘一分钟发出退出目标。分钟声明按正常时段累计已持分钟，跨休市不累计，遇最后一根收盘柱在收市前五秒尝试退出。流动性、停牌、信号和限额可能影响成交，退出目标不保证成交。
 6. 持有者回执在 `account-receipts/{paper,live}.json` 按通道原子更新。只按相符的通道、两级别名、三元组和修订号查看。`at_ns` 和 `signal_ns` 为十进制 UTC 纳秒文本，过期快照不证明进程在线。`target` 是目标，`held` 为内部实际持仓，无法确定单一止损时 `stop_price` 为空。停用和撤销不会额外发平仓单。提交后缺回报或断线时执行进程退出，观察只展示待对账。经重新授权后先按父单引用、终态、成交和费用核对，未确定时保留预留，不盲目重发。当前余额、持仓和已确认逐笔以原账本为准。
 
@@ -63,6 +65,7 @@ Paper 与 Live 在各自的独立会话中使用同一套限价 IOC 提交、成
 
 - 实体重新启用时推进其所有子账户的信号截止时刻。单独启用子账户只推进该子账户。重新选定策略摘要或重新核准声明时，从新生效时刻开始，重复确认相同有效选择不会改变时刻。即使撤销和恢复发生在合约预检期间，也不会补发旧目标。持仓仍可按重新生效后的新鲜报价触发止损。
 - 原委托入口在提交前再次核对全账户实际持仓及盘口。分钟计划比对目标当日 EQUS.MINI 分钟记录与盘口的供应商标识，IBKR 合约号只用于券商路由。报价价格未变但时刻、序列、代次或标识变化，已消费的信号均不会重发。
+- 股票和 ETF 共用券商路由。策略选定的资产类别随风险预留持久化，成交和重启后补记均按该类别入账。同一标的的持仓或在途预留若与新指令的类别不同，会在送单前以 `instrument_asset_mismatch` 阻断。风险引擎首次打开旧账本时为旧预留保留原来的 `stock` 结算规则。历史持仓不自动改写，若有分类差异应先核对。
 - 每笔子账户买入预留策略费用估计、1 美元和每股 0.01 美元三者中的较高值。后两项是可调整的本机预算假设，不能作为券商费用上限。持有者可在私有目录 `$FERTILE_LAB_ROOT` 用权限 0600 的 `account-fee-reserve.json` 指定两个正十进制字符串，例如 `{"minimum_usd":"1.00","per_share_usd":"0.01"}`。无效设置暂停新增买入，卖出仍按原风控检查。可用资金不足时向下调整整股数量或拒绝委托。
 - 成交以券商实际股数和费用为准。没有佣金字段时保留待核对，只有明确回报零费用才能记为零。实际买入佣金超过预留但现金足够时，记入成交、费用和持仓，并以 `commission_over_reserve` 暂停该实体新增风险。实际费用超过全部可用现金时，账本禁止透支，保留在途与 `coordinator_conflicts` 中的实际成交证据。操作人须核实券商原始回报、费用和资金分配，再通过原协调器按同一成交身份补记并显式对账。不能将此类成交当作未送达，也不能重发订单。
 
@@ -155,11 +158,13 @@ flowchart TD
 | `GET /api/v1/accounts/subaccounts` | `subaccount_overview` | 按账户别名升序返回符合过滤条件的全部实体，查询全局 `stop_new_orders` 围栏及实体账户与虚拟子账户总览（连接状态、资金分配、风控版本与占用率、最新信号、执行模式与阻断原因、对账状态） |
 | `GET /api/v1/accounts/subaccounts/{account_id}` | `subaccount_entity_detail` | 从同一快照查询指定实体账户的全部在途协调父单和活跃预留、近期分摊成交明细、风控与冲突暂缓审计历史，以及五口径归因拆解 |
 | `POST /api/v1/accounts/subaccounts/entities` | `subaccount_upsert_entity` | 创建或更新实体账户核实资金与连接预检摘要，新建始终默认 `execution_enabled = false`，拒绝低于已分配总额的缩资 |
-| `POST /api/v1/accounts/subaccounts/{account_id}/allocations` | `subaccount_allocate` | 创建虚拟子账户并执行固定金额（`fixed`）或精确比例（`ratios`）分配，超额分配返回 `409 over_allocation`，跌破在途预留加持仓占用返回 `409 allocation_below_committed` |
+| `POST /api/v1/accounts/subaccounts/{account_id}/allocations` | `subaccount_allocate` | 创建虚拟子账户并执行固定金额（`fixed`）或精确比例（`ratios`）分配，超额分配返回 `409 over_allocation`，调减时核对可用现金，调减后低于在途预留加持仓成本返回 `409 allocation_below_committed` |
 | `POST /api/v1/accounts/subaccounts/{account_id}/bindings` | `subaccount_bind_profile_or_strategy` | 支持 `dry_run` 无副作用预览或正式绑定父/子 `RiskProfile`（严格校验父子支配关系）与初始策略版本（默认进入 `signal_only`） |
 | `POST /api/v1/execution/subaccounts/{account_id}/mode` | `subaccount_set_execution_mode` | 切换 `disabled` / `signal_only` / `execution_enabled`；开启 Live 必须具备通过的预检、只读行情网关确认及未过期的 `live_grant` |
 | `POST /api/v1/execution/subaccounts/{account_id}/strategy-switch` | `subaccount_strategy_switch` | 驱动 `begin` / `complete` / `abort` 安全换绑状态机，强制在途清零与显式余仓交接 |
 | `POST /api/v1/execution/stop-new-orders` | `execution_stop_new_orders` | 一键触发或解除 `sub_account` / `entity` / `global` 三级停发新单围栏，持久化落盘并同步返回作用域内全部未结挂单与剩余持仓 |
+
+子账户以已实现收益再投资后，持仓成本可能超过最初分配额。维持或增加该子账户的分配额不会触发撤资检查，实体总额、净值和风控约束仍然生效。全量替换分配时，遗漏的已有子账户按调至零处理。
 
 持仓按独立观测时刻更新。迟到的成交保留原成交时间，不能覆盖更新的盯市价。仅记信号或持仓不变也刷新净值峰值与日初基线。HTTP 风控预览、正式绑定和持仓详情均将未成交买入预留计入总敞口，预览和绑定检查当前回撤。实体出入金等额调整日初和峰值基线，调减前核对已分配资本及父子风控档案。
 

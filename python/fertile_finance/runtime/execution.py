@@ -745,6 +745,17 @@ def require_standalone(root, channel):
                 WHERE b.strategy_id IS NOT NULL AND e.environment=? LIMIT 1""",
                 (channel,),
             ).fetchone()
+            if (
+                not managed
+                and db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ibkr_entity_bindings'"
+                ).fetchone()
+            ):
+                managed = db.execute(
+                    """SELECT 1 FROM ibkr_entity_bindings JOIN entity_accounts USING(account_id)
+                       WHERE environment=? LIMIT 1""",
+                    (channel,),
+                ).fetchone()
             require(not managed, "account_binding_required")
     except (OSError, ValueError, sqlite3.Error):
         raise Halt("account_binding_required") from None

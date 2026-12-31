@@ -7,8 +7,10 @@ dominance, concurrent pre-order aggregate parent cap interception, real-equity
 stop_new_orders fences, and process restart keeping execution off.
 """
 
+from contextlib import closing
 from decimal import Decimal as D
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 import threading
 import time
@@ -195,6 +197,34 @@ class SubAccountLedgerDomainTests(unittest.TestCase):
         self.assertEqual(sub_a.available_cash, D("332.08"))
         self.assertEqual(ledger.unallocated_cash, D("41333.34"))
         self.assertEqual(ledger.verify_invariant(), D("99998.75"))
+
+    def test_allocating_another_child_does_not_withdraw_reinvested_gains(self):
+        ledger = EntityLedger(
+            account_id="paper_main",
+            environment="paper",
+            currency="USD",
+            verified_capital=D("500"),
+        )
+        ledger.allocate_fixed({"leg_a": "100", "leg_b": "300"})
+        for i, (qty, price) in enumerate(((1, "100"), (-1, "120"), (1, "110"))):
+            ledger.apply_subaccount_fill(
+                "leg_a",
+                fill_id=f"synthetic-{i}",
+                at_ms=AT_MS + i,
+                symbol=SYM_A,
+                quantity=qty,
+                fill_price=price,
+                asset="etf",
+            )
+        a = ledger.sub_accounts["leg_a"]
+        self.assertEqual((a.committed_capital, a.available_cash), (D("110"), D("10")))
+        ledger.allocate_fixed({"leg_b": "310"}, merge=True)
+        self.assertEqual(ledger.unallocated_cash, D("90"))
+        with self.assertRaises(AllocationFloorError):
+            ledger.allocate_fixed({"leg_a": "99"}, merge=True)
+        with self.assertRaises(AllocationFloorError):
+            ledger.allocate_fixed({"leg_b": "310"}, merge=False)
+        self.assertEqual(ledger.verify_invariant(), D("520"))
 
     def test_fifo_lots_pnl_external_unassigned_and_broker_reconciliation(self) -> None:
         ledger = EntityLedger(
@@ -608,6 +638,95 @@ class SubAccountRiskRuntimeTests(unittest.TestCase):
             for a in audits:
                 self.assertEqual(a.parent_profile_version, 2)
                 self.assertEqual(a.parent_profile_digest, parent_v2.digest)
+
+    def test_upgrade_v1_reservation_preserves_original_cash_stock_settlement(self):
+        with self._bootstrap_engine() as engine:
+            engine.set_entity_execution_enabled("paper_main", True, now_ns=BASE_NS)
+            engine.set_subaccount_execution_enabled(
+                "paper_main", "sub_a", True, now_ns=BASE_NS
+            )
+            order = PreOrderRequest(
+                tracking_id="existing-order",
+                account_id="paper_main",
+                sub_account_id="sub_a",
+                symbol=SYM_A,
+                side="buy",
+                quantity=1,
+                limit_price="100",
+                quote_ts_ns=BASE_NS + 10,
+                signal_ts_ns=BASE_NS + 10,
+                now_ns=BASE_NS + 20,
+            )
+            self.assertTrue(engine.evaluate_and_reserve(order).allowed)
+        # Reproduce a live, unfilled reservation from the pre-asset schema.
+        with closing(sqlite3.connect(self.db_path)) as db, db:
+            db.execute("ALTER TABLE order_reservations DROP COLUMN asset")
+        with SubAccountRiskEngine(self.db_path) as engine:
+            settled = engine.settle_reservation_fill(
+                "existing-order",
+                fill_id="legacy",
+                filled_quantity=1,
+                fill_price="100",
+                at_ms=AT_MS,
+                now_ns=BASE_NS + 30,
+            )
+            self.assertEqual((settled.asset, settled.status), ("stock", "filled"))
+
+    def test_etf_reservation_survives_partial_fill_restart_and_conflicting_asset(self):
+        def request(tid, asset):
+            return PreOrderRequest(
+                tracking_id=tid,
+                account_id="paper_main",
+                sub_account_id="sub_a",
+                symbol=SYM_A,
+                side="buy",
+                quantity=2,
+                limit_price="100",
+                quote_ts_ns=BASE_NS + 10,
+                signal_ts_ns=BASE_NS + 10,
+                now_ns=BASE_NS + 20,
+                asset=asset,
+            )
+
+        with self._bootstrap_engine() as engine:
+            engine.set_entity_execution_enabled("paper_main", True, now_ns=BASE_NS)
+            engine.set_subaccount_execution_enabled(
+                "paper_main", "sub_a", True, now_ns=BASE_NS
+            )
+            self.assertTrue(
+                engine.evaluate_and_reserve(request("etf-order", "etf")).allowed
+            )
+            self.assertEqual(
+                engine.evaluate_and_reserve(request("wrong", "stock")).reason,
+                "instrument_asset_mismatch",
+            )
+            engine.settle_reservation_fill(
+                "etf-order",
+                fill_id="first",
+                filled_quantity=1,
+                fill_price="100",
+                at_ms=AT_MS,
+                now_ns=BASE_NS + 30,
+            )
+        with SubAccountRiskEngine(self.db_path) as engine:
+            last = engine.settle_reservation_fill(
+                "etf-order",
+                fill_id="last",
+                filled_quantity=1,
+                fill_price="99",
+                at_ms=AT_MS,
+                now_ns=BASE_NS + 40,
+            )
+            self.assertEqual((last.asset, last.status), ("etf", "filled"))
+            position = (
+                engine.load_entity_ledger("paper_main")
+                .sub_accounts["sub_a"]
+                .positions[SYM_A]
+            )
+            self.assertEqual(position.cost_basis, D("199"))
+            self.assertEqual(
+                [lot.instrument.asset for lot in position.lots], ["etf", "etf"]
+            )
 
     def test_real_equity_mtm_peak_drawdown_breaker(self) -> None:
         with self._bootstrap_engine() as engine:

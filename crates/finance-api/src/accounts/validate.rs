@@ -54,7 +54,7 @@ pub(super) fn summary(s: &AccountSummary) -> bool {
     let source = match s.source.as_str() {
         "ibkr" => {
             matches!(s.mode.as_str(), "live" | "paper")
-                && matches!(s.account_type.as_str(), "cash" | "margin")
+                && matches!(s.account_type.as_str(), "cash" | "margin" | "unknown")
         }
         "binance_spot" | "binance_usdm" | "hyperliquid" | "hyperliquid_spot" => {
             s.mode == "live"

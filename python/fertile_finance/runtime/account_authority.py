@@ -8,6 +8,7 @@ import select
 import stat
 import time
 
+from ..domain.accounting import token
 from ..domain.subaccount_ledger import validate_account_alias
 from . import pretrade_quotes
 from .execution_checks import require
@@ -211,6 +212,13 @@ class Authority:
         )
         with self.engine._immediate_tx() as db:
             parent, children = identity(db, self.channel, self.alias)
+            bound = db.execute(
+                "SELECT subject FROM ibkr_entity_bindings WHERE account_id=?",
+                (self.alias,),
+            ).fetchone()
+            require(
+                not bound or bound[0] == token("ibkr", self.account), "binding_changed"
+            )
             require(digest([parent, children]) == self.target_sha, "binding_changed")
             live = self.live
             if live is not None:

@@ -3070,15 +3070,17 @@ fn allocate_subaccounts_sync(
     let day_key = utc_day_key(ts);
     for (sid, new_alloc) in &final_allocs {
         if let Some(ex) = existing_subs.get(sid) {
-            let lots = load_bucket_lots(&tx, account_id, sid, &marks)?;
-            let committed = ex.res.add(&lots.locked_cost);
-            if new_alloc < &committed {
-                return Err(conflict(
-                    "allocation_below_committed",
-                    "New allocation is below reserved cash plus locked position cost",
-                ));
-            }
+            // Match the domain ledger. Reinvested gains can leave an unchanged
+            // allocation below lot cost. Only a withdrawal draws down backing.
             if new_alloc < &ex.alloc {
+                let lots = load_bucket_lots(&tx, account_id, sid, &marks)?;
+                let committed = ex.res.add(&lots.locked_cost);
+                if new_alloc < &committed {
+                    return Err(conflict(
+                        "allocation_below_committed",
+                        "New allocation is below reserved cash plus locked position cost",
+                    ));
+                }
                 let reduction = ex.alloc.sub(new_alloc);
                 if reduction > ex.avail {
                     return Err(conflict(

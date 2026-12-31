@@ -142,6 +142,23 @@ class RoleTests(unittest.TestCase):
         self.assertEqual(decision._load_plan(self.out.read_bytes()), plan)
         return plan
 
+    def test_index_preview_follows_policy_but_account_approval_rejects_index_roles(
+        self,
+    ):
+        from fertile_finance.core.market_policy import INDEXES
+        from fertile_finance.runtime import account_strategies
+
+        doc = template()
+        doc["evidence"]["backtests"][0]["kind"] = "historical"
+        roots = compile_paper(encoded(doc))["supported_index_roots"]
+        self.assertEqual(set(roots), set(INDEXES))
+        self.assertIn("INDU", roots)
+        request = self.register(doc)
+        library.sync(self.drive)
+        library.bind(self.request, self.out)
+        with self.assertRaisesRegex(Halt, "unsupported_execution_asset"):
+            account_strategies._minute(digest(request))
+
     def test_template_index_capabilities_are_not_a_plan_or_subscription(self):
         self.assertNotIn("supported_index_roots", compile_paper(encoded(document())))
         doc = template()
