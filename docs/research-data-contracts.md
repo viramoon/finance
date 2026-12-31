@@ -244,6 +244,12 @@
 
 节点总预热期按有向无环图最长路径自动推导：`warmup(node) = max(warmup(arg)) + op_warmup(node)`（叶节点初值为 `upstream_warmup_bars`）。若 `declared_warmup_bars < derived_warmup_bars`，构造或实例化时直接拒绝。
 
+定义装载用显式栈按声明顺序深度优先遍历，依次访问每个节点的参数，在依赖完成后写入规范节点序列。深链沿用同一顺序和序列化格式，回到当前路径内的节点时报 `FactorDagCycleError`。
+
+求值保留所有旁支的执行和报错。每个参数位置消耗一次引用，最后一次读取后即可释放该输入或中间面板。没有消费者的旁支结果随算随释放，`output_node` 即使被后续节点引用也保留到返回。向量路径的[峰值统计与复测](matrix-operator-benchmark.md#单条计算图的面板峰值)使用同一释放顺序。
+
+`neutralize` 的 Decimal 参考解对 34 位消元结果直接比较主元绝对值，避免由调用方精度再次舍入。主元绝对值小于或等于 `1e-24` 时该截面保持缺失。
+
 ### 三层身份解耦与安全校验
 
 1. **定义版本（`FactorDefinitionVersion`，`kind="factor_definition"`）**：固定算子拓扑、`FactorInputBinding`（显式绑定上游 `dataset_refs` 与 `upstream_factor_refs`）、有界参数槽 `ParameterSpec`、缺失值策略 `missing_policy`、单位、频率与 `UniverseScope`。

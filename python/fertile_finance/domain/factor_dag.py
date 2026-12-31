@@ -1,6 +1,7 @@
 """Executable restricted (non-Turing-complete) factor operator DAG and three-tier lifecycle contracts."""
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections import Counter
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal
 import re
@@ -894,6 +895,22 @@ class FactorDefinitionVersion:
             warmup_by_symbol[node.node_id] = upstream_max + own
         return warmup_by_symbol[self.output_node]
 
+    def _nodes_releasing_panels(self, tensors: dict[str, Any]) -> Iterator[DagNode]:
+        """Yield every node, then release panels after the caller stores its result."""
+        remaining = Counter(arg for node in self.nodes for arg in node.args)
+        remaining[self.output_node] += 1  # Reading the final result is also a use.
+        for alias in tuple(tensors):
+            if alias not in remaining:
+                del tensors[alias]
+        for node in self.nodes:
+            yield node
+            for arg in node.args:
+                remaining[arg] -= 1
+                if remaining[arg] == 0:
+                    del tensors[arg]
+            if node.node_id not in remaining:
+                del tensors[node.node_id]
+
     def instantiate(
         self,
         parameter_values: Mapping[str, FactorParameter] | None = None,
@@ -1001,28 +1018,29 @@ class FactorDefinitionVersion:
 
 
 def _topological_sort_nodes(node_by_id: Mapping[str, DagNode]) -> tuple[str, ...]:
-    state: dict[str, int] = {}
+    finished: set[str] = set()
     order: list[str] = []
 
-    def visit(nid: str) -> None:
-        st = state.get(nid, 0)
-        if st == 1:
-            raise FactorDagCycleError(
-                f"Cycle detected in Factor DAG involving node {nid!r}"
-            )
-        if st == 2:
-            return
-        state[nid] = 1
-        node = node_by_id[nid]
-        for arg in node.args:
-            if arg in node_by_id:
-                visit(arg)
-        state[nid] = 2
-        order.append(nid)
-
-    for nid in node_by_id:
-        if state.get(nid, 0) == 0:
-            visit(nid)
+    for root, node in node_by_id.items():
+        if root in finished:
+            continue
+        # Resume each parent's arguments in order to preserve canonical DFS order.
+        stack = [(root, iter(node.args))]
+        active = {root}
+        while stack:
+            arg = next(stack[-1][1], None)
+            if arg is None:
+                nid, _ = stack.pop()
+                active.remove(nid)
+                finished.add(nid)
+                order.append(nid)
+            elif arg in active:
+                raise FactorDagCycleError(
+                    f"Cycle detected in Factor DAG involving node {arg!r}"
+                )
+            elif arg in node_by_id and arg not in finished:
+                active.add(arg)
+                stack.append((arg, iter(node_by_id[arg].args)))
     return tuple(order)
 
 
@@ -1149,31 +1167,27 @@ class FactorParameterInstance:
                 asset_ids = keys
             elif keys != asset_ids:
                 raise FactorDagError("All input panels must share identical asset keys")
-            alias_map: dict[str, list[Decimal | None]] = {}
+            tensors[alias] = {}
             for aid in keys:
                 series = panel[aid]
                 if len(series) != t_len:
                     raise FactorDagError(
                         f"Input series {alias}.{aid} length {len(series)} != {t_len}"
                     )
-                cleaned_series: list[Decimal | None] = []
-                for item in series:
-                    if item is None:
-                        cleaned_series.append(None)
-                    else:
-                        cleaned_series.append(
-                            parse_exact_decimal(
-                                item,
-                                field_name=f"{alias}.{aid}",
-                                allow_negative=True,
-                                allow_zero=True,
-                            )
-                        )
-                alias_map[aid] = cleaned_series
-            tensors[alias] = alias_map
+                tensors[alias][aid] = [
+                    None
+                    if item is None
+                    else parse_exact_decimal(
+                        item,
+                        field_name=f"{alias}.{aid}",
+                        allow_negative=True,
+                        allow_zero=True,
+                    )
+                    for item in series
+                ]
 
         assert asset_ids is not None
-        for node in self.definition.nodes:
+        for node in self.definition._nodes_releasing_panels(tensors):
             resolved = self.definition._resolve_node_params(node, self.parameter_values)
             tensors[node.node_id] = _eval_dag_node(
                 node=node,
@@ -1398,8 +1412,8 @@ def _solve_linear_decimal(
     aug = [row[:] + [xty[i]] for i, row in enumerate(xtx)]
     eps = Decimal("1e-24")
     for col in range(k):
-        pivot = max(range(col, k), key=lambda r: abs(aug[r][col]))
-        if abs(aug[pivot][col]) <= eps:
+        pivot = max(range(col, k), key=lambda r: aug[r][col].copy_abs())
+        if aug[pivot][col].copy_abs() <= eps:
             return None
         if pivot != col:
             aug[col], aug[pivot] = aug[pivot], aug[col]
