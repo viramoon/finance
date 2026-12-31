@@ -4,9 +4,45 @@ The optional report is a statement from the publisher of the approved object.
 A matching hash binds its bytes. It does not by itself certify original sourcing.
 """
 
+from collections import Counter
+
+from ...core.research_dataset import MONETARY_QUANTITY_ROLES
+from ...data_layer.research_drive_snapshot import EXTENDED_GAP_STATUSES
 from ..lab_files import digest
 from .data import PRICE, require, utc
 from .cleaning import read_cleaning
+
+
+def _coverage(request, rows, fields):
+    """Describe visible events, not expected trading sessions or aligned signals."""
+    gaps = Counter()
+    counts = {name: dict(available=0, missing=0, null=0) for name in fields}
+    for _, _, row in rows:
+        if "gap_status" in row:
+            require(row["gap_status"] in EXTENDED_GAP_STATUSES, "unknown gap status")
+            gaps[row["gap_status"]] += 1
+        usable = row.get("gap_status", "bar") == "bar"
+        for name, count in counts.items():
+            if row[name] is None:
+                count["null"] += 1
+            elif usable:
+                count["available"] += 1
+    for count in counts.values():
+        count["missing"] = len(rows) - count["available"]
+    first = utc(rows[0][0])[:10]
+    last = utc(rows[-1][0])[:10]
+    return dict(
+        gap_summary=dict(gaps),
+        field_counts=counts,
+        range_coverage=dict(
+            requested_start=request.start,
+            requested_end=request.end,
+            event_start=first,
+            event_end=last,
+            starts_after_request=first > request.start,
+            ends_before_request=last < request.end,
+        ),
+    )
 
 
 def audit(q, *, require_cleaning=False, expected_cleaning=None, observations=False):
@@ -18,7 +54,11 @@ def audit(q, *, require_cleaning=False, expected_cleaning=None, observations=Fal
         expected_cleaning is None or (report and digest(report) == expected_cleaning),
         "unexpected cleaning report",
     )
-    observed = []
+    fields = [
+        c.name
+        for c in q.manifest.columns
+        if c.name in q.fields and c.semantic_role in MONETARY_QUANTITY_ROLES
+    ]
     facts = {}
     if (
         q.ref.kind == "dataset_bars"
@@ -28,8 +68,11 @@ def audit(q, *, require_cleaning=False, expected_cleaning=None, observations=Fal
         minute = q.manifest.frequency == "1m"
         # Historical minute mirrors have always been inspectable. Certify
         # their clock explicitly while keeping late slices observation-only.
-        q.sessions(
-            audit=observed,
+        rows = q._session_rows(
+            minute=minute, observations=observations or minute, fields=fields
+        )
+        q._checked_sessions(
+            rows,
             facts=facts,
             minute=minute,
             observations=observations or minute,
@@ -48,10 +91,11 @@ def audit(q, *, require_cleaning=False, expected_cleaning=None, observations=Fal
             "clock_checked" if facts["late_for_next_open"] else "visible_before_open",
         ]
     else:
-        observed = [(t, t, v, r["recorded_ts_ns"]) for t, v, r in q._read(q.fields)]
+        rows = q._read(q.fields)
         facts["checks"] = ["event_time", "available_time", "recorded_time"]
         if observations:
             facts["usage"] = "observations_only"
+    coverage = _coverage(q.request, rows, fields)
     q.recheck()
     return dict(
         domain=q.ref.id,
@@ -69,13 +113,13 @@ def audit(q, *, require_cleaning=False, expected_cleaning=None, observations=Fal
         certificate="publisher_report" if report else "not_supplied",
         verified_slice=dict(
             **facts,
-            rows=len(observed),
-            start=utc(observed[0][0]),
-            end=utc(observed[-1][0]),
-            received_after_event=sum(r > t for t, _, _, r in observed),
-            visible_before_receipt=sum(v < r for _, _, v, r in observed),
-            last_received=utc(max(r for _, _, _, r in observed)),
-            gap_summary=dict(q.manifest.gap_summary),
+            **coverage,
+            rows=len(rows),
+            start=utc(rows[0][0]),
+            end=utc(rows[-1][0]),
+            received_after_event=sum(r["recorded_ts_ns"] > t for t, _, r in rows),
+            visible_before_receipt=sum(v < r["recorded_ts_ns"] for _, v, r in rows),
+            last_received=utc(max(r["recorded_ts_ns"] for _, _, r in rows)),
             as_of=utc(q.at),
         ),
     )

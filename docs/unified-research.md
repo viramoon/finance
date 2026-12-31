@@ -58,6 +58,29 @@ print(r.cost_table("原始"))
 - 默认用前 70% 收益期校准。指定 `validation_start` 可以固定首次验证结算日，`folds=2` 至 `8` 可按扩展窗口复测。连续市场日线默认年化 365，股票日线 252。验证期第一笔决策使用训练末根的收盘信号。预测试验没有调仓时，验证起点为首个独立预测信号日。日线给出适用的 `first_signal`、`first_settlement` 和 `first_target`。
 - `r.series` 保存本机完整派生路径。中间变量可能包含原始价格，`r.intermediate` 只留内存。用 `ws.study(idea.id).result(1).recompute(idea)` 校验原声明、输入、日期后恢复。按名称比较可用 `r.compare(label, previous_label, other=previous, segments=2)`。配对检查输入版本、信号和结算日期。稀疏因子的均值检验和高低组差异区间按原始 K 线距离计算滞后，样本数只计有效配对。Bartlett HAC 近似区间未校正多次选择偏差，反复查看的开发样本只作探索。
 
+### 试算前核对字段和日期
+
+用 `ws.audit(src, require_cleaning=True)["verified_slice"]` 检查所选标的、日期、可见时钟和截止时点下的实际事件。复验只读取所需开发分区，不创建课题或补采申请。要单独检查一列，可在获准的观察用途下缩小字段范围。
+
+```python
+from dataclasses import replace
+from fertile_finance.runtime.unified import EmptySlice
+
+amount = replace(src, fields=("amount_notional",))
+try:
+    check = ws.audit(amount, require_cleaning=True, observations=True)
+except EmptySlice:
+    print("该范围和时钟下没有可见记录")
+else:
+    sample = check["verified_slice"]
+    print(sample["field_counts"], sample["gap_summary"], sample["range_coverage"])
+```
+
+- `field_counts` 按规范列名统计选中的价格、数量、成交额、乘数、行权价、持仓量和数值列，不含身份或时钟元数据。`available` 计入真实零值，排除空值和带非 `bar` 缺口标志的记录。`missing` 等于 `rows - available`，其中 `null` 表示实际空值数。无缺口字段的对象按非空值计数。
+- `gap_summary` 是本次切片中各缺口标志的记录数。整个对象的汇总仍在 `ws.datasets()` 对应条目的 `gaps`，发布方的清洗总数仍在 `check["cleaning"]`。旧 SDK 缺少 `field_counts` 和 `range_coverage` 时，切片里的缺口汇总也可能采用整个对象的口径。
+- `range_coverage` 将请求的 UTC 日期 `requested_start`、`requested_end` 与首末可见事件日期 `event_start`、`event_end` 比较。`starts_after_request` 和 `ends_before_request` 提示端点差异，周末或休市也可能出现差异。交易日历和完整行情检查见 `checks`，单列观察不能替代完整审核。
+- 读完所选范围且无可见事件时抛出 `EmptySlice`，它是 `ValueError` 的子类。许可、时间、清洗凭据及分区完整性异常仍会中止复验。事件计数不保证足够的有效信号。实际信号覆盖要经过时效、主次源对齐和预热检查，再查看 `r.metrics["coverage"]`。
+
 ## 多源因子、预测目标与持仓期
 
 下例接续 `ws` 和 `src`。将占位域换成获准、已核验的次源。两个数据域可用独立原生版本。先核对每个源的时钟和有效覆盖。
