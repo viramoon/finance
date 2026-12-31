@@ -1955,3 +1955,285 @@ class CrossSectionPanel(unittest.TestCase):
         self.assertEqual(cross_section(readings), cross_section(reversed(readings)))
         self.assertEqual(cross_section(readings)["high_minus_low"], "-2")
         self.assertIsNone(cross_section(readings[:2])["high_minus_low"])
+
+
+class ValidationOverlap(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        seed(self.root, n=132)
+        self.ws = Workspace(self.root)
+        self.request = idea(
+            steps=[indicator("trend", "last", "asset.close")],
+            evaluate=Evaluation(
+                "trend", horizons=(1, 7), sparse=True, validation_start="2021-04-01"
+            ),
+        )
+
+    def trial(self, start="2021-04-01", *, primary=None, **kwargs):
+        evaluation = replace(self.request.evaluate, validation_start=start)
+        if primary is not None:
+            kwargs["data"] = {"asset": primary}
+        kwargs.setdefault("evaluate", evaluation)
+        result = self.ws.test(
+            replace(self.request, change="Inspect calendar reuse", **kwargs)
+        )
+        result.review(**DECISION)
+        return result
+
+    def test_shifted_windows_union_deduplicates_rounds_and_keeps_pairing_strict(self):
+        first = self.trial()
+        self.assertEqual(first.validation_overlap()["status"], "no_history")
+        second = self.trial()
+        third = self.trial()
+        shifted = self.trial("2021-04-08")
+        with self.assertRaises(ValueError):
+            shifted.compare("每日入场对照", "每日入场对照", other=first)
+        # Do not trust mutable in-memory paths or load every prior appendix.
+        shifted.series.clear()
+        shifted.metrics.clear()
+        ledger = shifted.study._ledger
+        with (
+            patch.object(ledger, "series", wraps=ledger.series) as reads,
+            patch.object(ledger, "appendices", side_effect=AssertionError),
+            patch.object(Query, "sessions", side_effect=AssertionError),
+        ):
+            check = shifted.validation_overlap(others=[second, third, third])
+        self.assertEqual(reads.call_count, 4)
+        self.assertEqual(check["status"], "checked")
+        self.assertEqual(check["checked"], 3)
+        for item, total, unique, seen in (
+            (check["sessions"], 126, 42, 35),
+            (check["horizons"]["7"], 108, 36, 29),
+        ):
+            self.assertEqual(
+                (item["prior_total"], item["prior_unique"]), (total, unique)
+            )
+            self.assertEqual(
+                (item["current"], item["seen"], item["unseen"]), (seen, seen, 0)
+            )
+        extended = self.trial("2021-03-25").validation_overlap()
+        self.assertEqual(extended["sessions"]["unseen"], 7)
+        self.assertEqual(extended["horizons"]["7"]["unseen"], 7)
+        disjoint = self.trial(
+            "2021-02-05", primary=source(end="2021-03-01")
+        ).validation_overlap()
+        self.assertEqual(disjoint["sessions"]["seen"], 0)
+        self.assertEqual(disjoint["sessions"]["unseen"], 25)
+        self.assertEqual(disjoint["horizons"]["7"]["unseen"], 19)
+
+    def test_explicit_earlier_results_only_and_no_missing_horizon_assumption(self):
+        prior = self.trial(
+            id="prior", evaluate=replace(self.request.evaluate, horizons=(1,))
+        )
+        public = self.trial(id="other-clock", primary=source(clock="public"))
+        seed(self.root, n=132, version="2")
+        other = self.trial(id="other-release", primary=source(version="2"))
+        current = self.trial()
+        self.assertIsNone(current.validation_overlap()["sessions"]["unseen"])
+        good = current.validation_overlap(others=(prior, prior))
+        self.assertEqual((good["checked"], good["sessions"]["seen"]), (1, 42))
+        missing = good["horizons"]["7"]
+        self.assertEqual(missing["excluded"], {"no_horizon": 1})
+        self.assertIsNone(missing["seen"])
+        self.assertIsNone(missing["unseen"])
+        rejected = current.validation_overlap(others=[public, other, current])
+        self.assertEqual(
+            rejected["excluded"],
+            {"different_clock": 1, "different_source": 1, "not_earlier": 1},
+        )
+        self.assertIsNone(rejected["sessions"]["seen"])
+        self.assertIsNone(rejected["sessions"]["unseen"])
+        self.assertEqual(
+            prior.validation_overlap(others=[current])["status"], "unavailable"
+        )
+        partial = current.validation_overlap(others=[prior, public])
+        self.assertEqual(partial["status"], "partial")
+        self.assertEqual(partial["sessions"]["seen"], 42)
+        self.assertIsNone(partial["sessions"]["unseen"])
+
+    def test_missing_scores_and_no_funded_trades_do_not_create_unseen_dates(self):
+        def partial(rows):
+            for row in rows[:89]:
+                row["amount_notional"] = row["close_px"] * row["volume_qty"]
+
+        seed(
+            self.root, n=132, domain="synthetic/peer", instrument="PEER", mutate=partial
+        )
+        sparse = self.trial(
+            data={
+                "asset": source(),
+                "peer": source(domain="synthetic/peer", instrument="PEER"),
+            },
+            steps=[indicator("trend", "last", "peer.amount_notional")],
+        )
+        self.assertEqual(sparse.metrics["trade_stats"][0]["trades"], 0)
+        h = sparse.validation_overlap()["horizons"]["7"]
+        self.assertEqual((h["current"], h["scored"], h["missing"]), (36, 0, 36))
+        check = self.trial().validation_overlap()
+        self.assertEqual(check["sessions"]["seen"], 42)
+        self.assertEqual(check["horizons"]["7"]["seen"], 36)
+        self.assertEqual(check["horizons"]["7"]["scored"], 36)
+
+    def test_partial_old_paths_and_expired_grants_do_not_prove_zero_overlap(self):
+        older = self.trial()
+        current = self.trial("2021-04-08")
+        ledger = current.study._ledger
+        original = ledger.series
+        key = older.study._ledger.retained(1)[1]
+
+        def legacy(blob):
+            series = original(blob)
+            if blob == key:
+                series.pop("labels_7")
+            return series
+
+        with patch.object(ledger, "series", side_effect=legacy):
+            check = current.validation_overlap()
+        self.assertEqual(check["sessions"]["seen"], 35)
+        self.assertEqual(check["horizons"]["7"]["excluded"], {"incomplete_horizon": 1})
+        self.assertIsNone(check["horizons"]["7"]["unseen"])
+
+        def missing(blob):
+            series = original(blob)
+            if blob == key:
+                del series["daily"][0][0]["signal_date"]
+            return series
+
+        with patch.object(ledger, "series", side_effect=missing):
+            check = current.validation_overlap()
+        self.assertEqual(check["excluded"], {"incomplete_path": 1})
+        self.assertIsNone(check["sessions"]["seen"])
+        with patch.object(ledger, "series", side_effect=OSError("private location")):
+            check = current.validation_overlap()
+        self.assertEqual(check["reason"], "unverifiable")
+        self.assertNotIn("private location", str(check))
+        with patch(
+            "fertile_finance.runtime.unified.data.time.time_ns", return_value=2**62
+        ):
+            check = current.validation_overlap()
+            self.assertEqual(check["status"], "unavailable")
+            self.assertEqual(check["reason"], "permission_denied")
+            self.assertIsNone(check["sessions"])
+            self.assertEqual(current.fold_capacity()["reason"], "permission_denied")
+
+    def test_received_round_has_no_local_path(self):
+        from fertile_finance.runtime.lab_files import load
+
+        local = self.trial()
+        remote = Path(self.enterContext(TemporaryDirectory())).resolve()
+        reader = Workspace(remote)
+        reader.mirror(
+            self.ws.transport,
+            [self.ws.source("synthetic/asset", "SYNTH")],
+            require_cleaning=False,
+        )
+        transfer = self.ws.export_round(local.study.id, 1)
+        body = load(self.root / "study-outbox" / transfer["name"])
+        store(remote, f"study-inbox/{transfer['sha256']}.json", body)
+        reader.receive_round(transfer["sha256"])
+        copy = reader.study(local.study.id).result()
+        self.assertEqual(copy.validation_overlap()["reason"], "received")
+        self.assertEqual(copy.fold_capacity()["reason"], "received")
+        self.assertEqual(
+            local.validation_overlap(others=[copy])["excluded"],
+            {"different_workspace": 1},
+        )
+
+    def test_fold_capacity_distinguishes_boundary_from_ordinary_zero_trades(self):
+        evaluation = replace(
+            self.request.evaluate,
+            folds=3,
+            strategies=(
+                strategy("long", {"trend": "1"}, threshold="-1", holding_bars=15),
+                strategy("fits", {"trend": "1"}, threshold="-1", holding_bars=14),
+                strategy("quiet", {"trend": "-1"}, threshold="999", holding_bars=3),
+            ),
+        )
+        current = self.trial(evaluate=evaluation)
+        self.assertEqual(current.metrics["trade_stats"][3]["trades"], 2)
+        current.metrics["walk_forward"].clear()
+        current.round["trials"][3]["holding_bars"] = 1
+        folds = current.fold_capacity()
+        self.assertEqual(folds["status"], "checked")
+        self.assertEqual([f["periods"] for f in folds["folds"]], [14, 14, 14])
+        for f in folds["folds"]:
+            long, fits, quiet = f["strategies"][-3:]
+            self.assertEqual(
+                (
+                    long["holding_bars"],
+                    long["possible_starts"],
+                    long["trades"],
+                    long["fits"],
+                ),
+                (15, 0, 0, False),
+            )
+            self.assertEqual((fits["possible_starts"], fits["fits"]), (1, True))
+            self.assertEqual(
+                (quiet["possible_starts"], quiet["trades"], quiet["fits"]),
+                (12, 0, True),
+            )
+        simple = self.trial()
+        with patch.object(simple.study._ledger, "series", side_effect=AssertionError):
+            self.assertEqual(simple.fold_capacity()["reason"], "no_folds")
+
+    def test_same_day_intraday_windows_and_pending_review(self):
+        from fertile_finance.runtime.unified.data import MINUTE
+        from unified_fixture import START
+
+        def intraday(rows):
+            for i, row in enumerate(rows, 1):
+                stamp = START + i * MINUTE
+                row.update(
+                    exchange_ts_ns=stamp,
+                    first_available_ts_ns=stamp,
+                    recorded_ts_ns=stamp,
+                    calendar="UTC",
+                )
+
+        seed(self.root, n=90, frequency="1m", mutate=intraday, version="2")
+        data = {"asset": source(frequency="1m", version="2")}
+        e = replace(
+            self.request.evaluate, validation_start="2021-01-01T01:00:00Z", folds=2
+        )
+        self.trial(data=data, evaluate=e)
+        next_eval = replace(e, validation_start="2021-01-01T01:08:00Z")
+        pending = self.ws.test(
+            replace(
+                self.request,
+                data=data,
+                evaluate=next_eval,
+                change="Move by eight minutes",
+            )
+        )
+        check = pending.validation_overlap()
+        self.assertEqual(check["sessions"]["seen"], 23)
+        self.assertEqual(check["horizons"]["7"]["seen"], 17)
+        self.assertEqual(
+            [f["periods"] for f in pending.fold_capacity()["folds"]], [11, 12]
+        )
+        stale = pending.study.result()
+        pending.review(**DECISION)
+        self.assertEqual(stale.validation_overlap()["reason"], "changed_round")
+
+    def test_unmatured_or_inconsistent_labels_cannot_establish_unseen_windows(self):
+        old = self.trial("2021-05-08")
+        self.assertEqual(
+            old.validation_overlap()["horizons"]["7"]["reason"], "no_maturity"
+        )
+        current = self.trial()
+        check = current.validation_overlap()
+        self.assertEqual(check["horizons"]["7"]["excluded"], {"no_maturity": 1})
+        self.assertEqual(check["sessions"]["seen"], 5)
+        self.assertIsNone(check["horizons"]["7"]["seen"])
+        ledger = current.study._ledger
+        original = ledger.series
+
+        def mismatch(blob):
+            series = original(blob)
+            if series["labels_7"]:
+                series["labels_7"][0]["exit"] = series["labels_7"][0]["signal"]
+            return series
+
+        with patch.object(ledger, "series", side_effect=mismatch):
+            check = current.validation_overlap()
+        self.assertEqual(check["horizons"]["7"]["reason"], "incomplete_horizon")

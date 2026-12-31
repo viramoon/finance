@@ -632,10 +632,10 @@
       "source": "使用 future 和固定时钟生成 101 个合成合约，在临时目录写入零字节序列与单字节对象。用连续整数构造股票成分与缺失柱，比较历史队列、快照读写和切片校验的开销。运行 PYTHONPATH=python python -B -S tests/benchmark_history_data.py 复验。无外部数据。"
     },
     "tests/test_unified_ideas.py": {
-      "sha256": "ee453b4aa327b03ffbd913da44943f3e806ac3a2ce2885e7370fadeec977f322",
+      "sha256": "8439212ad828beab6f4cd760ff7a4ece34edccd2d9b15cd19c76c701eccbb4bb",
       "generator": "scripts/export-study-review-sources.sh",
       "seed": "fixed",
-      "source": "使用 tests/unified_fixture.py 的合成时序、固定十进制权重和预设缺口，检查同源不同字段的覆盖、旧轮次重放、跨轮缺值规则及长清单的展示范围。用 sh scripts/export-study-review-sources.sh 导出源码，运行 PYTHONPATH=python:tests python -B -m unittest test_unified_ideas 复验。"
+      "source": "使用 tests/unified_fixture.py 的合成时序、固定十进制权重和预设缺口，检查同源不同字段的覆盖、旧轮次重放、跨轮缺值规则、长清单的展示范围、验证日历复用和分折持仓边界。用 sh scripts/export-study-review-sources.sh 导出源码，运行 PYTHONPATH=python:tests python -B -m unittest test_unified_ideas 复验。"
     }
   }
 }

@@ -145,6 +145,23 @@ class Result:
             curve, data.get("validation_start_at", data["validation_start"]), limit
         )
 
+    def validation_overlap(self, *, others=()) -> dict:
+        """Inspect earlier validation calendars. Unseen windows do not imply independence."""
+        from .validation import overlap
+
+        require(
+            isinstance(others, (list, tuple))
+            and all(isinstance(r, Result) for r in others),
+            "pass a list or tuple of earlier results",
+        )
+        return overlap(self, others)
+
+    def fold_capacity(self) -> dict:
+        """Inspect whether each retained validation fold can fit a full holding."""
+        from .validation import fold_capacity
+
+        return fold_capacity(self)
+
     def appendix(self, index=0, *, offset=0, limit=None):
         """Read an exact private table or page, even if Web shows only a sample."""
         from .presentation import appendix
