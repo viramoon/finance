@@ -5,9 +5,9 @@ Bridges verified production ledgers and archives into physically isolated ``dev`
 or ``catalog_key`` secrets, and without the legacy 16 MiB / 60,000-row single-JSON cap.
 """
 
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from configparser import ConfigParser, Error as ConfigError
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 import fcntl
 from datetime import UTC, date, datetime, time
@@ -24,9 +24,10 @@ import stat
 import subprocess
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from time import time_ns
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, BinaryIO, Protocol, runtime_checkable
 import zlib
 
+from ..core.atomic_file import rename_new
 from ..core.source_events import observe
 from ..core.epoch import unix_nanos
 from ..core.object_ref import (
@@ -175,18 +176,65 @@ def _fsync_directory(directory_path: Path) -> None:
         os.close(fd)
 
 
+@contextmanager
+def _open_snapshot(target: Path, relpath: str) -> Iterator[tuple[BinaryIO, int]]:
+    try:
+        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError as exc:
+        raise SnapshotObjectNotFoundError(
+            f"Snapshot object missing on target: {relpath}"
+        ) from exc
+    except OSError as exc:
+        raise TransportUnavailableError(
+            f"Unable to open snapshot object {relpath}"
+        ) from exc
+    # fdopen can reject a directory before taking ownership of the descriptor.
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise RemoteSnapshotIntegrityError(f"Expected regular file at {relpath}")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            yield stream, info.st_size
+    finally:
+        os.close(fd)
+
+
+def _snapshot_blocks(
+    stream: BinaryIO, size: int, relpath: str
+) -> Iterator[tuple[int, bytes]]:
+    offset = 0
+    while offset < size:
+        block = stream.read(min(256 * 1024, size - offset))
+        if not block:
+            break
+        yield offset, block
+        offset += len(block)
+    if offset != size or stream.read(1):
+        raise RemoteSnapshotIntegrityError(
+            f"Concurrent modification or truncated read on {relpath}"
+        )
+
+
+def _verify_retry(target: Path, payload: bytes) -> None:
+    conflict = (
+        f"Immutable snapshot object already exists with differing bytes: {target.name}"
+    )
+    with _open_snapshot(target, target.name) as (stream, size):
+        if size != len(payload):
+            raise RemoteSnapshotIntegrityError(conflict)
+        for offset, block in _snapshot_blocks(stream, size, target.name):
+            # Compare in place, without allocating another slice of the payload.
+            if not payload.startswith(block, offset):
+                raise RemoteSnapshotIntegrityError(conflict)
+
+
 def _atomic_write_file(target: Path, payload: bytes, *, immutable: bool) -> None:
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if target.is_symlink():
         raise RemoteSnapshotIntegrityError(f"Refusing symlink target {target}")
-    if target.exists():
-        if immutable:
-            existing = target.read_bytes()
-            if sha256(existing).digest() == sha256(payload).digest():
-                return
-            raise RemoteSnapshotIntegrityError(
-                f"Immutable snapshot object already exists with differing bytes: {target.name}"
-            )
+    if immutable and target.exists():
+        _verify_retry(target, payload)
+        return
     with NamedTemporaryFile(
         mode="wb",
         dir=target.parent,
@@ -199,7 +247,14 @@ def _atomic_write_file(target: Path, payload: bytes, *, immutable: bool) -> None
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
-            os.replace(tmp_path, target)
+            if immutable:
+                try:
+                    rename_new(tmp_path, target)
+                except FileExistsError:
+                    # Another writer published after the optimistic retry check.
+                    _verify_retry(target, payload)
+            else:
+                os.replace(tmp_path, target)
         finally:
             tmp_path.unlink(missing_ok=True)
     _fsync_directory(target.parent)
@@ -332,44 +387,28 @@ class LocalDirectoryTransport:
 
     def get_bytes(self, relpath: str, *, max_bytes: int | None = None) -> bytes:
         target = self._resolve_child(relpath)
-        if not target.exists():
-            raise SnapshotObjectNotFoundError(
-                f"Snapshot object missing on target: {relpath}"
-            )
-        try:
-            fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW)
-        except FileNotFoundError as exc:
-            raise SnapshotObjectNotFoundError(
-                f"Snapshot object missing on target: {relpath}"
-            ) from exc
-        except OSError as exc:
-            raise TransportUnavailableError(
-                f"Unable to open snapshot object {relpath}"
-            ) from exc
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode):
+        with _open_snapshot(target, relpath) as (stream, size):
+            if max_bytes is not None and size > max_bytes:
                 raise RemoteSnapshotIntegrityError(
-                    f"Expected regular file at {relpath}"
+                    f"Snapshot object {relpath} size {size} exceeds max_bytes={max_bytes}"
                 )
-            if max_bytes is not None and info.st_size > max_bytes:
-                raise RemoteSnapshotIntegrityError(
-                    f"Snapshot object {relpath} size {info.st_size} exceeds max_bytes={max_bytes}"
-                )
-            data = stream.read(info.st_size + 1 if max_bytes is None else max_bytes + 1)
+            data = stream.read(size + 1)
             if max_bytes is not None and len(data) > max_bytes:
                 raise RemoteSnapshotIntegrityError(
                     f"Snapshot object {relpath} exceeded max_bytes during read"
                 )
-            if len(data) != info.st_size:
+            if len(data) != size:
                 raise RemoteSnapshotIntegrityError(
                     f"Concurrent modification or truncated read on {relpath}"
                 )
             return data
 
     def stat_sha256_and_size(self, relpath: str) -> tuple[str, int]:
-        raw = self.get_bytes(relpath)
-        return format_sha256_digest(raw), len(raw)
+        with _open_snapshot(self._resolve_child(relpath), relpath) as (stream, size):
+            digest = sha256()
+            for _, block in _snapshot_blocks(stream, size, relpath):
+                digest.update(block)
+            return format_sha256_digest(digest.hexdigest()), size
 
     def exists(self, relpath: str) -> bool:
         target = self._resolve_child(relpath)

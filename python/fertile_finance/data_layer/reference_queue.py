@@ -162,7 +162,6 @@ class HistoryQueue:
 
     def window(self, resident: Iterable[str], at: int, allowed: set[str]):
         """Keep waiting and inflight jobs outside the active symbol window intact."""
-        selected = {}
         allowed = set(allowed)
         with closing(self.catalog.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -182,48 +181,52 @@ class HistoryQueue:
                     (at,),
                 )
             )
-        active = set(resident)
-        waiting = set()
+        # A conflicting identity may be anywhere in the authorized queue,
+        # including after the last available slot. Resolve it before truncating.
+        candidates = {}
         duplicates = set()
-        for key, uid, version, symbol, start, end, deadline, body in sorted(
-            rows, key=lambda r: r[1] not in active
-        ):
+        for row in rows:
+            key, uid, _, symbol, *_ = row
             if key not in allowed:
                 continue
-            if symbol in duplicates:
-                continue
-            if symbol in selected:
-                if selected[symbol]["identity"] != uid:
-                    duplicates.add(symbol)
-                    del selected[symbol]
-                continue
-            if len(selected) >= POLICY["capacity"]["history"]:
-                waiting.add(uid)
-                continue
-            spec = self.catalog.version(version)
+            if candidates.setdefault(symbol, row)[1] != uid:
+                duplicates.add(symbol)
+        for symbol in duplicates:
+            del candidates[symbol]
+        active = set(resident)
+        ranked = sorted(candidates.values(), key=lambda row: row[1] not in active)
+        limit = POLICY["capacity"]["history"]
+        window = ranked[:limit]
+        waiting = {row[1] for row in ranked[limit:]}
+        specs = self.catalog.versions(row[2] for row in window)
+        selected = []
+        for key, uid, version, symbol, start, end, deadline, body in window:
+            spec = specs[version]
             require(
                 (spec.name, spec.contract_id) == (symbol, uid), "corrupt_history_queue"
             )
-            selected[symbol] = dict(
-                key=key,
-                name=symbol,
-                identity=uid,
-                version=version,
-                con_id=int(spec.source_id),
-                root=spec.root,
-                venue=spec.venue,
-                symbol=spec.aliases[0] if spec.aliases else spec.root,
-                local=spec.original,
-                trading_class=spec.trading_class,
-                month=spec.month,
-                expiration=spec.expiration.replace("-", ""),
-                since=start,
-                until=end,
-                ends_ns=deadline,
-                expired=spec.market_end <= at,
-                scope=json.loads(body)["scope"],
+            selected.append(
+                dict(
+                    key=key,
+                    name=symbol,
+                    identity=uid,
+                    version=version,
+                    con_id=int(spec.source_id),
+                    root=spec.root,
+                    venue=spec.venue,
+                    symbol=spec.aliases[0] if spec.aliases else spec.root,
+                    local=spec.original,
+                    trading_class=spec.trading_class,
+                    month=spec.month,
+                    expiration=spec.expiration.replace("-", ""),
+                    since=start,
+                    until=end,
+                    ends_ns=deadline,
+                    expired=spec.market_end <= at,
+                    scope=json.loads(body)["scope"],
+                )
             )
-        return list(selected.values()), len(waiting), duplicates
+        return selected, len(waiting), duplicates
 
     def lease(self, at: int, window: list[dict], *, slots: int, limit: int = 3):
         require(

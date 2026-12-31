@@ -1,9 +1,11 @@
 """Point-in-time columnar research dataset schemas, alignment guards, and partition manifests."""
 
+from bisect import bisect_right
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
+from operator import itemgetter
 import re
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -778,6 +780,56 @@ class PitUniverseMembershipEntry:
             raise DatasetContractError("is_member must be a boolean")
 
 
+type _MembershipRevision = tuple[tuple[int, int], PitUniverseMembershipEntry | None]
+
+
+def _newer_membership(
+    prior: _MembershipRevision | None, entry: PitUniverseMembershipEntry, visible: int
+) -> _MembershipRevision:
+    rank = entry.effective_ts_ns, visible
+    if prior is None or rank > prior[0]:
+        return rank, entry
+    if rank == prior[0] and entry != prior[1]:
+        # Defer conflicts until lookup. A later revision may resolve the tie.
+        return rank, None
+    return prior
+
+
+def _active_member(
+    revision: _MembershipRevision | None,
+) -> PitUniverseMembershipEntry | None:
+    if revision is None:
+        return None
+    entry = revision[1]
+    if entry is None:
+        raise SurvivorshipBackfillError(
+            "Conflicting membership at the same visible time"
+        )
+    return entry if entry.is_member else None
+
+
+def _membership_index(
+    memberships: Iterable[PitUniverseMembershipEntry], cutoff_ns: int, clock: str
+) -> dict[str, list[_MembershipRevision]]:
+    """Keep each effective time's latest visible revision, including unresolved ties."""
+    revisions: dict[str, dict[int, _MembershipRevision]] = {}
+    for entry in memberships:
+        effective = entry.effective_ts_ns
+        if effective > cutoff_ns:
+            continue
+        visible = visible_ts_ns(
+            entry.first_available_ts_ns, entry.recorded_ts_ns, clock
+        )
+        if visible > cutoff_ns:
+            continue
+        history = revisions.setdefault(entry.instrument_id, {})
+        history[effective] = _newer_membership(history.get(effective), entry, visible)
+    return {
+        instrument: sorted(history.values(), key=itemgetter(0))
+        for instrument, history in revisions.items()
+    }
+
+
 def is_pit_universe_member(
     instrument_id: str,
     *,
@@ -791,33 +843,16 @@ def is_pit_universe_member(
     unix_nanos(cutoff_ns)
     if bar_ts_ns > cutoff_ns:
         return False
-    candidates = [
-        entry
-        for entry in memberships
-        if entry.instrument_id == instrument_id
-        and entry.effective_ts_ns <= bar_ts_ns
-        and visible_ts_ns(entry.first_available_ts_ns, entry.recorded_ts_ns, clock)
-        <= cutoff_ns
-    ]
-    if not candidates:
-        return False
-    candidates.sort(
-        key=lambda e: (
-            e.effective_ts_ns,
-            visible_ts_ns(e.first_available_ts_ns, e.recorded_ts_ns, clock),
-        )
-    )
-    latest = candidates[-1]
-    for entry in reversed(candidates[:-1]):
-        if entry.effective_ts_ns != latest.effective_ts_ns or visible_ts_ns(
+    latest = None
+    for entry in memberships:
+        if entry.instrument_id != instrument_id or entry.effective_ts_ns > bar_ts_ns:
+            continue
+        visible = visible_ts_ns(
             entry.first_available_ts_ns, entry.recorded_ts_ns, clock
-        ) != visible_ts_ns(latest.first_available_ts_ns, latest.recorded_ts_ns, clock):
-            break
-        if entry != latest:
-            raise SurvivorshipBackfillError(
-                "Conflicting membership at the same visible time"
-            )
-    return latest.is_member
+        )
+        if visible <= cutoff_ns:
+            latest = _newer_membership(latest, entry, visible)
+    return _active_member(latest) is not None
 
 
 def validate_pit_equity_slice(
@@ -835,6 +870,7 @@ def validate_pit_equity_slice(
         if revision_map.setdefault((rev.instrument_id, rev.revision_id), rev) != rev:
             raise SurvivorshipBackfillError("Conflicting corporate action revision")
 
+    members = _membership_index(memberships, cutoff_ns, clock)
     cells: dict[tuple[int, str], EquityBarRecord] = {}
     for bar in bars:
         if not isinstance(bar, EquityBarRecord):
@@ -844,15 +880,16 @@ def validate_pit_equity_slice(
             raise PitLookaheadError(
                 f"Equity bar {bar.instrument_id}@{bar.exchange_ts_ns} visible at {vis_ns} exceeds cutoff {cutoff_ns}"
             )
-        if not is_pit_universe_member(
-            bar.instrument_id,
-            bar_ts_ns=bar.exchange_ts_ns,
-            cutoff_ns=cutoff_ns,
-            memberships=memberships,
-            clock=clock,
-        ):
+        history = members.get(bar.instrument_id, ())
+        stop = bisect_right(history, (bar.exchange_ts_ns, cutoff_ns), key=itemgetter(0))
+        member = _active_member(history[stop - 1] if stop else None)
+        if member is None:
             raise SurvivorshipBackfillError(
                 f"Instrument {bar.instrument_id} was not a visible universe member at bar={bar.exchange_ts_ns}, cutoff={cutoff_ns}"
+            )
+        if member.listing_root != bar.listing_root:
+            raise SurvivorshipBackfillError(
+                f"Bar listing_root conflicts with membership for {bar.instrument_id} at {bar.exchange_ts_ns}"
             )
         if bar.adjustment_basis == "split_adjusted":
             raise PitLookaheadError(

@@ -6,7 +6,7 @@
 
 ## 模块与分层边界
 
-两项实现均位于 `data_layer`（rank 1），严格遵守 `scripts/check_python_layers.py` 的单向分层约束（`core < data_layer < domain < runtime`），仅依赖 Python 3.12 标准库、`core/object_ref.py`、`core/research_dataset.py`、`core/research_plan.py` 与可选运行时扩展 `pyarrow.parquet`，不向上引用 `domain` 或 `runtime`：
+两项实现均位于 `data_layer`（rank 1），严格遵守 `scripts/check_python_layers.py` 的单向分层约束（`core < data_layer < domain < runtime`），仅依赖 Python 3.12 标准库、`core/atomic_file.py`、`core/object_ref.py`、`core/research_dataset.py`、`core/research_plan.py` 与可选运行时扩展 `pyarrow.parquet`，不向上引用 `domain` 或 `runtime`：
 
 | 模块 | Schema / 协议标识 | 所属层 | 核心职责 |
 | --- | --- | --- | --- |
@@ -30,8 +30,10 @@
 
 `LocalDirectoryTransport` 与 `RcloneScopedDriveTransport` 实现完全一致的 `ResearchSnapshotTransport` 协议（`target_identity`、`put_bytes`、`get_bytes`、`stat_sha256_and_size`、`exists`、`list_files`）：
 
-- **`LocalDirectoryTransport`**：用于确定性离线测试与本机隔离目录预演，禁止软链接越界，采用临时文件写入、`os.fsync`、原子 `os.replace` 与父目录 `fsync`。
+- **`LocalDirectoryTransport`** 用于离线测试与本机隔离目录，拒绝软链接。写入同目录临时文件并同步后，不可变分区和版本清单用 Linux `renameat2(RENAME_NOREPLACE)` 原子提交。同名并发写入或重试时，只有长度和逐块内容完全一致才能复用，否则报 `RemoteSnapshotIntegrityError` 并保留先写入的内容。显式指定 `immutable=False` 的根清单、索引仍用 `os.replace` 原子更新。提交后同步父目录。
 - **`RcloneScopedDriveTransport`**：绑定显式 `--drive-root-folder-id <FOLDER_ID>` 与 `--drive-skip-shortcuts`，仅向子进程传递最小洁净环境变量（`PATH`、`HOME`、`LANG`），校验 `rclone.conf` 对应 section 必须为纯 `type = drive`（拒绝 `crypt`），严禁 Colab `drive.mount` 全盘挂载。除 `lsjson --stat` 的对象不存在状态码（`3`、`4`）映射为 `SnapshotObjectNotFoundError` 外，一切认证错误、超时或网络失败均抛出 `TransportUnavailableError`（Fail-Closed）。
+
+本机只读取普通文件。误传目录会报 `RemoteSnapshotIntegrityError` 并释放文件描述符。核对已有文件的摘要或重试内容时，每次最多读 256 KiB。读取完整内容时先检查 `max_bytes` 上限，再按实际长度读取，多读一个字节以发现文件增长。读取长度发生变化时停止。可在 Finance 根目录运行 `PYTHONPATH=python:tests python -B -S -m unittest test_local_snapshot_transport` 验证并发、限额与内存开销。
 
 ### `dev` 与 `holdout` 物理隔离及精确列式编码
 
