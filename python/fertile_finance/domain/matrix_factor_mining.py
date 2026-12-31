@@ -2,7 +2,7 @@
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace, fields, is_dataclass
-from decimal import Decimal, ROUND_HALF_EVEN, localcontext
+from decimal import Context, Decimal, ROUND_HALF_EVEN, localcontext
 from hashlib import sha256
 import importlib
 import math
@@ -112,8 +112,11 @@ def _quantize_wire(value: Decimal | None) -> Decimal | None:
         return None
     if not isinstance(value, Decimal) or not value.is_finite():
         raise PrecisionViolationError(f"Expected finite Decimal, got {value!r}")
-    with localcontext(RESEARCH_CONTEXT):
-        q = value.quantize(_WIRE_QUANT, rounding=ROUND_HALF_EVEN)
+    return _quantize_finite_wire(value, RESEARCH_CONTEXT.copy())
+
+
+def _quantize_finite_wire(value: Decimal, context: Context) -> Decimal:
+    q = value.quantize(_WIRE_QUANT, rounding=ROUND_HALF_EVEN, context=context)
     if q == _ZERO:
         return _ZERO
     text = format(q, "f")
@@ -127,13 +130,11 @@ def _wire_str(value: Decimal | None) -> str | None:
     return format_exact_decimal(q)
 
 
-def _float_to_decimal(val: float) -> Decimal | None:
+def _float_to_decimal(val: float, context: Context) -> Decimal | None:
     if not math.isfinite(val):
         return None
-    # Format with 15 significant digits in IEEE-754 float64 range, then quantize cleanly.
-    with localcontext(RESEARCH_CONTEXT):
-        dec = Decimal(str(val))
-    return _quantize_wire(dec)
+    # Decimal parses a finite float's round-trip string exactly at any precision.
+    return _quantize_finite_wire(Decimal(str(val)), context)
 
 
 def _try_import_optional(module_name: str) -> Any | None:
@@ -1567,9 +1568,12 @@ def _evaluate_instance_vectorized(
     with log.stage("dag_result"):
         rows = output.tolist()
         warmup = min(instance.warmup_bars, t_len)
+        # Keep rounding flags private to this result without entering two
+        # separate Decimal contexts for every output cell.
+        wire_context = RESEARCH_CONTEXT.copy()
         values = {
             aid: tuple(
-                None if t < warmup else _float_to_decimal(rows[t][i])
+                None if t < warmup else _float_to_decimal(rows[t][i], wire_context)
                 for t in range(t_len)
             )
             for i, aid in enumerate(asset_ids)

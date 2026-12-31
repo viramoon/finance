@@ -1,6 +1,6 @@
 """Offline regressions for DAG order, live panels and Decimal pivot comparisons."""
 
-from decimal import Decimal as D, Inexact, localcontext
+from decimal import Decimal as D, Inexact, ROUND_DOWN, localcontext
 from importlib.util import find_spec
 import unittest
 from unittest.mock import patch
@@ -125,6 +125,28 @@ class FactorDagExecutionTest(unittest.TestCase):
                     instance.evaluate_panel(inputs, timestamps_ns=range(4)),
                     {"A": (D(0), None, None, None), "B": (D(2), None, None, None)},
                 )
+
+    @unittest.skipUnless(find_spec("numpy"), "NumPy optional")
+    def test_vector_result_rounding_is_local_to_the_panel(self):
+        dag = definition((DagNode("out", "abs", ("x",)),))
+        series = (D("-1.2345678901235"), D("1.2345678901245"), D("5e-13"), None)
+        with localcontext(prec=3, rounding=ROUND_DOWN) as caller:
+            caller.traps[Inexact] = True
+            caller.clear_flags()
+            result, _ = _evaluate_instance_vectorized(
+                dag.instantiate(),
+                {"x": {"A": series}},
+                asset_ids=("A",),
+                t_len=len(series),
+                actual_backend="numpy",
+                compute_dtype="float64",
+                block_shape=(2, 1),
+            )
+            self.assertFalse(any(caller.flags.values()))
+        self.assertEqual(
+            tuple(map(str, result["A"])),
+            ("1.234567890124", "1.234567890124", "0", "None"),
+        )
 
     @unittest.skipUnless(find_spec("numpy"), "NumPy optional")
     def test_numpy_peak_includes_operands_before_release(self):
