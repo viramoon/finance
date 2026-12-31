@@ -2237,3 +2237,416 @@ class ValidationOverlap(unittest.TestCase):
         with patch.object(ledger, "series", side_effect=mismatch):
             check = current.validation_overlap()
         self.assertEqual(check["horizons"]["7"]["reason"], "incomplete_horizon")
+
+
+class SignalGaps(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.ws = Workspace(self.root)
+        seed(self.root, n=132)
+
+    def request(self, *, gaps=(), mutate=None, **clock):
+        def prepare(rows):
+            for i, row in enumerate(rows):
+                if i not in gaps:
+                    row["amount_notional"] = row["close_px"] * row["volume_qty"]
+            if mutate:
+                mutate(rows)
+
+        seed(
+            self.root, n=132, domain="synthetic/peer", instrument="PEER", mutate=prepare
+        )
+        return idea(
+            data={
+                "asset": source(),
+                "peer": source(domain="synthetic/peer", instrument="PEER", **clock),
+            },
+            steps=[
+                indicator("price", "last", "peer.close"),
+                indicator("amount", "return", "peer.amount_notional", period=1),
+            ],
+            evaluate=Evaluation(
+                "price",
+                horizons=(1, 7),
+                validation_start="2021-04-01",
+                sparse=True,
+                strategies=(
+                    strategy("sparse", {"amount": "1"}, threshold="-1", holding_bars=4),
+                    strategy("quiet", {"price": "1"}, gates={"price": "1000"}),
+                ),
+            ),
+        )
+
+    def test_original_signal_clock_not_settlement_or_last_n_values(self):
+        request = self.request(gaps=range(0, 132, 5))
+        result = self.ws.test(request)
+        path = result.series["daily"][3]
+        values = result.recompute()["amount"]
+        by_date = dict(zip(result.series["dates"], values, strict=True))
+        flags = [p["missing_signal"] for p in path]
+        self.assertEqual(flags, [by_date[p["signal_date"]] is None for p in path])
+        wrong = [by_date[p["date"]] is None for p in path]
+        self.assertEqual(wrong, [v is None for v in values[-42:]])
+        self.assertEqual((sum(flags), sum(wrong)), (17, 18))
+        self.assertEqual(sum(a and not b for a, b in zip(wrong, flags, strict=True)), 9)
+        self.assertEqual(sum(b and not a for a, b in zip(wrong, flags, strict=True)), 8)
+        self.assertTrue(any(p["held"] and p["missing_signal"] for p in path))
+        self.assertEqual(result.metrics["trade_stats"][4]["trades"], 0)
+        self.assertTrue(all(p["score"] is None for p in result.series["daily"][4]))
+        self.assertEqual(
+            result.signal_gaps("sparse"),
+            dict(
+                status="checked",
+                label="sparse",
+                checked=42,
+                usable=25,
+                missing=17,
+                current_missing=9,
+                lookback_missing=8,
+                both_missing=0,
+                warmup=0,
+                unexplained=0,
+            ),
+        )
+        for label in result.metrics["labels"][:3] + ["quiet"]:
+            self.assertEqual(result.signal_gaps(label)["usable"], 42)
+        result.review(**DECISION)
+        historical = self.ws.test(replace(request, _legacy_joint_mask=True))
+        self.assertEqual(historical.signal_gaps("quiet")["current_missing"], 9)
+        self.assertEqual(historical.signal_gaps("sparse")["missing"], 17)
+
+    def test_union_of_cascaded_windows_shared_branches_and_multiple_factors(self):
+        holes = {88, 89, 94, 96, 103, 117, 120}
+        request = self.request(gaps=holes)
+        steps = [
+            *request.steps,
+            indicator("rolling", "mean", "amount", period=3),
+            indicator("slow", "change", "rolling", period=1),
+        ]
+        mixed = strategy("mix", {"slow": "1", "amount": "1", "price": "1"})
+        request = replace(
+            request,
+            steps=steps,
+            evaluate=replace(request.evaluate, strategies=(mixed,)),
+        )
+        result = self.ws.test(request)
+        path = result.series["daily"][-1]
+        # A two-point change of a three-point mean of two-point returns
+        # depends on five source dates. A shared factor cannot add a sixth.
+        cases = [
+            (i in holes, any(j in holes for j in range(i - 4, i)))
+            for i in range(89, 131)
+        ]
+        self.assertEqual(
+            [p["missing_signal"] for p in path], [a or b for a, b in cases]
+        )
+        check = result.signal_gaps("mix")
+        self.assertEqual(check["both_missing"], cases.count((True, True)))
+        self.assertEqual(check["current_missing"], cases.count((True, False)))
+        self.assertEqual(check["lookback_missing"], cases.count((False, True)))
+        self.assertEqual(check["usable"], cases.count((False, False)))
+        self.assertEqual(check["unexplained"], 0)
+
+    def test_insufficient_history_is_distinct_from_an_unavailable_source(self):
+        request = self.request()
+        request = replace(
+            request,
+            steps=[
+                *request.steps,
+                indicator("slow", "mean", "price", period=12),
+                indicator("slope", "change", "slow", period=4),
+            ],
+            evaluate=replace(
+                request.evaluate,
+                validation_start="2021-01-11",
+                strategies=(strategy("cold", {"slope": "1"}),),
+            ),
+        )
+        counts = self.prevalidation(request, "cold", "slope", "2021-01-20")
+        self.assertEqual(counts["warmup"], 6)
+        self.assertEqual(counts["current_missing"] + counts["lookback_missing"], 0)
+
+    def prevalidation(self, request, label, factor, start):
+        from fertile_finance.runtime.unified import declarations
+        from fertile_finance.runtime.unified.validation import _causes
+
+        # Such periods cannot be forced into a scored fold. The engine
+        # requires a complete training vector before validation.
+        with self.assertRaisesRegex(ValueError, "no complete factor vector"):
+            self.ws.test(request)
+        ready = replace(
+            request,
+            id="ready",
+            evaluate=replace(request.evaluate, validation_start=start),
+        )
+        result = self.ws.test(ready)
+        self.assertEqual(result.signal_gaps(label)["missing"], 0)
+        restored, prepared, rows, _ = result._rebuild(
+            declarations.read(result.study, 1, False), result.series["dates"]
+        )
+        missing = {row["date"] for row in rows[9:] if row["factors"][factor] is None}
+        self.assertTrue(missing)
+        counts = _causes(restored.steps, (factor,), prepared, missing)
+        self.assertEqual(sum(counts.values()), len(missing))
+        return counts
+
+    def test_late_record_expiry_gap_and_null_obey_the_frozen_visibility_clock(self):
+        def revise(rows):
+            rows[91]["recorded_ts_ns"] += SECOND
+            rows[101]["gap_status"] = "missing"
+
+        request = self.request(gaps={110}, mutate=revise, max_age_seconds=30)
+        recorded = self.ws.test(request)
+        self.assertEqual(recorded.signal_gaps("sparse")["current_missing"], 3)
+        self.assertEqual(recorded.signal_gaps("sparse")["lookback_missing"], 3)
+        self.assertEqual(recorded.signal_gaps("quiet")["missing"], 2)
+        for name, overrides in (
+            ("public", dict(clock="public")),
+            ("older", dict(max_age_seconds=86400)),
+        ):
+            data = dict(request.data, peer=replace(request.data["peer"], **overrides))
+            # The still visible previous value can cover a late receipt. A
+            # selected null or an explicit gap cannot be silently backfilled.
+            result = self.ws.test(replace(request, id=name, data=data))
+            self.assertEqual(result.signal_gaps("sparse")["missing"], 4)
+            self.assertEqual(result.signal_gaps("quiet")["missing"], 1)
+
+    def test_unavailable_forecast_is_not_misreported_as_a_missing_source(self):
+        from test_unified_forecasts import ARGS
+
+        model = self.ws.test_neural(self.ws.plan_neural(source(), **ARGS).key)
+        model.review(**DECISION)
+        output = self.ws.forecast("forecast", 1, "volatility", name="network")
+        request = idea(
+            steps=[indicator("price", "last", "asset.close"), output],
+            evaluate=Evaluation(
+                "price",
+                sparse=True,
+                validation_start="2021-04-01",
+                strategies=(strategy("model", {"network": "1"}),),
+            ),
+        )
+        with patch(
+            "fertile_finance.domain.hosted_neural.train", side_effect=AssertionError
+        ):
+            counts = self.prevalidation(request, "model", "network", "2021-05-07")
+        self.assertGreater(counts["unexplained"], 0)
+        self.assertEqual(sum(counts.values()), counts["unexplained"])
+
+    def test_visible_correction_is_used_but_a_late_old_revision_cannot_erase_a_newer_row(
+        self,
+    ):
+        def vintages(rows):
+            for index, delay in ((105, 2 * 86400), (95, 0)):
+                original = rows[index]
+                ts = original["exchange_ts_ns"] - 10 * SECOND
+                original.update(
+                    exchange_ts_ns=ts, first_available_ts_ns=ts, recorded_ts_ns=ts
+                )
+                rows.insert(
+                    index + 1,
+                    dict(
+                        original,
+                        amount_notional=None,
+                        first_available_ts_ns=ts + SECOND,
+                        recorded_ts_ns=ts + (1 + delay) * SECOND,
+                    ),
+                )
+
+        request = self.request(mutate=vintages)
+        result = self.ws.test(request)
+        check = result.signal_gaps("sparse")
+        self.assertEqual((check["current_missing"], check["lookback_missing"]), (1, 1))
+        self.assertEqual(result.signal_gaps("quiet")["missing"], 0)
+        data = dict(request.data, peer=replace(request.data["peer"], clock="public"))
+        early = self.ws.test(replace(request, id="first", data=data))
+        self.assertEqual(early.signal_gaps("sparse")["missing"], 4)
+
+    def test_use_selected_steps_without_research_or_running_reports(self):
+        from fertile_finance.runtime.unified import Search
+
+        def report(*_args):
+            return []
+
+        request = self.request(gaps={94, 101})
+        e = replace(
+            request.evaluate,
+            factor="amount",
+            reports=(report,),
+            factor_search=Search(
+                space={"period.amount": (3, 4)}, method="grid", budget=2
+            ),
+        )
+        result = self.ws.test(replace(request, evaluate=e))
+        chosen = result.metrics["factor_search"]["selected"]["parameters"][
+            "period.amount"
+        ]
+        with (
+            patch(
+                "fertile_finance.runtime.unified.factor_search.choose",
+                side_effect=AssertionError,
+            ),
+            patch(
+                "fertile_finance.runtime.unified.workspace.simulate",
+                side_effect=AssertionError,
+            ),
+            patch(
+                "fertile_finance.runtime.unified.presentation.render",
+                side_effect=AssertionError,
+            ),
+        ):
+            check = result.signal_gaps("sparse")
+        self.assertEqual(check["lookback_missing"], chosen * 2)
+        self.assertEqual(check["current_missing"], 2)
+        self.assertEqual(
+            check["missing"], result.metrics["trade_stats"][3]["missing_signals"]
+        )
+
+    def test_verified_local_evidence_only_and_fail_closed_on_flag_or_clock_mismatch(
+        self,
+    ):
+        result = self.ws.test(self.request(gaps={94}))
+        label = "sparse"
+        result.series.clear()
+        result.metrics.clear()
+        result.intermediate = None
+        self.assertEqual(result.signal_gaps(label)["missing"], 2)
+        self.assertIsNone(result.intermediate)
+        self.assertEqual(
+            result.signal_gaps("unknown"),
+            {"status": "unavailable", "reason": "unknown_label"},
+        )
+        ledger = result.study._ledger
+        original = ledger.series
+        for mode in ("flag", "swapped", "clock", "missing_path"):
+
+            def corrupt(key):
+                series = original(key)
+                path = series["daily"][3]
+                if mode == "flag":
+                    del path[0]["missing_signal"]
+                elif mode == "swapped":
+                    path[0]["missing_signal"], path[5]["missing_signal"] = True, False
+                elif mode == "clock":
+                    path[0]["signal_date"] = path[0]["date"]
+                else:
+                    del series["daily"]
+                return series
+
+            with (
+                self.subTest(mode=mode),
+                patch.object(ledger, "series", side_effect=corrupt),
+            ):
+                reason = {
+                    "clock": "incomplete_path",
+                    "missing_path": "missing_path",
+                }.get(mode, "signal_mismatch")
+                self.assertEqual(
+                    result.signal_gaps(label), dict(status="unavailable", reason=reason)
+                )
+        with patch(
+            "fertile_finance.runtime.unified.data.time.time_ns", return_value=2**62
+        ):
+            self.assertEqual(
+                result.signal_gaps(label),
+                dict(status="unavailable", reason="permission_denied"),
+            )
+        with patch.object(ledger, "series", side_effect=OSError("private material")):
+            self.assertEqual(
+                result.signal_gaps(label),
+                dict(status="unavailable", reason="unverifiable"),
+            )
+        stale = result.study.result(1)
+        result.review(**DECISION)
+        self.assertEqual(stale.signal_gaps(label)["reason"], "changed_round")
+
+    def test_received_copy_and_local_step_are_not_recomputed(self):
+        from fertile_finance.runtime.lab_files import load
+
+        result = self.ws.test(idea())
+        with patch(
+            "fertile_finance.runtime.unified.ideas._step", side_effect=AssertionError
+        ):
+            self.assertEqual(
+                result.signal_gaps("每日入场对照")["reason"], "local_function"
+            )
+        result.review(**DECISION)
+        remote = Path(self.enterContext(TemporaryDirectory())).resolve()
+        reader = Workspace(remote)
+        reader.mirror(
+            self.ws.transport,
+            [self.ws.source("synthetic/asset", "SYNTH")],
+            require_cleaning=False,
+        )
+        delivery = self.ws.export_round(result.study.id, 1)
+        body = load(self.root / "study-outbox" / delivery["name"])
+        store(remote, f"study-inbox/{delivery['sha256']}.json", body)
+        reader.receive_round(delivery["sha256"])
+        received = reader.study(result.study.id).result(1)
+        self.assertEqual(
+            received.signal_gaps("每日入场对照"),
+            dict(status="unavailable", reason="received"),
+        )
+
+    def test_intraday_clock_and_boundary_slots_are_preserved(self):
+        from fertile_finance.runtime.unified.data import MINUTE
+        from unified_fixture import START
+
+        def minutes(rows):
+            for i, row in enumerate(rows, 1):
+                stamp = START + i * MINUTE
+                row.update(
+                    exchange_ts_ns=stamp,
+                    first_available_ts_ns=stamp,
+                    recorded_ts_ns=stamp,
+                    calendar="UTC",
+                )
+
+        def delayed(rows):
+            minutes(rows)
+            for i in (89, 130):
+                rows[i]["recorded_ts_ns"] += SECOND
+
+        seed(self.root, n=132, frequency="1m", version="2", mutate=minutes)
+        seed(
+            self.root,
+            n=132,
+            frequency="1m",
+            domain="synthetic/peer",
+            instrument="PEER",
+            mutate=delayed,
+        )
+        request = idea(
+            data={
+                "asset": source(frequency="1m", version="2"),
+                "peer": source(
+                    domain="synthetic/peer",
+                    instrument="PEER",
+                    frequency="1m",
+                    max_age_seconds=0,
+                ),
+            },
+            steps=[
+                indicator("price", "last", "asset.close"),
+                indicator("momentum", "return", "peer.close"),
+            ],
+            evaluate=Evaluation(
+                "price",
+                sparse=True,
+                validation_start="2021-01-01T01:31:00Z",
+                strategies=(strategy("clock", {"momentum": "1"}),),
+            ),
+        )
+        check = self.ws.test(request).signal_gaps("clock")
+        self.assertEqual((check["checked"], check["missing"]), (42, 3))
+        self.assertEqual((check["current_missing"], check["lookback_missing"]), (2, 1))
+
+    def test_observations_have_no_trading_signals_to_verify(self):
+        request = self.request()
+        result = self.ws.test(
+            replace(request, evaluate=Evaluation("price", observations=True))
+        )
+        self.assertEqual(
+            result.signal_gaps("quiet"),
+            dict(status="unavailable", reason="observations_only"),
+        )

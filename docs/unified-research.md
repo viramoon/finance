@@ -169,6 +169,26 @@ if fit["selected"]:
 
 在获准阅读的 Web 副本中，查看「同日配对复核」说明。若预览未能展示这张表，规则变化会标在「附表展示范围」。未配对清单过长时，说明只列出能完整显示的条目和省略项数，原工作区保留完整的 `r.metrics["paired"]["skipped"]`。
 
+### 按原方案核对缺失信号
+
+在原工作区显式调用 `r.signal_gaps(label)`。名称取自 `r.metrics["labels"]`，可选固定对照或命名方案。SDK 复核原登记、当前许可和已留存路径，以原图、冻结选项和原先的可见时钟重新对齐输入。只复算声明中的信号，不执行交易、搜索、附表回调或写回。结果只返回计数，不含行情或逐日路径。
+
+```python
+r = ws.study(study_id).result(3)
+gaps = r.signal_gaps("成交额变化")
+if gaps["status"] == "checked":
+    print(gaps["checked"], gaps["usable"], gaps["missing"])
+    print(gaps["current_missing"], gaps["lookback_missing"], gaps["both_missing"])
+    print(gaps["warmup"], gaps["unexplained"])
+else:
+    print(gaps["reason"])
+```
+
+- `checked` 计入所有验证时段，`usable` 表示方案所需的因子齐全。未通过门槛、已持仓、持有期越过边界或标签尚未到期都不会单独造成信号缺失。逐期按归档的 `signal_date` 核对 `missing_signal`。结算日相差一根 K 线，直接取复算序列最后若干项也会错位。
+- `missing` 是以下五项之和。窗口尚未预热计入 `warmup`。已预热的窗口按所选方案依赖的全部上游步骤核对，仅当期不可用计入 `current_missing`，仅回看期不可用计入 `lookback_missing`，两者都有计入 `both_missing`。多个因子、多个字段或多个回看点同时缺失也只计一个时段。无法进一步归到输入窗口的计入 `unexplained`。原试验仍要求验证开始前已有完整的训练因子。
+- 输入不可用按当时可见的版本、时效、缺口标记、空值和原声明的多列规则判断，不能由此断定源表某格为空。例如，成交额变化依赖当期和前一期。若只有前一期的成交额不可用，就计入仅回看期缺失。
+- `status="unavailable"` 时只给原因。方案名不匹配为 `unknown_label`，缺失标志或合计与复算不符为 `signal_mismatch`。失权、输入或路径不完整、只接收到副本、事后观察以及计算依赖本机函数时都无法给出确切归因，不能按零缺失处理。只缺少附表函数时仍可核对。
+
 ### 验证日历复用与分折持仓空间
 
 在原工作区打开已出结果的轮次。用 `r.validation_overlap()` 核对本课题更早的轮次，包含结论被否决的试验。需要纳入其他课题时，在 `others` 列表中明确给出同工作区更早登记的结果。只核对已留存的验证路径，不重跑试验、不加载额外附表、不拼接收益，不改变 `r.compare` 的严格配对要求。

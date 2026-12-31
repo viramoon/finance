@@ -157,6 +157,12 @@ class Result:
         )
         return overlap(self, others)
 
+    def signal_gaps(self, label) -> dict:
+        """Check one trial's missing validation signals against its original input windows."""
+        from .validation import signal_gaps
+
+        return signal_gaps(self, label)
+
     def fold_capacity(self) -> dict:
         """Inspect whether each retained validation fold can fit a full holding."""
         from .validation import fold_capacity
@@ -281,6 +287,14 @@ class Result:
         """Rebuild ephemeral intermediates from the identical declared graph and inputs."""
         number = self.round["number"]
         registration = declarations.read(self.study, number, False)
+        _, _, _, values = self._rebuild(
+            registration, self.series.get("dates"), idea, functions
+        )
+        self.intermediate = values
+        return values
+
+    def _rebuild(self, registration, dates, idea=None, functions=None):
+        """One verified graph evaluation for intermediates and local signal checks."""
         plan = registration[2]
         expected = plan.get("graph")
         if idea is None:
@@ -313,15 +327,17 @@ class Result:
             require(previous["selected"], "no frozen factor to reproduce")
             idea = factor_search.selected(idea, previous["selected"]["parameters"])
             alignment = previous["common_start"]
-        rows, values, _ = graph(queries, idea, forecasts, start=alignment)
+        prepared = prepared_inputs(queries, idea, forecasts)
+        rows, values, _ = graph(
+            queries, idea, forecasts, prepared=prepared, start=alignment
+        )
         require(
-            [r["date"] for r in rows] == self.series.get("dates"),
+            [r["date"] for r in rows] == dates,
             "changed intermediate calendar",
         )
         for q in queries.values():
             q.recheck()
-        self.intermediate = values
-        return values
+        return idea, prepared, rows, values
 
     def review(self, **kwargs):
         self.round = self.study._ledger.review(intent=self.intent, **kwargs)

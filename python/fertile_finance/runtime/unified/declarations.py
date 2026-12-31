@@ -138,9 +138,14 @@ def read(study, number, pending):
     return header, display, plan, row["verdict"] if row else None, evidence
 
 
+class MissingFunction(ValueError):
+    """A local calculation cannot be restored from declarative recipes alone."""
+
+
 def _function(key, functions):
     fn = functions.get(key)
-    require(fn is not None, "provide the original Idea or the named local functions")
+    if fn is None:
+        raise MissingFunction("provide the original Idea or the named local functions")
     require(fingerprint(fn) == key, "local function fingerprint mismatch")
     return fn
 
