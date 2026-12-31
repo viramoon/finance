@@ -560,10 +560,10 @@
       "source": "固定虚构账户和风控档案由测试代码在临时 SQLite 内生成。使用本机内存 HTTP 服务核验并发换绑、身份修订与授权。以 cargo test --locked -p finance-api --test subaccount_execution_api 重现，无外部账户或订单。"
     },
     "tests/test_unified_workflow.py": {
-      "sha256": "ae2b55c5cedfaa129e5ee5549d747af0c5565396a088dd540c605c8ebcfab996",
+      "sha256": "c486cb6d707d58e32904eebe4f3e3b776f50a3650f6b31341274d9a9c6ba69e6",
       "generator": "scripts/export-account-review-sources.sh",
       "seed": "fixed",
-      "source": "使用 tests/unified_fixture.py 的固定合成时序，在两个临时工作区复算双源声明、可见时钟、无成交情形及基准展示许可的授予、失效和单独交接。以独立进程恢复内置研究声明和训练选择，验证中断、只读交接、原始函数指纹与撤销。以独立进程恢复内置研究声明和训练选择，验证中断、只读交接、原始函数指纹与撤销。以 PYTHONPATH=python:tests python -B -m unittest test_unified_workflow 重现，无外部数据和授权。"
+      "source": "使用 tests/unified_fixture.py 的固定合成时序，在两个临时工作区复算双源声明、可见时钟、无成交情形及基准展示许可的授予、失效和单独交接。以独立进程恢复内置研究声明和训练选择，验证中断、只读交接、原始函数指纹与撤销。用相同输入对照公共费用、仓位、止损和梯度的继承、明示及旧登记。以 PYTHONPATH=python:tests python -B -m unittest test_unified_workflow 重现，无外部数据和授权。"
     },
     "tests/test_subaccount_coordinator_and_reconcile.py": {
       "sha256": "e6f84c8678ba269aa9b94fa3dd10ae2353bb2edbe529c4fef022567844adccff",

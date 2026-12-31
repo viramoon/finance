@@ -1096,6 +1096,214 @@ class ExtendedWorkspace(unittest.TestCase):
         self.assertFalse((lab / "execution.json").exists())
 
 
+class EvaluationDefaults(unittest.TestCase):
+    """Identical effective settings can express different instructions for the next round."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        seed(self.root, n=130)
+        self.ws = Workspace(self.root)
+
+    def design(self, name="defaults", costs=()):
+        from dataclasses import replace
+
+        original = program()
+        rules = (
+            strategy("follow", {"mom": "1"}),
+            strategy("fixed", {"mom": "1"}, cost_bps="5", percent="1", stop_loss="0"),
+            strategy("partial", {"mom": "1"}, percent="1"),
+        )
+        return replace(
+            original,
+            id=name,
+            evaluate=replace(original.evaluate, strategies=rules, costs=costs),
+        )
+
+    def interrupt(self, design):
+        with (
+            patch(
+                "fertile_finance.runtime.unified.workspace.graph",
+                side_effect=RuntimeError,
+            ),
+            self.assertRaises(RuntimeError),
+        ):
+            self.ws.test(design)
+        return self.ws.study(design.id)
+
+    def test_change_in_new_process_matches_in_memory_derivation(self):
+        from dataclasses import replace
+
+        request = self.design()
+        first = self.ws.test(request)
+        first.review(**DECISION)
+        code = """
+from dataclasses import replace
+from pathlib import Path
+import sys
+from fertile_finance.runtime.unified import Workspace
+from fertile_finance.runtime.lab_files import digest
+study = Workspace(Path(sys.argv[1])).study("defaults")
+original = study.idea(1)
+assert digest(study.declaration(1)) == study.result(1).round["scope"]
+assert original.plan() == study.declaration(1)["graph"]
+v = replace(original.evaluate, cost_bps="12", percent="0.5", stop_loss="0.005")
+print(digest(v.spec()))
+"""
+        changed = replace(
+            request.evaluate, cost_bps="12", percent="0.5", stop_loss="0.005"
+        )
+        before = {f: f.stat().st_mtime_ns for f in self.root.rglob("*")}
+        actual = subprocess.check_output(
+            [sys.executable, "-B", "-c", code, str(self.root)], text=True
+        )
+        self.assertEqual(actual.strip(), digest(changed.spec()))
+        self.assertEqual(
+            before, {f: f.stat().st_mtime_ns for f in self.root.rglob("*")}
+        )
+        s = first.study
+        recovered = s.idea()
+        expected = [list(rule.inherited) for rule in request.evaluate.strategies]
+        record = s.evaluation_defaults()
+        self.assertEqual(record["costs"], [])
+        self.assertEqual([item["inherited"] for item in record["strategies"]], expected)
+        record["strategies"].clear()
+        self.assertEqual(len(s.evaluation_defaults()["strategies"]), 3)
+        edit = replace(
+            recovered.evaluate, cost_bps="12", percent="0.5", stop_loss="0.005"
+        )
+        trial = self.ws.test(
+            replace(recovered, evaluate=edit, change="Charge a higher fee")
+        )
+        control = self.ws.test(replace(request, id="control", evaluate=changed))
+        self.assertEqual(trial.series["daily"], control.series["daily"])
+        self.assertEqual(
+            s.declaration(2)["graph"], control.study.declaration()["graph"]
+        )
+        self.assertEqual(s.result(1).recompute(), first.intermediate)
+        self.assertEqual(trial.round["parent"], first.round["digest"])
+
+    def test_auto_and_equal_explicit_ladders_diverge_after_a_change(self):
+        from dataclasses import replace
+
+        regular = ()
+        explicit = ("0", "5", "10")
+        extra = ("0", "10")
+        full = tuple(str(i) for i in range(10, 20))
+        for ix, costs in enumerate(
+            (regular, explicit, extra, full, ("5.00", "5.00", "2.50"))
+        ):
+            with self.subTest(costs=costs):
+                design = self.design("levels-" + str(ix), costs=costs)
+                r = self.ws.test(design)
+                restored = r.study.idea().evaluate
+                self.assertEqual(restored.costs, costs)
+                self.assertEqual(r.study.evaluation_defaults()["costs"], list(costs))
+                self.assertEqual(
+                    replace(restored, cost_bps="9").spec(),
+                    replace(design.evaluate, cost_bps="9").spec(),
+                )
+                self.assertEqual(r.study.result().recompute(), r.intermediate)
+
+    def test_resume_requires_same_inheritance_even_with_equal_values(self):
+        from dataclasses import replace
+
+        design = self.design()
+        study = self.interrupt(design)
+        initial = study.pending()
+        rules = list(design.evaluate.strategies)
+        rules[0] = strategy("follow", {"mom": "1"}, percent="1")
+        for evaluation in (
+            replace(design.evaluate, strategies=tuple(rules)),
+            replace(design.evaluate, costs=("0", "5", "10")),
+        ):
+            self.assertEqual(evaluation.spec(), design.evaluate.spec())
+            with self.assertRaisesRegex(ValueError, "defaults"):
+                self.ws.test(replace(design, evaluate=evaluation))
+            self.assertEqual(initial, study.pending())
+        saved = study.evaluation_defaults(pending=True)
+        actual = self.ws.test(study.idea(pending=True))
+        self.assertEqual(saved, study.evaluation_defaults(1))
+        self.assertEqual(actual.round["failure_count"], 1)
+        self.assertEqual(
+            study.idea(1).evaluate.strategies[0].inherited,
+            design.evaluate.strategies[0].inherited,
+        )
+
+    def test_old_registration_stays_explicit_without_backfill(self):
+        from dataclasses import replace
+
+        design = self.design()
+        with patch(
+            "fertile_finance.runtime.unified.declarations.defaults", return_value=None
+        ):
+            study = self.interrupt(design)
+        self.assertIsNone(study.evaluation_defaults(pending=True))
+        restored = study.idea(pending=True)
+        self.assertEqual(restored.plan(), design.plan())
+        self.ws.test(restored)
+        self.assertIsNone(study.evaluation_defaults(1))
+        old = study.idea(1).evaluate
+        self.assertEqual(old.costs, ("0", "5", "10"))
+        self.assertTrue(all(not rule.inherited for rule in old.strategies))
+        self.assertEqual(
+            replace(old, cost_bps="12").spec()["strategies"][0]["settings"]["cost_bps"],
+            "5",
+        )
+        self.assertEqual(study.result(1).recompute(), study.result(1).recompute(design))
+
+    def test_damaged_or_mismatched_local_defaults_are_refused(self):
+        from dataclasses import replace
+
+        original = self.design()
+        design = replace(original, evaluate=replace(original.evaluate, cost_bps="7"))
+        study = self.interrupt(design)
+        folder = self.root / "studies" / study.id
+        head = load(folder / "head.json")
+        value = load(folder / "objects" / (head["pending"]["intent"] + ".json"))
+        defaults = value["evaluation_defaults"]
+        changed = json.loads(json.dumps(defaults))
+        changed["strategies"][1]["inherited"].append("cost_bps")
+        for bad in (
+            None,
+            {},
+            changed,
+            dict(defaults, costs=["9"]),
+            dict(defaults, strategies=[]),
+            dict(defaults, costs=[False]),
+            dict(defaults, strategies=list(reversed(defaults["strategies"]))),
+        ):
+            with self.subTest(bad=bad):
+                head["pending"]["intent"] = study._ledger.put(
+                    {**value, "evaluation_defaults": bad}
+                )
+                study._ledger.head(head)
+                with self.assertRaises((Refused, ValueError)):
+                    study.evaluation_defaults(pending=True)
+                with self.assertRaises((Refused, ValueError)):
+                    study.idea(pending=True)
+                with self.assertRaises((Refused, ValueError)):
+                    self.ws.test(design)
+
+    def test_no_private_defaults_in_delivery_and_no_read_after_expiry(self):
+        r = self.ws.test(self.design())
+        r.review(**DECISION)
+        item = self.ws.export_round(r.study.id, 1)
+        data = load(self.root / "study-outbox" / item["name"])
+        for payload in (data, r.round, r.study.declaration()):
+            self.assertNotIn(b"evaluation_defaults", encode(payload))
+            self.assertNotIn(b'"inherited"', encode(payload))
+        other = Path(self.enterContext(TemporaryDirectory())).resolve()
+        copytree(self.root / "dev", other / "dev")
+        store(other, "study-inbox/" + item["sha256"] + ".json", data)
+        receiver = Workspace(other)
+        receiver.receive_round(item["sha256"])
+        with self.assertRaisesRegex(ValueError, "original workspace"):
+            receiver.study(r.study.id).evaluation_defaults(1)
+        expires = self.ws.query(source()).manifest.envelope.license.expires_at_ns
+        with patch("time.time_ns", return_value=expires), self.assertRaises(ValueError):
+            r.study.evaluation_defaults(1)
+
+
 class OriginalRegistration(unittest.TestCase):
     """The private ledger must survive a fresh interpreter without a notebook."""
 

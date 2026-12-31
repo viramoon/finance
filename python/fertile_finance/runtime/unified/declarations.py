@@ -5,8 +5,8 @@ from decimal import Decimal
 
 from ..lab_files import check, digest, encode, locked
 from .data import Source, parse_utc, require
-from .forms import SHA, fingerprint, slug
-from .ideas import Idea, Step
+from .forms import SHA, fingerprint, numeric, slug
+from .ideas import Idea, Step, cost_levels
 from .ledger import (
     DELIVERY,
     _head,
@@ -19,6 +19,51 @@ from .ledger import (
 from .predictions import Forecast
 from .replay import _settings, _step
 from .search import Search
+
+
+def _checked_defaults(spec, value):
+    """Check the private instructions against the effective, registered evaluation."""
+    require(
+        isinstance(value, dict) and set(value) == {"costs", "strategies"},
+        "invalid evaluation defaults",
+    )
+    levels, rules = value["costs"], value["strategies"]
+    require(
+        isinstance(levels, list)
+        and all(isinstance(level, str) for level in levels)
+        and cost_levels(spec["cost_bps"], levels) == spec["costs"]
+        and isinstance(rules, list)
+        and len(rules) == len(spec["strategies"]),
+        "inconsistent evaluation defaults",
+    )
+    for rule, registered in zip(rules, spec["strategies"], strict=True):
+        require(
+            isinstance(rule, dict)
+            and set(rule) == {"label", "inherited"}
+            and rule["label"] == registered["label"]
+            and isinstance(rule["inherited"], list)
+            and all(
+                k in ("cost_bps", "stop_loss", "percent") for k in rule["inherited"]
+            )
+            and len(set(rule["inherited"])) == len(rule["inherited"])
+            and all(registered["settings"][k] == spec[k] for k in rule["inherited"]),
+            "inconsistent strategy defaults",
+        )
+    return value
+
+
+def defaults(evaluation, spec):
+    """Equal values do not imply that an explicit strategy setting follows a common fee."""
+    return _checked_defaults(
+        spec,
+        dict(
+            costs=[numeric(level) for level in (evaluation.costs or ())],
+            strategies=[
+                dict(label=rule.label, inherited=list(rule.inherited))
+                for rule in evaluation.strategies
+            ],
+        ),
+    )
 
 
 def read(study, number, pending):
@@ -84,7 +129,13 @@ def read(study, number, pending):
             q.request.start == sample["start"] and q.request.end == sample["end"],
             "conflict",
         )
-    return header, display, plan, row["verdict"] if row else None
+    evidence = None
+    if "evaluation_defaults" in intent:
+        check(schema == "research-idea.v1", "conflict")
+        evidence = _checked_defaults(
+            plan["graph"]["evaluation"], intent["evaluation_defaults"]
+        )
+    return header, display, plan, row["verdict"] if row else None, evidence
 
 
 def _function(key, functions):
@@ -108,19 +159,29 @@ def _search(spec, functions):
     return Search(**options)
 
 
-def _evaluation(spec, functions):
+def _evaluation(spec, functions, evidence):
     # Registration includes the effective fee even when all ten extra fee
     # levels were supplied. Evaluation adds that fee back when it validates.
     levels = spec["costs"]
     if len(levels) == 11:
         levels = [v for v in levels if Decimal(v) != Decimal(spec["cost_bps"])]
-    return replace(
+    obj = replace(
         _settings({**spec, "costs": levels}),
         observations=spec.get("observations", False),
         reports=tuple(_function(k, functions) for k in spec["reports"]),
         target=_objective(spec.get("target", "return"), functions),
         search=_search(spec.get("search"), functions),
         factor_search=_search(spec.get("factor_search"), functions),
+    )
+    if evidence is None:
+        return obj
+    return replace(
+        obj,
+        costs=tuple(evidence["costs"]),
+        strategies=tuple(
+            replace(rule, inherited=tuple(saved["inherited"]))
+            for rule, saved in zip(obj.strategies, evidence["strategies"], strict=True)
+        ),
     )
 
 
@@ -150,7 +211,9 @@ def without_reports(graph):
     return {**graph, "evaluation": {**spec, "reports": []}}
 
 
-def restore(header, display, plan, verdict, *, functions=None, omit_reports=False):
+def restore(
+    header, display, plan, verdict, evidence, *, functions=None, omit_reports=False
+):
     """Recover the registered graph, not the training winner or a replay grant."""
     require(
         plan["schema"] != DELIVERY, "received summary only; use the original workspace"
@@ -185,7 +248,7 @@ def restore(header, display, plan, verdict, *, functions=None, omit_reports=Fals
         transfer_requests=tuple(display.get("transfer_requests", ())),
         data=data,
         steps=[_component(n, functions) for n in graph["steps"]],
-        evaluate=_evaluation(graph["evaluation"], functions),
+        evaluate=_evaluation(graph["evaluation"], functions, evidence),
     )
     require(
         encode(idea._as_registered(graph).plan()) == encode(graph),

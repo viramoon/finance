@@ -561,6 +561,15 @@ class Study:
         """Read the verified local plan. Received rounds carry only input references."""
         return declarations.read(self, number, pending)[2]
 
+    def evaluation_defaults(self, number=None, *, pending=False) -> dict | None:
+        """Read local inheritance and declared fee levels. Older plans lack this evidence."""
+        _, _, plan, _, defaults = declarations.read(self, number, pending)
+        require(
+            plan["schema"] == "research-idea.v1",
+            "evaluation defaults require an Idea in the original workspace",
+        )
+        return defaults
+
     def idea(
         self, number=None, *, pending=False, functions=None, omit_reports=False
     ) -> Idea:
@@ -1163,7 +1172,14 @@ class Workspace:
             sample=sample(main, e["annual_periods"]),
         )
         ledger = study._ledger
-        key = ledger.register(plan, details, resume=bool(pending))
+        key = ledger.register(
+            plan,
+            details,
+            resume=bool(pending),
+            evaluation_defaults=declarations.defaults(
+                idea.evaluate, graph_plan["evaluation"]
+            ),
+        )
         try:
             forecasts, summaries = predictions.resolve(self, idea, main)
             original = idea
