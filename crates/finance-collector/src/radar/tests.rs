@@ -251,6 +251,38 @@ fn ingest(tape: &mut Tape, line: &str, out: &mut Batch) -> FrameState {
     )
 }
 #[test]
+fn zero_dte_counts_distinct_conditions_and_ignores_retransmissions() {
+    let mut tape = Tape::default();
+    let mut out = Batch::default();
+    let day = NaiveDate::from_ymd_opt(2025, 11, 28).unwrap();
+    let rules = FlowRules {
+        day,
+        now_ms: 34_200_027,
+        threshold: 100000.into(),
+        multipliers: &BTreeMap::new(),
+        zero: &HashSet::new(),
+        next_session: Some(day + Days::new(3)),
+    };
+    for condition in [18, 95] {
+        let frame = trade(34_200_022, -15, 4, condition, "2")
+            .replace("20270319", "20251128")
+            .replace("20261216", "20251128")
+            .replace(r#""size":250"#, r#""size":900"#);
+        for expected in [FrameState::Trade, FrameState::Ignored] {
+            assert_eq!(tape.ingest(frame.as_bytes(), &rules, &mut out), expected);
+        }
+    }
+    let pulse = &out.pulses["SYNTH"];
+    assert_eq!((pulse.trades, pulse.eligible_trades), (2, 2));
+    assert_eq!(
+        (pulse.zero_volume, pulse.eligible_zero_volume),
+        (1800, 1800)
+    );
+    assert_eq!(pulse.gross, D::from(360000));
+    assert_eq!(out.alerts.len(), 2);
+}
+
+#[test]
 fn distant_expiry_signed_sequence_and_pretrade_nbbo_only() {
     let mut tape = Tape::default();
     let mut b = Batch::default();

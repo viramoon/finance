@@ -17,6 +17,7 @@ from ...data_layer.option_history.store import root_name
 from ...data_layer.research_bars import Need
 from ...data_layer.task_demands import market_symbol, reference
 
+EQUITY_DATASETS = {"1m": "EQUS.MINI", "1d": "EQUS.SUMMARY"}
 MAX_MANIFEST = 64 * 1024
 MAX_PAYLOAD = 8 * 1024 * 1024
 MAX_UNPACKED = 32 * 1024 * 1024
@@ -105,7 +106,9 @@ class Task:
 
     @property
     def dataset(self):
-        return self.manifest.get("equity_dataset", "EQUS.SUMMARY").lower()
+        return self.manifest.get(
+            "equity_dataset", EQUITY_DATASETS[self.manifest["frequency"]]
+        ).lower()
 
     def needs(self, *, legacy=True):
         for provider, roots in (("ibkr", self.symbols), ("thetadata", self.options)):
@@ -162,8 +165,6 @@ def parse(raw: bytes, expected: str) -> Task:
         or not HEX.fullmatch(m["payload_sha256"])
     ):
         raise ValueError("invalid task identity")
-    if m.get("equity_dataset", "EQUS.SUMMARY") not in ("EQUS.SUMMARY", "EQUS.MINI"):
-        raise ValueError("unsupported equity dataset")
     symbols = _roots(
         m["symbols"], 1, underlying=m.get("asset_type", "underlying") == "underlying"
     )
@@ -185,6 +186,9 @@ def parse(raw: bytes, expected: str) -> Task:
         or type(m.get("allow_partial_symbols", False)) is not bool
     ):
         raise ValueError("invalid window")
+    dataset = EQUITY_DATASETS[m["frequency"]]
+    if m.get("equity_dataset", dataset) != dataset:
+        raise ValueError("unsupported equity dataset")
     integer(m["expires_at"], 1, 2**40)
     integer(m.get("priority", 100), 0, 1000)
     cfg = m["colab"]

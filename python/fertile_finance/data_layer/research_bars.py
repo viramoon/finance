@@ -9,6 +9,7 @@ from datetime import date
 from pathlib import Path
 from time import time_ns
 
+from . import equity_products as eq
 from . import ingest_archive as equities
 from . import ingest_continuity as continuity
 from .history_archive import History
@@ -98,6 +99,62 @@ def _equity(history, part, need, local):
     if local and local["asset"] != asset:
         raise Blocked("contract")
     return _ib_rows(need, observed, mask, receipt.available, asset)
+
+
+def equity_evidence(history, part, asset_kind, definition):
+    """Verify the instrument, stream and native session cadence before projection."""
+    session = part.session
+    step = (
+        session.closes - session.opens
+        if part.series.channel == "bars.1d"
+        else 60_000_000_000
+    )
+    expected = (session.closes - session.opens) // step
+    with history.lease(part) as (path, receipt):
+        rows = []
+        for i, raw in enumerate(frames(path, receipt.rows)):
+            record = document(raw)
+            end = session.opens + (i + 1) * step
+            if (
+                (
+                    record["channel"],
+                    record["product"],
+                    record["source"],
+                    record["instrument_id"],
+                    record["asset_kind"],
+                    record["license"],
+                )
+                != (
+                    part.series.channel,
+                    part.series.product,
+                    part.series.source,
+                    part.instrument,
+                    asset_kind,
+                    part.series.license,
+                )
+                or record["cursor"]
+                != f"equs/{part.series.identity}/{definition}/{end - step}"
+                or int(record["exchange_ts"]) != end
+            ):
+                raise Blocked("identity_conflict")
+            rows.append(
+                dict(
+                    record["payload"],
+                    minute=570 + i,
+                    available_ns=int(record["first_available_ts"]),
+                )
+            )
+        if len(rows) != expected:
+            raise Blocked("partial_coverage")
+        return Evidence(
+            dict(
+                expected=expected,
+                observed=expected,
+                status="complete",
+                first_available_ns=receipt.available,
+            ),
+            rows,
+        )
 
 
 def _reference(index, record, need):
@@ -273,7 +330,12 @@ class Sources:
                 (name, s)
                 for name, s in self.history.series.items()
                 if (s.source, s.product, s.channel, s.basis)
-                == ("databento", need.equity_dataset, "bars.1m", "raw_unadjusted")
+                == (
+                    "databento",
+                    need.equity_dataset,
+                    eq.CHANNEL[need.equity_dataset],
+                    "raw_unadjusted",
+                )
             ]
             if len(matches) != 1:
                 raise Blocked("unconfigured")
@@ -458,7 +520,21 @@ class Sources:
                     self.base, self.history, alias, need.symbol, need.day
                 )
                 if part is not None:
-                    data = _equity(self.history, part, need, None)
+                    if series.channel == "bars.1d":
+                        with databento.store(self.base) as db:
+                            listing_info = databento.definition(
+                                db, self.history.secret, need.symbol, need.day, now_ns
+                            )
+                        if part.instrument != f"{need.symbol}.{listing_info['venue']}":
+                            raise Blocked("identity_conflict")
+                        data = equity_evidence(
+                            self.history,
+                            part,
+                            listing_info["asset"],
+                            listing_info["version"],
+                        )
+                    else:
+                        data = _equity(self.history, part, need, None)
                     data.metadata.update(
                         dataset=series.product,
                         basis=series.basis,

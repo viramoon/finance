@@ -18,7 +18,7 @@
   "start_date": "2025-11-03",
   "end_date": "2025-11-28",
   "requirements": [
-    {"instrument_id":"stock:NVDA:XNAS","frequency":"1m","dataset":"stock_bars","source":"databento","product":"summary"},
+    {"instrument_id":"stock:NVDA:XNAS","frequency":"1m","dataset":"stock_bars","source":"databento","product":"mini"},
     {"instrument_id":"index:SPX:CBOE","frequency":"1m","dataset":"index_bars","source":"ibkr"},
     {"instrument_id":"option:SPXW:OPRA","frequency":"1m","dataset":"option_ohlc","source":"thetadata"},
     {"instrument_id":"option:SPXW:OPRA","frequency":"1d","dataset":"option_greeks","source":"thetadata"}
@@ -33,8 +33,8 @@
 
 | 数据源和产品 | 数据集 | 频率和约束 |
 | --- | --- | --- |
-| Databento `summary` | `stock_bars`、`etf_bars` | `1m`、`1d`。综合成交量。日线优先核准原生数据，仅在因子规则允许时用同口径完整分钟聚合 |
-| Databento `mini` | `stock_bars`、`etf_bars` | 历史回放范围内的 `1m`，保留观测成交量 |
+| Databento `summary` | `stock_bars`、`etf_bars` | `1d` 的默认原生日线。常规时段价格、含盘前盘后的综合量，T+1 可见。拒绝 SUMMARY 分钟 |
+| Databento `mini` | `stock_bars`、`etf_bars` | `1m` 的默认来源，保留观测场所成交量。只有未固定产品且因子显式要求观测量并允许聚合时，才可用完整 MINI 分钟生成日线。缺许可、缺数据均不换源 |
 | IBKR `underlying` | `index_bars`、`future_bars` | `1m`，也允许从完整分钟生成 `1d`。现金指数成交量为空。期货用 `future:ES-20250321:CME` 这样的到期身份 |
 | ThetaData `options` | `option_ohlc` | 历史 OHLC `1m`，可按精确合约聚合成 `1d` |
 | ThetaData `options` | `option_chain`、`option_oi`、`option_greeks` | `1d`。持仓量按实际公布日核验 |

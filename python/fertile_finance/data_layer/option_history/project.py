@@ -130,6 +130,7 @@ def materialize(db, cfg, day, root):
             else None
         )
         eod_volume = greek.get("volume") if greek else None
+        tape_volume = exact(flow["volume"]) if flow else None
         calibrated = (
             greek
             if (
@@ -202,8 +203,8 @@ def materialize(db, cfg, day, root):
             change=str(oi - prev) if oi is not None and prev is not None else None,
             publication_ms=curr["publication_ms"] if curr else None,
             oi_ns=str(curr["oi_ns"]) if curr and curr["oi_ns"] else None,
-            volume=eod_volume or (exact(flow["volume"]) if flow else None),
-            tape_volume=exact(flow["volume"]) if flow else None,
+            volume=tape_volume,
+            tape_volume=tape_volume,
             eod_volume=eod_volume,
             premium=exact(flow["premium"]) if flow and complete else None,
             buy=exact(flow["buy"]) if flow and complete else None,

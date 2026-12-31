@@ -40,7 +40,7 @@ class Exchange(unittest.TestCase):
         self.row = dict(
             instrument_id=fixture.ID,
             frequency="1m",
-            product="summary",
+            product="mini",
             dataset="etf_bars",
         )
 
@@ -89,7 +89,7 @@ class Exchange(unittest.TestCase):
             {r["code"] for r in item["datasets"]}, {"unconfigured", "missing"}
         )
         self.assertEqual(len(self.f.interests()), 1)
-        self.f.ingest("summary")
+        self.f.ingest("mini")
         self.assertEqual(self.tick()["blocked"], 1)
         done = self.sdk.resume(key)
         self.assertEqual(done["verified"], 1)
@@ -121,7 +121,7 @@ class Exchange(unittest.TestCase):
         other = self.submit("second", [self.row])
         self.assertEqual(self.tick()["pending"], 2)
         self.assertEqual(len(self.f.interests()), 3)
-        self.f.ingest("summary")
+        self.f.ingest("mini")
         self.assertEqual(self.tick()["ready"], 1)
         self.assertEqual(self.sdk.resume(other)["state"], "ready")
         self.assertIsNone(self.sdk.prepare_study(draft)[1])
@@ -139,6 +139,7 @@ class Exchange(unittest.TestCase):
     def test_pure_requests_require_a_supported_route_and_consistent_version(self):
         for row in (
             dict(self.row, product="mini", frequency="1d"),
+            dict(self.row, product="summary"),
             dict(self.row, source="ibkr"),
             dict(self.row, dataset="option_greeks"),
             dict(self.row, credential="x"),
@@ -158,7 +159,7 @@ class Exchange(unittest.TestCase):
 
     def test_source_checks_follow_verified_order_not_ticket_totals(self):
         key = self.submit("clocks", [self.row, fixture.line("1d", fixture.OTHER)])
-        self.f.ingest("summary")
+        self.f.ingest("mini")
         self.assertEqual(self.tick()["pending"], 1)
         self.assertNotIn("source_checks", self.sdk.resume(key))
         self.f.ingest("daily", "SECOND")
@@ -202,13 +203,15 @@ class Exchange(unittest.TestCase):
         self.assertNotIn("source_checks", denied)
 
     def test_mini_and_summary_are_not_interchangeable(self):
-        key = self.submit("products", [self.row, dict(self.row, product="mini")])
+        key = self.submit(
+            "products", [self.row, dict(self.row, product="summary", frequency="1d")]
+        )
         self.assertEqual(self.tick()["pending"], 1)
         self.assertEqual(len(self.f.interests()), 2)
         self.f.ingest("mini")
         self.assertEqual(self.tick()["pending"], 1)
         self.assertEqual(self.sdk.resume(key)["verified"], 1)
-        self.f.ingest("summary")
+        self.f.ingest("daily")
         self.assertEqual(self.tick()["ready"], 1)
         delivered = self.sdk.resume(key)
         self.assertEqual(
@@ -266,7 +269,7 @@ class Exchange(unittest.TestCase):
 
     def test_cold_owner_verifies_dev_before_looking_up_native_history(self):
         f = self.f
-        f.ingest("summary")
+        f.ingest("mini")
         draft = dict(f.draft, market_requirements=[fixture.line()])
         expected = f.preparer().prepare(draft)
         self.assertTrue(expected.plan)
@@ -289,7 +292,7 @@ class Exchange(unittest.TestCase):
         sample = old.Ingest()
         sample.setUp()
         self.addCleanup(sample.doCleanups)
-        f.ingest("summary")
+        f.ingest("mini")
         stock = old.document((f.base / "history").read_bytes())
         stock["series"].update(old.document(sample.config.read_bytes())["series"])
         stock["max_bytes"] = 64 * 1024**2

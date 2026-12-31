@@ -2,7 +2,7 @@
 
 期货、指数与 Theta 各产品的[实际合约投影和恢复](market-contracts.md)需另外核对全部权限、双份回执和数据边界。旧股票数据集的解释不变。
 
-[三源分工](adr/ADR-0298-three-source-l1.md)下股票新增只收 Databento。按[系列表](integrations/market-ingest.md)为 equs.summary、equs.mini 分开授权，bars.1m 与 SUMMARY 的 bars.1d 各有独立版本。原价为 raw_unadjusted，点时因子单独存。仅完整且核验过的分区可供绑定读取。原 IBKR 股票 split_adjusted、原始种子保留旧身份，只读核验。期货、指数用参考账本和 ingest.rows，过期期货的离线种子另存。Theta 的逐笔配对和日链、OI、分钟、Greeks 延续现有契约。
+[三源分工](adr/ADR-0298-three-source-l1.md)下股票新增只收 Databento。按[系列表](integrations/market-ingest.md)为 equs.summary、equs.mini 分开授权，MINI 的 bars.1m 与 SUMMARY 的 bars.1d 各有独立版本。原价为 raw_unadjusted，点时因子单独存。仅完整且核验过的分区可供绑定读取。原 IBKR 股票 split_adjusted、原始种子保留旧身份，只读核验。期货、指数用参考账本和 ingest.rows，过期期货的离线种子另存。Theta 的逐笔配对和日链、OI、分钟、Greeks 延续现有契约。
 
 不接受 bars.1s、L1 热层、MBP-10 或 MBO 为长期归档通道。EQUS 写者独立执行双副本发布，旧 archive 命令不发布 EQUS。下方 IBKR equities 示例仅说明旧分区授权和兼容读取。
 

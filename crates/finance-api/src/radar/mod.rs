@@ -5,6 +5,7 @@ pub(crate) mod coverage;
 mod ib;
 pub(crate) mod interest;
 mod managed;
+mod mini;
 mod minute_sync;
 mod model;
 mod option_terms;

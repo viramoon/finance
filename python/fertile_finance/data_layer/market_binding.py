@@ -22,7 +22,7 @@ class Need:
     symbol: str
     day: date
     frequency: str
-    equity_dataset: str = "equs.summary"
+    equity_dataset: str = "equs.mini"
     option_kind: str = "ohlc"
 
     def __post_init__(self):
@@ -38,7 +38,11 @@ class Need:
                 raise ValueError("unexpected option stream")
             market_symbol(self.symbol)
         if self.equity_dataset not in ("equs.mini", "equs.summary") or (
-            self.source == "databento" and reference(self.symbol)
+            self.source == "databento"
+            and (
+                reference(self.symbol)
+                or (self.frequency == "1m" and self.equity_dataset != "equs.mini")
+            )
         ):
             raise ValueError("invalid equity dataset or instrument")
         if self.source not in (

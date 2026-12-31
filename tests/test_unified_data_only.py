@@ -70,7 +70,7 @@ class PureData(unittest.TestCase):
             self.assertFalse(pending.done())
             another = self.client.ensure("independent", **self.daily)
             self.assertNotEqual(another["ticket"], key)
-            f.ingest("summary")
+            f.ingest("mini")
             self.assertEqual(self.tick()["ready"], 1)
             return await pending
 
@@ -144,7 +144,7 @@ class PureData(unittest.TestCase):
         self.assertEqual(len(self.box.list_files()), 1)
 
     def test_catalog_keeps_market_ids_usable_and_legacy_pins_readable(self):
-        self.inputs.ingest("summary")
+        self.inputs.ingest("mini")
         key = self.client.ensure("first", **self.line)["ticket"]
         self.assertEqual(self.tick()["ready"], 1)
         ready = self.client.resume(key)
@@ -216,7 +216,7 @@ class PureData(unittest.TestCase):
 
     def test_tampered_cleaning_or_receipt_never_installs_index(self):
         f = self.inputs
-        f.ingest("summary")
+        f.ingest("mini")
         key = self.client.ensure("a", **self.line)["ticket"]
         self.tick()
         path = f"market/receipts/{key}.json"
@@ -310,7 +310,7 @@ class PureData(unittest.TestCase):
         new = self.client.ensure("b", **self.line)
         self.assertEqual(self.tick()["pending"], 1)
         with patch.object(fixture.stock, "CLOSE", time_ns() - 3 * fixture.storage.DAY):
-            f.ingest("summary")
+            f.ingest("mini")
         self.assertEqual(self.tick()["ready"], 1)
         self.assertEqual(self.client.resume(new["ticket"])["rows"], 210)
         self.assertFalse(Volume(f.base / "holdout").list_files())
@@ -333,7 +333,7 @@ sys.exit(code)
 """
         for state in ("pending", "ready"):
             if state == "ready":
-                self.inputs.ingest("summary")
+                self.inputs.ingest("mini")
             result = process_requests(
                 self.owner,
                 self.box,
@@ -513,7 +513,7 @@ sys.exit(code)
         waiting = ws.test(request, requests=self.connect())
         assert isinstance(waiting, dict)
         self.assertEqual(waiting["requests"]["asset"]["ticket"], ticket)
-        self.inputs.ingest("summary")
+        self.inputs.ingest("mini")
         self.assertEqual(self.tick()["ready"], 1)
         denied = ws.test(
             replace(request, evaluate=Evaluation("trend")), requests=self.client
@@ -555,7 +555,7 @@ sys.exit(code)
         self.assertEqual(first["projection_failed"], 1)
         self.assertEqual(self.client.resume(t["ticket"])["code"], "missing")
         self.assertEqual(tick()["pending"], 1)
-        f.ingest("summary")
+        f.ingest("mini")
         self.assertEqual(tick()["ready"], 1)
         view = dispatch(self.work.root, "feedback", {})
         self.assertEqual(view["transfer_count"], 1)
@@ -590,7 +590,7 @@ sys.exit(code)
         other = Volume(self.inputs.base / "other").root
         key = self.client.ensure("a", **self.line)["ticket"]
         self.assertEqual(tick(lab)["pending"], 1)
-        self.inputs.ingest("summary")
+        self.inputs.ingest("mini")
         with patch(
             "fertile_finance.runtime.unified.feedback.transfer", side_effect=OSError()
         ):
@@ -618,7 +618,7 @@ sys.exit(code)
                 tick(lab)
 
     def test_terminal_receipt_arrives_before_development_volume(self):
-        self.inputs.ingest("summary")
+        self.inputs.ingest("mini")
         ticket = self.client.ensure("a", **self.line)["ticket"]
         self.assertEqual(self.tick()["ready"], 1)
         dev = self.inputs.dev
@@ -646,7 +646,7 @@ sys.exit(code)
         self.assertEqual(self.connect().resume(key), initial)
 
     def test_nontrading_endpoint_and_unchanged_mirror(self):
-        self.inputs.ingest("summary")
+        self.inputs.ingest("mini")
         params: dict = dict(self.line, end_date="2025-07-06")
         t = self.client.ensure("a", **params)
         self.assertEqual(self.tick()["ready"], 1)

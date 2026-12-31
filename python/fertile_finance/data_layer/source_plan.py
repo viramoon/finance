@@ -11,6 +11,7 @@ from ..core.historical_types import REFERENCE_INDEX_ROOTS, future_spec
 from ..core.market_protocol import AssetKind, Capability, Instrument, Kind
 from ..core.object_ref import LicensePolicy, ObjectRef, check_pinned_version
 from ..core.research_dataset import visible_ts_ns
+from . import equity_products as eq
 from .history_partitions import MINUTE, Series, canonical, sessions
 
 
@@ -22,12 +23,11 @@ class Feed:
 
 
 SEED = Feed("databento", "underlying", "ohlcv-1m")
-SUMMARY = Feed("databento", "equs.summary", "ohlcv-1m")
-SUMMARY_DAILY = Feed("databento", "equs.summary", "ohlcv-1d")
-MINI = Feed("databento", "equs.mini", "ohlcv-1m")
-MINI_SECOND = Feed("databento", "equs.mini", "ohlcv-1s")
+SUMMARY_DAILY = Feed("databento", eq.SUMMARY, "ohlcv-1d")
+MINI = Feed("databento", eq.MINI, "ohlcv-1m")
+MINI_SECOND = Feed("databento", eq.MINI, "ohlcv-1s")
 MINI_L1 = tuple(
-    Feed("databento", "equs.mini", schema) for schema in ("mbp-1", "tbbo", "trades")
+    Feed("databento", eq.MINI, schema) for schema in ("mbp-1", "tbbo", "trades")
 )
 TRADES = Feed("ibkr", "underlying", "TRADES")
 NQB = Feed("thetadata", "stocks", "nqb")
@@ -54,6 +54,12 @@ class FeedCapability:
     implemented: bool = True
     paid: bool = False
 
+    @property
+    def volume_hours(self) -> str:
+        # The SUMMARY daily price session excludes the extended-hours prints
+        # included in its consolidated volume.
+        return "extended" if self.feed == SUMMARY_DAILY else self.hours
+
 
 # Operations are independent. In particular a historical read never buys history.
 CAPABILITIES = (
@@ -76,7 +82,6 @@ CAPABILITIES = (
             purposes,
         )
         for feed, channel, freq, volume in (
-            (SUMMARY, "bars.1m", "1m", "consolidated"),
             (SUMMARY_DAILY, "bars.1d", "1d", "consolidated"),
             (MINI, "bars.1m", "1m", "observed"),
         )
@@ -628,9 +633,13 @@ def resolve(
     conflicts = {}
     if chosen is not None and chosen not in specs:
         raise ValueError("unsupported preferred feed")
-    fallback = _missing_gap(
-        req, [specs[chosen]] if chosen else specs.values(), grants, checked_ns
-    )
+    routes = [specs[chosen]] if chosen else list(specs.values())
+    fallback = _missing_gap(req, routes, grants, checked_ns)
+    starts = {
+        spec.feed: eq.START[spec.feed.product]
+        for spec in routes
+        if spec.feed.product in eq.START
+    }
     digests = {}
     for item in candidates:
         spec = specs.get(item.feed)
@@ -638,6 +647,7 @@ def resolve(
             (item.key, item.asset) != (req.key, req.asset)
             or spec is None
             or (chosen is not None and chosen != item.feed)
+            or (item.feed in starts and item.window.day < starts[item.feed])
         ):
             continue
         if (
@@ -669,19 +679,17 @@ def resolve(
                 Segment(window, None, "outside L1 retention", "outside_lifecycle")
             )
             continue
-        if chosen in (
-            SUMMARY,
-            SUMMARY_DAILY,
-            MINI,
-            MINI_SECOND,
-            *MINI_L1,
-        ) and window.day < (
-            date(2018, 1, 1) if chosen in (SUMMARY, SUMMARY_DAILY) else date(2023, 3, 1)
-        ):
-            result.append(
-                Segment(window, None, "before dataset start", "outside_lifecycle")
-            )
-            continue
+        if starts and any(window.day < start for start in starts.values()):
+            active = [s for s in routes if window.day >= starts.get(s.feed, date.min)]
+            if not active or (
+                fallback == "retryable_missing"
+                and _missing_gap(req, active, grants, checked_ns) != fallback
+                and not by_day.get(window)
+            ):
+                result.append(
+                    Segment(window, None, "before dataset start", "outside_lifecycle")
+                )
+                continue
         items = by_day.get(window, [])
         if not items:
             reason = conflicts.get(
@@ -737,7 +745,7 @@ def resolve(
         result.append(Segment(window, selected, gap or reason, gap))
     # Daily selection must never splice two volume definitions across days.
     feeds = {s.selected.feed for s in result if s.selected is not None and not s.gap}
-    if feeds.intersection({SUMMARY, MINI}) and len(feeds) > 1:
+    if feeds.intersection({SUMMARY_DAILY, MINI}) and len(feeds) > 1:
         raise ValueError("pin one equity dataset for the entire window")
     return Plan(req, tuple(result))
 

@@ -17,14 +17,12 @@ from .history_partitions import (
     MINUTE,
     VERSION,
     Partition,
-    document,
-    frames,
     futures_days,
     sessions,
 )
 from .ingest_minutes import reference_session
 from .market_binding import Binding as Binding, Part as Part
-from .research_bars import Evidence, Need, Sources
+from .research_bars import Evidence, Need, Sources, equity_evidence
 from .task_demands import Blocked, Demand
 
 OPTION = plan.Feed("thetadata", "options", "ohlc")
@@ -43,21 +41,15 @@ def _route(row, asset, *, strict):
     source = "thetadata" if option else "databento" if equity else "ibkr"
     default = "option_ohlc" if option else f"{kind}_bars"
     dataset = row.get("dataset", default)
-    product = row.get(
-        "product", "options" if option else "summary" if equity else "underlying"
-    )
-    version = row.get("version", "")
     frequency = row["frequency"]
+    default_product = "options" if option else "underlying"
+    if equity:
+        default_product = "mini" if frequency == "1m" else "summary"
+    product = row.get("product", default_product)
+    version = row.get("version", "")
     if (
         row.get("source", source) != source
-        or product
-        not in (
-            ("summary", "mini")
-            if equity
-            else ("options",)
-            if option
-            else ("underlying",)
-        )
+        or product != default_product
         or not isinstance(dataset, str)
         or (dataset not in PRODUCTS if option else dataset != default)
         or (
@@ -68,8 +60,6 @@ def _route(row, asset, *, strict):
         not in (
             PRODUCTS[dataset][2] if option else ("1m", "1d") if strict else FREQUENCIES
         )
-        or product == "mini"
-        and frequency != "1m"
     ):
         raise ValueError("unsupported market route")
     return dataset, source, product, version, "product" in row
@@ -183,9 +173,7 @@ class Catalog:
         )
         return tuple(sorted(assets))
 
-    def _stock(
-        self, part: Part, rule: Rule, as_of_ns: int, now_ns: int, data_only: bool
-    ):
+    def _stock(self, part: Part, rule: Rule, as_of_ns: int):
         base = self.sources.base
         if not (base / stocks.STORE).exists():
             raise Blocked("catalog_missing")
@@ -206,47 +194,21 @@ class Catalog:
             raise Blocked("identity_conflict")
         if rule.volume not in ("any", "observed", "consolidated"):
             raise Blocked("basis_conflict")
-        # Consolidated volume is the registered research default. Observed-only
-        # data may be selected by an explicit same-scope requirement, never as a fallback.
-        if (
-            part.product_explicit
-            and part.product == "summary"
-            and rule.volume == "observed"
-        ):
-            raise Blocked("basis_conflict")
-        feed = (
-            plan.MINI
-            if part.product == "mini" or rule.volume == "observed"
-            else plan.SUMMARY
-        )
+        # Observed daily bars require an explicit aggregation rule. Missing
+        # permissions or data never change the requested volume definition.
+        if part.frequency == "1m":
+            if part.product != "mini" or rule.volume == "consolidated":
+                raise Blocked("basis_conflict")
+            feed = plan.MINI
+        elif rule.volume == "observed":
+            if part.product_explicit and part.product != "mini":
+                raise Blocked("basis_conflict")
+            feed = plan.MINI
+        else:
+            feed = plan.SUMMARY_DAILY
         if part.day < stocks.START[feed.product]:
             raise Blocked("outside_lifecycle")
-        channel = "bars.1m"
-        if (
-            part.frequency == "1d"
-            and feed == plan.SUMMARY
-            and any(
-                s.product == feed.product
-                and s.source == feed.source
-                and s.channel == "bars.1d"
-                and s.basis == "raw_unadjusted"
-                and any(
-                    grant.feed == plan.SUMMARY_DAILY
-                    and grant.policy.license_id == s.license
-                    and grant.configured
-                    and not grant.synthetic
-                    and "history" in grant.operations
-                    and grant.policy.allows_target("local", at_ns=now_ns)
-                    and grant.policy.allows_target(
-                        "cross_device" if data_only else "hosted_colab", at_ns=now_ns
-                    )
-                    for grant in self.access
-                )
-                for s in self.sources.history.series.values()
-            )
-        ):
-            feed = plan.SUMMARY_DAILY
-            channel = "bars.1d"
+        channel = stocks.CHANNEL[feed.product]
         if (
             part.frequency == "1d"
             and channel == "bars.1m"
@@ -314,9 +276,7 @@ class Catalog:
             raise Blocked("insufficient_granularity")
         kind = AssetKind(asset.kind)
         if kind in plan.EQUITIES:
-            feed, alias, series, definition = self._stock(
-                part, rule, as_of_ns, now_ns, data_only
-            )
+            feed, alias, series, definition = self._stock(part, rule, as_of_ns)
             need = Need(feed.source, asset.symbol, day, freq, feed.product)
         else:
             if freq == "1d" and not rule.allow_daily_aggregation:
@@ -500,58 +460,7 @@ class Catalog:
             return None
         if part.instrument != f"{need.symbol}.{b.part.asset.venue}":
             raise Blocked("identity_conflict")
-        session = part.session
-        step = (
-            session.closes - session.opens
-            if b.series.channel == "bars.1d"
-            else 60_000_000_000
-        )
-        expected = (session.closes - session.opens) // step
-        with history.lease(part) as (path, receipt):
-            rows = []
-            for i, raw in enumerate(frames(path, receipt.rows)):
-                record = document(raw)
-                end = session.opens + (i + 1) * step
-                if (
-                    (
-                        record["channel"],
-                        record["product"],
-                        record["source"],
-                        record["instrument_id"],
-                        record["asset_kind"],
-                        record["license"],
-                    )
-                    != (
-                        b.series.channel,
-                        b.series.product,
-                        b.series.source,
-                        part.instrument,
-                        b.part.asset.kind,
-                        b.series.license,
-                    )
-                    or record["cursor"]
-                    != f"equs/{b.series.identity}/{b.definition}/{end - step}"
-                    or int(record["exchange_ts"]) != end
-                ):
-                    raise Blocked("identity_conflict")
-                rows.append(
-                    dict(
-                        record["payload"],
-                        minute=570 + i,
-                        available_ns=int(record["first_available_ts"]),
-                    )
-                )
-            if len(rows) != expected:
-                raise Blocked("partial_coverage")
-            return Evidence(
-                dict(
-                    expected=expected,
-                    observed=expected,
-                    status="complete",
-                    first_available_ns=receipt.available,
-                ),
-                rows,
-            )
+        return equity_evidence(history, part, b.part.asset.kind, b.definition)
 
     def queue(self, b: Binding, request: Demand, now_ns: int, expires_ns: int):
         from .task_demands import register

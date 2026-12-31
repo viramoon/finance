@@ -1,5 +1,6 @@
 //! Licensed reference identity and closed-bar visibility. Never fall back to a Greek.
 use super::*;
+use crate::radar::mini;
 use finance_ib::market::{listing_underlying, resident_index};
 use sha2::{Digest, Sha256};
 
@@ -158,23 +159,12 @@ impl Lookup<'_> {
     }
 
     fn mini(&self) -> Result<Option<Reference>> {
-        if self.day < NaiveDate::from_ymd_opt(2023, 3, 1).unwrap() {
+        if self.day < mini::start() {
             return Ok(None);
         }
         let db = options::open_ledger(self.root, "databento-v1.sqlite")?;
         let symbol = &self.identity.underlying;
-        let feed = format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(&[
-                "xnys-history-v1",
-                "databento",
-                "equs.mini",
-                "bars.1m",
-                self.policy.license.as_str(),
-                "v1",
-                "raw_unadjusted"
-            ])?)
-        );
+        let feed = mini::feed(self.policy)?;
         let mut stmt=db.prepare("WITH visible AS (
             SELECT *,row_number() OVER(PARTITION BY since ORDER BY available DESC) AS n
             FROM definitions WHERE symbol=?1 AND since<=?2 AND available<=?3)
@@ -193,8 +183,7 @@ impl Lookup<'_> {
         let Some(row) = rows.next()? else {
             return Ok(None);
         };
-        let data: serde_json::Value =
-            serde_json::from_slice(row.get_ref(0)?.as_blob().context("invalid MINI bar")?)?;
+        let bar = mini::parse_bar(row.get_ref(0)?.as_blob().context("invalid MINI bar")?)?;
         let available: i64 = row.get(1)?;
         let asset: String = row.get(2)?;
         ensure!(
@@ -202,35 +191,16 @@ impl Lookup<'_> {
                 && (self.identity.asset == "equity" || asset == self.identity.asset)
                 && rows.next()?.is_none()
         );
-        let value = |k: &str| -> Result<Decimal> {
-            Ok(Decimal::from_str_exact(
-                data[k].as_str().context("invalid MINI field")?,
-            )?)
-        };
-        let (open, high, low, close, volume) = (
-            value("open")?,
-            value("high")?,
-            value("low")?,
-            value("close")?,
-            value("volume")?,
-        );
-        ensure!(
-            low > Decimal::ZERO
-                && low <= open.min(close)
-                && high >= open.max(close)
-                && volume >= Decimal::ZERO
-                && volume.fract().is_zero()
-        );
         Ok(Some(Reference {
             available,
             asset,
             bar: UnderlyingOverlayBar {
                 minute: self.minute,
-                open: RadarDecimalText::from_decimal(open),
-                high: RadarDecimalText::from_decimal(high),
-                low: RadarDecimalText::from_decimal(low),
-                close: RadarDecimalText::from_decimal(close),
-                volume: Some(RadarDecimalText::from_decimal(volume)),
+                open: RadarDecimalText::from_decimal(bar.open),
+                high: RadarDecimalText::from_decimal(bar.high),
+                low: RadarDecimalText::from_decimal(bar.low),
+                close: RadarDecimalText::from_decimal(bar.close),
+                volume: Some(RadarDecimalText::from_decimal(bar.volume)),
                 gap_class: "complete".into(),
             },
         }))

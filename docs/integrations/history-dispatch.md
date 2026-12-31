@@ -14,7 +14,7 @@
 
 | 入口 | 逐次检查范围及保留的限制 | 合成测试 |
 | --- | --- | --- |
-| 独立 EQUS 写者及雷达启动的子进程 | 美股和 ETF 的 MINI 分钟、SUMMARY 分钟和日线。先核免计量许可，每批独立询价，精确零价才下载。报价后失去余量会让出并在恢复后重新询价。按名录分组复用回执，每五个已提交批次留一次给最早缺口 | `test_ingest_databento`、`test_ingest_backfill` |
+| 独立 EQUS 写者及雷达启动的子进程 | 美股和 ETF 的 MINI 分钟、SUMMARY 日线。先核免计量许可，每批独立询价，精确零价才下载。报价后失去余量会让出并在恢复后重新询价。按标的核对回执，未齐项单独重试。每五个通过校验的批次留一次给最早缺口 | `test_ingest_databento`、`test_ingest_databento_reconciliation`、`test_ingest_backfill` |
 | `finance-options sync` | 初建、常规、研究、重启、拆分和重试共用 Terminal。目录、挂牌日期、收盘 OHLC、严格及含同毫秒成交报价、EOD、持仓量、按需历史 NBBO 均在配速后复核。每五轮为常规工作留一轮 | `test_option_history`、`test_nbbo_history`、`test_ingest_backfill` |
 | `finance-ingest snapshots` | Pro 日链与持仓量各自复核。链已保存时仅续拉未完成的持仓量。472 不推断为零 | `test_market_ingest`、`test_ingest_backfill` |
 | IBKR 雷达分钟队列 | 只处理获准参考指数和定月期货。合约确认前及配速后的分钟请求前分别复核。盘中已闭合指数分钟刷新也复核，实时订阅保持独立。保留实时行情线、前台确认、写入压力和历史节流检查。连续八次研究优先后回到常规轮转，常规近远日仍按原比例推进 | Rust `radar::minute_sync`、`radar::ib` |

@@ -200,12 +200,28 @@ class Case(unittest.TestCase):
         self.assertEqual(report["business_date"], "2025-11-26")
         a, b, c, d = self.cells()
         self.assertEqual((a["gex"], a["change"], b["change"]), ("24000", "20", "-20"))
-        self.assertEqual((a["tape_volume"], a["volume"]), (None, "117"))
+        self.assertEqual(
+            (a["tape_volume"], a["volume"], a["eod_volume"]), (None, None, "117")
+        )
         self.assertIsNone(c["oi"])
         self.assertIsNone(d["change"])
         self.assertEqual(report["modelled"], 2)
         self.assertEqual(len(report["curve"]), 21)
         self.assertNotEqual(report["curve"][0]["net"], report["curve"][10]["net"])
+
+    def test_trade_identity_includes_condition_and_volume_stays_on_tape(self):
+        block = trade(expiration=DAY)
+        self.load("ordered", block, block, dict(block, condition="95"))
+        self.assertEqual(self.result()["trades"], 2)
+        before = self.cells()[0]
+        self.assertEqual((before["volume"], before["eod_volume"]), ("1800", None))
+        self.load("eod", greek(expiration=DAY))
+        self.assertEqual(self.result()["trades"], 2)
+        after = self.cells()[0]
+        self.assertEqual(
+            (after["volume"], after["tape_volume"], after["eod_volume"]),
+            ("1800", "1800", "117"),
+        )
 
     def test_real_time_evidence_and_time_based_recovery(self):
         seed_tape(self.base)

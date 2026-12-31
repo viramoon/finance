@@ -64,16 +64,49 @@ class ThreeSources(unittest.TestCase):
                 },
             )
         stock = next(task.needs(legacy=False))
-        self.assertIn("equs.summary", stock.name)
+        self.assertIn("equs.mini", stock.name)
         with self.assertRaisesRegex(Blocked, "unconfigured"):
             sources.resolve(stock, None, 1)
         self.assertFalse((self.base / MINUTES).exists())
         raw = package(equity_dataset="EQUS.MINI")
         self.assertIn("equs.mini", next(parse(raw, digest(raw)).needs()).name)
-        for dataset in ("OPRA.PILLAR", "mbp-10", "mbo", "ohlcv-1s"):
+        for dataset in ("EQUS.SUMMARY", "OPRA.PILLAR", "mbp-10", "mbo", "ohlcv-1s"):
             raw = package(equity_dataset=dataset)
             with self.assertRaises(ValueError):
                 parse(raw, digest(raw))
+
+    def test_legacy_daily_migration_preserves_native_product(self):
+        for extra in ({}, {"equity_dataset": "EQUS.SUMMARY"}):
+            raw = package(frequency="1d", **extra)
+            task = parse(raw, digest(raw))
+            self.assertEqual(task.dataset, "equs.summary")
+            self.assertIn("equs.summary.1d", next(task.needs(legacy=False)).name)
+
+    def test_mini_start_applies_to_unpinned_candidates_without_blocking_seed(self):
+        fixture = synthetic.PlannerTests()
+        fixture.setUp()
+        day = date(2023, 3, 27)
+        req = replace(fixture.req, start=day, end=day)
+        (window,) = plan.equity_windows(day, day)
+        mini, seed = [
+            fixture.candidate(feed, request=req, window=window)
+            for feed in (plan.MINI, plan.SEED)
+        ]
+        for request in (req, replace(req, feed=plan.MINI)):
+            for items in ([], [mini]):
+                segment = plan.resolve(
+                    request,
+                    items,
+                    [synthetic.grant(plan.MINI)],
+                    checked_ns=req.cutoff_ns,
+                ).segments[0]
+                self.assertEqual(segment.gap, "outside_lifecycle")
+        result = plan.resolve(
+            req, [mini, seed], [synthetic.grant(plan.SEED)], checked_ns=req.cutoff_ns
+        )
+        self.assertIsNone(result.segments[0].gap)
+        with self.assertRaises(ValueError):
+            replace(req, feed=plan.Feed("databento", "equs.summary", "ohlcv-1m"))
 
     def test_overnight_is_independent_of_the_cash_calendar(self):
         raw = package(
@@ -139,7 +172,7 @@ class ThreeSources(unittest.TestCase):
         fixture.setUp()
         req = replace(fixture.req, start=date(2025, 7, 2))
         windows = plan.equity_windows(req.start, req.end)
-        feeds = (plan.MINI, plan.SUMMARY)
+        feeds = (plan.MINI, plan.SEED)
         items = [
             fixture.candidate(feed, request=req, window=w)
             for feed, w in zip(feeds, windows)

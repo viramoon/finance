@@ -202,7 +202,7 @@ class EquityDispatch(unittest.TestCase):
         self.path = Path(os.environ["FINANCE_BACKFILL_HEALTH"])
         self.e.cfg.update(
             credential=eq.write(self.e.base / "key", "synthetic"),
-            history_start={name: str(eq.DAY) for name in ("mini", "summary", "daily")},
+            history_start={name: str(eq.DAY) for name in ("mini", "daily")},
             unmetered_only=True,
         )
         self.enterContext(patch.object(eq.feed, "sdk"))
@@ -249,7 +249,7 @@ class EquityDispatch(unittest.TestCase):
             )
         health.sample(self.path, theta_ready=False, ibkr_ready=False)
 
-        def rows(path, series, schema, request):
+        def rows(path, series, schema, request, *, rejected):
             data = dict(dataset=series.product.upper(), schema=schema)
             if schema == "ohlcv-1d":
                 return [dict(eq.minute(0), **data, ts_event=request["start_ns"])]
@@ -264,8 +264,8 @@ class EquityDispatch(unittest.TestCase):
                             self.e.base, series, "EXAMPLE", eq.DAY, 1000, key
                         )
                 self.e.ingest()
-        self.assertEqual(self.client.download.call_count, 3)
-        self.assertEqual(self.client.cost.call_count, 3)
+        self.assertEqual(self.client.download.call_count, 2)
+        self.assertEqual(self.client.cost.call_count, 2)
         self.assertEqual(
             [
                 (r.args[1]["dataset"], r.args[1]["schema"])
@@ -273,7 +273,6 @@ class EquityDispatch(unittest.TestCase):
             ],
             [
                 ("EQUS.MINI", "ohlcv-1m"),
-                ("EQUS.SUMMARY", "ohlcv-1m"),
                 ("EQUS.SUMMARY", "ohlcv-1d"),
             ],
         )
@@ -282,7 +281,7 @@ class EquityDispatch(unittest.TestCase):
                 db.execute(
                     "SELECT count(*) FROM received WHERE archive IS NOT NULL"
                 ).fetchone()[0],
-                3,
+                2,
             )
 
     def test_no_grant_or_refused_quote_never_starts_download(self):

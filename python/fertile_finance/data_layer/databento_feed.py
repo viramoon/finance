@@ -21,6 +21,7 @@ from .databento_store import (
     START,
     check,
     members,
+    reserve,
     stage,
     store,
 )
@@ -80,21 +81,46 @@ def decode(msg, dataset: str, schema: str, symbol: str) -> dict:
     return row
 
 
-def dbn(path: Path, series: Series, schema: str, request: dict | None = None):
+def dbn(
+    path: Path,
+    series: Series,
+    schema: str,
+    request: dict | None = None,
+    *,
+    rejected: dict[str, str] | None = None,
+):
+    check(series)
+    if schema not in (HOT | {"ohlcv-1m"} if series.product == MINI else {"ohlcv-1d"}):
+        raise ValueError("wrong EQUS schema")
     client = sdk()
     data = client.DBNStore.from_file(path)
+    # The SDK caches a file handle on the store, including for empty responses.
+    with data.reader:
+        yield from _records(client, data, series, schema, request, rejected)
+
+
+def _records(client, data, series, schema, request, rejected):
     meta = data.metadata
     if (
         meta.dataset != series.product.upper()
         or str(meta.schema) != schema
-        or meta.partial
-        or meta.not_found
         or (
             request
             and (meta.start, meta.end) != (request["start_ns"], request["end_ns"])
         )
     ):
         raise ValueError("unexpected EQUS delivery")
+    # A provider can reject some requested symbols while delivering the rest.
+    # Local file imports have no authenticated request scope to reconcile.
+    for reason, names in (("partial", meta.partial), ("not_found", meta.not_found)):
+        for name in names:
+            if (
+                rejected is None
+                or not request
+                or name not in request["symbol"].split(",")
+            ):
+                raise ValueError("unexpected EQUS delivery")
+            rejected[name.replace(" ", ".")] = reason
     symbols = client.InstrumentMap()
     symbols.insert_metadata(meta)
     with warnings.catch_warnings():
@@ -102,6 +128,8 @@ def dbn(path: Path, series: Series, schema: str, request: dict | None = None):
         for msg in data:
             day = datetime.fromtimestamp(msg.ts_event // SECOND, timezone.utc).date()
             symbol = symbols.resolve(msg.instrument_id, day)
+            if rejected and symbol and symbol.replace(" ", ".") in rejected:
+                continue
             yield decode(msg, meta.dataset, schema, symbol)
 
 
@@ -130,76 +158,99 @@ def _next_request(db, secret: bytes, series: Series, start: date, now: int):
         )
     }
     # A refreshed point-in-time definition file may add delisted symbols.
-    # Reconsider the affected roster, but retain all confirmed batch receipts.
     generation = db.execute(
         "SELECT count(*) FROM imports WHERE feed='definitions'"
     ).fetchone()[0]
     priorities = defaultdict(lambda: -1)
     for (day, _), priority in tasks.items():
         priorities[day] = max(priorities[day], priority)
-    # Count committed batches, not polls. Every fifth one visits the oldest
-    # unserved session even under a continuous stream of research requests.
-    batches = db.execute(
-        "SELECT count(*) FROM imports WHERE feed=? AND length(key)=64", (feed,)
-    ).fetchone()[0]
-    if batches % 5 == 4:
+    # A valid but sparse delivery advances the rotation, never the coverage.
+    progress = db.execute(
+        "SELECT batches FROM history_progress WHERE feed=?", (feed,)
+    ).fetchone()
+    if progress and progress[0] % 5 == 4:
         tasks.clear()
         days.sort(key=lambda s: s.opens)
     else:
         days.sort(key=lambda s: (-priorities[str(s.day)], -s.opens))
+    # Honor the 15-minute crash guard from a pre-reconciliation writer.
+    legacy = dict(
+        db.execute(
+            "SELECT marker,retry_after FROM deferred WHERE feed=? AND length(marker)=64 AND retry_after>?",
+            (feed, now),
+        )
+    )
     for session in days:
         day = str(session.day)
-        completed = f"roster-{generation}:{day}"
-        if db.execute(
-            "SELECT 1 FROM imports WHERE feed=? AND key=?", (feed, completed)
-        ).fetchone():
+        # Legacy roster-* and group hashes were written even for empty deliveries.
+        # Recheck them once against the authenticated roster and per-symbol counts.
+        completed = f"verified-{generation}:{day}"
+        if (
+            db.execute(
+                "SELECT 1 FROM imports WHERE feed=? AND key=?", (feed, completed)
+            ).fetchone()
+            or db.execute(
+                "SELECT 1 FROM deferred WHERE feed=? AND marker=? AND retry_after>?",
+                (feed, completed, now),
+            ).fetchone()
+        ):
             continue
-        symbols = sorted(members(db, secret, session.day, now))
+        symbols = members(db, secret, session.day, now)
         if not symbols:
             continue
-        # Fixed groups keep the resumable cursor stable when task priorities change.
-        groups = [symbols[i : i + 128] for i in range(0, len(symbols), 128)]
-        groups.sort(key=lambda group: -max(tasks.get((day, s), -1) for s in group))
-        # Keep each receipt keyed by its original roster group. A research
-        # promotion must not request symbols already sealed in that same group.
-        complete = {
+        missing = symbols.difference(
             row[0]
             for row in db.execute(
                 "SELECT symbol FROM received WHERE feed=? AND day=? AND actual=expected",
                 (feed, day),
             )
-        }
-        deferred = False
-        for group in groups:
-            marker = sha256(canonical([day, group])).hexdigest()
-            if db.execute(
-                "SELECT 1 FROM imports WHERE feed=? AND key=?", (feed, marker)
-            ).fetchone():
-                continue
-            if db.execute(
-                "SELECT 1 FROM deferred WHERE feed=? AND marker=? AND retry_after>?",
-                (feed, marker, now),
-            ).fetchone():
-                deferred = True
-                continue
-            remaining = [symbol for symbol in group if symbol not in complete]
-            if not remaining:
-                continue
-            daily = series.channel == "bars.1d"
-            begin = (session.day - EPOCH).days * DAY if daily else session.opens
-            return (
-                session.day,
-                marker,
-                dict(
-                    dataset=series.product.upper(),
-                    schema="ohlcv-1d" if daily else "ohlcv-1m",
-                    symbol=",".join(s.replace(".", " ") for s in remaining),
-                    start_ns=begin,
-                    end_ns=begin + DAY if daily else session.closes,
-                ),
-            )
-        if not deferred:
+        )
+        if not missing:
             db.execute("INSERT OR IGNORE INTO imports VALUES(?,?)", (feed, completed))
+            db.execute(
+                "DELETE FROM deferred WHERE feed=? AND marker=?", (feed, completed)
+            )
+            continue
+        retry = dict(
+            db.execute(
+                "SELECT symbol,retry_after FROM reconciliation WHERE feed=? AND day=?",
+                (feed, day),
+            )
+        )
+        if legacy:
+            roster = sorted(symbols)
+            for i in range(0, len(roster), 128):
+                group = roster[i : i + 128]
+                until = legacy.get(sha256(canonical([day, group])).hexdigest())
+                if until:
+                    for symbol in group:
+                        retry[symbol] = max(retry.get(symbol, 0), until)
+        # Pack only due symbols. At equal priority serve untouched symbols
+        # before repeats, then rotate stale gaps by their oldest retry time.
+        remaining = sorted(
+            (s for s in missing if retry.get(s, 0) <= now),
+            key=lambda s: (-tasks.get((day, s), -1), retry.get(s, 0), s),
+        )[:128]
+        if not remaining:
+            # Avoid scanning an entire sparse roster on every five-second poll.
+            db.execute(
+                "INSERT OR REPLACE INTO deferred VALUES(?,?,?)",
+                (feed, completed, min(retry[s] for s in missing)),
+            )
+            continue
+        daily = series.channel == "bars.1d"
+        begin = (session.day - EPOCH).days * DAY if daily else session.opens
+        return (
+            session.day,
+            remaining,
+            dict(
+                dataset=series.product.upper(),
+                schema="ohlcv-1d" if daily else "ohlcv-1m",
+                symbol=",".join(s.replace(".", " ") for s in remaining),
+                start_ns=begin,
+                end_ns=begin + DAY if daily else session.closes,
+            ),
+        )
     return None
 
 
@@ -223,28 +274,35 @@ def collect(
     if not pending:
         return 0
     sdk()  # fail before the first request when the decoder is missing
-    day, marker, request = pending
+    day, remaining, request = pending
+    allowed = set(remaining)
+    rejected: dict[str, str] = {}
     client = Historical()
+
+    def admit():
+        if authorize:
+            authorize()
+        if realtime:
+            realtime()
+        backfill.check("databento")
+
+    def validated(path):
+        for row in dbn(
+            path, series, str(request["schema"]), request, rejected=rejected
+        ):
+            if row["symbol"] not in allowed:
+                raise ValueError("unexpected symbol in historical response")
+            yield row
+
     with TemporaryDirectory(dir=base) as temp:
         path = Path(temp) / "session.dbn"
-        with backfill.dispatch("databento"):
-            # Reserve before the first outbound request. Keep the crash guard
-            # on vendor errors, but do not charge a host veto as a failure.
-            with store(base) as db:
-                db.execute(
-                    "INSERT OR REPLACE INTO deferred VALUES(?,?,?)",
-                    (series.identity, marker, time_ns() + 900 * SECOND),
-                )
-
-            def admit():
-                if authorize:
-                    authorize()
-                if realtime:
-                    realtime()
-                backfill.check("databento")
-
-            try:
+        reserved = False
+        try:
+            with backfill.dispatch("databento"):
                 admit()
+                with store(base) as db:
+                    reserve(db, series, secret, day, remaining, time_ns())
+                reserved = True
                 with observe("databento"):
                     if Decimal(usd(client.cost(credential, request))) != 0:
                         raise ValueError("payment_required")
@@ -252,31 +310,47 @@ def collect(
                 with observe("databento") as facts, path.open("xb") as output:
                     client.download(credential, request, output)
                     facts["download_bytes"] = output.tell()
-            except backfill.Deferred:
+            if authorize:
+                authorize()
+            with store(base) as db:
+                count = stage(
+                    db, series, secret, validated(path), now=time_ns(), requested=day
+                )
+                # Full symbols are cleared atomically by the ledger trigger,
+                # including those completed by a concurrent live delivery.
+                db.executemany(
+                    """UPDATE reconciliation AS r SET reason=coalesce(?,(
+                       SELECT CASE WHEN actual=0 THEN 'missing' ELSE 'incomplete' END
+                       FROM received WHERE (feed,day,symbol)=(r.feed,r.day,r.symbol)))
+                       WHERE feed=? AND day=? AND symbol=?""",
+                    [
+                        (rejected.get(s), series.identity, str(day), s)
+                        for s in remaining
+                    ],
+                )
+                db.execute(
+                    """INSERT INTO history_progress VALUES(?,1)
+                       ON CONFLICT DO UPDATE SET batches=batches+1""",
+                    (series.identity,),
+                )
+            return count
+        except Exception as exc:
+            if reserved:
+                # Keep the crash guard on vendor errors. A host veto between
+                # quote and download has no penalty and must be re-quoted.
+                veto = isinstance(exc, backfill.Deferred)
+                reason = "pending" if veto else backfill.failure(exc)
                 with store(base) as db:
-                    db.execute(
-                        "DELETE FROM deferred WHERE feed=? AND marker=?",
-                        (series.identity, marker),
+                    db.executemany(
+                        """UPDATE reconciliation SET reason=?,
+                           retry_after=CASE WHEN ? THEN 0 ELSE retry_after END
+                           WHERE feed=? AND day=? AND symbol=?""",
+                        [
+                            (reason, veto, series.identity, str(day), s)
+                            for s in remaining
+                        ],
                     )
-                raise
-        allowed = {s.replace(" ", ".") for s in str(request["symbol"]).split(",")}
-
-        def validated():
-            for row in dbn(path, series, str(request["schema"]), request):
-                if row["symbol"] not in allowed:
-                    raise ValueError("unexpected symbol in historical response")
-                yield row
-
-        if authorize:
-            authorize()
-        with store(base) as db:
-            count = stage(db, series, secret, validated(), now=time_ns(), requested=day)
-            db.execute("INSERT INTO imports VALUES(?,?)", (series.identity, marker))
-            db.execute(
-                "DELETE FROM deferred WHERE feed=? AND marker=?",
-                (series.identity, marker),
-            )
-        return count
+            raise
 
 
 def live_config(series: Series, config: dict):

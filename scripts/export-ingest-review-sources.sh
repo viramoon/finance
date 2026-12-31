@@ -15,4 +15,6 @@ exec git -C "$root" archive --format=tar HEAD -- \
     tests/test_historical_crypto.py \
     tests/history_health.py \
     tests/test_ingest_backfill.py \
+    tests/test_ingest_databento.py \
+    tests/test_ingest_databento_reconciliation.py \
     tests/test_market_ingest.py
