@@ -681,6 +681,40 @@ class SecondaryFields(unittest.TestCase):
         self.assertIn("skipped", view["description"])
         self.assertLessEqual(len(view["description"]), 4096)
 
+    def test_shortened_paired_table_keeps_the_last_label_and_lookup_intact(self):
+        from fertile_finance.runtime.unified import presentation
+
+        for count, width in ((23, 79), (22, 86)):
+            pair = dict(
+                available=True,
+                prior=2,
+                secondary_missing_change=dict(prior="joint", current="field"),
+                skipped=[
+                    dict(label=f"{prefix}{i:02}" + "甲" * (width - 3), reason=reason)
+                    for prefix, reason in (("a", "本轮新增"), ("b", "本轮移除"))
+                    for i in range(count)
+                ],
+            )
+            description = presentation.paired_description(pair)
+            table = exhibit(
+                title="同日配对复核",
+                description=description,
+                kind="table",
+                columns=[(str(i), "text") for i in range(5)],
+                rows=[["a" * 32] * 5] * (32 - count),
+            )
+            with (
+                self.subTest(width=width),
+                patch.object(
+                    presentation, "VIEW_BYTES", 2048 + len(encode(table)) - 200
+                ),
+            ):
+                views, stats = presentation.project([table], paired=pair)
+                self.assertEqual(stats["trimmed"], 1)
+                self.assertTrue(views[0]["description"].endswith(description))
+                self.assertIn("次源缺值规则已变", description)
+                self.assertNotIn("次源缺值规则已变", views[-1]["description"])
+
     def test_unrelated_column_does_not_change_signals_controls_or_labels(self):
         before = self.ws.test(self.base)
         before.review(**DECISION)

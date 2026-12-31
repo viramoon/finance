@@ -71,11 +71,13 @@ def paired_description(pair):
     )
     skipped = [f"「{v['label']}」{v['reason']}" for v in pair["skipped"]]
     # Up to 58 unmatched labels of 96 characters each. Keep complete entries.
+    # A byte-limited preview can still prepend its row/column counts.
+    limit = 4096 - len("预览 32 / 32 行，5 / 5 列。")
     for n in range(len(skipped), -1, -1):
         note = " 未配对的方案有" + "、".join(skipped[:n]) + "。" if n else ""
         if n < len(skipped):
             note += f'另有 {len(skipped) - n} 项未列出，完整清单见 result.metrics["paired"]["skipped"]。'
-        if len(text) + len(note) <= 4096:
+        if len(text) + len(note) <= limit:
             return text + note
     return text
 
