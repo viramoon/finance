@@ -8,7 +8,7 @@ import re
 import sqlite3
 import stat
 
-from .diagnostics import CODES
+from .diagnostics import ACTIVE_CODES
 from .execution_checks import ledger_state, order_key
 
 
@@ -59,7 +59,7 @@ def _binding(audit):
 
 
 def _code(s):
-    return s if s in CODES else "unknown"
+    return s if s in ACTIVE_CODES else "unknown"
 
 
 def _votes(rules):

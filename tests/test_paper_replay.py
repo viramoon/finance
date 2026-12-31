@@ -551,6 +551,13 @@ class CounterexampleTests(unittest.TestCase):
             replay.compare(**self.args)["first_difference"]["stage"], "market"
         )
 
+    def test_historical_gateway_code_is_not_execution_evidence(self):
+        self.assertEqual(minute_report._code("single_gateway"), "unknown")
+        for field in ("attempt", "probe"):
+            with self.subTest(field=field):
+                row = {**self.frame, field: "single_gateway"}
+                self.assertFalse(replay._execution_codes(row))
+
     def test_invalid_record_shapes_and_unsafe_codes_fail_closed(self):
         for target, change in (
             (self.frame, dict(gates=["secret"])),
