@@ -207,7 +207,7 @@ pub(super) fn window(
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS finite_window(
-        name TEXT PRIMARY KEY,first TEXT,last TEXT,con_id INTEGER) WITHOUT ROWID;
+        name TEXT PRIMARY KEY,first TEXT,last TEXT,con_id INTEGER,version TEXT) WITHOUT ROWID;
         DELETE FROM finite_window;
         CREATE TABLE IF NOT EXISTS finite_sent(
         con_id INTEGER,day TEXT,sent INTEGER,PRIMARY KEY(con_id,day)) WITHOUT ROWID;",
@@ -226,8 +226,14 @@ pub(super) fn window(
             "wrong scope venue"
         );
         tx.execute(
-            "INSERT INTO finite_window VALUES(?,?,?,?)",
-            params![name, p.since.to_string(), end.to_string(), b.con_id],
+            "INSERT INTO finite_window VALUES(?,?,?,?,?)",
+            params![
+                name,
+                p.since.to_string(),
+                end.to_string(),
+                b.con_id,
+                b.version
+            ],
         )?;
         references.insert(name.to_string(), p.since);
         // Production cursors advance across a bounded partition at a time.
@@ -243,5 +249,37 @@ pub(super) fn window(
         .and_then(|b| b.full_market.as_mut())
         .context("history disabled")?
         .references = references;
+    Ok(())
+}
+
+// A promoted day may lie years beyond the next 64 ordinary seed dates. The
+// sole writer admits only its exact approved binding, preserving the regular
+// cursor and all leases, refusals, pacing records and completed evidence.
+pub(super) fn promote(db: &mut Connection, cfg: &Config, ms: i64) -> Result<()> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let ib = cfg.ib.as_ref().context("missing IB")?;
+    {
+        let mut statement = tx.prepare_cached(
+            "SELECT d.day,d.symbol FROM task_demands d
+             JOIN reference_terms t USING(day,symbol,task_sha256)
+             JOIN finite_window w ON w.name=t.symbol AND t.day BETWEEN w.first AND w.last
+               AND w.con_id=t.con_id AND w.version=t.version
+             WHERE t.expires_ms>? AND NOT EXISTS (
+               SELECT 1 FROM jobs WHERE day=d.day AND symbol=d.symbol)
+             ORDER BY d.priority DESC,d.created_ms,d.day,d.symbol LIMIT 64",
+        )?;
+        let dates = statement
+            .query_map([ms], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (day, name) in dates {
+            let day = day.parse()?;
+            if windows::close(day, &name, cfg) > OPEN {
+                insert(&tx, windows::end(day, &name, cfg)?, &name, venue(ib, &name))?;
+            }
+        }
+    }
+    tx.commit()?;
     Ok(())
 }

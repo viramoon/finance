@@ -27,62 +27,9 @@ PYTHONPATH=python python3 -B -m fertile_finance.runtime.unified \
 
 [只读任务进度](research-views.md#课题关联进度和算力)保留原始清单摘要和三段覆盖进度。新账本把分来源分区计数与公开任务状态在同一事务中提交。使用 `plan.digest` 关联课题，使用 `manifest_sha256` 查原清单。旧任务没有来源行时保留缺口。
 
-### 旧包投递顺序
+旧版不再发现、认领或启动任务。生产机用原有私有控制目录和受管配置启动 `runtime.research.drive_colab`，仅执行 `Controller.drain`。核对存量 `RUNNING_COLAB` 作业的结果、释放状态和回执。断线重启优先对账，按原摘要补发回执。历史 `research-bars.v1` 分区、授权摘要及独立研究结果保留。
 
-1. 在获准的上游环境打包脚本或 Notebook。ZIP 大小至多 8 MiB，展开至多 32 MiB、1024 项，仅普通文件和目录，使用相对路径。拒绝重复路径、软链接、加密条目和越界路径。不得附带凭据或行情文件。
-2. 先上传 `<payload_sha256>.zip`。将下表字段作为 `manifest.json` 的 JSON 对象，按原始 UTF-8 字节计算小写 SHA-256，最后上传 `manifest-<manifest_sha256>.json`。清单上限 64 KiB，禁止浮点、重复键及未知字段。上传者拥有在研究账号执行任意研究代码的能力，写入权限仅授予可信发布者。
-3. 重试只重用完全相同的字节。新任务使用新代号。需撤回时在输入目录投递 `cancel-<manifest_sha256>.json`，内容仅含 `schema` 值 `colab-cancel.v1` 和 `manifest_sha256`。删除清单不代表取消。
-
-|字段|约定|
-|---|---|
-|`schema`、`task_id`、`payload_sha256`|固定 `colab-task.v1`。代号为 1 至 64 个 ASCII 字母、数字、下划线或连字符，首字符为字母或数字，不用账号样式或个人信息。载荷摘要为 64 位小写十六进制|
-|`symbols`|1 至 500 个不重复代码。股票与 ETF 走 Databento，参考指数及 ROOT-YYYYMMDD 期货走获准 IBKR 清单|
-|`equity_dataset`|可选，默认 `EQUS.SUMMARY`。日内同源回测须显式传 `EQUS.MINI`。覆盖不够不换源|
-|`asset_type`、`option_roots`|可选。仅期权时设 `asset_type` 为 `option`，`symbols` 全部解释为 ThetaData 精确期权根。混合任务保留默认 `underlying`，另在 `option_roots` 中列出至多 500 个不重复期权根。两种写法互斥。SPX 和 SPXW 各自核对，不合并系列|
-|`start_date`、`end_date`、`frequency`|含首尾的 `YYYY-MM-DD`，2007 至 2100 年，频率 `1m` 或 `1d`。去除休市日后须有 1 至 100000 个来源、代码、交易日组合。未来会话等待闭合或任务到期|
-|`colab`|仅含 `hardware`、`timeout_seconds` 和 `entrypoint`。硬件为 CPU、T4、L4、A100 或 H100。超时为 60 至 86400 整秒。入口为包内已存在的相对 `.py` 或 `.ipynb` 路径|
-|`expires_at`、`priority`、`allow_partial_symbols`|UTC Unix 秒到期时间必填。可选优先级为 0 至 1000 的整数，默认 100。默认严格齐备。显式布尔真才允许在终态拒绝后排除对应来源的整个代码，至少保留一个完整代码|
-
-例子使用合成代码，不联网。在仓外的私有空目录执行，即可得到待上传的两个文件。实际使用时替换为获批的代码、交易窗口和载荷。
-
-```python
-from hashlib import sha256
-import json
-from pathlib import Path
-import time
-from zipfile import ZipFile
-
-with ZipFile("study.zip", "x") as archive:
-    archive.writestr("run.py", "from pathlib import Path\n"
-                     "Path('/content/outputs/count.txt').write_text("
-                     "str(len(list(Path('/content/data').rglob('*.parquet')))))\n")
-payload = sha256(Path("study.zip").read_bytes()).hexdigest()
-Path("study.zip").rename(payload + ".zip")
-manifest = dict(schema="colab-task.v1", task_id="example-mixed", payload_sha256=payload,
-                symbols=["SYN"], option_roots=["SYN"], frequency="1m",
-                start_date="2025-11-26", end_date="2025-11-28",
-                colab=dict(hardware="CPU", timeout_seconds=600, entrypoint="run.py"),
-                expires_at=int(time.time()) + 86400, priority=200)
-data = json.dumps(manifest, separators=(",", ":"), sort_keys=True).encode()
-Path("manifest-" + sha256(data).hexdigest() + ".json").write_bytes(data)
-```
-
-## 权限与部署
-
-- 生产机需要 History 对相应来源的加密双副本授权，以及明文研究存放和托管执行的单独批准。`research-in`、`research-data`、`research-out` 是三个独立的普通 Drive remote，和 `history-drive`、`history-backup-drive` 使用五个不同的根。目录之间不得嵌套，不用快捷方式。宏观数据在独立 Drive 流程维护。IBKR 的 OPRA 仅供引擎内复查，不作为历史期权来源。
-- 专用 Colab 账号只能读研究数据、读写专用结果区。远端须已有可用的 Google 应用默认凭据，具备这两处 Drive API 访问权限。CLI 登录本身不保证 VM 具备 Drive 权限。控制端不传本地 OAuth、生产配置、账号、环境变量、交易或 crypt 密钥。研究包可读取该专用账号获准的全部资源，不能与生产或个人账号混用。
-- 总仓以独立用户环境调用 `fertile_finance.runtime.research.drive_colab.main(argv)`。参数为 `--root`、`--data-root`、`--drive-config`、`--history-config`、`--health`、`--colab-account-sha256`、`--approved-research-data` 和 `--follow`。期权另传 `--options-config`。账号摘要取 CLI 身份邮箱小写 UTF-8 的 SHA-256，不含换行。采集进程通过 `FINANCE_BACKFILL_HEALTH` 读取[历史调度信号](integrations/history-dispatch.md)。生产监管器在研究关闭时仍采样。任务登记只改变缺口的处理顺序，实际请求还要复核来源和主机余量。
-- `--root` 为查询服务的研究根。`drive-colab` 子目录必须为本机持久盘、权限 0700、位于 Git 工作树外，禁止复制至网络挂载盘。运行中对该目录持有非阻塞独占锁。`colab-tasks-v1.sqlite` 的写入使用 `BEGIN IMMEDIATE`。仅允许单台生产机消费该输入目录，换机前须停旧机、核对账本和专用会话，不可在两台机器上同时启动。
-
-## 数据与运行约定
-
-分区路径为 `<series>/<symbol>/<YYYY-MM-DD>.parquet`。股票系列为 `databento.equs.summary.1m`、`databento.equs.mini.1m` 或各自的 1d 研究聚合，其他系列为 `ibkr.underlying.1m`、`ibkr.underlying.1d`、`thetadata.options.1m`、`thetadata.options.1d`。分区及同名附加 `.json` 的摘要清单按唯一 ID 回读。摘要绑定系列授权版本、路径、字节数和 SHA-256，使用主机侧认证。目录同名冲突或损坏时停止使用该分区。无副本的证明不足时不会直接请求行情源。
-
-- `research-bars.v1` 的 `minute` 对常规时段为纽约午夜起算的起始分钟。跨夜期货按 coverage 中的 `session_open_ns` 加 `minute - minute_origin` 分钟还原，不把偏移当墙钟。日线为空。`available_ns` 为首次可见的 UTC 纳秒。OHLCV、执行价和成交笔数用精确文本，按日汇总时每个到期日、执行价和权利类型分别计算。确认全天无实测柱时保留零行 Parquet 及采集证据。现金指数不提供股票成交量，分钟和日线的该列均为空。正股实测零量保留为精确的零。ThetaData 明确返回的零成交记录保留零量和空价格。元数据 `coverage` 记录实收状态，`validity_flags` 预留为空对象。下游清洗和有效性标记另见 [#245](https://github.com/viramoon/finance/issues/245)。
-- 先核对研究池，再核对[双副本归档](history-archive.md)和本地原始证据。三路按小批次交替核对，单独补传未同步分区。采集端离线时仍可使用获准的现有分区和冷归档。正股本地账本尚未恢复时，只依据已认证的交接水位和当日名录定位存档，不猜测交易场所。仅为剩余缺口登记[Databento 或 IBKR](integrations/market-ingest.md)或[ThetaData](integrations/option-history.md)需求。拒权、无效合约或重试耗尽会阻断严格任务。暂时离线、缺授权信号、限流、未闭合或仍待重试均不能据此部分放行。
-- `DISCOVERED` 和 `CHECKING_DATA` 后按实际缺口显示 `PULLING_DATABENTO`、`PULLING_IBKR`、`PULLING_THETADATA` 或 `PULLING_BOTH`（多源）。每批完成就归档和补传。`SYNCING_CLOUD` 后进入 `READY_FOR_COLAB`，排队时定期复查外部补传。派发前再查全部文件摘要。此时丢失的文件只允许从已授权存档或本地副本补传，仍须匹配原摘要。本地先记 `active_session`，核对 `research-out/claim-<manifest_sha256>.json` 后才允许申请。重复任务不重开，代号冲突另写 `CONFLICT`。
-- `google-colab-cli 0.8.1` 仅上传 `payload.zip` 和解析后的 `manifest.json`，固定加载器在 VM 内按摘要取 `inputs.json` 与明文 Parquet，目录为 `/content/data`。解析清单包含实际 `symbols`、`option_roots`、明确的 `excluded` 列表与截止时间。脚本的第一个参数为该清单路径，工作目录为 `/content/study`。Notebook 在 VM 中通过 Jupyter 执行。结果写入 `/content/outputs`，远端打包为 `outputs-<摘要>.zip`，写入绑定认领摘要的 `result-<摘要>.json`。
-- `RUNNING_COLAB` 期间允许继续核对其他任务。执行返回后在剩余时限内核对结果和产出 ID，随后强制回收。异常、超时或重启都先回收，再从回执对账。取消与超时原因在回收前单独落盘，临时离线不会将其覆盖。核实有效产物后仍以成功回执为准。每次提交分区时同步更新已核验、必需与排除计数。控制端回执为 `receipt-<manifest_sha256>.json`，含终态、缺失明细、排除代码和结果摘要。终态清理属于自己的需求，保留共享作业和来源拒绝。回执断线重试只写相同字节。
+持有者启用[统一市场需求](integrations/research-market-requirements.md)后，传入 `--market-inbox-config` 指向生产机私有的 `research-snapshot.json`。未结算且未过期的已登记任务按有效身份生成市场需求。只迁移行情，不复制 ZIP、策略代码或旧执行授权。未启用、目录缺失或身份无法核实时不新认领，保留未完成记录等待核对。已迁移的旧任务标记为 `CANCELLED`，原因为 `migrated`。重新执行研究需另行登记 v4 计划。
 
 ## 外部清洗回执（#245）
 

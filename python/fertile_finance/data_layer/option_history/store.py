@@ -275,7 +275,7 @@ def selected_scope(db, cfg):
     db.executemany("INSERT INTO hot VALUES(?)", ((r,) for r in cfg.intraday_ohlc))
     allowed = """day >= ?8 AND CASE
         WHEN kind IN ('quotes','trades') THEN ?1
-        WHEN kind='oi' THEN ?1 OR root IN selected
+        WHEN kind IN ('oi','chain') THEN ?1 OR root IN selected
         WHEN kind='eod' THEN ?2 AND (?1 OR root IN selected)
         WHEN kind='minute' THEN ?3 AND (?7 OR root IN selected)
         WHEN kind='ohlc' THEN ?4 OR (?5 AND root IN selected)

@@ -315,7 +315,7 @@ class Source:
 
 @dataclass(frozen=True)
 class Demand:
-    """Explicit request for a verified data_only delivery, never an inferred missing-source fallback."""
+    """Explicit request for a verified market delivery, never an inferred missing-source fallback."""
 
     instrument_id: str
     start_date: str
@@ -327,15 +327,14 @@ class Demand:
     max_age_seconds: int | None = None
 
     def __post_init__(self):
-        from ..research.data_request import DataPlan
+        from ..research.data_request import MarketRequest
 
         now = int(time.time())
         require(type(self.ttl) is int, "invalid request lifetime")
-        DataPlan(
-            self.instrument_id,
+        MarketRequest(
             self.start_date,
             self.end_date,
-            self.frequency,
+            [dict(instrument_id=self.instrument_id, frequency=self.frequency)],
             now,
             now + self.ttl,
             self.priority,
@@ -463,6 +462,15 @@ class Query:
         require(self.pin() == fresh.pin(), "manifest changed after resolution")
         return fresh
 
+    def _option_root(self):
+        if (
+            self.ref.id.startswith("feeds/market/")
+            and self.request.instrument.startswith("option:")
+            and self.request.instrument.count(":") == 2
+        ):
+            return Asset.parse(self.request.instrument).symbol
+        return None
+
     def partitions(self):
         """Use the same time and listing-root pruning as pull_research_partitions."""
         symbol = self.request.instrument.upper()
@@ -475,7 +483,12 @@ class Query:
                 if self.ref.kind in ("dataset_bars", "factor_panel")
                 else {s.split(".", 1)[0] for s in detail.symbols}
             )
-            if not detail.symbols or symbol in detail.symbols or symbol in roots:
+            if (
+                not detail.symbols
+                or symbol in detail.symbols
+                or symbol in roots
+                or self._option_root() in detail.listing_roots
+            ):
                 yield p
 
     def estimate(self) -> dict:
@@ -518,6 +531,7 @@ class Query:
             {"first_available_ts_ns", "recorded_ts_ns"} <= internal,
             "missing availability clock",
         )
+        root = self._option_root()
         result = pull_research_partitions(
             self.transport,
             self.ref,
@@ -526,7 +540,8 @@ class Query:
             columns=sorted(set(fields) | internal),
             start_ns=self.start,
             end_ns=self.end,
-            symbols=[self.request.instrument],
+            symbols=None if root else [self.request.instrument],
+            option_roots=[root] if root else None,
         )
         require(
             result.manifest_digest == self.manifest.manifest_digest,
@@ -534,7 +549,11 @@ class Query:
         )
         out = []
         for r in result.rows:
-            if _extract_symbol_and_root(r)[0] != self.request.instrument.upper():
+            actual = _extract_symbol_and_root(r)[0]
+            target = self.request.instrument.upper()
+            if actual != target and not (
+                self._option_root() and actual and actual.startswith(target + ":")
+            ):
                 continue
             t = _extract_event_ts_ns(r)
             first, recorded = r["first_available_ts_ns"], r["recorded_ts_ns"]
@@ -575,7 +594,7 @@ class Query:
         return self._read(set(PRICE.values()).union(BAR_METADATA, fields))
 
     def _checked_sessions(self, rows, *, minute, observations, facts, audit=None):
-        """Share bar and calendar checks with a received data_only slice."""
+        """Share bar and calendar checks with a received market slice."""
         index_series = _catalog_symbol(
             self.ref.kind, self.request.instrument
         ).startswith("index:")

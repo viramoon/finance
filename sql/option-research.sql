@@ -36,6 +36,11 @@ CREATE TABLE IF NOT EXISTS source_days(
 CREATE TABLE IF NOT EXISTS revisions(
  day TEXT NOT NULL,root TEXT NOT NULL,minute INTEGER NOT NULL,revision INTEGER NOT NULL,rejected INTEGER NOT NULL,
  PRIMARY KEY(day,root,minute)) WITHOUT ROWID;
+-- Membership in the provider's dated quoted directory, independent of OI and Greeks.
+CREATE TABLE IF NOT EXISTS quoted_contracts(
+ day TEXT NOT NULL,root TEXT NOT NULL,expiry TEXT NOT NULL,strike INTEGER NOT NULL,
+ right TEXT NOT NULL,available_ns INTEGER NOT NULL,
+ PRIMARY KEY(day,root,expiry,strike,right)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS contracts(
  day TEXT NOT NULL,root TEXT NOT NULL,expiry TEXT NOT NULL,strike INTEGER NOT NULL,right TEXT NOT NULL,
  oi INTEGER,publication_ms INTEGER,oi_ns INTEGER,eod TEXT,latest TEXT,
@@ -78,7 +83,7 @@ CREATE TABLE IF NOT EXISTS scanned(day TEXT NOT NULL,root TEXT NOT NULL,PRIMARY 
 -- Reinstall on upgrade. Bar-only state is read directly and never rebuilds the chain.
 DROP TRIGGER IF EXISTS task_state;
 CREATE TRIGGER task_state AFTER UPDATE OF state ON work
-WHEN NEW.root!='*' AND NEW.kind NOT IN ('ohlc','ohlc_live') BEGIN
+WHEN NEW.root!='*' AND NEW.kind NOT IN ('ohlc','ohlc_live','chain') BEGIN
  INSERT OR IGNORE INTO dirty VALUES(NEW.day,NEW.root);
 END;
 CREATE INDEX IF NOT EXISTS new_due ON work(day DESC,CASE WHEN kind='ordered' THEN 0 WHEN kind='oi' THEN 1 ELSE 2 END,next_ns DESC,root,lo)
@@ -100,7 +105,7 @@ CREATE TABLE IF NOT EXISTS stream_status(
  PRIMARY KEY(day,root)) WITHOUT ROWID;
 DROP TRIGGER IF EXISTS task_planned;
 CREATE TRIGGER task_planned AFTER INSERT ON work
-WHEN NEW.root!='*' AND NEW.kind NOT IN ('ohlc','ohlc_live')
+WHEN NEW.root!='*' AND NEW.kind NOT IN ('ohlc','ohlc_live','chain')
  AND EXISTS(SELECT 1 FROM reports WHERE day=NEW.day AND root=NEW.root)
 BEGIN
  INSERT OR IGNORE INTO dirty VALUES(NEW.day,NEW.root);

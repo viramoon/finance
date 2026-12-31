@@ -266,6 +266,58 @@ class Equities(unittest.TestCase):
                 Series.approved(dict(product("mini"), basis="split_adjusted"))
             )
 
+    def test_request_expiry_priority_and_sealed_or_staged_reuse(self):
+        self.ingest()
+        now = time_ns()
+        with patch.object(storage, "time_ns", return_value=now):
+            for alias in ("mini", "summary", "daily"):
+                series = self.history.series[alias]
+                for who, weight, ttl in [("normal", 300, 4), ("urgent", 900, 2)]:
+                    equity.demand(
+                        self.base,
+                        series,
+                        "EXAMPLE",
+                        DAY,
+                        weight,
+                        who,
+                        expires_ns=now + ttl * storage.DAY,
+                    )
+        storage.release(self.base, "urgent")
+        storage.release(self.base, "urgent")
+        with storage.store(self.base) as db:
+            remaining = list(db.execute("SELECT task,priority,expires FROM interest"))
+            self.assertEqual(
+                [tuple(row) for row in remaining],
+                [("normal", 300, now + 4 * storage.DAY)] * 3,
+            )
+            today = feed._next_request(db, self.history.secret, self.mini, DAY, CLOSE)
+            self.assertIsNotNone(today)
+            self.assertIsNone(
+                feed._next_request(db, self.history.secret, self.summary, DAY, CLOSE)
+            )
+            storage.stage(
+                db,
+                self.mini,
+                self.history.secret,
+                [minute(i) for i in range(210)],
+                now=CLOSE,
+            )
+            self.assertIsNone(
+                feed._next_request(db, self.history.secret, self.mini, DAY, now)
+            )
+        self.assertEqual(self.ingest()["published"], 1)
+        equity.demand(self.base, self.mini, "EXAMPLE", DAY, 1000, "new")
+        with storage.store(self.base) as db:
+            self.assertEqual(
+                db.execute(
+                    "SELECT COUNT(*) FROM interest WHERE feed=?", (self.mini.identity,)
+                ).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM interest").fetchone()[0], 2
+            )
+
     def test_research_is_local_and_never_authorizes_payment(self):
         self.ingest()
         equity.demand(self.base, self.mini, "EXAMPLE", DAY, 600, "task")
@@ -680,6 +732,37 @@ class Equities(unittest.TestCase):
         )
         self.assertEqual(self.ingest()["published"], 1)
         self.assertEqual(self.ingest()["published"], 0)
+
+    def test_sealing_preserves_twenty_ordinary_slots_with_overlapping_tasks(self):
+        self.ingest()
+        with storage.store(self.base) as db:
+            for i in range(125):
+                symbol = f"A{i:03d}" if i < 100 else f"Z{i:03d}"
+                key = (self.mini.identity, str(DAY), symbol)
+                db.execute(
+                    """INSERT INTO received(feed,day,symbol,bound_ns,expected,actual)
+                       VALUES(?,?,?,1,210,210)""",
+                    key,
+                )
+                if i < 100:
+                    db.executemany(
+                        "INSERT INTO interest VALUES(?,?,?,?,?,?)",
+                        [
+                            (*key, task, priority, 2**63 - 1)
+                            for task, priority in [("first", 300), ("second", 600)]
+                        ],
+                    )
+        with patch.object(equity, "resolve", return_value=True) as sealed:
+            guard = equity._Guard()
+            try:
+                self.assertEqual(
+                    equity._publish(self.base, self.history, "mini", guard), 100
+                )
+                symbols = [call.args[3] for call in sealed.call_args_list]
+                self.assertEqual(len(set(symbols)), 100)
+                self.assertEqual(sum(name.startswith("Z") for name in symbols), 20)
+            finally:
+                guard.close()
 
     def test_reviewed_batch_does_not_monopolize_urgent_capacity(self):
         self.ingest()

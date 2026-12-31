@@ -291,7 +291,7 @@ def drain(
                     db, dispatch, turn, prioritize=prioritized, background=available
                 )
                 # Only a trusted local worker can supply this callback. Yield to
-                # live evidence, existing OHLC demands and one backfill slot.
+                # live evidence, requested history and one ordinary backfill slot.
                 if (
                     quote_demand is not None
                     and available
@@ -300,7 +300,13 @@ def drain(
                         or (
                             turn % 5 != 4
                             and job[2] not in ("ohlc_live", "ordered")
-                            and not (prioritized and job[2] == "ohlc")
+                            and not (
+                                prioritized
+                                and db.execute(
+                                    "SELECT 1 FROM theta_interest WHERE day=? AND symbol=? AND kind=? AND expires_ns>? LIMIT 1",
+                                    (*job[:3], dispatch),
+                                ).fetchone()
+                            )
                         )
                     )
                     and not db.execute(

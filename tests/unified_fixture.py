@@ -328,7 +328,7 @@ def extended(root):
     """Exercise actual private readers and local simulation with synthetic data only."""
     from dataclasses import replace
     from time import time
-    from fertile_finance.runtime.research.data_request import DataPlan
+    from fertile_finance.runtime.research.data_request import MarketRequest
     from fertile_finance.runtime.unified import Search, expression, indicator, strategy
     from fertile_finance.runtime.unified.feedback import transfer
     from fertile_finance.runtime.unified.neural import simulate
@@ -344,8 +344,12 @@ def extended(root):
     ws.bind(src, strategies=["anchor"])
     # Local fixture progress only. No inbox or remote request is created.
     start = int(time())
-    ticket = DataPlan(
-        "etf:SYNTH:ARCX", "2024-01-02", "2024-01-04", "1d", start, start + 86400
+    ticket = MarketRequest(
+        "2024-01-02",
+        "2024-01-04",
+        [dict(instrument_id="etf:SYNTH:ARCX", frequency="1d")],
+        start,
+        start + 86400,
     )
     transfer(
         root,

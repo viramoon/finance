@@ -157,18 +157,6 @@ CAPABILITIES = (
         )
     ),
     FeedCapability(
-        OPTION_OI, (AssetKind.OPTION,), "option.oi", "1d", "regular", "native", "none"
-    ),
-    FeedCapability(
-        Feed("thetadata", "options", "chain"),
-        (AssetKind.OPTION,),
-        "option.chain",
-        "1d",
-        "regular",
-        "native",
-        "none",
-    ),
-    FeedCapability(
         Feed("thetadata", "options", "trade_quote"),
         (AssetKind.OPTION,),
         "option.trade_quote",
@@ -178,15 +166,6 @@ CAPABILITIES = (
         "observed",
         "live",
         ("ingest",),
-    ),
-    FeedCapability(
-        Feed("thetadata", "options", "trade_quote"),
-        (AssetKind.OPTION,),
-        "option.trade_quote",
-        "event",
-        "regular",
-        "native",
-        "observed",
     ),
     FeedCapability(
         Feed("thetadata", "options", "observed_trades"),
@@ -206,11 +185,20 @@ CAPABILITIES = (
             "regular",
             "native",
             volume,
+            mode,
+            purposes,
         )
         for stream, channel, frequency, volume in (
+            ("chain", "option.chain", "1d", "none"),
+            ("open_interest", "option.oi", "1d", "none"),
+            ("trade_quote", "option.trade_quote", "event", "observed"),
             ("ohlc", "option.1m", "1m", "unknown"),
             ("greeks_eod", "option.greeks", "1d", "none"),
             ("greeks_second_order", "option.greeks", "1m", "none"),
+        )
+        for mode, purposes in (
+            ("history", ("research", "backtest")),
+            ("backfill", ("ingest",)),
         )
     ),
     FeedCapability(MACRO, (None,), "macro.v1", "event", "event", "native", "none"),

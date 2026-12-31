@@ -240,7 +240,7 @@ impl Store {
                 self.managed = Some(plan.history);
                 self.latest = limit;
             }
-            return Ok(());
+            return references::promote(&mut self.db, &self.cfg, now.utc.timestamp_millis());
         }
         // Limit each pass so a long outage cannot monopolize the writer.
         // Seed today's jobs before walking years of dated membership. The
@@ -389,6 +389,19 @@ impl Store {
                 r.get::<_, String>(7)?,
             ))
         };
+        // A managed binding must still match the current generation. Never
+        // promote a released or expired task, even if its collector is idle.
+        let demand = if self.managed.is_some() {
+            "AND EXISTS (SELECT 1 FROM reference_terms t JOIN finite_window w
+               ON w.name=t.symbol AND w.con_id=t.con_id AND w.version=t.version
+               WHERE t.day=d.day AND t.symbol=d.symbol AND t.task_sha256=d.task_sha256
+               AND t.expires_ms>?1)"
+        } else if self.cfg.references_only {
+            "AND EXISTS (SELECT 1 FROM reference_terms t WHERE t.day=d.day AND t.symbol=d.symbol
+               AND t.task_sha256=d.task_sha256 AND t.con_id IS NULL AND t.expires_ms>?1)"
+        } else {
+            ""
+        };
         // Iterate the small demand index first. Multiple manifests share a
         // single job and its existing due time, including a live worker lease.
         let mut row = tx
@@ -396,7 +409,7 @@ impl Store {
                 &format!("SELECT j.day,j.symbol,j.venue,j.con_id,j.tries,j.expected,j.closed_tries,j.asset
              FROM task_demands d CROSS JOIN jobs j ON j.day=d.day AND j.symbol=d.symbol
              WHERE ?3<8 AND j.due_ms<=?1 AND j.day<=?2 AND j.source='ibkr'
-               AND j.state IN ('waiting','retry','running') {filter}
+               AND j.state IN ('waiting','retry','running') {filter} {demand}
              ORDER BY d.priority DESC,d.created_ms ASC,j.due_ms ASC,j.day ASC,j.symbol ASC LIMIT 1"),
                 params![ms, limit.to_string(), self.promotions],
                 decode,

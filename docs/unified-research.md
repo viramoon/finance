@@ -387,12 +387,14 @@ python -I -B -m fertile_finance.runtime.unified \
 
 ```python
 desk = ws.data_requests(inbox=inbox, outbox=outbox, development=development)
-ticket = desk.ensure("study-a", instrument_id="etf:SPY:ARCX",
-                     start_date="2024-01-02", end_date="2024-06-28",
-                     frequency="1d", priority=3)
+ticket = desk.ensure("study-a", start_date="2024-01-02", end_date="2024-06-28",
+                     priority=3, requirements=[
+                         dict(instrument_id="etf:SPY:ARCX", dataset="etf_bars", frequency="1d"),
+                         dict(instrument_id="option:SPXW:OPRA", dataset="option_oi", frequency="1d"),
+                     ])
 ```
 
-`desk.list()` 列出本地课题和请求，`desk.resume(ticket["ticket"])` 重启后复验并继续。同一范围内相同需求跨课题合并。可并发 `await desk.wait(key, timeout=300, interval=15)`，其他研究协程继续执行。超时保留等待状态。已过期或阻断的请求在排除原因后显式用 `renew=True` 重新提交。校验通过后使用 `Source(**result["source"])`，只消费固定版本。观察用途见 `usage`，回测前还须 `ws.audit(src, require_cleaning=True)`。[持有机的发布、许可和时点边界](integrations/research-market-requirements.md) 仍适用。
+`desk.list()` 列出本地课题和请求，`desk.resume(ticket["ticket"])` 重启后复验并继续。同一原生采集作业跨请求复用，显式清单按课题分开登记。用 `desk.cancel(key)` 仅撤销该请求，由持有机回执确认。可并发 `await desk.wait(key, timeout=300, interval=15)`，其他研究协程继续执行。超时保留等待状态。已过期或阻断的请求在排除原因后显式用 `renew=True` 重新提交。校验通过后遍历 `result["sources"]`，用 `Source(**item)` 读取固定版本。单项也返回 `result["source"]`。用 `ws.query(src).rows()` 核对期权合约与原始字段。观察用途见 `usage`，回测前还须 `ws.audit(src, require_cleaning=True)`。[持有机的发布、许可和时点边界](integrations/research-market-requirements.md) 仍适用。
 
 另有显式的研究声明入口。仅在已获准补采时，将对应的 `Source` 换成 `Demand("etf:SPY:ARCX", "2024-01-02", "2024-06-28", frequency="1d")`，调用 `ws.test(idea, requests=desk)`。等待或阻断时返回带 `state` 和按别名列出 `requests` 的字典，值为 `waiting` 或 `blocked`。排除原因后按相同声明续做，全部就绪返回 `Result`。普通 `Source` 缺失或拼写错误不会投递。研究回放只重开固定交付。没有获准补采时记录数据缺口和影响。
 
@@ -400,7 +402,7 @@ ticket = desk.ensure("study-a", instrument_id="etf:SPY:ARCX",
 
 每轮分别检查框架与数据，明确通过依据或描述问题、影响和后续措施。SDK 轮次仍由实验记录核验。使用 `runtime.unified.feedback.record` 可补充 `code`、`reproduce`、`workaround`，或单独记录描述性研究与中断。格式为 `research-feedback.v1`，包含 `study`、正整数 `round`、`kind`（sdk、descriptive 或 interruption）、`failure_count` 以及 `feedback.framework` 和 `feedback.data`。每项含 `status`、`observation`、`impact`、`follow_up`。状态为 clear、issue、blocked，只有中断才可使用待查 pending。遇到阻断立即反馈，结束时仍须报告两项。
 
-默认只在私有工作区保存。明确允许同步时，仅把筛选过的记录投递到独立收件区 `data-only/feedback/`，持有机用 `receive` 导入。不得传输原始日志、行情、外部链接、凭证或模型。无自动报障或交易动作。管理端 `feedback` 只读接口按课题、轮次、类型去重，本地 SDK 记录优先，按问题码或归一化观察合并。优先展示阻断、重复、单发和待查，保留总计，最多展示 100 组、每组 12 个来源和 100 项补采进度。只有能核验本机研究记录的来源有可跳转标志。
+默认只在私有工作区保存。明确允许同步时，仅把筛选过的记录投递到独立收件区 `market/feedback/`，持有机用 `receive` 导入。不得传输原始日志、行情、外部链接、凭证或模型。无自动报障或交易动作。管理端 `feedback` 只读接口按课题、轮次、类型去重，本地 SDK 记录优先，按问题码或归一化观察合并。优先展示阻断、重复、单发和待查，保留总计，最多展示 100 组、每组 12 个来源和 100 项补采进度。只有能核验本机研究记录的来源有可跳转标志。
 
 旧式补采回执中，分钟线的 `late_for_next_open` 为 null。分钟审计另按实际下一分钟开盘检查，迟到样本只可观察。两种频率均提供实际晚于事件收录的行数 `received_after_event`。反馈中心中 `rounds` 按课题与轮次去重，`records` 保留中断和终态两份证据。此前阻断的同一项在终态明确通过或仍有一般问题时，历史阻断计入 `resumed`，表示课题已能继续，原问题是否修复仍须复验。
 

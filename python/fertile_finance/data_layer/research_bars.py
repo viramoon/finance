@@ -5,10 +5,7 @@ paced acquisition lanes. The live option trade tape is not historical OHLC.
 """
 
 from bisect import bisect_right
-from collections.abc import Iterable
-from dataclasses import dataclass
 from datetime import date
-from functools import lru_cache
 from pathlib import Path
 from time import time_ns
 
@@ -18,12 +15,13 @@ from .history_archive import History
 from .history_partitions import MINUTE, Partition, document, frames
 from .ingest_index import Index
 from .ingest_minutes import MINUTES, ledger, session_for, reference_session
+from .market_binding import Evidence as Evidence, Need as Need, _row as _row
+from .option_history.demands import bounds as option_window
 from .option_history.store import (
     MS,
     Settings,
     midnight,
     research,
-    root_name,
     study_present,
 )
 from .task_demands import (
@@ -33,9 +31,7 @@ from .task_demands import (
     ib_demand,
     ib_status,
     listing,
-    market_symbol,
     has_table,
-    option_bounds,
     reference,
     theta_demand,
 )
@@ -43,71 +39,6 @@ from .task_demands import (
 
 class SyncPending(RuntimeError):
     """The writer or archive has not yet committed the complete evidence."""
-
-
-@dataclass(frozen=True)
-class Need:
-    source: str
-    symbol: str
-    day: date
-    frequency: str
-    equity_dataset: str = "equs.summary"
-
-    def __post_init__(self):
-        if self.source == "thetadata":
-            root_name(self.symbol)
-        else:
-            market_symbol(self.symbol)
-        if self.equity_dataset not in ("equs.mini", "equs.summary") or (
-            self.source == "databento" and reference(self.symbol)
-        ):
-            raise ValueError("invalid equity dataset or instrument")
-        if self.source not in (
-            "ibkr",
-            "thetadata",
-            "databento",
-        ) or self.frequency not in (
-            "1m",
-            "1d",
-        ):
-            raise ValueError("invalid research series")
-        reference_session(
-            self.day, self.symbol
-        ) if self.source == "ibkr" else session_for(self.day)
-
-    @property
-    def name(self):
-        asset = (
-            self.equity_dataset
-            if self.source == "databento"
-            else "underlying"
-            if self.source == "ibkr"
-            else "options"
-        )
-        return (
-            f"{self.source}.{asset}.{self.frequency}/{self.symbol}/{self.day}.parquet"
-        )
-
-    @property
-    def target(self):
-        return str(self.day), self.symbol
-
-
-@dataclass
-class Evidence:
-    metadata: dict
-    rows: Iterable[dict]
-
-
-@lru_cache(maxsize=2)
-def _columns(kind):
-    return continuity.columns(kind)
-
-
-def _row(kind, table, row) -> dict:
-    return dict(
-        zip(_columns(kind)[table].split(","), continuity._decode(row), strict=True)
-    )
 
 
 def _ib_rows(need, observed, presence, available, asset):
@@ -199,14 +130,16 @@ def _reference(index, record, need):
     if expected != row["expected"] or len(observed) != row["actual"]:
         raise Blocked("invalid")
     mask = equities._settled_sparse_presence(row, expected) or "b" * expected
-    return _ib_rows(need, observed, mask, row["updated_ns"], row["asset"])
+    evidence = _ib_rows(need, observed, mask, row["updated_ns"], row["asset"])
+    evidence.metadata.update(venue=row["venue"], con_id=row["con_id"])
+    return evidence
 
 
-def settled_slices(work, bounds, *, archived=False):
+def settled_slices(work, bounds, *, archived=False, kind="ohlc"):
     """Prove a disjoint, complete tiling by the leaves of any HTTP 570 splits."""
     lo, hi, due = bounds
     leaves = sorted(
-        (r for r in work if r["kind"] == "ohlc" and r["state"] != "split"),
+        (r for r in work if r["kind"] == kind and r["state"] != "split"),
         key=lambda r: (r["lo"], r["hi"]),
     )
     if not leaves:
@@ -239,9 +172,16 @@ def settled_slices(work, bounds, *, archived=False):
         if (
             row["lo"] != cursor
             or not cursor < row["hi"] <= hi
-            or row["hi"] % 60000
+            or (
+                row["hi"] % 60000
+                and not (
+                    kind in ("minute", "strict") and row["hi"] == hi and hi % 60000 == 1
+                )
+            )
             or type(row["completed_ns"]) is not int
-            or not due <= row["completed_ns"] <= time_ns()
+            or not (due - (hi - row["hi"]) * MS if kind == "minute" else due)
+            <= row["completed_ns"]
+            <= time_ns()
             or row["rows"] < 0
             or (row["state"] == "empty") != (row["rows"] == 0)
         ):
@@ -342,7 +282,7 @@ class Sources:
         if theta:
             if not self.options:
                 raise Blocked("unconfigured")
-            option_bounds(self.options, need.day, need.symbol)
+            option_window(self.options, need.day, need.symbol, need.option_kind)
         channel = "ingest.rows" if theta or reference(need.symbol) else "bars.1m"
         aliases = [
             name
@@ -377,7 +317,10 @@ class Sources:
             if any((r["day"], r["root"]) != need.target for r in work):
                 raise Blocked("invalid")
             leaves = settled_slices(
-                work, option_bounds(cfg, need.day, need.symbol), archived=True
+                work,
+                option_window(cfg, need.day, need.symbol, need.option_kind),
+                archived=True,
+                kind=need.option_kind,
             )
             if not leaves:
                 return None
@@ -387,10 +330,14 @@ class Sources:
             part = continuity.partition(index, record)
             self.history.ensure_copies(part, part.key + ":" + record["digest"])
         if index.kind == "study":
+            if need.option_kind != "ohlc":
+                from .option_history.market import native_evidence
+
+                return native_evidence(index, record, need, leaves)
             return _options(index, record, need, cfg, leaves)
         return _reference(index, record, need)
 
-    def ready_locally(self, need):
+    def ready_locally(self, need, *, now_ns=None):
         """Cheap polling of already registered jobs. Never clear a lease or refusal."""
         _, series = self.grant(need)
         if need.source == "thetadata":
@@ -399,11 +346,15 @@ class Sources:
                 return False
             with research(self.base, cfg, write=False) as db:
                 work = db.execute(
-                    """SELECT * FROM work WHERE day=? AND root=? AND kind='ohlc'""",
-                    need.target,
+                    """SELECT * FROM work WHERE day=? AND root=? AND kind=?""",
+                    (*need.target, need.option_kind),
                 )
                 return bool(
-                    settled_slices(work, option_bounds(cfg, need.day, need.symbol))
+                    settled_slices(
+                        work,
+                        option_window(cfg, need.day, need.symbol, need.option_kind),
+                        kind=need.option_kind,
+                    )
                 )
         if need.source == "databento":
             from . import databento_store as databento
@@ -411,11 +362,34 @@ class Sources:
             return databento.ready(self.base, series, need.symbol, need.day)
         if not (self.base / MINUTES).exists():
             return False
+        from .reference_demand import listing as reference_listing
+
         with ledger(self.base, MINUTES) as db:
-            listing(db, need.day, need.symbol, series.license)
+            if reference(need.symbol):
+                venue, asset, con_id, _ = reference_listing(
+                    self.base,
+                    need.day,
+                    need.symbol,
+                    series.license,
+                    now_ns if now_ns is not None else time_ns(),
+                )
+            else:
+                venue, asset, con_id = listing(
+                    db, need.day, need.symbol, series.license
+                )
             row = db.execute(
                 "SELECT * FROM jobs WHERE day=? AND symbol=?", need.target
             ).fetchone()
+            if row and (
+                row["asset"] != asset
+                or row["venue"] != venue
+                or con_id
+                and (
+                    row["con_id"] is not None or row["state"] in ("complete", "sparse")
+                )
+                and row["con_id"] != con_id
+            ):
+                raise Blocked("identity_conflict")
             return ib_status(row)
 
     def _archived_equity(self, need, series):
@@ -549,7 +523,7 @@ class Sources:
             existing = self._archived(index, need)
             if existing:
                 return existing
-            if self.ready_locally(need):
+            if self.ready_locally(need, now_ns=now_ns):
                 continuity.checkpoint(self.base, index, target=(need.day, need.symbol))
                 archived = self._archived(index, need)
                 if not archived:
@@ -560,6 +534,9 @@ class Sources:
         if need.source == "thetadata":
             if self.options is None:
                 raise Blocked("unconfigured")
+            if need.option_kind != "ohlc":
+                # Non-bar registration requires an approved binding and an expiry.
+                raise Blocked("permission")
             theta_demand(self.base, self.options, demand, need.day, need.symbol, now_ns)
         else:
             if not self.legacy and not reference(need.symbol):

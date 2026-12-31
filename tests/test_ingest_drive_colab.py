@@ -54,7 +54,8 @@ from fertile_finance.data_layer.task_demands import (
 )
 from fertile_finance.runtime.research import hosted_task
 from fertile_finance.runtime.research.execution_receipts import records
-from fertile_finance.runtime.research.drive_colab import Controller, clock
+from fertile_finance.runtime.research.drive_colab import clock
+from colab_journal_fixture import BeforeCutover
 from fertile_finance.runtime.research.machine import DriveColab
 from fertile_finance.runtime.research.storage import Local
 from fertile_finance.runtime.research.task_ledger import journal
@@ -884,7 +885,7 @@ class Ingest(unittest.TestCase):
         machine = DriveColab(
             self.local, digest(("fixture" + "@" + "research.invalid").encode())
         )
-        return Controller(
+        return BeforeCutover(
             self.tasks,
             self.pool,
             self.inbox,

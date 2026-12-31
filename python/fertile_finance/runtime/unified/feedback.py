@@ -11,7 +11,7 @@ from .ledger import _folders, _head, _history
 
 SCHEMA = "research-feedback.v1"
 CATEGORIES = ("framework", "data")
-NOTE = re.compile(r"data-only/feedback/([0-9a-f]{64})\.json")
+NOTE = re.compile(r"market/feedback/([0-9a-f]{64})\.json")
 IDENT = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,119}")
 STATUSES = ("blocked", "issue", "pending", "clear")
 DISPLAY = (*STATUSES, "resumed")
@@ -76,7 +76,7 @@ def record(root, note, *, outgoing=None):
     with locked(root):
         store(root, f"research-feedback/{key}.json", note)
     if outgoing is not None:
-        path = f"data-only/feedback/{digest(note)}.json"
+        path = f"market/feedback/{digest(note)}.json"
         raw = encode(note)
         outgoing.put_bytes(path, raw, immutable=True)
         check(outgoing.get_bytes(path, max_bytes=LIMIT) == raw, "conflict")
@@ -88,7 +88,7 @@ def receive(root, inbox, *, limit=32):
     check(type(limit) is int and 1 <= limit <= 128)
     counts = dict(imported=0, invalid=0)
     candidates = []
-    paths = inbox.list_files("data-only/feedback")
+    paths = inbox.list_files("market/feedback")
     check(len(paths) == len(set(paths)))
     for name in paths:
         m = NOTE.fullmatch(name)
@@ -115,29 +115,37 @@ def receive(root, inbox, *, limit=32):
 
 
 def transfer(root, plan, outcome):
-    """One DataPlan has a single approved route. Do not disclose the instrument."""
-    from ...data_layer.market_requirements import requirements
-
-    kind = requirements([plan.requirement])[0].asset.kind
-    source = {
-        "stock": "databento",
-        "etf": "databento",
-        "index": "ibkr_reference",
-        "future": "ibkr_reference",
-    }[kind]
+    """Project per-provider counts without copying instrument, strategy or path."""
     entry = {
         k: outcome[k] for k in ("request", "state", "code", "required", "verified")
     }
-    progress = {k: entry[k] for k in ("required", "verified", "state", "code")}
-    if entry["state"] == "pending" and 0 < entry["verified"] < entry["required"]:
-        progress["state"] = "partial"
+    buckets = defaultdict(list)
+    datasets = outcome.get("datasets", [outcome])
+    for group, row in zip(plan.groups, datasets, strict=True):
+        source = group[0].source
+        buckets["ibkr_reference" if source == "ibkr" else source].append(row)
+    coverage = []
+    for source, rows in sorted(buckets.items()):
+        n = sum(r["required"] for r in rows)
+        ok = sum(r["verified"] for r in rows)
+        state, code = _overall(rows)
+        coverage.append(
+            dict(
+                source=source,
+                required=n,
+                verified=ok,
+                code=code,
+                state="partial" if state == "pending" and 0 < ok < n else state,
+            )
+        )
+    frequencies = {p.frequency for p in plan.parts}
     entry.update(
-        expires_at=plan.expires_at,
-        frequency=plan.frequency,
+        expires_at=outcome.get("expires_at", plan.expires_at),
+        frequency=next(iter(frequencies)) if len(frequencies) == 1 else "mixed",
         start_date=plan.start_date,
         end_date=plan.end_date,
-        instrument_count=1,
-        source_coverage=[dict(source=source, **progress)],
+        instrument_count=len({p.asset for p in plan.parts}),
+        source_coverage=coverage,
     )
     _check_transfer(plan.key, entry)
     with locked(root):
@@ -279,6 +287,14 @@ def groups(notes):
     return {k: totals[k] for k in ("rounds", "records", "failures", *DISPLAY)}, results
 
 
+def _overall(rows):
+    waiting = sorted(r["code"] for r in rows if r["state"] in ("pending", "partial"))
+    if waiting:
+        return "pending", waiting[0]
+    errors = sorted(r["code"] for r in rows if r["state"] == "blocked")
+    return ("blocked", errors[0]) if errors else ("ready", "verified")
+
+
 def _check_transfer(key, row):
     from ..research.market_reasons import REASONS
 
@@ -311,30 +327,30 @@ def _check_transfer(key, row):
     if set(row) == base:
         return
     check(
-        row["frequency"] in ("1d", "1m")
+        row["frequency"] in ("1d", "1m", "mixed", "event")
         and type(row["instrument_count"]) is int
-        and row["instrument_count"] == 1
+        and 1 <= row["instrument_count"] <= min(row["required"], 500)
         and day_ns(row["start_date"]) <= day_ns(row["end_date"])
     )
     coverage = row["source_coverage"]
-    check(isinstance(coverage, list) and len(coverage) == 1)
-    piece = coverage[0]
-    check(
-        set(piece) == {"source", "required", "verified", "state", "code"}
-        and piece["source"] in ("databento", "ibkr_reference")
-    )
-    state = (
-        "partial"
-        if row["state"] == "pending" and 0 < row["verified"] < row["required"]
-        else row["state"]
-    )
-    check(
-        piece["state"] == state
-        and piece["code"] == row["code"]
-        and all(
-            type(piece[k]) is int and piece[k] == row[k]
-            for k in ("required", "verified")
+    check(isinstance(coverage, list) and 1 <= len(coverage) <= 3)
+    for piece in coverage:
+        check(
+            set(piece) == {"source", "required", "verified", "state", "code"}
+            and piece["source"] in ("databento", "ibkr_reference", "thetadata")
         )
+        fields = {k: v for k, v in piece.items() if k != "source"}
+        if fields["state"] == "partial":
+            check(
+                type(fields["verified"]) is type(fields["required"]) is int
+                and 0 < fields["verified"] < fields["required"]
+            )
+            fields["state"] = "pending"
+        _check_transfer(key, dict(request=key, expires_at=row["expires_at"], **fields))
+    check(
+        len({p["source"] for p in coverage}) == len(coverage)
+        and all(sum(p[k] for p in coverage) == row[k] for k in ("required", "verified"))
+        and _overall(coverage) == (row["state"], row["code"])
     )
 
 

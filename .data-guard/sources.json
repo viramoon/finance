@@ -302,7 +302,7 @@
       "source": "用 1 万个虚构标的、固定交易时钟和精确合成分钟验证队列。日历摘要由 history_partitions.sessions 在 2007 至 2035 年逐日输出日期和收盘分钟后计算。运行 cargo test --locked -p finance-api --lib radar::minute_sync。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
     },
     "docs/integrations/market-ingest.md": {
-      "sha256": "232c225aa2cdf4b5076c66dd24faa7189664f441d80766c0eb2a9df47d337d37",
+      "sha256": "d68a5d4231253f656d581a7b16e62a67486edc1f8ae73991217f9322d9f161e1",
       "generator": "scripts/export-ingest-review-sources.sh",
       "seed": "fixed",
       "source": "说明文档只列出 OHLCV 文件的字段名、固定演示日期和虚构标的，不含行情样本。用 scripts/finance-ingest --help 核对参数。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
@@ -326,7 +326,7 @@
       "source": "用手工 SYN 合约、两日固定时间、人工报价序号及整张数量生成虚构跨日分区。脚本导出源码，PYTHONPATH=python:tests python -B -S -m test_option_slice 对照全读与两次复用，无外部数据。"
     },
     "python/fertile_finance/data_layer/option_history/store.py": {
-      "sha256": "283d90ae57f5e851536b1ce1b013de959ad1b010f258f2b67326fef2232386d5",
+      "sha256": "4bf27642baf7f80181968de32a7f8faaa9d37fb38b42a25763f45bf85b918220",
       "generator": "scripts/export-option-history-review-sources.sh",
       "seed": "fixed",
       "source": "手写的设置范围、交易时钟和本地账本逻辑。与 Python 研究读取器共用采集器根名白名单和映射，无外部数据。用 sh scripts/export-option-history-review-sources.sh 导出审查源码。"
@@ -458,7 +458,7 @@
       "source": "用固定二元命中数和收益符号在临时收件箱合成事件摘要，核对三分之一的舍入、共同失效与反证结论。连续参数触发表格检查。用 sh scripts/export-study-review-sources.sh 导出源码，运行 cargo test --locked --offline -p finance-api --lib research_plans 复验。用同一批日线与事件样例对照暂停、取消、零额度、冲突和权限诊断。在临时 SQLite 中改写摘要修订号或注入非法 UTF-8 字节，核对读回与停止边界。另以有理数复算的极小正负回报与打平值核对十进制原文及报告判定。"
     },
     "tests/test_ingest_drive_colab.py": {
-      "sha256": "0e43cff2516f959d3278ff770afcff90bc5a360e081aeda9ee9a4fbe7ce9250d",
+      "sha256": "5e36425ecfacec2eff5b6ce1e037a3c1413eb502022f2a5dc0d1e6d22537d1ab",
       "generator": "scripts/export-study-review-sources.sh",
       "seed": "fixed",
       "source": "固定虚构股票、期权根、行权价、精确分钟数据与半日市日期，私有临时目录模拟加密存储接口、Drive 和 CLI。运行 sh scripts/export-study-review-sources.sh 导出测试源码，运行 PYTHONPATH=python python3 -B -m unittest discover -s tests -p test_ingest_drive_colab.py 检查两路入队、空批次、补传、断线回执和回收。"

@@ -216,3 +216,86 @@ fn overnight_session_precedes_old_pages_and_respects_first_close() {
     let old = db.reserve(clock("2025-11-30T23:01:05Z")).unwrap().unwrap();
     assert_eq!(old.day.to_string(), "2025-11-28");
 }
+
+#[test]
+fn finite_demands_seed_the_exact_distant_day_and_recheck_ttl_before_reservation() {
+    let (_dir, mut store) = reference_store(&[], false);
+    let now = clock("2025-12-02T23:00:00Z");
+    let ms = now.utc.timestamp_millis();
+    let p = super::super::managed::Page {
+        binding: finance_ib::market::Binding {
+            identity: "ibkr.42".into(),
+            version: "a".repeat(64),
+            con_id: 42,
+            name: "ES-20251219".into(),
+            root: "ES".into(),
+            symbol: "ES".into(),
+            venue: "CME".into(),
+            local: "ESZ5".into(),
+            trading_class: "ES".into(),
+            month: "202512".into(),
+            expiration: "20251219".into(),
+            ends_ns: i64::MAX,
+        },
+        since: "2025-01-01".parse().unwrap(),
+        until: now.day,
+        expired: false,
+    };
+    let pages = vec![p];
+    references::window(
+        &mut store.db,
+        Arc::make_mut(&mut store.cfg),
+        &pages,
+        now.day,
+    )
+    .unwrap();
+    store.managed = Some(pages);
+    for (day, task, id, version, priority, expires) in [
+        ("2025-11-24", "released", 42, "a", 1000, ms + 60_000),
+        ("2025-11-25", "wrong", 43, "a", 1000, ms + 60_000),
+        ("2025-11-26", "stale", 42, "b", 1000, ms + 60_000),
+        ("2025-11-28", "expired", 42, "a", 1000, ms + 1),
+        ("2025-12-01", "valid", 42, "a", 600, ms + 60_000),
+        ("2025-12-01", "shared", 42, "a", 700, ms + 60_000),
+    ] {
+        store
+            .db
+            .execute(
+                "INSERT INTO task_demands VALUES(?,'ES-20251219',?,?,1)",
+                params![day, task, priority],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO reference_terms VALUES(?,'ES-20251219',?,?,?,?)",
+                params![day, task, version.repeat(64), id, expires],
+            )
+            .unwrap();
+    }
+    store
+        .db
+        .execute(
+            "DELETE FROM task_demands WHERE task_sha256 IN ('released','shared')",
+            [],
+        )
+        .unwrap();
+    references::promote(&mut store.db, &store.cfg, ms).unwrap();
+    assert_eq!(store.db.query_row("SELECT group_concat(day) FROM (SELECT day FROM jobs WHERE day>='2025-11-24' ORDER BY day)",[],|r|r.get::<_,String>(0)).unwrap(),"2025-11-28,2025-12-01");
+    let next = store
+        .reserve(clock("2025-12-02T23:00:01Z"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.day.to_string(), "2025-12-01");
+    references::promote(&mut store.db, &store.cfg, ms + 2_000).unwrap();
+    assert_eq!(
+        store
+            .db
+            .query_row("SELECT tries FROM jobs WHERE day='2025-12-01'", [], |r| r
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+        1
+    );
+}

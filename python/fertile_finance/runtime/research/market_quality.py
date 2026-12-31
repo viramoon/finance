@@ -1,4 +1,4 @@
-"""Validate projected bars before publishing any data_only object."""
+"""Check projected market rows before either publication target can see them."""
 
 from decimal import Decimal
 from hashlib import sha256
@@ -48,8 +48,25 @@ def validate_rows(rows, bindings, cutoff):
     """
     parts = [b.part for b in bindings]
     hash_ = sha256()
-    for row, end in zip(rows, expected_closes(parts), strict=True):
-        check_bar(row, parts[0].asset.id, end, cutoff)
+    option = parts[0].asset.kind == "option"
+    if not option:
+        for row, end in zip(rows, expected_closes(parts), strict=True):
+            check_bar(row, parts[0].asset.id, end, cutoff)
+    if not rows:
+        raise Blocked("no_observations")
+    for row in rows:
+        if option and (
+            not (
+                row["instrument_id"] == parts[0].asset.id
+                or row["instrument_id"].startswith(parts[0].asset.id + ":")
+            )
+            or row["listing_root"] != parts[0].asset.symbol
+            or not row["exchange_ts_ns"]
+            <= row["first_available_ts_ns"]
+            <= row["recorded_ts_ns"]
+            <= cutoff
+        ):
+            raise Blocked("identity_conflict")
         hash_.update(
             encode({k: str(v) if isinstance(v, Decimal) else v for k, v in row.items()})
         )
@@ -61,8 +78,11 @@ def validate_rows(rows, bindings, cutoff):
         checks=[
             "native_evidence",
             "instrument_and_basis",
-            "complete_session_grid",
-            "exact_ohlc_volume",
+            *(
+                ["native_option_slices"]
+                if option
+                else ["complete_session_grid", "exact_ohlc_volume"]
+            ),
             "cutoff_and_availability",
             "immutable_readback",
         ],
@@ -71,6 +91,14 @@ def validate_rows(rows, bindings, cutoff):
 
 def _selection(series, day, symbol):
     return "dev-" + sha256(encode([series, str(day), symbol])).hexdigest() + ".json"
+
+
+def _partition(binding):
+    # Several option products share a native ingest.rows series.
+    series = binding.series.identity
+    if binding.series.source == "thetadata":
+        return series + "." + binding.access.feed.stream
+    return series
 
 
 def reserve(journal, binding, now, expires, base):
@@ -82,15 +110,28 @@ def reserve(journal, binding, now, expires, base):
     """
     from ...data_layer import databento_store as stocks
 
-    if binding.series.source != "databento":
-        return
     b = binding
-    key = _selection(b.series.identity, b.part.day, b.part.asset.symbol)
-    with stocks.store(base) as db:
-        if db.execute(
-            "SELECT 1 FROM received WHERE feed=? AND day=? AND symbol=?",
-            (b.series.identity, str(b.part.day), b.part.asset.symbol),
-        ).fetchone():
+    if b.series.source == "ibkr":
+        from ...data_layer.ingest_minutes import MINUTES, ledger
+
+        with ledger(base, MINUTES) as db:
+            if db.execute(
+                """SELECT 1 FROM jobs WHERE day=? AND symbol=?
+                AND (actual>0 OR state='running' OR bars IS NOT NULL OR archive IS NOT NULL OR updated_ns IS NOT NULL)""",
+                (str(b.part.day), b.part.asset.symbol),
+            ).fetchone():
+                return
+    key = _selection(_partition(b), b.part.day, b.part.asset.symbol)
+    from contextlib import nullcontext
+
+    with stocks.store(base) if b.series.source == "databento" else nullcontext() as db:
+        if (
+            db is not None
+            and db.execute(
+                "SELECT 1 FROM received WHERE feed=? AND day=? AND symbol=?",
+                (b.series.identity, str(b.part.day), b.part.asset.symbol),
+            ).fetchone()
+        ):
             return
         from ...core.research_plan import decode
         from ..strategy_library import _write
@@ -123,26 +164,28 @@ def reserved(journal, series, day, symbol, received):
 
 def delivery_cutoff(journal, binding, evidence, cutoff, now):
     """Late native data is observational only. Never modify event or arrival times."""
-    if (
-        binding.series.source != "databento"
-        or evidence.metadata["first_available_ns"] <= cutoff
-    ):
+    if evidence.metadata["first_available_ns"] <= cutoff:
         return cutoff
-    rows = evidence.rows
+    # Inspect *all* native arrival timestamps, including an earlier partial
+    # download. A generator must remain available for the later readback.
+    rows = evidence.rows = list(evidence.rows)
     if not rows or not reserved(
         journal,
-        binding.series.identity,
+        _partition(binding),
         binding.part.day,
         binding.part.asset.symbol,
         min(int(row["available_ns"]) for row in rows),
     ):
         raise Blocked("as_of")
-    stamp = max(int(row["available_ns"]) for row in rows)
+    stamp = max(
+        evidence.metadata["first_available_ns"],
+        max(int(row["available_ns"]) for row in rows),
+    )
     if (
         stamp > now
         or not reserved(
             journal,
-            binding.series.identity,
+            _partition(binding),
             binding.part.day,
             binding.part.asset.symbol,
             stamp,

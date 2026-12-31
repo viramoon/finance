@@ -1,62 +1,70 @@
-# 研究任务的逐标的行情需求
+# 统一行情需求与补采
 
-适用 [Finance #309](https://github.com/viramoon/finance/issues/309)。计算和投递协议沿用 [research.v4](../research-v4-protocol.md)。所有代码入口均在获准的数据持有机运行。研究者在草稿中将空的 `dataset_refs` 替换为以下字段。
+[Finance #431](https://github.com/viramoon/finance/issues/431) · [来源能力](minute-source-plan.md) · [研究 SDK](../unified-research.md#缺数与研究恢复) · [托管计算](../research-v4-protocol.md)
+
+研究员在私有开发工作区用 SDK 提交需求。持有者在生产机 Web 的「数据需求与补采」选择是否接收、是否允许新增历史采集、独立的收件与回执目录、默认优先级和期限。持有机的快照服务读取受保护设置，用原有采集器和账本处理缺口。研究计算关闭时，已授权的数据请求可独立处理。
+
+## 请求
+
+纯数据请求和 [v4 草稿](../research-v4-protocol.md) 的 `market_requirements` 共用同一行定义。研究草稿的每行自带起止日期，SDK 提取市场字段送出，计算代码、课题名、程序、凭证、路径和授权不进入收件区。以下为 `market-request.v2` 字段示例。真实请求由 `runtime.research.data_request.MarketRequest.encode()` 生成规范 JSON，日期、授权、身份和时钟以实际目录为准。
 
 ```json
 {
-  "market_requirements": [
-    {"instrument_id":"etf:SPY:ARCX","start_date":"2024-01-01","end_date":"2025-12-31","frequency":"1m"},
-    {"instrument_id":"etf:QQQ:XNAS","start_date":"2020-01-01","end_date":"2025-12-31","frequency":"1d"}
+  "schema": "market-request.v2",
+  "priority": 8,
+  "created_at": 1767225600,
+  "expires_at": 1767312000,
+  "as_of_ns": "1767225600000000000",
+  "start_date": "2025-11-03",
+  "end_date": "2025-11-28",
+  "requirements": [
+    {"instrument_id":"stock:NVDA:XNAS","frequency":"1m","dataset":"stock_bars","source":"databento","product":"summary"},
+    {"instrument_id":"index:SPX:CBOE","frequency":"1m","dataset":"index_bars","source":"ibkr"},
+    {"instrument_id":"option:SPXW:OPRA","frequency":"1m","dataset":"option_ohlc","source":"thetadata"},
+    {"instrument_id":"option:SPXW:OPRA","frequency":"1d","dataset":"option_greeks","source":"thetadata"}
   ]
 }
 ```
 
-示例中的场所和类别须以当时名录为准。日期为含两端的交易日范围，允许重叠。最多 500 条、拆分前累计 10 万个交易日分区。同标的同粒度按交易日去重，日线和分钟线各自保留。优先级、过期时间、窗口和计算约束来自 v4 原计划。供应商、行情产品、授权、路径或原生下载参数不得写入需求。已冻结的输入不能再指定需求。
+- 每行必填规范的 `instrument_id` 和 `frequency`。可用 `start_date`、`end_date` 缩小范围。日期含两端，按美国交易日历和具体期货交易日展开。同一口径的重叠交易日去重。最多 500 行、展开前合计 10 万个交易日分区、64 组输入、每组 50 万条投影记录。单行日期跨度日线最多 7305 天，其他粒度最多 1080 天。
+- `dataset` 缺省为对应资产的价格序列，期权默认历史 OHLC。`source`、`product`、`version` 可限制来源、产品与核准的原生版本。省略版本时要求能唯一选源。任一显式约束与名录、许可、最低粒度或因子要求冲突即阻断。不得把参考指数替换为基金，或用连续合约代替期货实际合约。
+- `created_at`、`expires_at` 是 UTC 秒，有效期最长七天。优先级为 0 到 9 的整数，数值越高越优先。缺省时持有机在首次受理时固定默认值，默认优先级 1、有效期一天。可选的 `request_id` 为 64 位小写十六进制随机标记，区分同秒独立提交。请求身份是规范字节的 SHA-256。
+- `as_of_ns` 为正整数的十进制字符串，按 UTC 纳秒计。指定时只能缩短开发可见窗口。草稿使用 v4 自身的截止时间、优先级和预算到期时间。
+
+| 数据源和产品 | 数据集 | 频率和约束 |
+| --- | --- | --- |
+| Databento `summary` | `stock_bars`、`etf_bars` | `1m`、`1d`。综合成交量。日线优先核准原生数据，仅在因子规则允许时用同口径完整分钟聚合 |
+| Databento `mini` | `stock_bars`、`etf_bars` | 历史回放范围内的 `1m`，保留观测成交量 |
+| IBKR `underlying` | `index_bars`、`future_bars` | `1m`，也允许从完整分钟生成 `1d`。现金指数成交量为空。期货用 `future:ES-20250321:CME` 这样的到期身份 |
+| ThetaData `options` | `option_ohlc` | 历史 OHLC `1m`，可按精确合约聚合成 `1d` |
+| ThetaData `options` | `option_chain`、`option_oi`、`option_greeks` | `1d`。持仓量按实际公布日核验 |
+| ThetaData `options` | `option_greeks_second_order` | `1m`，核对独立订阅 |
+| ThetaData `options` | `option_trade_quote` | `event`，逐笔成交及严格配对的先前报价 |
+
+期权按精确根请求，SPX 和 SPXW 分开，输出标明到期、行权价和权利方向。期权非 OHLC 交付为 `dataset_options`，保留 `record_id` 和含原生流标识的 `payload_json`。独立报价、实时逐笔聚合、历史 OHLC 和成交配对报价各自独立，不静默替换。
 
 ## 数据持有机
 
-1. 用已获准的 `Sources`、按用途批准的 `Access` 和经审核的期权根生效区间构造 `data_layer.market_requirements.Catalog`。在受控环境用 `identities(day, as_of_ns)` 取当日可选 ID。股票和 ETF 来自按可见时间核验签名的名录，现金指数和到期期货来自参考合约范围，期权根还需通过授权的日内合约范围校验。不得从最新成分或已观测的成交反推目录。缺少历史名录就停止。日期和时段沿用美国市场日历及具体期货交易日。期权按根提出需求，输出依到期、执行价、方向分别计算。
-2. 用同一数据目录、独立的 dev 与 holdout 发布器、私有本地日志目录、健康信号文件和已批准的开发截止时间构造 `runtime.research.market_inputs.MarketPreparer`。由持有机绑定 `factor_rule(request, part)`，按已批准的研究约束指定最低粒度、价格基准、成交量口径及日线聚合许可。不得接受研究草稿自授权限。通用股票研究默认选未复权的综合成交量，观测成交量仅对明确要求相同口径的任务启用。参见[分钟来源契约](minute-source-plan.md)。
-3. 在控制端调用 `preparer.prepare(draft)`。每次重试重核权限和范围，只在所有需求就绪时返回 `plan`。可通过 `ResearchAgentSDK.submit(draft, market_preparer=preparer)` 接入既有提交验证，使用相同的 dev 目录。继续执行 v4 的授权、时间点及引用检查。将冻结后的计划按原路径投递至 Drive，计算端不接触数据持有机、原生行情凭据或预检草稿。新入口不依赖旧 ZIP 及旧数据池。原 `colab-task.v1` 回执恢复和冻结计划读取流程不变。
-4. 先核验可复用的 dev 引用、双副本归档及本地证据。实际研究截止时间取批准开发截止和计划 `as_of_ns` 的较早值。任务状态中的“已登记”仅表示本地优先级意向。无授权、采集压力过高、未来时段、未核验的归档或不完整证据不得触发直接下载。重试使用同一草稿和日志目录，其他计划可共享同一原生缺口。采集器继续落实授权范围、节流、实时让行、费用硬限制、回传校验。股票意向不晚于预算到期时间失效。控制端在到期时对原草稿再核验一次，回收三类意向。
-5. 股票优先使用已批准的原生日线。只有口径匹配、允许聚合且分钟覆盖完整时，才可从更细数据合成日线。不会反向展开日线，不会用分钟线满足逐笔或盘口要求。索引成交量保留空值，价格和数量使用十进制定点。相同来源、版本、资产类型、粒度的分区一起冻结。单组最多 50 万行，任务最多 64 个输入引用。无法唯一确定来源、版本冲突、时点不可见、粒度不足、超范围均停止，不拼接替代源。
-
-## 复用、重试和授权
-
-总仓 [#176](https://github.com/viramoon/fertile/issues/176) 现有 dev 分钟快照按已核验的 manifest 和唯一上游分区引用匹配。`minute_history` 主题、原生价格口径、来源、有效许可、交易日范围和逐分钟内容必须一致。有本地签名回执时还会复核依赖摘要。单段或分段对象 ID 不影响匹配。缺口确认前不登记下载。若历史在计划截止之后才首次可知，必须报告时点不可见，不能向过去回填。
-
-`private_dir` 使用仓库外本机独立 0700 目录。配置仅由持有机提供，`grants` 必须明确授权本地研究和托管使用，缺口还须授权 `backfill`。`health` 复用原有采集健康信号。示例中的参数由获准的控制端持有，不能透传研究侧输入。
-
-```python
-catalog = Catalog(sources, grants, option_roots=dated_roots)
-preparer = MarketPreparer(
-    catalog, publisher, private_dir=private_dir, health=health,
-    dev_cutoff_ns=approved_cutoff_ns, factor_rule=approved_rule,
-)
-outcome = sdk.submit(draft, market_preparer=preparer, mode="draft")
-```
-
-缺口状态下沿用原草稿按现有调度重试。已验证数据不会自动授权研究任务或改变计算内核选择输入的方式。获准的任务仍须使用支持所选输入粒度和数量的内核。冻结到同一草稿的选源不能在重试时更改。
+1. 用 `Sources`、按用途核准的 `Access` 与可选的期权根生效区间构造 `data_layer.market_requirements.Catalog`。用 `identities(day, as_of_ns)` 查询当日可验证的标的。股票与 ETF 依赖按可见时间核验签名的名录。IBKR 核准的历史范围可先提升登记优先级，再提升实际采集优先级。期权开启全根历史授权时，允许临时请求未写入焦点 CSV 的合法根。请求不改变常驻 CSV 和实时订阅。
+2. 将独立的开发与留出发布器、私有日志目录、健康信号、批准的开发截止时间和目录交给 `runtime.research.market_inputs.MarketPreparer`。仅持有者能绑定 `factor_rule(request, part)`。每次重试重核许可和名录。先验证已有开发对象，再核对本地与双副本归档，已采集的数据直接清洗发布。缺口需要额外的 `backfill` 操作许可，仍受未计费范围、供应商配额、健康信号和实时任务约束。
+3. `task_demands` 只登记有限期的提级，执行由各自原生采集器负责。相同合约、原生流、版本、交易日和口径共享实际作业。实时连续性优先，其次为显式紧急需求（8 和 9）、常规研究与纯数据请求（0 至 7）、常驻重点和长尾历史维护。后台保留轮次。取消、过期或完成只撤销本请求的优先级，已有存档保留。
+4. 行情证据按原始事件时刻与首次可见时刻验收，不回填、补零或插值。开发与留出目标物理隔离。只有未指定历史截止时间且持有者另行开启新增历史时，才可在确证缺失后预留新采观测值。已有记录不得重分类，晚到样本保留真实时钟。历史研究严格按截止验收。发布后核对不可变快照、清洗摘要和分区。
+5. 数据请求调用 `runtime.research.market_requests.process_requests`。每轮默认轮询 16 项，最多 128。某一路被拒绝时，其余获准来源仍可采集与交付。存在待处理分区时整体保持等待，所有可处理项完成后按剩余阻断原因返回。研究计划需所有必选数据通过验收才能冻结。
 
 ## 只读状态与跨仓对接
 
-`Prepared.status` 只含 `schema=market-coverage.v1`、标的数 `instrument_count`、按粒度统计的交易日分区数 `partitions`、`required`、`verified`、`ready`、`state` 和 `gaps`。每个缺口仅包含稳定代码、中文原因、计数。状态为 `pending`、`blocked` 或 `ready`。只有 `ready=true` 且通过原有任务检查才可提交。核验数据完成但冻结失败时仍不能启动计算。
+收件区写 `market/requests/<key>.json`。独立回执区的 `market/progress/<key>.json` 保存等待状态，`market/receipts/<key>.json` 保存不可变终态。`market-receipt.v2` 的 `datasets` 含逐组来源、版本、已核验数、需求总数、状态、原因码、核准口径与已交付的对象引用、清单摘要和清洗摘要。只有获准的接收方读取。Web 管理端只投影获准字段。SDK 取消写 `market/cancellations/<key>.json`，持有机本地取消由同一处理函数核实。
 
-旧只读摘要及进度用 `legacy_market_status(summary, progress)` 映射。旧单源、多源采集状态均转换为等待补数，未知原因不展示原始字符串。总仓负责持有机接线、调度重试及已有 Drive 权限隔离。[frontend #182](https://github.com/viramoon/frontend/issues/182) 可复用聚合字段。只转发上述白名单，不转发标的清单、日志、对象标识、供应商、原生命令和精确产品版本，网页不提交计划、不管理采集器。
+研究员可调用 `progress, frozen = desk.prepare_study(draft)`，仅投递市场需求。继续使用原草稿重试。返回的 `frozen` 是已逐项复核托管许可和截止时间的 v4 计划，未就绪时为空。受信任的本机控制端也可直接 `preparer.prepare(draft)`，或用 `ResearchAgentSDK.submit(draft, market_preparer=preparer, mode="draft")`。已有冻结引用不可替换。数据就绪不授权计算或交易。核对计算内核支持的粒度和输入数量，再按原有流程提交。`Prepared.status` 仅含覆盖统计、按数据集去标识的进度及稳定缺口码。旧回执的只读摘要可用 `legacy_market_status` 查询。
+
+## 一次迁移
+
+停止旧收件器的新认领。旧 Colab 主机只执行 [收尾](../colab-research.md#旧版-drive-任务包)，核对在途结果、释放、回执和提级撤销。对未过期、未结算的历史数据需求，`migrate_requests` 将旧请求转换为新收件区的不可变清单。读取旧回执只用于判断终态，旧对象和原生账本不覆盖。只有获准同步研究反馈时才调用 `migrate_feedback`。断线按相同键重试，确认迁移完成后停止旧入口。
 
 ## 离线回归
 
-使用合成名录、短交易日、私有临时目录和本地 Drive 替身运行 `PYTHONPATH=python:tests python3 -B -m unittest test_research_market_inputs test_ingest_databento test_ingest_drive_colab`。测试不连接供应商或真实账户。
+```sh
+PYTHONPATH=python:tests python3 -B -m unittest test_market_requests test_research_market_inputs test_unified_data_only test_option_requests test_ingest_reference_demand test_ingest_drive_colab
+```
 
-## 纯数据计划
-
-研究者声明一个确切标的、自然日期区间和 `1d` 或 `1m`。开发镜像缺数时，使用 [统一 SDK](../unified-research.md) 的 `Workspace.data_requests`。它先检查获准开发区的完整对象，能复用就直接校验和导入，不能复用才提交。该入口没有模型、代码、路径、凭证、授权或计算目标。现有 v4 托管计划仍要求独立授权。
-
-- 请求在独立收件区的 `data-only/requests/<sha256>.json`。用 `DataPlan.encode()` 得到规范字节和键。协议为 `market-request.v1`，类型为 `data_only`，字段仅含 `instrument_id`、`start_date`、`end_date`、`frequency`、`priority`（0 到 9）、`created_at` 和 `expires_at`（UTC 秒，最长七天）。一个请求只对应一条可唯一确定口径的价格序列，不接收期权根或合约链。
-- 持有机串行调用 `runtime.research.data_only.process_requests`。收件、回执、开发、留出目标必须各自独立。按游标公平轮询，有效请求经原有名录、来源、开发边界、费用、归档和许可检查。只有实际缺口才写入采集需求，沿用原优先级和健康退让。单次最多处理 16 个请求（可设至 128），过期撤销该任务兴趣。重试沿用原来的数据口径。
-- 等待期间在独立回执区写 `data-only/progress/<sha256>.json`。终态为不可变的 `data-only/receipts/<sha256>.json`。回执 `market-receipt.v1` 只回传绑定键、状态、原因码、所需与核验交易日数。通过时附上对象引用、清单与清洗摘要。永久缺权、不可见、身份歧义或质量异常返回阻断原因。临时离线、采集退让与同步延迟可重试。
-- 发布前统一核对标的、原始分区证据、交易所日历（含半日市）、逐根时间、开高低收和成交量。任何缺口都不得补零、插值或静默删行。清洗输入行数指原生数据按既定规则投影出的标准行情行。发布后核对不可变对象、分区、清洗凭据并回读回执。研究端再按所声明区间逐根核对。
-- 研究端从 `ws.datasets()` 读取行情标的时，使用完整的类型、代码和场所，例如 `etf:EXAMPLE:XNYS`。分区检索用的大写键不改变原标的身份，旧查询仍可复验。新需求按标的名录与许可独立审核。
-- 纯数据接收端按请求核验交易日历，期货用 CMES，美股接受 XNYS、XNAS、NYSE 和 NASDAQ。日线按各自日历查下一次实际开盘，包含冬夏令时、短市、周末和休市。期货下一交易日可在当前 UTC 日期内开盘。收录时间必须严格早于开盘，恰在开盘或更晚只可观察。分钟线按下一根开盘判断。收盘后至下一交易日开盘之间的收录只可能赶上当日最后一根的下一开盘。
-- 纯数据回执的 `received_after_event` 与错过开盘的数量分开，分钟的 `late_for_next_open` 由 SDK 复验提供。使用 `observations=True` 做完整行情的审核或镜像导入时，仍需通过日历、行情完整性及修订一致性校验，结果标为 `observations_only`。只投影部分字段时仅核对时钟，不证明整组行情可交易。
-- 默认仍按原始可见时间执行开发截止。持有方可单独授权 `reserve_new_history`。仅对日期处于开发期、本地和归档均无数据、预先登记的全新 Databento 补采分区，在登记有效期内允许按真实到达时间发布为开发观察数据。普通分钟发布器必须调用 `market_quality.reserved` 对同一持有机登记簿排重。已有或部分收录的分区不可重分类，原留出不可提升。到达时间晚于下一开盘的日线不能用于该开盘模拟，分钟线须用适用的逐时点验证。严禁把事后补采改写为历史已知。
+使用私有临时目录、合成合约名录和本地 Drive 替身。不连接供应商、账户或真实计算环境。

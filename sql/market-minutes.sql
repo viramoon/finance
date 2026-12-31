@@ -56,3 +56,16 @@ CREATE TABLE IF NOT EXISTS task_demands (
 CREATE INDEX IF NOT EXISTS active_task_demands
     ON task_demands(priority DESC, created_ms ASC, day ASC, symbol ASC);
 CREATE INDEX IF NOT EXISTS demands_by_task ON task_demands(task_sha256);
+
+-- Keep the v1 job/receipt layout unchanged. A finite priority may only affect
+-- the approved identity, and a released task leaves no priority metadata.
+CREATE TABLE IF NOT EXISTS reference_terms (
+    day TEXT NOT NULL, symbol TEXT NOT NULL, task_sha256 TEXT NOT NULL,
+    version TEXT NOT NULL, con_id INTEGER, expires_ms INTEGER NOT NULL,
+    PRIMARY KEY(day,symbol,task_sha256)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS expiring_reference_terms ON reference_terms(expires_ms);
+CREATE TRIGGER IF NOT EXISTS release_reference_terms AFTER DELETE ON task_demands
+BEGIN
+    DELETE FROM reference_terms WHERE day=OLD.day AND symbol=OLD.symbol AND task_sha256=OLD.task_sha256;
+END;

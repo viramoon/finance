@@ -266,7 +266,8 @@ def _publish(base: Path, history: History, alias: str, guard: _Guard):
             db.execute(
                 """SELECT day,symbol FROM received r WHERE feed=? AND actual=expected AND archive IS NULL
                AND NOT EXISTS (SELECT 1 FROM archive_review a WHERE (a.feed,a.day,a.symbol)=(r.feed,r.day,r.symbol))
-               ORDER BY day DESC,symbol LIMIT 100""",
+               AND NOT EXISTS (SELECT 1 FROM interest i WHERE (i.feed,i.day,i.symbol)=(r.feed,r.day,r.symbol))
+               ORDER BY day ASC,symbol LIMIT 100""",
                 (series.identity,),
             )
         )
@@ -280,7 +281,8 @@ def _publish(base: Path, history: History, alias: str, guard: _Guard):
             )
         )
     count = 0
-    for day, symbol in dict.fromkeys(urgent + pending):
+    # Keep at least 20 of 100 seals for ordinary work under sustained pressure.
+    for day, symbol in dict.fromkeys(urgent[:80] + pending + urgent[80:]):
         guard.check()
         try:
             if resolve(base, history, alias, symbol, date.fromisoformat(day)):
