@@ -1,72 +1,96 @@
-"""Capability-free requests for one instrument, bar frequency and session range.
-
-The Drive inbox is separate from the computation queue.  The controller chooses
-the sources, approved cutoff, grants, cost limits and publication destination.
-"""
+"""One closed, capability-free market manifest shared with research drafts."""
 
 from dataclasses import dataclass
 from datetime import date
-from hashlib import sha256
+from functools import cached_property
 from time import time
 
+from ...core.epoch import unix_nanos
+from ...core.research_plan import check_digest, decode, digest, encode
 from ...data_layer.market_requirements import requirements
-from ...core.research_plan import decode, encode
 
-PREFIX = "data-only"
+PREFIX = "market"
 DAYS = 86400
 MAX_TTL = 7 * DAYS
-MAX_PLAN = 4096
-MAX_RECEIPT = 16384
+MAX_PLAN = 256 * 1024
+MAX_RECEIPT = 1024 * 1024
 
 
-def checked(condition, reason="invalid data_only plan"):
+def checked(condition, reason="invalid market request"):
     if not condition:
         raise ValueError(reason)
 
 
 @dataclass(frozen=True)
-class DataPlan:
-    instrument_id: str
+class MarketRequest:
     start_date: str
     end_date: str
-    frequency: str
+    requirements: list[dict]
     created_at: int
-    expires_at: int
-    priority: int = 1
-
-    @property
-    def requirement(self):
-        return {
-            "instrument_id": self.instrument_id,
-            "start_date": self.start_date,
-            "end_date": self.end_date,
-            "frequency": self.frequency,
-        }
+    expires_at: int | None = None
+    priority: int | None = None
+    as_of_ns: str | None = None
+    request_id: str | None = None
 
     def __post_init__(self):
         checked(
-            all(
-                type(x) is int
-                for x in (self.created_at, self.expires_at, self.priority)
-            )
+            type(self.created_at) is int
             and 0 < self.created_at <= int(time()) + 60
-            and 0 < self.expires_at - self.created_at <= MAX_TTL
-            and 0 <= self.priority <= 9
-            and self.frequency in ("1m", "1d")
-            and all(isinstance(v, str) for v in self.requirement.values())
+            and (
+                self.expires_at is None
+                or type(self.expires_at) is int
+                and 0 < self.expires_at - self.created_at <= MAX_TTL
+            )
+            and (
+                self.priority is None
+                or type(self.priority) is int
+                and 0 <= self.priority <= 9
+            )
+            and isinstance(self.start_date, str)
+            and isinstance(self.end_date, str)
+            and "2007-01-01" <= self.start_date <= self.end_date <= "2100-12-31"
+            and all(
+                str(date.fromisoformat(v)) == v
+                for v in (self.start_date, self.end_date)
+            )
         )
-        span = (
-            date.fromisoformat(self.end_date) - date.fromisoformat(self.start_date)
-        ).days
-        checked(0 <= span <= (1080 if self.frequency == "1m" else 7305))
-        parts = requirements([self.requirement])
-        checked(
-            parts[0].asset.kind != "option",
-            "specify an instrument with a single price series",
+        if self.request_id is not None:
+            check_digest(self.request_id)
+        if self.as_of_ns is not None:
+            checked(
+                isinstance(self.as_of_ns, str)
+                and self.as_of_ns != "0"
+                and str(unix_nanos(int(self.as_of_ns))) == self.as_of_ns
+            )
+        checked(len(self.encode()) <= MAX_PLAN and self.parts)
+
+    @cached_property
+    def parts(self):
+        return requirements(
+            self.requirements,
+            start_date=self.start_date,
+            end_date=self.end_date,
+            strict=True,
         )
 
+    @cached_property
+    def groups(self):
+        groups = {}
+        for part in self.parts:
+            groups.setdefault(part.group, []).append(part)
+        return tuple(groups[k] for k in sorted(groups))
+
     def encode(self):
-        return encode(dict(schema="market-request.v1", kind="data_only", **vars(self)))
+        return encode(
+            dict(
+                schema="market-request.v2",
+                **{
+                    k: getattr(self, k)
+                    for k in self.__dataclass_fields__
+                    if getattr(self, k) is not None
+                },
+            )
+        )
 
     @classmethod
     def parse(cls, raw: bytes):
@@ -74,28 +98,30 @@ class DataPlan:
         record = decode(raw)
         checked(
             isinstance(record, dict)
-            and set(record)
-            == {
-                "schema",
-                "kind",
-                "instrument_id",
-                "start_date",
-                "end_date",
-                "frequency",
-                "created_at",
-                "expires_at",
-                "priority",
-            }
+            and record.pop("schema", None) == "market-request.v2"
+            and set(record) <= cls.__dataclass_fields__.keys()
+            and {"start_date", "end_date", "requirements", "created_at"} <= set(record)
         )
-        record.pop("kind")
-        record.pop("schema")
         result = cls(**record)
-        checked(result.encode() == raw, "noncanonical data_only request")
+        checked(result.encode() == raw, "noncanonical market request")
         return result
+
+    def applied(self, default_priority=1, default_ttl_days=1):
+        """Apply the receiver's settings without changing the immutable wire key."""
+        checked(
+            type(default_priority) is int
+            and 0 <= default_priority <= 9
+            and type(default_ttl_days) is int
+            and 1 <= default_ttl_days <= 7
+        )
+        return (
+            self.priority if self.priority is not None else default_priority,
+            self.expires_at or self.created_at + default_ttl_days * DAYS,
+        )
 
     @property
     def key(self):
-        return sha256(self.encode()).hexdigest()
+        return digest(self.encode())
 
     @property
     def path(self):
@@ -108,3 +134,14 @@ class DataPlan:
     @property
     def progress(self):
         return f"{PREFIX}/progress/{self.key}.json"
+
+    @property
+    def cancellation(self):
+        return f"{PREFIX}/cancellations/{self.key}.json"
+
+    def cancel_bytes(self):
+        return encode(dict(schema="market-cancel.v2", request=self.key))
+
+
+def route_digest(parts):
+    return digest(encode([parts[0].group, [str(part.day) for part in parts]]))

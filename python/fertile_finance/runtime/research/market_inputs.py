@@ -2,7 +2,8 @@
 
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import sqlite3
 from pathlib import Path
 from time import time_ns
 
@@ -22,19 +23,89 @@ from ...data_layer.market_requirements import (
 from ...data_layer.research_bars import SyncPending
 from ...data_layer.research_drive_snapshot import (
     DriveResearchSnapshotPublisher,
+    PublishedSnapshotManifest,
     SnapshotLicenseGateError,
     TransportUnavailableError,
+    _manifest_relpath_for_ref,
 )
-from ...data_layer.task_demands import Blocked, Demand, cleanup, healthy
+from ...data_layer.task_demands import Blocked, Demand, release, healthy
 from .policy_grant import ensure_no_self_authorization
 from .storage import Local
-from .data_request import DataPlan
+from .data_request import MarketRequest, route_digest
 from .market_quality import delivery_cutoff, reserve, validate_rows
 from .market_reasons import REASONS
 
 
 SECOND = 1_000_000_000
 MAX_ROWS = 500_000
+INPUT_ERRORS = (
+    SyncPending,
+    ValueError,
+    OSError,
+    sqlite3.Error,
+    TransportUnavailableError,
+)
+PENDING = {"syncing", "deferred", "missing"}
+
+
+def kind(b):
+    return (
+        "dataset_options"
+        if b.part.asset.kind == "option" and b.part.dataset != "option_ohlc"
+        else "dataset_bars"
+    )
+
+
+def provenance(b):
+    return dict(
+        source=b.series.source,
+        product=b.series.product.removeprefix("equs."),
+        version=b.series.version,
+        stream=b.access.feed.stream,
+        basis=b.series.basis,
+        volume=b.volume,
+    )
+
+
+def topics(bindings):
+    first = bindings[0]
+    return (
+        first.part.dataset,
+        digest(encode(provenance(first))),
+        route_digest([b.part for b in bindings]),
+    )
+
+
+@dataclass
+class _Batch:
+    parts: list[Part]
+    bindings: list[Binding] = field(default_factory=list)
+    gaps: Counter = field(default_factory=Counter)
+    verified: int = 0
+    ref: ObjectRef | None = None
+    key: str = ""
+
+    def report(self):
+        state, code = summary(self.gaps)
+        return dict(
+            **self.parts[0].route,
+            required=len(self.parts),
+            verified=self.verified,
+            state=state,
+            code=code,
+            provenance=provenance(self.bindings[0])
+            if len(self.bindings) == len(self.parts)
+            else None,
+            output=self.ref,
+        )
+
+
+def summary(gaps):
+    if not gaps:
+        return "ready", "verified"
+    # Hold the aggregate open so all authorized providers can finish.
+    waiting = sorted(set(gaps) & PENDING)
+    return ("pending", waiting[0]) if waiting else ("blocked", sorted(gaps)[0])
 
 
 def _status(frequencies, instruments: int, verified: int, gaps: Counter) -> dict:
@@ -47,11 +118,7 @@ def _status(frequencies, instruments: int, verified: int, gaps: Counter) -> dict
         "verified": verified,
         "required": required,
         "ready": ready,
-        "state": "ready"
-        if ready
-        else (
-            "pending" if set(gaps) <= {"syncing", "deferred", "missing"} else "blocked"
-        ),
+        "state": summary(gaps)[0],
         "gaps": [
             {"code": key, "reason": REASONS[key], "count": n}
             for key, n in sorted(gaps.items())
@@ -95,17 +162,36 @@ def legacy_market_status(summary: Mapping, progress: Mapping) -> dict:
 class Prepared:
     status: dict
     plan: StudyRequestV4 | None = None
-    dataset: ObjectRef | None = None
+    datasets: tuple[dict, ...] = ()
+    expires_at: int = 0
 
 
 def _code(error: Exception) -> str:
-    if isinstance(error, (SyncPending, OSError, TransportUnavailableError)):
+    if isinstance(
+        error, (SyncPending, OSError, sqlite3.Error, TransportUnavailableError)
+    ):
         return "syncing"
     if isinstance(error, SnapshotLicenseGateError):
         return "permission"
     if isinstance(error, Blocked) and str(error) in REASONS:
         return str(error)
     return "invalid"
+
+
+def compile_draft(draft: Mapping):
+    """Check the complete workload locally before extracting its public-data fields."""
+    data = dict(draft)
+    ensure_no_self_authorization(data)
+    if data.get("dataset_refs", []) != []:
+        raise ValueError("frozen input references cannot be replaced")
+    rows = data.pop("market_requirements")
+    parts = requirements(rows)
+    slot = ObjectRef("dataset_bars", "feeds/market/pending", 1, "sha256:" + "0" * 64)
+    data["dataset_refs"] = [slot.to_dict()]
+    request = StudyRequestV4.compile(encode(data))
+    if request.execution_venue != "hosted_colab":
+        raise ValueError("market drafts require a hosted_colab plan")
+    return request, rows, parts
 
 
 class MarketPreparer:
@@ -146,137 +232,177 @@ class MarketPreparer:
         return index
 
     def _clear(self, task: str):
-        for source in ("databento", "ibkr", "thetadata"):
-            cleanup(self.catalog.sources.base, task, source)
+        release(self.catalog.sources.base, task)
 
     def prepare(self, draft: Mapping) -> Prepared:
-        """Retry a draft until ready. Never re-resolve already frozen v4 inputs."""
-        data = dict(draft)
-        ensure_no_self_authorization(data)
-        if data.get("dataset_refs", []) != []:
-            raise ValueError("frozen input references cannot be replaced")
-        parts = requirements(data.pop("market_requirements"))
-        # Validate the complete v4 shape before recording interest. This symbolic
-        # slot only satisfies the draft validator and is never sent to a worker.
-        slot = ObjectRef(
-            "dataset_bars", "feeds/market/pending", 1, "sha256:" + "0" * 64
-        )
-        data["dataset_refs"] = [slot.to_dict()]
-        request = StudyRequestV4.compile(encode(data))
-        if request.execution_venue != "hosted_colab":
-            raise ValueError("market drafts require a hosted_colab plan")
-        scope = [[p.asset.id, str(p.day), p.frequency] for p in parts]
+        """Compile without staging strategy code on any market-data queue."""
+        request, _, parts = compile_draft(draft)
+        scope = [[p.group, str(p.day)] for p in parts]
         task = digest(encode([request.key, scope]))
         with self.journal.locked():
-            return self._prepare(request, task, parts, time_ns())
+            return self._prepare(
+                request, task, parts, time_ns(), request.priority, request.expires_at
+            )
 
-    def prepare_data(self, request: DataPlan) -> Prepared:
-        """Owner-only preparation. No compute identity, grants or workload in the wire format."""
-        parts = requirements([request.requirement])
+    def prepare_data(
+        self,
+        request: MarketRequest,
+        *,
+        default_priority=1,
+        default_ttl_days=1,
+        cancelled=False,
+    ) -> Prepared:
+        """Process a manifest with no compute authority. Pin receiver defaults on first use."""
         with self.journal.locked():
-            return self._prepare(request, request.key, parts, time_ns())
+            key = f"terms-{request.key}.json"
+            saved = self.journal.get(key)
+            if saved is None:
+                priority, expires = request.applied(default_priority, default_ttl_days)
+                self.journal.put(key, encode(dict(priority=priority, expires=expires)))
+            else:
+                terms = document(saved)
+                priority, expires = terms["priority"], terms["expires"]
+            return self._prepare(
+                request,
+                request.key,
+                request.parts,
+                time_ns(),
+                priority,
+                expires,
+                cancelled,
+            )
 
     def _prepare(
         self,
-        request: StudyRequestV4 | DataPlan,
+        request: StudyRequestV4 | MarketRequest,
         task: str,
         parts: tuple[Part, ...],
         now: int,
+        priority: int,
+        expires: int,
+        cancelled=False,
     ) -> Prepared:
         frequencies = Counter(p.frequency for p in parts)
         count = len({p.asset for p in parts})
-        verified = 0
-        gaps = Counter()
-
-        def result(plan=None):
-            return Prepared(_status(frequencies, count, verified, gaps), plan)
-
-        data_only = isinstance(request, DataPlan)
-        reserve_new = data_only and self.reserve_new_history
-        cutoff = (
-            self.dev_cutoff_ns
-            if isinstance(request, DataPlan)
-            else min(self.dev_cutoff_ns, int(request.as_of_ns))
-        )
-        if request.expires_at <= now // SECOND or cutoff > now:
-            self._clear(task)
-            gaps["expired" if request.expires_at <= now // SECOND else "as_of"] = len(
-                parts
-            )
-            return result()
         groups = defaultdict(list)
         for part in parts:
-            try:
-                rule = (
-                    self.factor_rule(request, part)
-                    if self.factor_rule and isinstance(request, StudyRequestV4)
-                    else Rule()
-                )
-                b = self.catalog.resolve(
-                    part, rule, as_of_ns=cutoff, now_ns=now, data_only=data_only
-                )
-                if self.catalog.due(b) > cutoff:
-                    raise Blocked("as_of")
-                groups[(b.series.identity, part.asset.kind, part.frequency)].append(b)
-            except (ValueError, OSError) as error:
-                gaps[_code(error)] += 1
-        if data_only and len(groups) > 1:
-            gaps["identity_conflict"] += 1
-        if gaps or len(groups) > 64:
-            self._clear(task)
-            if len(groups) > 64:
-                gaps["limit"] += 1
-            return result()
-
-        batches = {}
-        for bindings in groups.values():
-            policy = bindings[0].access.policy.to_dict()
-            key = digest(encode([cutoff, policy, [b.fingerprint for b in bindings]]))
-            if data_only:
-                key = digest(encode(["data_only", key, reserve_new]))
-            batches[key] = bindings
-        # Keep the mapping even across retries while a partition is missing.
-        try:
-            audit = []
-            for key, bindings in batches.items():
-                first = bindings[0]
-                selection = {
-                    "snapshot": key,
-                    "source": first.series.source,
-                    "product": first.series.product,
-                    "version": first.series.version,
-                    "stream": first.access.feed.stream,
-                    "basis": first.series.basis,
-                    "volume": first.volume,
-                    "frequency": first.part.frequency,
-                    "partitions": [
-                        [b.part.asset.id, str(b.part.day), b.definition]
-                        for b in bindings
-                    ],
-                }
-                audit.append(selection)
-            self.journal.put(f"selection-{task}.json", encode(audit))
-        except ValueError:
-            self._clear(task)
-            gaps["identity_conflict"] += 1
-            return result()
-
-        refs: dict[str, ObjectRef] = {}
+            groups[part.group].append(part)
         missing = {}
         index = None
         imported = {}
-        for key, bindings in batches.items():
-            try:
-                ref = self._cached(key, now, data_only=data_only)
-            except (ValueError, OSError) as error:
-                gaps[_code(error)] += len(bindings)
+        results = {}
+        data_only = isinstance(request, MarketRequest)
+        reserve_new = self.reserve_new_history and request.as_of_ns is None
+        cutoff = (
+            min(self.dev_cutoff_ns, int(request.as_of_ns))
+            if request.as_of_ns is not None
+            else self.dev_cutoff_ns
+        )
+
+        def finish(plan=None):
+            reports = tuple(item.report() for item in results.values())
+            gaps = sum((item.gaps for item in results.values()), Counter())
+            status = _status(
+                frequencies,
+                count,
+                sum(item.verified for item in results.values()),
+                gaps,
+            )
+            status["datasets"] = [
+                {
+                    k: r[k]
+                    for k in (
+                        "dataset",
+                        "frequency",
+                        "required",
+                        "verified",
+                        "state",
+                        "code",
+                    )
+                }
+                for r in reports
+            ]
+            return Prepared(status, plan, reports, expires)
+
+        def stop(code):
+            self._clear(task)
+            for item in results.values():
+                item.gaps = Counter({code: len(item.parts)})
+                item.ref = None
+                item.verified = 0
+            return finish()
+
+        for group, selection in sorted(groups.items()):
+            results[group] = _Batch(selection)
+        if cancelled:
+            return stop("cancelled")
+        if expires <= now // SECOND or cutoff > now:
+            return stop("expired" if expires <= now // SECOND else "as_of")
+        if len(groups) > 64:
+            return stop("limit")
+        for group, item in results.items():
+            for part in item.parts:
+                try:
+                    rule = (
+                        self.factor_rule(request, part)
+                        if self.factor_rule and isinstance(request, StudyRequestV4)
+                        else Rule()
+                    )
+                    b = self.catalog.resolve(
+                        part, rule, as_of_ns=cutoff, now_ns=now, data_only=data_only
+                    )
+                    if self.catalog.due(b) > cutoff:
+                        raise Blocked("as_of")
+                    item.bindings.append(b)
+                except INPUT_ERRORS as error:
+                    item.gaps[_code(error)] += 1
+            if item.gaps:
                 continue
-            if ref is not None:
-                refs[key] = ref
-                verified += len(bindings)
+            try:
+                first = item.bindings[0]
+                if any(
+                    b.series != first.series or b.access != first.access
+                    for b in item.bindings
+                ):
+                    raise Blocked("identity_conflict")
+                item.key = digest(
+                    encode(
+                        [
+                            cutoff,
+                            first.access.policy.to_dict(),
+                            group,
+                            reserve_new,
+                            [b.fingerprint for b in item.bindings],
+                        ]
+                    )
+                )
+                # A failed source cannot pin a partial selection for other sources.
+                name = digest(encode([task, group]))
+                try:
+                    self.journal.put(
+                        f"selection-{name}.json",
+                        encode(
+                            dict(
+                                snapshot=item.key,
+                                **provenance(first),
+                                partitions=[
+                                    [str(b.part.day), b.definition]
+                                    for b in item.bindings
+                                ],
+                            )
+                        ),
+                    )
+                except ValueError:
+                    raise Blocked("identity_conflict") from None
+                item.ref = self._cached(item, now, data_only=data_only)
+                if item.ref:
+                    item.verified = len(item.parts)
+                    continue
+            except INPUT_ERRORS as error:
+                item.gaps[_code(error)] += len(item.parts)
                 continue
             n = 0
-            for b in bindings:
+            for b in item.bindings:
                 try:
                     if (
                         index is None
@@ -294,9 +420,15 @@ class MarketPreparer:
                     if evidence is None:
                         if "backfill" not in b.access.operations:
                             raise Blocked("permission")
-                        # Different requested granularities can require one native stream.
-                        interest = (b.series.identity, b.part.asset.id, b.part.day)
-                        missing.setdefault(interest, []).append(b)
+                        # Different requested granularities can share one native job.
+                        interest = (
+                            b.series.identity,
+                            b.access.feed.stream,
+                            b.part.asset.id,
+                            b.definition,
+                            b.part.day,
+                        )
+                        missing.setdefault(interest, []).append((item, b))
                         continue
                     bound = (
                         delivery_cutoff(self.journal, b, evidence, cutoff, now)
@@ -307,81 +439,112 @@ class MarketPreparer:
                         n += 1
                         if n > MAX_ROWS:
                             raise Blocked("limit")
-                    verified += 1
-                except (SyncPending, ValueError, OSError) as error:
-                    gaps[_code(error)] += 1
-        if gaps:
-            if set(gaps) != {"syncing"}:
-                self._clear(task)
-            return result()
-        if missing:
-            demand = Demand(task, max(1, request.priority * 100), now // 1_000_000)
-            for same in missing.values():
-                b = same[0]
-                try:
-                    checked = time_ns()
-                    if checked // SECOND >= request.expires_at:
-                        self._clear(task)
-                        gaps["expired"] += len(same)
-                        return result()
-                    if not healthy(self.health, b.need.source, checked // SECOND):
-                        raise Blocked("deferred")
-                    if reserve_new:
-                        reserve(
-                            self.journal,
-                            b,
-                            checked,
-                            request.expires_at * SECOND,
-                            self.catalog.sources.base,
-                        )
-                    self.catalog.queue(b, demand, checked, request.expires_at * SECOND)
-                    gaps["missing"] += len(same)
-                except (SyncPending, ValueError, OSError) as error:
-                    gaps[_code(error)] += len(same)
-            if data_only and set(gaps) - {"missing", "syncing", "deferred"}:
-                self._clear(task)
-            return result()
+                    item.verified += 1
+                except INPUT_ERRORS as error:
+                    item.gaps[_code(error)] += 1
 
-        self._clear(task)
-        # Strict barrier: no publication while any requested partition is missing.
-        try:
-            for key, bindings in batches.items():
-                if key not in refs:
-                    refs[key] = self._publish(
-                        key,
-                        bindings,
+        demand = Demand.for_request(task, priority, now, expires)
+        for same in missing.values():
+            b = same[0][1]
+            try:
+                checked = time_ns()
+                if checked // SECOND >= expires:
+                    return stop("expired")
+                if not healthy(self.health, b.need.source, checked // SECOND):
+                    raise Blocked("deferred")
+                if reserve_new:
+                    reserve(
+                        self.journal,
+                        b,
+                        checked,
+                        expires * SECOND,
+                        self.catalog.sources.base,
+                    )
+                self.catalog.queue(b, demand, checked, expires * SECOND)
+                code = "missing"
+            except INPUT_ERRORS as error:
+                code = _code(error)
+            for item, _ in same:
+                item.gaps[code] += 1
+
+        # A study cannot freeze partial inputs. Independent data deliveries can
+        # publish their complete datasets even while a different route waits.
+        if data_only or not any(item.gaps for item in results.values()):
+            for item in results.values():
+                if item.gaps or item.ref is not None:
+                    continue
+                if time_ns() // SECOND >= expires:
+                    return stop("expired")
+                try:
+                    item.ref = self._publish(
+                        item.key,
+                        item.bindings,
                         cutoff,
                         now,
                         index or {},
                         imported,
                         data_only=data_only,
+                        reserve_new=reserve_new,
                     )
-        except (SyncPending, ValueError, OSError) as error:
-            gaps[_code(error)] += 1
-            return result()
-        if time_ns() // SECOND >= request.expires_at:
-            gaps["expired"] += 1
-            return result()
-        if isinstance(request, DataPlan):
-            return Prepared(result().status, dataset=next(iter(refs.values())))
+                except INPUT_ERRORS as error:
+                    item.gaps[_code(error)] += 1
+
+        if time_ns() // SECOND >= expires:
+            return stop("expired")
+        if not any(set(item.gaps) & PENDING for item in results.values()):
+            self._clear(task)
+        if isinstance(request, MarketRequest) or any(
+            item.gaps for item in results.values()
+        ):
+            return finish()
         data = request.to_canonical_dict()
-        data["dataset_refs"] = [refs[key].to_dict() for key in batches]
+        data["dataset_refs"] = [
+            item.ref.to_dict() for item in results.values() if item.ref
+        ]
         plan = StudyRequestV4.compile(encode(data), now_ts=time_ns() // SECOND)
         self.journal.put(f"frozen-{task}.json", encode({"key": plan.key}))
-        return result(plan)
+        return finish(plan)
 
-    def _cached(self, key: str, now: int, *, data_only=False) -> ObjectRef | None:
-        raw = self.journal.get(f"snapshot-{key}.json")
-        if raw is None:
+    def _cached(self, batch: _Batch, now: int, *, data_only=False) -> ObjectRef | None:
+        """Recover approved publications even when the owner journal was rebuilt."""
+        from ..unified.cleaning import read_cleaning
+
+        first = batch.bindings[0]
+        coordinates = (kind(first), f"feeds/market/{batch.key}", 1)
+        dev = self.publisher.development
+        name = f"snapshot-{batch.key}.json"
+        raw = self.journal.get(name)
+        path = _manifest_relpath_for_ref(*coordinates)
+        if not dev.exists(path):
+            if raw is not None:
+                raise SyncPending()
             return None
-        ref = ObjectRef.from_dict(document(raw))
-        if (ref.kind, ref.id, ref.version) != (
-            "dataset_bars",
-            f"feeds/market/{key}",
-            1,
+        manifest = PublishedSnapshotManifest.decode_and_verify(
+            dev.get_bytes(path, max_bytes=32 * 1024**2)
+        )
+        env = manifest.envelope
+        ref = env.ref
+        if (
+            (ref.kind, ref.id, ref.version) != coordinates
+            or raw is not None
+            and ObjectRef.from_dict(document(raw)) != ref
+            or env.source != first.series.source
+            or env.license != first.access.policy
+            or env.quality_status != "verified"
+            or env.review_state != "approved"
+            or env.visibility_partition != "dev"
+            or env.topics != tuple(sorted(topics(batch.bindings)))
+            or manifest.frequency != first.part.frequency
         ):
             raise Blocked("identity_conflict")
+        if not read_cleaning(dev, manifest):
+            # A crash between the manifest and cleaning proof must resume publication.
+            if raw is not None:
+                raise SyncPending()
+            return None
         self.publisher.verify_dev_input(ref, now, data_only=data_only)
+        if raw is None:
+            self.journal.put(name, encode(ref.to_dict()))
         return ref
 
     def _publish(
@@ -394,6 +557,7 @@ class MarketPreparer:
         imported: dict,
         *,
         data_only=False,
+        reserve_new=False,
     ) -> ObjectRef:
         rows = []
         stored_cutoff = cutoff
@@ -413,7 +577,7 @@ class MarketPreparer:
                 raise SyncPending()
             bound = (
                 delivery_cutoff(self.journal, b, evidence, cutoff, now)
-                if data_only and self.reserve_new_history
+                if reserve_new
                 else cutoff
             )
             stored_cutoff = max(stored_cutoff, bound)
@@ -427,19 +591,26 @@ class MarketPreparer:
                     raise Blocked("limit")
                 rows.append(row)
         first = bindings[0]
-        proof = {}
-        if data_only:
-            proof = validate_rows(rows, bindings, stored_cutoff)
-            # Same manifest bytes after a crash between upload and receipt.
-            stamp = f"published-{key}.json"
-            prior = self.journal.get(stamp)
-            if prior is None:
-                self.journal.put(stamp, encode({"at": now}))
-            else:
-                now = document(prior)["at"]
+        proof = validate_rows(rows, bindings, stored_cutoff)
+        # Same manifest bytes after a crash between upload and receipt.
+        stamp = f"published-{key}.json"
+        prior = self.journal.get(stamp)
+        if prior is None:
+            self.journal.put(stamp, encode({"at": now}))
+        else:
+            now = document(prior)["at"]
+        columns = primary_key = None
+        if kind(first) == "dataset_options":
+            from ...data_layer.option_history.market import publication
+
+            spec = publication(first)
+            columns, primary_key = spec["columns"], spec["primary_key"]
         report = self.publisher.publish_dataset(
             export_target="research_node_cross_device" if data_only else "hosted_colab",
-            kind="dataset_bars",
+            kind=kind(first),
+            topics=topics(bindings),
+            columns=columns,
+            primary_key=primary_key,
             object_id=f"feeds/market/{key}",
             version=1,
             source=first.series.source,
@@ -454,9 +625,8 @@ class MarketPreparer:
             raise Blocked("invalid")
         ref = report.dev_manifest.envelope.ref
         self.publisher.verify_dev_input(ref, time_ns(), data_only=data_only)
-        if data_only:
-            from ..unified.cleaning import publish_cleaning
+        from ..unified.cleaning import publish_cleaning
 
-            publish_cleaning(self.publisher.development, report.dev_manifest, **proof)
+        publish_cleaning(self.publisher.development, report.dev_manifest, **proof)
         self.journal.put(f"snapshot-{key}.json", encode(ref.to_dict()))
         return ref

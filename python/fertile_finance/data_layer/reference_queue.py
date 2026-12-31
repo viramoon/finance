@@ -160,7 +160,9 @@ class HistoryQueue:
             )
         return key
 
-    def window(self, resident: Iterable[str], at: int, allowed: set[str]):
+    def window(
+        self, resident: Iterable[str], at: int, allowed: set[str], *, promotions=None
+    ):
         """Keep waiting and inflight jobs outside the active symbol window intact."""
         allowed = set(allowed)
         with closing(self.catalog.connect()) as db, db:
@@ -196,6 +198,22 @@ class HistoryQueue:
         active = set(resident)
         ranked = sorted(candidates.values(), key=lambda row: row[1] not in active)
         limit = POLICY["capacity"]["history"]
+        if promotions:
+            # Versions bind immutable IDs. A stale date, revision or a denied
+            # candidate cannot claim a registration slot. Keep a fifth of
+            # a saturated window for the normal resident/background order.
+            promoted = {}
+            for row in ranked:
+                for day, priority, created in promotions.get(row[2], ()):
+                    if row[4] <= day <= row[5]:
+                        promoted[row[0]] = (-priority, created, day)
+                        break
+            urgent = [row for row in ranked if row[0] in promoted]
+            urgent.sort(key=lambda row: promoted[row[0]])
+            ordinary = [row for row in ranked if row[0] not in promoted]
+            reserved = min(len(ordinary), limit // 5)
+            n = min(len(urgent), limit - reserved)
+            ranked = urgent[:n] + ordinary + urgent[n:]
         window = ranked[:limit]
         waiting = {row[1] for row in ranked[limit:]}
         specs = self.catalog.versions(row[2] for row in window)

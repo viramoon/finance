@@ -10,11 +10,12 @@ const SCHEMA: &str = include_str!("../../../../../sql/market-minutes.sql");
 pub(super) fn prepare(db: &mut Connection, cfg: &Config) -> Result<()> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute_batch(SCHEMA)?;
-    let futures = cfg
-        .ib
-        .as_ref()
-        .and_then(|ib| ib.full_market.as_ref())
-        .is_some_and(|scope| scope.references.keys().any(|s| future_spec(s).is_some()));
+    let futures = super::super::managed::path().is_some()
+        || cfg
+            .ib
+            .as_ref()
+            .and_then(|ib| ib.full_market.as_ref())
+            .is_some_and(|scope| scope.references.keys().any(|s| future_spec(s).is_some()));
     let definition: String = tx.query_row(
         "SELECT sql FROM sqlite_schema WHERE type='table' AND name='jobs'",
         [],

@@ -15,8 +15,8 @@ from fertile_finance.core.research_plan import decode, encode
 from fertile_finance.data_layer.research_drive_snapshot import (
     LocalDirectoryTransport as Volume,
 )
-from fertile_finance.runtime.research.data_only import process_requests
-from fertile_finance.runtime.research.data_request import DataPlan
+from fertile_finance.runtime.research.market_requests import process_requests
+from fertile_finance.runtime.research.data_request import MarketRequest
 from fertile_finance.runtime.unified import Workspace, Source
 from fertile_finance.runtime.unified.cleaning import location, publish_cleaning
 from fertile_finance.runtime.unified.data import INDEX, parse_utc
@@ -99,7 +99,7 @@ class PureData(unittest.TestCase):
         )
         self.assertTrue(
             all(
-                n.startswith("data-only/")
+                n.startswith("market/")
                 for n in self.box.list_files() + self.output.list_files()
             )
         )
@@ -219,10 +219,10 @@ class PureData(unittest.TestCase):
         f.ingest("summary")
         key = self.client.ensure("a", **self.line)["ticket"]
         self.tick()
-        path = f"data-only/receipts/{key}.json"
+        path = f"market/receipts/{key}.json"
         saved = self.output.get_bytes(path)
         msg = decode(saved)
-        ref = ObjectRef.from_dict(msg["dataset"]["ref"])
+        ref = ObjectRef.from_dict(msg["datasets"][0]["output"]["ref"])
         for variant in (
             dict(msg, request="1" * 64),
             dict(msg, required=9, verified=9),
@@ -273,8 +273,8 @@ class PureData(unittest.TestCase):
             dict(source="other"),
         ):
             with self.assertRaises(ValueError):
-                DataPlan.parse(encode(dict(value, **extra)))
-        self.box.put_bytes("data-only/requests/" + "f" * 64 + ".json", b"{}")
+                MarketRequest.parse(encode(dict(value, **extra)))
+        self.box.put_bytes("market/requests/" + "f" * 64 + ".json", b"{}")
         f.catalog.access = tuple(
             replace(a, operations=("history",)) for a in f.catalog.access
         )
@@ -371,7 +371,13 @@ sys.exit(code)
         from fertile_finance.runtime.lab_files import Refused, store
 
         now = int(time())
-        plan = DataPlan(**self.line, created_at=now, expires_at=now + 3600)
+        plan = MarketRequest(
+            self.line["start_date"],
+            self.line["end_date"],
+            [self.line],
+            created_at=now,
+            expires_at=now + 3600,
+        )
         outcome = dict(
             request=plan.key, state="pending", code="missing", required=1, verified=0
         )
@@ -498,7 +504,7 @@ sys.exit(code)
     def test_progress_must_match_the_ticket_and_report_a_waiting_reason(self):
         ticket = self.client.ensure("a", **self.line)["ticket"]
         self.assertEqual(self.tick()["pending"], 1)
-        path = f"data-only/progress/{ticket}.json"
+        path = f"market/progress/{ticket}.json"
         row = decode(self.output.get_bytes(path))
         for changes in (dict(required=2), dict(code="permission"), dict(required=0)):
             self.output.put_bytes(path, encode(dict(row, **changes)), immutable=False)
@@ -684,7 +690,7 @@ class ReviewFeedback(unittest.TestCase):
             record(self.study, dict(note, failure_count=1))
         with self.assertRaises(Refused):
             dispatch(self.target, "feedback", {"write": True})
-        self.inbox.put_bytes("data-only/feedback/" + "a" * 64 + ".json", b"{}")
+        self.inbox.put_bytes("market/feedback/" + "a" * 64 + ".json", b"{}")
         self.assertEqual(receive(self.target, self.inbox), dict(imported=0, invalid=1))
         self.assertEqual(self.view()["rounds"], 0)
 

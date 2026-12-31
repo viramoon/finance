@@ -44,6 +44,7 @@ LEDGERS = {
 RAW = (
     "pairs",
     "greeks",
+    "quoted_contracts",
     "contracts",
     "option_bars",
     "minutes",
@@ -263,6 +264,13 @@ def _row(db, kind, fields, day, symbol, out, budget, captured) -> dict | None:
             )
         ]
         for name in RAW:
+            if (
+                name == "quoted_contracts"
+                and not db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='quoted_contracts'"
+                ).fetchone()
+            ):
+                continue  # A pre-upgrade study database has no directory membership.
             for item in db.execute(
                 f"SELECT {fields[name]} FROM {name} WHERE day=? AND root=?", args
             ):
@@ -607,7 +615,14 @@ def _release(db, index, record):
         if db.execute("SELECT 1 FROM dirty WHERE day=? AND root=?", args).fetchone():
             return
         # No concurrent read transaction can lose rows from its SQLite snapshot.
-        for table in ("pairs", "option_bars", "greeks"):
+        for table in ("pairs", "option_bars", "greeks", "quoted_contracts"):
+            if (
+                table == "quoted_contracts"
+                and not db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='quoted_contracts'"
+                ).fetchone()
+            ):
+                continue
             db.execute(f"DELETE FROM {table} WHERE day=? AND root=?", args)
         _mark(db, record)
 

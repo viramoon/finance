@@ -111,10 +111,13 @@ def _next_request(db, secret: bytes, series: Series, start: date, now: int):
     if start < START[series.product]:
         raise ValueError("before Databento history boundary")
     today = datetime.fromtimestamp(now // SECOND, NY).date()
-    if start >= today:
+    if start > today:
         return None
     days = sessions(start, today, allow_empty=True)
-    days = [s for s in days if s.day < today]
+    # MINI can replay a fully closed session. SUMMARY is unavailable until T+1.
+    days = [
+        s for s in days if s.day < today or (series.product == MINI and s.closes <= now)
+    ]
     if not days:
         return None
     feed = series.identity
@@ -131,7 +134,7 @@ def _next_request(db, secret: bytes, series: Series, start: date, now: int):
     generation = db.execute(
         "SELECT count(*) FROM imports WHERE feed='definitions'"
     ).fetchone()[0]
-    priorities = defaultdict(int)
+    priorities = defaultdict(lambda: -1)
     for (day, _), priority in tasks.items():
         priorities[day] = max(priorities[day], priority)
     # Count committed batches, not polls. Every fifth one visits the oldest
@@ -156,13 +159,13 @@ def _next_request(db, secret: bytes, series: Series, start: date, now: int):
             continue
         # Fixed groups keep the resumable cursor stable when task priorities change.
         groups = [symbols[i : i + 128] for i in range(0, len(symbols), 128)]
-        groups.sort(key=lambda group: -max(tasks.get((day, s), 0) for s in group))
+        groups.sort(key=lambda group: -max(tasks.get((day, s), -1) for s in group))
         # Keep each receipt keyed by its original roster group. A research
         # promotion must not request symbols already sealed in that same group.
-        sealed = {
+        complete = {
             row[0]
             for row in db.execute(
-                "SELECT symbol FROM received WHERE feed=? AND day=? AND actual=expected AND archive IS NOT NULL",
+                "SELECT symbol FROM received WHERE feed=? AND day=? AND actual=expected",
                 (feed, day),
             )
         }
@@ -179,7 +182,7 @@ def _next_request(db, secret: bytes, series: Series, start: date, now: int):
             ).fetchone():
                 deferred = True
                 continue
-            remaining = [symbol for symbol in group if symbol not in sealed]
+            remaining = [symbol for symbol in group if symbol not in complete]
             if not remaining:
                 continue
             daily = series.channel == "bars.1d"

@@ -1,66 +1,118 @@
 """Resolve dated instrument requirements against approved, homogeneous bar streams.
 
-Only the publisher has a Catalog and actual grants. The research request cannot
-supply vendor names, archive paths, permissions, or native download parameters.
+Only the publisher has a Catalog and actual grants. Requests can narrow a route. They cannot supply paths, grants, credentials,
+or native download parameters.
 """
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
-from hashlib import sha256
 
 from ..core.epoch import unix_nanos
-from ..core.historical_types import future_spec
 from ..core.market_identity import Asset as Asset
 from ..core.market_protocol import AssetKind
 from . import databento_store as stocks
 from . import source_plan as plan
 from .history_partitions import (
     MINUTE,
+    VERSION,
     Partition,
-    Series,
-    canonical,
     document,
     frames,
     futures_days,
     sessions,
 )
-from .ingest_minutes import MINUTES, ledger, reference_session
+from .ingest_minutes import reference_session
+from .market_binding import Binding as Binding, Part as Part
 from .research_bars import Evidence, Need, Sources
-from .task_demands import Blocked, Demand, listing, option_bounds, reference
+from .task_demands import Blocked, Demand
 
 OPTION = plan.Feed("thetadata", "options", "ohlc")
 FREQUENCIES = ("1d", "1m", "1s", "trade", "quote", "mbo", "mbp-5")
 MAX_PARTS = 100_000
 
 
-@dataclass(frozen=True, order=True)
-class Part:
-    asset: Asset
-    day: date
-    frequency: str
+# Only approved native histories. Trade-minute projections, quote-only streams and
+# consolidated equity volume are deliberately absent as substitutes.
+def _route(row, asset, *, strict):
+    from .option_history.demands import PRODUCTS
+
+    kind = asset.kind
+    option = kind == "option"
+    equity = kind in ("stock", "etf")
+    source = "thetadata" if option else "databento" if equity else "ibkr"
+    default = "option_ohlc" if option else f"{kind}_bars"
+    dataset = row.get("dataset", default)
+    product = row.get(
+        "product", "options" if option else "summary" if equity else "underlying"
+    )
+    version = row.get("version", "")
+    frequency = row["frequency"]
+    if (
+        row.get("source", source) != source
+        or product
+        not in (
+            ("summary", "mini")
+            if equity
+            else ("options",)
+            if option
+            else ("underlying",)
+        )
+        or not isinstance(dataset, str)
+        or (dataset not in PRODUCTS if option else dataset != default)
+        or (
+            "version" in row
+            and (not isinstance(version, str) or not VERSION.fullmatch(version))
+        )
+        or frequency
+        not in (
+            PRODUCTS[dataset][2] if option else ("1m", "1d") if strict else FREQUENCIES
+        )
+        or product == "mini"
+        and frequency != "1m"
+    ):
+        raise ValueError("unsupported market route")
+    return dataset, source, product, version, "product" in row
 
 
-def requirements(rows: list[dict]) -> tuple[Part, ...]:
+def requirements(
+    rows: list[dict], *, start_date=None, end_date=None, strict=False
+) -> tuple[Part, ...]:
     if not isinstance(rows, list) or not 1 <= len(rows) <= 500:
         raise ValueError("invalid requirement count")
-    result: set[Part] = set()
+    result: dict[tuple, Part] = {}
     budget = MAX_PARTS
+    fields = {
+        "instrument_id",
+        "start_date",
+        "end_date",
+        "frequency",
+        "dataset",
+        "source",
+        "product",
+        "version",
+    }
     for row in rows:
-        if not isinstance(row, dict) or set(row) != {
-            "instrument_id",
-            "start_date",
-            "end_date",
-            "frequency",
-        }:
+        if (
+            not isinstance(row, dict)
+            or set(row) - fields
+            or not {"instrument_id", "frequency"} <= set(row)
+        ):
             raise ValueError("unknown market request fields")
         asset = Asset.parse(row["instrument_id"])
-        start, end = (date.fromisoformat(row[k]) for k in ("start_date", "end_date"))
+        route = _route(row, asset, strict=strict)
+        first, last = row.get("start_date", start_date), row.get("end_date", end_date)
+        if not isinstance(first, str) or not isinstance(last, str):
+            raise ValueError("invalid date")
+        start, end = date.fromisoformat(first), date.fromisoformat(last)
         if (
             not date(2007, 1, 1) <= start <= end <= date(2100, 12, 31)
-            or str(start) != row["start_date"]
-            or str(end) != row["end_date"]
-            or row["frequency"] not in FREQUENCIES
+            or str(start) != first
+            or str(end) != last
+            or (start_date is not None and first < start_date)
+            or (end_date is not None and last > end_date)
+            or strict
+            and (end - start).days > (7305 if row["frequency"] == "1d" else 1080)
         ):
             raise ValueError("invalid market window or frequency")
         days = (
@@ -71,8 +123,12 @@ def requirements(rows: list[dict]) -> tuple[Part, ...]:
         budget -= len(days)
         if not days or budget < 0:
             raise ValueError("invalid session count")
-        result.update(Part(asset, day, row["frequency"]) for day in days)
-    return tuple(sorted(result))
+        for day in days:
+            part = Part(asset, day, row["frequency"], *route)
+            key = (part.group, day)
+            if part.product_explicit or key not in result:
+                result[key] = part
+    return tuple(sorted(result.values()))
 
 
 @dataclass(frozen=True)
@@ -90,33 +146,6 @@ class Rule:
             or type(self.allow_daily_aggregation) is not bool
         ):
             raise ValueError("invalid market constraints")
-
-
-@dataclass(frozen=True)
-class Binding:
-    part: Part
-    need: Need
-    alias: str
-    series: Series
-    access: plan.Access
-    definition: str
-    volume: str
-
-    @property
-    def fingerprint(self):
-        return sha256(
-            canonical(
-                [
-                    self.part.asset.id,
-                    str(self.part.day),
-                    self.part.frequency,
-                    self.series.identity,
-                    self.definition,
-                    self.volume,
-                    self.access.feed.stream,
-                ]
-            )
-        ).hexdigest()
 
 
 class Catalog:
@@ -144,19 +173,9 @@ class Catalog:
                 for symbol in stocks.members(db, secret, day, as_of_ns):
                     row = stocks.definition(db, secret, symbol, day, as_of_ns)
                     assets.add(Asset(row["asset"], symbol, row["venue"]).id)
-        if (base / MINUTES).exists():
-            with ledger(base, MINUTES) as db:
-                if db.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='reference_scope'"
-                ).fetchone():
-                    for symbol, venue in db.execute(
-                        "SELECT symbol,venue FROM reference_scope WHERE since<=?",
-                        (str(day),),
-                    ):
-                        kind = reference(symbol)
-                        spec = future_spec(symbol)
-                        if kind and (not spec or day < spec[1]):
-                            assets.add(Asset(kind, symbol, venue).id)
+        from . import reference_demand
+
+        assets.update(reference_demand.identities(base, day, as_of_ns))
         assets.update(
             Asset("option", root, "OPRA").id
             for root, (start, end) in self.option_roots.items()
@@ -189,7 +208,17 @@ class Catalog:
             raise Blocked("basis_conflict")
         # Consolidated volume is the registered research default. Observed-only
         # data may be selected by an explicit same-scope requirement, never as a fallback.
-        feed = plan.MINI if rule.volume == "observed" else plan.SUMMARY
+        if (
+            part.product_explicit
+            and part.product == "summary"
+            and rule.volume == "observed"
+        ):
+            raise Blocked("basis_conflict")
+        feed = (
+            plan.MINI
+            if part.product == "mini" or rule.volume == "observed"
+            else plan.SUMMARY
+        )
         if part.day < stocks.START[feed.product]:
             raise Blocked("outside_lifecycle")
         channel = "bars.1m"
@@ -229,9 +258,10 @@ class Catalog:
             for name, s in self.sources.history.series.items()
             if (s.source, s.product, s.channel, s.basis)
             == (feed.source, feed.product, channel, "raw_unadjusted")
+            and (not part.version or s.version == part.version)
         ]
         if not choices:
-            raise Blocked("permission")
+            raise Blocked("identity_conflict" if part.version else "permission")
         if len(choices) != 1:
             raise Blocked("ambiguous_source")
         alias, series = choices[0]
@@ -246,6 +276,35 @@ class Catalog:
         now_ns: int,
         data_only: bool = False,
     ) -> Binding:
+        if part.source == "thetadata":
+            from .option_history import market
+
+            binding = market.resolve(
+                self, part, rule, as_of_ns=as_of_ns, now_ns=now_ns, data_only=data_only
+            )
+        else:
+            binding = self._resolve_bars(
+                part, rule, as_of_ns=as_of_ns, now_ns=now_ns, data_only=data_only
+            )
+        if (
+            not part.product_explicit
+            and rule.volume == "observed"
+            and binding.series.product == "equs.mini"
+        ):
+            # The route recorded in the manifest must identify the chosen feed.
+            part = replace(part, product="mini")
+            binding = replace(binding, part=part)
+        if (
+            part.source != binding.series.source
+            or (part.version and binding.series.version != part.version)
+            or part.product != binding.series.product.removeprefix("equs.")
+        ):
+            raise Blocked("identity_conflict")
+        return binding
+
+    def _resolve_bars(
+        self, part: Part, rule: Rule, *, as_of_ns: int, now_ns: int, data_only: bool
+    ):
         asset, day, freq = part.asset, part.day, part.frequency
         if (
             freq not in ("1m", "1d")
@@ -262,25 +321,16 @@ class Catalog:
         else:
             if freq == "1d" and not rule.allow_daily_aggregation:
                 raise Blocked("insufficient_granularity")
-            feed = OPTION if kind == AssetKind.OPTION else plan.TRADES
+            from . import reference_demand
+
+            feed = plan.TRADES
             need = Need(feed.source, asset.symbol, day, freq)
             alias, series = self.sources.grant(need)
-            if kind == AssetKind.OPTION:
-                bounds = self.option_roots.get(asset.symbol)
-                if not bounds or not bounds[0] <= day <= bounds[1]:
-                    raise Blocked("unlisted")
-                assert self.sources.options is not None
-                definition = str(self.sources.options.projection_version())
-            else:
-                if not (self.sources.base / MINUTES).exists():
-                    raise Blocked("catalog_missing")
-                with ledger(self.sources.base, MINUTES) as db:
-                    venue, classified, _ = listing(
-                        db, day, asset.symbol, series.license
-                    )
-                if (venue, classified) != (asset.venue, asset.kind):
-                    raise Blocked("identity_conflict")
-                definition = asset.id
+            venue, classified, _, definition = reference_demand.listing(
+                self.sources.base, day, asset.symbol, series.license, now_ns
+            )
+            if (venue, classified) != (asset.venue, asset.kind):
+                raise Blocked("identity_conflict")
         candidates = [
             s
             for s in plan.CAPABILITIES
@@ -332,8 +382,9 @@ class Catalog:
 
     def due(self, b: Binding):
         if b.need.source == "thetadata":
-            assert self.sources.options is not None
-            return option_bounds(self.sources.options, b.need.day, b.need.symbol)[2]
+            from .option_history import market
+
+            return market.due(b)
         return reference_session(b.need.day, b.need.symbol).closes
 
     def minute_input(
@@ -433,8 +484,14 @@ class Catalog:
     def read(self, b: Binding, now_ns: int) -> Evidence | None:
         """Resolve verified local or archive evidence before registering work."""
         need = b.need
-        if need.source != "databento":
-            return self.sources.resolve(need, None, now_ns)
+        if need.source == "thetadata":
+            from .option_history import market
+
+            return market.read(self.sources, b, now_ns)
+        if need.source == "ibkr":
+            from . import reference_demand
+
+            return reference_demand.read(self.sources, need, now_ns, b.definition)
         history = self.sources.history
         part = stocks.resolve(
             self.sources.base, history, b.alias, need.symbol, need.day
@@ -497,20 +554,11 @@ class Catalog:
             )
 
     def queue(self, b: Binding, request: Demand, now_ns: int, expires_ns: int):
-        if "backfill" not in b.access.operations:
-            raise Blocked("permission")
-        if b.need.source == "databento":
-            stocks.demand(
-                self.sources.base,
-                b.series,
-                b.need.symbol,
-                b.need.day,
-                request.priority,
-                task=request.task,
-                expires_ns=expires_ns,
-            )
-        else:
-            self.sources.resolve(b.need, request, now_ns)
+        from .task_demands import register
+
+        if request.expires_ms is None or expires_ns != request.expires_ms * 1_000_000:
+            raise Blocked("expired")
+        register(self.sources, b, request, now_ns)
 
 
 def bar_rows(binding: Binding, evidence: Evidence, cutoff_ns: int):
@@ -520,6 +568,11 @@ def bar_rows(binding: Binding, evidence: Evidence, cutoff_ns: int):
 
     p = binding.part
     option = p.asset.kind == "option"
+    if option and p.dataset != "option_ohlc":
+        from .option_history import market
+
+        yield from market.rows(binding, evidence, cutoff_ns)
+        return
     meta = evidence.metadata
     session = reference_session(p.day, p.asset.symbol)
     if meta["first_available_ns"] > cutoff_ns:

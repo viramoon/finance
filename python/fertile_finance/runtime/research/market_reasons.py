@@ -18,6 +18,9 @@ REASONS = {
     "deferred": "等待采集资源或实时任务让行",
     "missing": "已登记待补交易日",
     "invalid": "数据核验未通过",
+    "cancelled": "需求已取消",
+    "not_entitled": "未获合约或历史订阅授权",
+    "retry_exhausted": "供应商重试次数已用尽",
     "expired": "任务已过期",
     "limit": "请缩小研究范围或拆分任务",
 }

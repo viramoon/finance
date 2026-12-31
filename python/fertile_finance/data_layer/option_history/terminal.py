@@ -70,6 +70,8 @@ def request(job, today):
     params = {"date": day.replace("-", "")}
     if kind in ("quotes", "trades"):
         return "list/contracts/" + kind[:-1], params
+    if kind == "chain":
+        return "list/contracts/quote", {**params, "symbol": root}
     params.update(symbol=root, expiration="*")
     if kind == "oi":
         return "history/open_interest", params

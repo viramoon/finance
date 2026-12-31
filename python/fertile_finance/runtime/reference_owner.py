@@ -109,6 +109,33 @@ def _advance(queue, window, ledger, now):
                 queue.finish(page["key"], day, now, result, proof, owner=True)
 
 
+def _promotions(ledger: Path, now: int):
+    """The owner is stdlib-only. Never import the ingest SDK on the live path."""
+    if not ledger.is_file() or ledger.is_symlink():
+        return {}
+    with closing(
+        sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True, timeout=1)
+    ) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        if not db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='reference_terms'"
+        ).fetchone():
+            return {}
+        result = {}
+        for version, day, priority, created in db.execute(
+            """SELECT t.version,t.day,d.priority,d.created_ms FROM reference_terms t
+               JOIN task_demands d USING(day,symbol,task_sha256)
+               LEFT JOIN jobs j USING(day,symbol)
+               WHERE t.expires_ms>? AND t.con_id IS NOT NULL
+                 AND (j.state IS NULL OR (j.state IN ('waiting','retry','running')
+                      AND (j.con_id IS NULL OR j.con_id=t.con_id) AND j.source='ibkr'))
+               ORDER BY d.priority DESC,d.created_ms,t.day""",
+            (now // 1_000_000,),
+        ):
+            result.setdefault(version, []).append((day, priority, created))
+    return result
+
+
 def _history(evidence, scope, queue, selection, grants, now, ledger):
     account, api = evidence["account"], evidence["api"]
     all_specs = {s.contract_id: s for s in queue.catalog.find(now, source="ibkr")}
@@ -160,9 +187,14 @@ def _history(evidence, scope, queue, selection, grants, now, ledger):
             blocked[uid] = (
                 str(exc) if isinstance(exc, Unverified) else "invalid_history_scope"
             )
-    before = queue.window(selection.desired, now, keys)[0]
+    promotions = _promotions(ledger, now)
+
+    def window():
+        return queue.window(selection.desired, now, keys, promotions=promotions)
+
+    before = window()[0]
     _advance(queue, before, ledger, now)
-    for page in queue.window(selection.desired, now, keys)[0]:
+    for page in window()[0]:
         closure = (
             evidence.get("closures", {}).get(page["identity"], {}).get(page["since"])
         )
@@ -180,15 +212,15 @@ def _history(evidence, scope, queue, selection, grants, now, ledger):
                 closure["evidence"],
                 owner=True,
             )
-    window, more, conflicts = queue.window(selection.desired, now, keys)
+    pages, more, conflicts = window()
     return (
         permitted,
-        window,
+        pages,
         dict(
             queued=more,
             conflicts=len(conflicts),
             blocked=len(blocked),
-            window=len(window),
+            window=len(pages),
         ),
     )
 
@@ -237,8 +269,39 @@ def refresh(path: Path, intent: dict, evidence: dict, now: int) -> dict[str, Any
             "SELECT session,body FROM ib_line_snapshot WHERE observed_ns BETWEEN ? AND ?",
             (now - 15 * SECOND, now),
         ).fetchone()
+    # Private calendars and an independent historical grant allow bounded
+    # ContractDetails discovery without adding a line to the live CSV intent.
+    grants = [Grant(**row) for row in evidence["grants"]]
+    historical = {
+        g.venue
+        for g in grants
+        if g.account == account
+        and g.api == api
+        and g.use == "history"
+        and g.status == "granted"
+        and g.evidence
+        and g.observed_ns <= now < g.expires_ns
+        and isinstance(
+            terms := evidence.get("history", {}).get("ibkr." + g.source_id), dict
+        )
+        and terms.get("license_id") == intent["license"]
+        and type(terms.get("valid_until")) is int
+        and terms["valid_until"] > now
+        and type(terms.get("query_until")) is int
+        and terms["query_until"] > now
+    }
+    discovery = sorted(
+        set(roots)
+        | {
+            root
+            for root, calendars in evidence.get("calendars", {}).items()
+            if calendars
+            and (root in INDEXES or FUTURES.get(root, {}).get("depth"))
+            and (INDEXES.get(root) or FUTURES[root]["venue"]) in historical
+        }
+    )
     verified = set()
-    for root in roots:
+    for root in discovery:
         if root not in details:
             unresolved[root] = "waiting_details"
             continue
@@ -251,7 +314,8 @@ def refresh(path: Path, intent: dict, evidence: dict, now: int) -> dict[str, Any
         )
         if rejected or not accepted:
             unresolved[root] = "invalid_details" if rejected else "empty_details"
-        verified.update(s.contract_id for s in accepted)
+        if root in roots:
+            verified.update(s.contract_id for s in accepted)
     session, rows = snapshot or ("waiting", "[]")
     observed = [Receipt(**row) for row in json.loads(rows)]
     # Only the current line and revision can suspend a request. A stale
@@ -282,7 +346,6 @@ def refresh(path: Path, intent: dict, evidence: dict, now: int) -> dict[str, Any
         or s.contract_id in active
         or s.contract_id in monitors
     ]
-    grants = [Grant(**row) for row in evidence["grants"]]
     ends = _grant_ends(grants, account, api, specs, now, monitors)
     # In absence of measurements count each finite page as one shared line.
     capacity = Capacity(
@@ -328,7 +391,7 @@ def refresh(path: Path, intent: dict, evidence: dict, now: int) -> dict[str, Any
         session=session,
         observations=observed,
         grant_ends=ends,
-        roots=roots,
+        roots=discovery,
         history=window,
         history_slots=slots,
         intent=intent["generation"],

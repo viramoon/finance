@@ -14,7 +14,7 @@ from ..ingest_archive import classify_session_gap
 from ..ingest_continuity import hydrate
 from ..ingest_minutes import NY, OPTIONS, ledger
 from ..ingest_snapshots import RequestError
-from ..task_demands import Blocked, attach_mailbox, option_bounds
+from . import demands
 from ..option_terms import observe
 from .analysis import dirty, rebuild
 from . import bars
@@ -45,6 +45,7 @@ from .store import (
 )
 from .terminal import request
 
+plan_demands = demands.plan
 SECOND = 1_000_000_000
 JOB = "day=? AND root=? AND kind=? AND lo=? AND hi=?"
 
@@ -187,7 +188,16 @@ def import_rows(db, cfg, job, items, ns):
     n = 0
     if kind in bars.KINDS:
         return bars.import_bars(db, job, items, ns)
-    if kind in ("trades", "quotes"):
+    if kind == "chain":
+        for item in items:
+            # The daily directory is a list of quoted contracts, not a quote stream.
+            values = identity(item, root, d)
+            db.execute(
+                "INSERT INTO quoted_contracts VALUES(?,?,?,?,?,?)",
+                (day, root, *values, ns),
+            )
+            n += 1
+    elif kind in ("trades", "quotes"):
         roots = set()
         for x in items:
             roots.add(root_name(x["symbol"]))
@@ -355,7 +365,7 @@ def attempt(db, cfg, terminal, job, today):
                 and (not responses or kind not in VARIANTS)
                 and job[0] == str(today)
                 and (
-                    kind in ("oi", "eod", "quotes", "trades")
+                    kind in ("oi", "eod", "quotes", "trades", "chain")
                     or ns < midnight(today) + job[4] * MS + 15 * 60 * SECOND
                     or (
                         kind != "ohlc"
@@ -378,7 +388,7 @@ def attempt(db, cfg, terminal, job, today):
                     f"UPDATE work SET state=?,rows=?,completed_ns=?,attempts=attempts+1,reason=NULL WHERE {JOB}",
                     ("done" if n else "empty", n, ns, *job),
                 )
-            if job[1] != "*" and kind not in bars.KINDS:
+            if job[1] != "*" and kind not in bars.KINDS and kind != "chain":
                 dirty(db, job[0], job[1])
             check_managed_grants()
         return "ok"
@@ -453,31 +463,9 @@ def attempt(db, cfg, terminal, job, today):
                     AND kind='ohlc_live' AND state IN ('waiting','retry')""",
                     (reason, job[0], job[1]),
                 )
-            if job[1] != "*" and kind not in bars.KINDS:
+            if job[1] != "*" and kind not in bars.KINDS and kind != "chain":
                 dirty(db, job[0], job[1])
         return reason
-
-
-def plan_demands(db, cfg, base, now):
-    """Materialize close batches without moving either continuous cursor."""
-    if not cfg.history_start or cfg.ohlc == "off" or not attach_mailbox(db, base):
-        return False
-    # The mailbox never contains provider credentials, contracts or responses.
-    # Recheck the current scope in the sole writer before inserting work.
-    with db:
-        candidates = db.execute("""SELECT day,symbol FROM demand.task_demands d
-             WHERE NOT EXISTS(SELECT 1 FROM work w
-               WHERE w.day=d.day AND w.root=d.symbol AND w.kind='ohlc')
-             ORDER BY priority DESC,created_ms,day,symbol LIMIT 64""").fetchall()
-        for stamp, symbol in candidates:
-            try:
-                day = date.fromisoformat(stamp)
-                _, _, due = option_bounds(cfg, day, symbol)
-            except (Blocked, ValueError):
-                continue
-            if now >= due:
-                settle_bars(db, cfg, day, symbol)
-    return True
 
 
 def next_job(db, now, turn, *, prioritize=False, background=True):
@@ -541,11 +529,11 @@ def next_job(db, now, turn, *, prioritize=False, background=True):
         # inherit exactly the same priority and retain their own backoff.
         demand = db.execute(
             """SELECT w.day,w.root,w.kind,w.lo,w.hi
-            FROM demand.task_demands d CROSS JOIN work w
-              ON w.day=d.day AND w.root=d.symbol AND w.kind='ohlc'
-            WHERE w.state IN ('waiting','retry') AND w.next_ns<=? AND w.day<=?
+            FROM theta_interest d CROSS JOIN work w
+              ON w.day=d.day AND w.root=d.symbol AND w.kind=d.kind
+            WHERE w.state IN ('waiting','retry') AND w.next_ns<=? AND w.day<=? AND d.expires_ns>?
             ORDER BY d.priority DESC,d.created_ms,w.next_ns,w.day,w.root,w.lo,w.hi LIMIT 1""",
-            (now, str(today)),
+            (now, str(today), now),
         ).fetchone()
     if demand or not background:
         # Keep today's non-replayable ordered evidence ahead of any

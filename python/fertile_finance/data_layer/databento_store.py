@@ -247,12 +247,20 @@ def demand(
     if expires_ns is not None:
         if type(expires_ns) is not int or expires_ns <= now:
             raise ValueError("expired demand")
-        until = min(until, expires_ns)
+        until = expires_ns
+    primary = key(series, symbol, day)
     with store(base, create=True) as db:
         db.execute(
-            "INSERT OR REPLACE INTO interest VALUES(?,?,?,?,?,?)",
-            (*key(series, symbol, day), task, priority, until),
+            """INSERT OR REPLACE INTO interest SELECT ?,?,?,?,?,?
+               WHERE NOT EXISTS (SELECT 1 FROM received
+                   WHERE feed=? AND day=? AND symbol=? AND archive IS NOT NULL)""",
+            (*primary, task, priority, until, *primary),
         )
+
+
+def release(base: Path, task: str):
+    """Remove only this request's weight across all exact products and days."""
+    cancel(base, task)
 
 
 def cancel(base: Path, task: str, symbol: str | None = None, day: date | None = None):
@@ -430,7 +438,11 @@ def resolve(
             history.ensure_copies(part)
             return part
         if info["actual"] != info["expected"]:
-            return None
+            # A restored or interrupted local feed may lag the sealed replicas.
+            if not history.published(part):
+                return None
+            history.ensure_copies(part)
+            return part
         if info["archive"]:
             history.ensure_copies(part, info["archive"])
             return part
