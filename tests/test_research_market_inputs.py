@@ -22,7 +22,7 @@ from fertile_finance.data_layer.research_drive_snapshot import (
     LocalDirectoryTransport,
     pull_research_partitions,
 )
-from fertile_finance.data_layer.source_plan import Access, SUMMARY, SUMMARY_DAILY, MINI
+from fertile_finance.data_layer.source_plan import Access, SUMMARY_DAILY, MINI
 from fertile_finance.runtime.research.agent_sdk import ResearchAgentSDK
 from fertile_finance.runtime.research.market_inputs import (
     MarketPreparer,
@@ -58,7 +58,7 @@ class Inputs(unittest.TestCase):
             self.sources,
             [
                 Access(feed, self.policy, True, operations=("history", "backfill"))
-                for feed in (MINI, SUMMARY, SUMMARY_DAILY)
+                for feed in (MINI, SUMMARY_DAILY)
             ],
         )
         self.dev = LocalDirectoryTransport(base / "dev")
@@ -156,8 +156,55 @@ class Inputs(unittest.TestCase):
                 )
             ]
 
+    def test_strict_equity_products_and_volume_hours(self):
+        from fertile_finance.data_layer import source_plan
+        from fertile_finance.data_layer.task_demands import Blocked
+
+        for asset in (ID, OTHER):
+            (minute,) = requirements([line(asset=asset)], strict=True)
+            (daily,) = requirements([line("1d", asset)], strict=True)
+            for part, product, volume in (
+                (minute, MINI, "observed"),
+                (daily, SUMMARY_DAILY, "consolidated"),
+            ):
+                bound = self.catalog.resolve(
+                    part, Rule(), as_of_ns=self.cutoff, now_ns=self.cutoff
+                )
+                self.assertEqual((bound.access.feed, bound.volume), (product, volume))
+            with self.assertRaisesRegex(ValueError, "unsupported"):
+                requirements([dict(line(asset=asset), product="summary")], strict=True)
+            with self.assertRaisesRegex(Blocked, "basis_conflict"):
+                self.catalog.resolve(
+                    minute,
+                    Rule(volume="consolidated"),
+                    as_of_ns=self.cutoff,
+                    now_ns=self.cutoff,
+                )
+
+        self.ingest("mini")
+        (part,) = requirements([line()], strict=True)
+        bound = self.catalog.resolve(
+            part, Rule(), as_of_ns=self.cutoff, now_ns=self.cutoff
+        )
+        rows = self.catalog.read(bound, self.cutoff)
+        assert rows is not None
+        self.assertEqual(len(list(rows.rows)), 210)
+        self.catalog.access = tuple(a for a in self.catalog.access if a.feed != MINI)
+        with self.assertRaisesRegex(Blocked, "permission"):
+            self.catalog.resolve(part, Rule(), as_of_ns=self.cutoff, now_ns=self.cutoff)
+        for spec in source_plan.CAPABILITIES:
+            if spec.feed.product == "equs.summary":
+                self.assertEqual(spec.feed, SUMMARY_DAILY)
+                self.assertEqual(
+                    (spec.hours, spec.volume_hours), ("regular", "extended")
+                )
+            if spec.feed == MINI:
+                self.assertEqual(
+                    (spec.hours, spec.volume_hours), ("regular", "regular")
+                )
+
     def test_complete_distinct_frequencies_and_restart(self):
-        self.ingest("summary")
+        self.ingest("mini")
         self.ingest("daily")
         self.ingest("daily", "SECOND")
         pre = self.preparer()
@@ -184,7 +231,7 @@ class Inputs(unittest.TestCase):
         self.assertNotIn("market_requirements", initial.plan.to_canonical_dict())
 
     def test_partial_only_missing_shared_interest_and_resume(self):
-        self.ingest("summary", "SECOND")
+        self.ingest("mini", "SECOND")
         self.ingest("daily")
         self.ingest("daily", "SECOND")
         pre = self.preparer()
@@ -195,7 +242,7 @@ class Inputs(unittest.TestCase):
         self.assertEqual(self.preparer().prepare(self.draft), pending)
         self.assertEqual(
             self.interests(),
-            [(self.fixture.summary.identity, str(stock.DAY), "EXAMPLE", 700)],
+            [(self.fixture.mini.identity, str(stock.DAY), "EXAMPLE", 700)],
         )
         second = dict(
             self.draft,
@@ -208,7 +255,7 @@ class Inputs(unittest.TestCase):
             request = stock.feed._next_request(
                 db,
                 self.fixture.history.secret,
-                self.fixture.summary,
+                self.fixture.mini,
                 date(2025, 7, 1),
                 time_ns(),
             )
@@ -217,7 +264,7 @@ class Inputs(unittest.TestCase):
             self.assertEqual(stock.DAY, request[0])
             self.assertEqual(request[2]["symbol"], "EXAMPLE")
         self.assertFalse(self.dev.exists("research-dataset-index.v1.json"))
-        self.ingest("summary")
+        self.ingest("mini")
         ready = pre.prepare(second)
         self.assertIsNotNone(ready.plan, ready.status)
         self.assertEqual(self.interests(), [])
@@ -287,15 +334,16 @@ class Inputs(unittest.TestCase):
                 self.assertIsNone(result.plan)
                 self.assertEqual(self.interests(), [])
 
-    def test_unapproved_daily_does_not_mask_summary(self):
-        self.ingest("summary")
+    def test_unapproved_daily_cannot_be_replaced_by_mini(self):
+        self.ingest("mini")
         self.catalog.access = tuple(
             a for a in self.catalog.access if a.feed != SUMMARY_DAILY
         )
         draft = dict(self.draft, market_requirements=[line("1d")])
-        ready = self.preparer().prepare(draft)
-        self.assertTrue(ready.status["ready"], ready.status)
-        self.assertEqual(ready.plan, self.preparer().prepare(draft).plan)
+        denied = self.preparer().prepare(draft)
+        self.assertEqual(denied.status["gaps"][0]["code"], "permission")
+        self.assertIsNone(denied.plan)
+        self.assertFalse(self.interests())
 
     def test_exact_daily_aggregation_and_one_native_gap(self):
         draft = dict(self.draft, market_requirements=[line(), line("1d")])
@@ -331,7 +379,7 @@ class Inputs(unittest.TestCase):
         self.assertEqual(waiting.status["gaps"][0]["code"], "deferred")
         self.assertEqual(self.interests(), [])
         self.refresh()
-        self.ingest("summary")
+        self.ingest("mini")
         draft = dict(
             self.draft, market_requirements=[line()], as_of_ns=str(stock.CLOSE)
         )
@@ -349,7 +397,7 @@ class Inputs(unittest.TestCase):
         self.assertNotIn("EXAMPLE", str(out))
         self.assertNotIn("databento", str(out))
         self.assertFalse(list((self.base / "sdk").rglob("*.json")))
-        self.ingest("summary")
+        self.ingest("mini")
         ready = sdk.submit(draft, market_preparer=pre, mode="draft")
         self.assertTrue(ready["ok"], ready)
         self.assertTrue(ready["data"]["market_coverage"]["ready"])
@@ -368,14 +416,14 @@ class Inputs(unittest.TestCase):
         from fertile_finance.data_layer.ingest_projection import project_minutes
         from fertile_finance.data_layer.source_plan import Request
 
-        self.ingest("summary")
+        self.ingest("mini")
         query = Request(
             "EXAMPLE.XNYS",
             AssetKind.ETF,
             stock.DAY,
             stock.DAY,
             self.cutoff,
-            feed=SUMMARY,
+            feed=MINI,
             basis="raw_unadjusted",
         )
         selected = plan_minutes(
@@ -492,7 +540,7 @@ class Inputs(unittest.TestCase):
             req = stock.feed._next_request(
                 db,
                 self.fixture.history.secret,
-                self.fixture.summary,
+                self.fixture.mini,
                 previous,
                 time_ns(),
             )

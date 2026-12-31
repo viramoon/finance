@@ -201,7 +201,9 @@ impl Config {
             );
         }
         ensure!(
-            !self.policies().is_empty(),
+            // MINI coverage has its own grant and ledger, independent of the
+            // legacy radar journal and its broker/option access policies.
+            self.mini.is_some() || !self.policies().is_empty(),
             "radar requires an authorized data source"
         );
         ensure!(

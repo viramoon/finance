@@ -20,7 +20,6 @@ from ..core.object_ref import ObjectRef
 from .source_plan import (
     SEED,
     MINI,
-    SUMMARY,
     TRADES,
     Access,
     Candidate,
@@ -582,11 +581,7 @@ def _equity_plan(history, request, access, checked_ns):
 def _equity_sessions(history, request, items):
     for session in sessions(request.start, request.end):
         item = items[session.day]
-        if (
-            item.synthetic
-            or item.feed != request.feed
-            or item.feed not in (MINI, SUMMARY)
-        ):
+        if item.synthetic or item.feed != request.feed or item.feed != MINI:
             raise ValueError("unexpected bound equity source")
         part = Partition(item.series, request.key, session)
         with history.lease(part, as_of=request.cutoff_ns, local_only=True) as (
@@ -619,7 +614,7 @@ def plan_minutes(
         or request.channel != "bars.1m"
     ):
         raise ValueError("unsupported by minutes-v1 reader")
-    if request.feed in (MINI, SUMMARY):
+    if request.feed == MINI:
         return _equity_plan(history, request, access, checked_ns)
     symbol, _, venue = request.key.rpartition(".")
     items = []
@@ -708,7 +703,7 @@ def read_sessions(
         pinned = {
             item.window.day: item for item in verify(plan, access, checked_ns=time_ns())
         }
-        if req.feed in (MINI, SUMMARY):
+        if req.feed == MINI:
             if (
                 req.mode != "history"
                 or req.channel != "bars.1m"

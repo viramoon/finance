@@ -360,3 +360,140 @@ fn option_owner_unknown_versions_or_invalid_bounds_cannot_supply_defaults() {
         assert!(option::settings(&db, "TEST").is_err());
     }
 }
+
+#[test]
+fn mini_is_only_for_unambiguous_cash_equity_symbols() {
+    for (root, option, accepted) in [
+        ("EQUS.MINI:TEST", false, true),
+        ("EQUS.MINI:TEST", true, false),
+        ("EQUS.MINI:SPX", false, false),
+        ("EQUS.MINI:ES-20251219", false, false),
+        ("EQUS.MINI:DU001", false, false),
+        ("EQUS.SUMMARY:TEST", false, false),
+    ] {
+        let mut q = query(option);
+        q.symbol = root.into();
+        assert_eq!(q.valid(clock().day), accepted);
+    }
+}
+
+#[tokio::test]
+async fn mini_only_reads_observed_slots_and_receipts_without_ib_or_theta() {
+    use crate::{AppState, market_options::MarketReadSources, radar::Owner};
+    use sha2::{Digest, Sha256};
+    use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    let cfg: Config = serde_json::from_value(json!({
+        "mini":{"source":"databento","product":"equs.mini","license":"synthetic",
+        "record_local":true,"display_live":true,"derive_non_display":true,"backup_personal_drive":false}
+    })).unwrap();
+    let mut sources = MarketReadSources::default();
+    let _owner = Owner::attach(&mut sources, Some(cfg), root.into(), || panic!("IB access"))
+        .unwrap()
+        .unwrap();
+    let sources = Arc::new(sources);
+    let path = root.join("market-radar/databento-v1.sqlite");
+    let db = Connection::open(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    db.execute_batch("CREATE TABLE definitions(symbol,since,until_day,available,version,venue,asset);
+        CREATE TABLE received(feed,day,symbol,venue,asset,definition,instrument,expected,bound_ns,actual,archive);
+        CREATE TABLE reconciliation(feed,day,symbol,reason,retry_after);
+        CREATE TABLE bars(feed,day,symbol,slot,values_json,available);
+        INSERT INTO definitions VALUES('TEST','2025-01-01','9999-12-31',1,'v1','ARCX','etf');
+        INSERT INTO received VALUES('other','2025-07-03','TEST','ARCX','etf','v1',7,210,1,210,'other');").unwrap();
+    let feed=format!("{:x}",Sha256::digest(br#"["xnys-history-v1","databento","equs.mini","bars.1m","synthetic","v1","raw_unadjusted"]"#));
+    let read = || {
+        let q = serde_json::from_value(json!({
+            "symbol":"EQUS.MINI:TEST","start":"2025-07-03","end":"2025-07-03","detail":"2025-07-03"
+        }))
+        .unwrap();
+        minute_coverage(
+            State(AppState {
+                data_root: root.into(),
+                research_root: root.into(),
+            }),
+            axum::Extension(sources.clone()),
+            Ok(Query(q)),
+        )
+    };
+    assert_eq!(
+        read().await.map_err(|e| e.0).unwrap().0.days[0].state,
+        "unplanned"
+    );
+    db.execute(
+        "INSERT INTO received VALUES(?,'2025-07-03','TEST','ARCX','etf','v1',NULL,210,1,0,NULL)",
+        [&feed],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO reconciliation VALUES(?,'2025-07-03','TEST','missing',1751563000000000000)",
+        [&feed],
+    )
+    .unwrap();
+    let Json(empty) = read().await.map_err(|e| e.0).unwrap();
+    assert_eq!(empty.symbol, "TEST");
+    assert_eq!(empty.access.product.as_str(), "equs.mini");
+    assert!(empty.watermarks.is_none());
+    assert_eq!(empty.days[0].state, "retry");
+    assert_eq!(empty.days[0].minutes, "n".repeat(210));
+    let receipt = empty.days[0].receipt.as_ref().unwrap();
+    assert!(!receipt.settled_sparse);
+    assert_eq!(receipt.due_ms, Some(1751563000000));
+    let values = br#"{"open":"6.000000001","high":"7","low":"5","close":"6","volume":"90"}"#;
+    db.execute(
+        "INSERT INTO bars VALUES(?,'2025-07-03','TEST',1,?,1751563000000000000)",
+        params![feed, values.as_slice()],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE received SET actual=1,instrument=7 WHERE feed=?",
+        [&feed],
+    )
+    .unwrap();
+    db.execute("UPDATE reconciliation SET reason='incomplete'", [])
+        .unwrap();
+    let Json(partial) = read().await.map_err(|e| e.0).unwrap();
+    assert_eq!(&partial.days[0].minutes[..3], "nbn");
+    assert_eq!(partial.bars[0].minute, 571);
+    assert_eq!(partial.bars[0].open, "6.000000001");
+    assert_eq!(partial.bars[0].volume.as_deref(), Some("90"));
+    db.execute("UPDATE definitions SET venue='XNAS'", [])
+        .unwrap();
+    let Json(conflict) = read().await.map_err(|e| e.0).unwrap();
+    assert_eq!(conflict.days[0].state, "blocked");
+    assert!(conflict.bars.is_empty());
+    db.execute("UPDATE definitions SET venue='ARCX'", [])
+        .unwrap();
+
+    db.execute_batch("DELETE FROM bars; DELETE FROM reconciliation;")
+        .unwrap();
+    let marker = format!(
+        "{}:{}",
+        receipt.partition_key.as_ref().unwrap(),
+        "a".repeat(64)
+    );
+    db.execute(
+        "UPDATE received SET archive=?,actual=210 WHERE feed=?",
+        params![marker, feed],
+    )
+    .unwrap();
+    let Json(sealed) = read().await.map_err(|e| e.0).unwrap();
+    assert!(sealed.bars.is_empty());
+    assert_eq!(sealed.days[0].minutes, "a".repeat(210));
+    assert!(
+        sealed.days[0]
+            .receipt
+            .as_ref()
+            .unwrap()
+            .archive_replicas_verified
+    );
+    db.execute(
+        "UPDATE received SET archive='foreign:bad' WHERE feed=?",
+        [&feed],
+    )
+    .unwrap();
+    assert!(read().await.is_err());
+}

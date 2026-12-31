@@ -302,10 +302,10 @@
       "source": "用 1 万个虚构标的、固定交易时钟和精确合成分钟验证队列。日历摘要由 history_partitions.sessions 在 2007 至 2035 年逐日输出日期和收盘分钟后计算。运行 cargo test --locked -p finance-api --lib radar::minute_sync。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
     },
     "docs/integrations/market-ingest.md": {
-      "sha256": "d68a5d4231253f656d581a7b16e62a67486edc1f8ae73991217f9322d9f161e1",
+      "sha256": "a14076ec35d8ee7d873b6d6b2ec91eaa07291a581b133be5707db1db5914d4e1",
       "generator": "scripts/export-ingest-review-sources.sh",
       "seed": "fixed",
-      "source": "说明文档只列出 OHLCV 文件的字段名、固定演示日期和虚构标的，不含行情样本。用 scripts/finance-ingest --help 核对参数。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
+      "source": "说明文档只列出 OHLCV 文件的字段名、固定演示日期和虚构标的，不含行情样本。用 scripts/finance-ingest --help 核对参数。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。示例起点取自产品公告，按两种原生频率分别列示。"
     },
     "tests/test_option_snapshot_identity.py": {
       "sha256": "bc60ea13739ec576348aa62a2efc7abb0a3d291adcff2e695bebea9fcf3ff8f8",
@@ -314,10 +314,10 @@
       "source": "使用仓库 market-options.sql 和手工设定的虚构成交、报价、日内时钟与精确行权价在临时目录生成数据。运行 PYTHONPATH=python python -B -m unittest discover -s tests -p test_option_snapshot_identity.py 复核，sh scripts/export-option-history-review-sources.sh 导出审查源码。"
     },
     "tests/test_option_history.py": {
-      "sha256": "094a6e246c413d2d16cf78705e33a83547ca802c8a88c9e9de0ab45949df47dd",
+      "sha256": "7c519fdab6499f771b1579d2dfe309f666422713b4fc8e0587ac8132f7631fd1",
       "generator": "scripts/export-option-history-review-sources.sh",
       "seed": "fixed",
-      "source": "手工设定的虚构合约、固定时钟和十进制成交，用临时 SQLite、双目录和回环 CSV 替身核验各配对及恢复。用 sh scripts/export-option-history-review-sources.sh 导出审查源码。"
+      "source": "手工设定的虚构合约、固定时钟和十进制成交，用临时 SQLite、双目录和回环 CSV 替身核验各配对及恢复。用 sh scripts/export-option-history-review-sources.sh 导出审查源码。构造同毫秒同场所的两笔 900 张合成成交，只改变条件码，并以完全重传和独立日终量 117 作对照。"
     },
     "tests/test_option_slice.py": {
       "sha256": "27ece2970e3463441e05c119dd5d0d13310ae975ca3fc409cfea03417cebac9a",
@@ -356,16 +356,16 @@
       "source": "使用本地临时目录、模拟双副本、固定时刻和虚构合约，检查读回、不可变索引、空间保护、策略预热及恢复。使用 sh scripts/export-history-review-sources.sh 导出审查源码。"
     },
     "crates/finance-api/src/radar/coverage.rs": {
-      "sha256": "34668ae4f8cf6897275c5ef5adef67434b46a9f64fb307ac2b5f5d9a7d801017",
+      "sha256": "e205cc827abc46f01bce57eb7966b9c4ce57c297caa685ddbae85ad9d9cb38e8",
       "generator": "scripts/export-ingest-review-sources.sh",
       "seed": "fixed",
-      "source": "分钟覆盖 DTO 和本地查询源码，只含时段边界与固定状态，无行情样本。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。缺口投影仅读已知时段和授权证据。 按实际合约的最后交易时刻保留截止前的闭合分钟，保持原始时段长度。"
+      "source": "分钟覆盖 DTO 和本地查询源码，只含时段边界与固定状态，无行情样本。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。缺口投影仅读已知时段和授权证据。 按实际合约的最后交易时刻保留截止前的闭合分钟，保持原始时段长度。新增 MINI 独立查询与来源校验，不包含外部数据。"
     },
     "crates/finance-api/src/radar/coverage/tests.rs": {
-      "sha256": "935f848a3440e4d11e3786fb151065fda95f3c0a349e2e3c3a4e8da5303ae027",
+      "sha256": "d0a9997d04c3d84773be195f15580cd832384113c9fb1674c78d912cb468b11b",
       "generator": "scripts/export-ingest-review-sources.sh",
       "seed": "fixed",
-      "source": "用内存 SQLite、虚构标的和固定价格验证授权、覆盖和分钟边界。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。同时核对半开区间缺口和未知证据缺省。 固定输入同时验证旧版与 terms.v2 的时段、提前休市、额外分钟、未知格式拒绝及只读访问。"
+      "source": "用内存 SQLite、虚构标的和固定价格验证授权、覆盖和分钟边界。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。同时核对半开区间缺口和未知证据缺省。 固定输入同时验证旧版与 terms.v2 的时段、提前休市、额外分钟、未知格式拒绝及只读访问。另在合成半日市用固定名录、回执和逐分钟序号核对 MINI 独立覆盖、归档与缺口。"
     },
     "python/fertile_finance/core/study_request.py": {
       "sha256": "f04df09807b964dfe92e6f77c9cae9aa7a72662470a78b5a3ad6ef21b8594964",
@@ -608,10 +608,10 @@
       "source": "以 option 构造固定合约和调整条款，内存构造逐笔、修订和报价。PYTHONPATH=python:tests python -B -m unittest test_market_options 核对未知金额、覆盖与旧数据修复，不含供应商记录。"
     },
     "crates/finance-api/src/radar/options/tests.rs": {
-      "sha256": "5f820574c11ced29ea63551be65602a5e23df4901b540ae38247ef983fc9edb9",
+      "sha256": "bc2be32df48cac79728d227355f203030768fde06dae7458801f0e26784b25e2",
       "generator": "tests/market_radar_fixture.py",
       "seed": "fixed",
-      "source": "手写合成成交，逐条核查固定交易时点、可见版本、不同执行价、未知乘数和到期。运行 cargo test --locked -p finance-api --lib radar::options::tests。用同一受控脚本生成临时合约目录。"
+      "source": "手写合成成交，逐条核查固定交易时点、可见版本、不同执行价、未知乘数和到期。运行 cargo test --locked -p finance-api --lib radar::options::tests。用同一受控脚本生成临时合约目录。固定逐笔量 900 与日终量 117，核对旧投影和空值。"
     },
     "crates/finance-api/src/radar/coverage/reference_tests.rs": {
       "sha256": "0f1aef50237768a5575bcc8a32602a0c5de31177d93b7fca89682004b8e961e7",
@@ -636,6 +636,12 @@
       "generator": "scripts/export-study-review-sources.sh",
       "seed": "fixed",
       "source": "使用 tests/unified_fixture.py 的合成时序、固定十进制权重和预设缺口，检查同源不同字段的覆盖、旧轮次重放、跨轮缺值规则、长清单的展示范围、验证日历复用、分折持仓边界和信号缺口归因。另用预设的分钟收录滞后、修订、过期和空值，核对实际信号时点与跨步骤回看窗口。用 sh scripts/export-study-review-sources.sh 导出源码，运行 PYTHONPATH=python:tests python -B -m unittest test_unified_ideas 复验。"
+    },
+    "tests/test_ingest_databento_reconciliation.py": {
+      "sha256": "08ac1bf0c159daf2e9581a082b549e0eb6d4bd6baafb9dc8f72f2b9b56190abf",
+      "generator": "scripts/export-ingest-review-sources.sh",
+      "seed": "fixed",
+      "source": "由 tests/test_ingest_databento.py 的固定半日市会话、虚构标的及整数常量生成 0、209 或 210 根 DBN 行。固定映射及异常标记，替换询价和下载。运行 PYTHONPATH=python:tests python -B -m unittest test_ingest_databento_reconciliation 复验，未保留原始文件或外部响应。"
     }
   }
 }

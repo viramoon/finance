@@ -59,6 +59,31 @@ fn grant_private_ownership_and_history_only() {
 }
 
 #[test]
+fn old_cards_expose_tape_volume_consistently_in_history_and_heatmap() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(SCHEMA).unwrap();
+    let mut body: serde_json::Value = serde_json::from_str(&cell(EXP, "12.125", "P")).unwrap();
+    body["eod_volume"] = "117".into();
+    body["volume"] = "117".into();
+    for tape in [None, Some("900")] {
+        body["tape_volume"] = json!(tape);
+        body["unknown"] = json!(tape);
+        db.execute(
+            "INSERT OR REPLACE INTO cells VALUES(?,'TEST',?,12125,'P',?,?)",
+            params![DAY, EXP, EXP, body.to_string()],
+        )
+        .unwrap();
+        let heat = heatmap().page(&db, access()).unwrap();
+        let detail = detail().page(&db, access()).unwrap();
+        for card in [&heat.cells[0], &detail.history[0].cell] {
+            assert_eq!(card.volume.as_deref(), tape);
+            assert_eq!(card.tape_volume.as_deref(), tape);
+            assert_eq!(card.eod_volume.as_deref(), Some("117"));
+        }
+    }
+}
+
+#[test]
 fn matrix_full_pages_have_both_sides_and_filter_by_last_trade() {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(SCHEMA).unwrap();

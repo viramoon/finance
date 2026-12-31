@@ -33,6 +33,19 @@ const ROWS: usize = 21;
 const COLUMNS: usize = 8;
 const PRINTS: usize = 50;
 const MILLIS: u32 = 86_400_000;
+
+fn read_cell(raw: &str) -> Result<OptionCell> {
+    ensure!(raw.len() < 4096);
+    let mut cell: OptionCell = serde_json::from_str(raw)?;
+    // Older projections preferred the EOD field. Serve the same tape-only
+    // alias for old and new sessions without rewriting the evidence.
+    ensure!(
+        cell.volume.is_none() || cell.volume == cell.tape_volume || cell.volume == cell.eod_volume
+    );
+    cell.volume.clone_from(&cell.tape_volume);
+    Ok(cell)
+}
+
 pub(super) struct Reader {
     pub(super) root: PathBuf,
     pub(super) limit: Arc<tokio::sync::Semaphore>,
@@ -313,8 +326,7 @@ impl HeatmapQuery {
         while let Some(row) = rows.next()? {
             ensure!(cells.len() < ROWS * COLUMNS * 2);
             let v = row.get::<_, String>(0)?;
-            ensure!(v.len() < 4096);
-            cells.push(serde_json::from_str(&v)?);
+            cells.push(read_cell(&v)?);
         }
         Ok(OptionHeatmap {
             access,
@@ -572,8 +584,7 @@ impl PrintQuery {
                 let stamp = row.get::<_, String>(0)?;
                 let session_date = stamp.parse::<NaiveDate>()?;
                 let raw = row.get::<_, String>(1)?;
-                ensure!(raw.len() < 4096);
-                let cell: OptionCell = serde_json::from_str(&raw)?;
+                let cell = read_cell(&raw)?;
                 ensure!(
                     cell.expiry.to_string() == expiry
                         && mills(&cell.strike) == Some(price)

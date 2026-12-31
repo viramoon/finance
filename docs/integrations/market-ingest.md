@@ -21,9 +21,8 @@ sudo ./install.sh production
 
 | 别名 | product / channel | 用途 |
 | --- | --- | --- |
-| summary | equs.summary / bars.1m | 2018 起，T+1 综合量研究 |
-| daily | equs.summary / bars.1d | 同来源独立日线 |
-| mini | equs.mini / bars.1m | 2023-03 起，盘中与同源日内回测 |
+| daily | equs.summary / bars.1d | 2018 起，T+1 原生日线。价格限常规时段，综合量含盘前盘后 |
+| mini | equs.mini / bars.1m | 2023-03-28 起，盘中与同源日内回测，仅含观测场所的量 |
 
 最小私有文件只读本地授权输入。下例路径和别名均为占位。
 
@@ -31,7 +30,7 @@ sudo ./install.sh production
 {
   "version": 1,
   "history": "/private/history.json",
-  "series": ["summary", "daily", "mini"],
+  "series": ["daily", "mini"],
   "definitions": "/private/definitions.csv",
   "actions": "/private/actions.csv",
   "files": [{"series":"mini","path":"/private/mini.dbn.zst"}]
@@ -40,17 +39,21 @@ sudo ./install.sh production
 
 - Definitions 使用审核过的规范化 CSV，列为 `symbol,venue,asset,since,until,available_ns,version`。保留历史退市区间，未终止的 until 留空。行动与因子用 `symbol,day,action,factor,available_ns,version`。按原始公开时间和版本查询，不改写 OHLC。由授权数据准备端更新文件并原子替换，写者持续重读。未提供历史名录时不能把今天的成分外推到过去。
 - 支持映射完整的 DBN、DBN.ZST 或 CSV。分钟 CSV 必备 `ts_event,symbol,instrument_id,open,high,low,close,volume`。并须保留 dataset 或 publisher_id（SUMMARY 为 90，MINI 为 95）。使用 UTC 起始纳秒、整数纳美元、整数数量。官方 SDK 导出 CSV 时指定 `pretty_px=False`、`pretty_ts=False`、`map_symbols=True`，保留原始 rtype。避免任何多档字段，即使只需第一档也不能输入深度文件。输入须与指定产品、schema、供应商标识和有效名录相符。保留原始精度和真实缺口。仅完整常规交易时段或完整日线进入 History 并核验双副本。缺柱留在暂存库，不合成无成交柱，不用另一个产品补齐。
-- 启用外部请求前，核实实际产品、许可和供应商端硬费用限制。将以下获准字段合并到同一私有对象。省略不用的部分。历史逐批询价，只有明确批准免计量且报价为零才下载。不会用研究优先级扩大已批历史范围。实际可用日随授权和发布进度变化。每批最多 128 只，交付中出现 partial 或 not_found 时整批延期，15 分钟后可重试。
+- 启用外部请求前，核实实际产品、许可和供应商端硬费用限制。将以下获准字段合并到同一私有对象。省略不用的部分。历史逐批询价，只有明确批准免计量且报价为零才下载。不会用研究优先级扩大已批历史范围。实际可用日随授权和发布进度变化。每批最多 128 只。
+- 询价前按产品、交易日和标的在 `received` 登记应收数量。零回执的 `actual` 为 0，首条有效记录才绑定供应商合约。查询 `reconciliation` 可区分请求中、询价或下载失败、零记录（`missing`）、缺柱（`incomplete`）和映射异常（`partial`、`not_found`）。其他产品成功不清除这些缺口。缺柱可能源于无成交，缺少独立证据时仍为未知，禁止填零或封存。
+- 历史 DBN 映射异常时隔离对应标的，其余有效标的继续入库。已收齐的标的跳过重取，未齐的在本次请求 15 分钟后可重新询价。主机在报价后暂停时让出调度，恢复后重新询价。升级时写者按名录逐项复核旧批次和整日完成标记，保留原始回执与归档。可用[合成 DBN 用例](../../tests/test_ingest_databento_reconciliation.py)离线验证。
 
 ```json
 {
   "credential": "/private/databento-key",
   "unmetered_only": true,
-  "history_start": {"summary":"2018-01-01","daily":"2018-01-01","mini":"2023-03-01"},
+  "history_start": {"daily":"2018-01-01","mini":"2023-03-28"},
   "live": {"series":"mini","symbols":["ALL_SYMBOLS"],"schemas":["ohlcv-1m","tbbo"]},
   "hot": {"symbols":["TEST"],"hot_sessions":2,"max_bytes":536870912,"protected":[]}
 }
 ```
+
+若只回补日线，在 `history_start` 中只保留 `daily`，仍可用 `live` 订阅 MINI，完整分钟分区照常封存。实时信号匹配兼容 XNYS/NYSE、XNAS/NASDAQ、ARCX/ARCA 的双向别名，名录和分区保留原场所。
 
 实时必选 ohlcv-1m，可选 trades 及 mbp-1、tbbo 二选一。全市场实时范围不授予全市场细粒度落盘权限。保留供应商原生 side。启用 live 后可通过私有 `databento-l1.sock` 调用 `data_layer.databento.latest(base, history.series["mini"], "TEST", "tbbo", max_age_ms=5000)`。最多保留十万条各标的各流的最新值。重连清空，接收或事件过期、系列不符均无可用值。研究回放通过 `equity_dataset` 固定产品，旧 IB 拆股调整数据只读。
 
@@ -84,7 +87,7 @@ scripts/finance-ingest --data-root "$FERTILE_DATA_ROOT" seed-future --approved \
 
 持有者在生产机启用接收，并单独允许新增历史采集。研究计划与纯数据请求通过[同一需求清单](research-market-requirements.md)登记。生产机先查已验收投影、双份归档及本地收数。只有确认的缺口才能在许可范围内提级。许可、报价、历史服务健康度和实时负载仍由各自写者核对。已完成、取消或过期后撤销该请求的权重，保留其他请求、重试时钟和已收数据。
 
-- 美股和 ETF 按产品、版本、许可、交易日和标的合并，使用 `databento-v1.sqlite` 的 `interest`。SUMMARY 分钟和日线在纽约下一日后申请。MINI 分钟可在当日常规时段闭合后申请，实时订阅独立运行。仅下载已授权且费用预估为零的历史批次。同组已收齐的标的跳过下载，优先封存。每五个成功历史批次中有一批优先处理最早的普通缺口，每轮最多封存 100 个分区，持续提级时仍安排 20 个普通位置。
+- 美股和 ETF 按产品、版本、许可、交易日和标的合并，使用 `databento-v1.sqlite` 的 `interest`。SUMMARY 仅申请日线，最早在纽约下一日申请。MINI 分钟可在当日常规时段闭合后申请，实时订阅独立运行。仅下载已授权且费用预估为零的历史批次。同组已收齐的标的跳过下载，优先封存。每五个成功历史批次中有一批优先处理最早的普通缺口，每轮最多封存 100 个分区，持续提级时仍安排 20 个普通位置。
 - IBKR 只受理许可有效的指数和实际到期月。见[合约登记与执行](../market-contracts.md)及[身份核验](../../python/fertile_finance/data_layer/reference_demand.py)。`minutes-v1.sqlite` 中的 `task_demands` 与 `reference_terms` 一起记录临时优先级、规格摘要、conId 与期限。新任务无权扩大历史授权或变更常驻实时范围。归档读取再次核对当前授权、交易所、合约编号和数据版本。许可到期、缺证据或同名冲突时停止使用该项。基础订阅不授予跨设备发布权。
 - ThetaData 由期权写者接收独立的分产品需求。缺许可、未配置和未覆盖须保留原因。任何来源都不能靠补零或静默换源通过验收。
 

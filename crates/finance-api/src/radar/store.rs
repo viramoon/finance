@@ -4,7 +4,7 @@ use super::{Config, model::*, session::Clock};
 use crate::read_store;
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, NaiveDate, Timelike, Utc};
-use finance_collector::radar::{bars::Bar, valid_root};
+use finance_collector::radar::{bars::Bar, flow::RadarAlert, valid_root};
 use finance_ib::market::option_market_time;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -126,6 +126,16 @@ impl Archive {
         })
     }
 }
+// The remaining identity columns (session and millisecond) are explicit in
+// the ledger. Keep contract details and provider sequence out of cursors.
+fn alert_id(a: &RadarAlert) -> String {
+    let key = format!(
+        "{}:{}:{}:{}:{}:{}:{}",
+        a.root, a.expiry, a.strike, a.right, a.exchange, a.sequence, a.condition
+    );
+    format!("{:x}", Sha256::digest(key.as_bytes()))
+}
+
 pub(super) struct Journal(pub(super) Connection, pub(super) std::path::PathBuf);
 impl Journal {
     fn name(config: &Config) -> Result<String> {
@@ -162,26 +172,37 @@ impl Journal {
             CREATE TABLE IF NOT EXISTS minutes(
               session TEXT NOT NULL,symbol TEXT NOT NULL,end_minute INTEGER NOT NULL,value TEXT NOT NULL,
               PRIMARY KEY(session,symbol,end_minute)) WITHOUT ROWID;")?;
-        if conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 2 {
-            // Early local installations used the raw contract identity for
-            // ordering. Migrate it atomically, including duplicate replays.
+        let version = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
+        if version < 3 {
+            // V1 used raw identities, V2 hashes omitted the condition. Re-key
+            // both atomically so ordering and Web cursor validation agree.
             let tx = conn.unchecked_transaction()?;
+            let mut after = (String::new(), 0u32, String::new());
             loop {
                 let keys = tx
-                    .prepare("SELECT session,ms,id FROM alerts WHERE instr(id,':')>0 LIMIT 512")?
-                    .query_map([], |r| {
+                    .prepare(
+                        "SELECT session,ms,id,value FROM alerts
+                        WHERE (session,ms,id) > (?1,?2,?3) ORDER BY session,ms,id LIMIT 512",
+                    )?
+                    .query_map(params![after.0, after.1, after.2], |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, u32>(1)?,
                             r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
                         ))
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                if keys.is_empty() {
+                let Some((day, ms, id, _)) = keys.last() else {
                     break;
-                }
-                for (day, ms, key) in keys {
-                    let hash = format!("{:x}", Sha256::digest(key.as_bytes()));
+                };
+                after = (day.clone(), *ms, id.clone());
+                for (day, ms, key, value) in keys {
+                    let hash = alert_id(&serde_json::from_str(&value)?);
+                    // An updated key may reappear beyond this page.
+                    if hash == key {
+                        continue;
+                    }
                     tx.execute(
                         "UPDATE OR IGNORE alerts SET id=?4 WHERE session=?1 AND ms=?2 AND id=?3",
                         params![day, ms, key, hash],
@@ -192,41 +213,43 @@ impl Journal {
                     )?;
                 }
             }
-            // Preserve the extent of already observed prints even if an
-            // earlier process recorded no connection counters. Do not invent
-            // continuous coverage or infer a direction against condition flags.
-            tx.execute_batch("UPDATE alerts SET value=json_set(value,
+            if version < 2 {
+                // Preserve the extent of already observed prints even if an
+                // earlier process recorded no connection counters. Do not invent
+                // continuous coverage or infer a direction against condition flags.
+                tx.execute_batch("UPDATE alerts SET value=json_set(value,
                 '$.taker','unknown','$.inferred_dealer_change',NULL,
                 '$.kind','block','$.cluster_premium',NULL)
                 WHERE (json_extract(value,'$.condition')=145 AND json_extract(value,'$.taker')='sell')
                    OR (json_extract(value,'$.condition')=146 AND json_extract(value,'$.taker')='buy');")?;
-            let ranges = tx
-                .prepare("SELECT session,MIN(ms),MAX(ms) FROM alerts GROUP BY session")?
-                .query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, u32>(1)?,
-                        r.get::<_, u32>(2)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            for (day, start, end) in ranges {
-                use rusqlite::OptionalExtension;
-                let body:Option<String>=tx.query_row("SELECT value FROM entries WHERE session=?1 AND kind='coverage' AND key='recent'",
+                let ranges = tx
+                    .prepare("SELECT session,MIN(ms),MAX(ms) FROM alerts GROUP BY session")?
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, u32>(1)?,
+                            r.get::<_, u32>(2)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                for (day, start, end) in ranges {
+                    use rusqlite::OptionalExtension;
+                    let body:Option<String>=tx.query_row("SELECT value FROM entries WHERE session=?1 AND kind='coverage' AND key='recent'",
                     [&day],|r|r.get(0)).optional()?;
-                let mut coverage: super::alerts::RadarFlowCoverage = body
-                    .as_deref()
-                    .map(serde_json::from_str)
-                    .transpose()?
-                    .unwrap_or_default();
-                coverage.first_ms = Some(coverage.first_ms.unwrap_or(start).min(start));
-                coverage.last_ms = Some(coverage.last_ms.unwrap_or(end).max(end));
-                tx.execute(
-                    "INSERT OR REPLACE INTO entries VALUES(?1,'coverage','recent',?2)",
-                    params![day, serde_json::to_string(&coverage)?],
-                )?;
+                    let mut coverage: super::alerts::RadarFlowCoverage = body
+                        .as_deref()
+                        .map(serde_json::from_str)
+                        .transpose()?
+                        .unwrap_or_default();
+                    coverage.first_ms = Some(coverage.first_ms.unwrap_or(start).min(start));
+                    coverage.last_ms = Some(coverage.last_ms.unwrap_or(end).max(end));
+                    tx.execute(
+                        "INSERT OR REPLACE INTO entries VALUES(?1,'coverage','recent',?2)",
+                        params![day, serde_json::to_string(&coverage)?],
+                    )?;
+                }
             }
-            tx.pragma_update(None, "user_version", 2)?;
+            tx.pragma_update(None, "user_version", 3)?;
             tx.commit()?;
         }
         Ok(Self(conn, root.to_owned()))
@@ -394,11 +417,7 @@ pub(super) fn screen(
     daily(&continuous, day)
 }
 impl Journal {
-    pub fn append_alerts(
-        &self,
-        day: NaiveDate,
-        items: &[finance_collector::radar::flow::RadarAlert],
-    ) -> Result<()> {
+    pub fn append_alerts(&self, day: NaiveDate, items: &[RadarAlert]) -> Result<()> {
         if items.is_empty() {
             return Ok(());
         }
@@ -411,14 +430,14 @@ impl Journal {
             let mut put =
                 tx.prepare_cached("INSERT OR IGNORE INTO alerts VALUES(?1,?2,?3,?4,?5)")?;
             for a in items {
-                let id = format!(
-                    "{}:{}:{}:{}:{}:{}",
-                    a.root, a.expiry, a.strike, a.right, a.exchange, a.sequence
-                );
-                // The key is a stable tie-breaker. Never put contract details
-                // or a raw provider sequence in a pagination cursor.
-                let id = format!("{:x}", Sha256::digest(id.as_bytes()));
-                if put.execute(params![date, a.ms, id, a.symbol, serde_json::to_string(a)?])? == 1 {
+                if put.execute(params![
+                    date,
+                    a.ms,
+                    alert_id(a),
+                    a.symbol,
+                    serde_json::to_string(a)?
+                ])? == 1
+                {
                     *counts.entry(a.kind).or_default() += 1;
                 }
             }
@@ -427,11 +446,7 @@ impl Journal {
         tx.commit()?;
         Ok(())
     }
-    pub fn alerts(
-        &self,
-        day: NaiveDate,
-        symbol: Option<&str>,
-    ) -> Result<Vec<finance_collector::radar::flow::RadarAlert>> {
+    pub fn alerts(&self, day: NaiveDate, symbol: Option<&str>) -> Result<Vec<RadarAlert>> {
         let mut query=self.0.prepare(if symbol.is_some(){
             "SELECT value FROM alerts WHERE session=?1 AND symbol=?2 ORDER BY ms DESC,id DESC LIMIT 100"
         }else{

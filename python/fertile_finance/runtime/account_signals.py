@@ -125,7 +125,7 @@ def _bars(db, feed, session, now, count, name, asset):
 
     require(Equity.supports(name), "source_unavailable")
     symbol, venue = name.split(".")
-    venue = {"XNAS": "NASDAQ", "XNYS": "NYSE", "ARCX": "ARCA"}.get(venue, venue)
+    venues = {"XNAS": "NASDAQ", "XNYS": "NYSE", "ARCX": "ARCA"}
     key = feed, str(session.day), symbol
     info = db.execute(
         """SELECT venue,asset,definition,instrument,bound_ns,expected FROM received
@@ -134,8 +134,10 @@ def _bars(db, feed, session, now, count, name, asset):
     ).fetchone()
     require(
         info
-        and tuple(info[:2]) == (venue, asset)
+        and venues.get(info[0], info[0]) == venues.get(venue, venue)
+        and info[1] == asset
         and info[2]
+        and info[3] is not None
         and info[3] > 0
         and info[4] <= now
         and info[5] == (session.closes - session.opens) // MINUTE,

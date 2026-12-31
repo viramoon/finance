@@ -218,6 +218,63 @@ mod tests {
     }
 
     #[test]
+    fn journal_keeps_distinct_conditions_once_per_execution() {
+        let dir = tempdir().unwrap();
+        let day = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let journal = Journal::open(dir.path(), &cfg()).unwrap();
+        let block = example(day, 9);
+        let mut sweep = block.clone();
+        sweep.condition = 95;
+        sweep.kind = PrintKind::Sweep;
+        let batch = [block, sweep];
+        journal.append_alerts(day, &batch).unwrap();
+        journal.append_alerts(day, &batch).unwrap();
+        let rows = journal.alerts(day, None).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows.iter().map(|r| r.condition).collect::<BTreeSet<_>>(),
+            BTreeSet::from([18, 95])
+        );
+    }
+
+    #[test]
+    fn v2_rekeys_entire_batch_before_appending_replayed_alerts() {
+        use sha2::{Digest, Sha256};
+        let dir = tempdir().unwrap();
+        let cfg = cfg();
+        let day = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let events: Vec<_> = (0..513).map(|n| example(day, n)).collect();
+        {
+            let journal = Journal::open(dir.path(), &cfg).unwrap();
+            let tx = journal.0.unchecked_transaction().unwrap();
+            for a in &events {
+                let raw = format!("SYNTH:{}:80:P:12:{}", a.expiry, a.sequence);
+                let id = format!("{:x}", Sha256::digest(raw));
+                tx.execute(
+                    "INSERT INTO alerts VALUES (?1,?2,?3,?4,?5)",
+                    params![
+                        day.to_string(),
+                        a.ms,
+                        id,
+                        a.symbol,
+                        serde_json::to_string(a).unwrap()
+                    ],
+                )
+                .unwrap();
+            }
+            tx.pragma_update(None, "user_version", 2).unwrap();
+            tx.commit().unwrap();
+        }
+        let journal = Journal::open(dir.path(), &cfg).unwrap();
+        journal.append_alerts(day, &events).unwrap();
+        let count: i64 = journal
+            .0
+            .query_row("SELECT count(*) FROM alerts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 513);
+    }
+
+    #[test]
     fn old_ledger_identity_is_migrated_once_and_never_used_as_a_cursor() {
         let dir = tempdir().unwrap();
         let cfg = cfg();

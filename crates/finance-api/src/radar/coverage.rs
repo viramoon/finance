@@ -2,6 +2,7 @@
 //! a broker request, opens an archive, or infers trades from OI, quotes or Greeks.
 mod final_session;
 mod gaps;
+mod mini;
 mod option;
 use crate::read_values::{GapReason, GapSpan};
 #[cfg(test)]
@@ -196,14 +197,23 @@ impl Day {
 }
 
 impl CoverageQuery {
+    fn mini_symbol(&self) -> Option<&str> {
+        self.symbol.strip_prefix("EQUS.MINI:")
+    }
+
     fn valid(&self, today: NaiveDate) -> bool {
+        let root = self.mini_symbol().unwrap_or(&self.symbol);
         let valid_contract = match (&self.expiry, &self.strike, self.right.as_deref()) {
+            (None, None, None) if self.mini_symbol().is_some() => {
+                !finance_ib::market::dated_candidate(root) && reference_kind(root).is_none()
+            }
             (None, None, None) => {
                 !finance_ib::market::dated_candidate(&self.symbol)
                     || reference_kind(&self.symbol).is_some()
             }
             (Some(exp), Some(s), Some("C" | "P")) => {
-                future_spec(&self.symbol).is_none()
+                self.mini_symbol().is_none()
+                    && future_spec(&self.symbol).is_none()
                     && !finance_ib::market::dated_candidate(&self.symbol)
                     && *exp >= NaiveDate::from_ymd_opt(2007, 1, 1).unwrap()
                     && *exp <= NaiveDate::from_ymd_opt(9999, 12, 31).unwrap()
@@ -213,7 +223,7 @@ impl CoverageQuery {
             }
             _ => false,
         };
-        valid_root(&self.symbol)
+        valid_root(root)
             && valid_contract
             && self.start >= NaiveDate::from_ymd_opt(2007, 1, 1).unwrap()
             && self.end <= today
@@ -251,10 +261,14 @@ impl CoverageQuery {
         let mut start = OPEN;
         let mut extra = 0;
         let mut has_bars = false;
+        let mini = self
+            .mini_symbol()
+            .map(|symbol| mini::Ledger::new(db, symbol, &access, now))
+            .transpose()?;
         if self.expiry.is_some() {
             asset = "option";
             (start, extra, has_bars) = option::settings(db, &self.symbol)?;
-        } else {
+        } else if mini.is_none() {
             let granted: bool = db.query_row(
                 "SELECT version=1 AND ib_license=? FROM handoff WHERE id=1",
                 [access.license.as_str()],
@@ -311,6 +325,7 @@ impl CoverageQuery {
                 detail: self.detail == Some(date),
                 bars: Vec::new(),
             };
+            let mut receipt = None;
             if close != 0 {
                 if self.outside(date, final_bound.is_some()) {
                     day.state = "outside";
@@ -321,6 +336,8 @@ impl CoverageQuery {
                     if self.expiry.is_some() {
                         day.option_gaps.resize(day.mask.len(), None);
                         option::load(&self, db, &mut day, has_bars)?;
+                    } else if let Some(ledger) = &mini {
+                        receipt = ledger.load(&mut day)?;
                     } else {
                         underlying::load(&self, db, &mut day, asset)?;
                         if let Some((_, limit)) = final_bound {
@@ -333,11 +350,14 @@ impl CoverageQuery {
                     }
                 }
             }
-            days.push(day.finish(now, self.expiry.is_some(), &mut bars, &mut gap_spans, extra)?);
+            let mut row =
+                day.finish(now, self.expiry.is_some(), &mut bars, &mut gap_spans, extra)?;
+            row.receipt = receipt;
+            days.push(row);
         }
         Ok(MinuteCoverage {
             access,
-            symbol: self.symbol,
+            symbol: self.mini_symbol().unwrap_or(&self.symbol).to_owned(),
             asset: asset.into(),
             expiry: self.expiry,
             strike: self.strike,
@@ -377,6 +397,12 @@ pub(crate) async fn minute_coverage(
     let research_root = app.research_root.clone();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        if q.mini_symbol().is_some() {
+            let access = cfg.mini.as_ref().context("MINI disabled")?;
+            let db = options::open_ledger(&dir, "databento-v1.sqlite")?;
+            // The other sources' watermarks and receipts do not cover MINI.
+            return q.load(&db, &cfg, now, access.clone());
+        }
         let is_opt = q.expiry.is_some();
         let (db, access) = if is_opt {
             let policy = &cfg.theta.as_ref().context("options disabled")?.access;

@@ -128,7 +128,8 @@ def reserve(journal, binding, now, expires, base):
         if (
             db is not None
             and db.execute(
-                "SELECT 1 FROM received WHERE feed=? AND day=? AND symbol=?",
+                """SELECT 1 FROM received WHERE feed=? AND day=? AND symbol=?
+                   AND (actual>0 OR archive IS NOT NULL)""",
                 (b.series.identity, str(b.part.day), b.part.asset.symbol),
             ).fetchone()
         ):

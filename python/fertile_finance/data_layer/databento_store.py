@@ -13,6 +13,12 @@ from time import time_ns
 from ..core.epoch import unix_nanos
 from ..core.market_protocol import DecimalText
 from .databento_hot import SECOND, integer, ohlcv, validate_dataset
+from .equity_products import (
+    CHANNEL as CHANNEL,
+    MINI as MINI,
+    START as START,
+    SUMMARY as SUMMARY,
+)
 from .history_archive import History
 from .history_partitions import (
     MINUTE,
@@ -29,9 +35,7 @@ from .ingest_minutes import NY, session_for, stamp
 from .ingest_universe import SYMBOL, listing, table
 
 STORE = "databento-v1.sqlite"
-SUMMARY, MINI = "equs.summary", "equs.mini"
 DAY = 86400 * SECOND
-START = {SUMMARY: date(2018, 1, 1), MINI: date(2023, 3, 1)}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS definitions (
@@ -63,6 +67,22 @@ CREATE TABLE IF NOT EXISTS interest (
 CREATE TABLE IF NOT EXISTS deferred (
  feed TEXT, marker TEXT, retry_after INTEGER, PRIMARY KEY(feed,marker)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS reconciliation (
+ feed TEXT, day TEXT, symbol TEXT, reason TEXT, retry_after INTEGER,
+ PRIMARY KEY(feed,day,symbol)
+) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS first_receipt AFTER UPDATE OF actual ON received
+WHEN NEW.actual=1 AND NEW.actual<NEW.expected BEGIN
+ UPDATE reconciliation SET reason='incomplete' WHERE reason='missing'
+   AND feed=NEW.feed AND day=NEW.day AND symbol=NEW.symbol;
+END;
+CREATE TRIGGER IF NOT EXISTS reconciled AFTER UPDATE OF actual ON received
+WHEN NEW.actual=NEW.expected BEGIN
+ DELETE FROM reconciliation WHERE feed=NEW.feed AND day=NEW.day AND symbol=NEW.symbol;
+END;
+CREATE TABLE IF NOT EXISTS history_progress (
+ feed TEXT PRIMARY KEY, batches INTEGER
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS archive_review (
  feed TEXT, day TEXT, symbol TEXT, reason TEXT, PRIMARY KEY(feed,day,symbol)
 ) WITHOUT ROWID;
@@ -80,8 +100,7 @@ def check(series: Series):
         series.source != "databento"
         or series.product not in START
         or series.basis != "raw_unadjusted"
-        or series.channel not in ("bars.1m", "bars.1d")
-        or (series.product == MINI and series.channel != "bars.1m")
+        or series.channel != CHANNEL[series.product]
     ):
         raise ValueError("wrong Databento series or price basis")
 
@@ -287,6 +306,50 @@ def ready(base: Path, series: Series, symbol: str, day: date):
         )
 
 
+def _bind(db, series, secret, symbol, day, now, instrument):
+    ref = definition(db, secret, symbol, day, now)
+    session = session_for(day)
+    expected = (
+        1 if series.channel == "bars.1d" else (session.closes - session.opens) // MINUTE
+    )
+    primary = series.identity, str(day), symbol
+    identity = ref["venue"], ref["asset"], ref["version"], instrument, expected
+    # A request alone proves neither the instrument ID nor a single bar.
+    # Only an empty reservation may be rebound by the first accepted record.
+    db.execute(
+        """INSERT INTO received
+           (feed,day,symbol,venue,asset,definition,instrument,expected,bound_ns)
+           VALUES(?,?,?,?,?,?,?,?,?)
+           ON CONFLICT DO UPDATE SET venue=excluded.venue, asset=excluded.asset,
+           definition=excluded.definition, instrument=excluded.instrument,
+           expected=excluded.expected, bound_ns=excluded.bound_ns
+           WHERE actual=0 AND instrument IS NULL AND archive IS NULL""",
+        (*primary, *identity, now),
+    )
+    if instrument is None:
+        return
+    prior = db.execute(
+        """SELECT venue,asset,definition,instrument,expected,archive FROM received
+           WHERE feed=? AND day=? AND symbol=?""",
+        primary,
+    ).fetchone()
+    if prior[:-1] != identity:
+        raise ValueError("identity changed during equity session")
+    return prior["archive"] is not None
+
+
+def reserve(db, series, secret, day, symbols, now):
+    """Record the approved scope before the quote, including zero receipts."""
+    for symbol in symbols:
+        _bind(db, series, secret, symbol, day, now, None)
+        db.execute(
+            """INSERT OR REPLACE INTO reconciliation
+               SELECT feed,day,symbol,'pending',? FROM received
+               WHERE feed=? AND day=? AND symbol=? AND actual<expected""",
+            (now + 900 * SECOND, series.identity, str(day), symbol),
+        )
+
+
 def stage(
     db, series: Series, secret: bytes, rows, *, now: int, requested: date | None = None
 ) -> int:
@@ -297,25 +360,7 @@ def stage(
 
     @lru_cache(maxsize=50000)
     def opened(symbol, day, instrument):
-        ref = definition(db, secret, symbol, day, now)
-        session = session_for(day)
-        expected = 1 if daily else (session.closes - session.opens) // MINUTE
-        primary = feed, str(day), symbol
-        identity = ref["venue"], ref["asset"], ref["version"], instrument, expected
-        db.execute(
-            """INSERT OR IGNORE INTO received
-               (feed,day,symbol,venue,asset,definition,instrument,expected,bound_ns)
-               VALUES(?,?,?,?,?,?,?,?,?)""",
-            (*primary, *identity, now),
-        )
-        prior = db.execute(
-            """SELECT venue,asset,definition,instrument,expected,archive FROM received
-               WHERE feed=? AND day=? AND symbol=?""",
-            primary,
-        ).fetchone()
-        if prior[:-1] != identity:
-            raise ValueError("identity changed during equity session")
-        return prior["archive"] is not None
+        return _bind(db, series, secret, symbol, day, now, instrument)
 
     inserted = 0
     observed_day = datetime.fromtimestamp(unix_nanos(now) // SECOND, NY).date()

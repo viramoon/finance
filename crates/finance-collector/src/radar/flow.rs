@@ -145,38 +145,48 @@ struct Book {
     ask: D,
 }
 
+// The session and contract are scoped by Tape and Key. Match the remaining
+// columns in the archived prints and the historical trade/quote pairs.
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct PrintKey {
+    ms: u32,
+    sequence: i64,
+    exchange: u16,
+    condition: u16,
+}
+
 // Separate buy and sell windows. Each accepted leg has a matching entry
 // in the same bounded FIFO used for retransmission detection.
 #[derive(Default)]
 struct Window {
-    prints: VecDeque<(u32, i64, u16, D)>,
+    prints: VecDeque<(PrintKey, D)>,
     venues: BTreeMap<u16, usize>,
     gross: D,
 }
 impl Window {
     fn pop(&mut self) {
-        if let Some((_, _, venue, amount)) = self.prints.pop_front() {
+        if let Some((print, amount)) = self.prints.pop_front() {
             self.gross = self.gross.saturating_sub(amount);
-            if let Some(count) = self.venues.get_mut(&venue) {
+            if let Some(count) = self.venues.get_mut(&print.exchange) {
                 *count -= 1;
                 if *count == 0 {
-                    self.venues.remove(&venue);
+                    self.venues.remove(&print.exchange);
                 }
             }
         }
     }
-    fn record(&mut self, t: &Trade<'_>, premium: D, threshold: D) -> Option<String> {
-        let ts = t.ms_of_day;
+    fn record(&mut self, print: PrintKey, premium: D, threshold: D) -> Option<String> {
+        let ts = print.ms;
         // A late trade can still be an individual block, but the aggregate
         // attached to it must never contain later exchange timestamps.
-        if self.prints.back().is_some_and(|p| p.0 > ts) {
+        if self.prints.back().is_some_and(|(p, _)| p.ms > ts) {
             return None;
         }
-        while self.prints.front().is_some_and(|p| ts - p.0 > 500) {
+        while self.prints.front().is_some_and(|(p, _)| ts - p.ms > 500) {
             self.pop();
         }
-        self.prints.push_back((ts, t.sequence, t.exchange, premium));
-        *self.venues.entry(t.exchange).or_default() += 1;
+        self.prints.push_back((print, premium));
+        *self.venues.entry(print.exchange).or_default() += 1;
         self.gross = self.gross.saturating_add(premium);
         if self.venues.len() < 2 || self.gross < threshold {
             return None;
@@ -197,7 +207,7 @@ pub struct Tape {
     seen: HashSet<PrintId>,
     queue: VecDeque<PrintId>,
 }
-type PrintId = (Key, u32, i64, u16);
+type PrintId = (Key, PrintKey);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum FrameState {
@@ -422,7 +432,13 @@ impl Tape {
             return None;
         }
         let price = decimal(t.price)?;
-        let id = (key.clone(), ts, t.sequence, t.exchange);
+        let print = PrintKey {
+            ms: ts,
+            sequence: t.sequence,
+            exchange: t.exchange,
+            condition: t.condition,
+        };
+        let id = (key.clone(), print);
         if !self.seen.insert(id.clone()) {
             return Some(FrameState::Ignored);
         }
@@ -433,10 +449,7 @@ impl Tape {
             self.seen.remove(&old);
             if let Some(pair) = self.windows.get_mut(&old.0) {
                 for w in &mut *pair {
-                    if w.prints
-                        .front()
-                        .is_some_and(|p| (p.0, p.1, p.2) == (old.1, old.2, old.3))
-                    {
+                    if w.prints.front().is_some_and(|(p, _)| *p == old.1) {
                         w.pop();
                     }
                 }
@@ -523,7 +536,7 @@ impl Tape {
                     self.windows.remove(&key);
                 }
                 let pair = self.windows.entry(key.clone()).or_default();
-                pair[usize::from(side == TakerSide::Sell)].record(&t, premium, rules.threshold)
+                pair[usize::from(side == TakerSide::Sell)].record(print, premium, rules.threshold)
             }
         };
         if premium < rules.threshold && cluster.is_none() {

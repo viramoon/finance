@@ -19,7 +19,7 @@ from fertile_finance.data_layer.ingest_archive import (
     read_sessions,
     decode_session_frames,
 )
-from fertile_finance.data_layer.source_plan import Access, Request, SUMMARY, MINI
+from fertile_finance.data_layer.source_plan import Access, Request, SUMMARY_DAILY, MINI
 from fertile_finance.data_layer import databento as equity
 from fertile_finance.data_layer import databento_feed as feed
 from fertile_finance.data_layer import databento_store as storage
@@ -101,7 +101,7 @@ class Equities(unittest.TestCase):
         self.cfg: dict = dict(
             version=1,
             history=history,
-            series=list(series),
+            series=["mini", "daily"],
             definitions=write(
                 self.base / "defs.csv",
                 f"symbol,venue,asset,since,until,available_ns,version\nEXAMPLE,XNYS,etf,2025-01-01,2025-07-03,{SESSION.opens},d1\n",
@@ -114,6 +114,7 @@ class Equities(unittest.TestCase):
         self.history = History(Path(history))
         self.mini = self.history.series["mini"]
         self.summary = self.history.series["summary"]
+        self.daily = self.history.series["daily"]
 
     def ingest(self):
         write(self.config, self.cfg)
@@ -121,7 +122,7 @@ class Equities(unittest.TestCase):
 
     def test_distinct_streams_exact_prices_daily_and_dual_copies(self):
         files = []
-        for alias, volume in (("mini", 17), ("summary", 123), ("daily", 777)):
+        for alias, volume in (("mini", 17), ("daily", 777)):
             dataset = self.history.series[alias].product.upper()
             rows = [minute(i, volume) for i in range(210)]
             if alias == "daily":
@@ -139,64 +140,124 @@ class Equities(unittest.TestCase):
         self.cfg["files"] = files
         with localcontext() as ctx:
             ctx.prec = 3
-            self.assertEqual(self.ingest(), dict(bars=421, published=3, hot=0))
+            self.assertEqual(self.ingest(), dict(bars=211, published=2, hot=0))
         self.assertEqual(self.ingest(), dict(bars=0, published=0, hot=0))
         self.assertFalse((self.base / "minutes-v1.sqlite").exists())
         src = Sources(self.base, self.history, None)
-        for dataset, volume in (("equs.summary", "123"), ("equs.mini", "17")):
-            need = Need("databento", "EXAMPLE", DAY, "1m", dataset)
-            data = src.resolve(need, None, time_ns())
-            self.assertIsNotNone(data)
-            assert data is not None
-            self.assertEqual(data.metadata["dataset"], dataset)
-            self.assertEqual(data.metadata["basis"], "raw_unadjusted")
-            rows = list(data.rows)
-            self.assertEqual(len(rows), 210)
-            self.assertEqual(rows[0]["volume"], volume)
-            self.assertEqual(rows[0]["open"], "12.000000001")
-            selected = SUMMARY if dataset == "equs.summary" else MINI
-            grants = [
-                Access(f, LicensePolicy("synthetic", False, False, False, True), True)
-                for f in (SUMMARY, MINI)
-            ]
-            request = Request(
-                "EXAMPLE.XNYS",
-                AssetKind.ETF,
-                DAY,
-                DAY,
-                time_ns(),
-                feed=selected,
-                basis="raw_unadjusted",
+        native = src.resolve(
+            Need("databento", "EXAMPLE", DAY, "1d", "equs.summary"), None, time_ns()
+        )
+        assert native is not None
+        self.assertEqual(native.metadata["expected"], 1)
+        self.assertEqual([row["volume"] for row in native.rows], ["777"])
+        dataset, volume = "equs.mini", "17"
+        need = Need("databento", "EXAMPLE", DAY, "1m", dataset)
+        data = src.resolve(need, None, time_ns())
+        self.assertIsNotNone(data)
+        assert data is not None
+        self.assertEqual(data.metadata["dataset"], dataset)
+        self.assertEqual(data.metadata["basis"], "raw_unadjusted")
+        rows = list(data.rows)
+        self.assertEqual(len(rows), 210)
+        self.assertEqual(rows[0]["volume"], volume)
+        self.assertEqual(rows[0]["open"], "12.000000001")
+        grants = [
+            Access(f, LicensePolicy("synthetic", False, False, False, True), True)
+            for f in (SUMMARY_DAILY, MINI)
+        ]
+        request = Request(
+            "EXAMPLE.XNYS",
+            AssetKind.ETF,
+            DAY,
+            DAY,
+            time_ns(),
+            feed=MINI,
+            basis="raw_unadjusted",
+        )
+        with (
+            patch.object(self.history, "_fetch", side_effect=AssertionError),
+            patch.object(self.history, "published", side_effect=AssertionError),
+            patch.object(feed, "Historical", side_effect=AssertionError),
+        ):
+            plan = plan_minutes(
+                self.base,
+                self.history,
+                request,
+                access=grants,
+                checked_ns=time_ns(),
             )
-            with (
-                patch.object(self.history, "_fetch", side_effect=AssertionError),
-                patch.object(self.history, "published", side_effect=AssertionError),
-                patch.object(feed, "Historical", side_effect=AssertionError),
-            ):
-                plan = plan_minutes(
-                    self.base,
-                    self.history,
-                    request,
-                    access=grants,
-                    checked_ns=time_ns(),
-                )
-                ((partition, frames),) = read_sessions(
-                    self.base,
-                    self.history,
-                    request.key,
-                    DAY,
-                    DAY,
-                    plan=plan,
-                    access=grants,
-                )
-                self.assertEqual(partition.series.product, dataset)
-                self.assertEqual(
-                    decode_session_frames(frames)[0][571]["volume"], volume
-                )
+            ((partition, frames),) = read_sessions(
+                self.base,
+                self.history,
+                request.key,
+                DAY,
+                DAY,
+                plan=plan,
+                access=grants,
+            )
+            self.assertEqual(partition.series.product, dataset)
+            self.assertEqual(decode_session_frames(frames)[0][571]["volume"], volume)
         for folder in ("first", "second"):
-            self.assertEqual(len(list((self.base / folder).rglob("*.parquet"))), 3)
+            self.assertEqual(len(list((self.base / folder).rglob("*.parquet"))), 2)
         with storage.store(self.base) as db:
             self.assertFalse(db.execute("SELECT 1 FROM bars").fetchall())
+
+    def test_summary_minute_rejected_before_sdk_or_import(self):
+        self.cfg.update(
+            series=["summary"], history_start={"summary": str(DAY)}, unmetered_only=True
+        )
+        with patch.object(feed, "sdk", side_effect=AssertionError):
+            with self.assertRaisesRegex(ValueError, "wrong Databento series"):
+                self.ingest()
+        self.assertFalse((self.base / storage.STORE).exists())
+        with self.assertRaises(ValueError):
+            Need("databento", "EXAMPLE", DAY, "1m", "equs.summary")
+        with self.assertRaisesRegex(ValueError, "outside_lifecycle"):
+            storage.key(self.mini, "EXAMPLE", date(2023, 3, 27))
+        self.assertEqual(
+            storage.key(self.mini, "EXAMPLE", date(2023, 3, 28))[1], "2023-03-28"
+        )
+
+    def test_first_closed_bar_reads_either_venue_spelling_without_changing_identity(
+        self,
+    ):
+        from fertile_finance.runtime.account_signals import _bars
+        from fertile_finance.runtime.execution_checks import Halt
+
+        venues = (("XNYS", "NYSE"), ("XNAS", "NASDAQ"), ("ARCX", "ARCA"))
+        roster = Path(self.cfg["definitions"])
+        text = roster.read_text().splitlines()[0] + "\n"
+        rows = []
+        for pair in venues:
+            for venue in pair:
+                symbol = "S" + venue
+                text += f"{symbol},{venue},etf,2025-01-01,,{SESSION.opens},d1\n"
+                rows.append(dict(minute(0), symbol=symbol))
+        write(roster, text)
+        self.ingest()
+        now = SESSION.opens + MINUTE
+        with storage.store(self.base) as db:
+            storage.stage(db, self.mini, self.history.secret, rows, now=now)
+            for pair in venues:
+                for stored in pair:
+                    symbol = "S" + stored
+                    args = (db, self.mini.identity, SESSION, now, 1)
+                    results = [
+                        _bars(*args, f"{symbol}.{venue}", "etf") for venue in pair
+                    ]
+                    self.assertEqual(results[0], results[1])
+                    self.assertEqual(results[0][0][0].volume, 7)
+                    mismatch = "XNAS" if "XNAS" not in pair else "XNYS"
+                    with self.assertRaisesRegex(Halt, "source_unavailable"):
+                        _bars(*args, f"{symbol}.{mismatch}", "etf")
+                    with self.assertRaisesRegex(Halt, "source_unavailable"):
+                        _bars(*args, f"{symbol}.{stored}", "stock")
+                    self.assertEqual(
+                        db.execute(
+                            "SELECT venue FROM received WHERE symbol=?", (symbol,)
+                        ).fetchone()[0],
+                        stored,
+                    )
 
     def test_point_in_time_evidence_delisting_and_damage(self):
         self.ingest()
@@ -227,17 +288,19 @@ class Equities(unittest.TestCase):
                 [minute(i) for i in range(209)],
                 now=CLOSE,
             )
-            storage.stage(
-                db,
-                self.summary,
-                self.history.secret,
-                [dict(minute(209), dataset="EQUS.SUMMARY")],
-                now=time_ns(),
-            )
-        for alias in ("mini", "summary"):
-            self.assertIsNone(
-                equity.resolve(self.base, self.history, alias, "EXAMPLE", DAY)
-            )
+            with self.assertRaises(ValueError):
+                storage.stage(
+                    db,
+                    self.summary,
+                    self.history.secret,
+                    [dict(minute(209), dataset="EQUS.SUMMARY")],
+                    now=time_ns(),
+                )
+        self.assertIsNone(
+            equity.resolve(self.base, self.history, "mini", "EXAMPLE", DAY)
+        )
+        with self.assertRaises(ValueError):
+            equity.resolve(self.base, self.history, "summary", "EXAMPLE", DAY)
         for row in (
             dict(minute(0), volume=1),
             dict(minute(0), instrument_id=9),
@@ -270,7 +333,7 @@ class Equities(unittest.TestCase):
         self.ingest()
         now = time_ns()
         with patch.object(storage, "time_ns", return_value=now):
-            for alias in ("mini", "summary", "daily"):
+            for alias in ("mini", "daily"):
                 series = self.history.series[alias]
                 for who, weight, ttl in [("normal", 300, 4), ("urgent", 900, 2)]:
                     equity.demand(
@@ -288,12 +351,12 @@ class Equities(unittest.TestCase):
             remaining = list(db.execute("SELECT task,priority,expires FROM interest"))
             self.assertEqual(
                 [tuple(row) for row in remaining],
-                [("normal", 300, now + 4 * storage.DAY)] * 3,
+                [("normal", 300, now + 4 * storage.DAY)] * 2,
             )
             today = feed._next_request(db, self.history.secret, self.mini, DAY, CLOSE)
             self.assertIsNotNone(today)
             self.assertIsNone(
-                feed._next_request(db, self.history.secret, self.summary, DAY, CLOSE)
+                feed._next_request(db, self.history.secret, self.daily, DAY, CLOSE)
             )
             storage.stage(
                 db,
@@ -315,7 +378,7 @@ class Equities(unittest.TestCase):
                 0,
             )
             self.assertEqual(
-                db.execute("SELECT COUNT(*) FROM interest").fetchone()[0], 2
+                db.execute("SELECT COUNT(*) FROM interest").fetchone()[0], 1
             )
 
     def test_research_is_local_and_never_authorizes_payment(self):

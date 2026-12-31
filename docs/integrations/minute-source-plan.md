@@ -8,7 +8,7 @@
 
 ## 入口与边界
 
-遵循 [ADR-0298](../adr/ADR-0298-three-source-l1.md)。新股票请求用 `source_plan.Request` 明确 `feed=SUMMARY` 或 `feed=MINI`、`basis="raw_unadjusted"` 和截止时间。将同一授权的 `access` 与 `checked_ns` 交给 `ingest_archive.plan_minutes`，按本地签名回执固定 `ObjectRef`。将同一 `plan` 和授权传入 `read_sessions`。无绑定或缺本地证据时不得偷偷联网或跨流补齐。旧 `seed`、`broker` 参数仅用于已落盘分段账本。未指定 feed 的旧计划可描述通用缺口，不代表授予 IB 股票下载权。
+遵循 [ADR-0298](../adr/ADR-0298-three-source-l1.md)。新股票分钟请求用 `source_plan.Request` 明确 `feed=MINI`、`basis="raw_unadjusted"` 和截止时间。将同一授权的 `access` 与 `checked_ns` 交给 `ingest_archive.plan_minutes`，按本地签名回执固定 `ObjectRef`。将同一 `plan` 和授权传入 `read_sessions`。无绑定或缺本地证据时不得偷偷联网或跨流补齐。旧 `seed`、`broker` 参数仅用于已落盘分段账本。未指定 feed 的旧计划可描述通用缺口，不代表授予 IB 股票下载权。
 
 `Request.from_f1` 可从已有 F1 标的与闭合柱能力取得源、产品和供应商代码，拒绝无对应映射的标的。代码能力由下表登记，主机配置来自 `Access.configured`，有效许可来自 `Access.policy` 及获准操作 `operations`，实际覆盖来自逐段可见的 `Candidate`。四项相互独立。应从可信目录与授权快照构造候选和权限，读取时重新提供当前权限。请求的模拟时点与许可校验时点分开传入。
 
@@ -17,8 +17,8 @@
 | 来源与产品 | 流与口径 | 时段、频率、操作与用途 | 状态 |
 | --- | --- | --- | --- |
 | Databento underlying | ohlcv-1m，未复权，成交量覆盖未知 | 股票、ETF 正常时段 1m，历史研究和回测 | 只读既有种子 |
-| Databento equs.summary | ohlcv-1m、ohlcv-1d，未复权综合量 | 常规时段 1m 和日线，T+1 | 2018 起，按授权回补和研究 |
-| Databento equs.mini | ohlcv-1m，未复权观测量 | 常规时段 1m | 2023-03 起，实盘和日内回测同源 |
+| Databento equs.summary | 仅 ohlcv-1d，未复权综合量 | T+1，价格限常规时段，成交量含盘前盘后（`volume_hours=extended`） | 2018 起，按授权回补和研究 |
+| Databento equs.mini | ohlcv-1m，未复权观测量 | 常规时段 1m | 2023-03-28 起，实盘和日内回测同源 |
 | Databento equs.mini | mbp-1、tbbo、trades | 实时和近 12 个月 L1 历史计划 | 实时按需，历史仅 hot_cache |
 | Databento equs.mini | ohlcv-1s | 受限本地历史 | hot_cache，禁止远端和默认回测 |
 | IBKR underlying | TRADES，拆股调整 | 股票与 ETF 旧分区 | 仅读取 |

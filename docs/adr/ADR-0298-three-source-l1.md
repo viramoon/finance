@@ -14,9 +14,11 @@
 
 ## 决策与备选
 
+[规格勘误 #446](https://github.com/viramoon/finance/issues/446) 删除原表中的 SUMMARY 分钟授权。[SUMMARY 规格](https://databento.com/docs/datasets/equs-summary)未列出 `ohlcv-1m`，盘中统计不能还原分钟 OHLCV。MINI 下限采用[产品公告](https://databento.com/blog/databento-us-equities-mini-now-available)日期，未以付费账户核验。
+
 | 资产 | 唯一新增采集源 | 可核对的口径 |
 | --- | --- | --- |
-| 全美股票、ETF | Databento US Equities Standard | SUMMARY 从 2018 起按 T+1 取综合量 1m/1d。MINI 从 2023-03 起取 1m，盘中和日内回测均锁 MINI，原生 side 不推断。Definitions 以当时可见的有效期含退市记录，行动、因子独立版本化 |
+| 全美股票、ETF | Databento US Equities Standard | SUMMARY 从 2018 起按 T+1 取日线，价格限常规时段，综合量含盘前盘后。MINI 从 2023-03-28 起取 1m，盘中和日内回测均锁 MINI，原生 side 不推断。Definitions 以当时可见的有效期含退市记录，行动、因子独立版本化 |
 | 美股和指数期权 | ThetaData Options Pro | 本机 Terminal 独占流。实收 trade_quote、option.1m、日链、公布日 OI、EOD 与二阶 Greeks 保留各自可见时刻与授权 |
 | 到期月期货、指数、宽度 | IBKR | 最多 100 条共享线扣 reserve 后静态订阅。分别批准实时清单和历史起点，禁自动换月 |
 

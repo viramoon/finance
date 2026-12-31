@@ -186,6 +186,8 @@ WAL 的 `records[].event` 和投影的 `record.event` 保留原始 `schema_versi
 
 `GET /api/v1/market/radar/option-overlay` 的底层、交易根、资产类别、参考来源和金额覆盖见[合约手册](market-contracts.md)。响应可带同期可见的 `term_structure` 与 `smile_points`。`GET /api/v1/market/radar/coverage` 及研究元数据可带 UTC 半开区间 `gap_spans`。只有明确时段和许可证据才能给出缺口原因，查询不启动新订阅。
 
+分钟覆盖可传产品限定代码，例如 `symbol=EQUS.MINI%3ASPY&start=2025-07-03&end=2025-07-03&detail=2025-07-03`。只需雷达的独立 `mini` 展示许可。返回原代码 `SPY` 和 `databento/equs.mini` 授权。读取 `databento-v1.sqlite` 中同许可、同版本的常规时段观测量，按绑定时可见的名录核对。完整归档显示释放标记和原回执，不打开冷存储。零行及部分回执保留未知缺口和已记录的重试时间。没有确认无成交的证据时不补零。MINI 不提供 IB 水位，逐日回执中的尝试次数和研究快照字段为缺省值，不能据此判断实际次数和发布状态。未限定代码仍用于原 IB 底层及 ThetaData 期权查询，拒绝 SUMMARY 分钟和跨产品补齐。
+
 ## 主图行情与指标
 
 | 请求 | 响应 |

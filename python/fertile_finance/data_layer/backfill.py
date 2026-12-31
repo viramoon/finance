@@ -146,7 +146,8 @@ def _state(path):
     return state
 
 
-def _failure(exc: Exception) -> str:
+def failure(exc: Exception) -> str:
+    """Closed status shared by the dispatch receipt and product-specific ledgers."""
     code = (
         getattr(exc, "status_code", None)
         or getattr(exc, "status", None)
@@ -233,7 +234,7 @@ def dispatch(source: str):
                 _record(status, state, str(exc))
             raise
         except Exception as exc:
-            outcome = _failure(exc)
+            outcome = failure(exc)
             with suppress(OSError):
                 _record(
                     status, state, outcome, retry_after=getattr(exc, "retry_after", 0)
