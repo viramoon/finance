@@ -83,7 +83,7 @@ def _step(node):
     return step
 
 
-def _evaluation(spec):
+def _settings(spec):
     strategies = tuple(
         Strategy(
             item["label"],
@@ -94,7 +94,7 @@ def _evaluation(spec):
         )
         for item in spec["strategies"]
     )
-    obj = Evaluation(
+    return Evaluation(
         spec["factor"],
         horizons=tuple(spec["horizons"]),
         annual_periods=spec["annual_periods"],
@@ -110,6 +110,10 @@ def _evaluation(spec):
         holding_bars=spec.get("holding_bars", 1),
         sparse=spec.get("sparse", False),
     )
+
+
+def _evaluation(spec):
+    obj = _settings(spec)
     require(
         encode(obj.spec()) == encode(spec),
         "unsupported replay evaluation or local objective",

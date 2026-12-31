@@ -228,6 +228,30 @@ r.review(verdict=decision, finding=finding, counterexample=counterexample,
 
 用 `dataclasses.replace` 更新原声明的假设、预期与 `change`，再调用 `ws.test`。保持问题与文档版本，下一轮会引用前一轮摘要。先检查 `ws.recoverable()`。待计算时按原声明恢复或用 `study.abort` 说明原因、反例、下一步和两项反馈。待复核时直接读 `study.result()`，避免重复拟合。登记前的输入校验错误不会进入执行失败计数，也应写入下轮反馈。
 
+### 从本机原始声明继续
+
+只有登记研究的私有工作区保有原始声明和完整路径。先确认数据许可、研究任务锁和原有处理范围。读取、恢复和重建中间值均不创建新意向、不重新搜索或训练，不产生候选授权。
+
+```python
+from dataclasses import replace
+
+s = ws.study(study_id)
+plan = s.declaration(1)                 # 原始登记，含输入固定版本和搜索范围
+prior = s.result(1)
+chosen = prior.metrics.get("factor_search", {}).get("selected")
+values = prior.recompute()             # 按已选参数和原对齐日期重建，只留在内存
+base = s.idea(1)                       # 本例全部使用内置计算
+variant = replace(base, change="只改变默认持有期",
+                  evaluate=replace(base.evaluate, holding_bars=3))
+```
+
+- `s.declaration()`、`s.idea()` 默认选择最近完成的轮次，含待评议、拒用和证据不足的历史。先看 `s.status()`。已登记但未完成时单独用 `pending=True`，不能同时给轮号。撤回的轮次可核对声明，没有可复算的完成结果。只接收交接文件时，声明只含数据引用和样本描述。比较、预测和交接登记都不能转换成 `Idea`。
+- `plan["graph"]` 是原设计。训练胜者见 `prior.metrics` 和适用时的 `prior.series["frozen_graph"]`。读回会重新检查登记、父轮、固定输入、清洗凭据和许可。观察用途、旧缺值处理、真实输入与模型仍须在执行时通过完整复核。复算与中断续跑沿用原缺值处理。恢复出的设计作为新轮提交时采用当期规则。
+- 原图有本机函数时，按登记的算法摘要提供自己的原函数，例如 `s.idea(1, functions={key: original_step})`。步骤用 `algorithm`，本机目标和评分用 `local`，附表用 `reports` 中的指纹。未提供或指纹不符即停止。不会从记录加载代码。指纹不能保证外部依赖和运行环境一致。
+- `prior.recompute(functions=...)` 只重建中间值，不需要附表回调，不改写已有报告。也可显式传入原声明 `prior.recompute(original_idea)`。只有派生新设计且明确舍弃旧附表时用 `s.idea(1, omit_reports=True)`，不能借此更改中断的登记。历史中没有可核验指纹的附表不能按函数表找回。
+- 恢复的是已解析的 `Source` 和实际生效的策略参数。加列需显式核对字段投影和许可。旧记录不区分费用、仓位和止损的继承或明示，恢复后命名策略保留各自登记值。改变共同参数时逐项确认各策略的 `settings`、持有期和压力梯度。检查 `plan_digests`、`transfer_requests` 是否仍适用，不能将旧引用当作新批准。
+- 确认前一轮已复核、没有未决登记、假设和预算仍适用，才显式调用 `ws.test(variant)`。这会登记新一轮，包含搜索时会按新声明再次运行。相同开发样本的重复验证不增加独立证据。
+
 ## 神经网络和调仓
 
 `ws.plan_neural(src, id=..., title=..., question=..., hypothesis=..., method=..., change=..., expected=..., target="volatility", train_bars=600, purge_bars=1, validation_bars=150, hidden_dims=(4,8), effects={"volatility":("risk_cap","0.02")})` 登记训练前缀、隔离段、选模段与技术门槛。先查返回的 `plan.estimate`，再用 `ws.test_neural(plan.key)`。候选用选择段 Huber 损失排序，后续评分区间独立于本次拟合与选模。基准只利用已完全到期的目标。技术门槛通过不代表交易有价值。
