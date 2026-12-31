@@ -169,6 +169,27 @@ if fit["selected"]:
 
 在获准阅读的 Web 副本中，查看「同日配对复核」说明。若预览未能展示这张表，规则变化会标在「附表展示范围」。未配对清单过长时，说明只列出能完整显示的条目和省略项数，原工作区保留完整的 `r.metrics["paired"]["skipped"]`。
 
+### 验证日历复用与分折持仓空间
+
+在原工作区打开已出结果的轮次。用 `r.validation_overlap()` 核对本课题更早的轮次，包含结论被否决的试验。需要纳入其他课题时，在 `others` 列表中明确给出同工作区更早登记的结果。只核对已留存的验证路径，不重跑试验、不加载额外附表、不拼接收益，不改变 `r.compare` 的严格配对要求。
+
+```python
+r = ws.study(study_id).result()
+check = r.validation_overlap(others=[ws.study(other_id).result(1)])
+print(check["status"], check["checked"], check["excluded"])
+print(check["sessions"], check["horizons"].get("7"))
+for fold in r.fold_capacity()["folds"]:
+    for trial in fold["strategies"]:
+        if not trial["fits"]:
+            print(fold["start"], fold["periods"], trial["label"], trial["holding_bars"])
+```
+
+- 每轮按归档声明复核全部输入和当前许可。主数据须为同一标的、版本、摘要、频率、可见时钟及截止时点。允许移动样本边界。重复指定同一轮只计一次。接收副本、事后观察、缺失路径、旧归档缺少完整信号时点或失权等情况均不能确认重叠。
+- `sessions` 按信号和结算时点成对去重。未评分、未成交和持仓被边界拦截的日期仍在验证日历中。`horizons` 只列实际评估的期限，按信号和到期时点另算，去掉尾端尚未到期的窗口。`scored` 和 `missing` 分别是本轮已评分和缺分的成熟窗口数。历史轮次没有评估该期限或缺少完整的到期证据时，该期限单独标明缺口。
+- `current` 是本轮窗口数，`prior_total` 和 `prior_unique` 分别是已核对历史的总数和去重数，`seen` 与 `unseen` 只回答本轮有多少窗口在指定历史中出现过或没出现过。例如三轮各 42 期且日期相同，历史总数为 126，去重后仍为 42。未见不能证明样本独立，也无法排除在其他课题、训练或选参中使用过这些时段。
+- 顶层 `status` 描述结算日历，每个期限有自己的状态。`checked` 表示所选历史可核对，`partial` 表示仅核对了一部分，此时只列已确认的正数重叠，`unseen` 为空。`no_history` 表示未指定或没有更早轮次，`unavailable` 表示证据不足。用 `reason` 或 `excluded` 看原因。遇到 `permission_denied` 先核对许可，`source_unavailable` 表示原始输入无法定位。空值不表示零重叠。
+- `r.fold_capacity()` 按原有扩展窗口的首末结算时点核对每折实际期数 `periods`。每个方案保留当时的持有期 `holding_bars` 和成交数 `trades`。`possible_starts` 只计算能在折内完成整笔持仓的起点数，尚未考虑信号、资金和已持仓约束。14 期的折放不下 15 期持仓，此时 `fits=False`。若 `fits=True` 但零成交，还须检查入场条件。未做分折或证据不足时返回 `status="unavailable"` 和原因。
+
 ### 同日费率对照与极端交易日
 
 `Evaluation.focus` 指定主方案名称。省略时选第一个自定义方案，没有自定义方案时选高值入场。一次 `ws.test(idea)` 复用成本敏感性试算，按每档单边基点对所有方案执行完整模拟，含止损、仓位、费用和资金路径。各方案原先单独设置的费用只在这组对照里统一。选定对照前写明证伪条件。
