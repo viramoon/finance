@@ -1,11 +1,13 @@
 """Publish validated as-of partitions. Authority stays on the trusted hosts."""
 
 from dataclasses import asdict, dataclass
+from importlib import import_module
 import json
 from pathlib import Path
 import time
 
 from ...core.research_plan import (
+    MAX_MARKS,
     MAX_PART,
     MAX_RECORD,
     TEMPLATE,
@@ -141,6 +143,54 @@ def load_plan(folder: Folder, key: str) -> Plan:
     return Plan.load(folder.require(f"plan-{check_digest(key)}.json"), key)
 
 
+def parquet_panel(data: bytes) -> list:
+    """Decode the approved daily input on the publisher, before creating the worker."""
+    # research_snapshot.py is part of the byte-pinned daily worker. Its legacy
+    # reader cannot manage the lifetime of background reads on newer PyArrow.
+    pa = import_module("pyarrow")
+    pq = import_module("pyarrow.parquet")
+    stamp = pa.timestamp("us", tz="UTC")
+    fields = {
+        "decision_ts": stamp,
+        "asset_id": pa.string(),
+        "close": pa.decimal128(34, 16),
+        "observation_ts": stamp,
+        "first_available_ts": stamp,
+        "is_member": pa.bool_(),
+        "membership_effective_ts": stamp,
+        "membership_available_ts": stamp,
+    }
+    with (
+        pa.BufferReader(data) as reader,
+        pq.ParquetFile(reader, pre_buffer=False) as parquet,
+    ):
+        schema = parquet.schema_arrow
+        if (
+            parquet.metadata.num_rows > MAX_MARKS
+            or schema.names != list(fields)
+            or any(schema.field(k).type != v for k, v in fields.items())
+        ):
+            raise ValueError("Unsupported Parquet schema or row count")
+        rows = {}
+        for batch in parquet.iter_batches(batch_size=1024, use_threads=False):
+            for row in batch.to_pylist():
+                if None in row.values():
+                    raise ValueError("Null cells are not supported")
+                decision = row["decision_ts"].isoformat()
+                rows.setdefault(decision, []).append(
+                    [
+                        row["asset_id"],
+                        format(row["close"], "f"),
+                        row["observation_ts"].isoformat(),
+                        row["first_available_ts"].isoformat(),
+                        row["is_member"],
+                        row["membership_effective_ts"].isoformat(),
+                        row["membership_available_ts"].isoformat(),
+                    ]
+                )
+    return [[stamp, sorted(marks)] for stamp, marks in sorted(rows.items())]
+
+
 def prepare(
     *,
     parquet: Path | None = None,
@@ -157,7 +207,7 @@ def prepare(
     attempt_seconds: int = 600,
     expires_at: int,
 ) -> Study:
-    from ...data_layer.research_snapshot import parquet_panel, parts
+    from ...data_layer.research_snapshot import parts
 
     if parquet is None:
         rows = synthetic(seed)

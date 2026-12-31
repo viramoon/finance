@@ -46,6 +46,8 @@
 
 研究端读取已核验的 Parquet 分区时只解码所选列，发布端读取获准的日线面板时每批最多处理 1024 行。两处都从内存字节读取，在本次调用内关闭预取和列并行，成功、校验拒绝或读取异常时均释放读取器和输入缓冲区。这样短进程退出时不会留下仍在读取该缓冲区的后台任务。其他任务的 Arrow 线程池设置保持不变。
 
+日线面板由[发布端](../python/fertile_finance/runtime/research/publish.py)在核对许可、价格口径和来源摘要后读取。旧的 `data_layer/research_snapshot.py` 随日线计算包逐字节锁定，保留原文件复验历史任务。不要直接调用其中的旧 Parquet 入口。
+
 ### 许可门禁与三阶段幂等发布协议
 
 1. **前置许可门禁（License Gate）**：写入任何字节前执行 `_enforce_license_gate` 与 `validate_dataset_export`。导出至 `research_node_cross_device` 要求 `cross_device=True` 且 `derive_allowed=True`；导出至 `hosted_colab` 额外要求 `hosted_colab=True` 且许可在有效期内、未撤销。违规时抛出携带结构化 `.diagnostics` 的 `SnapshotLicenseGateError`，目标目录保持零写入。
@@ -224,7 +226,7 @@ PYTHONPATH=python python3 -B -S -m fertile_finance.data_layer.drive_library_migr
 
 ## 4. 本地离线验证命令
 
-单测与故障注入用例位于 [`tests/test_drive_research_snapshot_and_migration.py`](../tests/test_drive_research_snapshot_and_migration.py)。先激活已安装 `pyarrow` 的独立环境。第一条命令用 `-S` 验证纯标准库路径。第二条检查真实 Parquet 读取参数和关闭行为，应通过两项测试。若显示跳过，请核对当前解释器是否能导入 `pyarrow`。
+单测与故障注入用例位于 [`tests/test_drive_research_snapshot_and_migration.py`](../tests/test_drive_research_snapshot_and_migration.py)。先激活已安装 `pyarrow` 的独立环境。第一条命令用 `-S` 验证纯标准库路径。第二条检查真实 Parquet 读取参数和关闭行为，应通过三项测试。若显示跳过，请核对当前解释器是否能导入 `pyarrow`。
 
 ```bash
 PYTHONPATH=python python3 -B -S -m unittest discover -s tests -p "test_drive_research_snapshot_and_migration.py" -v

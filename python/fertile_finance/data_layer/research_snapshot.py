@@ -143,6 +143,8 @@ def parquet_panel(data: bytes) -> list:
     """Accept only an already-approved, as-of projection, never a live catalog."""
     pa = import_module("pyarrow")
     pq = import_module("pyarrow.parquet")
+    parquet = pq.ParquetFile(pa.BufferReader(data))
+    schema = parquet.schema_arrow
     stamp = pa.timestamp("us", tz="UTC")
     fields = {
         "decision_ts": stamp,
@@ -154,34 +156,29 @@ def parquet_panel(data: bytes) -> list:
         "membership_effective_ts": stamp,
         "membership_available_ts": stamp,
     }
-    with (
-        pa.BufferReader(data) as reader,
-        pq.ParquetFile(reader, pre_buffer=False) as parquet,
+    if (
+        parquet.metadata.num_rows > MAX_MARKS
+        or schema.names != list(fields)
+        or any(schema.field(k).type != v for k, v in fields.items())
     ):
-        schema = parquet.schema_arrow
-        if (
-            parquet.metadata.num_rows > MAX_MARKS
-            or schema.names != list(fields)
-            or any(schema.field(k).type != v for k, v in fields.items())
-        ):
-            raise ValueError("Unsupported Parquet schema or row count")
-        rows = {}
-        for batch in parquet.iter_batches(batch_size=1024, use_threads=False):
-            for row in batch.to_pylist():
-                if None in row.values():
-                    raise ValueError("Null cells are not supported")
-                decision = row["decision_ts"].isoformat()
-                rows.setdefault(decision, []).append(
-                    [
-                        row["asset_id"],
-                        format(row["close"], "f"),
-                        row["observation_ts"].isoformat(),
-                        row["first_available_ts"].isoformat(),
-                        row["is_member"],
-                        row["membership_effective_ts"].isoformat(),
-                        row["membership_available_ts"].isoformat(),
-                    ]
-                )
+        raise ValueError("Unsupported Parquet schema or row count")
+    rows = {}
+    for batch in parquet.iter_batches(batch_size=1024):
+        for row in batch.to_pylist():
+            if None in row.values():
+                raise ValueError("Null cells are not supported")
+            decision = row["decision_ts"].isoformat()
+            rows.setdefault(decision, []).append(
+                [
+                    row["asset_id"],
+                    format(row["close"], "f"),
+                    row["observation_ts"].isoformat(),
+                    row["first_available_ts"].isoformat(),
+                    row["is_member"],
+                    row["membership_effective_ts"].isoformat(),
+                    row["membership_available_ts"].isoformat(),
+                ]
+            )
     return [[stamp, sorted(marks)] for stamp, marks in sorted(rows.items())]
 
 

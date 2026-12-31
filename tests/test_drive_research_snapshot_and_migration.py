@@ -68,7 +68,7 @@ from fertile_finance.data_layer.research_drive_snapshot import (
     has_pyarrow,
     pull_research_partitions,
 )
-from fertile_finance.data_layer.research_snapshot import parquet_panel
+from fertile_finance.runtime.research.publish import parquet_panel
 
 
 DAY_NS = 86_400_000_000_000
@@ -342,6 +342,42 @@ class ResearchParquetReadTests(unittest.TestCase):
             with self.subTest(size=len(payload)), self.track("iter_batches"):
                 with self.assertRaises(ValueError):
                     parquet_panel(payload)
+
+    def test_publisher_uses_the_scoped_reader_after_approval(self):
+        from fertile_finance.core.research_plan import digest, encode
+        from fertile_finance.runtime.research.publish import prepare
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "daily.parquet"
+            path.write_bytes(self.payload)
+            grant = Path(tmp) / "approval"
+            grant.touch(mode=0o600)
+            expiry = 4_102_444_800
+            grant.write_bytes(
+                encode(
+                    dict(
+                        record_local=True,
+                        derive_non_display=True,
+                        redistribute=False,
+                        prices_comparable=True,
+                        retain_research_outputs=True,
+                        source_sha256=digest(self.payload),
+                        calendar_sha256=digest(encode([self.when.isoformat()])),
+                        expires_at=expiry,
+                        evidence="synthetic test",
+                        price_basis="unadjusted",
+                    )
+                )
+            )
+            # One valid session reaches the split, but cannot form a study.
+            with self.track("iter_batches", batch_size=1024):
+                with self.assertRaisesRegex(ValueError, "Insufficient sessions"):
+                    prepare(
+                        parquet=path,
+                        grant=grant,
+                        expires_at=expiry,
+                        price_basis="unadjusted",
+                    )
 
 
 class DriveResearchSnapshotTests(unittest.TestCase):
