@@ -3,6 +3,9 @@
 import asyncio
 from decimal import Decimal
 from dataclasses import replace
+from pathlib import Path
+import subprocess
+import sys
 from time import time, time_ns
 import unittest
 from unittest.mock import patch
@@ -311,6 +314,56 @@ class PureData(unittest.TestCase):
         self.assertEqual(self.tick()["ready"], 1)
         self.assertEqual(self.client.resume(new["ticket"])["rows"], 210)
         self.assertFalse(Volume(f.base / "holdout").list_files())
+
+    def test_feedback_cli_reads_real_progress_without_collector_dependencies(self):
+        from fertile_finance.runtime.lab_files import encode as lab_bytes
+        from fertile_finance.runtime.strategy_lab import dispatch
+
+        ticket = self.client.ensure("cold-read", **self.line)["ticket"]
+        # Start with the source tree and standard library only, like an isolated reader.
+        reader = """
+import sys
+sys.path.insert(0, sys.argv.pop(1))
+from fertile_finance.runtime.strategy_lab import main
+code = main()
+for module in ("fertile_finance.runtime.research.market_inputs", "exchange_calendars", "pyarrow", "pandas"):
+    if module in sys.modules:
+        raise RuntimeError(module)
+sys.exit(code)
+"""
+        for state in ("pending", "ready"):
+            if state == "ready":
+                self.inputs.ingest("summary")
+            result = process_requests(
+                self.owner,
+                self.box,
+                self.output,
+                self.state.root,
+                lab_root=self.work.root,
+            )
+            self.assertEqual(result[state], 1)
+            view = dispatch(self.work.root, "feedback", {})
+            (transfer,) = view["transfers"]
+            self.assertEqual((transfer["request"], transfer["state"]), (ticket, state))
+            child = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    "-S",
+                    "-c",
+                    reader,
+                    str(Path(__file__).resolve().parents[1] / "python"),
+                    "feedback",
+                ],
+                env={"FERTILE_LAB_ROOT": str(self.work.root)},
+                cwd=self.work.root,
+                input=b"{}",
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertEqual(child.returncode, 0, child.stderr.decode())
+            self.assertEqual(child.stdout, lab_bytes(view))
 
     def test_coverage_uses_the_verified_route_and_does_not_trust_arbitrary_fields(self):
         from fertile_finance.runtime.strategy_lab import dispatch
