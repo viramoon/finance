@@ -172,6 +172,13 @@ def prepare(
             **base,
         )
         program = decode(task.canonical_bytes())
+        if previous is not None:
+            # Reproduce the original intent byte for byte, but never resume a
+            # changed plan just because its input is still the same.
+            original = q.ref.to_dict()
+            legacy = dict(program, universe_ref=original, dataset_refs=[original])
+            if digest(previous) == digest(legacy):
+                program = previous
     plan = dict(
         schema="research-forecast.v1",
         inputs={"primary": q.pin()},

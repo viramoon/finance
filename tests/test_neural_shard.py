@@ -349,3 +349,163 @@ class RemoteProtocol(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SimulationPlanIdentity(unittest.TestCase):
+    """Use real published development manifests, including their original version types."""
+
+    def setup_source(self, version):
+        from fertile_finance.runtime.unified import Workspace
+        from unified_fixture import seed, source
+
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        seed(root, n=180, version=version)
+        ws = Workspace(root)
+        return ws, source(version=version)
+
+    def build(self, q):
+        import time
+
+        return sim.make_plan(
+            q.manifest,
+            instrument=q.request.instrument,
+            timestamps=[row[0] for row in q.sessions()[:121]],
+            train_bars=86,
+            validation_bars=30,
+            purge_bars=5,
+            warmup=8,
+            hidden_dims=(1,),
+            epochs=1,
+            research_id="offline-identity",
+            request_id="tiny-cpu",
+            expires_at=int(time.time()) + 3600,
+        )
+
+    def test_builder_estimate_queue_approval_and_import_agree(self):
+        from fertile_finance.core.study_v4 import StudyRequestV4
+        from fertile_finance.runtime.lab_files import load
+        from fertile_finance.runtime.research.agent_sdk import ResearchAgentSDK
+        from fertile_finance.runtime.unified import models
+
+        for original, wire in (("1", 1), (1, 1), ("1.0.0", "1.0.0")):
+            with self.subTest(version=original):
+                ws, src = self.setup_source(original)
+                q = ws.query(src)
+                plan = self.build(q)
+                self.assertEqual(q.manifest.envelope.ref.version, original)
+                loaded = StudyRequestV4.load(plan.canonical_bytes(), plan.key)
+                self.assertEqual(loaded.dataset_refs[0].version, wire)
+                self.assertEqual(loaded.universe_ref.version, wire)
+                sdk = ResearchAgentSDK(
+                    ws.root / "isolated-queue", dev_transport=ws.transport
+                )
+                self.assertEqual(sdk.estimate(plan)["data"]["request_digest"], plan.key)
+                self.assertEqual(
+                    sdk.submit(plan, mode="publish")["data"]["digest"], plan.key
+                )
+                self.assertTrue(sdk.track(plan.key)["ok"])
+                sim.approve(ws.root, plan, confirm_local_simulation=True)
+                first = sim.run(ws.root, plan.key)
+                self.assertEqual(first["sessions_started"], 1)
+                self.assertEqual(
+                    sim.run(ws.root, plan.key), dict(first, sessions_started=0)
+                )
+                models.import_simulation(
+                    ws.root, q, plan.key, id="tiny", version="1.0.0"
+                )
+                record = load(ws.root / "models" / "tiny" / "1.0.0" / "record.json")
+                self.assertEqual(record["data"]["version"], original)
+                self.assertEqual(record["metadata"]["digest"], first["model_sha256"])
+
+    def test_input_identity_and_existing_approval_are_not_interchangeable(self):
+        from fertile_finance.core.study_v4 import StudyRequestV4
+        from fertile_finance.runtime.unified import models
+
+        ws, src = self.setup_source("1")
+        q = ws.query(src)
+        plan = StudyRequestV4.compile(self.build(q).canonical_bytes())
+        legacy = replace(plan, universe_ref=q.ref, dataset_refs=(q.ref,))
+        self.assertNotEqual(plan.key, legacy.key)
+        with self.assertRaises(ValueError):
+            sim.approve(ws.root, legacy, confirm_local_simulation=True)
+        self.assertFalse((ws.root / "approvals").exists())
+        sim.approve(ws.root, plan, confirm_local_simulation=True)
+        approval = ws.root / "approvals" / (plan.key + ".json")
+        original = approval.read_bytes()
+        with self.assertRaises((ValueError, FileNotFoundError)):
+            sim.run(ws.root, legacy.key)
+        first = sim.run(ws.root, plan.key)
+        self.assertEqual(approval.read_bytes(), original)
+        model = decode((ws.root / first["model_path"]).read_bytes())
+        payload = plan.to_canonical_dict()
+        ref = payload["universe_ref"]
+        for wrong in (
+            q.ref.to_dict(),
+            dict(ref, version="2"),
+            dict(ref, version=True),
+            dict(ref, id="synthetic/other"),
+            dict(ref, digest="sha256:" + "a" * 64),
+        ):
+            changes = [dict(universe_ref=wrong), dict(dataset_refs=[wrong])]
+            if wrong != q.ref.to_dict():
+                changes.append(dict(universe_ref=wrong, dataset_refs=[wrong]))
+            for fields in changes:
+                with (
+                    self.subTest(fields=fields),
+                    self.assertRaisesRegex(ValueError, "prefix"),
+                ):
+                    models._import(
+                        ws.root,
+                        q,
+                        model,
+                        id="changed",
+                        version="1.0.0",
+                        expected_sha256=first["model_sha256"],
+                        loss_limit="1",
+                        venue="simulated_colab",
+                        plan={**payload, **fields},
+                    )
+
+    def test_prior_unified_registration_resumes_without_rewriting_frozen_evidence(self):
+        from fertile_finance.runtime.unified import neural
+        from test_unified_forecasts import ARGS, REVIEW
+
+        ws, src = self.setup_source("1")
+        original = sim.make_plan
+
+        def old_builder(manifest, **kwargs):
+            built = original(manifest, **kwargs)
+            ref = manifest.envelope.ref
+            return replace(built, universe_ref=ref, dataset_refs=(ref,))
+
+        args = {**ARGS, "venue": "simulated_colab"}
+        with patch.object(sim, "make_plan", side_effect=old_builder):
+            job = ws.plan_neural(src, **args)
+            first = neural.simulate(ws, job.key, confirm_local_simulation=True)
+        pending = ws.study("forecast").pending()
+        assert pending is not None
+        self.assertEqual(pending["plan"]["program"]["universe_ref"]["version"], "1")
+        model = (
+            ws.root / "models" / "forecast" / first["ref"]["version"] / "record.json"
+        )
+        original_record = model.read_bytes()
+        with self.assertRaisesRegex(ValueError, "different intent"):
+            ws.plan_neural(src, **{**args, "epochs": 3})
+        self.assertEqual(ws.plan_neural(src, **args).key, job.key)
+        self.assertEqual(ws.study("forecast").pending(), pending)
+        again = neural.simulate(ws, job.key, confirm_local_simulation=True)
+        self.assertEqual(again, dict(first, sessions_started=0))
+        received = ws.test_neural(job.key)
+        received.review(**REVIEW)
+        replay = ws.replay_neural(
+            "forecast",
+            1,
+            change="cost",
+            hypothesis="cost effect",
+            expected="identical model",
+            method="no fees",
+            cost_bps="0",
+            effects={"volatility": ("risk_cap", "0.02")},
+        )
+        self.assertEqual(replay.metrics["model"], received.metrics["model"])
+        self.assertEqual(model.read_bytes(), original_record)
