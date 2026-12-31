@@ -20,6 +20,7 @@ def main():
     for command in ("pending", "study"):
         c = commands.add_parser(command)
         c.add_argument("id")
+    commands.add_parser("neural-status").add_argument("key")
     sim = commands.add_parser("simulate-neural")
     sim.add_argument("key")
     sim.add_argument("--confirm-local-simulation", action="store_true", required=True)
@@ -41,6 +42,21 @@ def main():
             )
         except Exception as exc:
             sys.stderr.buffer.write(account_strategies.operator_error(cli.action, exc))
+            return 2
+        sys.stdout.buffer.write(encode(value))
+        return 0
+    if cli.action == "neural-status":
+        try:
+            value = Workspace(cli.root).neural_status(cli.key)
+        except (OSError, ValueError):
+            sys.stderr.buffer.write(
+                encode(
+                    dict(
+                        state="unavailable",
+                        next_step="请核对私有工作区和登记时的 plan.key。托管队列请另查 track。",
+                    )
+                )
+            )
             return 2
         sys.stdout.buffer.write(encode(value))
         return 0

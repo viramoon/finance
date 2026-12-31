@@ -1319,6 +1319,21 @@ class Workspace:
             **options,
         )
 
+    def neural_status(self, key) -> dict:
+        """Inspect a local forecast intent without consuming any result or dispatching."""
+        from ...data_layer.research_drive_snapshot import LocalDirectoryTransport
+        from .neural import status
+
+        require(
+            self._transport is None
+            or (
+                type(self._transport) is LocalDirectoryTransport
+                and self._transport.root == self.root / "dev"
+            ),
+            "use the private, local development mirror",
+        )
+        return status(self.root, key)
+
     def test_neural(self, key):
         """Fit a local plan or consume an operator-verified model. Never dispatch a job."""
         from .neural import run

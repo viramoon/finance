@@ -13,11 +13,11 @@ PYTHONPATH=python python3 -B -m fertile_finance.runtime.unified \
   --confirm-local-simulation
 ```
 
-3. 研究员用 `ws.test_neural(plan.key)` 取回结果。核对 `simulation_complete`、模拟标记和候选模型。多宽度试验可在「模型宽度对照」核对所有候选和选中项。跨会话查看用 `ws.study(id).result(number)`。保留[训练与演练凭证](hosted-neural.md)，失败时先核对凭证，禁止删除后重跑。
+3. 研究员用 [`ws.neural_status(plan.key)` 查询](unified-research.md#按登记查询神经网络进度)。`awaiting_receipt` 时等待操作者，`receipt_ready` 时调用 `ws.test_neural(plan.key)` 做本地评估。核对操作者回执的 `simulation_complete`、模拟标记和候选模型。多宽度试验可在「模型宽度对照」核对所有候选和选中项。跨会话查看用 `ws.study(id).result(number)`。保留[训练与演练凭证](hosted-neural.md)，失败时先核对凭证，禁止删除后重跑。
 
 ## 投递托管计算
 
-1. 研究者另行登记未过期且明确指定 `execution_venue=hosted_colab` 的 `research.v4` 计划。`ResearchAgentSDK.submit(..., mode="publish")` 返回的 `published` 只确认本地队列登记。由获准发布者将规范计划写入 `research-in/plans/<plan.key>.json`，读回并核对摘要。审批、密钥和执行程序不得随计划上传。
+1. 研究者另行登记未过期且明确指定 `execution_venue=hosted_colab` 的 `research.v4` 计划。`ResearchAgentSDK.submit(..., mode="publish")` 返回的 `published` 只确认本地队列登记。用 `ResearchAgentSDK.track(plan.key)` 查询该队列，勿将 v4 计划摘要传给只认本机研究意向的 `ws.neural_status`。由获准发布者将规范计划写入 `research-in/plans/<plan.key>.json`，读回并核对摘要。审批、密钥和执行程序不得随计划上传。
 2. 生产机持有者按[主机准入](https://github.com/viramoon/fertile/blob/main/docs/research-acceptance.md)核对访问范围、数据许可、费用、程序及启用状态。隔离调度器只接受独立绑定的列计算或[受管神经训练](hosted-neural.md)。遇到 `program_required`、许可不足或缺数，记录阻断原因并停止。不得改派常驻节点、旧任务包或手工控制端。
 3. 在 `research-out/computations/<program.key>/reports/<plan.key>.json` 核对计算用途和输入，结合全部分片、控制器本机核验凭证和正常释放记录确认 `computation_verified`。计量结算、研究验收和交易授权分别核对。详见[派单、核验与回收](#researchv4-多会话-colab-gpu-并行派单两阶段锁定自举与孤儿会话清道夫)。
 

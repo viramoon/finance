@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, replace
 from decimal import Decimal
+import sqlite3
 import time
 
 from ...core.research_plan import decode
@@ -9,9 +10,9 @@ from ...core.study_v4 import StudyRequestV4
 from ...domain import hosted_neural as nn
 from ...domain.forecast_evaluation import score_forecasts, pair_forecasts
 from ..lab_files import digest, load, locked, optional, store
-from . import models
-from .data import PRICE, Query, from_pin, require
-from .forms import SHA, numeric, reference, related
+from . import ledger as history, models
+from .data import INPUT_ERRORS, PRICE, Query, from_pin, local, require
+from .forms import SHA, numeric, reference, related, slug
 from .forecast_reports import exhibits
 from . import presentation
 from .evidence import cleaning_exhibits
@@ -226,12 +227,149 @@ def _request(workspace, key):
     )
     plan = pending["plan"]
     q = from_pin(workspace.transport, plan["inputs"]["primary"])
+    return ledger, plan, q, _reference(info, key)
+
+
+def _reference(info, key):
     version = "candidate-" + key[:20]
     if "version" in info:
         version = "0.0.0-" + version
         require(info["version"] == version, "changed model version")
-    ref = reference(info["id"], version)
-    return ledger, plan, q, ref
+    return reference(info["id"], version)
+
+
+_NEXT = {
+    "local_ready": "本机待计算。按原意向调用 test_neural，无需另行派单。",
+    "awaiting_receipt": "尚无本机模拟回执。向操作员核对原意向，勿重复登记。",
+    "receipt_ready": "本机模拟回执核对通过。按原意向调用 test_neural 完成本地评估。",
+    "review": "评估已完成。用 study.result(number) 重读结果并复核，无需再算。",
+    "reviewed": "该轮已复核。按轮次重读原结果，复核结论不代表正式采信。",
+    "aborted": "该意向已撤回。核对撤回原因，勿重试原意向。",
+    "interrupted": "已有失败记录。先核对 study.pending()，按原意向恢复或记录撤回。",
+    "expired": "原计划已过期。请核对原记录和许可，勿用旧回执继续。",
+    "unverified": "工作区或会话账本尚未稳定。稍后只读重查，不能据此推断执行失败。",
+    "invalid_evidence": "原登记、输入许可或回执证据未通过核对。请操作员核查，勿重派。",
+}
+
+
+def _pending(root, key, plan, request, ref, failures):
+    q = from_pin(local(root), plan["inputs"]["primary"])
+    if plan.get("reuse"):
+        _replay_model(root, plan, q)
+    if request is None or plan.get("reuse"):
+        return "interrupted" if failures else "local_ready"
+    if request.expires_at <= int(time.time()):
+        return "expired"
+    try:
+        receipt = load(root / "neural-receipts" / f"{key}.json")
+    except FileNotFoundError:
+        return "interrupted" if failures else "awaiting_receipt"
+    from ..research.neural_sim import verify_receipt
+
+    require(
+        set(receipt)
+        == {"status", "venue", "intent", "request", "program", "ref", "model"},
+        "unexpected receipt fields",
+    )
+    model, record = _registered_model(root, plan, ref, q)
+    _match_receipt(receipt, request, key, plan, ref, model, record)
+    verify_receipt(
+        root, request, program_sha256=receipt["program"], model_sha256=receipt["model"]
+    )
+    return "receipt_ready"
+
+
+def _status(root, info, key, result):
+    folder = root / "studies" / slug(info["id"])
+    ref = _reference(info, key)
+    intent = history._read(folder, key)
+    require(
+        info["intent"] == key and intent["header"] == digest(history._header(folder)),
+        "changed neural intent",
+    )
+    plan = intent["plan"]
+    venue = plan["venue"]
+    require(
+        plan["schema"] == "research-forecast.v1"
+        and venue in ("simulated_colab", "local_worker"),
+        "unknown neural plan",
+    )
+    request = StudyRequestV4.from_dict(plan["program"]) if plan.get("program") else None
+    require(
+        (request is None) == (venue == "local_worker")
+        and (request is None or request.execution_venue == "local_worker"),
+        "not a local forecast request",
+    )
+    number = intent["display"]["number"]
+    head = history._head(folder)
+    require(
+        type(number) is int and 1 <= number <= len(head["rounds"]) + 1,
+        "invalid round number",
+    )
+    node = (
+        head["pending"] if number > len(head["rounds"]) else head["rounds"][number - 1]
+    )
+    parent = head["rounds"][number - 2]["digest"] if number > 1 else None
+    require(
+        node and node["intent"] == key and intent["display"]["parent"] == parent,
+        "detached neural request",
+    )
+    require(
+        isinstance(node["failures"], list)
+        and all(
+            history._read(folder, failure)["intent"] == key
+            for failure in node["failures"]
+        ),
+        "wrong failure history",
+    )
+    result.update(
+        id=info["id"],
+        number=number,
+        venue=venue,
+        failure_count=len(node["failures"]),
+        plan_digest=request.key if request else None,
+    )
+    if number <= len(head["rounds"]):
+        row = history._round(folder, node)
+        verdict = row["verdict"]
+        require(verdict in history.REVIEW | {"pending", "aborted"}, "invalid review")
+        result.update(digest=row["digest"], verdict=verdict)
+        return {"aborted": "aborted", "pending": "review"}.get(verdict, "reviewed")
+    return _pending(root, key, plan, request, ref, node["failures"])
+
+
+def status(root, key):
+    """Inspect one immutable local intent. Never instantiate a worker or evaluate."""
+    from ..research.storage import Local
+
+    require(
+        isinstance(key, str) and SHA.fullmatch(key), "expected neural intent digest"
+    )
+    result = dict(
+        scope="local_workspace",
+        intent=key,
+        id=None,
+        number=None,
+        venue=None,
+        failure_count=None,
+        plan_digest=None,
+    )
+    try:
+        with Local(root, create=False).locked():
+            info = load(root / "neural-requests" / f"{key}.json")
+            try:
+                state = _status(root, info, key, result)
+            except (BlockingIOError, sqlite3.OperationalError):
+                state = "unverified"
+            except (*INPUT_ERRORS, RuntimeError, sqlite3.Error):
+                state = "invalid_evidence"
+    except BlockingIOError:
+        state = "unverified"
+    except INPUT_ERRORS:
+        raise ValueError(
+            "unknown neural intent; use plan.key, not a v4 plan digest"
+        ) from None
+    return {**result, "state": state, "next_step": _NEXT[state]}
 
 
 def simulate(workspace, key, *, confirm_local_simulation):
@@ -289,15 +427,44 @@ def simulate(workspace, key, *, confirm_local_simulation):
         raise
 
 
+def _registered_model(root, plan, ref, q):
+    model, record = models._read(root, ref, q)
+    meta = record["metadata"]
+    require(
+        meta["loss_limit"] == plan["loss_limit"]
+        and meta["venue"] == plan["venue"]
+        and {k: model[k] for k in nn.CONFIG} in plan["configurations"],
+        "candidate metadata changed",
+    )
+    return model, record
+
+
+def _match_receipt(receipt, request, key, plan, ref, model, record):
+    require(
+        receipt["status"] == "simulation_complete"
+        and receipt["venue"] == plan["venue"]
+        and receipt["request"] == request.key
+        and receipt["intent"] == key
+        and receipt["ref"] == ref
+        and receipt["model"] == nn.model_digest(model)
+        and record["plan"] == digest(plan["program"]),
+        "receipt does not match registered training plan",
+    )
+
+
+def _replay_model(root, plan, q):
+    prior = plan["reuse"]["model"]
+    model, record = models._read(root, prior, q)
+    require(
+        record["metadata"] == prior and prior["venue"] == plan["venue"],
+        "replay model changed",
+    )
+    return model, prior, record.get("evidence", {}), []
+
+
 def _candidate(root, plan, key, q, ref, prices):
     if plan.get("reuse"):
-        prior = plan["reuse"]["model"]
-        model, record = models._read(root, prior, q)
-        require(
-            record["metadata"] == prior and prior["venue"] == plan["venue"],
-            "replay model changed",
-        )
-        return model, prior, record.get("evidence", {}), []
+        return _replay_model(root, plan, q)
     candidates = []
     if plan["venue"] == "local_worker":
         for spec in plan["configurations"]:
@@ -314,29 +481,14 @@ def _candidate(root, plan, key, q, ref, prices):
             expected_sha256=nn.model_digest(chosen),
             loss_limit=plan["loss_limit"],
         )
-    model, record = models._read(root, ref, q)
+    model, record = _registered_model(root, plan, ref, q)
     meta = record["metadata"]
-    require(
-        meta["loss_limit"] == plan["loss_limit"]
-        and meta["venue"] == plan["venue"]
-        and {k: model[k] for k in nn.CONFIG} in plan["configurations"],
-        "candidate metadata changed",
-    )
     if plan["venue"] == "simulated_colab":
         from ..research.neural_sim import review_candidates
 
         receipt = load(root / "neural-receipts" / f"{key}.json")
         request = StudyRequestV4.from_dict(plan["program"])
-        require(
-            receipt["status"] == "simulation_complete"
-            and receipt["venue"] == plan["venue"]
-            and receipt["request"] == request.key
-            and receipt["intent"] == key
-            and receipt["ref"] == ref
-            and receipt["model"] == nn.model_digest(model)
-            and record["plan"] == digest(plan["program"]),
-            "receipt does not match registered training plan",
-        )
+        _match_receipt(receipt, request, key, plan, ref, model, record)
         nn.validate(model, closes=prices, expected_sha256=receipt["model"])
         if len(plan["configurations"]) > 1:
             candidates = review_candidates(

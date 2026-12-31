@@ -248,6 +248,30 @@ r.review(verdict=decision, finding=finding, counterexample=counterexample,
 
 本机默认 `local_worker`。显式 `simulated_colab` 等待操作者本机执行并验证回执。真实托管另走[生产机受控任务](hosted-neural.md)，只有预算和许可符合的较大计算才申请。试算不会自动提交托管任务、选择交易策略或批准订单。
 
+### 按登记查询神经网络进度
+
+研究员在登记时的私有开发工作区调用 `ws.neural_status(plan.key)`。遗失登记摘要时，可从 `ws.study(id).status()["intent"]` 找回当前待办。已复核的历史轮应保留原 `plan.key`，用它查原轮。命令行也能读同一状态。
+
+```sh
+python -I -B -m fertile_finance.runtime.unified \
+  --root "$FERTILE_LAB_ROOT" neural-status "$INTENT_SHA256"
+```
+
+返回的 `scope=local_workspace` 限于本机。核对 `id`、`number`、`intent`、`venue`、`failure_count`、`state` 和 `next_step`。模拟时 `plan_digest` 是本机 v4 计划摘要，纯本机训练没有该摘要。意向、计划和轮次摘要不可互换。
+
+| `state` | 研究员下一步 |
+|---|---|
+| `local_ready` | 按原意向调用 `ws.test_neural(plan.key)` 在本机训练或完成冻结回放 |
+| `awaiting_receipt` | 尚无本机模拟回执，向操作者核对原意向及[演练步骤](colab-research.md#演练一次研究委托) |
+| `receipt_ready` | 原计划、许可、审批、模型、所有分片和正常释放证明已核对，调用 `ws.test_neural(plan.key)` 做本地评估 |
+| `review`、`reviewed` | 按返回的 `digest` 和 `verdict` 核对该轮。用 `ws.study(id).result(number)` 重读结果，前者还需复核 |
+| `aborted`、`expired` | 原意向已撤回或计划已过期，停止重试，复核原记录 |
+| `interrupted` | 有失败记录且缺少可接收的回执，先读 `study.pending()` 核对原因，按原意向恢复或撤回。后续收到有效回执时保留失败次数 |
+| `unverified` | 工作区忙或会话日志尚未归并，稍后重查。此时无法判断执行成败 |
+| `invalid_evidence` | 登记、许可或证据核对失败，请操作者查原件，禁止清除凭证强制重跑 |
+
+查询不发起会话、不消费回执、不训练或评分，也不返回输入、权重或文件路径。它核对已保存的证明，实际评估仍会重新检查数据。模拟完成与正式研究采信分别核实。真实托管另按[投递托管计算](colab-research.md#投递托管计算)核验，不能把已登记队列或模拟回执当成远端计算。
+
 ## 取数与跨机交接
 
 1. 发布方在开发区发布含原生索引、清单和压缩分区的已验证对象，可用 `publish_cleaning` 附输入摘要、规则、剔除原因与计数。操作者将 `RcloneScopedDriveTransport` 限定到获准的 `research/development` 文件夹。用 `remote = Workspace(root, transport=transport)` 和 `remote.source(...)` 选定精确对象，在本机 `ws.mirror(transport, [source], require_cleaning=True)`。传输前用 `ws.estimate_mirror(transport, [source])` 核对分区并集。`transfer_bytes` 是扣除已缓存分区后的压缩载荷，`scan_bytes` 是本次切片涉及的分区总字节，`full_object_bytes` 是去重后整对象大小。元数据、清洗凭据和索引另计。只传与时间和标的相交的分区，缓存命中仍校验字节、清单、许可和行数。先在临时目录验收，再合并写入本地索引。分批同步后，`datasets()` 的 `partial`、`partitions` 与 `object_partitions` 标明可用范围，缺任一需要的分区会停止查询。离线副本无法感知远端撤回，交接前须重新核实当前发布状态。
@@ -261,7 +285,7 @@ r.review(verdict=decision, finding=finding, counterexample=counterexample,
 
 对保留的多源、表达式、自定义持仓、分钟、调参等声明式试验，`ws.propose(...)` 产生 `research-replay.v1`。也可显式加 `replay=True`。只冻结入选定义和设置，不移交搜索函数。操作者核验并复制 `compiled/<sha256>.json` 到另一私有工作区，按相同固定输入镜像，调用 `ws.replay_candidate(sha256)`。SDK 核对当前许可、步骤、配置、完整路径和指标，成功后另存 `replayed/<sha256>.json`。复现回执只供复核，不能交给 `include-recipe`，也不会启动执行。需要用于账户的声明须在目标机独立批准摘要，重新核对可见时钟、每个来源与路径。通过后才列入[账户选择](subaccount-execution.md)，仍须持有者明确绑定并另行授权。课题可另用 `plan_digests`、`transfer_requests` 数组引用实际的计划或数据请求摘要，每项为裸 64 位小写十六进制，不改变原计划。
 
-安装版操作命令以 `python -I -B -m fertile_finance.runtime.unified --root "$FERTILE_LAB_ROOT"` 开头。只读子命令为 `datasets`、`studies`、`study ID`、`recoverable`、`pending ID`。操作者可用 `replay-candidate --approved-sha256 SHA` 在目标机独立复算冻结声明。成功时核对回执摘要和 `eligible_for_approval`，审批、撤销与受限错误码见[账户操作说明](subaccount-execution.md)。其余受管命令包括 `export-round ID N`、`receive-round --approved-sha256 SHA`、`export-curve ID N TRIAL`、`receive-curve --approved-sha256 SHA`、`bind --approved-sha256 SHA` 或 `extend --approved-sha256 SHA`。模拟须显式 `simulate-neural KEY --confirm-local-simulation`。私有工作区的写权限本身是信任边界，不能让研究身份有权改写生产机目录、审批和选择状态。
+安装版操作命令以 `python -I -B -m fertile_finance.runtime.unified --root "$FERTILE_LAB_ROOT"` 开头。只读子命令为 `datasets`、`studies`、`study ID`、`recoverable`、`pending ID`、`neural-status KEY`。操作者可用 `replay-candidate --approved-sha256 SHA` 在目标机独立复算冻结声明。成功时核对回执摘要和 `eligible_for_approval`，审批、撤销与受限错误码见[账户操作说明](subaccount-execution.md)。其余受管命令包括 `export-round ID N`、`receive-round --approved-sha256 SHA`、`export-curve ID N TRIAL`、`receive-curve --approved-sha256 SHA`、`bind --approved-sha256 SHA` 或 `extend --approved-sha256 SHA`。模拟须显式 `simulate-neural KEY --confirm-local-simulation`。私有工作区的写权限本身是信任边界，不能让研究身份有权改写生产机目录、审批和选择状态。
 
 ## 缺数与研究恢复
 
