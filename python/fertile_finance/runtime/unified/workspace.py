@@ -29,7 +29,16 @@ from ..strategy_library import _private
 from . import bindings, declarations, factor_search, predictions, requests, presentation
 from .cleaning import read_cleaning
 from .evidence import cleaning_exhibits
-from .data import Demand, Query, Source, datasets, from_pin, local, require
+from .data import (
+    Demand,
+    Query,
+    Source,
+    datasets,
+    from_pin,
+    local,
+    matches_instrument,
+    require,
+)
 from .forms import factor_value, plain, reference, trial_spec, related
 from .ideas import (
     Idea,
@@ -934,10 +943,7 @@ class Workspace:
                 options.get(name) is None or entry[name] == options[name]
                 for name in ("kind", "version", "digest", "frequency")
             )
-            and (
-                not entry["instruments"]
-                or instrument.upper() in map(str.upper, entry["instruments"])
-            )
+            and matches_instrument(entry, instrument)
         ]
         require(len(fields) == 1, "missing or ambiguous domain, instrument or version")
         d = fields[0]

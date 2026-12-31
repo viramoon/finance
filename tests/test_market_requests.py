@@ -361,6 +361,46 @@ class Exchange(unittest.TestCase):
                 query.rows()[0]["instrument_id"].startswith("option:TEMP:OPRA:")
             )
 
+            # Reopen the same resolved receipt after hand-off, without synthesizing a contract ID.
+            workspace = Workspace(self.work.root)
+            original = Source(**src)
+            options = dict(
+                start=original.start, end=original.end, digest=original.digest
+            )
+            resolved = workspace.source(original.domain, original.instrument, **options)
+            self.assertEqual(resolved, original)
+            self.assertEqual(workspace.query(resolved).pin(), query.pin())
+            self.assertEqual(workspace.query(resolved).estimate(), query.estimate())
+            report = workspace.audit(
+                resolved,
+                require_cleaning=True,
+                observations=True,
+                expected_cleaning=original.cleaning_sha256,
+            )
+            self.assertEqual(report["verified_slice"]["usage"], "observations_only")
+            self.assertEqual(report["verified_slice"]["rows"], 1)
+            contract = query.rows()[0]["instrument_id"]
+            one = workspace.source(original.domain, contract, **options)
+            self.assertEqual(one.instrument, contract)
+            self.assertEqual(workspace.query(one).rows(), query.rows())
+            for symbol in (
+                "TEMP",
+                "option:TEM:OPRA",
+                "option:TEMPW:OPRA",
+                "option:TEMP:XNAS",
+                contract + "0",
+            ):
+                with self.subTest(symbol=symbol), self.assertRaises(ValueError):
+                    workspace.source(original.domain, symbol, **options)
+            with self.assertRaises(ValueError):
+                workspace.source(
+                    original.domain, original.instrument, digest="sha256:" + "0" * 64
+                )
+            with self.assertRaises(ValueError):
+                workspace.source(original.domain, original.instrument, version="9")
+            with self.assertRaises(ValueError):
+                workspace.source(original.domain, original.instrument, frequency="1m")
+
 
 class Drain(unittest.TestCase):
     def setUp(self):

@@ -82,6 +82,21 @@ else:
 - `range_coverage` 将请求的 UTC 日期 `requested_start`、`requested_end` 与首末可见事件日期 `event_start`、`event_end` 比较。`starts_after_request` 和 `ends_before_request` 提示端点差异，周末或休市也可能出现差异。交易日历和完整行情检查见 `checks`，单列观察不能替代完整审核。
 - 读完所选范围且无可见事件时抛出 `EmptySlice`，它是 `ValueError` 的子类。许可、时间、清洗凭据及分区完整性异常仍会中止复验。事件计数不保证足够的有效信号。实际信号覆盖要经过时效、主次源对齐和预热检查，再查看 `r.metrics["coverage"]`。
 
+### 按交付回执复查期权
+
+三源请求交付的期权链或希腊值使用完整期权根，例如 `option:TEMP:OPRA`。开发目录列出含到期日、行权价和权利方向的具体合约。对市场发布的 `dataset_options`，可以按回执重开同一根，也可以精确选择一份已列出的合约。使用回执中的域、日期和摘要。下面的 `item` 来自已核实的交付结果 `sources`。
+
+```python
+src = ws.source(item["domain"], item["instrument"], start=item["start"], end=item["end"],
+                digest=item["digest"], frequency=item["frequency"])
+print(ws.query(src).estimate())
+# 确认许可和预算后，按原清洗凭据复验。
+sample = ws.audit(src, observations=True, require_cleaning=True,
+                  expected_cleaning=item["cleaning_sha256"])["verified_slice"]
+```
+
+仅匹配本机索引中同一发布对象下的完整根和场地。例如 SPX 不会选中 SPXW。缺少分区应先核对原交付范围，多版本仍需消歧。这里的事件数可能包含多个合约，不代表交易日数、可用信号或交易授权。
+
 ## 多源因子、预测目标与持仓期
 
 下例接续 `ws` 和 `src`。将占位域换成获准、已核验的次源。两个数据域可用独立原生版本。先核对每个源的时钟和有效覆盖。
