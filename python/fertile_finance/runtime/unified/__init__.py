@@ -1,6 +1,6 @@
 """Public, local research API. Imports do not create directories, network clients or jobs."""
 
-from .data import Demand, Source
+from .data import Demand, EmptySlice, Source
 from .search import Search
 from .predictions import Forecast
 from .forms import Feature, Trial, appendix, config, exhibit, issue
@@ -22,6 +22,7 @@ def __getattr__(name):
 
 __all__ = [
     "Demand",
+    "EmptySlice",
     "Evaluation",
     "Feature",
     "Forecast",

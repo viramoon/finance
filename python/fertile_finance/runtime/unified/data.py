@@ -78,6 +78,10 @@ class SourceUnavailable(ValueError):
     """No unique local source can reproduce this input."""
 
 
+class EmptySlice(ValueError):
+    """A verified read found no visible observations for the requested slice."""
+
+
 def require(ok, message):
     if not ok:
         raise ValueError(message)
@@ -541,9 +545,11 @@ class Query:
             stamp = first if self.request.clock == "public" else recorded
             if stamp <= self.at:
                 out.append((t, stamp, r))
-        require(
-            out, "no visible observations for the exact identity, time range and clock"
-        )
+        if not out:
+            self.recheck()
+            raise EmptySlice(
+                "no visible observations for the exact identity, time range and clock"
+            )
         return sorted(out, key=lambda x: (x[0], x[1]))
 
     def rows(self):
@@ -551,6 +557,12 @@ class Query:
 
     def sessions(self, *, audit=None, facts=None, minute=False, observations=False):
         """Default binding remains daily. Research must explicitly opt in to another clock."""
+        rows = self._session_rows(minute=minute, observations=observations)
+        return self._checked_sessions(
+            rows, minute=minute, observations=observations, facts=facts, audit=audit
+        )
+
+    def _session_rows(self, *, minute, observations, fields=()):
         require(type(minute) is bool and type(observations) is bool, "invalid bar mode")
         require(
             self.ref.kind == "dataset_bars"
@@ -560,10 +572,7 @@ class Query:
         require(
             set(PRICE.values()) <= set(self.fields), "bar evaluation requires OHLCV"
         )
-        rows = self._read(set(PRICE.values()).union(BAR_METADATA))
-        return self._checked_sessions(
-            rows, minute=minute, observations=observations, facts=facts, audit=audit
-        )
+        return self._read(set(PRICE.values()).union(BAR_METADATA, fields))
 
     def _checked_sessions(self, rows, *, minute, observations, facts, audit=None):
         """Share bar and calendar checks with a received data_only slice."""

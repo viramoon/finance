@@ -5,12 +5,15 @@ from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from fertile_finance.data_layer.research_drive_snapshot import (
     RemoteSnapshotIntegrityError,
+    SnapshotLicenseGateError,
 )
+from fertile_finance.runtime import unified
 from fertile_finance.runtime.lab_files import digest, encode
-from fertile_finance.runtime.unified import Workspace
+from fertile_finance.runtime.unified import Workspace, data
 from fertile_finance.runtime.unified.cleaning import location, publish_cleaning
 from fertile_finance.runtime.unified.data import (
     DAY,
@@ -555,3 +558,219 @@ class MinuteCalendar(unittest.TestCase):
         self.ws.export_round("momentum", 1)
         with self.assertRaises(ValueError):
             self.ws.propose("momentum", 1, **CHOICE)
+
+
+class SliceCoverage(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.ws = Workspace(self.root)
+
+    def publish(self, n, **kwargs):
+        manifest = seed(self.root, n=n, **kwargs).dev_manifest
+        assert manifest is not None
+        publish_cleaning(
+            self.ws.transport,
+            manifest,
+            input_rows=n + 1,
+            excluded={"duplicate": 1},
+            checks=["unique times"],
+            input_sha256="4" * 64,
+        )
+        return self.ws.source("synthetic/asset", "SYNTH")
+
+    def audit(self, source, **options):
+        return self.ws.audit(source, require_cleaning=True, **options)["verified_slice"]
+
+    def test_selected_rows_and_object_totals_are_distinct(self):
+        source = self.publish(132)
+        selected = replace(source, start="2021-01-02", end="2021-01-03")
+        before = {p: p.stat().st_mtime_ns for p in self.root.rglob("*")}
+        with patch.object(
+            data, "pull_research_partitions", wraps=data.pull_research_partitions
+        ) as read:
+            report = self.ws.audit(selected, require_cleaning=True)
+        read.assert_called_once()
+        self.assertEqual(read.call_args.kwargs["start_ns"], START + data.DAY)
+        self.assertEqual(read.call_args.kwargs["end_ns"], START + 3 * data.DAY - 1)
+        self.assertEqual(
+            before, {p: p.stat().st_mtime_ns for p in self.root.rglob("*")}
+        )
+        self.assertEqual(report["cleaning"]["input_rows"], 133)
+        self.assertEqual(self.ws.datasets()[0]["gaps"], {"bar": 132})
+        sample = report["verified_slice"]
+        self.assertEqual(sample["rows"], 2)
+        self.assertEqual(sample["gap_summary"], {"bar": 2})
+        counts = sample["field_counts"]
+        self.assertEqual(set(counts), {*data.PRICE.values(), "amount_notional"})
+        self.assertEqual(
+            counts["amount_notional"], dict(available=0, missing=2, null=2)
+        )
+        self.assertEqual(counts["close_px"], dict(available=2, missing=0, null=0))
+
+    def test_only_selected_values_count_and_zero_is_available(self):
+        def values(rows):
+            for i, row in enumerate(rows):
+                if i % 5:
+                    row["amount_notional"] = Decimal(0)
+
+        source = self.publish(132, mutate=values)
+        projected = replace(source, fields=("close", "amount_notional"))
+        with self.assertRaisesRegex(ValueError, "OHLCV"):
+            self.audit(projected)
+        with patch.object(
+            data, "pull_research_partitions", wraps=data.pull_research_partitions
+        ) as read:
+            sample = self.audit(projected, observations=True)
+        read.assert_called_once()
+        self.assertNotIn("open_px", read.call_args.kwargs["columns"])
+        self.assertEqual(sample["usage"], "observations_only")
+        self.assertEqual(
+            sample["field_counts"],
+            {
+                "close_px": dict(available=132, missing=0, null=0),
+                "amount_notional": dict(available=105, missing=27, null=27),
+            },
+        )
+
+    def test_only_metadata_selected(self):
+        source = self.publish(2)
+        sample = self.audit(
+            replace(source, fields=("recorded_ts_ns", "gap_status")), observations=True
+        )
+        self.assertEqual(sample["field_counts"], {})
+        self.assertEqual(sample["gap_summary"], {"bar": 2})
+
+    def test_joint_counts_require_the_same_event_and_keep_zero(self):
+        def stagger(rows):
+            rows[1].update(volume_qty=None, amount_notional=Decimal(5))
+            rows[2].update(volume_qty=Decimal(0), amount_notional=Decimal(0))
+            rows[3].update(
+                gap_status="explicit_zero_volume",
+                volume_qty=Decimal(0),
+                amount_notional=Decimal(0),
+            )
+
+        source = self.publish(4, mutate=stagger)
+        fields = ("volume_qty", "amount_notional")
+        with self.assertRaisesRegex(ValueError, "incomplete bar"):
+            self.audit(source, coverage_fields=fields)
+        projected = replace(source, fields=("volume", "amount_notional"))
+        result = self.audit(projected, observations=True, coverage_fields=fields)
+        self.assertEqual(result["usage"], "observations_only")
+        self.assertEqual(
+            result["field_counts"],
+            {name: dict(available=2, missing=2, null=1) for name in fields},
+        )
+        self.assertEqual(
+            result["joint_counts"], dict(fields=list(fields), available=1, missing=3)
+        )
+
+    def test_joint_selection_is_explicit_and_cannot_expand_the_projection(self):
+        source = self.publish(2)
+        self.assertIsNone(self.audit(source)["joint_counts"])
+        self.assertIsNone(self.audit(source, coverage_fields=[])["joint_counts"])
+        selected = self.audit(source, coverage_fields=["close_px"])
+        self.assertIn("ohlcv", selected["checks"])
+        self.assertEqual(
+            selected["joint_counts"], dict(fields=["close_px"], available=2, missing=0)
+        )
+        projected = replace(source, fields=("close", "gap_status"))
+        with patch.object(data, "pull_research_partitions") as read:
+            for fields in (
+                "close_px",
+                ("close",),
+                ("unknown",),
+                ("amount_notional",),
+                ("gap_status",),
+                ("close_px", "close_px"),
+                (None,),
+            ):
+                with (
+                    self.subTest(fields=fields),
+                    self.assertRaisesRegex(ValueError, "coverage_fields"),
+                ):
+                    self.audit(projected, observations=True, coverage_fields=fields)
+            read.assert_not_called()
+
+    def test_gap_flags_are_not_values_even_when_non_null(self):
+        def gaps(rows):
+            rows[0].update(volume_qty=Decimal(0))
+            rows[1].update(gap_status="explicit_zero_volume", volume_qty=Decimal(0))
+
+        source = self.publish(3, mutate=gaps)
+        with self.assertRaisesRegex(ValueError, "data gap"):
+            self.audit(source, observations=True)
+        sample = self.audit(replace(source, fields=("volume",)), observations=True)
+        self.assertEqual(sample["gap_summary"], {"bar": 2, "explicit_zero_volume": 1})
+        self.assertEqual(
+            sample["field_counts"],
+            {
+                "volume_qty": dict(available=2, missing=1, null=0),
+            },
+        )
+
+    def test_minute_counts_follow_recorded_cutoff_and_do_not_enable_trading(self):
+        def minutes(rows):
+            for i, row in enumerate(rows, 1):
+                stamp = START + i * data.MINUTE
+                row.update(
+                    exchange_ts_ns=stamp,
+                    first_available_ts_ns=stamp,
+                    recorded_ts_ns=stamp + 2 * data.MINUTE,
+                )
+
+        source = self.publish(8, frequency="1m", mutate=minutes)
+        limited = replace(source, as_of=data.utc(START + 6 * data.MINUTE))
+        sample = self.audit(limited)
+        self.assertEqual(sample["usage"], "observations_only")
+        self.assertEqual(sample["gap_summary"], {"bar": 4})
+        self.assertEqual(sample["field_counts"]["close_px"]["available"], 4)
+        public = self.audit(replace(limited, clock="public"), observations=True)
+        self.assertEqual(public["gap_summary"], {"bar": 6})
+        self.assertEqual(public["visible_before_receipt"], 6)
+
+    def test_event_boundaries_are_not_missing_session_counts(self):
+        def sessions(rows):
+            for index, row in enumerate(rows, 4):
+                stamp = data.parse_utc(f"2021-01-0{index}T21:00:00Z")
+                row.update(
+                    calendar="XNYS",
+                    exchange_ts_ns=stamp,
+                    first_available_ts_ns=stamp,
+                    recorded_ts_ns=stamp,
+                )
+
+        source = self.publish(5, mutate=sessions)
+        sample = self.audit(replace(source, start="2021-01-03", end="2021-01-09"))
+        self.assertEqual(sample["gap_summary"], {"bar": 5})
+        self.assertEqual(
+            sample["range_coverage"],
+            dict(
+                requested_start="2021-01-03",
+                requested_end="2021-01-09",
+                event_start="2021-01-04",
+                event_end="2021-01-08",
+                starts_after_request=True,
+                ends_before_request=True,
+            ),
+        )
+
+    def test_empty_is_distinct_from_missing_evidence_expiry_and_corruption(self):
+        source = self.publish(3, clock_delay=data.DAY)
+        limited = replace(source, as_of=data.utc(START + data.DAY - 1))
+        with self.assertRaisesRegex(unified.EmptySlice, "no visible observations"):
+            self.audit(limited, observations=True)
+        before = replace(source, start="2020-12-01", end="2020-12-02")
+        with self.assertRaises(unified.EmptySlice):
+            self.audit(before)
+        with self.assertRaisesRegex(ValueError, "unexpected cleaning report"):
+            self.audit(limited, expected_cleaning="0" * 64)
+        partition = self.ws.query(limited).manifest.partitions[0]
+        expired = data.time.time_ns() + 2 * data.DAY
+        with patch.object(data.time, "time_ns", return_value=expired):
+            with self.assertRaises(SnapshotLicenseGateError):
+                self.audit(limited)
+        path = self.root / "dev" / partition.relpath
+        path.write_bytes(b"x" * path.stat().st_size)
+        with self.assertRaises(RemoteSnapshotIntegrityError):
+            self.audit(limited, observations=True)
