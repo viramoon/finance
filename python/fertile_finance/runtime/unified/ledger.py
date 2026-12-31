@@ -6,12 +6,15 @@ reader can never combine part of one attempt with another review.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import fields
+import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import time
 
 from ..lab_files import check, digest, encode, load, locked, optional, store
-from ..strategy_library import _private
+from ..strategy_library import _private, _publish, _read as read_file
 from . import blobs
 from .data import INPUT_ERRORS, Source, from_pin, local, require, utc
 from .forms import (
@@ -332,13 +335,29 @@ def _save_series(folder, series):
     return blobs.save(folder, {k: v for k, v in series.items() if k != "intermediate"})
 
 
+def _sync_directory(folder):
+    fd = os.open(folder, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 class Ledger:
-    def __init__(self, root: Path, id, *, title=None, question=None, documents=None):
+    def __init__(
+        self, root: Path, id, *, title=None, question=None, documents=None, _defer=False
+    ):
         self.root = root
         self.path = "studies/" + slug(id)
         self.folder = root / self.path
+        self._initial = None
         with locked(root):
-            if title is not None or question is not None or documents is not None:
+            if (
+                _defer
+                or title is not None
+                or question is not None
+                or documents is not None
+            ):
                 refs = [reference(**d) for d in (documents or [])]
                 require(
                     len(refs) <= 32 and len(set(map(digest, refs))) == len(refs),
@@ -350,6 +369,11 @@ class Ledger:
                     question=plain(question),
                     documents=refs,
                 )
+                if _defer:
+                    # Implicit declarations reserve nothing while checking data.
+                    self.header = header
+                    self._initial = digest(self._current())
+                    return
                 store(root, self.path + "/header.json", header)
             self.header = _header(self.folder)
 
@@ -377,38 +401,111 @@ class Ledger:
                 "failures": [_read(self.folder, k) for k in node["failures"]],
             }
 
+    def _current(self):
+        """Under the root lock, distinguish a new id from an explicit empty study."""
+        for folder in (self.folder.parent, self.folder):
+            if not folder.exists() and not folder.is_symlink():
+                return None
+            _private(folder, directory=True)
+        check(
+            read_file(self.folder / "header.json", 4 * 1024**2) == encode(self.header),
+            "conflict",
+        )
+        try:
+            head = load(self.folder / "head.json")
+        except FileNotFoundError:
+            check(
+                all(p.name == "header.json" for p in self.folder.iterdir()), "conflict"
+            )
+            return {"rounds": [], "pending": None}
+        check(
+            type(head) is dict
+            and set(head) == {"rounds", "pending"}
+            and type(head["rounds"]) is list
+            and (head["pending"] is None or bool(head["pending"])),
+            "conflict",
+        )
+        return head
+
+    def _registration(self, plan, details, resume):
+        head = self._current() if self._initial is not None else _head(self.folder)
+        require(
+            self._initial is None or digest(head) == self._initial,
+            "study changed during preflight; check its current state",
+        )
+        new = head is None
+        if new:
+            head = {"rounds": [], "pending": None}
+        rows = _history(self.folder, head)
+        prev = rows[-1] if rows else None
+        require(
+            not prev or prev["verdict"] != "pending", "review the completed round first"
+        )
+        pending = head["pending"]
+        if pending:
+            intent = _read(self.folder, pending["intent"])
+            check(intent["header"] == digest(self.header), "conflict")
+            require(
+                resume and digest(plan) == digest(intent["plan"]),
+                "different intent pending; resume it or record an abort",
+            )
+            require(
+                not details or details == {k: intent["display"][k] for k in details},
+                "research intent changed",
+            )
+        else:
+            require(not resume, "no pending intent to resume")
+        return head, prev, new
+
+    def check_registration(self, plan, details, *, resume=False):
+        with locked(self.root):
+            self._registration(plan, details, resume)
+
+    @contextmanager
+    def _target(self, new):
+        if not new:
+            yield self
+            return
+        # Publish the first header and pending intent together, never overwrite a
+        # concurrent creator or remove an existing directory after a failed write.
+        with TemporaryDirectory(dir=self.root) as tmp:
+            staged = Ledger(
+                Path(tmp),
+                self.header["id"],
+                title=self.header["title"],
+                question=self.header["question"],
+                documents=self.header["documents"],
+            )
+            yield staged
+            parent = self.folder.parent
+            if parent.exists() or parent.is_symlink():
+                _private(parent, directory=True)
+                _publish(staged.folder, self.folder)
+                _sync_directory(parent)
+            else:
+                _sync_directory(staged.folder.parent)
+                _publish(staged.folder.parent, parent)
+                _sync_directory(self.root)
+
     def register(self, plan, details, *, resume=False):
         with locked(self.root):
-            head = _head(self.folder)
-            rows = _history(self.folder, head)
-            prev = rows[-1] if rows else None
-            require(
-                not prev or prev["verdict"] != "pending",
-                "review the completed round first",
-            )
-            pending = head["pending"]
-            if pending:
-                intent = _read(self.folder, pending["intent"])
-                require(
-                    resume and digest(plan) == digest(intent["plan"]),
-                    "different intent pending; resume it or record an abort",
-                )
-                require(
-                    not details
-                    or details == {k: intent["display"][k] for k in details},
-                    "research intent changed",
-                )
-                return pending["intent"]
-            require(not resume, "no pending intent to resume")
+            head, prev, new = self._registration(plan, details, resume)
+            if head["pending"]:
+                self._initial = None
+                return head["pending"]["intent"]
             display = dict(
-                number=len(rows) + 1,
+                number=len(head["rounds"]) + 1,
                 parent=prev["digest"] if prev else None,
                 registered_at=utc(time.time_ns()),
                 **details,
             )
-            key = self.put(dict(header=digest(self.header), plan=plan, display=display))
-            head["pending"] = dict(intent=key, failures=[])
-            self.head(head)
+            with self._target(new) as target:
+                key = target.put(
+                    dict(header=digest(self.header), plan=plan, display=display)
+                )
+                head["pending"] = dict(intent=key, failures=[])
+                target.head(head)
+            self._initial = None
             return key
 
     def failed(self, key, exc):

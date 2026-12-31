@@ -10,6 +10,7 @@ from ...core.study_v4 import StudyRequestV4
 from ...domain import hosted_neural as nn
 from ...domain.forecast_evaluation import score_forecasts, pair_forecasts
 from ..lab_files import digest, load, locked, optional, store
+from ..strategy_library import _private
 from . import ledger as history, models
 from .data import INPUT_ERRORS, PRICE, Query, from_pin, local, require
 from .forms import SHA, numeric, reference, related, slug
@@ -39,17 +40,43 @@ def _linked(details, plan, pending):
     return {**details, **related(plan_digests=links)}
 
 
-def _store_request(root, study_id, key):
+def _missing_request(root, study_id, key):
     # Existing pending requests can already have a receipt at the former
     # version. Only newly registered candidates use a pinned semver.
     name = f"neural-requests/{key}.json"
     legacy = dict(id=study_id, intent=key)
     item = dict(**legacy, version="0.0.0-candidate-" + key[:20])
+    try:
+        old = load(root / name)
+    except FileNotFoundError:
+        return name, item
+    require(old in (legacy, item), "changed neural request")
+    return None
+
+
+def _store_request(root, study_id, key):
     with locked(root):
-        old = optional(root / name)
-        require(old in (None, legacy, item), "changed neural request")
-        if old is None:
-            store(root, name, item)
+        missing = _missing_request(root, study_id, key)
+        if missing:
+            store(root, *missing)
+
+
+@dataclass(frozen=True)
+class _Prepared:
+    ledger: Ledger
+    plan: dict
+    details: dict
+    resume: bool
+    estimate: dict
+
+    def preview(self):
+        self.ledger.check_registration(self.plan, self.details, resume=self.resume)
+        return self.estimate
+
+    def register(self):
+        key = self.ledger.register(self.plan, self.details, resume=self.resume)
+        _store_request(self.ledger.root, self.ledger.header["id"], key)
+        return TrainingRequest(key, self.estimate)
 
 
 def prepare(
@@ -143,6 +170,12 @@ def prepare(
         "selection leaves insufficient suffix for evaluation",
     )
     pending = study.pending()
+    with locked(workspace.root):
+        directory = workspace.root / "neural-requests"
+        if directory.exists() or directory.is_symlink():
+            _private(directory, directory=True)
+        if pending and pending["plan"].get("schema") == "research-forecast.v1":
+            _missing_request(workspace.root, study.id, pending["intent"])
     if annual_periods is None:
         annual_periods = (
             pending["plan"]["sample"]["annual_periods"]
@@ -150,7 +183,9 @@ def prepare(
             else facts["annual_periods"]
         )
     program = None
+    shard_count = 0
     if venue == "simulated_colab":
+        from ..research.colab_dispatcher import split_v4_plan_into_shards
         from ..research.neural_sim import make_plan
 
         previous = pending["plan"].get("program") if pending else None
@@ -171,6 +206,7 @@ def prepare(
             min_accept_threshold=limit,
             **base,
         )
+        shard_count = len(split_v4_plan_into_shards(task))
         program = decode(task.canonical_bytes())
         if previous is not None:
             # Reproduce the original intent byte for byte, but never resume a
@@ -193,20 +229,41 @@ def prepare(
     effect = prespecify(effects, targets, horizon, cost_bps, percent, stop_loss)
     if effect:
         plan["effects"] = effect
-    key = study._ledger.register(
-        plan, _linked(details, plan, pending), resume=bool(pending)
-    )
-    _store_request(workspace.root, study.id, key)
-    return TrainingRequest(
-        key,
+    return _Prepared(
+        study._ledger,
+        plan,
+        _linked(details, plan, pending),
+        bool(pending),
         {
             **q.estimate(),
             "venue": venue,
+            "execution_scope": "local_cpu",
+            "requires_operator_confirmation": venue == "simulated_colab",
+            "shard_count": shard_count,
+            "source_ref": q.ref.to_dict(),
+            "instrument": q.request.instrument,
+            "clock": q.request.clock,
+            "frequency": q.manifest.frequency,
             "candidates": len(specs),
+            "hidden_dims": list(hidden_dims),
+            "epochs": epochs,
+            "candidate_epochs": epochs * len(specs),
+            "training_scale": n * sum(hidden_dims) * epochs,
+            "observations": len(sessions),
+            "train_bars": train_bars,
+            "validation_bars": validation_bars,
+            "train_start": sessions[0][2]["date"],
+            "train_end": sessions[train_bars - 1][2]["date"],
+            "warmup": warmup,
+            "purge_bars": purge_bars,
+            "horizon": horizon,
+            "selection_start": sessions[n - validation_bars][2]["date"],
+            "selection_end": sessions[n - 1][2]["date"],
             "prefix": n,
             "scoring_samples": len(sessions) - n - horizon,
             "unpriced_tail": horizon,
             "first_signal": sessions[n][2]["date"],
+            "first_target": sessions[n + horizon][2]["date"],
             "last_scored_signal": sessions[-1 - horizon][2]["date"],
             "last_outcome": sessions[-1][2]["date"],
             "annual_periods": annual_periods,

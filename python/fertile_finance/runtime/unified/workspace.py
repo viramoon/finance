@@ -33,6 +33,7 @@ from .data import Demand, Query, Source, datasets, from_pin, local, require
 from .forms import factor_value, plain, reference, trial_spec, related
 from .ideas import (
     Idea,
+    check_window,
     comparisons,
     fee_report,
     graph,
@@ -1049,8 +1050,8 @@ class Workspace:
             require(lab.panel and "query" in lab.binding, "no current domain binding")
             return from_pin(self.transport, lab.binding["query"])
 
-    def study(self, id, **kwargs):
-        return Study(self, id, **kwargs)
+    def study(self, id, *, title=None, question=None, documents=None):
+        return Study(self, id, title=title, question=question, documents=documents)
 
     def studies(self):
         with locked(self.root):
@@ -1107,7 +1108,7 @@ class Workspace:
     def test(self, idea: Idea, *, requests: object) -> Result | dict: ...
 
     def test(self, idea: Idea, *, requests=None):
-        """Record before reading observations, execute locally, return all diagnostics."""
+        """Check primary bars, register before execution, then return all diagnostics."""
         graph_plan = idea.plan()
         if "factor_search" in graph_plan["evaluation"]:
             factor_search.validate(idea, graph_plan["evaluation"]["factor_search"])
@@ -1118,24 +1119,43 @@ class Workspace:
             if isinstance(resolved, dict):
                 return resolved
             idea = resolved
-        study = self.study(
-            idea.id, title=idea.title, question=idea.question, documents=idea.documents
+        study = Study(
+            self,
+            idea.id,
+            title=idea.title,
+            question=idea.question,
+            documents=idea.documents,
+            _defer=True,
         )
         pending = study.pending()
         if pending and "graph" in pending["plan"]:
             idea = idea._as_registered(pending["plan"]["graph"])
             graph_plan = idea.plan()
+        details = _details(
+            idea.hypothesis,
+            idea.method_text(),
+            idea.change,
+            idea.expected,
+            idea.plan_digests,
+            idea.transfer_requests,
+        )
         queries = resolve_sources(self.transport, idea)
         main = queries[graph_plan["primary"]]
         e = dict(graph_plan["evaluation"])
-        if e["annual_periods"] is None:
-            facts = {}
-            main.sessions(
+        primary = None
+        if not pending or e["annual_periods"] is None:
+            facts, audit = {}, []
+            sessions = main.sessions(
                 facts=facts,
+                audit=audit,
                 minute=main.request.frequency == "1m",
                 observations=idea.evaluate.observations,
             )
-            e["annual_periods"] = facts["annual_periods"]
+            if not pending:
+                check_window(graph_plan, sessions)
+            primary = sessions, audit
+            if e["annual_periods"] is None:
+                e["annual_periods"] = facts["annual_periods"]
         plan = dict(
             schema="research-idea.v1",
             inputs={name: q.pin() for name, q in queries.items()},
@@ -1143,25 +1163,14 @@ class Workspace:
             sample=sample(main, e["annual_periods"]),
         )
         ledger = study._ledger
-        key = ledger.register(
-            plan,
-            _details(
-                idea.hypothesis,
-                idea.method_text(),
-                idea.change,
-                idea.expected,
-                idea.plan_digests,
-                idea.transfer_requests,
-            ),
-            resume=bool(pending),
-        )
+        key = ledger.register(plan, details, resume=bool(pending))
         try:
             forecasts, summaries = predictions.resolve(self, idea, main)
             original = idea
-            prepared = alignment = factor_info = None
+            prepared = prepared_inputs(queries, idea, forecasts, primary=primary)
+            alignment = factor_info = None
             factor_records = []
             if idea.evaluate.factor_search is not None:
-                prepared = prepared_inputs(queries, idea, forecasts)
                 factor_info, factor_records = factor_search.choose(
                     idea, e["factor_search"], prepared
                 )
@@ -1335,7 +1344,16 @@ class Workspace:
             component=component,
         )
 
-    def plan_neural(
+    def plan_neural(self, source, **declaration):
+        """Register a forecast, its benchmark and evaluation before any fitting."""
+        return self._prepare_neural(source, **declaration).register()
+
+    def preview_neural(self, source, **declaration) -> dict:
+        """Check a declaration and count local work without registering or fitting."""
+        self._require_local_mirror()
+        return self._prepare_neural(source, **declaration).preview()
+
+    def _prepare_neural(
         self,
         source,
         *,
@@ -1351,10 +1369,11 @@ class Workspace:
         transfer_requests=(),
         **options,
     ):
-        """Register a forecast, its benchmark and evaluation before any fitting."""
         from .neural import prepare
 
-        study = self.study(id, title=title, question=question, documents=documents)
+        study = Study(
+            self, id, title=title, question=question, documents=documents, _defer=True
+        )
         return prepare(
             self,
             study,
@@ -1366,10 +1385,8 @@ class Workspace:
             **options,
         )
 
-    def neural_status(self, key) -> dict:
-        """Inspect a local forecast intent without consuming any result or dispatching."""
+    def _require_local_mirror(self):
         from ...data_layer.research_drive_snapshot import LocalDirectoryTransport
-        from .neural import status
 
         require(
             self._transport is None
@@ -1379,6 +1396,12 @@ class Workspace:
             ),
             "use the private, local development mirror",
         )
+
+    def neural_status(self, key) -> dict:
+        """Inspect a local forecast intent without consuming any result or dispatching."""
+        from .neural import status
+
+        self._require_local_mirror()
         return status(self.root, key)
 
     def test_neural(self, key):

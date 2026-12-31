@@ -597,15 +597,20 @@ def _step(node, series, n):
     return result
 
 
-def prepared_inputs(queries, idea, forecasts):
+def prepared_inputs(queries, idea, forecasts, *, primary=None):
     """Load each pinned source once; keep model outputs separate from observations."""
     key = next(iter(queries))
-    audit = []
-    sessions = queries[key].sessions(
-        audit=audit,
-        minute=queries[key].manifest.frequency == "1m",
-        observations=idea.evaluate.observations,
-    )
+    if primary is None:
+        audit = []
+        sessions = queries[key].sessions(
+            audit=audit,
+            minute=queries[key].manifest.frequency == "1m",
+            observations=idea.evaluate.observations,
+        )
+    else:
+        # Recheck the pinned identity and license after registering the intent.
+        queries[key].recheck()
+        sessions, audit = primary
     coverage = {key: _coverage(audit, len(sessions))}
     series = {}
     for alias, q in queries.items():
@@ -644,6 +649,30 @@ def prepared_inputs(queries, idea, forecasts):
                 raise ValueError("missing frozen forecast")
             series[node.id] = forecast_values(forecasts[node.id], sessions)
     return sessions, series, coverage
+
+
+def _check_overlap(count):
+    require(count >= 9, "insufficient overlap after warmup")
+
+
+def check_window(plan, sessions):
+    """Upper bound on available rows without executing user code or choosing a factor."""
+    spec = plan["evaluation"]
+    start = 0
+    # A search can change the declared lookbacks. Its common calendar is checked
+    # after registration, as are gaps and missing values in the actual graph.
+    if "factor_search" not in spec:
+        earliest = {}
+        for node in plan["steps"]:
+            prior = max((earliest.get(k, 0) for k in node["needs"]), default=0)
+            earliest[node["id"]] = prior + node["lookback"] - 1
+        needed = {spec["factor"]}
+        if not spec.get("sparse"):
+            needed.update(k for rule in spec["strategies"] for k in rule["factors"])
+        start = max(earliest[k] for k in needed)
+    _check_overlap(len(sessions) - start)
+    if spec["validation_start"] is not None:
+        split_at([bar for _, _, bar in sessions[start:]], spec)
 
 
 def graph(queries, idea, forecasts=None, *, prepared=None, start=None):
@@ -687,7 +716,7 @@ def graph(queries, idea, forecasts=None, *, prepared=None, start=None):
                 },
             }
         )
-    require(len(rows) >= 9, "insufficient overlap after warmup")
+    _check_overlap(len(rows))
     require(start is None or rows[0]["date"] == start, "factor search calendar changed")
     return (
         rows,
