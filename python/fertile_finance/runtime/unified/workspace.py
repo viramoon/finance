@@ -26,7 +26,7 @@ from ...domain.research_execution import compare as simulate
 from ..lab_files import decode, digest, encode, locked, optional
 from ..strategy_lab import Lab, select, projection, check_config, studies_view
 from ..strategy_library import _private
-from . import bindings, factor_search, predictions, requests, presentation
+from . import bindings, declarations, factor_search, predictions, requests, presentation
 from .cleaning import read_cleaning
 from .evidence import cleaning_exhibits
 from .data import Demand, Query, Source, datasets, from_pin, local, require
@@ -204,6 +204,10 @@ class Result:
     def _paths(self):
         # Reopen the verified paths even when caller-owned dictionaries were edited.
         selected = self.study.result(self.round["number"])
+        require(
+            "delivery" not in selected.metrics,
+            "received summary only; compare paths in the original workspace",
+        )
         labels = selected.metrics.get("labels", [])
         paths = dict(zip(labels, selected.series.get("daily", []), strict=True))
         paths.update(selected.series.get("effects", {}))
@@ -255,13 +259,23 @@ class Result:
         require(rows, "unknown cost comparison reference")
         return rows
 
-    def recompute(self, idea):
+    def recompute(self, idea=None, *, functions=None):
         """Rebuild ephemeral intermediates from the identical declared graph and inputs."""
-        plan, _ = self.study._ledger.retained(self.round["number"])
-        if "graph" in plan:
-            idea = idea._as_registered(plan["graph"])
+        number = self.round["number"]
+        registration = declarations.read(self.study, number, False)
+        plan = registration[2]
+        expected = plan.get("graph")
+        if idea is None:
+            idea = declarations.restore(
+                *registration, functions=functions, omit_reports=True
+            )
+            expected = declarations.without_reports(plan["graph"])
+        else:
+            require(functions is None, "supply an Idea or named functions, not both")
+        if expected is not None:
+            idea = idea._as_registered(expected)
         require(
-            self.study.id == idea.id and plan.get("graph") == idea.plan(),
+            self.study.id == idea.id and expected == idea.plan(),
             "changed calculation",
         )
         if any(isinstance(s, Demand) for s in idea.data.values()):
@@ -286,6 +300,8 @@ class Result:
             [r["date"] for r in rows] == self.series.get("dates"),
             "changed intermediate calendar",
         )
+        for q in queries.values():
+            q.recheck()
         self.intermediate = values
         return values
 
@@ -522,6 +538,20 @@ class Study:
 
     def pending(self):
         return self._ledger.pending()
+
+    def declaration(self, number=None, *, pending=False) -> dict:
+        """Read the verified local plan. Received rounds carry only input references."""
+        return declarations.read(self, number, pending)[2]
+
+    def idea(
+        self, number=None, *, pending=False, functions=None, omit_reports=False
+    ) -> Idea:
+        """Recover a declarative design with pinned Sources, without running it."""
+        return declarations.restore(
+            *declarations.read(self, number, pending),
+            functions=functions,
+            omit_reports=omit_reports,
+        )
 
     def status(self):
         return next(

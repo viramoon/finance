@@ -1094,3 +1094,396 @@ class ExtendedWorkspace(unittest.TestCase):
         self.assertEqual(len(response["equity_curve"]), 1500)
         self.assertTrue(all("benchmark_return" in p for p in response["equity_curve"]))
         self.assertFalse((lab / "execution.json").exists())
+
+
+class OriginalRegistration(unittest.TestCase):
+    """The private ledger must survive a fresh interpreter without a notebook."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        seed(self.root, n=130)
+        self.ws = Workspace(self.root)
+
+    def files(self):
+        return {
+            f.relative_to(self.root): (f.stat().st_mtime_ns, f.read_bytes())
+            for f in self.root.rglob("*")
+            if f.is_file()
+        }
+
+    def test_rejected_design_in_a_new_process_keeps_order_and_search_without_refitting(
+        self,
+    ):
+        from fertile_finance.runtime.unified import Search, expression
+
+        seed(
+            self.root,
+            n=130,
+            domain="synthetic/peer",
+            instrument="PEER",
+            cross_device=False,
+        )
+        peer = source(domain="synthetic/peer", instrument="PEER", clock="public")
+        declared = idea(
+            data={"zz": source(), "aa": peer},
+            steps=[
+                indicator("trend", "return", "zz.close", period=3),
+                indicator("risk", "drawdown", "aa.close", period=5),
+                expression(
+                    "gap", ("sub", "trend", ("mul", "risk", "0.5")), version="2"
+                ),
+            ],
+            evaluate=Evaluation(
+                "gap",
+                horizons=(2, 7),
+                cost_bps="7",
+                costs=("0", "2", "12"),
+                validation_start="2021-04-01",
+                holding_bars=2,
+                focus="custom",
+                strategies=(strategy("custom", {"gap": "1"}, holding_bars=3),),
+                factor_search=Search(
+                    {"period.trend": (2, 7), "horizon": (2, 7)}, method="grid"
+                ),
+                search=Search(
+                    {"threshold": ("-0.2", "0"), "holding_bars": (2, 7)},
+                    method="grid",
+                    objective="total_return",
+                ),
+            ),
+            method="Original notes\nwith two lines",
+            plan_digests=("a" * 64,),
+            transfer_requests=("b" * 64,),
+        )
+        result = self.ws.test(declared)
+        result.review(**{**DECISION, "verdict": "reject"})
+        original = self.files()
+        code = """
+from pathlib import Path
+import sys
+from unittest.mock import patch
+from fertile_finance.runtime.lab_files import digest
+from fertile_finance.runtime.unified import Workspace
+s = Workspace(Path(sys.argv[1])).study("momentum")
+r = s.result()
+with patch("fertile_finance.runtime.unified.factor_search.choose", side_effect=AssertionError), \\
+     patch("fertile_finance.runtime.unified.workspace.optimize", side_effect=AssertionError):
+    plan = s.declaration(1)
+    design = s.idea()
+    assert r.round["scope"] == digest(plan)
+    assert design.plan() == plan["graph"]
+    assert list(design.data) == ["zz", "aa"]
+    assert design.data["aa"].clock == "public"
+    assert design.data["zz"].digest == plan["inputs"]["zz"]["digest"]
+    assert design.method == "Original notes\\nwith two lines"
+    assert design.method_text() == r.round["method"]
+    assert design.plan_digests == ("a"*64,) and design.transfer_requests == ("b"*64,)
+    assert "factor_search" in plan["graph"]["evaluation"]
+    assert "factor_search" not in r.series["frozen_graph"]["evaluation"]
+    print(digest({k: list(map(str,v)) for k,v in r.recompute().items()}))
+"""
+        check = subprocess.check_output(
+            [sys.executable, "-B", "-c", code, str(self.root)], text=True
+        )
+        assert result.intermediate is not None
+        self.assertEqual(
+            check.strip(),
+            digest({k: list(map(str, v)) for k, v in result.intermediate.items()}),
+        )
+        self.assertEqual(original, self.files())
+        self.assertEqual(result.study.declaration()["graph"], declared.plan())
+
+    def test_unreviewed_and_inconclusive_with_one_deliberate_change(self):
+        from dataclasses import replace
+
+        design = program()
+        first = self.ws.test(design)
+        s = Workspace(self.root).study(design.id)
+        self.assertEqual(s.result().recompute(), first.intermediate)
+        status = s.status()
+        assert status is not None
+        self.assertEqual(status["state"], "review")
+        with self.assertRaisesRegex(ValueError, "review"):
+            self.ws.test(s.idea())
+        first.review(**{**DECISION, "verdict": "inconclusive"})
+        original = s.declaration(1)
+        copy = s.declaration()
+        copy["graph"]["steps"].clear()
+        self.assertEqual(s.declaration(), original)
+        recovered = s.idea(1)
+        changed = replace(
+            recovered,
+            change="Longer holding window",
+            evaluate=replace(recovered.evaluate, holding_bars=4),
+        )
+        second = self.ws.test(changed)
+        self.assertEqual(second.round["parent"], first.round["digest"])
+        self.assertEqual(s.declaration(1), original)
+        self.assertEqual(s.declaration(2)["graph"], changed.plan())
+        self.assertEqual(s.result(1).recompute(), first.intermediate)
+        self.assertEqual(s.result().recompute(), second.intermediate)
+        self.assertFalse((self.root / "compiled").exists())
+        for n in (True, 0, -1, 3):
+            with self.assertRaises(ValueError):
+                s.declaration(n)
+        with self.assertRaisesRegex(ValueError, "no pending"):
+            s.idea(pending=True)
+
+    def test_pending_then_resumed_or_aborted_and_legacy_mask(self):
+        from dataclasses import replace
+
+        def partial(rows):
+            for i, r in enumerate(rows):
+                if i % 5:
+                    r["amount_notional"] = r["close_px"] * r["volume_qty"]
+
+        seed(
+            self.root, n=130, domain="synthetic/peer", instrument="PEER", mutate=partial
+        )
+        old = idea(
+            data={
+                "asset": source(),
+                "peer": source(domain="synthetic/peer", instrument="PEER"),
+            },
+            steps=[
+                indicator("v", "last", "peer.close"),
+                indicator("amount", "last", "peer.amount_notional"),
+            ],
+            evaluate=Evaluation("v", sparse=True),
+            _legacy_joint_mask=True,
+        )
+        with (
+            patch(
+                "fertile_finance.runtime.unified.workspace.graph",
+                side_effect=RuntimeError,
+            ),
+            self.assertRaises(RuntimeError),
+        ):
+            self.ws.test(old)
+        s = Workspace(self.root).study(old.id)
+        with self.assertRaises(ValueError):
+            s.declaration(1, pending=True)
+        with self.assertRaisesRegex(ValueError, "unknown round"):
+            s.idea()
+        snapshot = self.files()
+        self.assertEqual(s.declaration(pending=True)["graph"], old.plan())
+        resume = s.idea(pending=True)
+        self.assertEqual(snapshot, self.files())
+        first = self.ws.test(resume)
+        self.assertEqual(first.round["failure_count"], 1)
+        first.review(**DECISION)
+        self.assertEqual(s.declaration(1)["graph"], old.plan())
+        self.assertEqual(s.result().recompute(), first.intermediate)
+        current = s.idea(1)
+        self.assertEqual(current.plan()["evaluation"]["secondary_missing"], "field")
+        second = self.ws.test(replace(current, change="Current secondary mask"))
+        self.assertEqual(
+            second.metrics["paired"]["secondary_missing_change"],
+            {"prior": "joint", "current": "field"},
+        )
+        second.review(**DECISION)
+        with (
+            patch(
+                "fertile_finance.runtime.unified.workspace.graph",
+                side_effect=RuntimeError,
+            ),
+            self.assertRaises(RuntimeError),
+        ):
+            self.ws.test(current)
+        self.assertEqual(s.declaration(), s.declaration(2))
+        saved = s.declaration(pending=True)
+        s.abort(
+            reason="Suspended",
+            framework="No execution",
+            data="Unchanged",
+            next_step="Read only",
+            counterexample="Could not complete",
+        )
+        self.assertEqual(saved, s.declaration(3))
+        with self.assertRaisesRegex(ValueError, "aborted"):
+            s.idea(3)
+
+    def test_observation_and_effective_cost_ladder(self):
+        request = idea(
+            steps=[indicator("trend", "last", "asset.close")],
+            evaluate=Evaluation(
+                "trend",
+                observations=True,
+                target="volatility",
+                cost_bps="10.00",
+                costs=tuple(map(str, range(10))),
+            ),
+        )
+        r = self.ws.test(request)
+        self.assertEqual(r.study.idea().plan(), request.plan())
+        self.assertEqual(r.study.result().recompute(), r.intermediate)
+        self.assertEqual(r.round["trials"], [])
+
+    def test_private_function_needs_the_supplied_idea(self):
+        initial = idea()
+        r = self.ws.test(initial)
+        s = r.study
+        self.assertNotIn("recipe", s.declaration()["graph"]["steps"][0])
+        with self.assertRaisesRegex(ValueError, "original Idea"):
+            s.idea()
+        with self.assertRaisesRegex(ValueError, "original Idea"):
+            s.result().recompute()
+        self.assertEqual(s.result().recompute(initial), r.intermediate)
+        with self.assertRaisesRegex(ValueError, "changed calculation"):
+            s.result().recompute(program())
+
+    def test_untrusted_or_unavailable_registration(self):
+        r = self.ws.test(program())
+        s = r.study
+        folder = self.root / "studies" / s.id
+        header = load(folder / "header.json")
+        store(folder, "header.json", {**header, "question": "Different"}, replace=True)
+        with self.assertRaises(Refused):
+            s.idea()
+        store(folder, "header.json", header, replace=True)
+        expires = self.ws.query(source()).manifest.envelope.license.expires_at_ns
+        with patch("time.time_ns", return_value=expires):
+            with self.assertRaises(ValueError):
+                s.declaration()
+        (self.root / "dev").rename(self.root / "offline")
+        with self.assertRaises(FileNotFoundError):
+            s.idea()
+        (self.root / "offline").rename(self.root / "dev")
+        obj = (
+            folder
+            / "objects"
+            / (load(folder / "head.json")["rounds"][0]["intent"] + ".json")
+        )
+        registration = load(obj)
+        registration["plan"]["inputs"]["asset"]["clock"] = "public"
+        store(folder, "objects/" + obj.name, registration, replace=True)
+        with self.assertRaises(Refused):
+            s.declaration()
+        with self.assertRaises(Refused):
+            r.recompute()
+
+    def test_delivery_has_only_verified_references(self):
+        r = self.ws.test(program())
+        r.review(**DECISION)
+        other = Path(self.enterContext(TemporaryDirectory())).resolve()
+        copytree(self.root / "dev", other / "dev")
+        item = self.ws.export_round(r.study.id, 1)
+        data = load(self.root / "study-outbox" / item["name"])
+        store(other, "study-inbox/" + item["sha256"] + ".json", data)
+        receiver = Workspace(other)
+        receiver.receive_round(item["sha256"])
+        s = receiver.study(r.study.id)
+        self.assertEqual(s.declaration()["inputs"], r.study.declaration()["inputs"])
+        self.assertNotIn("graph", s.declaration())
+        for operation in (
+            s.idea,
+            s.result().recompute,
+            lambda: s.result().compare("a", "b"),
+        ):
+            with self.assertRaisesRegex(ValueError, "original workspace"):
+                operation()
+
+    def test_restore_only_explicit_matching_local_functions(self):
+        from dataclasses import replace
+        from fertile_finance.runtime.unified import Search
+        from unified_fixture import momentum
+
+        def criterion(metrics):
+            return metrics["total_return"]
+
+        def wrong(h):
+            return h["asset"].close[-1]
+
+        custom = idea(
+            evaluate=Evaluation(
+                "trend",
+                search=Search(
+                    {"threshold": ("0", "0.5")}, method="grid", objective=criterion
+                ),
+            )
+        )
+        r = self.ws.test(custom)
+        s = r.study
+        graph = s.declaration()["graph"]
+        factor = graph["steps"][0]["algorithm"]
+        score = graph["evaluation"]["search"]["objective"]["local"]
+        with self.assertRaisesRegex(ValueError, "fingerprint"):
+            s.idea(functions={factor: wrong, score: criterion})
+        with self.assertRaisesRegex(ValueError, "local functions"):
+            s.idea(functions={factor: momentum})
+        provided = {factor: momentum, score: criterion}
+        self.assertEqual(s.idea(functions=provided).plan(), custom.plan())
+        with patch(
+            "fertile_finance.runtime.unified.workspace.optimize",
+            side_effect=AssertionError,
+        ):
+            self.assertEqual(s.result().recompute(functions=provided), r.intermediate)
+        r.review(**DECISION)
+
+        def report(*unused):
+            raise ValueError("private report")
+
+        ordinary = program()
+        with_note = replace(
+            ordinary, evaluate=replace(ordinary.evaluate, reports=(report,))
+        )
+        second = self.ws.test(with_note)
+        before = self.files()
+        original = s.declaration(2)["graph"]
+        key = original["evaluation"]["reports"][0]
+        with self.assertRaisesRegex(ValueError, "local functions"):
+            s.idea(2)
+        self.assertEqual(s.idea(2, functions={key: report}).plan(), original)
+        self.assertEqual(s.idea(2, omit_reports=True).plan(), ordinary.plan())
+        self.assertEqual(s.result().recompute(), second.intermediate)
+        self.assertEqual(self.files(), before)
+        self.assertEqual(s.declaration()["graph"], original)
+        second.review(**DECISION)
+        with (
+            patch(
+                "fertile_finance.runtime.unified.workspace.graph",
+                side_effect=RuntimeError,
+            ),
+            self.assertRaises(RuntimeError),
+        ):
+            self.ws.test(with_note)
+        with self.assertRaisesRegex(ValueError, "pending execution"):
+            s.idea(pending=True, omit_reports=True)
+        self.assertEqual(s.idea(pending=True, functions={key: report}).plan(), original)
+
+    def test_minute_recovery_keeps_exact_clock_and_original_registration_text(self):
+        from fertile_finance.runtime.unified.data import MINUTE
+
+        def minute(rows):
+            for n, row in enumerate(rows, 1):
+                t = START + n * MINUTE
+                row.update(
+                    calendar="UTC",
+                    exchange_ts_ns=t,
+                    first_available_ts_ns=t,
+                    recorded_ts_ns=t,
+                )
+
+        seed(self.root, n=120, frequency="1m", version="2", mutate=minute)
+        request = idea(
+            id="short",
+            data={"asset": source(version="2", frequency="1m")},
+            steps=[indicator("trend", "return", "asset.close", period=5)],
+            evaluate=Evaluation("trend", validation_start="2021-01-01T01:15:00.00Z"),
+            method="Cut earlier than 2021-01-01T01:16:00Z",
+        )
+        with (
+            patch(
+                "fertile_finance.runtime.unified.workspace.graph",
+                side_effect=RuntimeError,
+            ),
+            self.assertRaises(RuntimeError),
+        ):
+            self.ws.test(request)
+        study = self.ws.study(request.id)
+        pending = study.idea(pending=True)
+        self.assertEqual(request.method_text(), pending.method_text())
+        r = self.ws.test(pending)
+        self.assertEqual(study.declaration()["graph"], request.plan())
+        self.assertEqual(study.result().recompute(), r.intermediate)
+        self.assertEqual(study.idea().method, request.method)
