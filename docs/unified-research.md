@@ -97,6 +97,31 @@ sample = ws.audit(src, observations=True, require_cleaning=True,
 
 仅匹配本机索引中同一发布对象下的完整根和场地。例如 SPX 不会选中 SPXW。缺少分区应先核对原交付范围，多版本仍需消歧。这里的事件数可能包含多个合约，不代表交易日数、可用信号或交易授权。
 
+在 `ws.datasets()` 中按域和摘要查找该对象。目录的 `fields` 只列物理列。对已识别的市场期权事件，`option_dataset` 是产品名，`option_fields` 是从 `payload_json` 可以核对的候选数值。列目录无需读取分区，候选名不能保证本次有值。历史普通事件不推断产品。期权价格 `option_ohlc` 仍通过物理行情列和原有行情检查复验。市场期权单独审计也标记为 `observations_only`。
+
+| 产品 | 除行权价 `strike` 外的候选数值 |
+| --- | --- |
+| `option_chain` | 仅行权价 |
+| `option_oi` | 公布的 `open_interest` |
+| `option_greeks`、`option_greeks_second_order` | `spot`、`gamma`、`iv`、`delta`、`theta`、`rho`、`vega`、`vanna`、`charm`、`vomma`、`veta`、`iv_error`、`bid`、`ask`。只有每日 `option_greeks` 支持 `volume` |
+| `option_trade_quote` | `price`、`size`、`bid`、`ask`、`bid_size`、`ask_size`、`dealer`。报价必须严格早于成交，`dealer` 是估计值 |
+
+```python
+entry = next(d for d in ws.datasets()
+             if d["domain"] == src.domain and d["digest"] == src.digest)
+if "gamma" in entry.get("option_fields", ()):
+    fields = ("gamma", "theta")
+    sample = ws.audit(src, require_cleaning=True,
+                      expected_cleaning=item["cleaning_sha256"],
+                      coverage_fields=fields)["verified_slice"]
+    print(sample["option_dataset"], sample["joint_counts"])
+    events = ws.query(src).option_observations(fields)
+```
+
+源投影保留 `payload_json` 且同一对象的清洗凭据通过后，`field_counts` 默认核对该产品全部候选数值。用 `coverage_fields` 指定要在同一条合约记录上同时具备的数值。缺键与显式空值都计入 `missing`，只有显式空值计入 `null`，实际零值可用。缺少凭据或没有投影载荷时，不提供嵌套计数，显式请求这些数值会失败。
+
+`option_observations(fields)` 再按原时钟、许可和分区读取，只返回指定数值和已投影的 `instrument_id`、`record_id`、`exchange_ts_ns`、`first_available_ts_ns`、`recorded_ts_ns`。默认保留全部身份与纳秒时钟。数值为 `Decimal`，空值为 `None`，未提供的键保持缺失。仅投影 `payload_json` 仍可核对数值，同刻多条记录需保留身份和时钟再对齐。不要把嵌套名填入 `Source.fields`。
+
 ## 多源因子、预测目标与持仓期
 
 下例接续 `ws` 和 `src`。将占位域换成获准、已核验的次源。两个数据域可用独立原生版本。先核对每个源的时钟和有效覆盖。
@@ -430,6 +455,8 @@ ticket = desk.ensure("study-a", start_date="2024-01-02", end_date="2024-06-28",
 ```
 
 `desk.list()` 列出本地课题和请求，`desk.resume(ticket["ticket"])` 重启后复验并继续。同一原生采集作业跨请求复用，显式清单按课题分开登记。用 `desk.cancel(key)` 仅撤销该请求，由持有机回执确认。可并发 `await desk.wait(key, timeout=300, interval=15)`，其他研究协程继续执行。超时保留等待状态。已过期或阻断的请求在排除原因后显式用 `renew=True` 重新提交。校验通过后遍历 `result["sources"]`，用 `Source(**item)` 读取固定版本。单项也返回 `result["source"]`。用 `ws.query(src).rows()` 核对期权合约与原始字段。观察用途见 `usage`，回测前还须 `ws.audit(src, require_cleaning=True)`。[持有机的发布、许可和时点边界](integrations/research-market-requirements.md) 仍适用。
+
+多源请求本次复验成功时，按顺序对照 `result["sources"]` 和 `result["source_checks"]`，逐项核对 `digest`。每项有本次实测的 `rows`、`usage`、晚于事件收录的 `received_after_event`，以及按日线或分钟线检查的 `late_for_next_open`。期权观察项没有下一开盘判断，该项为 `None`。总行数是各源行数之和，不能用于推断对齐样本量。任一来源仅可观察时整体也仅可观察，各源自己的结论保留。单源回执沿用原格式。逐项统计不写入票据，`desk.list()`、离线或未完成复验时须等后续复验，不能将缺少的统计视作零。
 
 另有显式的研究声明入口。仅在已获准补采时，将对应的 `Source` 换成 `Demand("etf:SPY:ARCX", "2024-01-02", "2024-06-28", frequency="1d")`，调用 `ws.test(idea, requests=desk)`。等待或阻断时返回带 `state` 和按别名列出 `requests` 的字典，值为 `waiting` 或 `blocked`。排除原因后按相同声明续做，全部就绪返回 `Result`。普通 `Source` 缺失或拼写错误不会投递。研究回放只重开固定交付。没有获准补采时记录数据缺口和影响。
 

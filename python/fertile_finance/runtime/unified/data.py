@@ -29,6 +29,7 @@ from ...data_layer.research_drive_snapshot import (
 )
 from ...domain.strategy_lab import _ohlc, _text
 from ..lab_files import Refused, decode, digest
+from . import option_observations
 from .cleaning import read_cleaning
 from ..strategy_library import _private
 
@@ -278,6 +279,7 @@ def datasets(transport):
                 end=utc(max(p.end_ts_ns for p in parts))[:10],
                 source=m.envelope.source,
                 topics=list(m.envelope.topics),
+                **option_observations.catalog(m),
                 gaps=dict(m.gap_summary),
                 manifest=m.manifest_digest,
                 quality=m.envelope.quality_status,
@@ -598,6 +600,10 @@ class Query:
 
     def rows(self):
         return [{k: r[k] for k in self.fields} for _, _, r in self._read(self.fields)]
+
+    def option_observations(self, fields):
+        """Read only named native measurements and the projected contract and clocks."""
+        return option_observations.observations(self, fields)
 
     def sessions(self, *, audit=None, facts=None, minute=False, observations=False):
         """Default binding remains daily. Research must explicitly opt in to another clock."""

@@ -43,7 +43,7 @@ from .cleaning import read_cleaning
 from .mirror import _install
 
 
-def inspect_slice(query, parts):
+def inspect_slice(query, parts, *, per_source=False):
     """Verify the entire session grid including both endpoints, and never shift a clock.
 
     A genuine historical delivery after the next open can be inspected as observations.
@@ -65,7 +65,9 @@ def inspect_slice(query, parts):
             rows=len(rows),
             usage="observations_only",
             late_for_next_open=None,
-            received_after_event=sum(int(stamp > event) for event, stamp, _ in rows),
+            received_after_event=sum(
+                r["recorded_ts_ns"] > event for event, _, r in rows
+            ),
         )
     # Bind the calendar to the same market session used by expected_closes.
     # A matching closing stamp alone cannot prove the next opening time.
@@ -83,7 +85,7 @@ def inspect_slice(query, parts):
     late = facts["late_for_next_open"]
     return dict(
         rows=len(rows),
-        late_for_next_open=late if part.frequency == "1d" else None,
+        late_for_next_open=late if per_source or part.frequency == "1d" else None,
         received_after_event=after_event,
         usage="observations_only" if late else "audit_before_backtest",
     )
@@ -452,12 +454,19 @@ class DataRequests:
             if not s:
                 return None
             sources.append(s)
+
+        def inspect(query, parts):
+            facts = inspect_slice(query, parts, per_source=len(groups) > 1)
+            if len(groups) > 1:
+                facts["digest"] = query.ref.digest
+            return facts
+
         if pins:
             details = []
             for s, parts in zip(sources, groups, strict=True):
                 local, remote = Query(self.ws.transport, s), Query(self.dev, s)
                 checked(local.pin() == remote.pin())
-                details.append(inspect_slice(local, parts))
+                details.append(inspect(local, parts))
         else:
             by_domain = {
                 s.domain: parts for s, parts in zip(sources, groups, strict=True)
@@ -468,7 +477,7 @@ class DataRequests:
                 self.dev,
                 sources,
                 self.max_bytes,
-                lambda q: inspect_slice(q, by_domain[q.request.domain]),
+                lambda q: inspect(q, by_domain[q.request.domain]),
             )
         result: dict = dict(
             state="ready",
@@ -480,7 +489,16 @@ class DataRequests:
         if len(sources) == 1:
             result.update(source=asdict(sources[0]), **details[0])
         else:
+            for i, (s, detail) in enumerate(zip(sources, details, strict=True)):
+                checked(s.digest == detail["digest"])
+                if datasets:
+                    evidence = datasets[i]["output"]
+                    checked(
+                        s.digest == evidence["ref"]["digest"]
+                        and s.cleaning_sha256 == evidence["cleaning_sha256"]
+                    )
             result.update(
+                source_checks=details,
                 rows=sum(d["rows"] for d in details),
                 usage="observations_only"
                 if any(d["usage"] == "observations_only" for d in details)
@@ -585,9 +603,15 @@ class DataRequests:
                 current.pop(k, None)
             if step["state"] == "ready":
                 current["pins"] = step["sources"]
+            # These numbers attest to this read only. Never persist or replay them
+            # from a ticket listing, an offline step or a concurrent completion.
+            source_checks = step.pop("source_checks", None)
             current.update(step)
             store(self.ws.root, self._name(ticket), current, replace=True)
-            return self._status(plan, current)
+            status = self._status(plan, current)
+            if source_checks is not None:
+                status["source_checks"] = source_checks
+            return status
 
     async def wait(self, ticket, *, timeout=300, interval=15):
         """Yield to other studies. A timeout returns the durable ticket, not a new request."""

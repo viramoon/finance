@@ -810,3 +810,351 @@ class SliceCoverage(unittest.TestCase):
         path.write_bytes(b"x" * path.stat().st_size)
         with self.assertRaises(RemoteSnapshotIntegrityError):
             self.audit(limited, observations=True)
+
+
+class NativeOptionCoverage(unittest.TestCase):
+    """Native contract rows are observations, including multiple rows per instant."""
+
+    root_id = "option:TEMP:OPRA"
+    event = parse_utc("2025-11-28T18:00:00Z")
+    ms = 13 * 3_600_000  # Exchange time on a short session.
+
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.ws = Workspace(self.root)
+        self.sequence = 0
+
+    def publish(
+        self,
+        dataset="option_greeks",
+        *,
+        payloads=None,
+        clean=True,
+        source="thetadata",
+        topics=None,
+        domain=None,
+        frequency=None,
+        mutate=None,
+    ):
+        from types import SimpleNamespace
+        from fertile_finance.core.research_plan import encode as payload_bytes
+        from fertile_finance.data_layer.option_history import market
+        from fertile_finance.data_layer.research_drive_snapshot import (
+            DriveResearchSnapshotPublisher,
+            LicensePolicy,
+            LocalDirectoryTransport,
+        )
+
+        self.sequence += 1
+        domain = domain or f"feeds/market/{self.sequence:064x}"
+        stream, kind, frequencies = market.demands.PRODUCTS[dataset]
+        if topics is None:
+            topics = (dataset, "b" * 64, "a" * 64)
+        defaults = {
+            "chain": dict(quoted=True),
+            "oi": dict(
+                open_interest="0", business_date="2025-11-26", publication_ms=self.ms
+            ),
+            "strict": dict(
+                price="1.000007",
+                size="9",
+                bid="1",
+                ask="1.00001",
+                dealer="-3.000005",
+                seq=5,
+                exchange=9,
+                condition=0,
+                quote_ms=self.ms - 1,
+            ),
+            "minute": dict(
+                source="minute", ms=self.ms, spot_ms=self.ms, gamma="0.003", vanna="0.2"
+            ),
+            "eod": dict(
+                source="eod", ms=self.ms, spot_ms=self.ms, gamma="0.0000000000000123"
+            ),
+        }
+        options = None
+        asset = self.root_id
+        if kind == "ohlc":
+            asset += ":2025-12-19:123500:C"
+        else:
+            options = market.publication(
+                SimpleNamespace(need=SimpleNamespace(option_kind=kind))
+            )
+        rows = []
+        for i, values in enumerate(payloads or [{}]):
+            common = dict(
+                instrument_id=asset,
+                listing_root="TEMP",
+                timezone="America/New_York",
+                calendar="XNYS",
+                adjustment_basis="native",
+                corporate_action_revision="d1",
+                exchange_ts_ns=self.event,
+                first_available_ts_ns=self.event + i,
+                recorded_ts_ns=self.event + 10 + i,
+            )
+            if kind == "ohlc":
+                row = dict(
+                    common,
+                    gap_status="bar",
+                    open_px=Decimal("2"),
+                    close_px=Decimal("2"),
+                    high_px=Decimal("3"),
+                    low_px=Decimal("1"),
+                    volume_qty=Decimal("5"),
+                    amount_notional=None,
+                )
+            else:
+                strike = f"{123 + i}.500"
+                common["instrument_id"] = f"{asset}:2025-12-19:{strike}:C"
+                payload = dict(
+                    defaults[kind],
+                    stream=stream,
+                    expiry="2025-12-19",
+                    strike=strike,
+                    right="C",
+                )
+                payload.update(values)
+                row = dict(
+                    common,
+                    record_id="5:9:0" if kind == "strict" else kind,
+                    payload_json=payload_bytes(payload).decode(),
+                )
+            if mutate:
+                mutate(row)
+            rows.append(row)
+        pub = DriveResearchSnapshotPublisher(
+            dev_transport=LocalDirectoryTransport(self.root / "dev"),
+            holdout_transport=LocalDirectoryTransport(self.root / "isolated"),
+            state_dir=self.root / "state",
+            prefer_parquet=False,
+        )
+        now = data.time.time_ns()
+        manifest = pub.publish_dataset(
+            kind="dataset_bars" if kind == "ohlc" else "dataset_options",
+            object_id=domain,
+            version=1,
+            source=source,
+            license_policy=LicensePolicy(
+                "synthetic", True, False, False, True, now + DAY
+            ),
+            dev_cutoff_ns=now,
+            rows=rows,
+            frequency=frequency or frequencies[-1],
+            export_target="local_worker",
+            topics=topics,
+            columns=options["columns"] if options else None,
+            primary_key=options["primary_key"] if options else None,
+        ).dev_manifest
+        assert manifest
+        if clean:
+            publish_cleaning(
+                self.ws.transport,
+                manifest,
+                input_rows=len(rows),
+                excluded={},
+                checks=["contract identity"],
+                input_sha256="a" * 64,
+            )
+        return self.ws.source(
+            domain, rows[0]["instrument_id"] if len(rows) == 1 else asset
+        )
+
+    def test_candidates_use_metadata_only_and_every_product_keeps_its_clock(self):
+        for dataset, name, value in (
+            ("option_chain", "strike", "123.500"),
+            ("option_oi", "open_interest", "0"),
+            ("option_greeks", "gamma", "0.0000000000000123"),
+            ("option_greeks_second_order", "vanna", "0.2"),
+            ("option_trade_quote", "dealer", "-3.000005"),
+        ):
+            with self.subTest(dataset=dataset):
+                src = self.publish(dataset)
+                with patch.object(
+                    data, "pull_research_partitions", side_effect=AssertionError
+                ):
+                    item = next(
+                        d for d in self.ws.datasets() if d["digest"] == src.digest
+                    )
+                self.assertEqual(item["option_dataset"], dataset)
+                self.assertIn(name, item["option_fields"])
+                self.assertTrue(set(item["option_fields"]).isdisjoint(item["fields"]))
+                self.assertEqual(
+                    "volume" in item["option_fields"], dataset == "option_greeks"
+                )
+                q = self.ws.query(src)
+                (raw,) = q.rows()
+                (obs,) = q.option_observations((name,))
+                self.assertIsInstance(obs[name], Decimal)
+                self.assertEqual(obs.pop(name).as_tuple(), Decimal(value).as_tuple())
+                self.assertEqual(
+                    obs,
+                    {
+                        k: raw[k]
+                        for k in (
+                            "instrument_id",
+                            "record_id",
+                            "exchange_ts_ns",
+                            "first_available_ts_ns",
+                            "recorded_ts_ns",
+                        )
+                    },
+                )
+                sample = self.ws.audit(src)["verified_slice"]
+                self.assertEqual(sample["usage"], "observations_only")
+                self.assertEqual(sample["option_dataset"], dataset)
+                self.assertEqual(sample["field_counts"][name]["available"], 1)
+                self.assertIsNone(sample["joint_counts"])
+                self.assertEqual(q.rows(), [raw])
+                with self.assertRaises(ValueError):
+                    q.option_observations(("ms",))
+
+    def test_same_contract_field_intersection_precision_nulls_and_projection(self):
+        src = self.publish(
+            payloads=[
+                dict(theta="0", rho="1"),
+                dict(theta=None, rho="0"),
+                dict(vega="2"),
+            ]
+        )
+        names = ("theta", "vega")
+        report = self.ws.audit(src, coverage_fields=names)["verified_slice"]
+        self.assertEqual(report["rows"], 3)
+        self.assertEqual(
+            report["field_counts"]["theta"], dict(available=1, missing=2, null=1)
+        )
+        self.assertEqual(
+            report["field_counts"]["vega"], dict(available=1, missing=2, null=0)
+        )
+        self.assertEqual(
+            report["joint_counts"], dict(fields=list(names), available=0, missing=3)
+        )
+        projected = replace(src, fields=("payload_json",))
+        self.assertEqual(
+            self.ws.query(projected).option_observations(names),
+            [{"theta": Decimal(0)}, {"theta": None}, {"vega": Decimal(2)}],
+        )
+        self.assertEqual(
+            self.ws.audit(projected, coverage_fields=names)["verified_slice"], report
+        )
+        one = replace(src, instrument=self.ws.query(src).rows()[0]["instrument_id"])
+        self.assertEqual(
+            self.ws.audit(one, coverage_fields=("theta", "rho"))["verified_slice"][
+                "joint_counts"
+            ]["available"],
+            1,
+        )
+        limited = replace(src, as_of=utc(self.event))
+        with self.assertRaises(unified.EmptySlice):
+            self.ws.query(limited).option_observations(names)
+        self.assertEqual(
+            len(
+                self.ws.query(replace(limited, clock="public")).option_observations(
+                    names
+                )
+            ),
+            1,
+        )
+        with self.assertRaises(ValueError):
+            self.ws.query(src).option_observations([])
+        for fields in (
+            ("theta", "theta"),
+            ("seq",),
+            ("payload_json",),
+            "theta",
+            ("open_interest",),
+        ):
+            with self.subTest(fields=fields):
+                with self.assertRaises(ValueError):
+                    self.ws.query(src).option_observations(fields)
+                with self.assertRaises(ValueError):
+                    self.ws.audit(src, coverage_fields=fields)
+        hidden = replace(src, fields=("record_id",))
+        self.assertEqual(self.ws.audit(hidden)["verified_slice"]["field_counts"], {})
+        with self.assertRaises(ValueError):
+            self.ws.query(hidden).option_observations(names)
+        with self.assertRaises(ValueError):
+            self.ws.audit(hidden, coverage_fields=names)
+
+    def test_do_not_infer_native_products_or_promote_price_bars(self):
+        for src in (
+            self.publish(source="synthetic"),
+            self.publish(topics=()),
+            self.publish(frequency="1m"),
+            self.publish(domain="feeds/market/pending"),
+            self.publish(topics=("option_chain", "option_greeks", "1" * 64)),
+        ):
+            with self.subTest(domain=src.domain):
+                entry = next(d for d in self.ws.datasets() if d["domain"] == src.domain)
+                self.assertNotIn("option_dataset", entry)
+                sample = self.ws.audit(src)["verified_slice"]
+                self.assertNotIn("usage", sample)
+                self.assertEqual(sample["field_counts"], {})
+                with self.assertRaises(ValueError):
+                    self.ws.query(src).option_observations(("gamma",))
+                with self.assertRaises(ValueError):
+                    self.ws.audit(src, coverage_fields=("gamma",))
+        bars = self.publish("option_ohlc")
+        sample = self.ws.audit(bars, coverage_fields=("close_px",))["verified_slice"]
+        self.assertEqual(sample["usage"], "observations_only")
+        self.assertIn("ohlcv", sample["checks"])
+        self.assertEqual(sample["joint_counts"]["available"], 1)
+        with self.assertRaises(ValueError):
+            self.ws.query(bars).option_observations(("strike",))
+
+    def test_conflicting_payloads_and_inexact_numbers_are_rejected(self):
+        for dataset, values in (
+            ("option_chain", dict(quoted=False)),
+            ("option_chain", dict(gamma="0")),
+            ("option_greeks_second_order", dict(volume="10")),
+            ("option_chain", dict(right="P")),
+            ("option_chain", dict(strike="123.501")),
+            ("option_chain", dict(stream="open_interest")),
+            ("option_oi", dict(open_interest="-1")),
+            ("option_oi", dict(publication_ms=self.ms + 1)),
+            ("option_greeks", dict(source="minute")),
+            ("option_greeks", dict(gamma=True)),
+            ("option_greeks", dict(gamma="1e-4")),
+            ("option_greeks", dict(gamma=0)),
+            ("option_greeks_second_order", dict(spot_ms=self.ms + 1)),
+            ("option_trade_quote", dict(quote_ms=self.ms)),
+            ("option_trade_quote", dict(seq=10)),
+        ):
+            with self.subTest(dataset=dataset, values=values):
+                src = self.publish(dataset, payloads=[values])
+                with self.assertRaises(ValueError):
+                    self.ws.audit(src)
+                with self.assertRaises(ValueError):
+                    self.ws.query(src).option_observations(("strike",))
+        duplicate = self.publish(
+            mutate=lambda r: r.update(
+                payload_json='{"gamma":"0",' + r["payload_json"][1:]
+            )
+        )
+        with self.assertRaises(ValueError):
+            self.ws.query(duplicate).option_observations(("gamma",))
+
+    def test_evidence_partition_and_license_are_rechecked(self):
+        src = self.publish(clean=False)
+        self.assertEqual(self.ws.audit(src)["verified_slice"]["field_counts"], {})
+        with self.assertRaises(ValueError):
+            self.ws.audit(src, coverage_fields=("gamma",))
+        with self.assertRaises(ValueError):
+            self.ws.query(src).option_observations(("gamma",))
+        src = self.publish()
+        q = self.ws.query(src)
+        with self.assertRaises(ValueError):
+            self.ws.audit(src, expected_cleaning="0" * 64)
+        with patch.object(
+            data.time, "time_ns", return_value=data.time.time_ns() + 2 * DAY
+        ):
+            with self.assertRaises(SnapshotLicenseGateError):
+                q.option_observations(("gamma",))
+        partition = self.root / "dev" / q.manifest.partitions[0].relpath
+        partition.write_bytes(b"x" * partition.stat().st_size)
+        with self.assertRaises(RemoteSnapshotIntegrityError):
+            q.option_observations(("gamma",))
+        (self.root / "dev" / location(q.ref)).unlink()
+        with self.assertRaises(ValueError):
+            q.option_observations(("gamma",))
