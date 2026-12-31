@@ -13,15 +13,22 @@ from .data import PRICE, require, utc
 from .cleaning import read_cleaning
 
 
-def _coverage(request, rows, fields):
+def _coverage(request, rows, fields, joint_fields):
     """Describe visible events, not expected trading sessions or aligned signals."""
     gaps = Counter()
     counts = {name: dict(available=0, missing=0, null=0) for name in fields}
+    joint = 0
     for _, _, row in rows:
         if "gap_status" in row:
             require(row["gap_status"] in EXTENDED_GAP_STATUSES, "unknown gap status")
             gaps[row["gap_status"]] += 1
         usable = row.get("gap_status", "bar") == "bar"
+        if (
+            joint_fields
+            and usable
+            and all(row[name] is not None for name in joint_fields)
+        ):
+            joint += 1
         for name, count in counts.items():
             if row[name] is None:
                 count["null"] += 1
@@ -34,6 +41,11 @@ def _coverage(request, rows, fields):
     return dict(
         gap_summary=dict(gaps),
         field_counts=counts,
+        joint_counts=dict(
+            fields=list(joint_fields), available=joint, missing=len(rows) - joint
+        )
+        if joint_fields
+        else None,
         range_coverage=dict(
             requested_start=request.start,
             requested_end=request.end,
@@ -45,7 +57,14 @@ def _coverage(request, rows, fields):
     )
 
 
-def audit(q, *, require_cleaning=False, expected_cleaning=None, observations=False):
+def audit(
+    q,
+    *,
+    require_cleaning=False,
+    expected_cleaning=None,
+    observations=False,
+    coverage_fields=None,
+):
     """Audit the selected slice. Keep publisher totals distinct from selected counts."""
     e = q.manifest.envelope
     report = read_cleaning(q.transport, q.manifest)
@@ -59,6 +78,17 @@ def audit(q, *, require_cleaning=False, expected_cleaning=None, observations=Fal
         for c in q.manifest.columns
         if c.name in q.fields and c.semantic_role in MONETARY_QUANTITY_ROLES
     ]
+    # Joint coverage is an explicit subset. It never changes how the source is read or checked.
+    if coverage_fields is None:
+        coverage_fields = ()
+    require(
+        isinstance(coverage_fields, (tuple, list))
+        and len(coverage_fields) <= len(fields)
+        and all(isinstance(name, str) and name in fields for name in coverage_fields)
+        and len(set(coverage_fields)) == len(coverage_fields),
+        "coverage_fields must contain unique projected numeric column names",
+    )
+    joint_fields = tuple(coverage_fields)
     facts = {}
     if (
         q.ref.kind == "dataset_bars"
@@ -95,7 +125,7 @@ def audit(q, *, require_cleaning=False, expected_cleaning=None, observations=Fal
         facts["checks"] = ["event_time", "available_time", "recorded_time"]
         if observations:
             facts["usage"] = "observations_only"
-    coverage = _coverage(q.request, rows, fields)
+    coverage = _coverage(q.request, rows, fields, joint_fields)
     q.recheck()
     return dict(
         domain=q.ref.id,

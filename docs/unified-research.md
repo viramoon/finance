@@ -77,6 +77,7 @@ else:
 ```
 
 - `field_counts` 按规范列名统计选中的价格、数量、成交额、乘数、行权价、持仓量和数值列，不含身份或时钟元数据。`available` 计入真实零值，排除空值和带非 `bar` 缺口标志的记录。`missing` 等于 `rows - available`，其中 `null` 表示实际空值数。无缺口字段的对象按非空值计数。
+- 需要同一条记录同时具备收盘价和成交额时，调用 `ws.audit(src, require_cleaning=True, coverage_fields=("close_px", "amount_notional"))`。切片中的 `joint_counts` 按声明顺序列出 `fields`，并统计同时可用的 `available` 和其余的 `missing`。各列可能在不同行缺失，不能用最小的单列计数推算交集。只接受源投影中不重复的规范数值列名，省略或传空序列时返回 `None`。统计不会扩展投影，也不会省略完整行情的时钟、日历和价格检查。跨源对齐后的信号要另行核对。
 - `gap_summary` 是本次切片中各缺口标志的记录数。整个对象的汇总仍在 `ws.datasets()` 对应条目的 `gaps`，发布方的清洗总数仍在 `check["cleaning"]`。旧 SDK 缺少 `field_counts` 和 `range_coverage` 时，切片里的缺口汇总也可能采用整个对象的口径。
 - `range_coverage` 将请求的 UTC 日期 `requested_start`、`requested_end` 与首末可见事件日期 `event_start`、`event_end` 比较。`starts_after_request` 和 `ends_before_request` 提示端点差异，周末或休市也可能出现差异。交易日历和完整行情检查见 `checks`，单列观察不能替代完整审核。
 - 读完所选范围且无可见事件时抛出 `EmptySlice`，它是 `ValueError` 的子类。许可、时间、清洗凭据及分区完整性异常仍会中止复验。事件计数不保证足够的有效信号。实际信号覆盖要经过时效、主次源对齐和预热检查，再查看 `r.metrics["coverage"]`。

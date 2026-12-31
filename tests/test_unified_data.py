@@ -640,6 +640,58 @@ class SliceCoverage(unittest.TestCase):
         self.assertEqual(sample["field_counts"], {})
         self.assertEqual(sample["gap_summary"], {"bar": 2})
 
+    def test_joint_counts_require_the_same_event_and_keep_zero(self):
+        def stagger(rows):
+            rows[1].update(volume_qty=None, amount_notional=Decimal(5))
+            rows[2].update(volume_qty=Decimal(0), amount_notional=Decimal(0))
+            rows[3].update(
+                gap_status="explicit_zero_volume",
+                volume_qty=Decimal(0),
+                amount_notional=Decimal(0),
+            )
+
+        source = self.publish(4, mutate=stagger)
+        fields = ("volume_qty", "amount_notional")
+        with self.assertRaisesRegex(ValueError, "incomplete bar"):
+            self.audit(source, coverage_fields=fields)
+        projected = replace(source, fields=("volume", "amount_notional"))
+        result = self.audit(projected, observations=True, coverage_fields=fields)
+        self.assertEqual(result["usage"], "observations_only")
+        self.assertEqual(
+            result["field_counts"],
+            {name: dict(available=2, missing=2, null=1) for name in fields},
+        )
+        self.assertEqual(
+            result["joint_counts"], dict(fields=list(fields), available=1, missing=3)
+        )
+
+    def test_joint_selection_is_explicit_and_cannot_expand_the_projection(self):
+        source = self.publish(2)
+        self.assertIsNone(self.audit(source)["joint_counts"])
+        self.assertIsNone(self.audit(source, coverage_fields=[])["joint_counts"])
+        selected = self.audit(source, coverage_fields=["close_px"])
+        self.assertIn("ohlcv", selected["checks"])
+        self.assertEqual(
+            selected["joint_counts"], dict(fields=["close_px"], available=2, missing=0)
+        )
+        projected = replace(source, fields=("close", "gap_status"))
+        with patch.object(data, "pull_research_partitions") as read:
+            for fields in (
+                "close_px",
+                ("close",),
+                ("unknown",),
+                ("amount_notional",),
+                ("gap_status",),
+                ("close_px", "close_px"),
+                (None,),
+            ):
+                with (
+                    self.subTest(fields=fields),
+                    self.assertRaisesRegex(ValueError, "coverage_fields"),
+                ):
+                    self.audit(projected, observations=True, coverage_fields=fields)
+            read.assert_not_called()
+
     def test_gap_flags_are_not_values_even_when_non_null(self):
         def gaps(rows):
             rows[0].update(volume_qty=Decimal(0))
