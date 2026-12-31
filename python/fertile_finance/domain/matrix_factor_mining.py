@@ -1071,6 +1071,26 @@ def _panel_to_2d_floats(
     return rows
 
 
+def _rank_rows(np: Any, values: Any, valid: Any, counts: Any, out: Any) -> None:
+    """Assign tied midranks in input order with one sort per cross-section."""
+    keys = np.where(valid, values, np.inf)
+    order = np.argsort(keys, axis=1)
+    ordered = np.take_along_axis(keys, order, axis=1)
+
+    # The first column always starts a new group, even across equal row boundaries.
+    starts = np.ones_like(valid)
+    starts[:, 1:] = ordered[:, 1:] != ordered[:, :-1]
+    offsets = np.flatnonzero(starts)
+    lengths = np.diff(offsets, append=values.size)
+    # A run starting at column k of length n has zero-based midrank k + (n-1)/2.
+    first = offsets % values.shape[1]
+    doubled = np.repeat(2 * first + lengths - 1, lengths).reshape(values.shape)
+    ranks = doubled / (2 * np.maximum(counts[:, None] - 1, 1))
+    np.put_along_axis(out, order, ranks, axis=1)
+    out[counts == 1] = 0.5
+    out[~valid] = np.nan
+
+
 def _eval_node_numpy(
     np_mod: Any,
     *,
@@ -1251,20 +1271,7 @@ def _eval_node_numpy(
             mask = np_mod.isfinite(blk)
             m = mask.sum(axis=1)
             if op == "cs_rank":
-                less = (
-                    mask[:, :, None]
-                    & mask[:, None, :]
-                    & (blk[:, None, :] < blk[:, :, None])
-                ).sum(axis=2)
-                equal = (
-                    mask[:, :, None]
-                    & mask[:, None, :]
-                    & (blk[:, None, :] == blk[:, :, None])
-                ).sum(axis=2)
-                denom = np_mod.where(m[:, None] > 1, (m - 1)[:, None], 1.0)
-                rk = (less + (equal - 1.0) / 2.0) / denom
-                rk = np_mod.where(m[:, None] == 1, 0.5, rk)
-                out[t0:t1] = np_mod.where(mask, rk, np_mod.nan)
+                _rank_rows(np_mod, blk, mask, m, out[t0:t1])
             elif op == "cs_zscore":
                 ddof = int(resolved_params.get("ddof", 1))  # type: ignore[arg-type]
                 ok = m > ddof
@@ -1577,9 +1584,10 @@ def _spotcheck_candidate_panel(
     min_spotcheck_cells: int,
 ) -> tuple[Decimal, int]:
     """Deterministically spot-check vectorized candidate output against 34-digit CPU Decimal reference."""
-    t_len = len(timestamps_ns)
-    post_warmup_indices = list(range(min(instance.warmup_bars, t_len), t_len))
-    all_cells = [(t, aid) for t in post_warmup_indices for aid in asset_ids]
+    # Sampling flat row-major positions preserves the seeded draw without
+    # allocating a Python tuple per cell, including for a complete check.
+    width = len(asset_ids)
+    all_cells = range((len(timestamps_ns) - instance.warmup_bars) * width)
     if not all_cells:
         return (_ZERO, 0)
 
@@ -1598,7 +1606,10 @@ def _spotcheck_candidate_panel(
     ref_panel = instance.evaluate_panel(inputs_by_alias, timestamps_ns=timestamps_ns)
     max_diff = _ZERO
     ctx = RESEARCH_CONTEXT
-    for t_idx, aid in sample_cells:
+    for position in sample_cells:
+        row, column = divmod(position, width)
+        t_idx = row + instance.warmup_bars
+        aid = asset_ids[column]
         vec_val = candidate_panel[aid][t_idx]
         ref_val = ref_panel[aid][t_idx]
         if vec_val is None and ref_val is None:
@@ -2352,9 +2363,6 @@ def _evaluate_single_candidate(
                 extra_bytes,
             )
 
-    with localcontext(RESEARCH_CONTEXT):
-        coverage_ratio = Decimal(scored_obs) / Decimal(eligible_obs)
-
     # Build canonical FactorObservationSnapshot (review_state='candidate').
     serialized_panel = {
         "timestamps_ns": list(panel.timestamps_ns),
@@ -2451,6 +2459,10 @@ def _evaluate_single_candidate(
             for i in post_warmup_indices
         )
         eligible_obs = post_warmup_bars * n_assets
+    # Coverage belongs to the evaluation window. The snapshot above intentionally
+    # commits to all post-warmup observations, even for a windowed report.
+    with localcontext(RESEARCH_CONTEXT):
+        coverage_ratio = Decimal(scored_obs) / Decimal(eligible_obs)
     cost_dec = config.cost_bps
     assert isinstance(cost_dec, Decimal)
 
