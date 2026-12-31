@@ -906,21 +906,25 @@ def _decode_pyarrow_parquet(
             raise DatasetContractError(f"Unknown requested column {name!r}")
 
     try:
-        reader = pa.BufferReader(payload)
-        pf = pq.ParquetFile(reader)
-        schema_arrow = pf.schema_arrow
-        for name in wanted:
-            if name not in schema_arrow.names:
-                raise RemoteSnapshotIntegrityError(
-                    f"Column {name!r} missing from Parquet file schema"
-                )
-            arrow_field = schema_arrow.field(name)
-            if pa.types.is_floating(arrow_field.type):
-                raise PrecisionViolationError(
-                    f"Parquet column {name!r} uses forbidden floating type {arrow_field.type}"
-                )
-        table = pf.read(columns=list(wanted))
-        pydict: dict[str, list[Any]] = table.to_pydict()
+        # Finish all reads against the Python-owned bytes before returning to the CLI.
+        with (
+            pa.BufferReader(payload) as reader,
+            pq.ParquetFile(reader, pre_buffer=False) as pf,
+        ):
+            schema_arrow = pf.schema_arrow
+            for name in wanted:
+                if name not in schema_arrow.names:
+                    raise RemoteSnapshotIntegrityError(
+                        f"Column {name!r} missing from Parquet file schema"
+                    )
+                arrow_field = schema_arrow.field(name)
+                if pa.types.is_floating(arrow_field.type):
+                    raise PrecisionViolationError(
+                        f"Parquet column {name!r} uses forbidden floating type {arrow_field.type}"
+                    )
+            table = pf.read(columns=list(wanted), use_threads=False)
+            row_count = table.num_rows
+            pydict: dict[str, list[Any]] = table.to_pydict()
     except (
         DatasetContractError,
         RemoteSnapshotIntegrityError,
@@ -932,7 +936,6 @@ def _decode_pyarrow_parquet(
             "Failed to read or verify Parquet payload"
         ) from exc
 
-    row_count = table.num_rows
     normalized_cols: dict[str, list[Any]] = {}
     for name in wanted:
         spec = col_map[name]
