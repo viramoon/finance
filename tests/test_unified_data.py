@@ -58,6 +58,42 @@ class Sources(unittest.TestCase):
         with self.assertRaises(ValueError):
             Query(self.ws.transport, replace(s, digest="sha256:" + "c" * 64))
 
+    def test_delivery_root_requires_exact_market_contract_and_local_catalog(self):
+        root = "option:TEMP:OPRA"
+        contract = root.upper() + ":2026-01-16:123.500:C"
+        details = dict(
+            kind="dataset_options",
+            version="1",
+            digest="sha256:" + "a" * 64,
+            domain="feeds/market/" + "c" * 64,
+            frequency="1d",
+            start="2021-01-01",
+            end="2021-01-10",
+            instruments=[contract],
+        )
+        # A missing local contract cannot be supplied by another partition or publisher.
+        for change in [
+            dict(domain="examples/market/" + "c" * 64),
+            dict(domain="feeds/market/pending"),
+            dict(instruments=[contract.replace("TEMP:", "TEMPW:")]),
+            dict(instruments=[contract.replace("OPRA", "XNAS")]),
+            dict(kind="dataset_bars"),
+            dict(instruments=[root.upper() + ":bad"]),
+            dict(instruments=[root.upper() + ":2026-01-16::C"]),
+            dict(instruments=[], partial=True),
+        ]:
+            entry = dict(details, **change)
+            with (
+                self.subTest(change=change),
+                patch.object(self.ws, "datasets", return_value=[entry]),
+            ):
+                with self.assertRaisesRegex(ValueError, "missing or ambiguous domain"):
+                    self.ws.source(entry["domain"], root)
+        more = dict(details, version="2", digest="sha256:" + "b" * 64)
+        with patch.object(self.ws, "datasets", return_value=[details, more]):
+            with self.assertRaisesRegex(ValueError, "missing or ambiguous domain"):
+                self.ws.source(details["domain"], root)
+
     def test_projection_and_time_cut(self):
         seed(self.root, n=42)
         q = Query(

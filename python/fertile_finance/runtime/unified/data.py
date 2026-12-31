@@ -206,6 +206,37 @@ def _catalog_symbol(kind, symbol):
     return symbol
 
 
+def _market_option_root(domain, instrument):
+    if (
+        domain.startswith("feeds/market/")
+        and instrument.startswith("option:")
+        and instrument.count(":") == 2
+    ):
+        return Asset.parse(instrument).symbol
+    return None
+
+
+def matches_instrument(entry, instrument):
+    """Match catalogued IDs or the exact option root returned by a market delivery."""
+    symbols = entry["instruments"]
+    target = instrument.upper()
+    if target in map(str.upper, symbols):
+        return True
+    if entry["kind"] != "dataset_options" or not re.fullmatch(
+        r"feeds/market/[0-9a-f]{64}", entry["domain"]
+    ):
+        return not symbols
+    if not _market_option_root(entry["domain"], instrument):
+        return False
+    # The local index stores contracts. Require the entire typed root followed
+    # by expiry, strike and right, never a symbol prefix or listing root alone.
+    for key in symbols:
+        parts = key.upper().rsplit(":", 3)
+        if len(parts) == 4 and parts[0] == target and all(parts[1:]):
+            return True
+    return False
+
+
 def datasets(transport):
     out = []
     for ref, entry in entries(transport):
@@ -463,13 +494,7 @@ class Query:
         return fresh
 
     def _option_root(self):
-        if (
-            self.ref.id.startswith("feeds/market/")
-            and self.request.instrument.startswith("option:")
-            and self.request.instrument.count(":") == 2
-        ):
-            return Asset.parse(self.request.instrument).symbol
-        return None
+        return _market_option_root(self.ref.id, self.request.instrument)
 
     def partitions(self):
         """Use the same time and listing-root pruning as pull_research_partitions."""
