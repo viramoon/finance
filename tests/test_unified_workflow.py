@@ -1164,10 +1164,13 @@ print(digest(v.spec()))
         recovered = s.idea()
         expected = [list(rule.inherited) for rule in request.evaluate.strategies]
         record = s.evaluation_defaults()
+        assert record is not None
         self.assertEqual(record["costs"], [])
         self.assertEqual([item["inherited"] for item in record["strategies"]], expected)
         record["strategies"].clear()
-        self.assertEqual(len(s.evaluation_defaults()["strategies"]), 3)
+        reread = s.evaluation_defaults()
+        assert reread is not None
+        self.assertEqual(len(reread["strategies"]), 3)
         edit = replace(
             recovered.evaluate, cost_bps="12", percent="0.5", stop_loss="0.005"
         )
@@ -1197,7 +1200,9 @@ print(digest(v.spec()))
                 r = self.ws.test(design)
                 restored = r.study.idea().evaluate
                 self.assertEqual(restored.costs, costs)
-                self.assertEqual(r.study.evaluation_defaults()["costs"], list(costs))
+                evidence = r.study.evaluation_defaults()
+                assert evidence is not None
+                self.assertEqual(evidence["costs"], list(costs))
                 self.assertEqual(
                     replace(restored, cost_bps="9").spec(),
                     replace(design.evaluate, cost_bps="9").spec(),
