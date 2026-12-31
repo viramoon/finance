@@ -32,6 +32,12 @@
   - 缺失状态（`None` vs 有限值）不一致，或最大绝对误差 `max_abs_diff > abs_tol` 时立即判为抽检失败（默认按候选隔离为 `spotcheck_tolerance_exceeded`，或在 `fail_batch_on_spotcheck_breach=True` 时直接抛出 `SpotcheckToleranceError`）。
   - `BackendExecutionReceipt` 完整记录 `requested_backend`、`actual_backend`、`compute_dtype`、`peak_memory_bytes`、`runtime_ns`、`runtime_ms`、`spotcheck_seed`、`spotcheck_cells`、`max_abs_diff`、`abs_tol` 与 `spotcheck_passed`。
 
+抽检从预热后的第一行开始，按时间、标的的顺序对单元格编号。使用相同种子抽取编号，再按面板宽度还原坐标。全量核对也按此顺序迭代，无需先生成整张坐标列表。
+
+`cs_rank` 在每个时刻对有效值排序一次。若有 m 个有效值，其中 L 个小于当前值、E 个与它相等，则并列平均秩归一化为 `(2L + E - 1) / (2(m - 1))`。只有一个有效值时取 `0.5`，缺失格始终保留为空。`Decimal` 路径复用秩相关的整数平均秩计算，最后用 34 位上下文做除法。NumPy 路径在时间块内按行定位相等值的起止位置，再写回原列。每行 N 列的排序复杂度为 O(N log N)，B 行时间块的临时数组占用 O(BN)。
+
+设置 `evaluation_window` 后，`scored_observations` 只计预热结束且落在闭区间内的有效格，`eligible_observations` 为这些行的总格数，`coverage_ratio` 为两者之比。窗口足以形成标签、但窗口内全缺失时，覆盖率为零。全量都缺失或窗口太短时仍报告候选失败。观察快照的计数和身份始终基于全量面板，切窗不改写快照。
+
 ### 1.3 单标的与小截面禁止伪造横截面 IC 硬规则
 
 评价口径严格按面板标的数 $N$ 与有效配对截面门槛 `min_cross_section`（$\ge 2$，默认 `5`）分流：
@@ -161,9 +167,12 @@
 
 ```bash
 PYTHONPATH=python python3 -B -S -m unittest discover -s tests -p "test_matrix_factor_mining_and_corr.py" -v
+PYTHONPATH=python python3 -B -m unittest discover -s tests -p "test_matrix_rank_windows.py" -v
 python3 -B scripts/check_python_layers.py
 python3 -B scripts/data_guard.py --show-paths staged
 ```
+
+安装 NumPy 后，运行 `PYTHONPATH=python python3 -B tests/benchmark_matrix_rank.py` 可对照两条排名路径。脚本使用 4 行、500 到 2,000 列的无量纲合成矩阵，逐格核对结果，分别报告五轮进程 CPU 耗时中位数和单独一轮的 `tracemalloc` 分配峰值。将 `PYTHONPATH` 指向基线提交的 Python 源码即可用同一脚本复测。
 
 组合净值触及或跌破零时保留当期全部损失，标记 `liquidated` 并停止复投。训练或验证发生清算的试验不能获选。
 
