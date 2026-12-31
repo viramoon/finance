@@ -71,7 +71,7 @@ inconsistent_minute invalid_paper_strategy minute_policy_required ledger_clock i
 """.split()
 )
 # The v1 archive reader still needs codes from before the Paper/Live split.
-ACTIVE_CODES = CODES - {"single_gateway"}
+ACTIVE_CODES = CODES.difference({"single_gateway"})
 SOURCES = frozenset(
     "ibkr binance_spot binance_usdm hyperliquid hyperliquid_spot statement".split()
 )
