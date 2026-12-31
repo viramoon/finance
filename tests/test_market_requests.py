@@ -15,7 +15,7 @@ from fertile_finance.data_layer.research_drive_snapshot import (
     LocalDirectoryTransport as Volume,
 )
 from fertile_finance.data_layer.source_plan import TRADES, Feed, Access
-from fertile_finance.runtime.lab_files import store
+from fertile_finance.runtime.lab_files import load, store
 from fertile_finance.runtime.research.data_request import MarketRequest
 from fertile_finance.runtime.research.drive_colab import Controller, market_inbox
 from fertile_finance.runtime.research.market_requests import (
@@ -155,6 +155,51 @@ class Exchange(unittest.TestCase):
         self.assertEqual(self.tick()["blocked"], 1)
         self.assertEqual(self.sdk.resume(bad)["code"], "identity_conflict")
         self.assertFalse(self.f.interests())
+
+    def test_source_checks_follow_verified_order_not_ticket_totals(self):
+        key = self.submit("clocks", [self.row, fixture.line("1d", fixture.OTHER)])
+        self.f.ingest("summary")
+        self.assertEqual(self.tick()["pending"], 1)
+        self.assertNotIn("source_checks", self.sdk.resume(key))
+        self.f.ingest("daily", "SECOND")
+        self.assertEqual(self.tick()["ready"], 1)
+        result = self.sdk.resume(key)
+        self.assertEqual(result["state"], "ready")
+        self.assertEqual(result["rows"], 211)
+        self.assertEqual(result["usage"], "observations_only")
+        self.assertEqual(len(result["source_checks"]), 2)
+        for source, receipt, check in zip(
+            result["sources"], result["datasets"], result["source_checks"], strict=True
+        ):
+            minute = source["frequency"] == "1m"
+            self.assertEqual(source["digest"], receipt["output"]["ref"]["digest"])
+            self.assertEqual(
+                check,
+                dict(
+                    digest=source["digest"],
+                    rows=210 if minute else 1,
+                    usage="observations_only" if minute else "audit_before_backtest",
+                    received_after_event=210 if minute else 1,
+                    late_for_next_open=209 if minute else 0,
+                ),
+            )
+        self.assertNotIn("source_checks", self.sdk.list()[0])
+        path = f"market/{key}.json"
+        stored = self.work.get_bytes(path)
+        self.assertNotIn(b"source_checks", stored)
+        self.assertEqual(self.sdk.resume(key), result)
+        self.assertEqual(self.work.get_bytes(path), stored)
+        with patch.object(self.f.dev, "exists", side_effect=OSError):
+            lost = self.sdk.resume(key)
+        self.assertEqual(lost["code"], "offline")
+        self.assertNotIn("source_checks", lost)
+        self.assertEqual(self.sdk.resume(key), result)
+        wrong = load(self.work.root / path)
+        wrong["datasets"].reverse()
+        store(self.work.root, path, wrong, replace=True)
+        denied = self.sdk.resume(key)
+        self.assertEqual(denied["code"], "verification_failed")
+        self.assertNotIn("source_checks", denied)
 
     def test_mini_and_summary_are_not_interchangeable(self):
         key = self.submit("products", [self.row, dict(self.row, product="mini")])

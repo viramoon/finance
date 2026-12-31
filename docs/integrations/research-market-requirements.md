@@ -55,6 +55,8 @@
 
 收件区写 `market/requests/<key>.json`。独立回执区的 `market/progress/<key>.json` 保存等待状态，`market/receipts/<key>.json` 保存不可变终态。`market-receipt.v2` 的 `datasets` 含逐组来源、版本、已核验数、需求总数、状态、原因码、核准口径与已交付的对象引用、清单摘要和清洗摘要。只有获准的接收方读取。Web 管理端只投影获准字段。SDK 取消写 `market/cancellations/<key>.json`，持有机本地取消由同一处理函数核实。
 
+本机 SDK 在多源交付复验成功后按 `sources` 的顺序返回临时的 `source_checks`。每项以对象摘要绑定观测行数、用途、事件后收录数和适用的下一开盘迟到数。原回执和本地登记格式保持不变。期权始终只供观察，价格列沿用原行情审计。合约链、持仓量、希腊值和逐笔配对的产品内数值见[按交付回执复查期权](../unified-research.md#按交付回执复查期权)。
+
 研究员可调用 `progress, frozen = desk.prepare_study(draft)`，仅投递市场需求。继续使用原草稿重试。返回的 `frozen` 是已逐项复核托管许可和截止时间的 v4 计划，未就绪时为空。受信任的本机控制端也可直接 `preparer.prepare(draft)`，或用 `ResearchAgentSDK.submit(draft, market_preparer=preparer, mode="draft")`。已有冻结引用不可替换。数据就绪不授权计算或交易。核对计算内核支持的粒度和输入数量，再按原有流程提交。`Prepared.status` 仅含覆盖统计、按数据集去标识的进度及稳定缺口码。旧回执的只读摘要可用 `legacy_market_status` 查询。
 
 ## 一次迁移

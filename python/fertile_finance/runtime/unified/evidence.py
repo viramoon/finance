@@ -9,11 +9,12 @@ from collections import Counter
 from ...core.research_dataset import MONETARY_QUANTITY_ROLES
 from ...data_layer.research_drive_snapshot import EXTENDED_GAP_STATUSES
 from ..lab_files import digest
+from . import option_observations
 from .data import PRICE, require, utc
 from .cleaning import read_cleaning
 
 
-def _coverage(request, rows, fields, joint_fields):
+def _coverage(request, rows, fields, joint_fields, *, optional=()):
     """Describe visible events, not expected trading sessions or aligned signals."""
     gaps = Counter()
     counts = {name: dict(available=0, missing=0, null=0) for name in fields}
@@ -26,10 +27,13 @@ def _coverage(request, rows, fields, joint_fields):
         if (
             joint_fields
             and usable
-            and all(row[name] is not None for name in joint_fields)
+            and all(row.get(name) is not None for name in joint_fields)
         ):
             joint += 1
         for name, count in counts.items():
+            # Only nested measurements may be absent. Physical projections stay strict.
+            if name not in row and name in optional:
+                continue
             if row[name] is None:
                 count["null"] += 1
             elif usable:
@@ -78,6 +82,11 @@ def audit(
         for c in q.manifest.columns
         if c.name in q.fields and c.semantic_role in MONETARY_QUANTITY_ROLES
     ]
+    dataset = option_observations.product(q.manifest)
+    native = option_observations.FIELDS.get(dataset or "", ())
+    measured = bool(native) and "payload_json" in q.fields and report is not None
+    if measured:
+        fields.extend(native)
     # Joint coverage is an explicit subset. It never changes how the source is read or checked.
     if coverage_fields is None:
         coverage_fields = ()
@@ -90,12 +99,17 @@ def audit(
     )
     joint_fields = tuple(coverage_fields)
     facts = {}
+    if dataset:
+        facts["usage"] = "observations_only"
+    if native:
+        facts["option_dataset"] = dataset
     if (
         q.ref.kind == "dataset_bars"
         and q.manifest.frequency in ("1d", "1m")
         and (not observations or set(PRICE.values()) <= set(q.fields))
     ):
         minute = q.manifest.frequency == "1m"
+        observations = observations or dataset == "option_ohlc"
         # Historical minute mirrors have always been inspectable. Certify
         # their clock explicitly while keeping late slices observation-only.
         rows = q._session_rows(
@@ -121,11 +135,15 @@ def audit(
             "clock_checked" if facts["late_for_next_open"] else "visible_before_open",
         ]
     else:
-        rows = q._read(q.fields)
         facts["checks"] = ["event_time", "available_time", "recorded_time"]
+        if measured:
+            rows = option_observations.measurements(q, dataset, report, fields)
+            facts["checks"].append("option_payload")
+        else:
+            rows = q._read(q.fields)
         if observations:
             facts["usage"] = "observations_only"
-    coverage = _coverage(q.request, rows, fields, joint_fields)
+    coverage = _coverage(q.request, rows, fields, joint_fields, optional=native)
     q.recheck()
     return dict(
         domain=q.ref.id,
