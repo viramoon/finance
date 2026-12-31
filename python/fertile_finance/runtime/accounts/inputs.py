@@ -218,6 +218,8 @@ class Account:
     credentials: dict = field(default_factory=dict)
     options: dict = field(default_factory=dict)
     start: int = 0
+    # Private, immutable selection for a single worker. Never included in a view.
+    ibkr_account: str | None = None
 
     @property
     def scope(self):
@@ -376,7 +378,8 @@ def configuration(path):
         plans.append(
             Account(name, source, mode, kind, currency, creds, opts, days * DAY)
         )
-    ensure(sum(p.source == "ibkr" for p in plans) <= 1, "single_gateway")
+    gateways = [p.mode for p in plans if p.source == "ibkr"]
+    ensure(len(gateways) == len(set(gateways)), "duplicate_account")
     return interval, plans
 
 

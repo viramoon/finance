@@ -25,7 +25,7 @@ from ...domain.accounting import (
     token,
 )
 from .inputs import annotations, encode, from_fill, from_movement, supplement, unpack
-from . import paper, report
+from . import ibkr, paper, report
 from .. import diagnostics
 
 HISTORY_LIMIT = 1500
@@ -137,7 +137,9 @@ def writer(root):
 def binding(plan):
     # A change of identity or configuration hides the old view until reverified.
     # The sources table separately binds the immutable broker user id.
-    source = os.environ.get("IB_ALLOWED_ACCOUNT", "") if plan.source == "ibkr" else ""
+    source = ""
+    if plan.source == "ibkr":
+        source = plan.ibkr_account or os.environ.get("IB_ALLOWED_ACCOUNT", "")
     return token(
         plan.scope,
         os.environ.get("FINANCE_ACCOUNTS_GENERATION", ""),
@@ -181,6 +183,8 @@ def configure(db, plans, interval):
                     encode(new_view(plan)),
                 ),
             )
+        # A revoked, then restored channel must obtain a fresh view first.
+        db.execute("UPDATE account_view SET scope='' WHERE active=0")
 
 
 def failure(db, plan, at, reason):
@@ -245,9 +249,17 @@ def _binding_check(db, plan, subject):
         (plan.name, subject, plan.name, subject),
     ):
         ensure(row["id"] == plan.name, "duplicate_account")
-        ensure(
-            row["scope"] == plan.scope and row["subject"] == subject, "source_changed"
-        )
+        ensure(row["subject"] == subject, "source_changed")
+        if row["scope"] != plan.scope:
+            # A later attestation can resolve an unknown managed IB type, but
+            # may never change the subject, currency, mode or an existing type.
+            ensure(
+                plan.source == "ibkr"
+                and plan.ibkr_account is not None
+                and plan.kind in ("cash", "margin")
+                and row["scope"] == replace(plan, kind="unknown").scope,
+                "source_changed",
+            )
 
 
 def stage(db, plan, page):
@@ -689,7 +701,7 @@ def _render(db, plan, batch, root, now):
     comparison = None
     if plan.source == "ibkr" and plan.options.get("reconcile_paper"):
         try:
-            local = paper.load(root, os.environ["IB_ALLOWED_ACCOUNT"])
+            local = paper.load(root, ibkr.identity(plan)[0])
         except (OSError, sqlite3.Error, ValueError, KeyError):
             warnings.add("paper_ledger")
         else:
@@ -778,7 +790,7 @@ def _bounded_view(summary):
     return encode(summary)
 
 
-def commit(db, plan, batch, root, now) -> dict:
+def commit(db, plan, batch, root, now, *, current=None) -> dict:
     """Commit facts, derived views and watermark together or leave the old cut intact."""
     batch = supplement(plan, batch)
     with db, localcontext() as context:
@@ -843,6 +855,8 @@ def commit(db, plan, batch, root, now) -> dict:
             "UPDATE account_view SET payload=?,refreshed=?,scope=? WHERE id=?",
             (body, now, binding(plan), plan.name),
         )
+        if current is not None:
+            ensure(current(), "snapshot_changed")
     if comparison := summary.get("reconciliation"):
         diagnostics.log(
             "reconciliation",

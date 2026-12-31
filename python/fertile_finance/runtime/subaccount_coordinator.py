@@ -254,6 +254,7 @@ class SubAccountTargetIntent:
     priority: int
     estimated_fee: Decimal
     multiplier: Decimal
+    asset: str
 
     def __init__(
         self,
@@ -265,9 +266,13 @@ class SubAccountTargetIntent:
         priority: int = 0,
         estimated_fee: Decimal | int | str = ZERO,
         multiplier: Decimal | int | str = ONE,
+        asset: str = "stock",
     ) -> None:
         sid = validate_account_alias(sub_account_id, field="sub_account_id")
         sym = validate_symbol(symbol)
+        if asset not in ("stock", "etf"):
+            raise CoordinatorError("unverified_instrument")
+        object.__setattr__(self, "asset", asset)
         tgt = exact_int(
             target_shares,
             field="target_shares",
@@ -895,6 +900,12 @@ def apportion_broker_fee(
 
 
 COORDINATOR_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS ibkr_entity_bindings (
+    subject TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL UNIQUE REFERENCES entity_accounts(account_id),
+    enrollment_digest TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS entity_connection_status (
     account_id TEXT PRIMARY KEY,
     venue TEXT NOT NULL,
@@ -1250,6 +1261,107 @@ class SubAccountCoordinator:
                 (ledger.account_id, venue_label, int(ro_gw), ts),
             )
         return ledger
+
+    def onboard_ibkr(
+        self,
+        *,
+        environment: str,
+        subject: str,
+        currency: str,
+        verified_capital: Decimal | str | None,
+        evidence_digest: str,
+    ) -> tuple[str, bool]:
+        """Bind a verified broker identity once. A reconnect is never a deposit."""
+        if (
+            environment not in ("paper", "live")
+            or not re.fullmatch(r"[0-9a-f]{32}", subject)
+            or not re.fullmatch(r"[A-Z]{3}", currency)
+        ):
+            raise CoordinatorError("invalid_broker_identity")
+        digest = _validate_hex64(evidence_digest, field="evidence_digest")
+        capital = (
+            ZERO
+            if verified_capital is None
+            else exact_decimal(
+                verified_capital,
+                field="verified_capital",
+                allow_negative=False,
+                allow_zero=False,
+            )
+        )
+        if capital and currency != "USD":
+            raise CoordinatorError("unsupported_funding_currency")
+        with self.risk_engine._immediate_tx() as db:
+            row = db.execute(
+                """SELECT b.account_id,e.environment,e.currency,e.verified_capital,
+                          e.reconciliation_clean,e.external_quarantined,e.reconciliation_reason
+                   FROM ibkr_entity_bindings b JOIN entity_accounts e USING(account_id)
+                   WHERE b.subject=?""",
+                (subject,),
+            ).fetchone()
+            if row is None:
+                # Never expose a broker ID (or its enumerable digest) as a public alias.
+                alias = f"ibkr_{environment[0]}_{uuid.uuid4().hex[:16]}"
+                self.register_entity_account(
+                    alias,
+                    environment=environment,
+                    currency=currency,
+                    verified_capital=capital,
+                )
+                db.execute(
+                    "INSERT INTO ibkr_entity_bindings VALUES (?,?,?)",
+                    (subject, alias, digest),
+                )
+                if not capital:
+                    db.execute(
+                        """UPDATE entity_accounts SET reconciliation_clean=0,
+                           reconciliation_reason='initial_funding_unverified' WHERE account_id=?""",
+                        (alias,),
+                    )
+            else:
+                alias = row[0]
+                if (row[1], row[2]) != (environment, currency):
+                    raise CoordinatorError("broker_identity_changed")
+                if row[6] != "initial_funding_unverified" or not capital:
+                    return alias, bool(
+                        row[4] and not row[5] and exact_decimal(row[3]) > ZERO
+                    )
+                # A later complete snapshot may fund only an untouched placeholder.
+                amount = fmt(capital)
+                changed = db.execute(
+                    """UPDATE entity_accounts SET verified_capital=?,unallocated_cash=?,
+                              day_start_equity=?,equity_peak=?,reconciliation_clean=1,
+                              reconciliation_reason=NULL,updated_ns=?
+                       WHERE account_id=? AND verified_capital='0' AND unallocated_cash='0'
+                         AND execution_enabled=0 AND external_quarantined=0 AND risk_profile_id IS NULL
+                         AND NOT EXISTS (SELECT 1 FROM virtual_sub_accounts WHERE account_id=?)
+                         AND EXISTS (SELECT 1 FROM external_unassigned_ledger
+                                     WHERE account_id=? AND cash='0' AND events_json='[]')""",
+                    (
+                        amount,
+                        amount,
+                        amount,
+                        amount,
+                        time.time_ns(),
+                        alias,
+                        alias,
+                        alias,
+                    ),
+                )
+                if changed.rowcount != 1:
+                    return alias, False
+                db.execute(
+                    "UPDATE ibkr_entity_bindings SET enrollment_digest=? WHERE subject=?",
+                    (digest, subject),
+                )
+            # Read-only registration is not the separate, operator-initiated Live preflight.
+            now = time.time_ns()
+            db.execute(
+                """UPDATE entity_connection_status SET connection_state='connected_read_only',
+                   last_heartbeat_ns=?,updated_ns=? WHERE account_id=?""",
+                (now, now, alias),
+            )
+            return alias, bool(capital)
 
     def record_preflight_check(
         self,
@@ -2839,6 +2951,7 @@ class SubAccountCoordinator:
                             now_ns=ts,
                             multiplier=mult,
                             estimated_fee=leg.intent.estimated_fee,
+                            asset=leg.intent.asset,
                         )
                     )
                     if not decision.allowed or decision.reservation is None:

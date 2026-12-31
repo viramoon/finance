@@ -322,9 +322,8 @@ pub fn compile_paper(
     let content_sha256 = format!("{:x}", Sha256::digest(canonical.as_bytes()));
     Ok(PaperStrategyPreview {
         supported_index_roots: spec.inputs.as_ref().map(|_| {
-            crate::radar::REFERENCE_INDEX_ROOTS
-                .iter()
-                .map(|root| (*root).to_owned())
+            finance_ib::market::resident_index_roots()
+                .map(str::to_owned)
                 .collect()
         }),
         strategy: PaperStrategyVersion {

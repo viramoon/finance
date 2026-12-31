@@ -24,6 +24,7 @@ pub use config::Config;
 pub(crate) use model::{RadarFocus, RadarScope};
 pub use state::trial::evidence;
 
+#[cfg(test)]
 pub(crate) use finance_ib::market::REFERENCE_INDEX_ROOTS;
 
 pub(crate) fn is_reference_index(symbol: &str) -> bool {

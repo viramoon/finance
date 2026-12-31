@@ -115,6 +115,7 @@ class Selection:
     plan: MinutePlan | None = None
     effective_ns: int = 0
     reserve: tuple[Decimal, Decimal] | None = (Decimal("1.00"), Decimal("0.01"))
+    asset: str = "stock"
 
     def signal(self, cash):
         if self.rows is None or self.config is None:
@@ -176,6 +177,7 @@ def _lab(lab, rule, key):
         run["config"],
         run["training_periods"],
         adjustments=lab.current_adjustments.get(rule["id"]),
+        asset=pretrade_quotes.Equity.asset(lab.binding["instrument"]),
     )
 
 
@@ -347,6 +349,7 @@ def _declaration(root, key, approval=None, extension=None):
         rule["config"],
         trial["training_periods"],
         idea.evaluate.sparse,
+        asset=pretrade_quotes.Equity.asset(primary.request.instrument),
     )
 
 
@@ -358,6 +361,17 @@ def _minute(key):
     require(
         plan.match == "historical" and plan.content_sha256 == key, "approval_required"
     )
+    # The account reader can only verify EQUS.MINI cash-equity candles.
+    # Index roles remain valid for historical replay, never for this approval.
+    require(
+        plan.instruments is not None
+        and all(
+            plan.spec["inputs"][role] in ("stock", "etf")
+            and pretrade_quotes.Equity.supports(name)
+            for role, name in plan.instruments.items()
+        ),
+        "unsupported_execution_asset",
+    )
     info = _metadata(
         dict(id=req["id"], version=req["version"], title=req["id"]),
         key,
@@ -367,7 +381,7 @@ def _minute(key):
         None,
         [plan.instrument_id, *plan.references.values()],
     )
-    return Selection(info, key, plan=plan)
+    return Selection(info, key, plan=plan, asset=plan.spec["inputs"]["target"])
 
 
 def revoke(root, key):
@@ -581,6 +595,10 @@ def catalog(root, *, laboratory):
             info = approval["selection"]
             if approval["schema"] == "account-minute.v1":
                 # Web deliberately has no access to the account database or SDK.
+                if not all(
+                    pretrade_quotes.Equity.supports(name) for name in info["inputs"]
+                ):
+                    continue
                 choices.append(
                     _metadata(
                         dict(

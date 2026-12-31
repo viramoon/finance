@@ -126,6 +126,15 @@ class Equity:
                 return symbol
         return name
 
+    @classmethod
+    def asset(cls, name):
+        """Only a validated, typed ETF identity changes the legacy cash-share default."""
+        return (
+            "etf"
+            if name.startswith("etf:") and cls.instrument(name) != name
+            else "stock"
+        )
+
     @property
     def series(self):
         from ..data_layer.history_partitions import Series

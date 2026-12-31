@@ -23,7 +23,7 @@ class Target:
     fee: Decimal = Decimal(0)
     frame: str | None = None
 
-    def intent(self, sub, quote, held):
+    def intent(self, sub, quote, held, *, asset="stock"):
         return SubAccountTargetIntent(
             sub.sub_account_id,
             quote.symbol,
@@ -31,6 +31,7 @@ class Target:
             self.stamp,
             quote.ask if self.shares > held else quote.bid,
             estimated_fee=self.fee,
+            asset=asset,
         )
 
 
