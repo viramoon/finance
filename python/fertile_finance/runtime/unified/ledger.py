@@ -425,7 +425,7 @@ class Ledger:
         )
         return head
 
-    def _registration(self, plan, details, resume):
+    def _registration(self, plan, details, resume, evaluation_defaults=None):
         head = self._current() if self._initial is not None else _head(self.folder)
         require(
             self._initial is None or digest(head) == self._initial,
@@ -447,6 +447,13 @@ class Ledger:
                 resume and digest(plan) == digest(intent["plan"]),
                 "different intent pending; resume it or record an abort",
             )
+            if "evaluation_defaults" in intent:
+                require(
+                    evaluation_defaults is not None
+                    and encode(intent["evaluation_defaults"])
+                    == encode(evaluation_defaults),
+                    "changed evaluation defaults for pending research",
+                )
             if details:
                 display = intent["display"]
                 keys = set(details)
@@ -491,9 +498,11 @@ class Ledger:
                 _publish(staged.folder.parent, parent)
                 _sync_directory(self.root)
 
-    def register(self, plan, details, *, resume=False):
+    def register(self, plan, details, *, resume=False, evaluation_defaults=None):
         with locked(self.root):
-            head, prev, new = self._registration(plan, details, resume)
+            head, prev, new = self._registration(
+                plan, details, resume, evaluation_defaults
+            )
             if head["pending"]:
                 self._initial = None
                 return head["pending"]["intent"]
@@ -503,10 +512,13 @@ class Ledger:
                 registered_at=utc(time.time_ns()),
                 **details,
             )
+            record = dict(header=digest(self.header), plan=plan, display=display)
+            # These local instructions for deriving a later design are bound by
+            # the intent digest, outside the computation scope and public display.
+            if evaluation_defaults is not None:
+                record["evaluation_defaults"] = evaluation_defaults
             with self._target(new) as target:
-                key = target.put(
-                    dict(header=digest(self.header), plan=plan, display=display)
-                )
+                key = target.put(record)
                 head["pending"] = dict(intent=key, failures=[])
                 target.head(head)
             self._initial = None

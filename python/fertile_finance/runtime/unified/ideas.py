@@ -164,6 +164,16 @@ def strategy(label, weights, *, primary_factor=None, holding_bars=None, **option
 CONTROLS = ("高值入场（高于训练 P80）", "低值入场（低于训练 P20）", "每日入场对照")
 
 
+def cost_levels(cost_bps, levels):
+    """Resolve the fee grid without losing the distinction between automatic and explicit."""
+    fee = _decimal(numeric(cost_bps), "cost_bps")
+    ladder = levels or ("0", cost_bps, _text(min(Decimal(1000), 2 * fee)))
+    require(1 <= len(ladder) <= 10, "too many cost stress levels")
+    costs = sorted({_decimal(numeric(f), "cost") for f in ladder} | {fee})
+    require(0 <= costs[0] and costs[-1] <= 1000, "fees must be 0..1000 bps per side")
+    return [_text(f) for f in costs]
+
+
 @dataclass(frozen=True)
 class Evaluation:
     factor: str
@@ -247,20 +257,14 @@ class Evaluation:
                 start = utc(parse_utc(start))
             else:
                 day_ns(start)
-        fee = _decimal(numeric(self.cost_bps), "cost_bps")
-        ladder = self.costs or ("0", self.cost_bps, _text(min(Decimal(1000), 2 * fee)))
-        require(1 <= len(ladder) <= 10, "too many cost stress levels")
-        costs = sorted({_decimal(numeric(f), "cost") for f in ladder} | {fee})
-        require(
-            0 <= costs[0] and costs[-1] <= 1000, "fees must be 0..1000 bps per side"
-        )
+        costs = cost_levels(self.cost_bps, self.costs)
         settings: dict = dict(
             factor=slug(self.factor),
             **({"target": target} if target != "return" else {}),
             horizons=list(dict.fromkeys(self.horizons)),
             annual_periods=self.annual_periods,
             cost_bps=numeric(self.cost_bps),
-            costs=[_text(f) for f in costs],
+            costs=costs,
             stop_loss=numeric(self.stop_loss),
             percent=numeric(self.percent),
             reports=[report_identity(f) for f in self.reports],

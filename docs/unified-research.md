@@ -276,7 +276,29 @@ variant = replace(base, change="只改变默认持有期",
 - `plan["graph"]` 是原设计。训练胜者见 `prior.metrics` 和适用时的 `prior.series["frozen_graph"]`。读回会重新检查登记、父轮、固定输入、清洗凭据和许可。观察用途、旧缺值处理、真实输入与模型仍须在执行时通过完整复核。复算与中断续跑沿用原缺值处理。恢复出的设计作为新轮提交时采用当期规则。
 - 原图有本机函数时，按登记的算法摘要提供自己的原函数，例如 `s.idea(1, functions={key: original_step})`。步骤用 `algorithm`，本机目标和评分用 `local`，附表用 `reports` 中的指纹。未提供或指纹不符即停止。不会从记录加载代码。指纹不能保证外部依赖和运行环境一致。
 - `prior.recompute(functions=...)` 只重建中间值，不需要附表回调，不改写已有报告。也可显式传入原声明 `prior.recompute(original_idea)`。只有派生新设计且明确舍弃旧附表时用 `s.idea(1, omit_reports=True)`，不能借此更改中断的登记。历史中没有可核验指纹的附表不能按函数表找回。
-- 恢复的是已解析的 `Source` 和实际生效的策略参数。加列需显式核对字段投影和许可。旧记录不区分费用、仓位和止损的继承或明示，恢复后命名策略保留各自登记值。改变共同参数时逐项确认各策略的 `settings`、持有期和压力梯度。检查 `plan_digests`、`transfer_requests` 是否仍适用，不能将旧引用当作新批准。
+- 恢复的是已解析的 `Source`。加列需显式核对字段投影和许可。检查 `plan_digests`、`transfer_requests` 是否仍适用，不能将旧引用当作新批准。
+
+#### 调整共同参数前核对继承
+
+本机新登记的 Idea 在私有意向中保留三项共同参数的来源和原费用梯度。意向摘要包含这些依据，作用域仍按生效计算图和原输入核验。重开后用 `s.evaluation_defaults(1)` 核对，未决意向用 `s.evaluation_defaults(pending=True)`。读取沿用原声明的权限和版本检查，不运行回调。交接副本不含这些信息。
+
+- `strategies` 中每个命名方案的 `inherited` 列出随公共设置变化的字段，包括 `cost_bps`、`stop_loss` 和 `percent`。未列出的逐项设置保持原值，即使它与当时公共值相同。核对持有期时仍看方案的 `holding_bars`。
+- `costs` 为空列表表示自动生成费用档位，非空表示原先明确给出的档位。两者都另计当前费用并去重。首轮费用为 5 时，自动、明确给出 0 和 10、明确给出 0、5 和 10，效果完全相同。改为 12 后分别得到 0/12/24、0/10/12 和 0/5/10/12。
+- 返回 `None` 表示旧登记没有此依据。`s.idea(1)` 保留原生效的方案设置和原有梯度恢复规则。旧记录已包含 11 档时按原约定从中取出当前费用再重建 10 档。无法由旧值相等判断继承，须找到原 Idea 或明确重设各个方案和档位。历史不会自动补写。
+
+```python
+from dataclasses import replace
+
+defaults = s.evaluation_defaults(1)
+if defaults is None:
+    raise ValueError("先核对旧声明中各方案的参数来源和压力梯度")
+base = s.idea(1)
+edited = replace(base.evaluate, cost_bps="12", percent="0.5")
+preview = edited.spec()  # 看 costs 以及各 strategies 中的 settings，尚未登记
+variant = replace(base, change="统一调整费用与仓位", evaluate=edited)
+```
+
+派生前先评议上一轮。中断后按原意向恢复，不能把继承改为明示或改动原梯度，即使当前生效值相同。训练搜索仍核对原声明，胜者和各试验的实际参数另查结果。
 - 确认前一轮已复核、没有未决登记、假设和预算仍适用，才显式调用 `ws.test(variant)`。这会登记新一轮，包含搜索时会按新声明再次运行。相同开发样本的重复验证不增加独立证据。
 
 ## 神经网络和调仓
