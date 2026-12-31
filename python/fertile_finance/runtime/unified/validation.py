@@ -5,7 +5,8 @@ from dataclasses import dataclass, field
 from itertools import islice, pairwise
 
 from ...data_layer.research_drive_snapshot import SnapshotLicenseGateError
-from ..lab_files import locked
+from ..lab_files import digest, locked
+from . import declarations
 from .data import INPUT_ERRORS, SourceUnavailable, parse_utc
 from .ledger import _head, _read, _round, round_source
 
@@ -24,6 +25,8 @@ _ERRORS = (_Unavailable, *INPUT_ERRORS)
 
 def _reason(exc):
     # Input and archive exceptions can contain private paths or source identifiers.
+    if isinstance(exc, declarations.MissingFunction):
+        return "local_function"
     if isinstance(exc, SnapshotLicenseGateError):
         return "permission_denied"
     if isinstance(exc, SourceUnavailable):
@@ -106,7 +109,7 @@ class _Calendar:
     scored: dict
 
 
-def _calendar(study, nodes, number, expected, *, against=None, folds=False):
+def _validation_round(study, nodes, number, expected):
     _need(type(number) is int and 1 <= number <= len(nodes), "unknown_round")
     node = nodes[number - 1]
     ledger = study._ledger
@@ -121,6 +124,12 @@ def _calendar(study, nodes, number, expected, *, against=None, folds=False):
     _need(row["verdict"] != "aborted", "aborted")
     _need("received" not in node, "received")
     _need(not row["data"].get("observations_only"), "observations_only")
+    return node, row
+
+
+def _calendar(study, nodes, number, expected, *, against=None, folds=False):
+    node, row = _validation_round(study, nodes, number, expected)
+    ledger = study._ledger
     _need(row["trials"], "no_validation")
     if against is not None:
         _need(
@@ -324,3 +333,135 @@ def fold_capacity(result):
         return dict(status="checked", folds=result_folds)
     except _ERRORS as exc:
         return dict(status="unavailable", reason=_reason(exc), folds=[])
+
+
+def _windows(steps, factors):
+    """Trace the union of causal lookbacks for each raw input of this trial."""
+    # Each Step requires *every* slot from i - lookback + 1 through i.
+    # Consecutive windows compose by adding lags. Shared branches overlap
+    # at i, so only their longest span matters. Forecast leaves have no
+    # raw column here and must not be reported as missing market data.
+    spans = dict.fromkeys(factors, 0)
+    warmup = 0
+    for step in reversed(steps):
+        if step.id not in spans:
+            continue
+        lag = spans.pop(step.id)
+        if step.needs:
+            lag += step.lookback - 1
+            warmup = max(warmup, lag)
+            for dependency in step.needs:
+                spans[dependency] = max(lag, spans.get(dependency, 0))
+    _need(all("." in name for name in spans), "signal_mismatch")
+    return spans, warmup
+
+
+def _causes(steps, factors, prepared, missing):
+    spans, warmup = _windows(steps, factors)
+    sessions, sources, _ = prepared
+    counts = dict(
+        current_missing=0, lookback_missing=0, both_missing=0, warmup=0, unexplained=0
+    )
+    if not missing:
+        return counts
+    # Use the aligned, full source calendar, including observations before
+    # the first validation signal. Only the nearest earlier gap can matter.
+    last = {}
+    for i, (_, _, bar) in enumerate(sessions):
+        current = previous = False
+        for column, lag in spans.items():
+            if column in last and i - last[column] <= lag:
+                previous = True
+            if sources[column][i] is None:
+                last[column] = i
+                current = True
+        if bar["date"] not in missing:
+            continue
+        if i < warmup:
+            counts["warmup"] += 1
+        elif current and previous:
+            counts["both_missing"] += 1
+        elif current:
+            counts["current_missing"] += 1
+        elif previous:
+            counts["lookback_missing"] += 1
+        else:
+            counts["unexplained"] += 1
+    _need(sum(counts.values()) == len(missing), "incomplete_path")
+    return counts
+
+
+def signal_gaps(result, label):
+    """Inspect only the original validation path, without executing trades or searches."""
+    try:
+        study = result.study
+        n = result.round["number"]
+        node, row = _validation_round(study, _nodes(study), n, result.round["digest"])
+        registration = declarations.read(study, n, False)
+        plan = registration[2]
+        _need(plan["schema"] == "research-idea.v1", "not_idea")
+        _need(row["scope"] == digest(plan), "changed_round")
+        ledger = study._ledger
+        outcome = _read(ledger.folder, node["outcome"])
+        metrics = _read(ledger.folder, outcome["metrics"])
+        labels = metrics.get("labels")
+        _need(labels, "no_validation")
+        _need(isinstance(label, str) and labels.count(label) == 1, "unknown_label")
+        _need(outcome.get("series"), "missing_path")
+        series = ledger.series(outcome["series"])
+        # A compact reading copy may omit trials. Keep the original trial order.
+        trials = series.get("trial_details", row["trials"])
+        _need(labels == [t["label"] for t in trials], "incomplete_path")
+        _dates({**row, "trials": trials}, metrics, series)
+        index = labels.index(label)
+        path = series["daily"][index]
+        _need(
+            all(type(p.get("missing_signal")) is bool for p in path), "signal_mismatch"
+        )
+        missing = {p["signal_date"] for p in path if p["missing_signal"]}
+        trial = trials[index]
+        _need(
+            trial["result"]["training_periods"] == metrics["training_signals"]
+            and trial["result"]["validation_periods"] == len(path),
+            "incomplete_path",
+        )
+        recorded = [metrics["trade_stats"][index].get("missing_signals")]
+        if "missing_signals" in trial or plan["graph"]["evaluation"].get("sparse"):
+            recorded.append(trial.get("missing_signals"))
+        _need(
+            all(type(value) is int and value == len(missing) for value in recorded),
+            "signal_mismatch",
+        )
+        idea, prepared, rows, _ = result._rebuild(registration, series["dates"])
+        if "factor_search" in metrics:
+            _need(
+                series["frozen_graph"]["steps"] == [step.spec() for step in idea.steps],
+                "signal_mismatch",
+            )
+        evaluation = idea.evaluate
+        # Built-in controls share the declared factor. Named trials may
+        # reference any ordered subset of intermediate outputs.
+        factors = next(
+            (rule.factors for rule in evaluation.strategies if rule.label == label),
+            (evaluation.factor,),
+        )
+        _need(list(factors) == [f["id"] for f in trial["factors"]], "signal_mismatch")
+        by_date = {r["date"]: r["factors"] for r in rows}
+        _need(
+            all(
+                any(by_date[p["signal_date"]][k] is None for k in factors)
+                == p["missing_signal"]
+                for p in path
+            ),
+            "signal_mismatch",
+        )
+        return dict(
+            status="checked",
+            label=label,
+            checked=len(path),
+            usable=len(path) - len(missing),
+            missing=len(missing),
+            **_causes(idea.steps, factors, prepared, missing),
+        )
+    except _ERRORS as exc:
+        return dict(status="unavailable", reason=_reason(exc))
