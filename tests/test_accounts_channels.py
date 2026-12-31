@@ -6,6 +6,7 @@ from decimal import Decimal
 from importlib.util import find_spec
 from io import BytesIO, StringIO
 import json
+import logging
 import os
 from pathlib import Path
 import subprocess
@@ -223,6 +224,8 @@ class Onboarding(unittest.TestCase):
             self.facts(reqAllOpenOrders=orders)
 
     def test_registration_pipe_serializes_only_facts_and_fixed_failure_codes(self):
+        # The production worker owns its process. This call shares the test runner.
+        self.addCleanup(logging.disable, logging.root.manager.disable)
         facts = self.facts()
         request = inputs.encode({"mode": "paper", "account": PAPER}).encode()
         output = StringIO()

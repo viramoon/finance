@@ -39,3 +39,9 @@ actionlint .github/workflows/*.yml
 git diff --check
 PYTHONPATH=.github python3 -B -c 'import ci; print(sorted(ci.changed_jobs("origin/main", "HEAD")))'
 ```
+
+账户注册管道测试在同一解释器中调用通常独立运行的工具。测试结束时恢复原日志设置，避免影响后续研究委托状态投影的告警检查。安装测试依赖后可在同一进程用合成输入按以下顺序复验。
+
+```bash
+PYTHONPATH=python:tests python3 -B -m unittest -v test_accounts_channels test_research_dispatch_views
+```
