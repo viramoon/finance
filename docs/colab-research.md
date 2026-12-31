@@ -4,7 +4,7 @@
 
 ## 演练一次研究委托
 
-1. 研究员在开发工作区核对固定版本的清洗回执和标的完整身份，调用 `ws.plan_neural(..., venue="simulated_colab")`，把返回的 `plan.key` 交给操作者。此处的摘要标识研究登记，底层 v4 计划另有摘要。等待审批时不启动会话。
+1. 研究员在开发工作区核对固定版本的清洗回执和标的完整身份。用 [`ws.preview_neural(..., venue="simulated_colab")`](unified-research.md#登记前核对训练规模) 核对窗口、训练规模和分片数。决定演练后用同样参数调用 `ws.plan_neural(..., venue="simulated_colab")`，把返回的 `plan.key` 交给操作者。此处的摘要标识研究登记，底层 v4 计划另有摘要。等待审批时不启动会话。
 2. 操作者在 Finance 源码根目录核对同一私有演练目录和登记后运行下列命令。它只启动本机 CPU 子进程，不访问 Drive 或 Colab。
 
 ```sh

@@ -903,3 +903,314 @@ class NeuralStatus(unittest.TestCase):
         self.assertEqual(cli.returncode, 2)
         self.assertEqual(json.loads(cli.stderr)["state"], "unavailable")
         self.assertNotIn(str(self.root).encode(), cli.stderr)
+
+
+class StudyPreflight(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        seed(self.root, n=180)
+        self.ws = Workspace(self.root)
+
+    def test_invalid_first_declarations_do_not_reserve_an_id(self):
+        from unified_fixture import Evaluation, Step, idea, momentum
+
+        before = workspace_fingerprint(self.root)
+        for invalid in (
+            idea(data={"asset": source(version="unknown")}),
+            idea(hypothesis=""),
+            idea(steps=[Step("trend", momentum, ["asset.close"], 999)]),
+            idea(evaluate=Evaluation("trend", validation_start="2021-01-09")),
+            idea(evaluate=Evaluation("trend", validation_start="2024-01-01")),
+            idea(evaluate=Evaluation("trend", validation_start="2021-04-01T00:00:00Z")),
+        ):
+            with (
+                self.subTest(invalid=invalid.hypothesis),
+                self.assertRaises(ValueError),
+            ):
+                self.ws.test(invalid)
+            self.assertEqual(before, workspace_fingerprint(self.root))
+        for invalid in (
+            dict(venue="hosted_colab"),
+            dict(train_bars=148),
+            dict(hypothesis=""),
+            dict(annual_periods=367),
+        ):
+            for fn in (self.ws.plan_neural, self.ws.preview_neural):
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    fn(source(), **{**ARGS, **invalid})
+                self.assertEqual(before, workspace_fingerprint(self.root))
+        self.assertFalse(self.ws.recoverable())
+        self.assertEqual(self.ws.test(idea(title="Revised")).round["number"], 1)
+        self.ws.plan_neural(source(), **{**ARGS, "title": "Revised"})
+
+    def test_preview_and_plan_share_exact_work_and_windows(self):
+        for venue, shards in (("local_worker", 0), ("simulated_colab", 4)):
+            with self.subTest(venue=venue):
+                opts = dict(
+                    ARGS,
+                    id=venue.replace("_", "-"),
+                    venue=venue,
+                    horizon=5,
+                    purge_bars=5,
+                    hidden_dims=(4, 3, 2, 1, 5),
+                )
+                before = workspace_fingerprint(self.root)
+                with (
+                    patch.object(
+                        neural_sim, "_LocalDispatcher", side_effect=AssertionError
+                    ),
+                    patch.object(neural_sim, "approve", side_effect=AssertionError),
+                    patch.object(neural, "run", side_effect=AssertionError),
+                    patch.object(nn, "train", side_effect=AssertionError),
+                    patch.object(neural, "_store_request", side_effect=AssertionError),
+                ):
+                    expected = self.ws.preview_neural(source(), **opts)
+                    self.assertEqual(expected, self.ws.preview_neural(source(), **opts))
+                self.assertEqual(before, workspace_fingerprint(self.root))
+                for name, value in dict(
+                    venue=venue,
+                    execution_scope="local_cpu",
+                    requires_operator_confirmation=bool(shards),
+                    shard_count=shards,
+                    observations=180,
+                    candidates=5,
+                    hidden_dims=[4, 3, 2, 1, 5],
+                    epochs=2,
+                    candidate_epochs=10,
+                    source_ref=self.ws.query(source()).ref.to_dict(),
+                    instrument="SYNTH",
+                    clock="recorded",
+                    frequency="1d",
+                    train_bars=86,
+                    validation_bars=30,
+                    training_scale=121 * 15 * 2,
+                    prefix=121,
+                    training_samples=74,
+                    selection_samples=25,
+                    scoring_samples=54,
+                    unpriced_tail=5,
+                    train_start="2021-01-01",
+                    train_end="2021-03-27",
+                    selection_start="2021-04-02",
+                    selection_end="2021-05-01",
+                    first_signal="2021-05-02",
+                    first_target="2021-05-07",
+                    last_scored_signal="2021-06-24",
+                    last_outcome="2021-06-29",
+                ).items():
+                    self.assertEqual(expected[name], value, name)
+                self.assertNotIn("key", expected)
+                request = self.ws.plan_neural(source(), **opts)
+                self.assertEqual(request.estimate, expected)
+                before = workspace_fingerprint(self.root)
+                self.assertEqual(self.ws.preview_neural(source(), **opts), expected)
+                with self.assertRaisesRegex(ValueError, "different intent"):
+                    self.ws.preview_neural(source(), **dict(opts, epochs=3))
+                self.assertEqual(before, workspace_fingerprint(self.root))
+                self.assertEqual(self.ws.plan_neural(source(), **opts), request)
+
+    def test_existing_headers_review_and_execution_failure_survive(self):
+        from fertile_finance.runtime.lab_files import Refused
+
+        study = self.ws.study(
+            ARGS["id"], title=ARGS["title"], question=ARGS["question"]
+        )
+        before = workspace_fingerprint(self.root)
+        for fn in (self.ws.preview_neural, self.ws.plan_neural):
+            with self.assertRaises(Refused):
+                fn(source(), **dict(ARGS, title="Fail"))
+        self.ws.preview_neural(source(), **ARGS)
+        self.assertEqual(before, workspace_fingerprint(self.root))
+        request = self.ws.plan_neural(source(), **ARGS)
+        with patch.object(nn, "train", side_effect=OSError), self.assertRaises(OSError):
+            self.ws.test_neural(request.key)
+        before = workspace_fingerprint(self.root)
+        self.assertEqual(self.ws.preview_neural(source(), **ARGS), request.estimate)
+        pending = study.pending()
+        assert pending is not None
+        self.assertEqual(len(pending["failures"]), 1)
+        self.assertEqual(before, workspace_fingerprint(self.root))
+        self.assertEqual(self.ws.plan_neural(source(), **ARGS), request)
+        result = self.ws.test_neural(request.key)
+        self.assertEqual(result.round["failure_count"], 1)
+        before = workspace_fingerprint(self.root)
+        with self.assertRaisesRegex(ValueError, "review"):
+            self.ws.preview_neural(source(), **ARGS)
+        self.assertEqual(before, workspace_fingerprint(self.root))
+        result.review(**REVIEW)
+        self.assertEqual(self.ws.preview_neural(source(), **ARGS), request.estimate)
+
+    def test_interrupted_initial_write_does_not_publish_a_header(self):
+        from fertile_finance.runtime.unified import ledger
+
+        before = workspace_fingerprint(self.root)
+        for step in (
+            patch.object(ledger.Ledger, "head", side_effect=OSError),
+            patch.object(ledger, "_publish", side_effect=OSError),
+        ):
+            with step, self.assertRaises(OSError):
+                self.ws.plan_neural(source(), **ARGS)
+            self.assertEqual(before, workspace_fingerprint(self.root))
+        self.ws.plan_neural(source(), **dict(ARGS, title="Retry"))
+
+    def test_late_clock_is_checked_even_with_explicit_annualization(self):
+        from unified_fixture import DAY, idea
+
+        seed(self.root, n=180, domain="synthetic/late", clock_delay=DAY)
+        late = source(domain="synthetic/late")
+        before = workspace_fingerprint(self.root)
+        with self.assertRaisesRegex(ValueError, "too late"):
+            self.ws.test(idea(data={"asset": late}))
+        for fn in (self.ws.preview_neural, self.ws.plan_neural):
+            with self.assertRaisesRegex(ValueError, "too late"):
+                fn(late, **ARGS)
+        self.assertEqual(before, workspace_fingerprint(self.root))
+
+    def test_preview_never_accepts_execution_controls_or_nonlocal_transport(self):
+        before = workspace_fingerprint(self.root)
+        for option in ("commit", "_defer", "confirm_local_simulation"):
+            with self.assertRaises(TypeError):
+                self.ws.preview_neural(source(), **ARGS, **{option: True})
+        with self.assertRaisesRegex(ValueError, "local development mirror"):
+            Workspace(self.root, transport=object()).preview_neural(source(), **ARGS)
+        self.assertEqual(before, workspace_fingerprint(self.root))
+
+    def test_damaged_folders_and_indexes_are_not_repaired_by_preflight(self):
+        from fertile_finance.runtime.lab_files import Refused
+        from fertile_finance.runtime.strategy_library import LibraryError
+
+        self.ws.plan_neural(source(), **ARGS)
+        # A missing pointer next to old intent objects is not an empty header.
+        (self.root / "studies" / "forecast" / "head.json").unlink()
+        folder = self.root / "studies" / "damaged"
+        folder.mkdir(mode=0o700, parents=True)
+        (folder / "unclaimed").write_bytes(b"unexpected")
+        alias = folder.with_name("alias")
+        alias.symlink_to(folder, target_is_directory=True)
+        before = workspace_fingerprint(self.root)
+        for fn in (self.ws.preview_neural, self.ws.plan_neural):
+            with self.assertRaises(Refused):
+                fn(source(), **ARGS)
+            with self.assertRaises(FileNotFoundError):
+                fn(source(), **dict(ARGS, id=folder.name))
+            with self.assertRaises(LibraryError):
+                fn(source(), **dict(ARGS, id=alias.name))
+        self.assertEqual(before, workspace_fingerprint(self.root))
+
+    def test_request_index_write_fault_recovers_the_original_intent(self):
+        with (
+            patch.object(neural, "_store_request", side_effect=OSError),
+            self.assertRaises(OSError),
+        ):
+            self.ws.plan_neural(source(), **ARGS)
+        pending = self.ws.study("forecast").pending()
+        assert pending is not None
+        index = self.root / "neural-requests" / (pending["intent"] + ".json")
+        self.assertFalse(index.exists())
+        expected = self.ws.preview_neural(source(), **ARGS)
+        self.assertFalse(index.exists())
+        request = self.ws.plan_neural(source(), **ARGS)
+        self.assertEqual(request.key, pending["intent"])
+        self.assertEqual(request.estimate, expected)
+        self.assertEqual(load(index)["intent"], request.key)
+        with changed_evidence(index, encode(dict(id="wrong", intent=request.key))):
+            before = workspace_fingerprint(self.root)
+            for fn in (self.ws.preview_neural, self.ws.plan_neural):
+                with self.assertRaisesRegex(ValueError, "changed neural request"):
+                    fn(source(), **ARGS)
+            self.assertEqual(before, workspace_fingerprint(self.root))
+
+    def test_concurrent_first_plans_do_not_overwrite_or_resume_each_other(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        barrier = Barrier(2, timeout=10)
+        original = Query.sessions
+
+        def overlap(query, **options):
+            sessions = original(query, **options)
+            barrier.wait()
+            return sessions
+
+        def attempt(epochs):
+            try:
+                return self.ws.plan_neural(source(), **dict(ARGS, epochs=epochs))
+            except ValueError as exc:
+                self.assertIn("study changed", str(exc))
+                return None
+
+        with patch.object(Query, "sessions", overlap), ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(attempt, (2, 3)))
+        (winner,) = [item for item in results if item is not None]
+        pending = self.ws.study("forecast").pending()
+        assert pending is not None
+        self.assertEqual(pending["intent"], winner.key)
+        self.assertEqual(
+            pending["plan"]["configurations"][0]["epochs"], winner.estimate["epochs"]
+        )
+        self.assertEqual(len(list((self.root / "neural-requests").iterdir())), 1)
+
+    def test_public_neural_signatures_expose_the_same_declaration(self):
+        from inspect import Parameter, signature
+
+        fields = signature(self.ws.plan_neural).parameters
+        self.assertEqual(signature(self.ws.preview_neural).parameters, fields)
+        required = (
+            "id",
+            "title",
+            "question",
+            "hypothesis",
+            "method",
+            "change",
+            "expected",
+        )
+        defaults = dict(documents=None, plan_digests=(), transfer_requests=())
+        self.assertEqual(tuple(fields), ("source", *required, *defaults, "options"))
+        for name in (*required, *defaults):
+            self.assertEqual(fields[name].kind, Parameter.KEYWORD_ONLY)
+            self.assertEqual(fields[name].default, defaults.get(name, Parameter.empty))
+        self.assertEqual(fields["options"].kind, Parameter.VAR_KEYWORD)
+        options = dict(
+            ARGS,
+            documents=[dict(id="note", version="1")],
+            plan_digests=["1" * 64],
+            transfer_requests=["2" * 64],
+        )
+        preview = self.ws.preview_neural(source(), **options)
+        request = self.ws.plan_neural(source(), **options)
+        self.assertEqual(self.ws.preview_neural(source(), **options), preview)
+        self.assertEqual(request.estimate, preview)
+        before = workspace_fingerprint(self.root)
+        for fn in (self.ws.preview_neural, self.ws.plan_neural):
+            for field in ("plan_digests", "transfer_requests"):
+                with self.assertRaisesRegex(ValueError, "research intent changed"):
+                    fn(source(), **{**options, field: []})
+        self.assertEqual(before, workspace_fingerprint(self.root))
+
+    def test_existing_header_only_legacy_links_and_explicit_resume(self):
+        self.ws.study("forecast", title="Saved", question="Question")
+        args = dict(ARGS, title=None, question=None, venue="simulated_colab")
+        with patch.object(neural, "_linked", side_effect=lambda details, *_: details):
+            plan = self.ws.plan_neural(source(), **args)
+        before = workspace_fingerprint(self.root)
+        self.assertEqual(self.ws.study("forecast").snapshot()["title"], "Saved")
+        self.assertEqual(self.ws.preview_neural(source(), **args), plan.estimate)
+        self.assertEqual(self.ws.plan_neural(source(), **args), plan)
+        for fn in (self.ws.preview_neural, self.ws.plan_neural):
+            with self.assertRaisesRegex(ValueError, "research intent changed"):
+                fn(source(), **args, plan_digests=["3" * 64])
+        self.assertEqual(before, workspace_fingerprint(self.root))
+
+        study = self.ws.study("alternative", title="Manual", question="Resume?")
+        query = self.ws.query(source())
+        original = study.register(
+            query,
+            hypothesis="Hypothesis",
+            method="Same",
+            change="First",
+            expected="Check",
+            transfer_requests=["4" * 64],
+        )
+        before = workspace_fingerprint(self.root)
+        self.assertEqual(self.ws.study("alternative").resume(query).key, original.key)
+        self.assertEqual(before, workspace_fingerprint(self.root))

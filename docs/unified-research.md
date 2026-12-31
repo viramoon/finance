@@ -249,6 +249,12 @@ r.review(verdict=decision, finding=finding, counterexample=counterexample,
 
 用 `dataclasses.replace` 更新原声明的假设、预期与 `change`，再调用 `ws.test`。保持问题与文档版本，下一轮会引用前一轮摘要。先检查 `ws.recoverable()`。待计算时按原声明恢复或用 `study.abort` 说明原因、反例、下一步和两项反馈。待复核时直接读 `study.result()`，避免重复拟合。登记前的输入校验错误不会进入执行失败计数，也应写入下轮反馈。
 
+### 首次登记与失败恢复
+
+首次调用 `ws.test(idea)` 或 `ws.plan_neural` 时，SDK 先核对声明和数据，再一起发布课题表头与首轮意向。错误版本、主源时钟与基础窗口不兼容、假设为空或训练场地不支持时，修正后可沿用编号并修改题名。明确调用 `ws.study(id, title=..., question=...)` 会立即保留表头。已有表头、待办和历史轮不能被覆盖。预检期间其他操作改变了课题时，先重读待办。
+
+固定步骤按声明的回看长度和依赖关系预检可用行数上限。实际信号的预热、次源对齐、搜索共同窗口、回调、拟合和评分均在登记后执行。执行故障保留原意向和失败记录。训练登记已存在但请求索引写入中断时，重提完全相同的声明可找回原意向。已有材料冲突、出现旧对象却找不到账本指针时，保留现场交由操作者核查。
+
 ### 从本机原始声明继续
 
 只有登记研究的私有工作区保有原始声明和完整路径。先确认数据许可、研究任务锁和原有处理范围。读取、恢复和重建中间值均不创建新意向、不重新搜索或训练，不产生候选授权。
@@ -275,7 +281,28 @@ variant = replace(base, change="只改变默认持有期",
 
 ## 神经网络和调仓
 
-`ws.plan_neural(src, id=..., title=..., question=..., hypothesis=..., method=..., change=..., expected=..., target="volatility", train_bars=600, purge_bars=1, validation_bars=150, hidden_dims=(4,8), effects={"volatility":("risk_cap","0.02")})` 登记训练前缀、隔离段、选模段与技术门槛。先查返回的 `plan.estimate`，再用 `ws.test_neural(plan.key)`。候选用选择段 Huber 损失排序，后续评分区间独立于本次拟合与选模。基准只利用已完全到期的目标。技术门槛通过不代表交易有价值。
+### 登记前核对训练规模
+
+在私有开发镜像用同一份参数调用 `ws.preview_neural` 和 `ws.plan_neural`。预览读取获准的日线，核对声明、数据、窗口和已有待办，返回与相同条件下 `plan.estimate` 一致的字典。它不创建课题、意向、会话、审批或回执，也不拟合模型。两个方法的帮助列出相同的声明参数。正式登记会再次校验。恢复原意向时须保留原先声明的 `plan_digests` 和 `transfer_requests`，旧版缺少的自动关联不会补写。以下示例沿用上文已审核的 `src`。
+
+```python
+options = dict(
+    id="volatility-check", title="波动率误差", question="能否降低预测误差？",
+    hypothesis="短期波动有持续性", expected="独立评分期的绝对误差下降",
+    method="与历史均值比较", change="首次对照", target="volatility",
+    train_bars=86, purge_bars=5, validation_bars=30, horizon=5,
+    warmup=8, hidden_dims=(4, 3, 2, 1, 5), epochs=2, venue="local_worker",
+)
+estimate = ws.preview_neural(src, **options)
+print(estimate)
+```
+
+- `source_ref` 保留输入清单的原始版本。核对 `instrument`、`clock`、`frequency` 和实际可见的 `observations`。`rows`、`bytes`、`recommended_venue` 是数据分区扫描估计与建议，不能作为训练场地或授权依据。
+- `train_start` 至 `train_end` 为训练窗口，隔开 `purge_bars` 后是 `selection_start` 至 `selection_end`。`training_samples` 和 `selection_samples` 分别计入可训练、可选模的样本。选模使用 Huber 损失。独立评分从 `first_signal` 到 `last_scored_signal`，到期日在 `first_target` 至 `last_outcome` 之间。`scoring_samples` 不含末尾 `unpriced_tail` 个未到期信号。
+- `candidate_epochs` 为候选数乘每个候选的训练轮数。`training_scale` 将[逐候选规模](../python/fertile_finance/domain/hosted_neural.py)相加，等于 `prefix * sum(hidden_dims) * epochs`。示例前缀 121 根，5 个宽度共 10 轮，规模 3630。它不估计秒数、费用或实际重试次数。
+- 两种场地的 `execution_scope` 都是 `local_cpu`。`local_worker` 无委托分片。改用 `venue="simulated_colab"` 可在登记前核对演练的 `shard_count`，示例为 4 片。`requires_operator_confirmation` 提醒研究员在登记后等待操作者确认。
+
+决定继续时调用 `plan = ws.plan_neural(src, **options)`。已登记的任务用 `ws.neural_status(plan.key)` 核对进度，预览不能证明审批、回执或执行是否就绪。核对后用 `ws.test_neural(plan.key)`。候选排序与后续评分分开，基准只利用已完全到期的目标。技术门槛通过不代表交易有价值。
 
 | 研究问题 | 内部入口 |
 | --- | --- |
