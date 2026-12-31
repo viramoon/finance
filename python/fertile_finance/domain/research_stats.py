@@ -19,8 +19,8 @@ def rank_correlation(
     count = len(left)
     if count < 2:
         return None
-    x = doubled_average_ranks(left)
-    y = doubled_average_ranks(right)
+    x = _doubled_average_ranks(left)
+    y = _doubled_average_ranks(right)
     sum_x, sum_y = sum(x), sum(y)
     variance_x = count * sum(rank**2 for rank in x) - sum_x**2
     variance_y = count * sum(rank**2 for rank in y) - sum_y**2
@@ -32,8 +32,7 @@ def rank_correlation(
         return max(Decimal(-1), min(Decimal(1), correlation))
 
 
-def doubled_average_ranks(values: Sequence[Decimal]) -> list[int]:
-    """Return twice each one-based midrank, in the original input order."""
+def _doubled_average_ranks(values: Sequence[Decimal]) -> list[int]:
     ranks = [0] * len(values)
     first = 1
     for _, indices in groupby(

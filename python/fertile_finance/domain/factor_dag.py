@@ -28,7 +28,7 @@ from ..core.research_dataset import (
 from ..core.research_decimal import RESEARCH_CONTEXT
 from ..core.research_plan import check_int, decode, encode
 from .research_factors import FactorParameter
-from .research_stats import doubled_average_ranks
+from .research_stats import _doubled_average_ranks
 
 
 FACTOR_DAG_SCHEMA = "factor-dag.v1"
@@ -1602,7 +1602,8 @@ def _eval_dag_node(
                 if m == 1:
                     result[rank_assets[0]][t] = Decimal("0.5")
                 elif m > 1:
-                    ranks = doubled_average_ranks(rank_values)
+                    # The shared helper returns twice each one-based midrank.
+                    ranks = _doubled_average_ranks(rank_values)
                     denominator = Decimal(2 * (m - 1))
                     for aid, rank in zip(rank_assets, ranks, strict=True):
                         result[aid][t] = ctx.divide(Decimal(rank - 2), denominator)
