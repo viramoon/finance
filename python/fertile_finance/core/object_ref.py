@@ -1,6 +1,7 @@
 """Canonical immutable research object identity envelope and rebuildable catalog index."""
 
-from collections.abc import Collection, Iterable, Mapping
+from collections import deque
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from hashlib import sha256
 import re
@@ -653,8 +654,7 @@ class CatalogIndex:
 
     def __init__(self, envelopes: Iterable[Envelope] = ()) -> None:
         self._by_slot: dict[tuple[str, str, str], Envelope] = {}
-        self._forward: dict[tuple[str, str, str], tuple[ObjectRef, ...]] = {}
-        self._reverse: dict[tuple[str, str, str], set[tuple[str, str, str]]] = {}
+        self._reverse: dict[ObjectRef, set[ObjectRef]] = {}
         for env in envelopes:
             self.register(env)
 
@@ -688,12 +688,12 @@ class CatalogIndex:
             return envelope
 
         self._by_slot[slot] = envelope
-        self._forward[slot] = envelope.dependencies
+        # Index the declared digests even when the other end is registered later.
         for dep in envelope.dependencies:
-            self._reverse.setdefault(dep.identity_slot, set()).add(slot)
-        for out in envelope.outputs:
+            self._reverse.setdefault(dep, set()).add(envelope.ref)
+        if envelope.outputs:
             # Output child depends logically on its producing parent run/plan/model.
-            self._reverse.setdefault(slot, set()).add(out.identity_slot)
+            self._reverse.setdefault(envelope.ref, set()).update(envelope.outputs)
         return envelope
 
     def merge_incremental(self, envelopes: Iterable[Envelope]) -> "CatalogIndex":
@@ -746,71 +746,49 @@ class CatalogIndex:
             raise KeyError(f"Unknown object reference: {ref.canonical_uri}")
         if not transitive:
             return env.dependencies
-        ordered: list[ObjectRef] = []
-        visited = {ref.sort_key()}
-        queue: list[ObjectRef] = list(env.dependencies)
+        visited = {ref}
+        queue = deque([env])
         while queue:
-            current = queue.pop(0)
-            if current.sort_key() in visited:
-                continue
-            visited.add(current.sort_key())
-            ordered.append(current)
-            target_env = self._by_slot.get(current.identity_slot)
-            if target_env is not None and target_env.ref.digest == current.digest:
-                queue.extend(target_env.dependencies)
-        ordered.sort(key=ObjectRef.sort_key)
-        return tuple(ordered)
+            for dep in queue.popleft().dependencies:
+                if dep in visited:
+                    continue
+                visited.add(dep)
+                target = self.get(dep)
+                if target is not None:
+                    queue.append(target)
+        visited.remove(ref)
+        return tuple(sorted(visited, key=ObjectRef.sort_key))
+
+    def _direct_consumers(self, ref: ObjectRef) -> Iterator[ObjectRef]:
+        for child in self._reverse.get(ref, ()):
+            # Outputs can be missing, stale, or use a different representation
+            # of the registered version (e.g. "1" for 1).
+            registered = self.get(child)
+            if registered is not None:
+                yield registered.ref
+
+    def _consumer_closure(self, roots: Iterable[ObjectRef]) -> set[ObjectRef]:
+        """Return the registered roots and all their downstream consumers."""
+        seen = set(roots)
+        pending = list(seen)
+        while pending:
+            for consumer in self._direct_consumers(pending.pop()):
+                if consumer not in seen:
+                    seen.add(consumer)
+                    pending.append(consumer)
+        return seen
 
     def reverse_consumers(
         self, ref: ObjectRef, *, transitive: bool = False
     ) -> tuple[ObjectRef, ...]:
         """Look up direct or transitive downstream objects consuming ref."""
-        env = self.get(ref)
-        if env is None:
+        if self.get(ref) is None:
             raise KeyError(f"Unknown object reference: {ref.canonical_uri}")
-
-        def direct_slots(
-            slot: tuple[str, str, str], expected_digest: str | None
-        ) -> list[ObjectRef]:
-            consumers: list[ObjectRef] = []
-            for candidate_slot in sorted(self._reverse.get(slot, ())):
-                candidate = self._by_slot.get(candidate_slot)
-                if candidate is None:
-                    continue
-                dep_match = any(
-                    d.identity_slot == slot
-                    and (expected_digest is None or d.digest == expected_digest)
-                    for d in candidate.dependencies
-                )
-                parent_env = self._by_slot.get(slot)
-                out_match = (
-                    parent_env is not None
-                    and (
-                        expected_digest is None
-                        or parent_env.ref.digest == expected_digest
-                    )
-                    and any(o == candidate.ref for o in parent_env.outputs)
-                )
-                if dep_match or out_match:
-                    consumers.append(candidate.ref)
-            consumers.sort(key=ObjectRef.sort_key)
-            return consumers
-
         if not transitive:
-            return tuple(direct_slots(ref.identity_slot, ref.digest))
-
-        visited = {ref.sort_key()}
-        collected: list[ObjectRef] = []
-        queue = direct_slots(ref.identity_slot, ref.digest)
-        while queue:
-            current = queue.pop(0)
-            if current.sort_key() in visited:
-                continue
-            visited.add(current.sort_key())
-            collected.append(current)
-            queue.extend(direct_slots(current.identity_slot, current.digest))
-        collected.sort(key=ObjectRef.sort_key)
-        return tuple(collected)
+            return tuple(sorted(self._direct_consumers(ref), key=ObjectRef.sort_key))
+        consumers = self._consumer_closure((ref,))
+        consumers.remove(ref)
+        return tuple(sorted(consumers, key=ObjectRef.sort_key))
 
     def detect_dangling_refs(self) -> tuple[tuple[ObjectRef, ObjectRef], ...]:
         """Return (owner_ref, missing_or_mismatched_ref) across dependencies and outputs."""
@@ -824,28 +802,38 @@ class CatalogIndex:
 
     def detect_cycles(self) -> tuple[tuple[ObjectRef, ...], ...]:
         """Detect directed cycles across registered dependency edges."""
-        state: dict[tuple[str, str, str], int] = {}
-        stack: list[tuple[str, str, str]] = []
-        stack_pos: dict[tuple[str, str, str], int] = {}
+        finished: set[tuple[str, str, str]] = set()
         seen_canonical: set[tuple[tuple[str, str, str], ...]] = set()
         cycles: list[tuple[ObjectRef, ...]] = []
 
-        def dfs(slot: tuple[str, str, str]) -> None:
-            state[slot] = 1
-            stack_pos[slot] = len(stack)
-            stack.append(slot)
-            env = self._by_slot[slot]
-            for dep in env.dependencies:
+        for root in sorted(self._by_slot):
+            if root in finished:
+                continue
+            # Each frame resumes its own dependency iterator after a child
+            # completes, preserving DFS order without Python recursion.
+            stack = [(root, iter(self._by_slot[root].dependencies))]
+            stack_pos = {root: 0}
+            while stack:
+                dep = next(stack[-1][1], None)
+                if dep is None:
+                    slot, _ = stack.pop()
+                    del stack_pos[slot]
+                    finished.add(slot)
+                    continue
                 dep_slot = dep.identity_slot
                 dep_env = self._by_slot.get(dep_slot)
-                if dep_env is None or dep_env.ref.digest != dep.digest:
+                if (
+                    dep_env is None
+                    or dep_env.ref.digest != dep.digest
+                    or dep_slot in finished
+                ):
                     continue
-                dep_state = state.get(dep_slot, 0)
-                if dep_state == 0:
-                    dfs(dep_slot)
-                elif dep_state == 1:
+                if dep_slot not in stack_pos:
+                    stack_pos[dep_slot] = len(stack)
+                    stack.append((dep_slot, iter(dep_env.dependencies)))
+                else:
                     start = stack_pos[dep_slot]
-                    loop_slots = tuple(stack[start:])
+                    loop_slots = tuple(key for key, _ in stack[start:])
                     min_idx = min(range(len(loop_slots)), key=loop_slots.__getitem__)
                     rotated = loop_slots[min_idx:] + loop_slots[:min_idx]
                     if rotated not in seen_canonical:
@@ -853,13 +841,6 @@ class CatalogIndex:
                         cycles.append(
                             tuple(self._by_slot[s].ref for s in (*rotated, rotated[0]))
                         )
-            stack.pop()
-            del stack_pos[slot]
-            state[slot] = 2
-
-        for slot in sorted(self._by_slot):
-            if state.get(slot, 0) == 0:
-                dfs(slot)
         return tuple(cycles)
 
     def detect_revoked_or_expired_licenses(
@@ -868,30 +849,22 @@ class CatalogIndex:
         """Detect objects with revoked/expired/escalated licenses and tainted consumers."""
         if at_ns is not None:
             unix_nanos(at_ns)
-        tainted_slots: set[tuple[str, str, str]] = set()
-        for slot, env in self._by_slot.items():
+        tainted: set[ObjectRef] = set()
+        for env in self._by_slot.values():
             if not env.license.is_active(at_ns) or env.review_state == "revoked":
-                tainted_slots.add(slot)
+                tainted.add(env.ref)
                 continue
             for dep in env.dependencies:
-                dep_env = self._by_slot.get(dep.identity_slot)
-                if dep_env is not None and dep_env.ref.digest == dep.digest:
-                    if not env.license.is_compatible_downstream(dep_env.license):
-                        tainted_slots.add(slot)
-                        break
+                dep_env = self.get(dep)
+                if dep_env is not None and not env.license.is_compatible_downstream(
+                    dep_env.license
+                ):
+                    tainted.add(env.ref)
+                    break
 
-        if include_transitive and tainted_slots:
-            queue = [self._by_slot[slot].ref for slot in sorted(tainted_slots)]
-            while queue:
-                current = queue.pop(0)
-                for consumer in self.reverse_consumers(current, transitive=False):
-                    if consumer.identity_slot not in tainted_slots:
-                        tainted_slots.add(consumer.identity_slot)
-                        queue.append(consumer)
-
-        refs = [self._by_slot[slot].ref for slot in sorted(tainted_slots)]
-        refs.sort(key=ObjectRef.sort_key)
-        return tuple(refs)
+        if include_transitive and tainted:
+            tainted = self._consumer_closure(tainted)
+        return tuple(sorted(tainted, key=ObjectRef.sort_key))
 
     def detect_holdout_leaks(self) -> tuple[tuple[ObjectRef, ObjectRef], ...]:
         """Return (dev_consumer_ref, holdout_dependency_ref) pairs violating partition isolation."""

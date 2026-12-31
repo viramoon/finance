@@ -247,6 +247,93 @@ class ObjectRefAndCatalogIndexTests(unittest.TestCase):
             )
             self.assertEqual(len(catalog.detect_dangling_refs()), 1)
 
+    def test_deep_catalog_and_canonical_back_edges(self) -> None:
+        refs = [
+            ObjectRef("study_run", f"n{i:04}", 1, _digest(str(i))) for i in range(1500)
+        ]
+        # The last three form a cycle whose smallest slot is not its entry point.
+        refs[-3], refs[-2] = refs[-2], refs[-3]
+        prefix = [
+            _make_envelope(current, dependencies=(following,))
+            for current, following in zip(refs, refs[1:])
+        ]
+        stale = replace(refs[0], digest=_digest("missing"))
+        tail = _make_envelope(refs[-1], dependencies=(stale,))
+        catalog = CatalogIndex([tail, *reversed(prefix)])
+        self.assertEqual(catalog.detect_cycles(), ())
+        self.assertEqual(catalog.detect_dangling_refs(), ((refs[-1], stale),))
+
+        tail = replace(tail, dependencies=(refs[-3], refs[0]))
+        expected = (
+            (refs[-2], refs[-1], refs[-3], refs[-2]),
+            (*refs, refs[0]),
+        )
+        for order in ([*prefix, tail], [tail, *reversed(prefix)]):
+            self.assertEqual(CatalogIndex(order).detect_cycles(), expected)
+
+    def test_registered_consumers_across_outputs_and_dependencies(self) -> None:
+        root, direct, emitted, both, join, other, delayed, stale_child = (
+            ObjectRef("study_run", name, 1, _digest(name)) for name in "abcdefgh"
+        )
+        alias = replace(root, version="1")
+        missing = replace(other, digest=_digest("old-output"))
+        old_root = replace(root, digest=_digest("old-root"))
+        producer = _make_envelope(
+            root,
+            outputs=(replace(emitted, version="1"), both, missing, delayed),
+            review_state="revoked",
+        )
+        catalog = CatalogIndex(
+            [
+                _make_envelope(both, dependencies=(root,)),
+                _make_envelope(direct, dependencies=(alias,)),
+                producer,
+                _make_envelope(emitted),
+                _make_envelope(other),
+                _make_envelope(stale_child, dependencies=(old_root,)),
+                _make_envelope(
+                    join, dependencies=(emitted, direct, both), outputs=(root,)
+                ),
+            ]
+        )
+        self.assertEqual(catalog.detect_cycles(), ())  # Only dependencies count.
+        self.assertEqual(catalog.reverse_consumers(alias), (direct, emitted, both))
+        self.assertEqual(
+            catalog.reverse_consumers(root, transitive=True),
+            (direct, emitted, both, join),
+        )
+        # Downstream results use the registered version. Upstream results retain
+        # the first declared version in breadth-first order, including aliases.
+        self.assertEqual(catalog.reverse_consumers(root)[1].version, 1)
+        self.assertEqual(catalog.forward_dependencies(join), (emitted, direct, both))
+        self.assertEqual(
+            catalog.forward_dependencies(join, transitive=True)[0].version, "1"
+        )
+        self.assertEqual(
+            catalog.detect_revoked_or_expired_licenses(include_transitive=False),
+            (root,),
+        )
+        self.assertEqual(
+            catalog.detect_revoked_or_expired_licenses(),
+            (root, direct, emitted, both, join),
+        )
+        self.assertEqual(
+            catalog.detect_dangling_refs(),
+            ((root, missing), (root, delayed), (stale_child, old_root)),
+        )
+
+        catalog.register(producer.relocate("staged/producer"))
+        catalog.register(_make_envelope(delayed))
+        rebuilt = CatalogIndex.from_manifest_dict(catalog.to_manifest_dict())
+        for index in (catalog, rebuilt):
+            self.assertEqual(
+                index.reverse_consumers(root), (direct, emitted, both, delayed)
+            )
+            self.assertEqual(
+                index.detect_revoked_or_expired_licenses(),
+                (root, direct, emitted, both, join, delayed),
+            )
+
     def test_catalog_lineage_cycles_dangling_revocation_and_pagination(self) -> None:
         bars_ref = ObjectRef("dataset_bars", "us/bars_1d", "1.0.0", _digest("bars"))
         macro_ref = ObjectRef("dataset_macro", "us/macro", "1.0.0", _digest("macro"))

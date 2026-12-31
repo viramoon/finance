@@ -39,6 +39,14 @@
 3. **目录迁移身份不变性**：物理相对路径 `storage_relpath` 不参与逻辑身份与 `Envelope.logical_digest` 计算。批次归档或目录重组（`Envelope.relocate(...)`）不改变 `ObjectRef` 或上下游引用关系。
 4. **可重建图谱与撤权传染检查**：传递血缘以类型、标识、版本和内容摘要四项共同判重。悬空旧摘要保留在图中，不阻断同版有效摘要的上游展开。`CatalogIndex` 可从无序 `Envelope` 集合或 `object-catalog.v1` 清单完整/增量重建，提供 `forward_dependencies`、`reverse_consumers`、`detect_cycles`、`detect_dangling_refs`、`detect_revoked_or_expired_licenses`（含上游许可过期、撤权或下游越权升级的传递污染检测）、`detect_holdout_leaks` 以及按 `kind`、`category`、时间窗、标的、主题与状态的确定性游标分页查询。
 
+### 目录依赖与输出
+
+`detect_cycles()` 只沿已登记且摘要匹配的 `dependencies` 检查。它按对象键排序选择起点，按声明顺序用显式栈遍历，深链无需调整 Python 递归上限。每个闭环从最小的 `(kind, id, str(version))` 开始，首尾是同一对象。`outputs` 只补充下游消费关系。
+
+登记时，依赖方声明的 `dependencies` 和生产方声明的 `outputs` 都按完整引用建立反向索引。反查与撤权传播只访问已登记且摘要匹配的消费者。缺失的输出补登记后立即可查，同一关系从两端声明也只返回一次。下游结果沿用登记时的版本表示。传递上游查询保留悬空引用，同一引用使用广度优先遍历中首次遇到的版本表示。
+
+对可达的 V 个对象和 E 条索引边，下游遍历耗时为 O(V + E)，最后对 K 个结果排序需 O(K log K)。完整撤权检查还会扫描全目录的许可与依赖。
+
 ### `object-ref.v1` JSON Schema 结构示例
 
 ```json
@@ -593,6 +601,12 @@
 PYTHONPATH=python python3 -B -S -m unittest discover -s tests -p "test_research_data_contracts.py" -v
 python3 -B scripts/check_python_layers.py
 python3 -B scripts/data_guard.py --show-paths staged
+```
+
+[目录基准](../tests/benchmark_catalog_lineage.py)用一个已撤权对象和 500、1,000、2,000 个合成输出，分别测量建索引、传递下游查询和撤权传播，报告五次运行的进程 CPU 耗时中位数。运行下列命令后，可将 `PYTHONPATH` 换成基准提交的 `python` 目录，用同一份脚本对照结果。
+
+```bash
+PYTHONHASHSEED=0 PYTHONPATH=python python3 -B -S tests/benchmark_catalog_lineage.py
 ```
 
 ### 逐格可见性
