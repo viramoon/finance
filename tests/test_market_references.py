@@ -1,12 +1,14 @@
 """All broker, exchange, entitlement, pacing and price evidence is synthetic."""
 
+from contextlib import closing
 from dataclasses import replace
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from decimal import Decimal
 from typing import Any
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
 from market_examples import DAY, NOW, SECOND, future
 from fertile_finance.core.contract_spec import ContractSpec, Tick, Unverified
@@ -323,6 +325,79 @@ class Discovery(TestCase):
             ),
         )
         self.assertFalse(step(a.market_end, [a])["active"])
+
+    def _history_jobs(self, rows):
+        queue = HistoryQueue(self.cat)
+        day = date(2026, 12, 28)
+        scope = HistoryScope(
+            license_id="demo",
+            listing=date(2026, 1, 2),
+            permitted=day,
+            earliest=day,
+            requested=day,
+            last=day,
+            valid_until=NOW + DAY,
+            query_until=NOW + DAY,
+            include_expired=True,
+        )
+        self.cat.append(rows)
+        return queue, [queue.enqueue(s, scope, NOW) for s in rows]
+
+    def test_window_resolves_allowed_conflicts_before_applying_capacity(self):
+        first = date(2027, 1, 8)
+        rows = [
+            future("VX", str(first + timedelta(days=i)), 100 + i) for i in range(101)
+        ]
+        # The first duplicate collides with a selected symbol. The second
+        # collides with one that would already be outside the 100 slots.
+        queue, keys = self._history_jobs(
+            rows
+            + [
+                future("VX", rows[0].expiration, 900),
+                future("VX", rows[-1].expiration, 901),
+            ]
+        )
+        allowed = set(keys[:101])
+        for i, duplicate in ((0, keys[101]), (100, keys[102])):
+            with self.subTest(conflict=rows[i].name):
+                pages, waiting, conflicts = queue.window([], NOW, allowed | {duplicate})
+                self.assertEqual((waiting, conflicts), (0, {rows[i].name}))
+                self.assertEqual(
+                    [page["key"] for page in pages],
+                    [key for key in keys[:101] if key != keys[i]],
+                )
+        self.assertEqual(queue.window([], NOW, set()), ([], 0, set()))
+        with patch.object(self.cat, "connect", wraps=self.cat.connect) as connect:
+            pages, waiting, conflicts = queue.window(
+                [rows[-1].contract_id], NOW, allowed
+            )
+        self.assertEqual((len(pages), waiting, conflicts), (100, 1, set()))
+        self.assertEqual(pages[0]["key"], keys[100])
+        self.assertLessEqual(connect.call_count, 2)
+
+    def test_window_checks_selected_specs_only_and_rejects_mismatches(self):
+        a, b = future(), future("NQ", ident=43)
+        queue, (first, second) = self._history_jobs([a, b])
+        with closing(self.cat.connect()) as db, db:
+            db.execute(
+                "UPDATE history_ranges SET version=? WHERE key=?", (b.version, first)
+            )
+        with self.assertRaisesRegex(Unverified, "corrupt_history_queue"):
+            queue.window([], NOW, {first, second})
+        with closing(self.cat.connect()) as db, db:
+            db.execute(
+                "UPDATE history_ranges SET version='missing' WHERE key=?", (first,)
+            )
+        with self.assertRaisesRegex(Unverified, "missing_spec"):
+            queue.window([], NOW, {first, second})
+        self.assertEqual(queue.window([], NOW, {second})[0][0]["key"], second)
+        with closing(self.cat.connect()) as db, db:
+            db.execute(
+                "UPDATE contract_specs SET body=(SELECT body FROM contract_specs WHERE version=?) WHERE version=?",
+                (a.version, b.version),
+            )
+        with self.assertRaisesRegex(Unverified, "catalog_digest"):
+            queue.window([], NOW, {second})
 
     def test_window_119_distinct_with_denials_and_retries(self):
         queue = HistoryQueue(self.cat)

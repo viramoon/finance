@@ -99,7 +99,7 @@
    - 绑定稳定 `instrument_id`、`listing_root`、IANA `timezone`、交易日历 `calendar`（如 `XNYS`）、复权口径 `adjustment_basis`（`raw_unadjusted` / `split_adjusted` / `point_in_time_split` / `point_in_time_total_return`）及公司行动修订链 `CorporateActionRevision`。
    - [分钟分区](integrations/minute-source-plan.md)的 `split_adjusted` 只保存供应商口径，时点切片拒绝直接消费。须另行核验当时可得的公司行动和修订证据后重新构建时点版本。
    - 显式区分 6 种缺口状态码：`bar`（完整柱线）、`explicit_zero_volume`（上游明确报告零成交量，保持价格列为 `None`，严禁伪造零价格）、`settled_sparse`（收盘后多轮复核确认的稀疏无成交省略）、`market_closed`、`unlisted`、`missing`；后四类严禁任何零值填充。
-   - `validate_pit_equity_slice` 结合 `PitUniverseMembershipEntry` 与公司行动披露时点，拦截未来指数成分回填至历史区间（`SurvivorshipBackfillError`）及未来拆股系数提前泄漏。
+   - `validate_pit_equity_slice` 按切片截止时间和所选时钟筛出可见的 `PitUniverseMembershipEntry`，每个标的的各生效时刻只保留最新可见修订。每次校验只遍历一次成分表，再按每根柱的交易时刻二分查找当时已生效的最后一条。若未入池、已经退池、命中的修订有冲突或 `listing_root` 与该条记录不符，抛出 `SurvivorshipBackfillError`。标的改名时，生效时刻之前的柱沿用旧代码，从生效时刻起使用新代码。公司行动仍按披露时间核对，禁止提前使用未来拆股系数。
 2. **期权（链、成交、报价与持仓量 OI）**：
    - 固定 `contract_id`、`listing_root`、`underlying_id`、`expiry_date`、`strike`（`Decimal`）、`right`（`C` / `P`）与 `multiplier`（`Decimal`）。
    - `lookup_pit_option_state` 与 `validate_pit_option_slice` 在给定标的切片 `cutoff_ns` 严格执行：

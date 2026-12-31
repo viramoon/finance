@@ -41,6 +41,7 @@ from fertile_finance.core.research_dataset import (
     build_equity_bars_schema,
     build_macro_earnings_schema,
     build_options_quotes_schema,
+    is_pit_universe_member,
     lookup_pit_option_state,
     resolve_pit_macro_events,
     validate_dataset_export,
@@ -616,6 +617,112 @@ class ResearchDatasetPitContractsTests(unittest.TestCase):
                 memberships=memberships,
                 revisions=(future_split,),
             )
+
+    def test_equity_membership_matches_the_root_at_each_effective_time(self) -> None:
+        before = EquityBarRecord(
+            instrument_id="eq.test",
+            listing_root="OLD",
+            frequency="1m",
+            timezone="UTC",
+            calendar="XNYS",
+            adjustment_basis="raw_unadjusted",
+            corporate_action_revision="raw",
+            exchange_ts_ns=9,
+            first_available_ts_ns=9,
+            recorded_ts_ns=9,
+            gap_status="missing",
+        )
+        after = replace(
+            before,
+            listing_root="NEW",
+            exchange_ts_ns=10,
+            first_available_ts_ns=10,
+            recorded_ts_ns=10,
+        )
+        original = PitUniverseMembershipEntry("eq.test", "OLD", 1, 1, 1, True)
+        renamed = PitUniverseMembershipEntry("eq.test", "NEW", 10, 11, 15, True)
+        removed = PitUniverseMembershipEntry("eq.test", "NEW", 20, 19, 19, False)
+        members = (removed, renamed, original, renamed)
+
+        def verify(bars, clock="public", cutoff=20):
+            return validate_pit_equity_slice(
+                bars, memberships=members, clock=clock, cutoff_ns=cutoff
+            )
+
+        self.assertEqual(verify([after, before]), (before, after))
+        self.assertEqual(verify([after], cutoff=11), (after,))
+        self.assertEqual(verify([after], "recorded", 15), (after,))
+        with self.assertRaises(SurvivorshipBackfillError):
+            verify([after], "recorded", 14)
+        with self.assertRaises(SurvivorshipBackfillError):
+            verify([replace(before, listing_root="NEW")])
+        with self.assertRaises(SurvivorshipBackfillError):
+            verify([replace(after, listing_root="OLD")])
+        with self.assertRaises(SurvivorshipBackfillError):
+            verify(
+                [
+                    replace(
+                        after,
+                        exchange_ts_ns=20,
+                        first_available_ts_ns=20,
+                        recorded_ts_ns=20,
+                    )
+                ]
+            )
+
+    def test_equity_slice_indexes_members_once_and_checks_only_winning_ties(
+        self,
+    ) -> None:
+        class Memberships(list[PitUniverseMembershipEntry]):
+            scans = 0
+
+            def __iter__(self):
+                self.scans += 1
+                return super().__iter__()
+
+        active = PitUniverseMembershipEntry("eq.test", "ONE", 1, 1, 1, True)
+        conflict = replace(active, is_member=False)
+        correction = replace(active, first_available_ts_ns=2, recorded_ts_ns=4)
+        members = Memberships([conflict, correction, active])
+        bars = tuple(
+            EquityBarRecord(
+                "eq.test",
+                "ONE",
+                "1m",
+                "UTC",
+                "XNYS",
+                "raw_unadjusted",
+                "raw",
+                t,
+                t,
+                t,
+                "missing",
+            )
+            for t in (1, 2, 3)
+        )
+        self.assertEqual(
+            validate_pit_equity_slice(reversed(bars), memberships=members, cutoff_ns=3),
+            bars,
+        )
+        self.assertEqual(members.scans, 1)
+        with self.assertRaisesRegex(SurvivorshipBackfillError, "Conflicting"):
+            validate_pit_equity_slice(
+                bars, memberships=members, cutoff_ns=3, clock="recorded"
+            )
+        for rows in (members, members[::-1]):
+            self.assertTrue(
+                is_pit_universe_member(
+                    "eq.test", bar_ts_ns=1, cutoff_ns=3, memberships=rows
+                )
+            )
+            with self.assertRaisesRegex(SurvivorshipBackfillError, "Conflicting"):
+                is_pit_universe_member(
+                    "eq.test",
+                    bar_ts_ns=1,
+                    cutoff_ns=3,
+                    memberships=rows,
+                    clock="recorded",
+                )
 
     def test_options_pit_lookup_prevents_t_plus_1_oi_leak_and_stale_quotes(
         self,
