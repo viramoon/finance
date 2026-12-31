@@ -59,6 +59,20 @@ python -B -m fertile_finance.runtime.research.matrix_benchmark --suite gram --re
   真正比较托管路径时，还要把同一清单的授权、排队、启动、上传下载、结果验证及确认回收并入总时长。
   费用也须包含失败尝试并除以有效试验数。会话探活或设备申请成功不能充当测量。
 
+## 单条计算图的面板峰值
+
+NumPy 与 torch CPU 按同时存活的输入和节点结果估算面板峰值。先计入已准备的所有输入，每次生成结果后、释放已用完的参数前再计数。所有面板形状和类型相同，最高数量乘以单面板字节数即为下方脚本输出的 `panel_peak_bytes`。这项估算不包含算子内部临时数组。CUDA 路径仍读取 torch 分配器的实测峰值。分片回执的 `peak_memory_bytes` 取 Python 跟踪峰值与各候选向量路径峰值中的最大值。
+
+[离线微基准](../tests/benchmark_factor_dag.py)对 128 行、16 列无量纲整数连续应用 16 或 256 次绝对值，分别核验 Decimal 和可选 NumPy FP64 的逐格结果。单链每步只需一张输入和一张结果，两种深度的 NumPy 面板峰值均应为 `2 × 128 × 16 × 8 = 32,768` 字节。
+
+对照不同版本时用同一个脚本，把 `PYTHONPATH` 指向待测版本的 `python` 目录。每组预热一次，取五次进程 CPU 耗时中位数。另测一次 `tracemalloc` 峰值，覆盖求值和返回值转换，排除定义构造与原始输入生成。
+
+```bash
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONHASHSEED=0
+PYTHONPATH=python:tests python -B -m unittest test_factor_dag_execution
+PYTHONPATH=python python -B tests/benchmark_factor_dag.py
+```
+
 ## 一次本地测量
 
 共享 CPU 上用 Python 3.12.13、NumPy 2.5.4 和 torch 2.9.1 CPU，按以上方法限制线程。

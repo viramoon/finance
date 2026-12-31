@@ -1515,8 +1515,12 @@ def _evaluate_instance_vectorized(
             tensors = {
                 alias: np_mod.asarray(v, dtype=dtype) for alias, v in host.items()
             }
+    del host
 
-    for node in nodes:
+    # Every panel shares the output shape and dtype. Count each result while its
+    # operands are still live, before the iterator releases their last uses.
+    peak_panels = len(tensors)
+    for node in instance.definition._nodes_releasing_panels(tensors):
         resolved = instance.definition._resolve_node_params(
             node, instance.parameter_values
         )
@@ -1547,6 +1551,8 @@ def _evaluate_instance_vectorized(
                     np_dtype=dtype,
                 )
             tensors[node.node_id] = result
+            del result
+            peak_panels = max(peak_panels, len(tensors))
         log.record(actual_backend if device_path else "numpy", node.op)
 
     output = tensors[instance.definition.output_node]
@@ -1555,9 +1561,9 @@ def _evaluate_instance_vectorized(
             output = output.detach().cpu()
         device_bytes = int(cuda.max_memory_allocated())
     elif device_path:
-        device_bytes = sum(int(t.numel() * t.element_size()) for t in tensors.values())
+        device_bytes = peak_panels * int(output.numel() * output.element_size())
     else:
-        device_bytes = sum(int(t.nbytes) for t in tensors.values())
+        device_bytes = peak_panels * int(output.nbytes)
     with log.stage("dag_result"):
         rows = output.tolist()
         warmup = min(instance.warmup_bars, t_len)
