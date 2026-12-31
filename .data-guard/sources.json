@@ -398,7 +398,7 @@
       "source": "合成矩阵算子阶梯。NumPy seed 278 生成无量纲整数网格、缺失、目标和独立 FP32 面板。可用 PYTHONPATH=python python -B -m fertile_finance.runtime.research.matrix_benchmark --suite smoke 复算签名与数值，计时和尝试编号随运行改变，无市场或账户数据。"
     },
     "tests/test_paper_replay.py": {
-      "sha256": "43dcdca410c141439624149b63e06aa06f431a5a4d9150c392f9f8428abc3f1f",
+      "sha256": "8e2d48dfe5c3e76c508498b7da23553927f9f89a1f0e2d8d574455bf3bf89696",
       "generator": "scripts/export-study-review-sources.sh",
       "seed": "fixed",
       "source": "固定虚构行情、策略版本及执行证据生成函数，用于隔离重放异常。用 sh scripts/export-study-review-sources.sh 导出并核对摘要。"

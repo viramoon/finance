@@ -71,7 +71,7 @@ inconsistent_minute invalid_paper_strategy minute_policy_required ledger_clock i
 """.split()
 )
 # The v1 archive reader still needs codes from before the Paper/Live split.
-_EMITTED_CODES = CODES - {"single_gateway"}
+ACTIVE_CODES = CODES - {"single_gateway"}
 SOURCES = frozenset(
     "ibkr binance_spot binance_usdm hyperliquid hyperliquid_spot statement".split()
 )
@@ -166,7 +166,7 @@ def log(
             at_ms=time.time_ns() // 1_000_000,
             mode=level,
             phase=phase,
-            code=code if code in _EMITTED_CODES else "unknown",
+            code=code if code in ACTIVE_CODES else "unknown",
         )
         if trace and re.fullmatch(r"[0-9a-f]{32}", trace):
             record["trace"] = trace

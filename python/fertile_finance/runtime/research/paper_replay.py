@@ -22,7 +22,7 @@ from ...domain.accounting import token
 from ...domain.minute_strategy import Candle, MinuteEvaluator, MinutePlan
 from ...domain.strategy_evaluation import _unique_object
 from .. import strategy_library
-from ..diagnostics import CODES
+from ..diagnostics import ACTIVE_CODES
 from ..execution_checks import BUY_BLOCKS, order_key
 from ..minute_inputs import MinuteInputs
 from ..minute_report import _binding, _votes
@@ -99,10 +99,10 @@ def _execution_codes(row):
     attempt, probe = row["attempt"], row["probe"]
     return (
         isinstance(attempt, str)
-        and attempt in CODES | {"no_ledger", "unobserved"}
+        and attempt in ACTIVE_CODES | {"no_ledger", "unobserved"}
         and attempt not in ("verified", "probe_offline")
         and isinstance(probe, str)
-        and probe in CODES | {"unobserved"}
+        and probe in ACTIVE_CODES | {"unobserved"}
         and probe not in ("checked", "closed", "closed_skip")
         and isinstance(row["order"], str)
         and row["order"] in ORDER_STATES
@@ -153,7 +153,7 @@ def _check_summary(summary):
             and isinstance(row["sleeves"], list)
             and len(row["sleeves"]) <= 8
             and isinstance(row["gates"], list)
-            and all(code in CODES for code in row["gates"])
+            and all(code in ACTIVE_CODES for code in row["gates"])
         )
         if "match" in row:
             _require(
@@ -166,7 +166,7 @@ def _check_summary(summary):
                 isinstance(leg, dict)
                 and leg.keys() == {"entry", "exit", "reason", "held", "cooldown"}
                 and all(re.fullmatch(r"[+?-]{1,12}", leg[k]) for k in ("entry", "exit"))
-                and leg["reason"] in CODES
+                and leg["reason"] in ACTIVE_CODES
                 and _integer(leg["held"], 390)
                 and _integer(leg["cooldown"], 390)
             )
