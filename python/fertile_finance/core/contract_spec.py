@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Context, Decimal, InvalidOperation, ROUND_HALF_EVEN, localcontext
 from fractions import Fraction
+from functools import cached_property
 from hashlib import sha256
 import json
 import re
@@ -149,6 +150,22 @@ class ContractSpec:
             self.asset in {"stock", "etf", "future", "option", "index", "fop"},
             "unknown_asset",
         )
+        # A frozen dataclass alone does not protect a revision from changes to
+        # caller-owned lists. Snapshot them before validating their contents.
+        for key in ("aliases", "missing"):
+            values = getattr(self, key)
+            require(isinstance(values, (tuple, list)), "invalid_spec_sequence")
+            object.__setattr__(self, key, tuple(values))
+        for value in (
+            self.trading_class,
+            self.month,
+            self.expiration,
+            self.exercise,
+            self.series,
+            self.reference_start,
+            self.listing_since,
+        ):
+            require(isinstance(value, str), "invalid_spec_text")
         for item in (
             self.underlying_id,
             self.root,
@@ -163,6 +180,7 @@ class ContractSpec:
             self.unit,
             self.settlement,
             *self.aliases,
+            *self.missing,
         ):
             require(
                 isinstance(item, str) and 0 < len(item) <= 256 and item.isprintable(),
@@ -288,12 +306,11 @@ class ContractSpec:
     def decode(cls, raw: bytes | str) -> ContractSpec:
         data = json.loads(raw)
         data["ticks"] = tuple(Tick(**v) for v in data["ticks"])
-        for key in ("aliases", "missing"):
-            data[key] = tuple(data.get(key, ()))
         return cls(**data)
 
-    @property
+    @cached_property
     def version(self) -> str:
+        """Reuse one digest per immutable revision without adding a wire field."""
         return fingerprint(asdict(self))
 
     @property
