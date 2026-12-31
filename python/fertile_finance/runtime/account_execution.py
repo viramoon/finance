@@ -161,6 +161,7 @@ class Worker:
             current = self._resolve(ref)
             require(
                 current.evidence == chosen.evidence
+                and current.asset == chosen.asset
                 and current.effective_ns == chosen.effective_ns
                 and (parent.side != "buy" or current.reserve == chosen.reserve),
                 "binding_changed",
@@ -265,7 +266,7 @@ class Worker:
             # host was already armed when the child was switched off.
             require(target.stamp >= row["updated_ns"], "expired")
         self.plans[sid] = ref, chosen, target, sub, quote
-        return target.intent(sub, quote, held)
+        return target.intent(sub, quote, held, asset=chosen.asset)
 
     def _last_orders(self, alias, receipts):
         # Recover the most recent terminal allocation on startup or a binding

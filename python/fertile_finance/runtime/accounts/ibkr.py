@@ -1,5 +1,7 @@
-"""Bounded, single-account portfolio and execution download on the read-only IB endpoint."""
+"""One isolated IB session per account on its mode's read-only Gateway."""
 
+from dataclasses import dataclass
+from decimal import Decimal
 from importlib import import_module
 from importlib.metadata import version
 import os
@@ -25,27 +27,41 @@ from ...domain.accounting import (
     token,
 )
 from ..ibkr_reports import identity as execution_identity, milliseconds
-from .inputs import Snapshot, private_bytes
+from .inputs import Account, Snapshot, private_bytes
 
 REQUEST = 8101
 CONFIG = 8102
+SUMMARY = 8103
+PORTS = {"paper": 4002, "live": 4001}
 
 
-def identity(plan):
-    address = os.environ.get("IB_GATEWAY_ADDRESS", "")
-    account = os.environ.get("IB_ALLOWED_ACCOUNT", "")
+def identity(plan, *, account=None):
     ensure(plan.currency != "BASE", "invalid_currency")
-    paper = plan.mode == "paper"
+    ensure(plan.source == "ibkr" and plan.mode in PORTS, "account_mismatch")
+    port = PORTS[plan.mode]
+    if plan.ibkr_account is not None:
+        ensure(account is None or account == plan.ibkr_account, "account_mismatch")
+        account = plan.ibkr_account
+    if account is None:
+        # Only the original single-channel configuration uses these variables.
+        ensure(plan.mode == os.environ.get("IB_ACCOUNT_MODE"), "account_mismatch")
+        account = os.environ.get("IB_ALLOWED_ACCOUNT", "")
+        ensure(
+            os.environ.get("IB_GATEWAY_ADDRESS") == f"127.0.0.1:{port}",
+            "read_only_required",
+        )
     ensure(
-        plan.mode == os.environ.get("IB_ACCOUNT_MODE")
-        and plan.mode in ("live", "paper")
-        and re.fullmatch(r"DU[0-9]+" if paper else r"U[0-9]+", account),
+        isinstance(account, str)
+        and re.fullmatch(
+            r"DU[A-Za-z0-9]+" if plan.mode == "paper" else r"U[0-9]+", account
+        ),
         "account_mismatch",
     )
-    port = 4002 if paper else 4001
-    ensure(address == f"127.0.0.1:{port}", "read_only_required")
+    client_id = plan.options.get("client_id", 97)
     ensure(
-        plan.options.get("client_id", 97)
+        type(client_id) is int
+        and 1 <= client_id < 2**31
+        and client_id
         not in {
             int(os.environ.get("IB_PROBE_CLIENT_ID", "91")),
             int(os.environ.get("IB_COLLECTOR_CLIENT_ID", "92")),
@@ -168,13 +184,140 @@ def _native():
     )
 
 
-def read(plan, end, *, sdk=None, timeout=12):
-    account, port = identity(plan)
+@dataclass(frozen=True, repr=False)
+class Evidence:
+    """Private account facts. They confer no execution or market-data permission."""
+
+    mode: str
+    subject: str
+    at_ms: int
+    currency: str | None
+    account_type: str | None
+    equity: Decimal | None
+    cash: Decimal | None
+    available: Decimal | None
+    settled_cash: Decimal | None
+    position_count: int
+    open_order_count: int | None
+    read_only: bool
+    verified_capital: Decimal | None
+
+
+def _account_type(values):
+    # "INDIVIDUAL", "JOINT", etc. identify ownership, not funding rules.
+    kinds = set()
+    for (key, _), raw in values.items():
+        if key != "AccountType" or not isinstance(raw, str):
+            continue
+        label = raw.strip().upper()
+        if label in ("CASH", "CASH ACCOUNT"):
+            kinds.add("cash")
+        elif label in ("MARGIN", "REG T MARGIN", "PORTFOLIO MARGIN"):
+            kinds.add("margin")
+    ensure(len(kinds) <= 1, "unsupported_margin")
+    return next(iter(kinds), None)
+
+
+def _evidence(mode, account, values, book, orders, readonly, at):
+    # A BASE-only value gives no ISO currency. NetLiquidation is denominated
+    # in the account base currency, unlike per-currency CashBalance rows.
+    units = {c for k, c in values if k == "NetLiquidation" and c not in ("", "BASE")}
+    base = values.get(("Currency", "BASE"))
+    if base not in (None, "", "BASE"):
+        units.add(base)
+    ensure(len(units) <= 1, "currency_mismatch")
+    currency = next(iter(units), None)
+    ensure(currency is None or re.fullmatch("[A-Z]{3}", currency), "currency_mismatch")
+
+    def amount(key):
+        if currency is None:
+            return None
+        candidates = {
+            _value(v)
+            for (k, c), v in values.items()
+            if k == key and c in (currency, "BASE")
+        }
+        ensure(len(candidates) <= 1, "conflicting_record")
+        return next(iter(candidates), None)
+
+    kind = _account_type(values)
+    cash = amount("TotalCashValue")
+    equity = amount("NetLiquidation")
+    available = amount("AvailableFunds")
+    settled = amount("SettledCash")
+    positions = sum(dec(str(qty)) != 0 for _, qty, *_ in book)
+    foreign = any(
+        c not in ("BASE", "", currency)
+        for (k, c) in values
+        if k
+        in (
+            "Currency",
+            "CashBalance",
+            "TotalCashValue",
+            "AvailableFunds",
+            "SettledCash",
+        )
+    )
+    # Initial registration assigns the entire amount to unallocated cash.
+    # Never infer cash from net liquidation, margin buying power or account type.
+    verified = (
+        readonly
+        and currency == "USD"
+        and kind == "cash"
+        and not foreign
+        and positions == 0
+        and orders == 0
+        and cash is not None
+        and cash > 0
+        and equity == cash == available == settled
+        and amount("InitMarginReq") in (None, 0)
+        and amount("CashBalance") in (None, cash)
+        and all(
+            str(v).lower() == "true"
+            for (k, _), v in values.items()
+            if k == "AccountReady"
+        )
+    )
+    return Evidence(
+        mode,
+        token("ibkr", account),
+        at,
+        currency,
+        kind,
+        equity,
+        cash,
+        available,
+        settled,
+        positions,
+        orders,
+        readonly,
+        cash if verified else None,
+    )
+
+
+def onboarding(
+    mode, account, *, client_id=98, timeout: float = 12, sdk=None
+) -> Evidence:
+    """Use the same bounded, read-only session without requesting trade history."""
+    plan = Account(
+        "onboarding", "ibkr", mode, "unknown", "USD", options={"client_id": client_id}
+    )
+    ensure(isinstance(account, str) and account, "account_mismatch")
+    evidence = _capture(plan, account, sdk, timeout, registration=True)
+    assert isinstance(evidence, Evidence)
+    return evidence
+
+
+def _capture(plan, account, sdk, timeout, *, registration=False):
+    account, port = identity(plan, account=account)
+    deadline = time.monotonic() + timeout
     wrapper, client, filter_type, config_type = sdk or _native()
     condition = threading.Condition()
     done = set()
     failures = []
     values = {}
+    summary = {}
+    open_orders = set()
     positions = {}
     trades = []
     fees = {}
@@ -190,7 +333,10 @@ def read(plan, end, *, sdk=None, timeout=12):
 
     def wait(predicate, seconds=timeout, *, required=True):
         with condition:
-            ok = condition.wait_for(lambda: failures or predicate(), seconds)
+            ok = condition.wait_for(
+                lambda: failures or predicate(),
+                min(seconds, max(0, deadline - time.monotonic())),
+            )
             if failures:
                 raise Invalid(failures[0])
             ensure(ok or not required, "gateway_timeout")
@@ -280,9 +426,45 @@ def read(plan, end, *, sdk=None, timeout=12):
                 "AvailableFunds",
                 "UnrealizedPnL",
                 "Currency",
+                "CashBalance",
+                "AccountType",
+                "SettledCash",
+                "AccountReady",
             }:
                 with condition:
                     values[key, currency] = val
+
+        def accountSummary(self, reqId, name, tag, value, currency):
+            if reqId != SUMMARY:
+                return
+            if name != account:
+                mark("account_mismatch", False)
+            elif tag in ("AccountType", "SettledCash"):
+                with condition:
+                    summary[tag, currency] = value
+
+        def accountSummaryEnd(self, reqId):
+            if reqId == SUMMARY:
+                mark("summary")
+
+        def openOrderProtoBuf(self, value):
+            # SDK 219 silently skips openOrder for an incomplete payload. An
+            # eventual openOrderEnd must not turn that into proof of no orders.
+            if registration and not all(
+                value.HasField(k)
+                for k in ("orderId", "contract", "order", "orderState")
+            ):
+                mark("invalid_data", False)
+
+        def openOrder(self, orderId, contract, order, orderState):
+            if getattr(order, "account", None) != account:
+                mark("account_mismatch", False)
+            else:
+                with condition:
+                    open_orders.add((getattr(order, "clientId", None), orderId))
+
+        def openOrderEnd(self):
+            mark("orders")
 
         def updatePortfolio(
             self,
@@ -380,16 +562,43 @@ def read(plan, end, *, sdk=None, timeout=12):
             # Paper reader is supported there. Live must confirm server-side.
             ensure(plan.mode == "paper", "read_only_required")
             warnings.add("legacy_gateway")
-        f = filter_type()
-        f.acctCode = account
-        if server >= 200:
-            f.lastNDays = min(7, max(1, plan.start // DAY))
-        reader.reqExecutions(REQUEST, f)
-        wait(lambda: "executions" in done)
+        if registration:
+            # No client association or order takeover, including manual orders.
+            reader.reqAllOpenOrders()
+            reader.reqAccountSummary(SUMMARY, "All", "AccountType,SettledCash")
+        else:
+            f = filter_type()
+            f.acctCode = account
+            if server >= 200:
+                f.lastNDays = min(7, max(1, plan.start // DAY))
+            reader.reqExecutions(REQUEST, f)
+            wait(lambda: "executions" in done)
         reader.reqAccountUpdates(True, account)
         wait(lambda: "balance" in done)
-        if sdk is None:
-            end = time.time_ns() // 1_000_000
+        at = time.time_ns() // 1_000_000
+        if registration:
+            wait(lambda: {"summary", "orders"} <= done)
+            with condition:
+                ensure(not failures, "gateway_offline")
+                for key, value in summary.items():
+                    ensure(
+                        key not in values
+                        or values[key] == value
+                        or (
+                            key[0] == "SettledCash"
+                            and _value(values[key]) == _value(value)
+                        ),
+                        "conflicting_record",
+                    )
+                return _evidence(
+                    plan.mode,
+                    account,
+                    values | summary,
+                    list(positions.values()),
+                    len(open_orders),
+                    "readonly" in done,
+                    at,
+                )
         wait(
             lambda: all(x.execId in fees for _, x in trades),
             min(2, timeout),
@@ -397,11 +606,28 @@ def read(plan, end, *, sdk=None, timeout=12):
         )
         with condition:
             ensure(not failures, "gateway_offline")
-            frozen = (dict(values), list(positions.values()), list(trades), dict(fees))
+            return (
+                account,
+                at,
+                dict(values),
+                list(positions.values()),
+                list(trades),
+                dict(fees),
+                warnings,
+            )
     finally:
         reader.disconnect()
         thread.join(timeout=2)
-    values_snapshot, book, executions, charges = frozen
+
+
+def read(plan, end, *, account=None, sdk=None, timeout=12):
+    capture = _capture(plan, account, sdk, timeout)
+    assert not isinstance(capture, Evidence)
+    account, at, values_snapshot, book, executions, charges, warnings = capture
+    if sdk is None:
+        end = at
+    kind = _account_type(values_snapshot)
+    ensure(kind is None or plan.kind in ("unknown", kind), "unsupported_margin")
     currency = plan.currency
     base = values_snapshot.get(("Currency", "BASE"))
     ensure(base in (None, "BASE", currency), "currency_mismatch")

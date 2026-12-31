@@ -1,7 +1,7 @@
 mod equities;
 use finance_api::{
     ApiDoc, AppState, config::Settings, market_options::MarketReadSources, option_flow_stream,
-    read_stream, router_with_market_reads,
+    read_stream, router_with_account_root,
 };
 use finance_market_protocol::{
     SchemaVersion,
@@ -225,6 +225,18 @@ async fn serve(
     radar: Option<finance_api::radar::Owner>,
     isolated: bool,
 ) -> Result<(), Box<dyn Error>> {
+    let account_root =
+        if !isolated && std::env::var("FERTILE_ENABLE_ACCOUNTS").as_deref() == Ok("1") {
+            let root = std::env::var_os("FINANCE_ACCOUNTS_ROOT")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| state.data_root.clone());
+            if !root.is_absolute() || !root.is_dir() {
+                return Err("private accounts require an absolute data directory".into());
+            }
+            Some(root)
+        } else {
+            None
+        };
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     if isolated {
         // Acknowledge this process's own bind before the runner sends a request.
@@ -236,7 +248,7 @@ async fn serve(
     let (stop_streams, stream_shutdown) = tokio::sync::watch::channel(false);
     let radar = radar.map(|r| tokio::spawn(r.run(owner_shutdown)));
     let router = option_flow_stream::with_shutdown(
-        router_with_market_reads(state, sources),
+        router_with_account_root(state, sources, account_root),
         stream_shutdown,
     );
     let result = axum::serve(listener, router)

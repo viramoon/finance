@@ -228,13 +228,23 @@ pub fn router_with_bars_source(state: AppState, source: Arc<dyn bars::BarsSource
 }
 
 pub fn router_with_accounts(state: AppState, enable_accounts: bool) -> Router {
-    let source = Arc::new(bars::LocalBarsSource::new(state.data_root.clone()));
-    router_with_read_sources_and_accounts(
+    let account_root = enable_accounts.then(|| state.data_root.clone());
+    router_with_account_root(
         state,
-        source,
         market_options::MarketReadSources::default(),
-        enable_accounts,
+        account_root,
     )
+}
+
+/// A production host may run a replay collector. Only the private account
+/// routes share the live poller's root. None keeps those routes disabled.
+pub fn router_with_account_root(
+    state: AppState,
+    sources: market_options::MarketReadSources,
+    account_root: Option<PathBuf>,
+) -> Router {
+    let source = Arc::new(bars::LocalBarsSource::new(state.data_root.clone()));
+    router_with_read_sources_and_accounts(state, source, sources, account_root)
 }
 
 fn router_with_read_sources(
@@ -242,20 +252,21 @@ fn router_with_read_sources(
     bars_source: Arc<dyn bars::BarsSource>,
     sources: market_options::MarketReadSources,
 ) -> Router {
-    router_with_read_sources_and_accounts(
-        state,
-        bars_source,
-        sources,
-        std::env::var("FERTILE_ENABLE_ACCOUNTS").as_deref() == Ok("1"),
-    )
+    let account_root = (std::env::var("FERTILE_ENABLE_ACCOUNTS").as_deref() == Ok("1"))
+        .then(|| state.data_root.clone());
+    router_with_read_sources_and_accounts(state, bars_source, sources, account_root)
 }
 
 fn router_with_read_sources_and_accounts(
     state: AppState,
     bars_source: Arc<dyn bars::BarsSource>,
     sources: market_options::MarketReadSources,
-    enable_accounts: bool,
+    account_root: Option<PathBuf>,
 ) -> Router {
+    let account_routes = accounts::routes(account_root.is_some()).with_state(AppState {
+        data_root: account_root.unwrap_or_else(|| state.data_root.clone()),
+        research_root: state.research_root.clone(),
+    });
     let radar_reader = sources.radar.as_ref().map(|h| h.reader_context());
     let restricted_reads = market_read::routes()
         .merge(backtest_review::routes())
@@ -267,7 +278,7 @@ fn router_with_read_sources_and_accounts(
         .merge(paper_strategies::routes())
         .merge(research_plans::routes())
         .merge(decision_read::routes())
-        .merge(accounts::routes(enable_accounts))
+        .merge(account_routes)
         .merge(jobs::contract_routes())
         .merge(market_options::routes(sources))
         .merge(radar::watermarks::routes().layer(axum::Extension(radar_reader)))

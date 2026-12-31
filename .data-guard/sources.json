@@ -230,7 +230,7 @@
       "source": "使用 protocol/v1/examples.json 的固定合成事件与手写序号、修订及价格，在临时根生成并替换合成 Parquet 行，校验最新查询、目录代际切换、挂起批次重试和旧索引回填。执行 sh scripts/export-projection-review-source.sh 可导出当前提交的测试源码和输入。"
     },
     "python/fertile_finance/runtime/execution.py": {
-      "sha256": "76524e012ebf7f0ba4df7d09d5c10c0dca757459895a2e0a57c40404fc1a99ca",
+      "sha256": "5d2b23f295a92c7ebae5e5f3d27b367059b01c6cb8906159d1a8bbbbab858c36",
       "generator": "scripts/export-execution-review-source.sh",
       "seed": "fixed",
       "source": "连续注册两个 SQLite 回调的参数个数触发数值表检查。仅含执行器代码，无行情或账户记录。用 sh scripts/export-execution-review-source.sh 导出当前提交的执行器与合成账本回归。"
@@ -266,7 +266,7 @@
       "source": "代码与只读采集测试在进程内构造空分钟页、虚构标的和固定递进时钟，验证回补重试、额度和开盘缓冲。运行 cargo test --workspace --locked radar，无真实账户或行情样本。"
     },
     "python/fertile_finance/runtime/accounts/ibkr.py": {
-      "sha256": "55d9a095cd8061767da8df3dc2f4e20594585691537fcfd014c30b30892cb8e3",
+      "sha256": "7e5785a482aced06ce203fd0787f07cb09809c8d7c904e1d4ef3ff5645c04201",
       "generator": "scripts/export-account-review-sources.sh",
       "seed": "fixed",
       "source": "IB API 未提供金额时使用的正负 double 上界哨兵触发数值表检查。此处只有接口实现与常量，不含行情或账户记录。用 sh scripts/export-account-review-sources.sh 导出当前提交的源码。"
@@ -548,13 +548,13 @@
       "source": "用固定的合成计划、日期、供应商回执和临时 SQLite 账本，验证来源核对、分页、排除和无授权时的缺省。使用 sh scripts/export-view-review-sources.sh 导出本提交源码并核对 SHA-256。"
     },
     "tests/test_accounts_execution.py": {
-      "sha256": "512bb43f41b5e1d9c927dda706858866d04c7dc61ba1900869f6acf491a78bac",
+      "sha256": "a7e26732840fcb9a6c7c10fe500ce5d6f1d8e8cf34e65d3007152c074b3d8313",
       "generator": "scripts/export-account-review-sources.sh",
       "seed": "fixed",
       "source": "用固定 XNYS 日历、合成 OHLC、双源表达式、神经参数、临时 SQLite 和本机行情套接字生成完全虚构的账户、策略及行情，使用受控 SDK 替身验证独立通道、止损与成交恢复。运行 PYTHONPATH=python:tests python -B -m unittest test_accounts_execution 可重现。执行 sh scripts/export-account-review-sources.sh 可导出测试源码和合成输入生成器。没有真实行情、账户或凭据。"
     },
     "crates/finance-api/tests/subaccount_execution_api.rs": {
-      "sha256": "9a53d57bda42bda37635b79fa96b178a95d1c69290db0013d8966315fba6cb60",
+      "sha256": "b3ed293d62e9d346dac4b4aaff08d2785727a3f31ce4c7261253e38dfb8d32b3",
       "generator": "scripts/export-account-review-sources.sh",
       "seed": "fixed",
       "source": "固定虚构账户和风控档案由测试代码在临时 SQLite 内生成。使用本机内存 HTTP 服务核验并发换绑、身份修订与授权。以 cargo test --locked -p finance-api --test subaccount_execution_api 重现，无外部账户或订单。"

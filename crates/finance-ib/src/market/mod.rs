@@ -4,7 +4,7 @@ mod ib;
 mod reference;
 pub use reference::{
     breadth_components, dated_candidate, future_spec, index_venue, listing_underlying,
-    morning_series, resident_future, resident_index, signed_reference,
+    morning_series, resident_future, resident_index, resident_index_roots, signed_reference,
 };
 
 use crate::historical::OptionMinuteBar;
@@ -20,7 +20,7 @@ pub use ib::{
     ScannerListing, ScannerStream, discovery, option_market_date, option_market_time,
 };
 
-/// Cash index identities recognized by the radar contract adapter.
+/// Fixed legacy scope for the unmanaged adapter. New plans use resident_index_roots.
 /// This describes supported contract types, never subscriptions or entitlements.
 pub const REFERENCE_INDEX_ROOTS: &[&str] = &["SPX", "VIX", "VVIX", "XSP", "NDX", "RUT"];
 

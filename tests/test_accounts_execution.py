@@ -474,6 +474,22 @@ class AccountWorker(unittest.TestCase):
             )
         self.assertNotEqual(self.messages[0].orderRef, self.messages[1].orderRef)
 
+    def test_typed_etf_keeps_its_identity_through_the_normalized_broker_route(self):
+        key = self.choose("etf:SYN:XNYS")
+        alias = self.entity("paper", key=key)
+        permit = self.permit("paper")
+        self.now = DAY.opens + SECOND
+        self.publish()
+        page = self.run_once("paper", permit)
+        self.assertEqual((page["instrument"], page["held"]), (SYMBOL, 20), page)
+        position = (
+            self.coordinator.risk_engine.load_entity_ledger(alias)
+            .sub_accounts["alpha"]
+            .positions[SYMBOL]
+        )
+        self.assertEqual(position.instrument.asset, "etf")
+        self.assertTrue(all(lot.instrument.asset == "etf" for lot in position.lots))
+
     def test_observation_and_disabled_switches_never_open_a_broker(self):
         alias = self.entity("paper")
         permit = self.permit("paper", enable=False)

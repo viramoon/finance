@@ -4,7 +4,7 @@ use axum::{
     http::{Method, Request, StatusCode, header::CACHE_CONTROL},
 };
 use chrono::Utc;
-use finance_api::{ApiDoc, AppState, router_with_accounts};
+use finance_api::{ApiDoc, AppState, router_with_account_root, router_with_accounts};
 use serde_json::{Value, json};
 use std::{path::Path, process::Command};
 use tower::ServiceExt;
@@ -167,6 +167,42 @@ fn subaccount_openapi_exports_all_routes_and_exact_string_schemas() {
             "float schema leaked in {name}: {rendered}"
         );
     }
+}
+
+#[tokio::test]
+async fn production_accounts_do_not_open_the_replay_ledger() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let replay = root.join("replay");
+    std::fs::create_dir(&replay).unwrap();
+    let managed = router_with_account_root(
+        AppState {
+            data_root: replay.clone(),
+            research_root: root.join("research"),
+        },
+        Default::default(),
+        Some(root.clone()),
+    );
+    send(
+        &managed,
+        Method::POST,
+        "/api/v1/accounts/subaccounts/entities",
+        Some(json!({
+            "account_id": "primary",
+            "environment": "live",
+            "currency": "USD",
+            "verified_capital": "0"
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    let path = "/api/v1/accounts/subaccounts";
+    let production = send(&app(&root, true), Method::GET, path, None, StatusCode::OK).await;
+    assert_eq!(production["entities"][0]["account_id"], "primary");
+    assert_eq!(production["entities"][0]["execution_enabled"], false);
+    let simulated = send(&app(&replay, true), Method::GET, path, None, StatusCode::OK).await;
+    assert_eq!(simulated["entities"], json!([]));
+    assert!(!replay.join("private-subaccounts").exists());
 }
 
 #[tokio::test]
@@ -1228,5 +1264,54 @@ async fn exact_binding_confirmation_and_concurrent_handoffs_use_one_ledger_revis
     for mode in ["signal_only", "disabled"] {
         let stopped = post(MODE, json!({"sub_account_id":"leg","mode":mode}), ok).await;
         assert_eq!(stopped["sub_accounts"][0]["execution_enabled"], false);
+    }
+}
+
+#[tokio::test]
+async fn allocating_another_child_does_not_withdraw_reinvested_gains() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let api = app(&root, true);
+    let base = "/api/v1/accounts/subaccounts";
+    send(&api,Method::POST,&format!("{base}/entities"),Some(json!({
+        "account_id":"paper_main","environment":"paper","currency":"USD","verified_capital":"500"
+    })),StatusCode::OK).await;
+    let path = format!("{base}/paper_main/allocations");
+    send(
+        &api,
+        Method::POST,
+        &path,
+        Some(json!({"mode":"fixed","allocations":{"leg_a":"100","leg_b":"300"}})),
+        StatusCode::OK,
+    )
+    .await;
+    let db =
+        rusqlite::Connection::open(root.join("private-subaccounts/subaccounts.sqlite3")).unwrap();
+    db.execute_batch("UPDATE virtual_sub_accounts SET available_cash='10',realized_pnl='20',gross_realized_pnl='20' WHERE sub_account_id='leg_a';
+        INSERT INTO sub_account_lots(account_id,bucket_id,fill_id,at_ms,instrument_symbol,asset,currency,multiplier,remaining_qty,entry_price,entry_fee_remaining)
+        VALUES('paper_main','leg_a','synthetic',1,'SYN.XNYS','etf','USD','1','1','110','0');").unwrap();
+    let result = send(
+        &api,
+        Method::POST,
+        &path,
+        Some(json!({"mode":"fixed","merge":true,"allocations":{"leg_b":"310"}})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(result["allocated_capital"], "410");
+    assert_eq!(result["unallocated_cash"], "90");
+    for (merge, allocations) in [
+        (true, json!({"leg_a":"99"})),
+        (false, json!({"leg_b":"310"})),
+    ] {
+        let denied = send(
+            &api,
+            Method::POST,
+            &path,
+            Some(json!({"mode":"fixed","merge":merge,"allocations":allocations})),
+            StatusCode::CONFLICT,
+        )
+        .await;
+        assert_eq!(denied["error"]["code"], "allocation_below_committed");
     }
 }

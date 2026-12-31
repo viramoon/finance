@@ -431,6 +431,7 @@ class OrderReservationRecord:
     child_profile_digest: str
     created_ns: int
     updated_ns: int
+    asset: str = "stock"
 
     @property
     def remaining_quantity(self) -> int:
@@ -501,6 +502,7 @@ class PreOrderRequest:
     multiplier: Decimal | int | str = ONE
     estimated_fee: Decimal | int | str = ZERO
     mark_prices: Mapping[str, Decimal | int | str] | None = None
+    asset: str = "stock"
 
 
 @dataclass(frozen=True)
@@ -807,6 +809,17 @@ class SubAccountRiskEngine:
             );
             """
         )
+
+        # The API can initialize an empty v1 ledger before this writer starts.
+        # Upgrade under the write lock. Existing reservations keep their original
+        # stock settlement convention, without rewriting any historical lots.
+        with self._immediate_tx() as db:
+            if not any(
+                row[1] == "asset"
+                for row in db.execute("PRAGMA table_info(order_reservations)")
+            ):
+                db.execute("""ALTER TABLE order_reservations ADD COLUMN asset TEXT NOT NULL
+                    DEFAULT 'stock' CHECK(asset IN ('stock','etf'))""")
 
     def _disarm_execution_on_startup(self, *, all_environments: bool = True) -> None:
         """Restarts never auto-enable execution; durable balances and fences remain intact."""
@@ -1894,6 +1907,7 @@ class SubAccountRiskEngine:
 
             inputs_snapshot: dict[str, object] = {
                 "account_id": aid,
+                "asset": request.asset,
                 "day_key": day_key,
                 "environment": environment,
                 "estimated_fee": fmt(est_fee),
@@ -1953,19 +1967,28 @@ class SubAccountRiskEngine:
 
             # This reservation book settles by moving gross stock cash. Never let
             # an unverified first leg establish terms for the entire account.
-            if not cash_instrument(sym) or mult < ONE:
+            if (
+                request.asset not in ("stock", "etf")
+                or not cash_instrument(sym)
+                or mult < ONE
+            ):
                 return block("unverified_instrument")
 
-            # All holdings and reservations for the same instrument must
-            # agree on the multiplier before calculating or reserving risk.
-            if any(
-                position.instrument.multiplier != mult
+            # Reject conflicting asset identities before broker submission.
+            held = [
+                position.instrument
                 for account in [
                     *ledger.sub_accounts.values(),
                     ledger.external_unassigned,
                 ]
                 if (position := account.positions.get(sym)) and position.quantity
-            ) or any(
+            ]
+            if any(item.asset != request.asset for item in held) or any(
+                item.symbol == sym and item.asset != request.asset
+                for item in active_res
+            ):
+                return block("instrument_asset_mismatch")
+            if any(item.multiplier != mult for item in held) or any(
                 item.symbol == sym and item.multiplier != mult for item in active_res
             ):
                 return block("instrument_multiplier_mismatch")
@@ -2150,6 +2173,7 @@ class SubAccountRiskEngine:
 
             reservation = OrderReservationRecord(
                 tracking_id=tid,
+                asset=request.asset,
                 account_id=aid,
                 sub_account_id=sid,
                 symbol=sym,
@@ -2176,8 +2200,8 @@ class SubAccountRiskEngine:
                     side, quantity, filled_quantity, limit_price, multiplier,
                     reserved_notional, reserved_cash, status, day_key,
                     signal_ns, quote_ns, parent_profile_digest, child_profile_digest,
-                    created_ns, updated_ns
-                ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 'reserved', ?, ?, ?, ?, ?, ?, ?)
+                    created_ns, updated_ns, asset
+                ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 'reserved', ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     reservation.tracking_id,
@@ -2197,6 +2221,7 @@ class SubAccountRiskEngine:
                     reservation.child_profile_digest,
                     reservation.created_ns,
                     reservation.updated_ns,
+                    reservation.asset,
                 ),
             )
             # Only successful reservations may establish a first quote.
@@ -2336,6 +2361,7 @@ class SubAccountRiskEngine:
                 fee=fee_dec,
                 released_reservation_cash=slice_release,
                 multiplier=res.multiplier,
+                asset=res.asset,
             )
 
             new_filled = res.filled_quantity + f_qty
@@ -2801,6 +2827,7 @@ class SubAccountRiskEngine:
     def _row_to_reservation(row: sqlite3.Row) -> OrderReservationRecord:
         return OrderReservationRecord(
             tracking_id=str(row["tracking_id"]),
+            asset=str(row["asset"]),
             account_id=str(row["account_id"]),
             sub_account_id=str(row["sub_account_id"]),
             symbol=str(row["instrument_symbol"]),
