@@ -28,6 +28,8 @@ cargo test --locked -p finance-collector --test wal_license
 
 例子用现有本机环境运行。需要源码环境和专用解释器的测试见 [构建说明](build.md)。核对 `research.v4` 的本地登记与投递证据见 [Agent SDK](research-agent-sdk.md#本地队列与执行凭证)。查找历史 `research.v3` 报告时按原请求摘要和修订[只读复核既有事件报告](study-evidence.md#复核既有事件报告)。生产交易日保护依赖锁定交易日历。轻节点缺日历时相关策略应拒绝工作，不能据此把保护开关关掉。
 
+在 Finance 根目录运行 `PYTHONPATH=python python -B -S tests/benchmark_history_data.py`，可用[合成基准](../tests/benchmark_history_data.py)复测历史队列、快照和股票切片。脚本先核对结果，再报告每项 5 次耗时的中位数。SQLite 连接次数和快照操作的 Python 峰值分配单独测量，不计入耗时。比较两个版本时，在同一台机器上运行同一份脚本，将 `PYTHONPATH` 分别指向两个版本的 `python` 目录。
+
 ## 根目录、时钟和生产进程
 
 `D` 表示 `FERTILE_DATA_ROOT`，默认 `/home/box/fertile/data`。`R` 表示 `FERTILE_RESEARCH_ROOT`，默认 `/home/box/fertile/data/research`。两者均为绝对路径。若分别覆盖，两端须显式匹配。`--root` 是每个身份自己的私有状态，`--registry` 是 R，`--source` 是只给相应角色的输入保险库。备份分别对账。SQLite 与锁只留本地，不同步目录。除特别标明的账户毫秒、服务控制秒和框架原生时间外，事件时钟按 UTC 纳秒。API 金融数值和纳秒均使用十进制文本。日线价格基准或交易日不能从文件名猜测。

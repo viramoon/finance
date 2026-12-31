@@ -2,6 +2,7 @@
 
 from collections.abc import Iterable
 from contextlib import closing
+from itertools import batched
 from pathlib import Path
 import sqlite3
 
@@ -114,6 +115,24 @@ class ContractCatalog:
             ).fetchone()
             require(row, "missing_spec")
             return self._checked(row)
+
+    def versions(self, versions: Iterable[str]) -> dict[str, ContractSpec]:
+        """Fetch exact immutable versions, releasing each read lock before decoding."""
+        wanted = set(versions)
+        if not wanted:
+            return {}
+        specs = {}
+        with closing(self.connect()) as db:
+            for batch in batched(wanted, 128):
+                placeholders = ",".join("?" for _ in batch)
+                rows = db.execute(
+                    f"SELECT version,body FROM contract_specs WHERE version IN ({placeholders})",
+                    batch,
+                ).fetchall()
+                require(len(rows) == len(batch), "missing_spec")
+                for row in rows:
+                    specs[row[0]] = self._checked(row)
+        return specs
 
     def find(
         self,
