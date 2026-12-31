@@ -11,6 +11,7 @@ from fertile_finance.domain import hosted_neural as nn
 from fertile_finance.domain.forecast_evaluation import score_forecasts, pair_forecasts
 from fertile_finance.runtime.lab_files import load, store
 from fertile_finance.runtime.unified import Workspace
+from fertile_finance.runtime.unified.cleaning import publish_cleaning
 from fertile_finance.runtime.unified.data import Query
 from fertile_finance.runtime.unified.models import revoke
 from fertile_finance.runtime.unified.neural import simulate
@@ -248,6 +249,97 @@ class Forecasts(unittest.TestCase):
                     }
                 },
             )
+
+    def test_simulation_preserves_catalog_ids_and_the_local_width_comparison(self):
+        from fertile_finance.runtime.research import neural_sim
+
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        ws = Workspace(root)
+        etf, stock = "etf:EXAMPLE:XNYS", "stock:EXAMPLE:XNAS"
+
+        def both_listings(rows):
+            for row in rows:
+                row["listing_root"] = "EXAMPLE"
+            rows.extend(
+                dict(row, instrument_id=stock, close_px=row["open_px"])
+                for row in list(rows)
+            )
+
+        manifest = seed(root, n=180, instrument=etf, mutate=both_listings).dev_manifest
+        assert manifest is not None
+        proof = publish_cleaning(
+            ws.transport,
+            manifest,
+            input_rows=360,
+            excluded={},
+            checks=["synthetic fixture"],
+            input_sha256="8" * 64,
+        )
+        selected = set()
+        for instrument in (etf, stock):
+            with self.subTest(instrument=instrument):
+                kind = instrument.split(":")[0]
+                src = source(instrument=instrument, cleaning_sha256=proof)
+                audit = ws.audit(src, require_cleaning=True)
+                self.assertEqual(audit["verified_slice"]["rows"], 180)
+                args = {**ARGS, "hidden_dims": (3, 2), "id": "local-" + kind}
+                local = ws.test_neural(ws.plan_neural(src, **args).key)
+                args.update(id="sim-" + kind, venue="simulated_colab")
+                job = ws.plan_neural(src, **args)
+                first = simulate(ws, job.key, confirm_local_simulation=True)
+                self.assertEqual(first["sessions_started"], 2)
+                self.assertEqual(
+                    simulate(ws, job.key, confirm_local_simulation=True),
+                    dict(first, sessions_started=0),
+                )
+                with patch.object(
+                    neural_sim._LocalDispatcher,
+                    "dispatch_plan",
+                    side_effect=AssertionError,
+                ):
+                    result = Workspace(root).test_neural(job.key)
+                scores = result.metrics["candidate_scores"]
+                self.assertEqual(scores, local.metrics["candidate_scores"])
+                self.assertEqual(first["model"], local.metrics["model"]["digest"])
+                selected.add(first["model"])
+                self.assertEqual([row["hidden_dim"] for row in scores], [3, 2])
+                self.assertEqual(sum(row["selected"] for row in scores), 1)
+                self.assertIn(
+                    "模型宽度对照", [v["title"] for v in result.round["exhibits"]]
+                )
+                reopened = Workspace(root).study("sim-" + kind).result(1)
+                self.assertEqual(reopened.metrics["candidate_scores"], scores)
+                self.assertFalse((root / "binding.json").exists())
+        self.assertEqual(len(selected), 2)
+
+    def test_comparison_needs_proof_for_every_candidate(self):
+        from fertile_finance.runtime.research.colab_dispatcher import (
+            ColabDispatcherError,
+        )
+
+        job = self.request(venue="simulated_colab", hidden_dims=(3, 2))
+        first = simulate(self.ws, job.key, confirm_local_simulation=True)
+        folder = self.root / "out/simulation/computations" / first["program"]
+        report = folder / "reports" / (first["request"] + ".json")
+        other = next(
+            p for p in (folder / "models").iterdir() if p.stem != first["model"]
+        )
+        for path in (
+            other,
+            report,
+            next((self.root / "state").glob("verified-*.json")),
+            next((self.root / "in/plans").glob("*.json")),
+        ):
+            original = path.read_bytes()
+            path.write_bytes(b"{}")
+            with (
+                self.subTest(path=path.name),
+                self.assertRaises((ValueError, ColabDispatcherError)),
+            ):
+                self.ws.test_neural(job.key)
+            path.write_bytes(original)
+        result = self.ws.test_neural(job.key)
+        self.assertEqual(len(result.metrics["candidate_scores"]), 2)
 
     def test_different_benchmarks_suppress_contrasts(self):
         r = self.ws.test_neural(self.request().key)

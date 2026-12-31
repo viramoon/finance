@@ -5,7 +5,7 @@ A matching hash binds its bytes. It does not by itself certify original sourcing
 """
 
 from ..lab_files import digest
-from .data import require, utc
+from .data import PRICE, require, utc
 from .cleaning import read_cleaning
 
 
@@ -23,15 +23,20 @@ def audit(q, *, require_cleaning=False, expected_cleaning=None, observations=Fal
     if (
         q.ref.kind == "dataset_bars"
         and q.manifest.frequency in ("1d", "1m")
-        and not observations
+        and (not observations or set(PRICE.values()) <= set(q.fields))
     ):
         minute = q.manifest.frequency == "1m"
         # Historical minute mirrors have always been inspectable. Certify
         # their clock explicitly while keeping late slices observation-only.
-        q.sessions(audit=observed, facts=facts, minute=minute, observations=minute)
+        q.sessions(
+            audit=observed,
+            facts=facts,
+            minute=minute,
+            observations=observations or minute,
+        )
         facts["usage"] = (
             "observations_only"
-            if facts["late_for_next_open"]
+            if observations or facts["late_for_next_open"]
             else "audit_before_backtest"
         )
         facts["checks"] = [
@@ -45,6 +50,8 @@ def audit(q, *, require_cleaning=False, expected_cleaning=None, observations=Fal
     else:
         observed = [(t, t, v, r["recorded_ts_ns"]) for t, v, r in q._read(q.fields)]
         facts["checks"] = ["event_time", "available_time", "recorded_time"]
+        if observations:
+            facts["usage"] = "observations_only"
     q.recheck()
     return dict(
         domain=q.ref.id,

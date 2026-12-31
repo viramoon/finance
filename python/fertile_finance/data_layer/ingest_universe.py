@@ -10,17 +10,21 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
-from typing import NamedTuple
 
 import pyarrow as pa
 
-from ..core.historical_types import REFERENCE_INDEX_ROOTS as INDICES, FUTURE_VENUES
+from ..core.market_identity import (
+    INDICES as INDICES,
+    FUTURE_VENUES as FUTURE_VENUES,
+    Listing as Listing,
+    SYMBOL as SYMBOL,
+    listing as listing,
+)
 from .history_partitions import canonical
 from .history_storage import external
 
 # IBKR primary exchanges, not price feeds. Keep a class separator in the root.
 VENUES = {"A": "AMEX", "N": "NYSE", "P": "ARCA", "Z": "BATS", "V": "IEX"}
-SYMBOL = re.compile(r"(?=.{1,24}\Z)[A-Z][A-Z0-9-]*(?:\.[A-Z0-9][A-Z0-9-]*)*")
 EXCLUDED = re.compile(
     r"\b(?:warrants?|rights?|preferred|preference|notes?|debentures?|bonds?|etns?|acquisition units?|purchase contracts?)\b|(?:^|[- ])units?(?:[ ,]|$)",
     re.I,
@@ -29,29 +33,6 @@ EQUITY = re.compile(
     r"\b(?:common|ordinary|capital stock|class [A-Z] shares|depositary (?:shares|receipts)|beneficial interest|limited partnership|REIT|ADRs?|ADSs?|registered shares)\b",
     re.I,
 )
-
-
-class Listing(NamedTuple):
-    symbol: str
-    venue: str
-    asset: str
-    con_id: int | None
-
-
-def listing(symbol: str, venue: str, asset: str, con_id: str = "") -> Listing:
-    value = int(con_id) if con_id else None
-    if (
-        not SYMBOL.fullmatch(symbol)
-        or symbol in INDICES
-        or re.search(r"-[0-9]{6,8}$", symbol)
-        or ("-" in symbol and symbol.partition("-")[0] in FUTURE_VENUES)
-        or re.fullmatch(r"D?U[0-9]+", symbol)
-        or not re.fullmatch(r"[A-Z][A-Z0-9]{0,15}", venue)
-        or asset not in ("stock", "etf")
-        or (value is not None and not 0 < value < 2**31)
-    ):
-        raise ValueError("invalid or non-equity listing")
-    return Listing(symbol, venue, asset, value)
 
 
 @contextmanager

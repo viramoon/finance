@@ -530,10 +530,10 @@
       "source": "手工合成特征与线性及神经网络权重，检查大数抵消、微小差值和开仓阈值，不含采集数据。 新增手工构造的固定 OHLC 路径核对多期持仓、入场与退出手续费、跳空止损、分界截尾与多种前瞻目标。用 sh scripts/export-study-review-sources.sh 导出源码，运行 PYTHONPATH=python:tests python -B -m unittest test_strategy_lab 复验。"
     },
     "tests/test_unified_forecasts.py": {
-      "sha256": "bd747276ba2ad312511324561dee0c407e6cd74b7a0af75af8e5a14aeb77826a",
+      "sha256": "35121f725cc9076112f77c8300a5c97e0f2ff72ebedbb1d1b94a16813657d38f",
       "generator": "scripts/export-study-review-sources.sh",
       "seed": "fixed",
-      "source": "在临时目录中用 tests/unified_fixture.py 的固定整数与十进制公式生成每日 OHLC，另用常值合成价格验证训练损失、特征影响、同值校准与旧记录回读。不含采集行情或模型产物。用 sh scripts/export-study-review-sources.sh 导出源码，运行 PYTHONPATH=python:tests python -B -m unittest test_unified_forecasts 复验。"
+      "source": "在临时目录中用 tests/unified_fixture.py 的固定整数与十进制公式生成每日 OHLC，另用常值合成价格验证训练损失、特征影响、同值校准与旧记录回读。不含采集行情或模型产物。用 sh scripts/export-study-review-sources.sh 导出源码，运行 PYTHONPATH=python:tests python -B -m unittest test_unified_forecasts 复验。 本机模拟使用虚构同名标的、预设训练宽度和固定序列，按原摘要复查所有候选及篡改反例。"
     },
     "tests/test_factor_views.py": {
       "sha256": "89c595fc33d8f1d9304a011a55a116fd625af61899ff913c177f218505dfa5da",
@@ -624,6 +624,12 @@
       "generator": "tests/test_matrix_factor_mining_and_corr.py",
       "seed": "173, 42",
       "source": "用 _build_synthetic_bars_panel 和 _make_factor_def 构造固定维度的内存面板，另以常量、种子 173 的整数矩阵和抽检种子 42 核对平均秩、空值、分窗计数与抽检顺序。运行 PYTHONPATH=python:tests python3 -B -m unittest test_matrix_rank_windows 复验。无外部数据。"
+    },
+    "tests/test_unified_ideas.py": {
+      "sha256": "b912113d2024ec5e6bec5a7d41d7735ae3a5dd97e9fa0e4abe56d62e874669c1",
+      "generator": "scripts/export-study-review-sources.sh",
+      "seed": "fixed",
+      "source": "使用 tests/unified_fixture.py 的合成时序、固定十进制权重和预设缺口，检查同源不同字段的覆盖、旧轮次重放及长依赖说明。用 sh scripts/export-study-review-sources.sh 导出源码，运行 PYTHONPATH=python:tests python -B -m unittest test_unified_ideas 复验。"
     }
   }
 }

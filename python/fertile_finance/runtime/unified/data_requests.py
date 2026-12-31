@@ -22,11 +22,11 @@ from ..research.market_quality import check_bar, expected_closes
 from .data import (
     INDEX,
     LARGE_BYTES,
+    US_SESSIONS,
     Demand,
     Query,
     Source,
     from_pin,
-    next_open,
     utc,
     verified,
     entries,
@@ -43,23 +43,23 @@ def inspect_slice(query, plan):
     """
     parts = requirements([plan.requirement])
     checked(query.request.cleaning_sha256 and query.cleaning, "no publisher evidence")
-    after_event = late = 0
-    count = 0
-    for (stamp, visible, row), end in zip(
-        query._read(query.fields), expected_closes(parts), strict=True
-    ):
+    rows = query._read(query.fields)
+    # Bind the calendar to the same market session used by expected_closes.
+    # A matching closing stamp alone cannot prove the next opening time.
+    calendars = ("CMES",) if parts[0].asset.kind == "future" else US_SESSIONS
+    after_event = 0
+    for (stamp, _, row), end in zip(rows, expected_closes(parts), strict=True):
         check_bar(row, plan.instrument_id, end, query.at)
-        checked(stamp == end)
+        checked(stamp == end and row["calendar"] in calendars)
         after_event += int(row["recorded_ts_ns"] > stamp)
-        if (
-            plan.frequency == "1d"
-            and visible >= next_open(utc(stamp)[:10], row["calendar"])
-        ) or (plan.frequency == "1m" and visible > stamp):
-            late += 1
-        count += 1
-    checked(count > 0)
+    checked(rows)
+    facts = {}
+    query._checked_sessions(
+        rows, minute=plan.frequency == "1m", observations=True, facts=facts
+    )
+    late = facts["late_for_next_open"]
     return dict(
-        rows=count,
+        rows=len(rows),
         late_for_next_open=late if plan.frequency == "1d" else None,
         received_after_event=after_event,
         usage="observations_only" if late else "audit_before_backtest",

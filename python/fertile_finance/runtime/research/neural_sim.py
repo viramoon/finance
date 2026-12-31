@@ -17,13 +17,19 @@ from ...data_layer.research_drive_snapshot import (
 )
 from ...domain.hosted_neural import TARGETS
 from .colab_bootstrap import HostProbeReport, LockedWheelManifest
-from .colab_dispatcher import ParallelColabDispatcher
+from .colab_dispatcher import (
+    ParallelColabDispatcher,
+    deduplicate_and_merge_shard_receipts,
+    split_v4_plan_into_shards,
+)
 from .colab_reaper import ColabServerSession, ColabUsageReport
 from .neural_shard import (
     DAY,
     NeuralProgram,
+    checked_selection,
     configurations,
     model_path,
+    read_candidate,
     read_model,
     require,
     worker_bytes,
@@ -168,6 +174,12 @@ def _approval(program):
     )
 
 
+def _check_approval(root, program):
+    approval = Local(root / "approvals", create=False)
+    raw = read_file(approval.root / (program.plan.key + ".json"), 4096, private=True)
+    require(raw == _approval(program))
+
+
 def approve(root, plan, *, confirm_local_simulation):
     """Explicit local operator action, never honored as a remote program or grant."""
     require(confirm_local_simulation is True)
@@ -273,11 +285,7 @@ class _LocalDispatcher(ParallelColabDispatcher):
             program.plan.expires_at > int(time.time())
             and program.plan.execution_venue == "local_worker"
         )
-        approval = Local(self.root / "approvals", create=False)
-        raw = read_file(
-            approval.root / (program.plan.key + ".json"), 4096, private=True
-        )
-        require(raw == _approval(program))
+        _check_approval(self.root, program)
 
     @staticmethod
     def _hosted_request(raw_or_compiled, now):
@@ -315,15 +323,49 @@ class _LocalDispatcher(ParallelColabDispatcher):
         )
 
 
+def _read_plan(root, plan_sha256):
+    name = check_digest(plan_sha256) + ".json"
+    Local(root / "in", create=False)
+    source = Local(root / "in" / "plans", create=False)
+    body = read_file(source.root / name, 65536, private=True)
+    plan = v4.StudyRequestV4.from_dict(decode(body))
+    require(body == plan.canonical_bytes() and plan.key == plan_sha256)
+    return plan
+
+
+def review_candidates(root, plan, manifest, *, program_sha256, model_sha256):
+    """Recover a completed local comparison. Never approve, dispatch or retry."""
+    require(plan.execution_venue == "local_worker" and plan.compute == "cpu")
+    program = NeuralProgram(
+        plan, digest(worker_bytes()), manifest.manifest_digest.removeprefix("sha256:")
+    )
+    require(program.key == program_sha256)
+    program.verify_manifest(manifest)
+    with Local(root, create=False).locked():
+        require(_read_plan(root, plan.key) == plan)
+        _check_approval(root, program)
+        require((root / "state" / "colab_sessions.sqlite").is_file())
+        Local(root / "out", create=False)
+        runtime = _LocalDispatcher(root, program)
+        try:
+            receipts = runtime.arbitrator.list_committed_shard_receipts(plan.key)
+            winners, _, report = deduplicate_and_merge_shard_receipts(
+                plan, split_v4_plan_into_shards(plan), receipts
+            )
+            training = checked_selection(runtime, plan, report, winners)
+            require(training["model_sha256"] == model_sha256)
+            return [
+                read_candidate(runtime, item["model_sha256"])
+                for item in training["candidates"]
+            ]
+        finally:
+            runtime.session_ledger.close()
+
+
 def run(root: Path, plan_sha256: str) -> dict[str, Any]:
     """Execute or verify and reuse completed shards. Never contact a remote service."""
     with Local(root, create=False).locked():
-        name = check_digest(plan_sha256) + ".json"
-        Local(root / "in", create=False)
-        source = Local(root / "in" / "plans", create=False)
-        body = read_file(source.root / name, 65536, private=True)
-        plan = v4.StudyRequestV4.from_dict(decode(body))
-        require(body == plan.canonical_bytes() and plan.key == plan_sha256)
+        plan = _read_plan(root, plan_sha256)
         program = _program(root, plan)
         runtime = _LocalDispatcher(root, program)
         try:

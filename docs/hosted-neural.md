@@ -26,6 +26,8 @@ PYTHONPATH=python python3 -B -m fertile_finance.runtime.research.neural_sim \
 
 输出 `simulated=true`、`status=simulation_complete`、训练和验证指标、模型摘要、相对路径与 `sessions_started`。分片标为 `local_cpu`。本机使用模拟生命周期，未连接托管服务。模拟回执的 `computation_verified` 不会变成正式核验。凭证保存在 `state/`，产物在 `out/simulation/computations/<program>/`。完全相同且未过期的计划再次执行时，已核验分片不启动新进程。缺失证明、被改写的回执或模型导致拒绝。失败时先查会话记录和隔离目录，禁止用删除凭证的方式强制重跑。
 
+通过[统一入口登记委托](colab-research.md#演练一次研究委托)时，操作者使用研究登记摘要。研究员用 `ws.test_neural(plan.key)` 接收已完成的演练。多宽度计划会复核原计划、审批、全部分片、正常释放记录和每个候选的模型摘要。核验通过后，`result.metrics["candidate_scores"]` 按登记顺序给出宽度、训练损失、验证损失和选中标记，「模型宽度对照」展示相同读数。任何候选的证据缺失都应先核对原件。接收时不会再派单。只复用冻结权重的后续轮次没有新一轮选参记录。
+
 ## 训练、复算与推理
 
 [模型 API](../python/fertile_finance/domain/hosted_neural.py)只接受按时间递增的正数 `Decimal` 收盘价。传入数组本身不包含标的、时间戳或授权。调用者须单独核查原始清单、数据摘要、可见时刻和版本，并在导入时固定三者的关联。
@@ -64,6 +66,8 @@ next_outputs = nn.predict(model, available_closes)
 ## 受管计划与交付
 
 [程序约束](../python/fertile_finance/runtime/research/neural_shard.py)只接收 `research.v4` 的 `deep_learning_factor`。审批锁定一个 `dataset_bars`，同一不可变引用兼做 universe，无其他输入、模型或代码。日频、开发区、质量 `verified`、审核 `approved`，仅取选定标的和时间窗。核查清单、分区摘要、端点与行数，拒绝重复 UTC 日、缺口标记、复权口径变化以及不满足 `event ≤ first_available ≤ recorded ≤ as_of` 的记录。每根收盘的首次可用时刻还须早于下一根事件。此程序使用公开可见时钟。若要求按实际接收时间交易，须另核对接收时钟和交易日历。不要将归档日当成历史可见证据。
+
+按快照行中的 `instrument_id` 原样填写 `instrument`。目录标的使用[共享身份校验](../python/fertile_finance/core/market_identity.py)，例如合成标的 `etf:EXAMPLE:XNYS` 和 `stock:EXAMPLE:XNAS`。即使简称相同也不能省略类别或场所。旧快照仍可用其原有代码（如 `DEMO.XNAS`）。只给期权根、擅自改写大小写或改用其他上市地点均无法指定原序列。
 
 - 矩阵采用 `time_major`、`[总期数, 1, 5]`、`decimal_exact` 与 `exact_decimal`。v4 的隔离期为 `purge_bars + embargo_bars`，训练末到验证首还须满足 v4 校验的日历间隔。
 - 网格使用 `grid`、`mlp_tabular_v1`、`canonical_json_weights`。参数名为 `instrument`、`targets`（英文逗号连接）、`warmup`、`epochs`、`learning_rate` 和 `hidden_dim`。仅最后一项可有 1–8 个不同值。试验数等于宽度数。并行数和 `batch_size` 相同，至多 4 且不得超过试验数。超出许可并行度会阻断。

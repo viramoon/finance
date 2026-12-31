@@ -5,12 +5,12 @@ from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from fertile_finance.domain.indicators import OPS
 from fertile_finance.domain.research_diagnostics import paired_segments
 from fertile_finance.domain.volume_anchor_panel import build_momentum
-from fertile_finance.runtime.lab_files import Refused, encode
+from fertile_finance.runtime.lab_files import Refused, digest, encode, store
 from fertile_finance.runtime.unified import (
     Evaluation,
     Step,
@@ -20,8 +20,8 @@ from fertile_finance.runtime.unified import (
     issue,
     strategy,
 )
-from fertile_finance.runtime.unified.data import Query
-from fertile_finance.runtime.unified.ideas import _step
+from fertile_finance.runtime.unified.data import Query, SECOND
+from fertile_finance.runtime.unified.ideas import _observations, _step
 from unified_fixture import idea, seed, source
 
 DECISION = dict(
@@ -420,6 +420,43 @@ class Research(unittest.TestCase):
                 )
             )
 
+    def test_many_long_dependencies_keep_the_ordered_inputs_and_standard_tables(self):
+        names = [f"deviation_from_trailing_price_average_{i:02}" for i in range(2, 34)]
+        parameters = tuple(f"0.01234567890123{i:02}" for i in range(len(names)))
+        steps = [
+            indicator(name, "return", "asset.close", period=i)
+            for i, name in enumerate(names, 2)
+        ]
+        steps.append(indicator("trend", "linear", *names, parameters=parameters))
+        result = self.ws.test(idea(steps=steps))
+        self.assertEqual(result.metrics["presentation"]["failures"], [])
+        tables = {x["title"]: x for x in result.round["exhibits"]}
+        self.assertIn("数据与可见时点", tables)
+        self.assertIn("预测期与相关性", tables)
+        rows = [row for row in tables["因子计算过程"]["rows"] if row[0] == "trend"]
+        self.assertGreater(len(rows), 1)
+        self.assertTrue(all(len(r[1]) <= 512 and r[2:] == rows[0][2:] for r in rows))
+        self.assertEqual([k for row in rows for k in row[1].split(", ")], names)
+        self.assertEqual(
+            tables["指标参数表"]["rows"],
+            [["trend", str(i), v] for i, v in enumerate(parameters, 1)],
+        )
+        self.assertEqual(result.study.result().preview(), result.round["exhibits"])
+        result.review(**{**DECISION, "verdict": "retain"})
+        self.ws.export_round("momentum", 1)
+        receipt = self.ws.propose(
+            "momentum",
+            1,
+            label=result.round["trials"][0]["label"],
+            strategy_id="wide",
+            version="1",
+            title="Weighted windows",
+            replay=True,
+        )
+        self.assertEqual(
+            self.ws.replay_candidate(receipt["sha256"])["state"], "verified"
+        )
+
     def test_publishable_charts_are_strictly_bounded(self):
         def show(**args):
             return exhibit(
@@ -502,6 +539,194 @@ class Research(unittest.TestCase):
             [next(iter(r["factors"].values())) for r in weighted],
             [next(iter(r["factors"].values())) for r in control],
         )
+
+
+class SecondaryFields(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.ws = Workspace(self.root)
+        seed(self.root, n=120)
+
+        def partial(rows):
+            for i, row in enumerate(rows):
+                if i % 5:
+                    row["amount_notional"] = row["close_px"] * row["volume_qty"]
+
+        seed(
+            self.root, n=120, domain="synthetic/peer", instrument="PEER", mutate=partial
+        )
+        self.base = idea(
+            data={
+                "asset": source(),
+                "peer": source(domain="synthetic/peer", instrument="PEER"),
+            },
+            steps=[indicator("price", "last", "peer.close")],
+            evaluate=Evaluation(
+                "price",
+                horizons=(1, 5),
+                sparse=True,
+                validation_start="2021-03-12",
+                strategies=(strategy("same", {"price": "1"}),),
+            ),
+        )
+        self.extra = replace(
+            self.base,
+            change="Also evaluate the optional amount",
+            steps=[
+                *self.base.steps,
+                indicator("amount", "last", "peer.amount_notional"),
+            ],
+            evaluate=replace(
+                self.base.evaluate,
+                strategies=(
+                    *self.base.evaluate.strategies,
+                    strategy("additional", {"amount": "1"}),
+                ),
+            ),
+        )
+
+    def test_unrelated_column_does_not_change_signals_controls_or_labels(self):
+        before = self.ws.test(self.base)
+        before.review(**DECISION)
+        after = self.ws.test(self.extra)
+        self.assertEqual(after.round["data"], before.round["data"])
+        self.assertEqual(after.series["daily"][:4], before.series["daily"])
+        self.assertEqual(after.series["labels_5"], before.series["labels_5"])
+        self.assertEqual(
+            after.metrics["cost_sensitivity"][:4], before.metrics["cost_sensitivity"]
+        )
+        self.assertEqual(after.round["trials"][3]["funnel"]["funded"], 50)
+        self.assertEqual(after.round["trials"][4]["funnel"]["funded"], 40)
+        self.assertEqual(after.round["trials"][4]["missing_signals"], 10)
+        paired = after.metrics["paired"]["comparison"][3]
+        self.assertEqual(paired["entries"]["prior_only"]["count"], 0)
+        coverage = after.metrics["coverage"]["peer"]
+        self.assertEqual(coverage["observations"], 96)
+        self.assertEqual(
+            coverage["field_counts"], {"close": 120, "amount_notional": 96}
+        )
+        view = next(x for x in after.round["exhibits"] if x["title"] == "次源字段覆盖")
+        self.assertIn(["peer", "amount_notional", "96", "120"], view["rows"])
+        self.assertEqual(after.metrics["presentation"]["failures"], [])
+        reopened = self.ws.study(self.extra.id).result(2)
+        values = reopened.recompute(self.extra)
+        assert before.intermediate is not None
+        self.assertEqual(values["price"], before.intermediate["price"])
+        self.assertEqual(
+            [i for i, v in enumerate(values["amount"]) if v is None],
+            list(range(0, 120, 5)),
+        )
+        reopened.review(**{**DECISION, "verdict": "retain"})
+        self.ws.export_round(self.extra.id, 2)
+        self.check_replay(2, "field")
+
+    def check_replay(self, number, mode):
+        proposal = self.ws.propose(
+            self.extra.id,
+            number,
+            label="same",
+            strategy_id="check",
+            version="1",
+            title="Check",
+        )
+        self.assertEqual(
+            proposal["candidate"]["evaluation"].get("secondary_missing"), mode
+        )
+        receipt = self.ws.replay_candidate(proposal["sha256"])
+        self.assertEqual(receipt["state"], "verified")
+        candidate = proposal["candidate"]
+        for alternative in ("unknown", "field" if mode is None else None):
+            evaluation = dict(candidate["evaluation"])
+            if alternative:
+                evaluation["secondary_missing"] = alternative
+            else:
+                evaluation.pop("secondary_missing")
+            changed = dict(candidate, evaluation=evaluation)
+            key = digest(changed)
+            store(self.root, f"compiled/{key}.json", changed)
+            with self.subTest(alternative=alternative), self.assertRaises(ValueError):
+                self.ws.replay_candidate(key)
+
+    def test_partial_rows_respect_one_vintage_visibility_age_and_gaps(self):
+        def event(t, visible, price, amount, status="bar"):
+            return (
+                t * SECOND,
+                visible * SECOND,
+                dict(
+                    close_px=price,
+                    amount_notional=amount,
+                    gap_status=status,
+                    recorded_ts_ns=visible * SECOND,
+                ),
+            )
+
+        q = Mock(spec=Query)
+        q.fields = ("close_px", "amount_notional")
+        q.request = source(max_age_seconds=2)
+        q._read.return_value = [
+            event(1, 1, 10, 100),
+            event(2, 3, 20, None),
+            event(1, 4, 15, 150),  # A late, older revision cannot repair event 2.
+            event(6, 6, 30, 300, "gap"),
+            event(7, 8, None, 400),
+        ]
+        primary = [(i * SECOND, None, None) for i in range(1, 9)]
+        fields = ("close", "amount_notional")
+        values, coverage = _observations(q, fields, primary)
+        self.assertEqual(values["close"], [10, 10, 20, 20, None, None, None, None])
+        self.assertEqual(
+            values["amount_notional"], [100, 100, None, None, None, None, None, 400]
+        )
+        self.assertEqual(coverage["observations"], 2)
+        self.assertEqual(coverage["field_counts"], {"close": 4, "amount_notional": 3})
+        old, previous = _observations(q, fields, primary, legacy=True)
+        self.assertEqual(old["close"], [10, 10] + [None] * 6)
+        self.assertNotIn("field_counts", previous)
+
+    def test_legacy_pending_and_reviewed_rounds_keep_the_joint_mask(self):
+        legacy = replace(self.extra, _legacy_joint_mask=True)
+        with (
+            patch(
+                "fertile_finance.runtime.unified.workspace.graph",
+                side_effect=RuntimeError,
+            ),
+            self.assertRaises(RuntimeError),
+        ):
+            self.ws.test(legacy)
+        seed(self.root, n=120, domain="synthetic/b", instrument="B")
+        other = replace(
+            self.extra,
+            id="other",
+            data={
+                **self.extra.data,
+                "asset": source(domain="synthetic/b", instrument="B"),
+            },
+        )
+        with self.assertRaisesRegex(ValueError, "match the factor"):
+            self.ws.panel({"a": self.extra, "b": other})
+        self.assertEqual(len(self.ws.recoverable()), 1)
+        self.assertEqual(self.ws.recoverable()[0]["state"], "execution")
+        resumed = self.ws.test(self.extra)
+        self.assertEqual(resumed.round["failure_count"], 1)
+        self.assertEqual(resumed.round["trials"][3]["funnel"]["funded"], 40)
+        resumed.review(**{**DECISION, "verdict": "retain"})
+        values = resumed.study.result(1).recompute(self.extra)
+        self.assertEqual(values, resumed.intermediate)
+        self.assertEqual(len(values["price"]), 119)
+        self.check_replay(1, None)
+        fresh = self.ws.test(self.extra)
+        self.assertEqual(fresh.round["trials"][3]["funnel"]["funded"], 50)
+        self.assertNotEqual(fresh.round["scope"], resumed.round["scope"])
+
+    def test_dense_graph_rejects_missing_required_cells_only(self):
+        dense = replace(self.extra, evaluate=replace(self.base.evaluate, sparse=False))
+        r = self.ws.test(dense)
+        self.assertEqual(r.round["trials"][3]["funnel"]["funded"], 50)
+        r.review(**DECISION)
+        with self.assertRaisesRegex(ValueError, "interior missing"):
+            self.ws.test(
+                replace(self.extra, evaluate=replace(self.extra.evaluate, sparse=False))
+            )
 
 
 class PrivateAppendices(unittest.TestCase):

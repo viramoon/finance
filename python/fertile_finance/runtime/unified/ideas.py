@@ -79,10 +79,18 @@ class Step:
         }
 
 
+def _indicator_note(fn):
+    title = f"{fn.op}({fn.period})"
+    note = title + (" · " + ", ".join(fn.parameters) if fn.parameters else "")
+    if len(note) > 512:
+        return title + " · 参数另见指标参数表", fn.parameters
+    return note, ()
+
+
 def indicator(name, op, *inputs, period=1, parameters=(), version="1", description=""):
     """A versioned, built-in Step. Period counts changes for lag/return/volatility/RSI/ATR."""
     fn = Indicator(op, tuple(inputs), period, tuple(numeric(v) for v in parameters))
-    note = f"{op}({period})" + (" · " + ", ".join(fn.parameters) if parameters else "")
+    note, _ = _indicator_note(fn)
     return Step(name, fn, list(inputs), fn.lookback, version, description or note)
 
 
@@ -300,6 +308,14 @@ class Idea:
     documents: list[dict] = field(default_factory=list)
     plan_digests: tuple[str, ...] = ()
     transfer_requests: tuple[str, ...] = ()
+    # Only for reproducing or resuming an existing declaration. A missing
+    # secondary field used to mask every other field in the same row.
+    _legacy_joint_mask: bool = field(default=False, kw_only=True, repr=False)
+
+    def _as_registered(self, graph):
+        return replace(
+            self, _legacy_joint_mask="secondary_missing" not in graph["evaluation"]
+        )
 
     def plan(self) -> dict:
         require(
@@ -308,7 +324,9 @@ class Idea:
         )
         known = set()
         # The primary always supplies the trading calendar, fills and labels.
-        used = {next(iter(self.data))}
+        primary = next(iter(self.data))
+        used = {primary}
+        secondary = {alias: set() for alias in self.data if alias != primary}
         for name in self.data:
             slug(name)
         require(
@@ -332,6 +350,8 @@ class Idea:
                         "unknown source or field",
                     )
                     used.add(alias)
+                    if alias != primary:
+                        secondary[alias].add(col)
                 else:
                     require(
                         dep in known, "each intermediate must follow all dependencies"
@@ -345,9 +365,10 @@ class Idea:
             all(set(s.factors) <= known for s in self.evaluate.strategies),
             "strategy refers to an unknown step",
         )
-        return dict(
-            steps=nodes, evaluation=self.evaluate.spec(), primary=next(iter(self.data))
-        )
+        evaluation = self.evaluate.spec()
+        if not self._legacy_joint_mask and any(len(v) > 1 for v in secondary.values()):
+            evaluation["secondary_missing"] = "field"
+        return dict(steps=nodes, evaluation=evaluation, primary=primary)
 
     def method_text(self):
         auto = "按首个数据源的日线收盘时点对齐已可见输入。取前 70% 信号确定分位边界，冻结后在末段比较高值、低值与每日入场。交易按次日开盘至当日收盘并扣双边费用，跨期标签仅作诊断。"
@@ -440,7 +461,7 @@ def resolve_sources(transport, idea: Idea):
     return queries
 
 
-def _coverage(samples, total):
+def _coverage(samples, total) -> dict:
     def describe(values):
         if not values:
             return None
@@ -464,7 +485,7 @@ def _coverage(samples, total):
     )
 
 
-def _observations(query: Query, cols, primary, *, observations=False):
+def _observations(query: Query, cols, primary, *, observations=False, legacy=False):
     """As-of merge by publication/ingestion; a late old event cannot replace a newer one."""
     mapped = {k: (k if k in query.fields else PRICE.get(k, k)) for k in cols}
     require(set(mapped.values()) <= set(query.fields), "undeclared projected field")
@@ -475,6 +496,7 @@ def _observations(query: Query, cols, primary, *, observations=False):
         "ambiguous source vintages; narrow the input universe",
     )
     result = {k: [] for k in cols}
+    counts = dict.fromkeys(cols, 0)
     audit = []
     j = 0
     chosen = None
@@ -494,19 +516,27 @@ def _observations(query: Query, cols, primary, *, observations=False):
             if chosen is None or rows[j][:2] > chosen[:2]:
                 chosen = rows[j]
             j += 1
-        valid = chosen is not None and (age is None or t - chosen[0] <= age)
+        # Pick one vintage for the whole row. Never backfill a missing cell
+        # from an older event or let it erase an unrelated strategy's signal.
+        row = None
         if (
-            valid
-            and chosen is not None
-            and all(chosen[2][c] is not None for c in mapped.values())
+            chosen is not None
+            and (age is None or t - chosen[0] <= age)
             and chosen[2].get("gap_status", "bar") == "bar"
         ):
-            audit.append((t, chosen[0], chosen[1], chosen[2]["recorded_ts_ns"]))
-        else:
-            valid = False
+            row = chosen[2]
+            if all(row[c] is not None for c in mapped.values()):
+                audit.append((t, chosen[0], chosen[1], row["recorded_ts_ns"]))
+            elif legacy:
+                row = None
         for k, col in mapped.items():
-            result[k].append(chosen[2][col] if valid and chosen is not None else None)
-    return result, _coverage(audit, len(primary))
+            value = row[col] if row is not None else None
+            result[k].append(value)
+            counts[k] += value is not None
+    coverage = _coverage(audit, len(primary))
+    if not legacy and len(cols) > 1:
+        coverage["field_counts"] = counts
+    return result, coverage
 
 
 def _step(node, series, n):
@@ -572,7 +602,11 @@ def prepared_inputs(queries, idea, forecasts):
                 ]
         else:
             values, coverage[alias] = _observations(
-                q, fields, sessions, observations=idea.evaluate.observations
+                q,
+                fields,
+                sessions,
+                observations=idea.evaluate.observations,
+                legacy=idea._legacy_joint_mask,
             )
             for k, v in values.items():
                 series[f"{alias}.{k}"] = v
@@ -842,6 +876,17 @@ def fee_report(metrics):
     )
 
 
+def _dependency_lines(names):
+    """Keep each ordered input intact and fit the exhibit's 512-character cells."""
+    line = ""
+    for name in names:
+        if line and len(line) + 2 + len(name) > 512:
+            yield line
+            line = ""
+        line = f"{line}, {name}" if line else name
+    yield line  # A primary used only for evaluation has no signal dependencies.
+
+
 def reports(idea, queries, plan, metrics, series, rows):
     items = []
     minute = len(rows[0]["date"]) > 10
@@ -901,16 +946,7 @@ def reports(idea, queries, plan, metrics, series, rows):
                 q.ref.version_key,
                 q.request.clock,
                 q.request.as_of,
-                ", ".join(
-                    sorted(
-                        {
-                            dep.split(".", 1)[1]
-                            for s in idea.steps
-                            for dep in s.needs
-                            if dep.startswith(k + ".")
-                        }
-                    )
-                ),
+                dependencies,
                 "OHLCV / 交易日历" if k == plan["primary"] else "",
                 q.request.max_age_days * 86400
                 if q.request.max_age_days is not None
@@ -918,6 +954,16 @@ def reports(idea, queries, plan, metrics, series, rows):
                 q.ref.hex_digest,
             ]
             for k, q in queries.items()
+            for dependencies in _dependency_lines(
+                sorted(
+                    {
+                        dep.split(".", 1)[1]
+                        for s in idea.steps
+                        for dep in s.needs
+                        if dep.startswith(k + ".")
+                    }
+                )
+            )
         ],
     )
     add(
@@ -950,6 +996,17 @@ def reports(idea, queries, plan, metrics, series, rows):
                 c["multi_day_intervals"],
             ]
             for alias, c in metrics["coverage"].items()
+        ],
+    )
+    add(
+        "次源字段覆盖",
+        "按主源时点逐列统计同一可见记录。缺值只影响依赖该列的计算。数据覆盖与时差表的有效数要求所选列全部齐全。",
+        "table",
+        [("别名", "text"), ("字段", "text"), ("有效", "count"), ("主源行数", "count")],
+        [
+            [alias, name, count, c["primary_count"]]
+            for alias, c in metrics["coverage"].items()
+            for name, count in c.get("field_counts", {}).items()
         ],
     )
     if minute:
@@ -1009,16 +1066,32 @@ def reports(idea, queries, plan, metrics, series, rows):
         [
             [
                 s["id"],
-                ", ".join(s["needs"])
-                if "forecast" not in s
-                else s["forecast"]["component"] + " · " + s["forecast"]["target"],
+                dependencies,
                 s["lookback"],
                 s["version"],
                 s["description"],
                 s["algorithm"],
             ]
             for s in plan["steps"]
+            for dependencies in _dependency_lines(
+                s["needs"]
+                if "forecast" not in s
+                else [s["forecast"]["component"] + " · " + s["forecast"]["target"]]
+            )
         ],
+    )
+    parameters = []
+    for step in idea.steps:
+        if isinstance(step, Step) and type(step.compute) is Indicator:
+            note, params = _indicator_note(step.compute)
+            if step.description == note:
+                parameters.extend([step.id, i, v] for i, v in enumerate(params, 1))
+    add(
+        "指标参数表",
+        "列出超出单个文本格的内置参数。线性组合按输入顺序列出权重，截断上下限依次为下界、上界。",
+        "table",
+        [("步骤", "text"), ("序号", "count"), ("取值", "decimal")],
+        parameters,
     )
     add(
         "冻结预测来源",

@@ -280,7 +280,7 @@ def groups(notes):
 
 
 def _check_transfer(key, row):
-    from ..research.market_inputs import REASONS
+    from ..research.market_reasons import REASONS
 
     base = {"request", "state", "code", "required", "verified", "expires_at"}
     extra = {

@@ -249,6 +249,8 @@ class Result:
     def recompute(self, idea):
         """Rebuild ephemeral intermediates from the identical declared graph and inputs."""
         plan, _ = self.study._ledger.retained(self.round["number"])
+        if "graph" in plan:
+            idea = idea._as_registered(plan["graph"])
         require(
             self.study.id == idea.id and plan.get("graph") == idea.plan(),
             "changed calculation",
@@ -847,9 +849,12 @@ class Workspace:
             if entry["domain"] == domain
             and all(
                 options.get(name) is None or entry[name] == options[name]
-                for name in ("kind", "version", "digest")
+                for name in ("kind", "version", "digest", "frequency")
             )
-            and (not entry["instruments"] or instrument.upper() in entry["instruments"])
+            and (
+                not entry["instruments"]
+                or instrument.upper() in map(str.upper, entry["instruments"])
+            )
         ]
         require(len(fields) == 1, "missing or ambiguous domain, instrument or version")
         d = fields[0]
@@ -1059,6 +1064,10 @@ class Workspace:
         study = self.study(
             idea.id, title=idea.title, question=idea.question, documents=idea.documents
         )
+        pending = study.pending()
+        if pending and "graph" in pending["plan"]:
+            idea = idea._as_registered(pending["plan"]["graph"])
+            graph_plan = idea.plan()
         queries = resolve_sources(self.transport, idea)
         main = queries[graph_plan["primary"]]
         e = dict(graph_plan["evaluation"])
@@ -1087,7 +1096,7 @@ class Workspace:
                 idea.plan_digests,
                 idea.transfer_requests,
             ),
-            resume=bool(study.pending()),
+            resume=bool(pending),
         )
         try:
             forecasts, summaries = predictions.resolve(self, idea, main)

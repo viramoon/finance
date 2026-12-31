@@ -110,7 +110,7 @@ class Inputs(unittest.TestCase):
             ),
         )
 
-    def ingest(self, alias, symbol="EXAMPLE"):
+    def ingest(self, alias, symbol="EXAMPLE", *, recorded_ns=None):
         daily = alias == "daily"
         rows = []
         for i in range(1 if daily else 210):
@@ -132,9 +132,9 @@ class Inputs(unittest.TestCase):
                 ),
             )
         ]
-        with patch.object(
-            stock.equity, "time_ns", return_value=stock.CLOSE + 3 * storage.DAY
-        ):
+        if recorded_ns is None:
+            recorded_ns = stock.CLOSE + 3 * storage.DAY
+        with patch.object(stock.equity, "time_ns", return_value=recorded_ns):
             self.fixture.ingest()
 
     def preparer(self, rule=None):
