@@ -1,9 +1,11 @@
 """Offline rehearsal of the managed path. Local-only plan, grant, snapshot and CPU."""
 
 import argparse
+from contextlib import closing
 from pathlib import Path
 import platform
 import shutil
+import sqlite3
 import threading
 import time
 from typing import Any
@@ -19,10 +21,16 @@ from ...domain.hosted_neural import TARGETS
 from .colab_bootstrap import HostProbeReport, LockedWheelManifest
 from .colab_dispatcher import (
     ParallelColabDispatcher,
+    ShardLeaseArbitrator,
     deduplicate_and_merge_shard_receipts,
     split_v4_plan_into_shards,
 )
-from .colab_reaper import ColabServerSession, ColabUsageReport
+from .colab_reaper import (
+    ColabServerSession,
+    ColabUsageReport,
+    ColabSessionLedger,
+    _check_safe_sqlite_files,
+)
 from .neural_shard import (
     DAY,
     NeuralProgram,
@@ -333,6 +341,65 @@ def _read_plan(root, plan_sha256):
     return plan
 
 
+class _Readback:
+    """The proof reader has neither a writable ledger nor a session transport."""
+
+    simulation = True
+    validation_only = False
+    account_digest = digest(IDENTITY.encode())
+
+    def __init__(self, root, program, db):
+        self.state = Local(root / "state", create=False)
+        self.program = program
+        self.db = db
+        self.scope = f"simulation/computations/{program.key}/"
+        self.research_out = LocalDirectoryTransport(
+            Local(root / "out", create=False).root, create=False
+        )
+        self.arbitrator = ShardLeaseArbitrator(self.research_out, scope=self.scope)
+
+    def _check_computation(self, receipt):
+        row = self.db.execute(
+            "SELECT * FROM colab_sessions WHERE session_name=?", (receipt.session_name,)
+        ).fetchone()
+        require(row is not None)
+        name, proof = ParallelColabDispatcher._release_proof(
+            self, receipt, ColabSessionLedger._row_to_record(row)
+        )
+        require(self.state.get(name, 4096) == proof)
+
+
+def _verified_candidates(runtime, plan, model_sha256):
+    receipts = runtime.arbitrator.list_committed_shard_receipts(plan.key)
+    winners, _, report = deduplicate_and_merge_shard_receipts(
+        plan, split_v4_plan_into_shards(plan), receipts
+    )
+    training = checked_selection(runtime, plan, report, winners)
+    require(training["model_sha256"] == model_sha256)
+    return training["candidates"]
+
+
+def verify_receipt(root, plan, *, program_sha256, model_sha256):
+    """Under the existing root lock, check a settled local controller snapshot."""
+    program = _program(root, plan)
+    require(program.key == program_sha256 and _read_plan(root, plan.key) == plan)
+    _check_approval(root, program)
+    path = Local(root / "state", create=False).root / "colab_sessions.sqlite"
+    _check_safe_sqlite_files(path)
+    # Immutable SQLite creates no WAL or shared-memory files. Never ignore a
+    # pending write or perform crash recovery as part of a status query.
+    if any(
+        path.with_name(path.name + tail).exists()
+        for tail in ("-wal", "-journal", "-shm")
+    ):
+        raise BlockingIOError("session ledger has outstanding changes")
+    with closing(
+        sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)
+    ) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        _verified_candidates(_Readback(root, program, db), plan, model_sha256)
+
+
 def review_candidates(root, plan, manifest, *, program_sha256, model_sha256):
     """Recover a completed local comparison. Never approve, dispatch or retry."""
     require(plan.execution_venue == "local_worker" and plan.compute == "cpu")
@@ -348,15 +415,9 @@ def review_candidates(root, plan, manifest, *, program_sha256, model_sha256):
         Local(root / "out", create=False)
         runtime = _LocalDispatcher(root, program)
         try:
-            receipts = runtime.arbitrator.list_committed_shard_receipts(plan.key)
-            winners, _, report = deduplicate_and_merge_shard_receipts(
-                plan, split_v4_plan_into_shards(plan), receipts
-            )
-            training = checked_selection(runtime, plan, report, winners)
-            require(training["model_sha256"] == model_sha256)
             return [
                 read_candidate(runtime, item["model_sha256"])
-                for item in training["candidates"]
+                for item in _verified_candidates(runtime, plan, model_sha256)
             ]
         finally:
             runtime.session_ledger.close()

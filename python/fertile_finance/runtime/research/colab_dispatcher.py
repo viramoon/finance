@@ -1614,17 +1614,29 @@ class ParallelColabDispatcher:
         self, receipt: ShardExecutionReceipt, *, record: bool = False
     ) -> None:
         """Only this controller can attest to a verified download and normal teardown."""
+        name, proof = self._release_proof(
+            self, receipt, self.session_ledger.get_session(receipt.session_name)
+        )
+        local = Local(self.session_ledger.db_path.parent, create=False)
+        if record:
+            # Unlike best-effort performance telemetry, absence blocks reuse.
+            local.put(name, proof)
+        elif local.get(name, 4096) != proof:
+            raise ColabDispatcherError("missing or mismatched local computation proof")
+
+    @staticmethod
+    def _release_proof(runtime, receipt, session) -> tuple[str, bytes]:
+        """Derive the expected proof for a controller or a read-only local snapshot."""
         calc = receipt.computation
-        session = self.session_ledger.get_session(receipt.session_name)
         if (
             not calc
-            or not self.program
-            or calc.program != self.program.key
+            or not runtime.program
+            or calc.program != runtime.program.key
             or receipt.claimant_kind != "colab_dispatcher"
-            or receipt.vram_receipt.get("simulated") is not self.simulation
+            or receipt.vram_receipt.get("simulated") is not runtime.simulation
             or session is None
             or session.plan_digest != receipt.plan_digest
-            or session.account_digest != self.account_digest
+            or session.account_digest != runtime.account_digest
             or session.shard_id != receipt.shard_id
             or session.allocated_tier != receipt.vram_receipt["allocated_tier"]
             or session.lifecycle_state != "stopped"
@@ -1633,29 +1645,23 @@ class ParallelColabDispatcher:
         ):
             raise ColabDispatcherError("missing matching released computation session")
         if isinstance(calc, neural.Training):
-            neural.check_models(self, calc)
+            neural.check_models(runtime, calc)
         proof = encode(
             dict(
                 schema="verified-neural.v1"
                 if isinstance(calc, neural.Training)
                 else "verified-column.v1",
-                account=self.account_digest,
+                account=runtime.account_digest,
                 attempt=calc.attempt,
                 receipt=receipt.receipt_digest,
                 program=calc.program,
                 inputs=calc.input_sha256,
                 output=calc.output_sha256,
                 engine=calc.engine,
-                simulated=self.simulation,
+                simulated=runtime.simulation,
             )
         )
-        local = Local(self.session_ledger.db_path.parent, create=False)
-        name = f"verified-{calc.attempt}.json"
-        if record:
-            # Unlike best-effort performance telemetry, absence blocks reuse.
-            local.put(name, proof)
-        elif local.get(name, 4096) != proof:
-            raise ColabDispatcherError("missing or mismatched local computation proof")
+        return f"verified-{calc.attempt}.json", proof
 
     def _execute_single_shard(
         self,

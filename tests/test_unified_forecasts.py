@@ -1,5 +1,11 @@
 """Rehearse the exact neural path locally, never touching a hosted environment."""
 
+from contextlib import closing, contextmanager
+from hashlib import sha256
+import json
+import sqlite3
+import subprocess
+import sys
 from decimal import Decimal, localcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -9,7 +15,9 @@ from unittest.mock import patch
 from fertile_finance.core.research_decimal import RESEARCH_CONTEXT
 from fertile_finance.domain import hosted_neural as nn
 from fertile_finance.domain.forecast_evaluation import score_forecasts, pair_forecasts
-from fertile_finance.runtime.lab_files import load, store
+from fertile_finance.runtime.lab_files import encode, load, locked, store
+from fertile_finance.runtime.research import neural_sim
+from fertile_finance.runtime.unified import neural
 from fertile_finance.runtime.unified import Workspace
 from fertile_finance.runtime.unified.cleaning import publish_cleaning
 from fertile_finance.runtime.unified.data import Query
@@ -679,3 +687,219 @@ class ModelReadings(unittest.TestCase):
             )
         self.assertEqual(reused.metrics["diagnostics"], {})
         self.assertNotIn("loss_curve", reused.round["models"][0])
+
+
+def workspace_fingerprint(root):
+    return {
+        str(p.relative_to(root)): (
+            p.stat().st_mtime_ns,
+            sha256(p.read_bytes()).hexdigest() if p.is_file() else None,
+        )
+        for p in root.rglob("*")
+    }
+
+
+@contextmanager
+def changed_evidence(path, data):
+    original = path.read_bytes()
+    try:
+        path.write_bytes(data)
+        yield
+    finally:
+        path.write_bytes(original)
+
+
+class NeuralStatus(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        seed(self.root, n=180)
+        self.ws = Workspace(self.root)
+
+    def plan(self, **extra):
+        return self.ws.plan_neural(source(), **{**ARGS, **extra}).key
+
+    def status(self, key, state):
+        before = workspace_fingerprint(self.root)
+        with (
+            patch.object(neural_sim, "_LocalDispatcher", side_effect=AssertionError),
+            patch.object(neural_sim, "approve", side_effect=AssertionError),
+            patch.object(neural, "run", side_effect=AssertionError),
+            patch.object(nn, "train", side_effect=AssertionError),
+        ):
+            result = Workspace(self.root).neural_status(key)
+            self.assertEqual(self.ws.neural_status(key), result)
+        self.assertEqual(before, workspace_fingerprint(self.root))
+        self.assertEqual(result["state"], state)
+        self.assertEqual(result["intent"], key)
+        self.assertEqual(result["scope"], "local_workspace")
+        self.assertTrue(result["next_step"])
+        raw = json.dumps(result)
+        for private in (str(self.root), "weights", "dataset_bars", "inputs", "model"):
+            self.assertNotIn(private, raw)
+        return result
+
+    def test_original_intent_survives_receipt_retry_review_and_new_round(self):
+        key = self.plan(venue="simulated_colab", hidden_dims=(4, 3, 2, 1, 5))
+        initial = self.status(key, "awaiting_receipt")
+        self.assertEqual(initial["venue"], "simulated_colab")
+        self.assertEqual(initial["number"], 1)
+        self.assertNotEqual(initial["plan_digest"], key)
+        with self.assertRaisesRegex(ValueError, "intent"):
+            self.ws.neural_status(initial["plan_digest"])
+        first = simulate(self.ws, key, confirm_local_simulation=True)
+        self.assertEqual(first["sessions_started"], 4)
+        ready = self.status(key, "receipt_ready")
+        self.assertEqual(ready["plan_digest"], first["request"])
+        again = simulate(self.ws, key, confirm_local_simulation=True)
+        self.assertEqual(again["sessions_started"], 0)
+        self.assertEqual(self.status(key, "receipt_ready"), ready)
+        cli = subprocess.check_output(
+            [
+                sys.executable,
+                "-B",
+                "-S",
+                "-m",
+                "fertile_finance.runtime.unified",
+                "--root",
+                str(self.root),
+                "neural-status",
+                key,
+            ]
+        )
+        self.assertEqual(json.loads(cli), ready)
+        proof = next((self.root / "state").glob("verified-*.json"))
+        with changed_evidence(proof, b"{}"):
+            self.status(key, "invalid_evidence")
+        path = self.root / "neural-receipts" / f"{key}.json"
+        with changed_evidence(path, encode(dict(load(path), model="9" * 64))):
+            with self.assertRaisesRegex(ValueError, "receipt"):
+                self.ws.test_neural(key)
+            self.status(key, "invalid_evidence")
+        self.assertEqual(self.status(key, "receipt_ready")["failure_count"], 1)
+        result = self.ws.test_neural(key)
+        pending = self.status(key, "review")
+        self.assertEqual(pending["digest"], result.round["digest"])
+        reviewed = result.review(**REVIEW)
+        final = self.status(key, "reviewed")
+        self.assertEqual(final["digest"], reviewed["digest"])
+        self.assertEqual(final["verdict"], "reject")
+        second = self.plan(change="new local run")
+        self.assertEqual(self.status(second, "local_ready")["number"], 2)
+        self.assertEqual(self.status(key, "reviewed"), final)
+
+    def test_single_candidate_approval_model_and_ledger_are_required(self):
+        key = self.plan(venue="simulated_colab")
+        receipt = simulate(self.ws, key, confirm_local_simulation=True)
+        self.status(key, "receipt_ready")
+        path = self.root / "neural-receipts" / f"{key}.json"
+        item = load(path)
+        for field in (
+            "ref",
+            "request",
+            "intent",
+            "program",
+            "venue",
+            "status",
+            "model",
+        ):
+            with (
+                self.subTest(field=field),
+                changed_evidence(path, encode(dict(item, **{field: "wrong"}))),
+            ):
+                self.status(key, "invalid_evidence")
+        with changed_evidence(path, b"{"):
+            self.status(key, "invalid_evidence")
+        with changed_evidence(
+            self.root / "approvals" / (receipt["request"] + ".json"), b"{}"
+        ):
+            self.status(key, "invalid_evidence")
+        db = self.root / "state" / "colab_sessions.sqlite"
+        db.chmod(0o644)
+        self.status(key, "invalid_evidence")
+        db.chmod(0o600)
+        with changed_evidence(db, db.read_bytes()):
+            with closing(sqlite3.connect(db)) as connection:
+                connection.execute(
+                    "UPDATE colab_sessions SET stop_reason='interrupted'"
+                )
+                connection.commit()
+                self.status(key, "unverified")
+            self.status(key, "invalid_evidence")
+        with patch(
+            "fertile_finance.runtime.unified.data._enforce_license_gate",
+            side_effect=ValueError,
+        ):
+            self.status(key, "invalid_evidence")
+        self.status(key, "receipt_ready")
+        with patch.object(neural.time, "time", return_value=10**11):
+            self.status(key, "expired")
+        revoke(self.root, receipt["ref"])
+        self.status(key, "invalid_evidence")
+        self.ws.study("forecast").abort(
+            reason="withdraw request",
+            counterexample="missing evidence",
+            next_step="check input",
+            framework="blocked",
+            data="synthetic",
+        )
+        self.status(key, "aborted")
+
+    def test_local_failure_retry_and_invalid_identity(self):
+        for key in ("../x", "a" * 64, None):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self.ws.neural_status(key)
+        key = self.plan()
+        initial = self.status(key, "local_ready")
+        self.assertIsNone(initial["plan_digest"])
+        self.assertEqual(initial["venue"], "local_worker")
+        with patch.object(nn, "train", side_effect=RuntimeError):
+            with self.assertRaises(RuntimeError):
+                self.ws.test_neural(key)
+        self.assertEqual(self.status(key, "interrupted")["failure_count"], 1)
+        self.ws.test_neural(key)
+        self.status(key, "review")
+
+    def test_legacy_request_and_concurrent_controller(self):
+        key = self.plan(venue="simulated_colab")
+        path = self.root / "neural-requests" / f"{key}.json"
+        with changed_evidence(path, encode(dict(id="forecast", intent=key))):
+            with locked(self.root):
+                self.status(key, "unverified")
+            self.status(key, "awaiting_receipt")
+            receipt = simulate(self.ws, key, confirm_local_simulation=True)
+            self.assertEqual(receipt["ref"]["version"], "candidate-" + key[:20])
+            self.status(key, "receipt_ready")
+            model = (
+                self.root
+                / "models"
+                / "forecast"
+                / receipt["ref"]["version"]
+                / "model.json"
+            )
+            with changed_evidence(model, b"{}"):
+                self.status(key, "invalid_evidence")
+        self.status(key, "invalid_evidence")
+
+    def test_unknown_intent_and_nonlocal_transport_do_not_leak_details(self):
+        key = self.plan()
+        with self.assertRaisesRegex(ValueError, "local"):
+            Workspace(self.root, transport=object()).neural_status(key)
+        local = Workspace(self.root, transport=self.ws.transport)
+        self.assertEqual(local.neural_status(key), self.ws.neural_status(key))
+        cli = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-S",
+                "-m",
+                "fertile_finance.runtime.unified",
+                "--root",
+                str(self.root),
+                "neural-status",
+                "9" * 64,
+            ],
+            capture_output=True,
+        )
+        self.assertEqual(cli.returncode, 2)
+        self.assertEqual(json.loads(cli.stderr)["state"], "unavailable")
+        self.assertNotIn(str(self.root).encode(), cli.stderr)
