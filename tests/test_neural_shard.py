@@ -2,6 +2,8 @@
 
 from dataclasses import replace
 from pathlib import Path
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -40,6 +42,64 @@ class Simulation(unittest.TestCase):
 
     def dispatch(self):
         return sim.run(self.root, self.plan.key)
+
+    def with_instrument(self, instrument):
+        search = self.plan.search_space
+        grid = dict(search.param_grid, instrument=(instrument,))
+        return replace(
+            self.plan, search_space=replace(search, param_grid=tuple(grid.items()))
+        )
+
+    def test_listing_root_does_not_identify_a_series(self):
+        with self.assertRaises(ValueError):
+            sim.approve(
+                self.root, self.with_instrument("DEMO"), confirm_local_simulation=True
+            )
+        self.assertFalse((self.root / "approvals").exists())
+
+    def test_controller_can_read_the_catalog_id_without_publisher_packages(self):
+        plan = replace(
+            self.with_instrument("etf:DEMO:XNAS"), execution_venue="hosted_colab"
+        )
+        script = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from fertile_finance.core.study_v4 import StudyRequestV4
+from fertile_finance.runtime.research.neural_shard import configurations
+configurations(StudyRequestV4.compile(sys.stdin.buffer.read()))
+"""
+        subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                "-S",
+                "-c",
+                script,
+                str(Path(__file__).resolve().parents[1] / "python"),
+            ],
+            input=plan.canonical_bytes(),
+            check=True,
+            timeout=30,
+        )
+
+    def test_catalog_ids_are_exact_and_option_roots_are_not_contracts(self):
+        for instrument in (
+            "STOCK:DEMO:XNAS",
+            "stock:demo:XNAS",
+            "stock:DEMO:xnas",
+            "stock:DEMO:",
+            "stock:DEMO:XNAS:EXTRA",
+            "option:DEMO:OPRA",
+        ):
+            with self.subTest(instrument=instrument), self.assertRaises(ValueError):
+                n.configurations(self.with_instrument(instrument))
+        # A fully specified but different listing cannot reuse the old snapshot.
+        other = self.with_instrument("stock:DEMO:XNYS")
+        n.configurations(other)
+        with self.assertRaises(ValueError):
+            sim.approve(self.root, other, confirm_local_simulation=True)
+        self.assertFalse((self.root / "approvals").exists())
 
     def test_explicit_approval_and_replay_across_instances(self):
         with self.assertRaises(ValueError):

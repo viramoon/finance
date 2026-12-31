@@ -323,11 +323,14 @@ def _candidate(root, plan, key, q, ref, prices):
         "candidate metadata changed",
     )
     if plan["venue"] == "simulated_colab":
+        from ..research.neural_sim import review_candidates
+
         receipt = load(root / "neural-receipts" / f"{key}.json")
+        request = StudyRequestV4.from_dict(plan["program"])
         require(
             receipt["status"] == "simulation_complete"
             and receipt["venue"] == plan["venue"]
-            and receipt["request"] == StudyRequestV4.from_dict(plan["program"]).key
+            and receipt["request"] == request.key
             and receipt["intent"] == key
             and receipt["ref"] == ref
             and receipt["model"] == nn.model_digest(model)
@@ -335,6 +338,14 @@ def _candidate(root, plan, key, q, ref, prices):
             "receipt does not match registered training plan",
         )
         nn.validate(model, closes=prices, expected_sha256=receipt["model"])
+        if len(plan["configurations"]) > 1:
+            candidates = review_candidates(
+                root,
+                request,
+                q.manifest,
+                program_sha256=receipt["program"],
+                model_sha256=receipt["model"],
+            )
     comparison = [
         dict(
             hidden_dim=m["hidden_dim"],

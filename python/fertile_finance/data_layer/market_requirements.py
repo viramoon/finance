@@ -8,10 +8,10 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date
 from hashlib import sha256
-import re
 
 from ..core.epoch import unix_nanos
 from ..core.historical_types import future_spec
+from ..core.market_identity import Asset as Asset
 from ..core.market_protocol import AssetKind
 from . import databento_store as stocks
 from . import source_plan as plan
@@ -26,50 +26,12 @@ from .history_partitions import (
     sessions,
 )
 from .ingest_minutes import MINUTES, ledger, reference_session
-from .ingest_universe import listing as equity_listing
-from .option_history.store import root_name
 from .research_bars import Evidence, Need, Sources
 from .task_demands import Blocked, Demand, listing, option_bounds, reference
 
 OPTION = plan.Feed("thetadata", "options", "ohlc")
 FREQUENCIES = ("1d", "1m", "1s", "trade", "quote", "mbo", "mbp-5")
 MAX_PARTS = 100_000
-
-
-@dataclass(frozen=True, order=True)
-class Asset:
-    kind: str
-    symbol: str
-    venue: str
-
-    def __post_init__(self):
-        if (
-            not isinstance(self.symbol, str)
-            or not isinstance(self.venue, str)
-            or not re.fullmatch("[A-Z][A-Z0-9]{0,15}", self.venue)
-        ):
-            raise ValueError("invalid market identity")
-        if self.kind in ("stock", "etf"):
-            equity_listing(self.symbol, self.venue, self.kind)
-        elif self.kind == "option":
-            if self.venue != "OPRA" or root_name(self.symbol) != self.symbol:
-                raise ValueError("invalid option identity")
-        elif self.kind == "future":
-            spec = future_spec(self.symbol)
-            if not spec or spec[0] != self.venue:
-                raise ValueError("require a dated future and its venue")
-        elif self.kind != "index" or reference(self.symbol) != "index":
-            raise ValueError("unrecognized market identity")
-
-    @property
-    def id(self) -> str:
-        return f"{self.kind}:{self.symbol}:{self.venue}"
-
-    @classmethod
-    def parse(cls, value):
-        if not isinstance(value, str) or value.count(":") != 2:
-            raise ValueError("use the canonical catalog ID")
-        return cls(*value.split(":"))
 
 
 @dataclass(frozen=True, order=True)

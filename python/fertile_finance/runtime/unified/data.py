@@ -9,10 +9,13 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from functools import lru_cache
+from itertools import pairwise
 from pathlib import Path
 import re
 import time
 
+from ...core.market_identity import Asset
 from ...core.object_ref import ObjectRef
 from ...data_layer.research_drive_snapshot import (
     LocalDirectoryTransport,
@@ -34,6 +37,7 @@ SECOND = 1_000_000_000
 MINUTE = 60 * SECOND
 CONTINUOUS = ("UTC", "24/7", "24x7")
 US_SESSIONS = ("XNYS", "XNAS", "NASDAQ", "NYSE")
+EXCHANGES = (*US_SESSIONS, "CMES")
 EPOCH = date(1970, 1, 1)
 INDEX = "research-dataset-index.v1.json"
 PRICE = {
@@ -43,6 +47,13 @@ PRICE = {
     "close": "close_px",
     "volume": "volume_qty",
 }
+BAR_METADATA = (
+    "adjustment_basis",
+    "calendar",
+    "corporate_action_revision",
+    "gap_status",
+    "timezone",
+)
 CLOCKS = ("public", "recorded")
 LARGE_BYTES = 128 * 1024**2
 LARGE_ROWS = 500_000
@@ -180,6 +191,17 @@ def available_parts(manifest, entry):
     return result
 
 
+def _catalog_symbol(kind, symbol):
+    """The partition index uppercases search keys, but market requests use typed IDs."""
+    if kind == "dataset_bars" and symbol.count(":") == 2:
+        asset, name, venue = symbol.split(":")
+        try:
+            return Asset(asset.lower(), name, venue).id
+        except ValueError:
+            pass  # Preserve unrelated publisher identities verbatim.
+    return symbol
+
+
 def datasets(transport):
     out = []
     for ref, entry in entries(transport):
@@ -211,7 +233,7 @@ def datasets(transport):
                 object_partitions=len(m.partitions),
                 instruments=sorted(
                     {
-                        s
+                        _catalog_symbol(ref.kind, s)
                         for p in parts
                         for s in m.partition_details[p.partition_id].symbols
                     }
@@ -538,20 +560,22 @@ class Query:
         require(
             set(PRICE.values()) <= set(self.fields), "bar evaluation requires OHLCV"
         )
-        meta = {
-            "timezone",
-            "calendar",
-            "adjustment_basis",
-            "corporate_action_revision",
-            "gap_status",
-        }
-        rows = self._read(set(PRICE.values()) | meta)
+        rows = self._read(set(PRICE.values()).union(BAR_METADATA))
+        return self._checked_sessions(
+            rows, minute=minute, observations=observations, facts=facts, audit=audit
+        )
+
+    def _checked_sessions(self, rows, *, minute, observations, facts, audit=None):
+        """Share bar and calendar checks with a received data_only slice."""
+        index_series = _catalog_symbol(
+            self.ref.kind, self.request.instrument
+        ).startswith("index:")
         basis = None
         previous = None
         result = []
         late = 0
         for i, (stamp, visible, r) in enumerate(rows):
-            current = tuple(r[k] for k in sorted(meta))
+            current = tuple(r[k] for k in BAR_METADATA)
             if basis is None:
                 basis = current
             require(
@@ -561,11 +585,7 @@ class Query:
             require(
                 all(
                     (isinstance(r[k], Decimal) and r[k].is_finite())
-                    or (
-                        k == "volume_qty"
-                        and r[k] is None
-                        and self.request.instrument.startswith("index:")
-                    )
+                    or (k == "volume_qty" and r[k] is None and index_series)
                     for k in PRICE.values()
                 )
                 and (r["volume_qty"] is None or r["volume_qty"] >= 0),
@@ -576,7 +596,16 @@ class Query:
             _ohlc(bar, previous, minute=minute)
             # A backfill after the next executable open is descriptive only.
             if visible > stamp:
-                if minute:
+                if minute and r["calendar"] in EXCHANGES:
+                    # A Sunday evening future belongs to Monday's trade date.
+                    # Only an actual session close can have a break before the next bar.
+                    window = _exchange_window(day[:10], r["calendar"])
+                    timely = (
+                        window is not None
+                        and stamp == window[0]
+                        and visible < window[1]
+                    )
+                elif minute:
                     timely = i + 1 < len(rows) and visible < rows[i + 1][0] - MINUTE
                 else:
                     timely = visible < next_open(day, r["calendar"])
@@ -603,27 +632,22 @@ class Query:
         annual = 365 if calendar in CONTINUOUS else 252
         if minute:
             annual = _minute_grid(result, calendar, self.end)
-        elif calendar in US_SESSIONS:
+        elif calendar in EXCHANGES:
             # Missing trading dates would shift every forward label that spans them.
-            import exchange_calendars as calendars
-
             first, last = result[0][2]["date"], result[-1][2]["date"]
-            sessions = calendars.get_calendar(
-                "XNYS",
-                start=str(int(first[:4]) - 1) + "-01-01",
-                end=str(int(last[:4]) + 1) + "-12-31",
-            ).schedule.loc[first:last]
+            spans = _exchange_sessions(
+                calendar, date.fromisoformat(first), date.fromisoformat(last)
+            )
             require(
-                [d.date().isoformat() for d in sessions.index]
-                == [b["date"] for _, _, b in result],
-                "missing or invalid US trading session",
+                [s.day.isoformat() for s in spans] == [b["date"] for _, _, b in result],
+                "missing or invalid exchange session",
             )
             require(
                 all(
-                    int(when.value) == t
-                    for when, (t, _, _) in zip(sessions["close"], result, strict=True)
+                    span.closes == t
+                    for span, (t, _, _) in zip(spans, result, strict=True)
                 ),
-                "daily bar timestamp must be the actual US session close",
+                "daily bar timestamp must be the actual exchange session close",
             )
         if facts is not None:
             facts.update(
@@ -648,25 +672,20 @@ def _minute_grid(rows, calendar, cutoff):
             "missing or invalid continuous-market minute",
         )
         return 365 * 24 * 60
-    from ...data_layer.history_partitions import sessions, futures_days, futures_session
-
     first, last = (date.fromisoformat(utc(v)[:10]) for v in (stamps[0], stamps[-1]))
     if calendar in US_SESSIONS:
-        spans = sessions(first, last)
         annual = 252 * 390
         lower, upper = 0, cutoff
     elif calendar == "CMES":
         # A CME trade date can open on the previous UTC day.
-        spans = [
-            futures_session(d) for d in futures_days(first, last + timedelta(days=1))
-        ]
+        last += timedelta(days=1)
         annual = 252 * 23 * 60
         lower, upper = stamps[0], stamps[-1]
     else:
         raise ValueError("unrecognized minute calendar")
     grid = (
         v
-        for session in spans
+        for session in _exchange_sessions(calendar, first, last)
         for v in range(session.opens + MINUTE, session.closes + 1, MINUTE)
         if lower <= v <= upper
     )
@@ -677,10 +696,38 @@ def _minute_grid(rows, calendar, cutoff):
     return annual
 
 
+def _exchange_sessions(calendar, first, last):
+    from ...data_layer.history_partitions import sessions, futures_days, futures_session
+
+    if calendar == "CMES":
+        return [futures_session(d) for d in futures_days(first, last)]
+    require(calendar in US_SESSIONS, "unrecognized exchange calendar")
+    return sessions(first, last)
+
+
+@lru_cache(maxsize=32)
+def _openings(calendar, year):
+    """Include the next year so year-end, holidays and DST use the exchange calendar."""
+    spans = _exchange_sessions(
+        calendar, date(year, 1, 1), date(min(year + 1, 2100), 12, 31)
+    )
+    return {
+        current.day.isoformat(): (current.closes, following.opens)
+        for current, following in pairwise(spans)
+        if current.day.year == year
+    }
+
+
+def _exchange_window(day, calendar):
+    return _openings(calendar, int(day[:4])).get(day)
+
+
 def next_open(day, calendar):
-    # Conservative only: not later than the next calendar day's US Eastern open.
-    if calendar in ("XNYS", "XNAS", "NASDAQ", "NYSE"):
-        return day_ns(day) + DAY + 13 * 3600 * SECOND + 30 * 60 * SECOND
+    if calendar in EXCHANGES:
+        window = _exchange_window(day, calendar)
+        if window is None:
+            raise ValueError("missing exchange session or next opening")
+        return window[1]
     return day_ns(day) + DAY
 
 

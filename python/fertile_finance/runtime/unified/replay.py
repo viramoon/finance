@@ -188,7 +188,9 @@ def _rebuild(transport, recipe):
         "invalid replay graph dimensions",
     )
     steps = [_step(node) for node in recipe["steps"]]
-    evaluation = _evaluation(recipe["evaluation"])
+    settings = dict(recipe["evaluation"])
+    mask = settings.pop("secondary_missing", None)
+    evaluation = _evaluation(settings)
     primary = slug(recipe["primary"])
     pins = recipe["inputs"]
     require(primary in pins, "primary data missing")
@@ -212,8 +214,13 @@ def _rebuild(transport, recipe):
         data,
         [*steps],
         evaluation,
+        _legacy_joint_mask=mask is None,
     )
     plan = idea.plan()
+    require(
+        encode(plan["evaluation"]) == encode(recipe["evaluation"]),
+        "unsupported secondary field alignment",
+    )
     inputs = resolve_sources(transport, idea)
     require(
         encode({k: q.pin() for k, q in inputs.items()}) == encode(pins),

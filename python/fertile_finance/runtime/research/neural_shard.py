@@ -6,6 +6,7 @@ import secrets
 import re
 import time
 
+from ...core.market_identity import Asset
 from ...core.research_plan import check_digest, check_int, decode, digest, encode, exact
 from ...core.study_v4 import StudyRequestV4
 from ...domain import hosted_neural as nn
@@ -126,7 +127,16 @@ def configurations(plan):
         len(set(widths)) == len(widths) == s.trials
         and all(len(values) == 1 for values in grid.values())
     )
-    require(re.fullmatch(r"[A-Z0-9][A-Z0-9._-]{0,63}", grid["instrument"][0]))
+    instrument = grid["instrument"][0]
+    require(isinstance(instrument, str))
+    if ":" in instrument:
+        # The market publisher uses the entire catalog identity. A root alone
+        # cannot distinguish a listing or specify a single option contract.
+        asset = Asset.parse(instrument)
+        require(asset.id == instrument and asset.kind != "option")
+    else:
+        # Older snapshots use a literal symbol (possibly with a venue suffix).
+        require(re.fullmatch(r"[A-Z0-9][A-Z0-9._-]{0,63}", instrument))
     specs = []
     for width in widths:
         config = dict(
@@ -200,6 +210,14 @@ class NeuralProgram:
             and env.review_state == "approved"
             and env.as_of_ns <= int(self.plan.as_of_ns)
             and int(self.plan.windows.validation.end_ns) <= env.as_of_ns
+        )
+        # The partition index uses upper-case lookup keys. Do not accept a
+        # listing root in place of a full ID. bind() checks the exact row ID.
+        require(
+            any(
+                self.instrument.upper() in part.symbols
+                for part in manifest.partition_details.values()
+            )
         )
 
 
@@ -573,17 +591,27 @@ def selection(plan, rows):
 def read_model(runtime, plan, outcome):
     """Re-read the full evidence chain. The caller separately authorizes any import."""
     require(
-        isinstance(runtime.program, NeuralProgram)
-        and runtime.program.plan == plan
-        and not runtime.validation_only
-        and outcome.plan_digest == plan.key
+        outcome.plan_digest == plan.key
         and outcome.status
         == ("simulation_complete" if runtime.simulation else "computation_verified")
         and outcome.route == ("simulation" if runtime.simulation else "hosted_colab")
+        and outcome.total_shards
+        == outcome.completed_shards
+        == len(outcome.shard_receipts)
     )
-    report = outcome.result_manifest
+    training = checked_selection(
+        runtime, plan, outcome.result_manifest, outcome.shard_receipts
+    )
+    return read_candidate(runtime, training["model_sha256"])
+
+
+def checked_selection(runtime, plan, report, receipts):
+    """Verify the complete comparison, including the non-selected trials."""
     require(
-        report
+        isinstance(runtime.program, NeuralProgram)
+        and runtime.program.plan == plan
+        and not runtime.validation_only
+        and report
         and report.purpose == PURPOSE
         and report.program == runtime.program.key
         and report.plan_digest == plan.key
@@ -591,9 +619,7 @@ def read_model(runtime, plan, outcome):
         and report.completed_shards
         == len(report.outputs)
         == len(report.engines)
-        == len(outcome.shard_receipts)
-        == outcome.total_shards
-        == outcome.completed_shards
+        == len(receipts)
     )
     report.validate_against(plan)
     raw = runtime.research_out.get_bytes(
@@ -601,12 +627,12 @@ def read_model(runtime, plan, outcome):
     )
     require(raw == encode({**report.to_dict(), "simulated": runtime.simulation}))
     rows = []
-    for i in range(outcome.total_shards):
-        row = outcome.shard_receipts[f"shard-{i:02d}"]
+    for i in range(report.completed_shards):
+        row = receipts[f"shard-{i:02d}"]
         require(
             row.plan_digest == plan.key
             and row.shard_id == f"shard-{i:02d}"
-            and row.total_shards == outcome.total_shards
+            and row.total_shards == report.completed_shards
             and row.shard_index == i
             and row.purpose == PURPOSE
             and row.output_digest == report.outputs[i]
@@ -622,7 +648,10 @@ def read_model(runtime, plan, outcome):
         report.training == selection(plan, rows)
         and report.observations == rows[0].observations
     )
-    key = report.training["model_sha256"]
+    return report.training
+
+
+def read_candidate(runtime, key):
     data = runtime.research_out.get_bytes(
         model_path(runtime.scope, key), max_bytes=65536
     )

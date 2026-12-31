@@ -13,7 +13,7 @@ import re
 import sqlite3
 import stat
 
-from ..core.market_policy import FUTURES
+from ..core.market_identity import Blocked as Blocked, reference as reference
 from .backfill import healthy as healthy
 from .history_partitions import MINUTE
 from .history_storage import external
@@ -27,17 +27,12 @@ from .ingest_minutes import (
     outside_lifecycle,
     reference_session,
 )
-from .ingest_universe import INDICES
 from .option_history import bars
 from .option_history.store import MS, Settings, midnight, root_name
 
 MAILBOX = "option-demands-v1.sqlite"
 SECOND = 1_000_000_000
 MAX_FAILURES = 5
-
-
-class Blocked(ValueError):
-    """Fixed public reason codes only."""
 
 
 @dataclass(frozen=True)
@@ -83,16 +78,6 @@ def market_symbol(symbol: str):
     if isinstance(symbol, str) and future_spec(symbol):
         return symbol
     return root_name(symbol)
-
-
-def reference(symbol: str):
-    if symbol in INDICES:
-        return "index"
-    if future_spec(symbol):
-        return "future"
-    if "-" in symbol and symbol.partition("-")[0] in FUTURES:
-        raise Blocked("invalid")
-    return None
 
 
 def listing(db, day: date, symbol: str, license_id: str):

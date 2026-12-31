@@ -16,5 +16,6 @@ exec git -C "$root" archive --format=tar HEAD -- \
     tests/test_paper_replay.py \
     tests/research_v4_readback.json \
     tests/test_strategy_lab.py \
+    tests/test_unified_ideas.py \
     tests/test_unified_forecasts.py \
     tests/test_research_search.py

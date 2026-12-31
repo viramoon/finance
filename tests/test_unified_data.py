@@ -12,7 +12,14 @@ from fertile_finance.data_layer.research_drive_snapshot import (
 from fertile_finance.runtime.lab_files import digest, encode
 from fertile_finance.runtime.unified import Workspace
 from fertile_finance.runtime.unified.cleaning import location, publish_cleaning
-from fertile_finance.runtime.unified.data import DAY, INDEX, Query, from_pin, utc
+from fertile_finance.runtime.unified.data import (
+    DAY,
+    INDEX,
+    Query,
+    from_pin,
+    parse_utc,
+    utc,
+)
 from unified_fixture import seed, source, START
 
 
@@ -61,6 +68,10 @@ class Sources(unittest.TestCase):
         self.assertIn("no hosted permission", q.estimate()["reasons"])
         with self.assertRaisesRegex(ValueError, "OHLCV"):
             q.bars()
+        projected = self.ws.audit(q.request, observations=True)["verified_slice"]
+        self.assertEqual(projected["usage"], "observations_only")
+        self.assertEqual(projected["rows"], 12)
+        self.assertNotIn("ohlcv", projected["checks"])
         for args in (
             dict(fields=("unknown",)),
             dict(frequency="1m"),
@@ -69,6 +80,23 @@ class Sources(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 Query(self.ws.transport, source(**args))
+
+    def test_legacy_index_pins_without_volume_keep_their_identity(self):
+        def no_volume(rows):
+            for row in rows:
+                row["volume_qty"] = None
+
+        instrument = "index:SPX:CBOE"
+        seed(self.root, n=3, instrument=instrument, mutate=no_volume)
+        self.assertEqual(self.ws.datasets()[0]["instruments"], [instrument])
+        old = self.ws.source("synthetic/asset", instrument.upper())
+        old_pin = self.ws.query(old).pin()
+        query = from_pin(self.ws.transport, old_pin)
+        self.assertEqual(query.pin()["instrument"], instrument.upper())
+        self.assertEqual(len(query.sessions()), 3)
+        self.assertIsNone(query.bars()[0]["volume"])
+        self.assertFalse(query.may_display_close())
+        self.assertEqual(query.estimate()["recommended_venue"], "local_worker")
 
     def test_replay_requires_explicit_public_clock_for_backfills(self):
         seed(self.root, n=25, clock_delay=2 * DAY)
@@ -90,6 +118,95 @@ class Sources(unittest.TestCase):
             seed(root, n=22, mutate=mutate)
             with self.assertRaisesRegex(ValueError, "missing|revision"):
                 Workspace(root).audit(source())
+
+    def test_actual_next_exchange_open_is_an_exclusive_boundary(self):
+        for calendar, first, last, opening in (
+            (
+                "XNYS",
+                "2025-01-13T21:00:00Z",
+                "2025-01-14T21:00:00Z",
+                "2025-01-14T14:30:00Z",
+            ),
+            (
+                "XNYS",
+                "2025-03-07T21:00:00Z",
+                "2025-03-10T20:00:00Z",
+                "2025-03-10T13:30:00Z",
+            ),
+            (
+                "XNYS",
+                "2025-07-03T17:00:00Z",
+                "2025-07-07T20:00:00Z",
+                "2025-07-07T13:30:00Z",
+            ),
+            (
+                "CMES",
+                "2025-01-13T22:00:00Z",
+                "2025-01-14T22:00:00Z",
+                "2025-01-13T23:00:00Z",
+            ),
+            (
+                "CMES",
+                "2025-01-17T22:00:00Z",
+                "2025-01-20T18:00:00Z",
+                "2025-01-19T23:00:00Z",
+            ),
+        ):
+            for offset in (-1, 0, 1):
+                with self.subTest(first=first, offset=offset):
+
+                    def adjust(rows):
+                        for row, at in zip(rows, (first, last), strict=True):
+                            stamp = parse_utc(at)
+                            row.update(
+                                calendar=calendar,
+                                exchange_ts_ns=stamp,
+                                first_available_ts_ns=stamp,
+                                recorded_ts_ns=stamp,
+                            )
+                        rows[0]["recorded_ts_ns"] = parse_utc(opening) + offset
+
+                    root = self.directory()
+                    seed(root, n=2, mutate=adjust)
+                    ws = Workspace(root)
+                    s = ws.source("synthetic/asset", "SYNTH")
+                    if offset < 0:
+                        self.assertEqual(
+                            ws.audit(s)["verified_slice"]["late_for_next_open"], 0
+                        )
+                    else:
+                        with self.assertRaisesRegex(ValueError, "late"):
+                            ws.audit(s)
+                    sample = ws.audit(s, observations=True)["verified_slice"]
+                    self.assertEqual(sample["usage"], "observations_only")
+                    self.assertEqual(sample["late_for_next_open"], int(offset >= 0))
+                    self.assertEqual(sample["received_after_event"], 1)
+
+    def test_observation_audit_and_import_still_check_complete_bars(self):
+        for mutate in (
+            lambda rows: rows.pop(7),
+            lambda rows: rows[7].update(corporate_action_revision="new"),
+            lambda rows: rows[7].update(low_px=Decimal("0")),
+        ):
+            root = self.directory()
+            ws = Workspace(root)
+            m = seed(root, n=23, mutate=mutate, clock_delay=DAY).dev_manifest
+            assert m is not None
+            publish_cleaning(
+                ws.transport,
+                m,
+                input_rows=sum(p.row_count for p in m.partitions),
+                excluded={},
+                checks=["synthetic"],
+                input_sha256="1" * 64,
+            )
+            s = ws.source("synthetic/asset", "SYNTH")
+            with self.assertRaisesRegex(ValueError, "missing|revision|OHLC"):
+                ws.audit(s, observations=True, require_cleaning=True)
+            dest = Workspace(self.directory())
+            with self.assertRaisesRegex(ValueError, "missing|revision|OHLC"):
+                dest.mirror(ws.transport, [s], observations=True)
+            self.assertFalse((dest.root / "dev" / INDEX).exists())
 
     def test_verified_object_cannot_be_modified(self):
         m = seed(self.root, n=30).dev_manifest
@@ -240,7 +357,9 @@ class MinuteCalendar(unittest.TestCase):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.ws = Workspace(self.root)
 
-    def _minutes(self, *, late=False, gap=False, version="1", market=False):
+    def _minutes(
+        self, *, late=False, gap=False, version="1", market=False, recorded=None
+    ):
         from fertile_finance.runtime.unified.data import MINUTE, parse_utc
 
         def alter(rows):
@@ -255,9 +374,76 @@ class MinuteCalendar(unittest.TestCase):
                 )
             if gap:
                 rows.pop(28)
+            if recorded is not None:
+                index, received = recorded
+                rows[index]["recorded_ts_ns"] = received
 
         seed(self.root, n=210, frequency="1m", mutate=alter, version=version)
         return source(frequency="1m", version=version)
+
+    def test_frequency_must_resolve_to_one_matching_object(self):
+        self._minutes(version="1")
+        seed(self.root, n=4, version="2")
+        key = ("synthetic/asset", "SYNTH")
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            self.ws.source(*key)
+        daily = self.ws.source(*key, frequency="1d")
+        minute = self.ws.source(*key, frequency="1m")
+        self.assertEqual((daily.version, minute.version), ("2", "1"))
+        self.assertEqual(len(self.ws.query(daily).sessions()), 4)
+        self.assertEqual(len(self.ws.query(minute).sessions(minute=True)), 210)
+        with self.assertRaises(ValueError):
+            self.ws.source(*key, frequency="1m", digest=daily.digest)
+        self._minutes(version="3")
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            self.ws.source(*key, frequency="1m")
+        self.assertEqual(
+            self.ws.source(*key, frequency="1m", digest=minute.digest), minute
+        )
+
+    def test_closing_minute_uses_next_session_and_interior_bars_do_not(self):
+        opening = parse_utc("2021-11-29T14:30:00Z")
+        penultimate = parse_utc("2021-11-26T17:59:00Z")
+        for i, (index, arrival, late) in enumerate(
+            ((-1, opening - 1, 0), (-1, opening, 1), (-2, penultimate + 1, 1))
+        ):
+            with self.subTest(index=index, arrival=arrival):
+                s = self._minutes(
+                    version=str(i + 1), market=True, recorded=(index, arrival)
+                )
+                facts = self.ws.audit(s)["verified_slice"]
+                self.assertEqual(facts["late_for_next_open"], late)
+                self.assertEqual(facts["received_after_event"], 1)
+                if late:
+                    self.assertEqual(facts["usage"], "observations_only")
+                    with self.assertRaisesRegex(ValueError, "late"):
+                        self.ws.query(s).sessions(minute=True)
+                else:
+                    self.assertEqual(facts["usage"], "audit_before_backtest")
+                    self.assertEqual(len(self.ws.query(s).sessions(minute=True)), 210)
+
+    def test_futures_closing_minute_and_previous_utc_evening(self):
+        for i, (event, arrival, late) in enumerate(
+            (
+                ("2025-01-13T22:00:00Z", "2025-01-13T22:59:59Z", 0),
+                ("2025-01-13T22:00:00Z", "2025-01-13T23:00:00Z", 1),
+                ("2025-01-12T23:01:00Z", "2025-01-12T23:01:01Z", 1),
+            )
+        ):
+            with self.subTest(event=event, arrival=arrival):
+
+                def alter(rows):
+                    rows[0].update(
+                        calendar="CMES",
+                        exchange_ts_ns=parse_utc(event),
+                        first_available_ts_ns=parse_utc(event),
+                        recorded_ts_ns=parse_utc(arrival),
+                    )
+
+                seed(self.root, n=1, frequency="1m", version=str(i + 1), mutate=alter)
+                s = self.ws.source("synthetic/asset", "SYNTH", version=str(i + 1))
+                facts = self.ws.audit(s)["verified_slice"]
+                self.assertEqual(facts["late_for_next_open"], late)
 
     def test_early_close_has_210_ordered_minutes_and_never_bridges_a_missing_bar(self):
         s = self._minutes(market=True)
@@ -273,6 +459,8 @@ class MinuteCalendar(unittest.TestCase):
             broken = self._minutes(gap=True, market=market, version=str(i))
             with self.assertRaisesRegex(ValueError, "missing"):
                 self.ws.query(broken).sessions(minute=True, observations=True)
+            with self.assertRaisesRegex(ValueError, "missing"):
+                self.ws.audit(broken, observations=True)
 
     def test_minute_trial_split_costs_replay_and_delivery_keep_the_exact_instant(self):
         from fertile_finance.runtime.unified import Evaluation, indicator, strategy

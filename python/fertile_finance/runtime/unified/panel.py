@@ -16,6 +16,16 @@ def _member(workspace, member):
     if isinstance(member, Idea):
         graph = member.plan()
         identifier = slug(member.id)
+        if "secondary_missing" in graph["evaluation"]:
+            # A pending legacy run keeps its original row-level mask. Reject
+            # mixed definitions before launching any of the panel members.
+            try:
+                study = workspace.study(identifier)
+            except FileNotFoundError:
+                study = None
+            pending = study.pending() if study else None
+            if pending and "graph" in pending["plan"]:
+                graph = member._as_registered(pending["plan"]["graph"]).plan()
         queries = resolve_sources(workspace.transport, member)
     else:
         require(
@@ -47,6 +57,8 @@ def _member(workspace, member):
         frequency=primary.request.frequency,
         clocks={k: q.request.clock for k, q in queries.items()},
     )
+    if "secondary_missing" in e:
+        spec["secondary_missing"] = e["secondary_missing"]
     return identifier, queries, spec
 
 

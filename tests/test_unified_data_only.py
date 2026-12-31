@@ -15,8 +15,8 @@ from fertile_finance.data_layer.research_drive_snapshot import (
 from fertile_finance.runtime.research.data_only import process_requests
 from fertile_finance.runtime.research.data_request import DataPlan
 from fertile_finance.runtime.unified import Workspace, Source
-from fertile_finance.runtime.unified.cleaning import location
-from fertile_finance.runtime.unified.data import INDEX
+from fertile_finance.runtime.unified.cleaning import location, publish_cleaning
+from fertile_finance.runtime.unified.data import INDEX, parse_utc
 from fertile_finance.core.object_ref import ObjectRef
 
 
@@ -102,7 +102,9 @@ class PureData(unittest.TestCase):
         )
 
     def test_daily_late_has_no_trading_authority_and_reuse_skips_request(self):
-        self.inputs.ingest("daily")
+        # The next opening after the short July 3 session is Monday, not July 4.
+        opening = parse_utc("2025-07-07T13:30:00Z")
+        self.inputs.ingest("daily", recorded_ns=opening)
         key = self.client.ensure("a", **self.daily)["ticket"]
         self.assertEqual(self.tick()["ready"], 1)
         receipt = self.client.resume(key)
@@ -114,6 +116,100 @@ class PureData(unittest.TestCase):
         self.work = Volume(self.inputs.base / "another")
         self.assertEqual(self.connect().ensure("b", **self.daily)["state"], "ready")
         self.assertEqual(len(self.box.list_files()), 1)
+
+    def test_holiday_delivery_is_timely_and_discovered_identity_can_be_reused(self):
+        self.inputs.ingest("daily")  # July 6, before the next exchange open.
+        key = self.client.ensure("first", **self.daily)["ticket"]
+        self.assertEqual(self.tick()["ready"], 1)
+        receipt = self.connect().resume(key)
+        self.assertEqual(receipt["received_after_event"], 1)
+        self.assertEqual(receipt["late_for_next_open"], 0)
+        self.assertEqual(receipt["usage"], "audit_before_backtest")
+        ws = self.client.ws
+        (item,) = ws.datasets()
+        (symbol,) = item["instruments"]
+        self.assertEqual(symbol, self.daily["instrument_id"])
+        src = ws.source(item["domain"], symbol, digest=item["digest"])
+        self.assertEqual(src, Source(**receipt["source"]))
+        report = ws.audit(src, require_cleaning=True)
+        self.assertEqual(report["verified_slice"]["usage"], receipt["usage"])
+        self.assertEqual(report["verified_slice"]["late_for_next_open"], 0)
+        again = self.connect().ensure(
+            "second", **dict(self.daily, instrument_id=symbol)
+        )
+        self.assertEqual(again["ticket"], key)
+        self.assertEqual(len(self.box.list_files()), 1)
+
+    def test_catalog_keeps_market_ids_usable_and_legacy_pins_readable(self):
+        self.inputs.ingest("summary")
+        key = self.client.ensure("first", **self.line)["ticket"]
+        self.assertEqual(self.tick()["ready"], 1)
+        ready = self.client.resume(key)
+        src = Source(**ready["source"])
+        ws = self.client.ws
+        self.assertEqual(ws.datasets()[0]["instruments"], [src.instrument])
+        old = replace(src, instrument=src.instrument.upper())
+        legacy = ws.source(src.domain, old.instrument)
+        self.assertEqual(ws.query(legacy).rows(), ws.query(src).rows())
+        self.assertEqual(ws.query(old).pin()["instrument"], old.instrument)
+
+    def test_preexisting_market_calendar_must_match_the_requested_session(self):
+        from unified_fixture import seed
+
+        day = "2025-01-13"
+        future = "future:ES-20250321:CME"
+        for i, (symbol, calendar, close, state, late) in enumerate(
+            (
+                (future, "CMES", "22", "ready", 1),
+                (future, "UTC", "22", "blocked", None),
+                (fixture.OTHER, "NASDAQ", "21", "ready", 0),
+            )
+        ):
+            with self.subTest(calendar=calendar):
+
+                def adjust(rows):
+                    event = parse_utc(f"{day}T{close}:00:00Z")
+                    rows[0].update(
+                        calendar=calendar,
+                        exchange_ts_ns=event,
+                        first_available_ts_ns=event,
+                        recorded_ts_ns=parse_utc(f"{day}T23:30:00Z"),
+                    )
+
+                root = self.inputs.base / f"prepublished-{i}"
+                root.mkdir(mode=0o700)
+                m = seed(
+                    root,
+                    n=1,
+                    domain="feeds/market/" + "1" * 64,
+                    instrument=symbol,
+                    mutate=adjust,
+                ).dev_manifest
+                assert m is not None
+                dev = Volume(root / "dev")
+                publish_cleaning(
+                    dev,
+                    m,
+                    input_rows=1,
+                    excluded={},
+                    checks=["synthetic"],
+                    input_sha256="1" * 64,
+                )
+                ws = Workspace(Volume(root / "consumer").root)
+                desk = ws.data_requests(
+                    inbox=self.box, outbox=self.output, development=dev
+                )
+                receipt = desk.ensure(
+                    "prepublished",
+                    instrument_id=symbol,
+                    start_date=day,
+                    end_date=day,
+                    frequency="1d",
+                )
+                self.assertEqual(receipt["state"], state)
+                self.assertEqual(receipt.get("late_for_next_open"), late)
+                self.assertEqual((ws.root / "dev" / INDEX).exists(), state == "ready")
+                self.assertFalse(self.box.list_files())
 
     def test_tampered_cleaning_or_receipt_never_installs_index(self):
         f = self.inputs

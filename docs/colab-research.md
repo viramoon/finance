@@ -1,10 +1,33 @@
 # Drive 研究任务与按次 Colab
 
-新任务只投递到 Google Drive 的 `research-in`。生产机核对行情和云端文件，在参与实验的每个标的、每个相应市场交易日都已有可读分区后申请 Colab。研究者自行选择特征、因子组合、训练和验证方法。设计见 [ADR-0219](adr/ADR-0219-drive-colab-tasks.md)，进度见[只读 API](api.md#私有研究计划)。
+新课题从[统一研究入口](unified-research.md)开始。本机开发可直接用 `local_worker`。需要演练委托时使用下方的本机模拟。大型托管计算只走 `research.v4` 的 Drive → Colab 流程。
+
+## 演练一次研究委托
+
+1. 研究员在开发工作区核对固定版本的清洗回执和标的完整身份，调用 `ws.plan_neural(..., venue="simulated_colab")`，把返回的 `plan.key` 交给操作者。此处的摘要标识研究登记，底层 v4 计划另有摘要。等待审批时不启动会话。
+2. 操作者在 Finance 源码根目录核对同一私有演练目录和登记后运行下列命令。它只启动本机 CPU 子进程，不访问 Drive 或 Colab。
+
+```sh
+PYTHONPATH=python python3 -B -m fertile_finance.runtime.unified \
+  --root "$PRIVATE_SIMULATION_ROOT" simulate-neural "$INTENT_SHA256" \
+  --confirm-local-simulation
+```
+
+3. 研究员用 `ws.test_neural(plan.key)` 取回结果。核对 `simulation_complete`、模拟标记和候选模型。多宽度试验可在「模型宽度对照」核对所有候选和选中项。跨会话查看用 `ws.study(id).result(number)`。保留[训练与演练凭证](hosted-neural.md)，失败时先核对凭证，禁止删除后重跑。
+
+## 投递托管计算
+
+1. 研究者另行登记未过期且明确指定 `execution_venue=hosted_colab` 的 `research.v4` 计划。`ResearchAgentSDK.submit(..., mode="publish")` 返回的 `published` 只确认本地队列登记。由获准发布者将规范计划写入 `research-in/plans/<plan.key>.json`，读回并核对摘要。审批、密钥和执行程序不得随计划上传。
+2. 生产机持有者按[主机准入](https://github.com/viramoon/fertile/blob/main/docs/research-acceptance.md)核对访问范围、数据许可、费用、程序及启用状态。隔离调度器只接受独立绑定的列计算或[受管神经训练](hosted-neural.md)。遇到 `program_required`、许可不足或缺数，记录阻断原因并停止。不得改派常驻节点、旧任务包或手工控制端。
+3. 在 `research-out/computations/<program.key>/reports/<plan.key>.json` 核对计算用途和输入，结合全部分片、控制器本机核验凭证和正常释放记录确认 `computation_verified`。计量结算、研究验收和交易授权分别核对。详见[派单、核验与回收](#researchv4-多会话-colab-gpu-并行派单两阶段锁定自举与孤儿会话清道夫)。
+
+## 旧版 Drive 任务包
+
+以下记录仅供核对已有 `colab-task.v1` 清单、历史演练和回收。旧包允许受信任的脚本及 Notebook，使用独立的授权和目录。设计见 [ADR-0219](adr/ADR-0219-drive-colab-tasks.md)，进度见[只读 API](api.md#私有研究计划)。
 
 [只读任务进度](research-views.md#课题关联进度和算力)保留原始清单摘要和三段覆盖进度。新账本把分来源分区计数与公开任务状态在同一事务中提交。使用 `plan.digest` 关联课题，使用 `manifest_sha256` 查原清单。旧任务没有来源行时保留缺口。
 
-## 投递一个任务
+### 旧包投递顺序
 
 1. 在获准的上游环境打包脚本或 Notebook。ZIP 大小至多 8 MiB，展开至多 32 MiB、1024 项，仅普通文件和目录，使用相对路径。拒绝重复路径、软链接、加密条目和越界路径。不得附带凭据或行情文件。
 2. 先上传 `<payload_sha256>.zip`。将下表字段作为 `manifest.json` 的 JSON 对象，按原始 UTF-8 字节计算小写 SHA-256，最后上传 `manifest-<manifest_sha256>.json`。清单上限 64 KiB，禁止浮点、重复键及未知字段。上传者拥有在研究账号执行任意研究代码的能力，写入权限仅授予可信发布者。
@@ -242,22 +265,23 @@ job run --grant "$CONTROL_GRANT" --validation-only --allow-colab --colab-account
 
 ## `research.v4` 多会话 Colab GPU 并行派单、两阶段锁定自举与孤儿会话清道夫
 
-除上文面向 `daily-ridge-v1` 的单会话 `research_runner` 控制端外，`research.v4` 矩阵与深度学习研究计划通过 [`colab_dispatcher.py`](../python/fertile_finance/runtime/research/colab_dispatcher.py)、[`colab_bootstrap.py`](../python/fertile_finance/runtime/research/colab_bootstrap.py) 与 [`colab_reaper.py`](../python/fertile_finance/runtime/research/colab_reaper.py) 在同一对 `research-in` / `research-out` Drive 交换目录上与 24h 研究节点协同执行（协议与策略账本见 [`research.v4` 协议](research-v4-protocol.md)，分区快照格式见 [Drive 研究快照发布与按需拉取](drive-research-library.md)）：
+生产机通过 [`colab_dispatcher.py`](../python/fertile_finance/runtime/research/colab_dispatcher.py)、[`colab_bootstrap.py`](../python/fertile_finance/runtime/research/colab_bootstrap.py) 与 [`colab_reaper.py`](../python/fertile_finance/runtime/research/colab_reaper.py) 管理按次会话。`research-in` 接收计划，`research-out` 保存租约、计算产物与回执，开发快照单独只读。参阅 [`research.v4` 协议](research-v4-protocol.md)和 [Drive 研究快照发布与按需拉取](drive-research-library.md)。
 
 1. **角色隔离与生产健康护栏（`ProductionHealthSignal`）**：
    - Colab 派单器零接触 IBKR / ThetaData 凭据、交易数据库 / WAL 或委托网关（`assert_dispatcher_role_isolation` 对任何夹带生产密钥或 `history-drive` `crypt` 配置的输入直接拒绝）。
    - 派单前核查只读 `ProductionHealthSignal`：当实时行情采集积压（`ingest_backlog_tripped`）或交易健康告警触发时，立即暂停新开 Colab 会话（零 `colab new` 调用），但**绝不中断已在途的 `finally` 收尾销毁与清道夫对账**。
 2. **策略自动授权与 `hosted_colab` 许可门禁**：
    - 派单器优先使用 `PolicyGrantLedger`（`study-policy-grant.v1`）自动派生请求绑定授权并扣减滚动日额度，同时保留逐任务手工 `study-grant.v2` 回退。
-   - 派往 Colab 前逐一核验计划引用的全部数据集与上游因子 `Envelope` 必须处于 `visibility_partition == "dev"` 且同时具备 `hosted_colab == True` 与 `cross_device == True`。若任一对象 `hosted_colab == False`，立即阻断 Colab 派发（零会话分配），在 `research-out` 写入 `routes/<plan_digest>.json` 标记 `"route_to_local_node_only"` 及明确限制原因，交由在线 `data_local` / 24h 研究节点认领。
+   - 派往 Colab 前逐一核验计划引用的全部数据集与上游因子 `Envelope` 必须处于 `visibility_partition == "dev"` 且同时具备 `hosted_colab == True` 与 `cross_device == True`。任一对象缺少托管许可时阻断派发，分配零会话。底层 SDK 返回的 `route_to_local_node_only` 只说明托管受限，不授权改派。
 3. **`colab new` 前的短租约仲裁与多会话 SQLite WAL 配额账本（`colab_sessions.sqlite`）**：
-   - 计划按 `1..max_parallel_shards` 确定性切分为并行矩阵/试验分片。**在执行 `colab new` 产生 GPU 计费前**，先在 `research-out` 执行读-写-读回校验短租约仲裁：若在线 24h 研究节点已持有有效短租约则跳过 `colab new` 并监控租约到期；排队结束和每次重试时，按当前时间复核分片回执、租约编号、计划有效期与生产健康信号。过期且无人接管的分片重新仲裁，回执记录实际完成时间。
+   - 计划按 `1..max_parallel_shards` 确定性切分为并行分片。执行 `colab new` 前，先在 `research-out` 读写并核对短租约。已有有效租约时跳过新建会话，监控租约到期。排队结束和每次重试时，按当前时间复核分片回执、租约编号、计划有效期与生产健康信号。过期且无人接管的分片重新仲裁，回执记录实际完成时间。
    - 以 WAL 模式的 `colab_sessions.sqlite` 替代单会话 `active.json`，原子追踪 `session_name`、`endpoint`、`account_digest`、`plan_digest`、`shard_id`、`allocated_tier`、`estimated_vram_mb`、`reserved_cu` / `actual_cu`、`lease_expires_at`、`pre_existing_endpoints` 与生命周期状态，严格受 `max_concurrent_sessions` 和计算单元（CU）预算上限约束。
    - 联动 `vram_scheduler.py` 按成本递增尝试候选 GPU 档位（`T4`、`L4`、`A100`、`H100`）：遇缺货顺延下一候选档位，遇运行期 CUDA OOM 在 `finally` 释放旧会话后自动对半缩减 `block_shape` / `batch_size`，仅当 `compute == "prefer_gpu"` 且 `cpu_fallback == True` 时受控回退 CPU；校验步骤可在抢占后从独立校验目录续跑。实际列计算按未提交分片重试。
 4. **受限 Drive `dev` 分区直拉与 Holdout 零上传保证**：
    - **严禁**调用 `google.colab.drive.mount`、严禁挂载 `/content/drive`、严禁注入 `history-drive` 主 `rclone crypt` 密钥、严禁上传或拉取任何 `holdout` 分区（`Machine` / `Colab` 在 `forbid_remote_holdout=True` 或 `research.v4` 下同样硬拦截 `holdout.bin` 上传）。
-   - 每个临时会话仅获注目录严格锁定到 `dev` 研究快照根目录（`root_folder_id`）、短期有效且只读的 `ScopedDevPullContext`，直接调用 `pull_research_partitions` 按需拉取目标列与时间窗分区并逐文件校验 SHA-256。
+   - 控制端用短期只读的 `ScopedDevPullContext` 锁定开发快照根目录，按需拉取目标列和时间窗分区并逐文件校验 SHA-256。神经训练只向远端交付标准化训练样本和受限参数，验证样本与标的留在控制端。
 5. **两阶段环境探测与哈希锁定 Wheelhouse 自举（`colab_bootstrap.py`）**：
+   - 神经训练使用独立锁定的 `neural_probe.py` 检查已安装依赖。GPU 还需兼容的 PyTorch 和 CUDA。依赖不满足时停止并回收。以下远端自举步骤用于列计算和会话校验。
    - **阶段一**通过分配的会话运行 `colab_session_worker.py`，按会话名、端点及一次性随机值核对下载报告。用纯标准库快速探测 Python 版本、`nvidia-smi` 驱动与 CUDA 版本、可用显存/磁盘，以及预装大包（`torch`、`cupy`、`numpy`、`scipy`、`pyarrow`）版本；版本兼容时直接原地复用，避免重装数 GB 轮子。
    - **阶段二（`bootstrap_missing_wheels` + `smoke_selfcheck`）**：对缺失或版本不匹配的依赖（如 `polars`、`exchange_calendars`、`optuna`、`safetensors`），仅从只读 Drive wheel 缓存目录按 `colab-wheel-manifest.v1` 拉取并逐文件核验字节长度与 SHA-256，随后以 `--no-index --no-deps --require-hashes` 离线安装（严禁任意未审查安装命令或外部包源 URL），在同一远程会话中执行安装、导入与矩阵算子冒烟自检，将环境与 wheel 摘要记入分片回执；**任一初始化步骤失败立即中止并调用 `colab stop` 销毁实例**。
 6. **`finally` 强制销毁与孤儿会话清道夫（`colab_reaper.py`）**：
@@ -281,6 +305,7 @@ PYTHONPATH=python python3 -B -S -m unittest discover -s tests -p "test_colab_par
 | `validation_only=True` | `validation/v1` 的独立租约、步骤、回执和报告，只写校验进度，计量独立保留 | 连接和环境校验，研究观测数为零 |
 | 模拟主机探测 | 所有输出另加 `simulation/`。兼容旧调用方的 `verified_complete` 仅表示 `route=validation_only` 校验步骤完成，模拟计算返回 `simulation_complete` | 仅联调，不能复用作正式计算 |
 | `program=ColumnProgram(...)` | `computations/<program-digest>/`，须有绑定分片、尝试和输入的规范化计算产物，完整时返回 `computation_verified` | 仅获批的定点列合计、有效条数和排除条数，不生成策略排名或收益 |
+| `program=NeuralProgram(...)` | `approved-neural.v1` 独立绑定探针、程序和数据清单。核查 `purpose=neural_training`、各候选权重、验证损失和本机释放证据 | 仅确认受审程序的训练和选优结果，另查 `meets_threshold` 和未参与选参的后续评估 |
 
 分片报告使用 `dispatch-report.v1`。移除默认合成样本和从分片数值猜测的 IC、收益、换手、误差及模型对象。不会写入 `results/<plan>/research-v4-result.v1.json`。旧回执、历史结果和最新报告要分开审阅，原有 v1 文件不能据此追认为真实研究。对旧版本保存原文件和分区依赖，隔离缺乏计算产物的派生物，核对输入并用实算程序另发版本。通过冒烟自检不证明模型已拟合、目标达标或可以晋级。
 
