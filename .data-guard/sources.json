@@ -530,7 +530,7 @@
       "source": "手工合成特征与线性及神经网络权重，检查大数抵消、微小差值和开仓阈值，不含采集数据。 新增手工构造的固定 OHLC 路径核对多期持仓、入场与退出手续费、跳空止损、分界截尾与多种前瞻目标。用 sh scripts/export-study-review-sources.sh 导出源码，运行 PYTHONPATH=python:tests python -B -m unittest test_strategy_lab 复验。"
     },
     "tests/test_unified_forecasts.py": {
-      "sha256": "e45f198714a560ce91dd935685e5e9ecb982baf6e5ce8a2b5963f6fdedad61bf",
+      "sha256": "dcfc84f876450aba8bc03541f1e36995210da49164cb76962269064c0508a109",
       "generator": "scripts/export-study-review-sources.sh",
       "seed": "fixed",
       "source": "在临时目录中用 tests/unified_fixture.py 的固定整数与十进制公式生成每日 OHLC，另用常值合成价格验证训练损失、特征影响、同值校准与旧记录回读。不含采集行情或模型产物。用 sh scripts/export-study-review-sources.sh 导出源码，运行 PYTHONPATH=python:tests python -B -m unittest test_unified_forecasts 复验。 本机模拟使用虚构同名标的、预设训练宽度和固定序列，按原摘要复查所有候选及篡改反例。只读进度测试在临时目录中生成模拟回执和会话账本，核对查询前后的文件摘要、并发写入和撤回。另用同一合成序列复验只读训练预览、同编号竞争、意向发布中断及恢复。"

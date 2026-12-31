@@ -283,7 +283,7 @@ variant = replace(base, change="只改变默认持有期",
 
 ### 登记前核对训练规模
 
-在私有开发镜像用同一份参数调用 `ws.preview_neural` 和 `ws.plan_neural`。预览读取获准的日线，核对声明、数据、窗口和已有待办，返回与相同条件下 `plan.estimate` 一致的字典。它不创建课题、意向、会话、审批或回执，也不拟合模型。正式登记会再次校验。以下示例沿用上文已审核的 `src`。
+在私有开发镜像用同一份参数调用 `ws.preview_neural` 和 `ws.plan_neural`。预览读取获准的日线，核对声明、数据、窗口和已有待办，返回与相同条件下 `plan.estimate` 一致的字典。它不创建课题、意向、会话、审批或回执，也不拟合模型。两个方法的帮助列出相同的声明参数。正式登记会再次校验。恢复原意向时须保留原先声明的 `plan_digests` 和 `transfer_requests`，旧版缺少的自动关联不会补写。以下示例沿用上文已审核的 `src`。
 
 ```python
 options = dict(

@@ -19,6 +19,7 @@ from . import blobs
 from .data import INPUT_ERRORS, Source, from_pin, local, require, utc
 from .forms import (
     ID,
+    RELATED,
     SHA,
     identified,
     feedback,
@@ -352,12 +353,8 @@ class Ledger:
         self.folder = root / self.path
         self._initial = None
         with locked(root):
-            if (
-                _defer
-                or title is not None
-                or question is not None
-                or documents is not None
-            ):
+            header = None
+            if title is not None or question is not None or documents is not None:
                 refs = [reference(**d) for d in (documents or [])]
                 require(
                     len(refs) <= 32 and len(set(map(digest, refs))) == len(refs),
@@ -369,13 +366,14 @@ class Ledger:
                     question=plain(question),
                     documents=refs,
                 )
-                if _defer:
-                    # Implicit declarations reserve nothing while checking data.
-                    self.header = header
-                    self._initial = digest(self._current())
-                    return
-                store(root, self.path + "/header.json", header)
-            self.header = _header(self.folder)
+                if not _defer:
+                    store(root, self.path + "/header.json", header)
+            self.header = (
+                header if _defer and header is not None else _header(self.folder)
+            )
+            if _defer:
+                # Implicit declarations reserve nothing while checking data.
+                self._initial = digest(self._current())
 
     def put(self, value):
         return _object(self.root, self.path, value)
@@ -449,10 +447,16 @@ class Ledger:
                 resume and digest(plan) == digest(intent["plan"]),
                 "different intent pending; resume it or record an abort",
             )
-            require(
-                not details or details == {k: intent["display"][k] for k in details},
-                "research intent changed",
-            )
+            if details:
+                display = intent["display"]
+                keys = set(details)
+                if self._initial is not None:
+                    # An omitted link in a fresh declaration is also a change.
+                    keys.update(k for k in RELATED if k in display)
+                require(
+                    details == {k: display.get(k) for k in keys},
+                    "research intent changed",
+                )
         else:
             require(not resume, "no pending intent to resume")
         return head, prev, new

@@ -1149,3 +1149,68 @@ class StudyPreflight(unittest.TestCase):
             pending["plan"]["configurations"][0]["epochs"], winner.estimate["epochs"]
         )
         self.assertEqual(len(list((self.root / "neural-requests").iterdir())), 1)
+
+    def test_public_neural_signatures_expose_the_same_declaration(self):
+        from inspect import Parameter, signature
+
+        fields = signature(self.ws.plan_neural).parameters
+        self.assertEqual(signature(self.ws.preview_neural).parameters, fields)
+        required = (
+            "id",
+            "title",
+            "question",
+            "hypothesis",
+            "method",
+            "change",
+            "expected",
+        )
+        defaults = dict(documents=None, plan_digests=(), transfer_requests=())
+        self.assertEqual(tuple(fields), ("source", *required, *defaults, "options"))
+        for name in (*required, *defaults):
+            self.assertEqual(fields[name].kind, Parameter.KEYWORD_ONLY)
+            self.assertEqual(fields[name].default, defaults.get(name, Parameter.empty))
+        self.assertEqual(fields["options"].kind, Parameter.VAR_KEYWORD)
+        options = dict(
+            ARGS,
+            documents=[dict(id="note", version="1")],
+            plan_digests=["1" * 64],
+            transfer_requests=["2" * 64],
+        )
+        preview = self.ws.preview_neural(source(), **options)
+        request = self.ws.plan_neural(source(), **options)
+        self.assertEqual(self.ws.preview_neural(source(), **options), preview)
+        self.assertEqual(request.estimate, preview)
+        before = workspace_fingerprint(self.root)
+        for fn in (self.ws.preview_neural, self.ws.plan_neural):
+            for field in ("plan_digests", "transfer_requests"):
+                with self.assertRaisesRegex(ValueError, "research intent changed"):
+                    fn(source(), **{**options, field: []})
+        self.assertEqual(before, workspace_fingerprint(self.root))
+
+    def test_existing_header_only_legacy_links_and_explicit_resume(self):
+        self.ws.study("forecast", title="Saved", question="Question")
+        args = dict(ARGS, title=None, question=None, venue="simulated_colab")
+        with patch.object(neural, "_linked", side_effect=lambda details, *_: details):
+            plan = self.ws.plan_neural(source(), **args)
+        before = workspace_fingerprint(self.root)
+        self.assertEqual(self.ws.study("forecast").snapshot()["title"], "Saved")
+        self.assertEqual(self.ws.preview_neural(source(), **args), plan.estimate)
+        self.assertEqual(self.ws.plan_neural(source(), **args), plan)
+        for fn in (self.ws.preview_neural, self.ws.plan_neural):
+            with self.assertRaisesRegex(ValueError, "research intent changed"):
+                fn(source(), **args, plan_digests=["3" * 64])
+        self.assertEqual(before, workspace_fingerprint(self.root))
+
+        study = self.ws.study("alternative", title="Manual", question="Resume?")
+        query = self.ws.query(source())
+        original = study.register(
+            query,
+            hypothesis="Hypothesis",
+            method="Same",
+            change="First",
+            expected="Check",
+            transfer_requests=["4" * 64],
+        )
+        before = workspace_fingerprint(self.root)
+        self.assertEqual(self.ws.study("alternative").resume(query).key, original.key)
+        self.assertEqual(before, workspace_fingerprint(self.root))

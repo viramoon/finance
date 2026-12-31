@@ -1344,16 +1344,7 @@ class Workspace:
             component=component,
         )
 
-    def plan_neural(self, source, **declaration):
-        """Register a forecast, its benchmark and evaluation before any fitting."""
-        return self._prepare_neural(source, **declaration).register()
-
-    def preview_neural(self, source, **declaration) -> dict:
-        """Check a declaration and count local work without registering or fitting."""
-        self._require_local_mirror()
-        return self._prepare_neural(source, **declaration).preview()
-
-    def _prepare_neural(
+    def plan_neural(
         self,
         source,
         *,
@@ -1369,21 +1360,62 @@ class Workspace:
         transfer_requests=(),
         **options,
     ):
+        """Register a forecast, benchmark and evaluation before fitting.
+
+        Pass target, train_bars and validation_bars in options.
+        """
+        return self._prepare_neural(
+            source,
+            id,
+            title,
+            question,
+            documents,
+            _details(
+                hypothesis, method, change, expected, plan_digests, transfer_requests
+            ),
+            options,
+        ).register()
+
+    def preview_neural(
+        self,
+        source,
+        *,
+        id,
+        title,
+        question,
+        hypothesis,
+        method,
+        change,
+        expected,
+        documents=None,
+        plan_digests=(),
+        transfer_requests=(),
+        **options,
+    ) -> dict:
+        """Check local work and windows without registering or fitting.
+
+        Pass target, train_bars and validation_bars in options.
+        """
+        self._require_local_mirror()
+        return self._prepare_neural(
+            source,
+            id,
+            title,
+            question,
+            documents,
+            _details(
+                hypothesis, method, change, expected, plan_digests, transfer_requests
+            ),
+            options,
+        ).preview()
+
+    def _prepare_neural(self, source, id, title, question, documents, details, options):
         from .neural import prepare
 
         study = Study(
             self, id, title=title, question=question, documents=documents, _defer=True
         )
-        return prepare(
-            self,
-            study,
-            source,
-            _details(
-                hypothesis, method, change, expected, plan_digests, transfer_requests
-            ),
-            sample,
-            **options,
-        )
+        return prepare(self, study, source, details, sample, **options)
 
     def _require_local_mirror(self):
         from ...data_layer.research_drive_snapshot import LocalDirectoryTransport
