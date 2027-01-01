@@ -77,4 +77,4 @@ def attach(directory, row, verified_sha, measured_cu, measured_usd):
 
 ### 分片计算的确认范围（#275）
 
-会话和分片共用计划摘要、分片 ID 和会话名经规范编码所得的尝试摘要。资源侧 `status=succeeded` 只说明一次操作结束。查看 `compute_type`、`engine`、`simulated`、`program_sha256`、输入与产物摘要以及 `computation_verified`，缺项保持未知。导出时还要核对正常释放和同一尝试的本机 `verified-*.json`。单独导入的分片只报告其自述结果，`computation_verified` 固定为假。校验、模拟和旧回执不证明实算成功。正式列合计只确认本次计算，不代表策略结果。校验中的设备为请求或估算值，不能用于算子加速归因。参见[分片计算契约](colab-research.md)。
+会话和分片共用计划摘要、分片 ID 和会话名经规范编码所得的尝试摘要。资源侧 `status=succeeded` 只说明一次操作结束。查看 `compute_type`、`engine`、`simulated`、`program_sha256`、输入与产物摘要以及 `computation_verified`，缺项保持未知。导出时还要核对正常释放和同一尝试的本机 `verified-*.json`。单独导入的分片只报告其自述结果，`computation_verified` 固定为假。校验、模拟和旧回执不证明实算成功。正式列合计只确认本次计算，不代表策略结果。校验中的设备为请求或估算值，不能用于算子加速归因。参见[分片计算契约](colab-research.md)和[受管矩阵程序](managed-gpu-programs.md)的 `matrix_compute`。
