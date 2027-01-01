@@ -73,6 +73,7 @@ fertile 以 git submodule 引入 finance、web、frontend，agent 单独维护�
 - [期权链、逐笔证据与实收对账](integrations/option-history.md)
 - [本地行情 WAL、投影与封段接口](market-wal.md)
 - [成交与盘口指标](market-analytics.md)
+- [盘口粒度预检、MBO 重建与双源对照](book-granularity-alignment.md)
 - [统一指标与回放口径](indicators.md)
 - [期权 GEX、gamma wall、flip 与 0DTE 计算接口](option-exposure.md)
 - [期权流观察与历史核验](option-flow.md)
