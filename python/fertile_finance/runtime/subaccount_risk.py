@@ -2010,6 +2010,8 @@ class SubAccountRiskEngine:
 
             # 3. Reconciliation conflict & external_unassigned quarantine.
             if not bool(ent_row["reconciliation_clean"]):
+                if ent_row["reconciliation_reason"] == "initial_funding_unverified":
+                    return block("initial_funding_unverified")
                 return block("entity_reconciliation_conflict")
             if bool(ent_row["external_quarantined"]):
                 return block("external_unassigned_quarantine")
@@ -2551,6 +2553,17 @@ class SubAccountRiskEngine:
             previous = self._require_entity_row_tx(db, aid)
             if (
                 not previous["reconciliation_clean"]
+                and previous["reconciliation_reason"] == "initial_funding_unverified"
+            ):
+                # A zero-capital placeholder cannot become reconciled without verified funding.
+                reasons = (
+                    report.reasons
+                    if "initial_funding_unverified" in report.reasons
+                    else (*report.reasons, "initial_funding_unverified")
+                )
+                return replace(report, is_clean=False, reasons=reasons)
+            if (
+                not previous["reconciliation_clean"]
                 and db.execute(
                     "SELECT 1 FROM sqlite_schema WHERE name='coordinator_conflicts'"
                 ).fetchone()
@@ -2576,6 +2589,20 @@ class SubAccountRiskEngine:
                 """,
                 (int(report.is_clean), reason, now, aid),
             )
+            if db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE name='entity_broker_snapshots'"
+            ).fetchone():
+                db.execute(
+                    """
+                    INSERT INTO entity_broker_snapshots (
+                        account_id, funding_verified, broker_reconciled, updated_ns
+                    ) VALUES (?, 1, ?, ?)
+                    ON CONFLICT(account_id) DO UPDATE SET
+                        broker_reconciled = excluded.broker_reconciled,
+                        updated_ns = excluded.updated_ns
+                    """,
+                    (aid, int(report.is_clean), now),
+                )
             return report
 
     def acknowledge_external_and_reconciliation(
@@ -2593,7 +2620,15 @@ class SubAccountRiskEngine:
             else exact_int(now_ns, field="now_ns", min_value=1)
         )
         with self._immediate_tx() as db:
-            self._require_entity_row_tx(db, aid)
+            ent = self._require_entity_row_tx(db, aid)
+            if (
+                not ent["reconciliation_clean"]
+                and ent["reconciliation_reason"] == "initial_funding_unverified"
+            ):
+                raise RiskError(
+                    "initial_funding_unverified",
+                    f"{aid}: unverified initial funding cannot be cleared via quarantine acknowledgement",
+                )
             db.execute(
                 """
                 UPDATE entity_accounts

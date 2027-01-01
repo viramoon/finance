@@ -11,7 +11,7 @@ realized PnL.
 
 from collections.abc import Mapping, Sequence
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, localcontext
 import os
 from pathlib import Path
@@ -445,11 +445,22 @@ def reconcile_subaccount_entity(
     else:
         with SubAccountRiskEngine(path, reset_execution_on_startup=False) as engine:
             ledger = engine.load_entity_ledger(aid)
+            snap = engine.inspect_scope_state(aid)
             broker_report = ledger.reconcile_broker_facts(
                 broker_cash=b_cash,
                 broker_positions=parsed_pos,
                 broker_cost_basis=b_basis,
             )
+            if (
+                not snap.reconciliation_clean
+                and snap.reconciliation_reason == "initial_funding_unverified"
+            ):
+                reasons = (
+                    broker_report.reasons
+                    if "initial_funding_unverified" in broker_report.reasons
+                    else (*broker_report.reasons, "initial_funding_unverified")
+                )
+                broker_report = replace(broker_report, is_clean=False, reasons=reasons)
 
     with localcontext(LEDGER_CONTEXT):
         sub_sum = sum(

@@ -105,6 +105,10 @@ fn subaccount_openapi_exports_all_routes_and_exact_string_schemas() {
             "post",
         ),
         ("/api/v1/accounts/subaccounts/{account_id}/bindings", "post"),
+        (
+            "/api/v1/accounts/subaccounts/{account_id}/broker-valuation",
+            "post",
+        ),
         ("/api/v1/execution/subaccounts/{account_id}/mode", "post"),
         (
             "/api/v1/execution/subaccounts/{account_id}/strategy-switch",
@@ -137,6 +141,19 @@ fn subaccount_openapi_exports_all_routes_and_exact_string_schemas() {
             "VirtualSubAccountView",
             &["pending_strategy_ref", "pending_strategy_digest"][..],
         ),
+        (
+            "EntityAccountView",
+            &["broker_valuation", "initial_funding"][..],
+        ),
+        (
+            "EntityReconciliationView",
+            &[
+                "invariant_holds",
+                "internal_tree_status",
+                "broker_reconciled",
+                "broker_status",
+            ][..],
+        ),
     ] {
         for field in fields {
             assert!(
@@ -149,6 +166,10 @@ fn subaccount_openapi_exports_all_routes_and_exact_string_schemas() {
     for name in [
         "SubAccountOverview",
         "EntityAccountView",
+        "EntityBrokerValuationView",
+        "EntityFundingVerificationView",
+        "RecordBrokerValuationRequest",
+        "UpsertEntityAccountRequest",
         "VirtualSubAccountView",
         "RiskProfileSpec",
         "BoundRiskProfileView",
@@ -1314,4 +1335,690 @@ async fn allocating_another_child_does_not_withdraw_reinvested_gains() {
         .await;
         assert_eq!(denied["error"]["code"], "allocation_below_committed");
     }
+}
+
+#[tokio::test]
+async fn margin_broker_valuation_funding_reasons_poller_merge_and_channel_isolation() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let api = app(&root, true);
+    let base = "/api/v1/accounts/subaccounts";
+    let now_ms = Utc::now().timestamp_millis();
+
+    // 1. Margin entity onboarded with holdings, NetLiquidation > 0, and negative cash (< 0).
+    let margin_created = send(
+        &api,
+        Method::POST,
+        &format!("{base}/entities"),
+        Some(json!({
+            "account_id": "paper_margin",
+            "environment": "paper",
+            "currency": "USD",
+            "verified_capital": "0",
+            "initial_funding_verified": false,
+            "initial_funding_reason": "account_type_not_cash",
+            "broker_valuation": {
+                "as_of_ms": now_ms - 5_000,
+                "max_age_ms": 360_000,
+                "account_type": "margin",
+                "base_currency": "USD",
+                "net_liquidation": "142850.37",
+                "cash_balance": "-38419.63",
+                "settled_cash": "-38419.63",
+                "available_funds": "64120.5",
+                "excess_liquidity": "59800.25",
+                "unrealized_pnl": "11230",
+                "position_count": 2,
+                "open_order_count": 0
+            }
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(margin_created["verified_capital"], "0");
+    assert_eq!(margin_created["allocated_capital"], "0");
+    assert_eq!(margin_created["unallocated_cash"], "0");
+    assert_eq!(margin_created["execution_enabled"], false);
+    assert_eq!(margin_created["broker_valuation"]["freshness"], "fresh");
+    assert_eq!(margin_created["broker_valuation"]["complete"], true);
+    assert_eq!(margin_created["broker_valuation"]["account_type"], "margin");
+    assert_eq!(margin_created["broker_valuation"]["base_currency"], "USD");
+    assert_eq!(
+        margin_created["broker_valuation"]["net_liquidation"],
+        "142850.37"
+    );
+    assert_eq!(
+        margin_created["broker_valuation"]["cash_balance"],
+        "-38419.63"
+    );
+    assert_eq!(
+        margin_created["broker_valuation"]["settled_cash"],
+        "-38419.63"
+    );
+    assert_eq!(
+        margin_created["broker_valuation"]["available_funds"],
+        "64120.5"
+    );
+    assert_eq!(
+        margin_created["broker_valuation"]["excess_liquidity"],
+        "59800.25"
+    );
+    assert_eq!(
+        margin_created["broker_valuation"]["unrealized_pnl"],
+        "11230"
+    );
+    assert_eq!(margin_created["broker_valuation"]["position_count"], 2);
+    assert_eq!(margin_created["initial_funding"]["status"], "unverified");
+    assert_eq!(margin_created["initial_funding"]["verified"], false);
+    assert_eq!(
+        margin_created["initial_funding"]["reason"],
+        "account_type_not_cash"
+    );
+    assert_eq!(margin_created["reconciliation"]["invariant_holds"], true);
+    assert_eq!(
+        margin_created["reconciliation"]["internal_tree_status"],
+        "zero_capital_placeholder"
+    );
+    assert_eq!(margin_created["reconciliation"]["broker_reconciled"], false);
+    assert_eq!(
+        margin_created["reconciliation"]["broker_status"],
+        "unverified_funding"
+    );
+    assert_eq!(margin_created["reconciliation"]["clean"], false);
+    assert_eq!(
+        margin_created["reconciliation"]["reason"],
+        "initial_funding_unverified"
+    );
+    let blocks = margin_created["block_reasons"].as_array().unwrap();
+    assert!(blocks.iter().any(|b| b == "initial_funding_unverified"));
+    assert!(!blocks.iter().any(|b| b == "entity_reconciliation_conflict"));
+
+    // Margin NLV/buying power is never allocatable, risk profiles cannot exceed 0 verified_capital,
+    // and enabling execution is rejected with explicit initial_funding_unverified.
+    let over_alloc = send(
+        &api,
+        Method::POST,
+        &format!("{base}/paper_margin/allocations"),
+        Some(json!({"mode": "fixed", "allocations": {"obs": "1000"}})),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(over_alloc["error"]["code"], "over_allocation");
+    send(
+        &api,
+        Method::POST,
+        &format!("{base}/paper_margin/allocations"),
+        Some(json!({"mode": "fixed", "allocations": {"obs": "0"}})),
+        StatusCode::OK,
+    )
+    .await;
+    let blocked_prof = send(
+        &api,
+        Method::POST,
+        &format!("{base}/paper_margin/bindings"),
+        Some(json!({
+            "target": "entity",
+            "risk_profile": parent_profile_json("margin_parent")
+        })),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(
+        blocked_prof["error"]["code"],
+        "parent_child_dominance_violation"
+    );
+    let blocked_exec = send(
+        &api,
+        Method::POST,
+        "/api/v1/execution/subaccounts/paper_margin/mode",
+        Some(json!({"mode": "execution_enabled"})),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(blocked_exec["error"]["code"], "initial_funding_unverified");
+
+    // Browser Origin header and float JSON numbers are rejected on broker-valuation endpoint.
+    let cors_resp = api
+        .clone()
+        .oneshot(
+            Request::post(format!("{base}/paper_margin/broker-valuation"))
+                .header("origin", "http://localhost:5173")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({"as_of_ms": now_ms})).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cors_resp.status(), StatusCode::FORBIDDEN);
+    send(
+        &api,
+        Method::POST,
+        &format!("{base}/paper_margin/broker-valuation"),
+        Some(json!({
+            "as_of_ms": now_ms - 4_000,
+            "net_liquidation": 142850.37
+        })),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+
+    // 2. Negative NetLiquidation is preserved accurately without clamping to "0".
+    let neg_nlv = send(
+        &api,
+        Method::POST,
+        &format!("{base}/paper_margin/broker-valuation"),
+        Some(json!({
+            "as_of_ms": now_ms - 3_000,
+            "max_age_ms": 360_000,
+            "account_type": "margin",
+            "base_currency": "USD",
+            "net_liquidation": "-9412.88",
+            "cash_balance": "-52100.12",
+            "settled_cash": "-52100.12",
+            "available_funds": "-4300.5",
+            "excess_liquidity": "-6100.75",
+            "unrealized_pnl": "-18200",
+            "position_count": 1,
+            "open_order_count": 0,
+            "initial_funding_reason": "account_type_not_cash"
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(neg_nlv["verified_capital"], "0");
+    assert_eq!(neg_nlv["broker_valuation"]["net_liquidation"], "-9412.88");
+    assert_eq!(neg_nlv["broker_valuation"]["cash_balance"], "-52100.12");
+    assert_eq!(neg_nlv["broker_valuation"]["available_funds"], "-4300.5");
+    assert_eq!(neg_nlv["broker_valuation"]["excess_liquidity"], "-6100.75");
+    assert_eq!(
+        neg_nlv["initial_funding"]["reason"],
+        "account_type_not_cash"
+    );
+
+    // 3. Missing, incomplete, and stale snapshots are explicitly distinguished.
+    let missing_ent = send(
+        &api,
+        Method::POST,
+        &format!("{base}/entities"),
+        Some(json!({
+            "account_id": "paper_pending",
+            "environment": "paper",
+            "currency": "USD",
+            "verified_capital": "0"
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(missing_ent["broker_valuation"]["freshness"], "missing");
+    assert_eq!(missing_ent["broker_valuation"]["complete"], false);
+    assert!(missing_ent["broker_valuation"]["net_liquidation"].is_null());
+    assert_eq!(missing_ent["initial_funding"]["reason"], "snapshot_missing");
+    assert_eq!(
+        missing_ent["reconciliation"]["broker_status"],
+        "unverified_funding"
+    );
+
+    let incomplete_ent = send(
+        &api,
+        Method::POST,
+        &format!("{base}/paper_pending/broker-valuation"),
+        Some(json!({
+            "as_of_ms": now_ms - 500_000,
+            "max_age_ms": 600_000,
+            "account_type": "cash",
+            "base_currency": "USD",
+            "net_liquidation": "500",
+            "cash_balance": "500"
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(incomplete_ent["broker_valuation"]["freshness"], "fresh");
+    assert_eq!(incomplete_ent["broker_valuation"]["complete"], false);
+    assert_eq!(
+        incomplete_ent["broker_valuation"]["missing_fields"],
+        json!(["available_funds", "excess_liquidity"])
+    );
+    assert_eq!(
+        incomplete_ent["initial_funding"]["reason"],
+        "snapshot_incomplete"
+    );
+
+    let stale_ent = send(
+        &api,
+        Method::POST,
+        &format!("{base}/paper_pending/broker-valuation"),
+        Some(json!({
+            "as_of_ms": now_ms - 400_000,
+            "max_age_ms": 120_000,
+            "account_type": "cash",
+            "base_currency": "USD",
+            "net_liquidation": "500",
+            "cash_balance": "500",
+            "settled_cash": "500",
+            "available_funds": "500",
+            "excess_liquidity": "500"
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(stale_ent["broker_valuation"]["freshness"], "stale");
+    assert_eq!(stale_ent["broker_valuation"]["complete"], true);
+    assert_eq!(stale_ent["initial_funding"]["reason"], "snapshot_stale");
+    assert_eq!(
+        stale_ent["reconciliation"]["broker_status"],
+        "unverified_funding"
+    );
+
+    // Verified Cash entity without a snapshot yet reports pending_broker_snapshot, then stale_broker_snapshot when stale.
+    let funded_no_snap = send(
+        &api,
+        Method::POST,
+        &format!("{base}/entities"),
+        Some(json!({
+            "account_id": "paper_cash_aged",
+            "environment": "paper",
+            "currency": "USD",
+            "verified_capital": "50000"
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(funded_no_snap["initial_funding"]["verified"], true);
+    assert_eq!(
+        funded_no_snap["reconciliation"]["broker_status"],
+        "pending_broker_snapshot"
+    );
+    let funded_stale_snap = send(
+        &api,
+        Method::POST,
+        &format!("{base}/paper_cash_aged/broker-valuation"),
+        Some(json!({
+            "as_of_ms": now_ms - 400_000,
+            "max_age_ms": 120_000,
+            "account_type": "cash",
+            "base_currency": "USD",
+            "net_liquidation": "50000",
+            "cash_balance": "50000",
+            "settled_cash": "50000",
+            "available_funds": "50000",
+            "excess_liquidity": "50000"
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        funded_stale_snap["reconciliation"]["broker_status"],
+        "stale_broker_snapshot"
+    );
+
+    // 4. True zero fresh snapshot is distinct from missing/stale.
+    let zero_ent = send(
+        &api,
+        Method::POST,
+        &format!("{base}/entities"),
+        Some(json!({
+            "account_id": "paper_zero",
+            "environment": "paper",
+            "currency": "USD",
+            "verified_capital": "0",
+            "initial_funding_verified": false,
+            "initial_funding_reason": "zero_cash_balance",
+            "broker_valuation": {
+                "as_of_ms": now_ms - 2_000,
+                "max_age_ms": 360_000,
+                "account_type": "cash",
+                "base_currency": "USD",
+                "net_liquidation": "0",
+                "cash_balance": "0",
+                "settled_cash": "0",
+                "available_funds": "0",
+                "excess_liquidity": "0",
+                "unrealized_pnl": "0",
+                "position_count": 0,
+                "open_order_count": 0
+            }
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(zero_ent["broker_valuation"]["freshness"], "fresh");
+    assert_eq!(zero_ent["broker_valuation"]["complete"], true);
+    assert_eq!(zero_ent["broker_valuation"]["net_liquidation"], "0");
+    assert_eq!(zero_ent["broker_valuation"]["cash_balance"], "0");
+    assert_eq!(zero_ent["broker_valuation"]["available_funds"], "0");
+    assert_eq!(zero_ent["broker_valuation"]["excess_liquidity"], "0");
+    assert_eq!(zero_ent["initial_funding"]["reason"], "zero_cash_balance");
+
+    // 5 & 7. USD Cash verified Live entity with allocations; valuation refresh preserves allocations and disabled switch.
+    let live_cash = send(
+        &api,
+        Method::POST,
+        &format!("{base}/entities"),
+        Some(json!({
+            "account_id": "live_cash",
+            "environment": "live",
+            "currency": "USD",
+            "verified_capital": "100000",
+            "initial_funding_verified": true,
+            "broker_reconciled": true,
+            "broker_valuation": {
+                "as_of_ms": now_ms - 4_000,
+                "max_age_ms": 360_000,
+                "account_type": "cash",
+                "base_currency": "USD",
+                "net_liquidation": "100000",
+                "cash_balance": "100000",
+                "settled_cash": "100000",
+                "available_funds": "100000",
+                "excess_liquidity": "100000",
+                "unrealized_pnl": "0",
+                "position_count": 0,
+                "open_order_count": 0
+            }
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(live_cash["verified_capital"], "100000");
+    assert_eq!(live_cash["initial_funding"]["status"], "verified");
+    assert_eq!(live_cash["initial_funding"]["verified"], true);
+    assert!(live_cash["initial_funding"]["reason"].is_null());
+    assert_eq!(
+        live_cash["reconciliation"]["internal_tree_status"],
+        "balanced"
+    );
+    assert_eq!(live_cash["reconciliation"]["broker_reconciled"], true);
+    assert_eq!(live_cash["reconciliation"]["broker_status"], "reconciled");
+
+    send(
+        &api,
+        Method::POST,
+        &format!("{base}/live_cash/allocations"),
+        Some(json!({
+            "mode": "fixed",
+            "allocations": {"alpha": "60000", "beta": "30000"}
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    let refreshed_live = send(
+        &api,
+        Method::POST,
+        &format!("{base}/live_cash/broker-valuation"),
+        Some(json!({
+            "as_of_ms": now_ms - 2_000,
+            "max_age_ms": 360_000,
+            "account_type": "cash",
+            "base_currency": "USD",
+            "net_liquidation": "104500.75",
+            "cash_balance": "100000",
+            "settled_cash": "100000",
+            "available_funds": "100000",
+            "excess_liquidity": "100000",
+            "unrealized_pnl": "4500.75",
+            "position_count": 1,
+            "open_order_count": 0,
+            "broker_reconciled": true
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(refreshed_live["verified_capital"], "100000");
+    assert_eq!(refreshed_live["allocated_capital"], "90000");
+    assert_eq!(refreshed_live["unallocated_cash"], "10000");
+    assert_eq!(refreshed_live["execution_enabled"], false);
+    assert_eq!(
+        refreshed_live["broker_valuation"]["net_liquidation"],
+        "104500.75"
+    );
+    assert_eq!(
+        refreshed_live["reconciliation"]["internal_tree_status"],
+        "balanced"
+    );
+    assert_eq!(refreshed_live["reconciliation"]["broker_reconciled"], false);
+    assert_eq!(
+        refreshed_live["reconciliation"]["broker_status"],
+        "discrepancy"
+    );
+    assert_eq!(
+        refreshed_live["sub_accounts"][0]["allocated_capital"],
+        "60000"
+    );
+    assert_eq!(
+        refreshed_live["sub_accounts"][1]["allocated_capital"],
+        "30000"
+    );
+
+    let aligned_live = send(
+        &api,
+        Method::POST,
+        &format!("{base}/live_cash/broker-valuation"),
+        Some(json!({
+            "as_of_ms": now_ms - 1_500,
+            "max_age_ms": 360_000,
+            "account_type": "cash",
+            "base_currency": "USD",
+            "net_liquidation": "100000",
+            "cash_balance": "100000",
+            "settled_cash": "100000",
+            "available_funds": "100000",
+            "excess_liquidity": "100000",
+            "unrealized_pnl": "0",
+            "position_count": 0,
+            "open_order_count": 0,
+            "broker_reconciled": true
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(aligned_live["reconciliation"]["broker_reconciled"], true);
+    assert_eq!(
+        aligned_live["reconciliation"]["broker_status"],
+        "reconciled"
+    );
+
+    // 6. Real Python accounts.store writes private-accounts/ledger.sqlite3 -> verify AccountSummary
+    // settled_cash/excess_liquidity AND EntityAccountView poller merge + strict Paper/Live isolation.
+    let py_poller = Command::new("python3")
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("PYTHONNOUSERSITE", "1")
+        .env("PYTHONPATH", "python")
+        .args([
+            "-B",
+            "-c",
+            r#"
+import sys
+from decimal import Decimal
+from pathlib import Path
+from fertile_finance.domain.accounting import Balance, Instrument, Position
+from fertile_finance.runtime.accounts import store
+from fertile_finance.runtime.accounts.inputs import Account, Snapshot
+
+root = Path(sys.argv[1]).resolve()
+now_ms = int(sys.argv[2])
+
+paper_plan = Account("paper_margin", "ibkr", "paper", "margin", "USD", ibkr_account="DU***")
+# Deliberately configure id="live_cash" with mode="paper" in the read-only poller
+# to prove live_cash (entity environment="live") strictly rejects cross-channel rows.
+wrong_channel_plan = Account("live_cash", "ibkr", "paper", "margin", "USD", ibkr_account="DU***")
+
+spy = Instrument("SPY", "etf", "USD")
+paper_bal = Balance(
+    at=now_ms - 500,
+    currency="USD",
+    equity=Decimal("145000.12"),
+    cash=Decimal("-37900.88"),
+    available=Decimal("65200.25"),
+    unrealized=Decimal("12400"),
+    positions=[
+        Position(
+            instrument=spy,
+            quantity=Decimal("300"),
+            cost=Decimal("568.336667"),
+            mark=Decimal("609.67"),
+            value=Decimal("182901"),
+            unrealized=Decimal("12400"),
+        )
+    ],
+    settled_cash=Decimal("-37900.88"),
+    excess_liquidity=Decimal("61000.5"),
+)
+wrong_bal = Balance(
+    at=now_ms - 100,
+    currency="USD",
+    equity=Decimal("999999"),
+    cash=Decimal("-50000"),
+    positions=[],
+    available=Decimal("500000"),
+    settled_cash=Decimal("-50000"),
+    excess_liquidity=Decimal("450000"),
+)
+
+with store.writer(root) as db:
+    store.configure(db, [paper_plan, wrong_channel_plan], 120)
+    store.commit(db, paper_plan, Snapshot("subj_paper_margin", paper_bal), root, now_ms - 400)
+    store.commit(db, wrong_channel_plan, Snapshot("subj_wrong_channel", wrong_bal), root, now_ms - 50)
+"#,
+            root.to_str().unwrap(),
+            &now_ms.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        py_poller.status.success(),
+        "python store publish failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&py_poller.stdout),
+        String::from_utf8_lossy(&py_poller.stderr)
+    );
+
+    let acct_overview = send(
+        &api,
+        Method::GET,
+        "/api/v1/accounts?account=paper_margin",
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(acct_overview["accounts"][0]["equity"], "145000.12");
+    assert_eq!(acct_overview["accounts"][0]["cash"], "-37900.88");
+    assert_eq!(acct_overview["accounts"][0]["settled_cash"], "-37900.88");
+    assert_eq!(acct_overview["accounts"][0]["margin_available"], "65200.25");
+    assert_eq!(acct_overview["accounts"][0]["excess_liquidity"], "61000.5");
+
+    let overview = send(&api, Method::GET, base, None, StatusCode::OK).await;
+    let entities = overview["entities"].as_array().unwrap();
+    let paper_margin_view = entities
+        .iter()
+        .find(|e| e["account_id"] == "paper_margin")
+        .unwrap();
+    assert_eq!(paper_margin_view["verified_capital"], "0");
+    assert_eq!(
+        paper_margin_view["broker_valuation"]["net_liquidation"],
+        "145000.12"
+    );
+    assert_eq!(
+        paper_margin_view["broker_valuation"]["cash_balance"],
+        "-37900.88"
+    );
+    assert_eq!(
+        paper_margin_view["broker_valuation"]["settled_cash"],
+        "-37900.88"
+    );
+    assert_eq!(
+        paper_margin_view["broker_valuation"]["available_funds"],
+        "65200.25"
+    );
+    assert_eq!(
+        paper_margin_view["broker_valuation"]["excess_liquidity"],
+        "61000.5"
+    );
+    assert_eq!(paper_margin_view["broker_valuation"]["position_count"], 1);
+    assert_eq!(
+        paper_margin_view["initial_funding"]["reason"],
+        "account_type_not_cash"
+    );
+    assert_eq!(
+        paper_margin_view["reconciliation"]["internal_tree_status"],
+        "zero_capital_placeholder"
+    );
+    assert_eq!(
+        paper_margin_view["reconciliation"]["broker_reconciled"],
+        false
+    );
+
+    let live_cash_view = entities
+        .iter()
+        .find(|e| e["account_id"] == "live_cash")
+        .unwrap();
+    // Cross-channel paper row for live_cash was NOT merged into live_cash!
+    assert_eq!(live_cash_view["environment"], "live");
+    assert_eq!(live_cash_view["verified_capital"], "100000");
+    assert_eq!(
+        live_cash_view["broker_valuation"]["net_liquidation"],
+        "100000"
+    );
+    assert_eq!(live_cash_view["broker_valuation"]["account_type"], "cash");
+    assert_eq!(live_cash_view["initial_funding"]["verified"], true);
+    assert_eq!(live_cash_view["reconciliation"]["broker_reconciled"], true);
+
+    // Detail endpoint returns identical valuation, funding, and reconciliation views.
+    let margin_detail = send(
+        &api,
+        Method::GET,
+        &format!("{base}/paper_margin"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        margin_detail["entity"]["broker_valuation"]["net_liquidation"],
+        "145000.12"
+    );
+    assert_eq!(
+        margin_detail["entity"]["initial_funding"]["reason"],
+        "account_type_not_cash"
+    );
+
+    // Python SubAccountCoordinator reads the exact same subaccounts.sqlite3 row cleanly.
+    let py_check = Command::new("python3")
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+        .env("PYTHONPATH", "python")
+        .args([
+            "-B",
+            "-c",
+            r#"
+import sys
+from decimal import Decimal
+from fertile_finance.runtime.subaccount_coordinator import SubAccountCoordinator
+
+with SubAccountCoordinator(sys.argv[1]) as coord:
+    m = coord.inspect_entity_broker_valuation("paper_margin")
+    assert m.net_liquidation == Decimal("-9412.88"), m
+    assert m.initial_funding_verified is False, m
+    assert m.initial_funding_reason == "account_type_not_cash", m
+    assert m.internal_tree_status == "zero_capital_placeholder", m
+    assert m.broker_reconciled is False, m
+    c = coord.inspect_entity_broker_valuation("live_cash")
+    assert c.net_liquidation == Decimal("100000"), c
+    assert c.initial_funding_verified is True, c
+    assert c.internal_tree_status == "balanced", c
+    assert c.broker_reconciled is True, c
+"#,
+            root.join("private-subaccounts/subaccounts.sqlite3")
+                .to_str()
+                .unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        py_check.status.success(),
+        "python interop failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&py_check.stdout),
+        String::from_utf8_lossy(&py_check.stderr)
+    );
 }
