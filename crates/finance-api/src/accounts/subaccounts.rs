@@ -256,9 +256,26 @@ CREATE TABLE IF NOT EXISTS entity_live_grants (
     issued_ns INTEGER NOT NULL,
     armed_ns INTEGER NOT NULL,
     expires_ns INTEGER NOT NULL,
+    persistent INTEGER NOT NULL DEFAULT 0,
+    account_subject TEXT,
     revoked INTEGER NOT NULL DEFAULT 0,
     updated_ns INTEGER NOT NULL,
     FOREIGN KEY (account_id) REFERENCES entity_accounts(account_id)
+);
+
+CREATE TABLE IF NOT EXISTS entity_live_grant_history (
+    history_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    action TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    environment TEXT NOT NULL,
+    operator TEXT NOT NULL,
+    parent_profile_digest TEXT,
+    account_subject TEXT,
+    persistent INTEGER NOT NULL DEFAULT 0,
+    issued_ns INTEGER,
+    expires_ns INTEGER,
+    reason TEXT NOT NULL,
+    event_ns INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS subaccount_strategy_bindings (
@@ -662,6 +679,7 @@ fn open_subaccount_db(root: &Path, create: bool) -> Result<Option<Connection>, A
         }
         conn.execute_batch(FULL_SCHEMA_SQL)
             .map_err(|_| unavailable())?;
+        ensure_live_grant_columns(&conn)?;
         for suffix in ["-wal", "-shm"] {
             let sidecar = canonical_root.join(format!("{SUB_FILE}{suffix}"));
             if sidecar.exists() {
@@ -678,6 +696,98 @@ fn open_subaccount_db(root: &Path, create: bool) -> Result<Option<Connection>, A
             .map_err(|_| unavailable())?;
         Ok(Some(conn))
     }
+}
+
+fn has_column(db: &Connection, table: &str, column: &str) -> Result<bool, ApiError> {
+    if !matches!(table, "entity_live_grants" | "order_reservations") {
+        return Err(unavailable());
+    }
+    let sql = format!("PRAGMA table_info({table})");
+    let mut stmt = db.prepare(&sql).map_err(|_| unavailable())?;
+    let mut rows = stmt.query([]).map_err(|_| unavailable())?;
+    while let Some(row) = rows.next().map_err(|_| unavailable())? {
+        let name: String = row.get(1).map_err(|_| unavailable())?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn ensure_live_grant_columns(conn: &Connection) -> Result<(), ApiError> {
+    if !read_store::has_table(conn, "entity_live_grants").map_err(|_| unavailable())? {
+        return Ok(());
+    }
+    if !has_column(conn, "entity_live_grants", "persistent")? {
+        conn.execute(
+            "ALTER TABLE entity_live_grants ADD COLUMN persistent INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|_| unavailable())?;
+    }
+    if !has_column(conn, "entity_live_grants", "account_subject")? {
+        conn.execute(
+            "ALTER TABLE entity_live_grants ADD COLUMN account_subject TEXT",
+            [],
+        )
+        .map_err(|_| unavailable())?;
+    }
+    Ok(())
+}
+
+fn bound_account_subject(db: &Connection, account_id: &str) -> Result<Option<String>, ApiError> {
+    if !read_store::has_table(db, "ibkr_entity_bindings").map_err(|_| unavailable())? {
+        return Ok(None);
+    }
+    db.query_row(
+        "SELECT subject FROM ibkr_entity_bindings WHERE account_id = ?1",
+        [account_id],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(|_| unavailable())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_live_grant_audit(
+    db: &Connection,
+    action: &str,
+    account_id: &str,
+    environment: &str,
+    operator: &str,
+    parent_profile_digest: Option<&str>,
+    account_subject: Option<&str>,
+    persistent: bool,
+    issued_ns: Option<i64>,
+    expires_ns: Option<i64>,
+    reason: &str,
+    event_ns: i64,
+) -> Result<(), ApiError> {
+    if !read_store::has_table(db, "entity_live_grant_history").map_err(|_| unavailable())? {
+        return Ok(());
+    }
+    db.execute(
+        "INSERT INTO entity_live_grant_history (
+            action, account_id, environment, operator,
+            parent_profile_digest, account_subject, persistent,
+            issued_ns, expires_ns, reason, event_ns
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            action,
+            account_id,
+            environment,
+            operator,
+            parent_profile_digest,
+            account_subject,
+            i64::from(persistent),
+            issued_ns,
+            expires_ns,
+            reason,
+            event_ns,
+        ],
+    )
+    .map_err(|_| unavailable())?;
+    Ok(())
 }
 
 // --- Public OpenAPI Wire Types (Zero Float) ---
@@ -924,6 +1034,11 @@ pub struct EntityAccountView {
     pub execution_mode: String,
     pub execution_enabled: bool,
     pub live_authorized: bool,
+    #[serde(default)]
+    pub live_grant_persistent: bool,
+    /// "none", "temporary", or "persistent"
+    #[serde(default = "default_live_grant_mode")]
+    pub live_grant_mode: String,
     pub live_grant_expires_ns: Option<i64>,
     pub block_reasons: Vec<String>,
     pub risk_profile: Option<BoundRiskProfileView>,
@@ -931,6 +1046,10 @@ pub struct EntityAccountView {
     pub reconciliation: EntityReconciliationView,
     pub active_fences: Vec<StopFenceView>,
     pub sub_accounts: Vec<VirtualSubAccountView>,
+}
+
+fn default_live_grant_mode() -> String {
+    "none".to_owned()
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -1187,7 +1306,12 @@ pub struct SubAccountBindingResponse {
 pub struct LiveGrantSpec {
     pub operator: String,
     pub issued_ns: i64,
-    pub ttl_ns: i64,
+    /// Required (1..=8h) when `persistent` is false; optional/ignored when `persistent` is true.
+    #[serde(default)]
+    pub ttl_ns: Option<i64>,
+    /// When true, persists Live trade authorization without a fixed expiry until explicitly revoked.
+    #[serde(default)]
+    pub persistent: bool,
 }
 
 #[derive(Deserialize, Serialize, ToSchema)]
@@ -1907,35 +2031,123 @@ fn load_active_fences(
     Ok(out)
 }
 
+struct LiveGrantStatus {
+    authorized: bool,
+    persistent: bool,
+    mode: String,
+    expires_ns: Option<i64>,
+    block_reason: Option<String>,
+}
+
+impl LiveGrantStatus {
+    fn unauthorized(reason: &str) -> Self {
+        Self {
+            authorized: false,
+            persistent: false,
+            mode: "none".to_owned(),
+            expires_ns: None,
+            block_reason: Some(reason.to_owned()),
+        }
+    }
+
+    fn non_live() -> Self {
+        Self {
+            authorized: false,
+            persistent: false,
+            mode: "none".to_owned(),
+            expires_ns: None,
+            block_reason: None,
+        }
+    }
+}
+
 fn check_live_grant_status(
     db: &Connection,
     account_id: &str,
     parent_digest: Option<&str>,
     current_ns: i64,
-) -> Result<(bool, Option<i64>), ApiError> {
+) -> Result<LiveGrantStatus, ApiError> {
     if !read_store::has_table(db, "entity_live_grants").map_err(|_| unavailable())? {
-        return Ok((false, None));
+        return Ok(LiveGrantStatus::unauthorized("live_authorization_missing"));
     }
-    let row: Option<(String, i64, i64, i64)> = db
-        .query_row(
-            "SELECT parent_profile_digest, armed_ns, expires_ns, revoked
-               FROM entity_live_grants WHERE account_id = ?1",
-            [account_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
+    let has_persistent = has_column(db, "entity_live_grants", "persistent")?;
+    let has_subject = has_column(db, "entity_live_grants", "account_subject")?;
+    let sql = match (has_persistent, has_subject) {
+        (true, true) => {
+            "SELECT parent_profile_digest, armed_ns, expires_ns, revoked, persistent, account_subject
+               FROM entity_live_grants WHERE account_id = ?1"
+        }
+        (true, false) => {
+            "SELECT parent_profile_digest, armed_ns, expires_ns, revoked, persistent, NULL
+               FROM entity_live_grants WHERE account_id = ?1"
+        }
+        (false, true) => {
+            "SELECT parent_profile_digest, armed_ns, expires_ns, revoked, 0, account_subject
+               FROM entity_live_grants WHERE account_id = ?1"
+        }
+        (false, false) => {
+            "SELECT parent_profile_digest, armed_ns, expires_ns, revoked, 0, NULL
+               FROM entity_live_grants WHERE account_id = ?1"
+        }
+    };
+    let row: Option<(String, i64, i64, i64, i64, Option<String>)> = db
+        .query_row(sql, [account_id], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })
         .optional()
         .map_err(|_| unavailable())?;
-    let Some((g_dig, armed, expires, revoked)) = row else {
-        return Ok((false, None));
+    let Some((g_dig, armed, expires, revoked, persistent_int, grant_subject)) = row else {
+        return Ok(LiveGrantStatus::unauthorized("live_authorization_missing"));
     };
-    if revoked != 0
-        || parent_digest != Some(g_dig.as_str())
-        || current_ns < armed
-        || current_ns >= expires
-    {
-        return Ok((false, None));
+    let persistent = persistent_int != 0;
+    if revoked != 0 {
+        return Ok(LiveGrantStatus::unauthorized("live_authorization_missing"));
     }
-    Ok((true, Some(expires)))
+    if parent_digest != Some(g_dig.as_str()) {
+        return Ok(LiveGrantStatus::unauthorized(
+            "live_authorization_profile_changed",
+        ));
+    }
+    let bound_subject = bound_account_subject(db, account_id)?;
+    if grant_subject.is_some() && bound_subject != grant_subject {
+        return Ok(LiveGrantStatus::unauthorized(
+            "live_authorization_account_changed",
+        ));
+    }
+    if persistent && grant_subject.is_none() && bound_subject.is_some() {
+        return Ok(LiveGrantStatus::unauthorized(
+            "live_authorization_account_changed",
+        ));
+    }
+    if persistent {
+        if current_ns < armed {
+            return Ok(LiveGrantStatus::unauthorized("live_authorization_missing"));
+        }
+        return Ok(LiveGrantStatus {
+            authorized: true,
+            persistent: true,
+            mode: "persistent".to_owned(),
+            expires_ns: None,
+            block_reason: None,
+        });
+    }
+    if current_ns < armed || current_ns >= expires {
+        return Ok(LiveGrantStatus::unauthorized("live_authorization_expired"));
+    }
+    Ok(LiveGrantStatus {
+        authorized: true,
+        persistent: false,
+        mode: "temporary".to_owned(),
+        expires_ns: Some(expires),
+        block_reason: None,
+    })
 }
 
 fn open_buy_exposure(
@@ -2430,10 +2642,10 @@ fn load_entity_view(
         last_heartbeat_ns: None,
     });
 
-    let (live_auth, live_exp) = if environment == "live" {
+    let live_status = if environment == "live" {
         check_live_grant_status(db, account_id, ent_prof_dig.as_deref(), current_ns)?
     } else {
-        (false, None)
+        LiveGrantStatus::non_live()
     };
 
     let quarantined_symbols: Vec<String> =
@@ -2771,6 +2983,21 @@ fn load_entity_view(
         current_ns,
     )?;
 
+    let has_uncertain_orders =
+        if read_store::has_table(db, "coordinated_parent_orders").map_err(|_| unavailable())? {
+            db.query_row(
+                "SELECT 1 FROM coordinated_parent_orders
+                  WHERE account_id = ?1 AND status = 'uncertain_disconnected' LIMIT 1",
+                [account_id],
+                |_| Ok(true),
+            )
+            .optional()
+            .map_err(|_| unavailable())?
+            .unwrap_or(false)
+        } else {
+            false
+        };
+
     let mut ent_blocks = Vec::new();
     for f in &active_fences {
         if f.scope == "global" || f.scope == "entity" {
@@ -2780,8 +3007,15 @@ fn load_entity_view(
     if !entity_exec_enabled {
         ent_blocks.push("entity_execution_disabled".to_owned());
     }
-    if environment == "live" && !live_auth {
-        ent_blocks.push("live_authorization_missing".to_owned());
+    if environment == "live" && !live_status.authorized {
+        ent_blocks.push(
+            live_status
+                .block_reason
+                .unwrap_or_else(|| "live_authorization_missing".to_owned()),
+        );
+    }
+    if has_uncertain_orders {
+        ent_blocks.push("reconcile_open_orders_required".to_owned());
     }
     if !rec_clean {
         if rec_reason.as_deref() == Some("initial_funding_unverified") {
@@ -2837,8 +3071,10 @@ fn load_entity_view(
         fees_paid: sum_fees.to_money_text()?,
         execution_mode: entity_exec_mode,
         execution_enabled: entity_exec_enabled,
-        live_authorized: live_auth,
-        live_grant_expires_ns: live_exp,
+        live_authorized: live_status.authorized,
+        live_grant_persistent: live_status.persistent,
+        live_grant_mode: live_status.mode,
+        live_grant_expires_ns: live_status.expires_ns,
         block_reasons: ent_blocks,
         risk_profile: parent_prof
             .as_ref()
@@ -4241,15 +4477,63 @@ fn bind_profile_or_strategy_sync(
         )
         .map_err(|_| unavailable())?;
         // Revoke any Live grant pinned to an older parent risk profile digest!
+        let prior_grant: Option<(String, String, i64, i64, i64, Option<String>)> = tx
+            .query_row(
+                "SELECT operator, parent_profile_digest, issued_ns, expires_ns,
+                        persistent, account_subject
+                   FROM entity_live_grants
+                  WHERE account_id = ?1 AND revoked = 0 AND parent_profile_digest != ?2",
+                params![account_id, prof.digest],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|_| unavailable())?;
         tx.execute(
             "UPDATE entity_live_grants SET revoked = 1, updated_ns = ?1
               WHERE account_id = ?2 AND parent_profile_digest != ?3",
             params![ts, account_id, prof.digest],
         )
         .map_err(|_| unavailable())?;
+        if let Some((op, old_dig, old_issued, old_exp, old_pers, old_subj)) = prior_grant {
+            let is_pers = old_pers != 0;
+            record_live_grant_audit(
+                &tx,
+                "revoke_profile_changed",
+                account_id,
+                "live",
+                &op,
+                Some(old_dig.as_str()),
+                old_subj.as_deref(),
+                is_pers,
+                Some(old_issued),
+                if is_pers { None } else { Some(old_exp) },
+                "parent_profile_digest_changed",
+                ts,
+            )?;
+        }
         tx.execute(
-            "UPDATE entity_accounts SET execution_enabled = 0
+            "UPDATE entity_accounts SET execution_enabled = 0, updated_ns = ?2
               WHERE account_id = ?1 AND environment = 'live'
+                AND NOT EXISTS (
+                    SELECT 1 FROM entity_live_grants
+                     WHERE account_id = ?1 AND revoked = 0 AND parent_profile_digest = ?3
+                )",
+            params![account_id, ts, prof.digest],
+        )
+        .map_err(|_| unavailable())?;
+        tx.execute(
+            "UPDATE virtual_sub_accounts SET execution_enabled = 0, updated_ns = ?2
+              WHERE account_id = ?1
+                AND account_id IN (SELECT account_id FROM entity_accounts WHERE environment = 'live')
                 AND NOT EXISTS (
                     SELECT 1 FROM entity_live_grants
                      WHERE account_id = ?1 AND revoked = 0 AND parent_profile_digest = ?3
@@ -4545,17 +4829,8 @@ fn set_execution_mode_sync(
         if !valid_ref_token(&grant.operator) {
             return Err(bad_request("invalid_operator", "Invalid operator"));
         }
-        if !(1..=MAX_LIVE_TTL_NS).contains(&grant.ttl_ns) {
-            return Err(bad_request(
-                "invalid_ttl_ns",
-                "ttl_ns out of range (max 8h)",
-            ));
-        }
-        if grant.issued_ns > ts || ts - grant.issued_ns > MAX_LIVE_SKEW_NS {
-            return Err(forbidden(
-                "live_authorization_stale_issuance",
-                "Live authorization issuance timestamp is stale or in the future",
-            ));
+        if grant.issued_ns <= 0 {
+            return Err(bad_request("invalid_issued_ns", "issued_ns must be > 0"));
         }
         if rec_reason.as_deref() == Some("initial_funding_unverified") {
             return Err(conflict(
@@ -4596,30 +4871,186 @@ fn set_execution_mode_sync(
                 "Live market gateway must maintain ReadOnlyApi=yes",
             ));
         }
-        let expires = grant.issued_ns + grant.ttl_ns;
-        tx.execute(
-            "INSERT INTO entity_live_grants (
-                account_id, operator, parent_profile_digest,
-                issued_ns, armed_ns, expires_ns, revoked, updated_ns
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?5)
-             ON CONFLICT(account_id) DO UPDATE SET
-                operator = excluded.operator,
-                parent_profile_digest = excluded.parent_profile_digest,
-                issued_ns = excluded.issued_ns,
-                armed_ns = excluded.armed_ns,
-                expires_ns = excluded.expires_ns,
-                revoked = 0,
-                updated_ns = excluded.updated_ns",
-            params![
+
+        let current_subject = bound_account_subject(&tx, account_id)?;
+        if grant.persistent {
+            let existing: Option<(String, String, i64, i64, Option<String>, i64)> = tx
+                .query_row(
+                    "SELECT operator, parent_profile_digest, issued_ns, persistent,
+                            account_subject, revoked
+                       FROM entity_live_grants WHERE account_id = ?1",
+                    [account_id],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|_| unavailable())?;
+
+            let same_active_persistent = matches!(
+                existing,
+                Some((
+                    ref ex_op,
+                    ref ex_dig,
+                    ex_issued,
+                    ex_pers,
+                    ref ex_subj,
+                    ex_rev
+                )) if ex_rev == 0
+                    && ex_pers != 0
+                    && ex_op == &grant.operator
+                    && ex_dig == parent_digest
+                    && ex_subj == &current_subject
+                    && (grant.issued_ns == ex_issued
+                        || (grant.issued_ns <= ts && ts - grant.issued_ns <= MAX_LIVE_SKEW_NS))
+            );
+            if same_active_persistent {
+                let ex_issued = existing.as_ref().map(|e| e.2);
+                tx.execute(
+                    "UPDATE entity_live_grants SET updated_ns = ?1 WHERE account_id = ?2",
+                    params![ts, account_id],
+                )
+                .map_err(|_| unavailable())?;
+                record_live_grant_audit(
+                    &tx,
+                    "authorize_persistent_idempotent",
+                    account_id,
+                    "live",
+                    &grant.operator,
+                    Some(parent_digest),
+                    current_subject.as_deref(),
+                    true,
+                    ex_issued,
+                    None,
+                    "idempotent_persistent_authorization",
+                    ts,
+                )?;
+            } else {
+                if grant.issued_ns > ts || ts - grant.issued_ns > MAX_LIVE_SKEW_NS {
+                    return Err(forbidden(
+                        "live_authorization_stale_issuance",
+                        "Live authorization issuance timestamp is stale or in the future",
+                    ));
+                }
+                tx.execute(
+                    "INSERT INTO entity_live_grants (
+                        account_id, operator, parent_profile_digest,
+                        issued_ns, armed_ns, expires_ns, persistent,
+                        account_subject, revoked, updated_ns
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, 0, 1, ?6, 0, ?5)
+                     ON CONFLICT(account_id) DO UPDATE SET
+                        operator = excluded.operator,
+                        parent_profile_digest = excluded.parent_profile_digest,
+                        issued_ns = excluded.issued_ns,
+                        armed_ns = excluded.armed_ns,
+                        expires_ns = excluded.expires_ns,
+                        persistent = excluded.persistent,
+                        account_subject = excluded.account_subject,
+                        revoked = 0,
+                        updated_ns = excluded.updated_ns",
+                    params![
+                        account_id,
+                        grant.operator,
+                        parent_digest,
+                        grant.issued_ns,
+                        ts,
+                        current_subject,
+                    ],
+                )
+                .map_err(|_| unavailable())?;
+                record_live_grant_audit(
+                    &tx,
+                    "authorize_persistent",
+                    account_id,
+                    "live",
+                    &grant.operator,
+                    Some(parent_digest),
+                    current_subject.as_deref(),
+                    true,
+                    Some(grant.issued_ns),
+                    None,
+                    "persistent_authorization_enabled",
+                    ts,
+                )?;
+            }
+        } else {
+            let Some(ttl_ns) = grant.ttl_ns else {
+                return Err(bad_request(
+                    "invalid_ttl_ns",
+                    "ttl_ns is required for temporary live grant (max 8h)",
+                ));
+            };
+            if !(1..=MAX_LIVE_TTL_NS).contains(&ttl_ns) {
+                return Err(bad_request(
+                    "invalid_ttl_ns",
+                    "ttl_ns out of range (max 8h)",
+                ));
+            }
+            if grant.issued_ns > ts || ts - grant.issued_ns > MAX_LIVE_SKEW_NS {
+                return Err(forbidden(
+                    "live_authorization_stale_issuance",
+                    "Live authorization issuance timestamp is stale or in the future",
+                ));
+            }
+            let expires = grant
+                .issued_ns
+                .checked_add(ttl_ns)
+                .ok_or_else(|| bad_request("invalid_ttl_ns", "ttl_ns overflow"))?;
+            if expires <= ts {
+                return Err(forbidden(
+                    "live_authorization_expired",
+                    "Temporary Live authorization is already expired",
+                ));
+            }
+            tx.execute(
+                "INSERT INTO entity_live_grants (
+                    account_id, operator, parent_profile_digest,
+                    issued_ns, armed_ns, expires_ns, persistent,
+                    account_subject, revoked, updated_ns
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, 0, ?5)
+                 ON CONFLICT(account_id) DO UPDATE SET
+                    operator = excluded.operator,
+                    parent_profile_digest = excluded.parent_profile_digest,
+                    issued_ns = excluded.issued_ns,
+                    armed_ns = excluded.armed_ns,
+                    expires_ns = excluded.expires_ns,
+                    persistent = excluded.persistent,
+                    account_subject = excluded.account_subject,
+                    revoked = 0,
+                    updated_ns = excluded.updated_ns",
+                params![
+                    account_id,
+                    grant.operator,
+                    parent_digest,
+                    grant.issued_ns,
+                    ts,
+                    expires,
+                    current_subject,
+                ],
+            )
+            .map_err(|_| unavailable())?;
+            record_live_grant_audit(
+                &tx,
+                "authorize_temporary",
                 account_id,
-                grant.operator,
-                parent_digest,
-                grant.issued_ns,
+                "live",
+                &grant.operator,
+                Some(parent_digest),
+                current_subject.as_deref(),
+                false,
+                Some(grant.issued_ns),
+                Some(expires),
+                "temporary_authorization_enabled",
                 ts,
-                expires
-            ],
-        )
-        .map_err(|_| unavailable())?;
+            )?;
+        }
     }
 
     if arm {
@@ -4642,11 +5073,15 @@ fn set_execution_mode_sync(
             ));
         }
         if env == "live" {
-            let (live_ok, _) = check_live_grant_status(&tx, account_id, p_dig.as_deref(), ts)?;
-            if !live_ok {
+            let live_status = check_live_grant_status(&tx, account_id, p_dig.as_deref(), ts)?;
+            if !live_status.authorized {
+                let code = live_status
+                    .block_reason
+                    .as_deref()
+                    .unwrap_or("live_authorization_missing");
                 return Err(forbidden(
-                    "live_authorization_missing",
-                    "Explicit non-expired temporary Live authorization grant is required",
+                    code,
+                    "Explicit active Live authorization grant (persistent or non-expired temporary) is required",
                 ));
             }
         }
@@ -4758,11 +5193,98 @@ fn set_execution_mode_sync(
         )
         .map_err(|_| unavailable())?;
         if !arm && env == "live" && req.mode == "disabled" {
+            struct ExistingLiveGrantRow {
+                operator: String,
+                parent_profile_digest: String,
+                issued_ns: i64,
+                expires_ns: i64,
+                persistent: bool,
+                account_subject: Option<String>,
+                revoked: bool,
+            }
+            let existing: Option<ExistingLiveGrantRow> = tx
+                .query_row(
+                    "SELECT operator, parent_profile_digest, issued_ns, expires_ns,
+                            persistent, account_subject, revoked
+                       FROM entity_live_grants WHERE account_id = ?1",
+                    [account_id],
+                    |r| {
+                        Ok(ExistingLiveGrantRow {
+                            operator: r.get(0)?,
+                            parent_profile_digest: r.get(1)?,
+                            issued_ns: r.get(2)?,
+                            expires_ns: r.get(3)?,
+                            persistent: r.get::<_, i64>(4)? != 0,
+                            account_subject: r.get(5)?,
+                            revoked: r.get::<_, i64>(6)? != 0,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(|_| unavailable())?;
+            let was_active = existing.as_ref().is_some_and(|e| !e.revoked);
             tx.execute(
                 "UPDATE entity_live_grants SET revoked = 1, updated_ns = ?1 WHERE account_id = ?2",
                 params![ts, account_id],
             )
             .map_err(|_| unavailable())?;
+            tx.execute(
+                "UPDATE virtual_sub_accounts SET execution_enabled = 0, updated_ns = ?1 WHERE account_id = ?2",
+                params![ts, account_id],
+            )
+            .map_err(|_| unavailable())?;
+            tx.execute(
+                "UPDATE subaccount_strategy_bindings
+                    SET execution_mode = CASE
+                            WHEN strategy_id IS NOT NULL THEN 'signal_only'
+                            ELSE 'disabled'
+                        END,
+                        updated_ns = ?1
+                  WHERE account_id = ?2 AND execution_mode = 'execution_enabled'",
+                params![ts, account_id],
+            )
+            .map_err(|_| unavailable())?;
+            let current_subject = bound_account_subject(&tx, account_id)?;
+            let (op, dig, iss, exp, is_pers, subj) = match existing {
+                Some(row) => (
+                    row.operator,
+                    Some(row.parent_profile_digest),
+                    Some(row.issued_ns),
+                    if row.persistent {
+                        None
+                    } else {
+                        Some(row.expires_ns)
+                    },
+                    row.persistent,
+                    row.account_subject,
+                ),
+                None => (
+                    "operator".to_owned(),
+                    p_dig.clone(),
+                    None,
+                    None,
+                    false,
+                    current_subject,
+                ),
+            };
+            record_live_grant_audit(
+                &tx,
+                if was_active {
+                    "revoke"
+                } else {
+                    "revoke_idempotent"
+                },
+                account_id,
+                "live",
+                &op,
+                dig.as_deref(),
+                subj.as_deref(),
+                is_pers,
+                iss,
+                exp,
+                "entity_mode_disabled",
+                ts,
+            )?;
         }
     }
     if arm {

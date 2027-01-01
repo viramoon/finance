@@ -397,15 +397,17 @@ class ProfilePreviewResult:
 
 @dataclass(frozen=True)
 class LiveExecutionGrant:
-    """Short-lived in-memory authorization required to enable Live execution."""
+    """In-memory or persistent authorization required to enable Live execution."""
 
     account_id: str
     operator: str
     parent_profile_digest: str
     issued_ns: int
     armed_ns: int
-    expires_ns: int
-    monotonic_deadline_ns: int
+    expires_ns: int | None
+    monotonic_deadline_ns: int | None
+    persistent: bool = False
+    account_subject: str | None = None
 
 
 @dataclass(frozen=True)
@@ -483,6 +485,9 @@ class ScopeExecutionSnapshot:
     reserved_cash: Decimal
     equity: Decimal | None
     equity_peak: Decimal
+    live_grant_persistent: bool = False
+    live_grant_mode: str = "none"
+    live_grant_expires_ns: int | None = None
 
 
 @dataclass(frozen=True)
@@ -807,6 +812,35 @@ class SubAccountRiskEngine:
                 child_profile_digest TEXT,
                 inputs_json TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS entity_live_grants (
+                account_id TEXT PRIMARY KEY,
+                operator TEXT NOT NULL,
+                parent_profile_digest TEXT NOT NULL,
+                issued_ns INTEGER NOT NULL,
+                armed_ns INTEGER NOT NULL,
+                expires_ns INTEGER NOT NULL,
+                persistent INTEGER NOT NULL DEFAULT 0,
+                account_subject TEXT,
+                revoked INTEGER NOT NULL DEFAULT 0,
+                updated_ns INTEGER NOT NULL,
+                FOREIGN KEY (account_id) REFERENCES entity_accounts(account_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS entity_live_grant_history (
+                history_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                action TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                environment TEXT NOT NULL,
+                operator TEXT NOT NULL,
+                parent_profile_digest TEXT,
+                account_subject TEXT,
+                persistent INTEGER NOT NULL DEFAULT 0,
+                issued_ns INTEGER,
+                expires_ns INTEGER,
+                reason TEXT NOT NULL,
+                event_ns INTEGER NOT NULL
+            );
             """
         )
 
@@ -820,11 +854,136 @@ class SubAccountRiskEngine:
             ):
                 db.execute("""ALTER TABLE order_reservations ADD COLUMN asset TEXT NOT NULL
                     DEFAULT 'stock' CHECK(asset IN ('stock','etf'))""")
+            self._ensure_live_grant_columns_tx(db)
+
+    @staticmethod
+    def _has_table_tx(db: sqlite3.Connection, table_name: str) -> bool:
+        return (
+            db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                (table_name,),
+            ).fetchone()
+            is not None
+        )
+
+    @staticmethod
+    def _ensure_live_grant_columns_tx(db: sqlite3.Connection) -> None:
+        cols = {row[1] for row in db.execute("PRAGMA table_info(entity_live_grants)")}
+        if cols and "persistent" not in cols:
+            db.execute(
+                "ALTER TABLE entity_live_grants ADD COLUMN persistent INTEGER NOT NULL DEFAULT 0"
+            )
+        if cols and "account_subject" not in cols:
+            db.execute("ALTER TABLE entity_live_grants ADD COLUMN account_subject TEXT")
+
+    def _bound_account_subject_tx(
+        self, db: sqlite3.Connection, account_id: str
+    ) -> str | None:
+        if not self._has_table_tx(db, "ibkr_entity_bindings"):
+            return None
+        row = db.execute(
+            "SELECT subject FROM ibkr_entity_bindings WHERE account_id = ?",
+            (account_id,),
+        ).fetchone()
+        return None if row is None else str(row["subject"])
+
+    @staticmethod
+    def _record_live_grant_audit_tx(
+        db: sqlite3.Connection,
+        *,
+        action: str,
+        account_id: str,
+        environment: str,
+        operator: str,
+        parent_profile_digest: str | None,
+        account_subject: str | None,
+        persistent: bool,
+        issued_ns: int | None,
+        expires_ns: int | None,
+        reason: str,
+        event_ns: int,
+    ) -> None:
+        db.execute(
+            """
+            INSERT INTO entity_live_grant_history (
+                action, account_id, environment, operator,
+                parent_profile_digest, account_subject, persistent,
+                issued_ns, expires_ns, reason, event_ns
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                action,
+                account_id,
+                environment,
+                operator,
+                parent_profile_digest,
+                account_subject,
+                int(persistent),
+                issued_ns,
+                expires_ns,
+                reason,
+                event_ns,
+            ),
+        )
+
+    def _load_persistent_live_grants_tx(
+        self, db: sqlite3.Connection, now_ns: int
+    ) -> set[str]:
+        """Revoke legacy temporary grants on startup; load only valid persistent grants."""
+        db.execute(
+            """
+            UPDATE entity_live_grants
+               SET revoked = 1, updated_ns = ?
+             WHERE revoked = 0 AND persistent = 0
+            """,
+            (now_ns,),
+        )
+        loaded: set[str] = set()
+        rows = db.execute(
+            """
+            SELECT g.account_id, g.operator, g.parent_profile_digest,
+                   g.issued_ns, g.armed_ns, g.account_subject,
+                   e.environment, e.risk_profile_digest
+              FROM entity_live_grants g
+              JOIN entity_accounts e USING (account_id)
+             WHERE g.persistent = 1 AND g.revoked = 0
+            """
+        ).fetchall()
+        for row in rows:
+            aid = str(row["account_id"])
+            if str(row["environment"]) != "live":
+                continue
+            if not row["risk_profile_digest"] or (
+                row["risk_profile_digest"] != row["parent_profile_digest"]
+            ):
+                continue
+            grant_subject = (
+                None if row["account_subject"] is None else str(row["account_subject"])
+            )
+            bound_subject = self._bound_account_subject_tx(db, aid)
+            if grant_subject is not None and bound_subject != grant_subject:
+                continue
+            if grant_subject is None and bound_subject is not None:
+                continue
+            self._live_grants[aid] = LiveExecutionGrant(
+                account_id=aid,
+                operator=str(row["operator"]),
+                parent_profile_digest=str(row["parent_profile_digest"]),
+                issued_ns=int(row["issued_ns"]),
+                armed_ns=int(row["armed_ns"]),
+                expires_ns=None,
+                monotonic_deadline_ns=None,
+                persistent=True,
+                account_subject=grant_subject,
+            )
+            loaded.add(aid)
+        return loaded
 
     def _disarm_execution_on_startup(self, *, all_environments: bool = True) -> None:
-        """Restarts never auto-enable execution; durable balances and fences remain intact."""
+        """Restarts never auto-enable execution; durable balances, fences, and persistent grants remain intact."""
         now = time.time_ns()
         with self._immediate_tx() as db:
+            loaded_persistent = self._load_persistent_live_grants_tx(db, now)
             if all_environments:
                 db.execute(
                     "UPDATE entity_accounts SET execution_enabled = 0, updated_ns = ? WHERE execution_enabled != 0",
@@ -835,26 +994,53 @@ class SubAccountRiskEngine:
                     (now,),
                 )
             else:
-                db.execute(
-                    """
-                    UPDATE virtual_sub_accounts
-                       SET execution_enabled = 0, updated_ns = ?
-                     WHERE execution_enabled != 0
-                       AND account_id IN (
-                           SELECT account_id FROM entity_accounts WHERE environment = 'live'
-                       )
-                    """,
-                    (now,),
-                )
-                db.execute(
-                    "UPDATE entity_accounts SET execution_enabled = 0, updated_ns = ? WHERE environment = 'live' AND execution_enabled != 0",
-                    (now,),
-                )
+                if loaded_persistent:
+                    placeholders = ",".join("?" for _ in loaded_persistent)
+                    keep = tuple(sorted(loaded_persistent))
+                    db.execute(
+                        f"""
+                        UPDATE virtual_sub_accounts
+                           SET execution_enabled = 0, updated_ns = ?
+                         WHERE execution_enabled != 0
+                           AND account_id IN (
+                               SELECT account_id FROM entity_accounts
+                                WHERE environment = 'live'
+                                  AND account_id NOT IN ({placeholders})
+                           )
+                        """,
+                        (now, *keep),
+                    )
+                    db.execute(
+                        f"""
+                        UPDATE entity_accounts
+                           SET execution_enabled = 0, updated_ns = ?
+                         WHERE environment = 'live'
+                           AND execution_enabled != 0
+                           AND account_id NOT IN ({placeholders})
+                        """,
+                        (now, *keep),
+                    )
+                else:
+                    db.execute(
+                        """
+                        UPDATE virtual_sub_accounts
+                           SET execution_enabled = 0, updated_ns = ?
+                         WHERE execution_enabled != 0
+                           AND account_id IN (
+                               SELECT account_id FROM entity_accounts WHERE environment = 'live'
+                           )
+                        """,
+                        (now,),
+                    )
+                    db.execute(
+                        "UPDATE entity_accounts SET execution_enabled = 0, updated_ns = ? WHERE environment = 'live' AND execution_enabled != 0",
+                        (now,),
+                    )
 
     def handle_reconnect(
         self, account_id: str | None = None, *, now_ns: int | None = None
     ) -> None:
-        """Clear transient live grants on gateway reconnect; never auto-enable execution."""
+        """Clear transient live grants on gateway reconnect; preserve persistent choice while disarming execution until re-verified."""
         ts = (
             time.time_ns()
             if now_ns is None
@@ -862,7 +1048,18 @@ class SubAccountRiskEngine:
         )
         with self._immediate_tx() as db:
             if account_id is None:
-                self._live_grants.clear()
+                for aid in [
+                    k for k, g in self._live_grants.items() if not g.persistent
+                ]:
+                    self._live_grants.pop(aid, None)
+                db.execute(
+                    """
+                    UPDATE entity_live_grants
+                       SET revoked = 1, updated_ns = ?
+                     WHERE revoked = 0 AND persistent = 0
+                    """,
+                    (ts,),
+                )
                 db.execute(
                     """
                     UPDATE virtual_sub_accounts
@@ -879,7 +1076,17 @@ class SubAccountRiskEngine:
                 )
             else:
                 aid = validate_account_alias(account_id)
-                self._live_grants.pop(aid, None)
+                existing = self._live_grants.get(aid)
+                if existing is not None and not existing.persistent:
+                    self._live_grants.pop(aid, None)
+                db.execute(
+                    """
+                    UPDATE entity_live_grants
+                       SET revoked = 1, updated_ns = ?
+                     WHERE account_id = ? AND revoked = 0 AND persistent = 0
+                    """,
+                    (ts, aid),
+                )
                 row = db.execute(
                     "SELECT environment FROM entity_accounts WHERE account_id = ?",
                     (aid,),
@@ -1386,9 +1593,63 @@ class SubAccountRiskEngine:
             grant = self._live_grants.get(aid)
             if grant is not None and grant.parent_profile_digest != profile.digest:
                 self._live_grants.pop(aid, None)
+            prior_grant = db.execute(
+                """
+                SELECT operator, parent_profile_digest, issued_ns, expires_ns,
+                       persistent, account_subject
+                  FROM entity_live_grants
+                 WHERE account_id = ? AND revoked = 0 AND parent_profile_digest != ?
+                """,
+                (aid, profile.digest),
+            ).fetchone()
+            if prior_grant is not None:
                 db.execute(
-                    "UPDATE entity_accounts SET execution_enabled = 0 WHERE account_id = ? AND environment = 'live'",
-                    (aid,),
+                    """
+                    UPDATE entity_live_grants
+                       SET revoked = 1, updated_ns = ?
+                     WHERE account_id = ? AND revoked = 0 AND parent_profile_digest != ?
+                    """,
+                    (ts, aid, profile.digest),
+                )
+                self._record_live_grant_audit_tx(
+                    db,
+                    action="revoke_profile_changed",
+                    account_id=aid,
+                    environment=ledger.environment,
+                    operator=str(prior_grant["operator"]),
+                    parent_profile_digest=str(prior_grant["parent_profile_digest"]),
+                    account_subject=(
+                        None
+                        if prior_grant["account_subject"] is None
+                        else str(prior_grant["account_subject"])
+                    ),
+                    persistent=bool(prior_grant["persistent"]),
+                    issued_ns=int(prior_grant["issued_ns"]),
+                    expires_ns=(
+                        None
+                        if bool(prior_grant["persistent"])
+                        else int(prior_grant["expires_ns"])
+                    ),
+                    reason="parent_profile_digest_changed",
+                    event_ns=ts,
+                )
+            if (
+                grant is not None and grant.parent_profile_digest != profile.digest
+            ) or prior_grant is not None:
+                db.execute(
+                    "UPDATE entity_accounts SET execution_enabled = 0, updated_ns = ? WHERE account_id = ? AND environment = 'live'",
+                    (ts, aid),
+                )
+                db.execute(
+                    """
+                    UPDATE virtual_sub_accounts
+                       SET execution_enabled = 0, updated_ns = ?
+                     WHERE account_id = ?
+                       AND account_id IN (
+                           SELECT account_id FROM entity_accounts WHERE environment = 'live'
+                       )
+                    """,
+                    (ts, aid),
                 )
             return profile
 
@@ -1459,22 +1720,34 @@ class SubAccountRiskEngine:
         *,
         operator: str,
         issued_ns: int,
-        ttl_ns: int = 3_600 * 10**9,
+        ttl_ns: int | None = 3_600 * 10**9,
+        persistent: bool = False,
         now_ns: int | None = None,
     ) -> LiveExecutionGrant:
         aid = validate_account_alias(account_id)
         op = validate_ref(operator, field="operator")
         issued = exact_int(issued_ns, field="issued_ns", min_value=1)
-        ttl = exact_int(
-            ttl_ns, field="ttl_ns", min_value=1, max_value=MAX_LIVE_AUTH_TTL_NS
-        )
+        is_persistent = exact_bool(persistent, field="persistent")
+        ttl: int | None
+        if is_persistent:
+            if ttl_ns is not None and (
+                isinstance(ttl_ns, bool) or not isinstance(ttl_ns, int)
+            ):
+                raise RiskError("invalid_ttl_ns", "ttl_ns must be int or None")
+            ttl = None
+        else:
+            if ttl_ns is None:
+                raise RiskError(
+                    "invalid_ttl_ns", "ttl_ns is required for temporary live grant"
+                )
+            ttl = exact_int(
+                ttl_ns, field="ttl_ns", min_value=1, max_value=MAX_LIVE_AUTH_TTL_NS
+            )
         now = (
             time.time_ns()
             if now_ns is None
             else exact_int(now_ns, field="now_ns", min_value=1)
         )
-        if not (0 <= now - issued <= MAX_LIVE_AUTH_ISSUANCE_SKEW_NS):
-            raise RiskError("live_authorization_stale_issuance", aid)
 
         with self._immediate_tx() as db:
             row = db.execute(
@@ -1494,33 +1767,192 @@ class SubAccountRiskEngine:
                 )
             if not row["risk_profile_digest"]:
                 raise RiskError("missing_parent_risk_profile", aid)
-            expires = issued + ttl
-            remaining = expires - now
-            if remaining <= 0:
-                raise RiskError("live_authorization_expired", aid)
-            grant = LiveExecutionGrant(
+            parent_digest = str(row["risk_profile_digest"])
+            current_subject = self._bound_account_subject_tx(db, aid)
+
+            existing = db.execute(
+                """
+                SELECT operator, parent_profile_digest, issued_ns, armed_ns,
+                       expires_ns, persistent, account_subject, revoked
+                  FROM entity_live_grants
+                 WHERE account_id = ?
+                """,
+                (aid,),
+            ).fetchone()
+            if (
+                is_persistent
+                and existing is not None
+                and not bool(existing["revoked"])
+                and bool(existing["persistent"])
+                and str(existing["operator"]) == op
+                and str(existing["parent_profile_digest"]) == parent_digest
+                and (
+                    None
+                    if existing["account_subject"] is None
+                    else str(existing["account_subject"])
+                )
+                == current_subject
+            ):
+                if issued != int(existing["issued_ns"]) and not (
+                    0 <= now - issued <= MAX_LIVE_AUTH_ISSUANCE_SKEW_NS
+                ):
+                    raise RiskError("live_authorization_stale_issuance", aid)
+                db.execute(
+                    "UPDATE entity_live_grants SET updated_ns = ? WHERE account_id = ?",
+                    (now, aid),
+                )
+                self._record_live_grant_audit_tx(
+                    db,
+                    action="authorize_persistent_idempotent",
+                    account_id=aid,
+                    environment="live",
+                    operator=op,
+                    parent_profile_digest=parent_digest,
+                    account_subject=current_subject,
+                    persistent=True,
+                    issued_ns=int(existing["issued_ns"]),
+                    expires_ns=None,
+                    reason="idempotent_persistent_authorization",
+                    event_ns=now,
+                )
+                grant = LiveExecutionGrant(
+                    account_id=aid,
+                    operator=op,
+                    parent_profile_digest=parent_digest,
+                    issued_ns=int(existing["issued_ns"]),
+                    armed_ns=int(existing["armed_ns"]),
+                    expires_ns=None,
+                    monotonic_deadline_ns=None,
+                    persistent=True,
+                    account_subject=current_subject,
+                )
+                self._live_grants[aid] = grant
+                return grant
+
+            if not (0 <= now - issued <= MAX_LIVE_AUTH_ISSUANCE_SKEW_NS):
+                raise RiskError("live_authorization_stale_issuance", aid)
+
+            if is_persistent:
+                grant = LiveExecutionGrant(
+                    account_id=aid,
+                    operator=op,
+                    parent_profile_digest=parent_digest,
+                    issued_ns=issued,
+                    armed_ns=now,
+                    expires_ns=None,
+                    monotonic_deadline_ns=None,
+                    persistent=True,
+                    account_subject=current_subject,
+                )
+                db_expires = 0
+                audit_action = "authorize_persistent"
+                audit_reason = "persistent_authorization_enabled"
+            else:
+                assert ttl is not None
+                expires = issued + ttl
+                remaining = expires - now
+                if remaining <= 0:
+                    raise RiskError("live_authorization_expired", aid)
+                grant = LiveExecutionGrant(
+                    account_id=aid,
+                    operator=op,
+                    parent_profile_digest=parent_digest,
+                    issued_ns=issued,
+                    armed_ns=now,
+                    expires_ns=expires,
+                    monotonic_deadline_ns=time.monotonic_ns() + remaining,
+                    persistent=False,
+                    account_subject=current_subject,
+                )
+                db_expires = expires
+                audit_action = "authorize_temporary"
+                audit_reason = "temporary_authorization_enabled"
+
+            db.execute(
+                """
+                INSERT INTO entity_live_grants (
+                    account_id, operator, parent_profile_digest,
+                    issued_ns, armed_ns, expires_ns, persistent,
+                    account_subject, revoked, updated_ns
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                ON CONFLICT(account_id) DO UPDATE SET
+                    operator = excluded.operator,
+                    parent_profile_digest = excluded.parent_profile_digest,
+                    issued_ns = excluded.issued_ns,
+                    armed_ns = excluded.armed_ns,
+                    expires_ns = excluded.expires_ns,
+                    persistent = excluded.persistent,
+                    account_subject = excluded.account_subject,
+                    revoked = 0,
+                    updated_ns = excluded.updated_ns
+                """,
+                (
+                    aid,
+                    grant.operator,
+                    grant.parent_profile_digest,
+                    grant.issued_ns,
+                    grant.armed_ns,
+                    db_expires,
+                    int(grant.persistent),
+                    grant.account_subject,
+                    now,
+                ),
+            )
+            self._record_live_grant_audit_tx(
+                db,
+                action=audit_action,
                 account_id=aid,
-                operator=op,
-                parent_profile_digest=row["risk_profile_digest"],
-                issued_ns=issued,
-                armed_ns=now,
-                expires_ns=expires,
-                monotonic_deadline_ns=time.monotonic_ns() + remaining,
+                environment="live",
+                operator=grant.operator,
+                parent_profile_digest=grant.parent_profile_digest,
+                account_subject=grant.account_subject,
+                persistent=grant.persistent,
+                issued_ns=grant.issued_ns,
+                expires_ns=grant.expires_ns,
+                reason=audit_reason,
+                event_ns=now,
             )
             self._live_grants[aid] = grant
             return grant
 
     def revoke_live_execution(
-        self, account_id: str, *, now_ns: int | None = None
+        self,
+        account_id: str,
+        *,
+        operator: str = "operator",
+        reason: str = "operator_revoked",
+        now_ns: int | None = None,
     ) -> None:
         aid = validate_account_alias(account_id)
+        op = validate_ref(operator, field="operator")
+        reason_text = str(reason) if reason else "operator_revoked"
         ts = (
             time.time_ns()
             if now_ns is None
             else exact_int(now_ns, field="now_ns", min_value=1)
         )
         with self._immediate_tx() as db:
+            ent = db.execute(
+                "SELECT environment, risk_profile_digest FROM entity_accounts WHERE account_id = ?",
+                (aid,),
+            ).fetchone()
+            existing = db.execute(
+                """
+                SELECT operator, parent_profile_digest, issued_ns, expires_ns,
+                       persistent, account_subject, revoked
+                  FROM entity_live_grants
+                 WHERE account_id = ?
+                """,
+                (aid,),
+            ).fetchone()
+            was_active = (aid in self._live_grants) or (
+                existing is not None and not bool(existing["revoked"])
+            )
             self._live_grants.pop(aid, None)
+            db.execute(
+                "UPDATE entity_live_grants SET revoked = 1, updated_ns = ? WHERE account_id = ?",
+                (ts, aid),
+            )
             db.execute(
                 "UPDATE virtual_sub_accounts SET execution_enabled = 0, updated_ns = ? WHERE account_id = ?",
                 (ts, aid),
@@ -1528,6 +1960,46 @@ class SubAccountRiskEngine:
             db.execute(
                 "UPDATE entity_accounts SET execution_enabled = 0, updated_ns = ? WHERE account_id = ?",
                 (ts, aid),
+            )
+            env = str(ent["environment"]) if ent is not None else "live"
+            subject = (
+                (
+                    None
+                    if existing["account_subject"] is None
+                    else str(existing["account_subject"])
+                )
+                if existing is not None
+                else self._bound_account_subject_tx(db, aid)
+            )
+            self._record_live_grant_audit_tx(
+                db,
+                action="revoke" if was_active else "revoke_idempotent",
+                account_id=aid,
+                environment=env,
+                operator=op,
+                parent_profile_digest=(
+                    str(existing["parent_profile_digest"])
+                    if existing is not None
+                    else (
+                        None
+                        if ent is None or ent["risk_profile_digest"] is None
+                        else str(ent["risk_profile_digest"])
+                    )
+                ),
+                account_subject=subject,
+                persistent=bool(existing["persistent"])
+                if existing is not None
+                else False,
+                issued_ns=(
+                    int(existing["issued_ns"]) if existing is not None else None
+                ),
+                expires_ns=(
+                    None
+                    if existing is None or bool(existing["persistent"])
+                    else int(existing["expires_ns"])
+                ),
+                reason=reason_text,
+                event_ns=ts,
             )
 
     def set_entity_execution_enabled(
@@ -2647,7 +3119,11 @@ class SubAccountRiskEngine:
             return self._load_entity_ledger_tx(db, aid)
 
     def inspect_scope_state(
-        self, account_id: str, sub_account_id: str | None = None
+        self,
+        account_id: str,
+        sub_account_id: str | None = None,
+        *,
+        now_ns: int | None = None,
     ) -> ScopeExecutionSnapshot:
         aid = validate_account_alias(account_id)
         sid = (
@@ -2655,7 +3131,11 @@ class SubAccountRiskEngine:
             if sub_account_id is None
             else validate_account_alias(sub_account_id, field="sub_account_id")
         )
-        now = time.time_ns()
+        now = (
+            time.time_ns()
+            if now_ns is None
+            else exact_int(now_ns, field="now_ns", min_value=1)
+        )
         with self._immediate_tx() as db:
             ent_row = self._require_entity_row_tx(db, aid)
             ledger = self._load_entity_ledger_tx(db, aid)
@@ -2664,6 +3144,18 @@ class SubAccountRiskEngine:
             live_ok = (
                 ent_row["environment"] == "live"
                 and self._check_live_grant_for_order_tx(db, aid, now, now) is None
+            )
+            active_grant = self._live_grants.get(aid) if live_ok else None
+            live_persistent = bool(active_grant.persistent) if active_grant else False
+            live_mode = (
+                ("persistent" if live_persistent else "temporary")
+                if active_grant is not None
+                else "none"
+            )
+            live_expires = (
+                None
+                if active_grant is None or live_persistent
+                else active_grant.expires_ns
             )
 
             if sid is None:
@@ -2697,6 +3189,9 @@ class SubAccountRiskEngine:
                     equity_peak=exact_decimal(
                         ent_row["equity_peak"], field="equity_peak"
                     ),
+                    live_grant_persistent=live_persistent,
+                    live_grant_mode=live_mode,
+                    live_grant_expires_ns=live_expires,
                 )
 
             sub_row = db.execute(
@@ -2728,6 +3223,47 @@ class SubAccountRiskEngine:
                 reserved_cash=sub.reserved_cash,
                 equity=sub.equity,
                 equity_peak=exact_decimal(sub_row["equity_peak"], field="equity_peak"),
+                live_grant_persistent=live_persistent,
+                live_grant_mode=live_mode,
+                live_grant_expires_ns=live_expires,
+            )
+
+    def list_live_grant_history(
+        self, *, account_id: str | None = None
+    ) -> tuple[dict[str, object], ...]:
+        clauses: list[str] = []
+        params: list[object] = []
+        if account_id is not None:
+            clauses.append("account_id = ?")
+            params.append(validate_account_alias(account_id))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._immediate_tx() as db:
+            if not self._has_table_tx(db, "entity_live_grant_history"):
+                return ()
+            rows = db.execute(
+                f"SELECT * FROM entity_live_grant_history {where} ORDER BY history_id ASC",
+                params,
+            ).fetchall()
+            return tuple(
+                {
+                    "history_id": int(r["history_id"]),
+                    "action": str(r["action"]),
+                    "account_id": str(r["account_id"]),
+                    "environment": str(r["environment"]),
+                    "operator": str(r["operator"]),
+                    "parent_profile_digest": r["parent_profile_digest"],
+                    "account_subject": r["account_subject"],
+                    "persistent": bool(r["persistent"]),
+                    "issued_ns": None
+                    if r["issued_ns"] is None
+                    else int(r["issued_ns"]),
+                    "expires_ns": (
+                        None if r["expires_ns"] is None else int(r["expires_ns"])
+                    ),
+                    "reason": str(r["reason"]),
+                    "event_ns": int(r["event_ns"]),
+                }
+                for r in rows
             )
 
     def list_audit_log(
@@ -2956,16 +3492,83 @@ class SubAccountRiskEngine:
         now_ns: int,
         signal_ns: int,
     ) -> str | None:
-        grant = self._live_grants.get(account_id)
-        if grant is None:
-            return "live_authorization_missing"
+        db_row = None
+        if self._has_table_tx(db, "entity_live_grants"):
+            db_row = db.execute(
+                """
+                SELECT operator, parent_profile_digest, issued_ns, armed_ns,
+                       expires_ns, persistent, account_subject, revoked
+                  FROM entity_live_grants
+                 WHERE account_id = ?
+                """,
+                (account_id,),
+            ).fetchone()
+        grant: LiveExecutionGrant | None
+        if db_row is not None:
+            if bool(db_row["revoked"]):
+                self._live_grants.pop(account_id, None)
+                return "live_authorization_missing"
+            if bool(db_row["persistent"]):
+                grant = LiveExecutionGrant(
+                    account_id=account_id,
+                    operator=str(db_row["operator"]),
+                    parent_profile_digest=str(db_row["parent_profile_digest"]),
+                    issued_ns=int(db_row["issued_ns"]),
+                    armed_ns=int(db_row["armed_ns"]),
+                    expires_ns=None,
+                    monotonic_deadline_ns=None,
+                    persistent=True,
+                    account_subject=(
+                        None
+                        if db_row["account_subject"] is None
+                        else str(db_row["account_subject"])
+                    ),
+                )
+            else:
+                in_mem = self._live_grants.get(account_id)
+                if (
+                    in_mem is None
+                    or in_mem.persistent
+                    or in_mem.issued_ns != int(db_row["issued_ns"])
+                ):
+                    return "live_authorization_missing"
+                grant = in_mem
+        else:
+            grant = self._live_grants.get(account_id)
+            if grant is None:
+                return "live_authorization_missing"
+
         ent = self._require_entity_row_tx(db, account_id)
         if ent["risk_profile_digest"] != grant.parent_profile_digest:
+            self._live_grants.pop(account_id, None)
             return "live_authorization_profile_changed"
-        if not (grant.armed_ns <= now_ns < grant.expires_ns):
-            return "live_authorization_expired"
-        if time.monotonic_ns() >= grant.monotonic_deadline_ns:
-            return "live_authorization_expired"
+
+        bound_subject = self._bound_account_subject_tx(db, account_id)
+        if grant.account_subject is not None and bound_subject != grant.account_subject:
+            self._live_grants.pop(account_id, None)
+            return "live_authorization_account_changed"
+        if (
+            grant.persistent
+            and grant.account_subject is None
+            and bound_subject is not None
+        ):
+            self._live_grants.pop(account_id, None)
+            return "live_authorization_account_changed"
+
+        if grant.persistent:
+            if now_ns < grant.armed_ns:
+                return "live_authorization_missing"
+            self._live_grants[account_id] = grant
+        else:
+            if grant.expires_ns is None or not (
+                grant.armed_ns <= now_ns < grant.expires_ns
+            ):
+                return "live_authorization_expired"
+            if (
+                grant.monotonic_deadline_ns is None
+                or time.monotonic_ns() >= grant.monotonic_deadline_ns
+            ):
+                return "live_authorization_expired"
         if signal_ns < grant.armed_ns:
             return "live_preapproval_signal"
         return None
