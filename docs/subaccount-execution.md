@@ -6,7 +6,10 @@
 
 本手册说明单实体账户内多策略虚拟子账户委托协调器（[subaccount_coordinator.py](../python/fertile_finance/runtime/subaccount_coordinator.py)）、Paper 与 Live 联合对账模块（[subaccount_reconcile.py](../python/fertile_finance/runtime/accounts/subaccount_reconcile.py)）以及供已认证本机 Web 网关调用的回环查询与控制接口（[subaccounts.rs](../crates/finance-api/src/accounts/subaccounts.rs)）。全链路金额、股数、分配比例、手续费、滑点、损益与风控边界均采用精确 `Decimal`、`int` 或 `MoneyText` 十进制文本，严禁 `float`、`f32` 或 `f64`。
 
-主机通过[受管双通道](accounts.md#生产机双通道)核对 IBKR 身份并登记实体。首次建账不授予任何执行许可。已核验的原始身份映射到稳定的匿名别名。资金不足以核验时新建零本金账户并等待对账。再次登录不覆盖既有分配、风险或持仓。Live 首次执行预检需要持有者另外核对实体、策略、资金、合约和报价授权。
+主机通过[受管双通道](accounts.md#生产机双通道)核对 IBKR 身份并登记实体。首次建账不授予任何执行许可。已核验的原始身份（如 `DU***`、`U***`）映射到稳定的匿名别名。不满足美元现金建账条件（如 Margin 保证金账户）或快照证据不足时，实体以 `verified_capital = "0"` 占位建账，同时在 `entity_broker_snapshots` 独立持久化券商只读估值快照与未核验原因，绝不把 Margin `NetLiquidation`、`AvailableFunds` 或 `ExcessLiquidity` 计入策略可分配本金。再次登录或只读刷新不覆盖既有分配、风控或持仓，也不开启交易。Live 首次执行预检需要持有者另外核对实体、策略、资金、合约和报价授权。
+
+- **独立券商只读估值（`EntityBrokerValuationView`）**：按实体与 `paper | live` 通道严格隔离输出 `freshness`（`fresh | stale | missing`，显式区分快照缺失、快照过期与真实零值 `"0"`）、`complete` 与 `missing_fields`、账户类型 `account_type`、基币 `base_currency`、`net_liquidation`（支持正值、`"0"` 与负净值）、`cash_balance`（`TotalCashValue`，支持 Margin 负现金）、`settled_cash`、`available_funds`、`excess_liquidity`、`unrealized_pnl`、持仓数、挂单数及 UTC `as_of_ms` / `max_age_ms`。`finance-api` 读取实体时会将 `subaccounts.sqlite3` 与 `private-accounts/ledger.sqlite3` 中同别名且 `mode == environment` 的更新活动 IBKR 快照只读合并，跨通道快照绝不串用。
+- **初始资金核验与双状态分离（`EntityFundingVerificationView` / `EntityReconciliationView`）**：`initial_funding` 明确给出 `status`（`verified | unverified`）、`verified`、原因码 `reason`（如 `account_type_not_cash`、`snapshot_missing`、`snapshot_incomplete`、`snapshot_stale`、`non_usd_base_currency`、`zero_cash_balance` 等）及说明 `message`。`reconciliation` 将内部资金树守恒（`invariant_holds` 与 `internal_tree_status`：`balanced | zero_capital_placeholder | imbalanced`）同券商对账状态（`broker_reconciled` 与 `broker_status`：`reconciled | unverified_funding | pending_broker_snapshot | stale_broker_snapshot | discrepancy | quarantined`）显式分离；零本金未核验实体在 `EntityAccountView.block_reasons` 与 `SubAccountRiskEngine.evaluate_and_reserve` 中以 `initial_funding_unverified` 阻断发单，不会被 `0 == 0` 误判为已与券商对齐，也不会混报为无原因的 `entity_reconciliation_conflict`。
 
 ## 从账户绑定运行
 
@@ -155,9 +158,10 @@ flowchart TD
 
 | 方法与路径 | `operationId` | 职责与安全约束 |
 | --- | --- | --- |
-| `GET /api/v1/accounts/subaccounts` | `subaccount_overview` | 按账户别名升序返回符合过滤条件的全部实体，查询全局 `stop_new_orders` 围栏及实体账户与虚拟子账户总览（连接状态、资金分配、风控版本与占用率、最新信号、执行模式与阻断原因、对账状态） |
+| `GET /api/v1/accounts/subaccounts` | `subaccount_overview` | 按账户别名升序返回符合过滤条件的全部实体，查询全局 `stop_new_orders` 围栏及实体账户与虚拟子账户总览（连接状态、独立券商只读估值 `broker_valuation`、初始资金核验 `initial_funding`、资金分配、风控版本与占用率、最新信号、执行模式与阻断原因、分离的内部资金树与券商对账状态） |
 | `GET /api/v1/accounts/subaccounts/{account_id}` | `subaccount_entity_detail` | 从同一快照查询指定实体账户的全部在途协调父单和活跃预留、近期分摊成交明细、风控与冲突暂缓审计历史，以及五口径归因拆解 |
-| `POST /api/v1/accounts/subaccounts/entities` | `subaccount_upsert_entity` | 创建或更新实体账户核实资金与连接预检摘要，新建始终默认 `execution_enabled = false`，拒绝低于已分配总额的缩资 |
+| `POST /api/v1/accounts/subaccounts/entities` | `subaccount_upsert_entity` | 创建或更新实体账户核实资金、连接预检摘要、可选初始资金核验原因与初始券商只读估值快照，新建始终默认 `execution_enabled = false`，拒绝低于已分配总额的缩资 |
+| `POST /api/v1/accounts/subaccounts/{account_id}/broker-valuation` | `subaccount_record_broker_valuation` | 为已存在实体更新只读券商估值快照（保留负 `NetLiquidation` 与负现金，拒绝回退时间戳与 JSON 浮点数），不修改 `verified_capital`、子账户分配或执行开关 |
 | `POST /api/v1/accounts/subaccounts/{account_id}/allocations` | `subaccount_allocate` | 创建虚拟子账户并执行固定金额（`fixed`）或精确比例（`ratios`）分配，超额分配返回 `409 over_allocation`，调减时核对可用现金，调减后低于在途预留加持仓成本返回 `409 allocation_below_committed` |
 | `POST /api/v1/accounts/subaccounts/{account_id}/bindings` | `subaccount_bind_profile_or_strategy` | 支持 `dry_run` 无副作用预览或正式绑定父/子 `RiskProfile`（严格校验父子支配关系）与初始策略版本（默认进入 `signal_only`） |
 | `POST /api/v1/execution/subaccounts/{account_id}/mode` | `subaccount_set_execution_mode` | 切换 `disabled` / `signal_only` / `execution_enabled`；开启 Live 必须具备通过的预检、只读行情网关确认及未过期的 `live_grant` |

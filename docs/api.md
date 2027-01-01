@@ -38,8 +38,8 @@ FERTILE_PROFILE=cloudbox cargo run --locked -p finance-api
 
 开启 `FERTILE_ENABLE_ACCOUNTS=1` 后只能监听回环地址，面向经过管理员校验的 web 进程，拒绝浏览器 Origin 和 Sec-Fetch-Mode。只读接口均返回 `private, no-store`，不接受交易操作。配置和计算口径见[账户手册](accounts.md)。
 
-- `GET /api/v1/accounts` 可按 account 别名选择，默认列出全部启用账户。未配置返回 disconnected。每项提供账户类型、渠道、币种、权益、资金、持仓、匹配差异、统计归因和历史。超过三倍轮询周期标记 stale，采集失败标记 error。模拟与回测以刷新时间判断新鲜度。
-- `AccountDay` 的 `net_cash_flow` 和 `twr_return_pct` 表示本期净流量与累计时间加权收益率。`GET /api/v1/accounts/subaccounts/{account_id}` 支持 `daily_sub_account_id`、`daily_limit`、`daily_after`，按 `daily_attribution_next_cursor` 读取更早的 `daily_attribution_series`。[估值与逐日归因口径](research-views.md#血缘期权账户与缺口)
+- `GET /api/v1/accounts` 可按 account 别名选择，默认列出全部启用账户。未配置返回 disconnected。每项提供账户类型、渠道、币种、权益、资金（含可选精确十进制 `settled_cash` 与 `excess_liquidity`，保留负净值与 Margin 负现金）、持仓、匹配差异、统计归因和历史。超过三倍轮询周期标记 stale，采集失败标记 error。模拟与回测以刷新时间判断新鲜度。
+- `AccountDay` 的 `net_cash_flow` 和 `twr_return_pct` 表示本期净流量与累计时间加权收益率。`GET /api/v1/accounts/subaccounts` 与 `GET /api/v1/accounts/subaccounts/{account_id}` 在 `EntityAccountView` 上独立输出券商只读估值 `broker_valuation`（`EntityBrokerValuationView`：`freshness` 为 `fresh | stale | missing`、`complete`、`missing_fields`、带符号 `net_liquidation`、`base_currency`、`cash_balance`、`settled_cash`、`available_funds`、`excess_liquidity`、`unrealized_pnl` 与 UTC `as_of_ms`）和初始资金核验 `initial_funding`（`EntityFundingVerificationView`），并在 `EntityReconciliationView` 中分离 `internal_tree_status` 与 `broker_reconciled` / `broker_status`；`POST /api/v1/accounts/subaccounts/{account_id}/broker-valuation` 仅更新只读券商估值快照，不改变策略可分配本金或执行开关。详情接口支持 `daily_sub_account_id`、`daily_limit`、`daily_after`，按 `daily_attribution_next_cursor` 读取更早的 `daily_attribution_series`。[估值与逐日归因口径](research-views.md#血缘期权账户与缺口)
 
 - `GET /api/v1/accounts/activity` 必填 account 和 kind。trade 为匹配批次，fill 为原始成交对应的规范化记录，order 为 Paper 对账，flow 为资金流水，group 为手工指定组合。可选 symbol、strategy、group_id、from_ms（含）、until_ms（不含）、limit（1～100，默认 50）、cursor。UTC 毫秒和事件号降序，沿相同过滤条件传回 next_cursor。非法查询、禁用或缺失的账户、异常存储分别返回 400、404、503。
 - 金额、数量和收益率使用十进制字符串，可为 null 表示尚无法确认。不得对不同币种或不同交易模式直接求和。导出不含原始账户、交易密钥、供应商会话或字节报文。

@@ -6,10 +6,16 @@ use utoipa::ToSchema;
 
 // Allocation fractions can have up to 32 decimal places. Preserve the ledger's
 // exact representation instead of silently rounding via a narrower decimal.
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(try_from = "String")]
 #[schema(value_type=String, pattern=r"^-?(0|[1-9][0-9]{0,47})(\.[0-9]{1,32})?$")]
 pub(crate) struct MoneyText(String);
+
+impl MoneyText {
+    pub(super) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
 
 impl TryFrom<String> for MoneyText {
     type Error = &'static str;
@@ -47,8 +53,12 @@ pub(crate) struct AccountSummary {
     pub(super) period_start_ms: Option<i64>,
     pub(super) equity: Option<MoneyText>,
     pub(super) cash: Option<MoneyText>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) settled_cash: Option<MoneyText>,
     pub(super) margin_used: Option<MoneyText>,
     pub(super) margin_available: Option<MoneyText>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) excess_liquidity: Option<MoneyText>,
     pub(super) unrealized: Option<MoneyText>,
     pub(super) realized: Option<MoneyText>,
     pub(super) known_fees: Option<MoneyText>,

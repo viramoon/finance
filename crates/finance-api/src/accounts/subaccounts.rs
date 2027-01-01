@@ -27,7 +27,13 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use rustix::fs::{AtFlags, FileType, statat};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt, path::Path, sync::LazyLock};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    sync::LazyLock,
+};
 use utoipa::{IntoParams, ToSchema};
 
 const SUB_DIR: &str = "private-subaccounts";
@@ -36,6 +42,7 @@ const MAX_CONTROL_BODY: usize = 65_536;
 const SCALE_DECIMALS: usize = 32;
 const MAX_LIVE_TTL_NS: i64 = 8 * 3600 * 1_000_000_000;
 const MAX_LIVE_SKEW_NS: i64 = 30 * 1_000_000_000;
+const DEFAULT_BROKER_SNAPSHOT_MAX_AGE_MS: i64 = 360_000;
 const EXTERNAL_BUCKET_ID: &str = "__external_unassigned__";
 
 const FULL_SCHEMA_SQL: &str = r#"
@@ -217,6 +224,27 @@ CREATE TABLE IF NOT EXISTS entity_connection_status (
     preflight_digest TEXT,
     preflight_at_ns INTEGER,
     last_heartbeat_ns INTEGER,
+    updated_ns INTEGER NOT NULL,
+    FOREIGN KEY (account_id) REFERENCES entity_accounts(account_id)
+);
+
+CREATE TABLE IF NOT EXISTS entity_broker_snapshots (
+    account_id TEXT PRIMARY KEY,
+    account_type TEXT,
+    base_currency TEXT,
+    net_liquidation TEXT,
+    cash_balance TEXT,
+    settled_cash TEXT,
+    available_funds TEXT,
+    excess_liquidity TEXT,
+    unrealized_pnl TEXT,
+    position_count INTEGER,
+    open_order_count INTEGER,
+    as_of_ms INTEGER,
+    max_age_ms INTEGER NOT NULL DEFAULT 360000,
+    funding_verified INTEGER NOT NULL DEFAULT 0,
+    funding_unverified_reason TEXT,
+    broker_reconciled INTEGER NOT NULL DEFAULT 0,
     updated_ns INTEGER NOT NULL,
     FOREIGN KEY (account_id) REFERENCES entity_accounts(account_id)
 );
@@ -413,9 +441,7 @@ impl ScaledDec {
     }
 
     fn from_money(m: &MoneyText) -> Result<Self, &'static str> {
-        let val = serde_json::to_value(m).map_err(|_| "invalid money json")?;
-        let text = val.as_str().ok_or("money must serialize to string")?;
-        Self::parse(text)
+        Self::parse(m.as_str())
     }
 
     fn is_zero(&self) -> bool {
@@ -819,9 +845,53 @@ pub struct VirtualSubAccountView {
 
 #[derive(Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
+pub struct EntityBrokerValuationView {
+    /// "fresh", "stale", or "missing". Distinguishes missing/expired snapshots from true "0".
+    pub freshness: String,
+    /// True when snapshot is non-missing and includes account_type, base_currency, net_liquidation,
+    /// cash_balance, available_funds, and excess_liquidity.
+    pub complete: bool,
+    pub missing_fields: Vec<String>,
+    pub account_type: Option<String>,
+    pub base_currency: Option<String>,
+    pub as_of_ms: Option<i64>,
+    pub max_age_ms: i64,
+    /// Broker NetLiquidation in base_currency (preserves positive, "0", and negative equity).
+    pub net_liquidation: Option<MoneyText>,
+    /// Broker TotalCashValue in base_currency (preserves negative Margin cash).
+    pub cash_balance: Option<MoneyText>,
+    pub settled_cash: Option<MoneyText>,
+    pub available_funds: Option<MoneyText>,
+    pub excess_liquidity: Option<MoneyText>,
+    pub unrealized_pnl: Option<MoneyText>,
+    pub position_count: Option<u64>,
+    pub open_order_count: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EntityFundingVerificationView {
+    /// "verified" or "unverified"
+    pub status: String,
+    pub verified: bool,
+    /// Machine-readable reason when initial funding is unverified (e.g. "account_type_not_cash").
+    pub reason: Option<String>,
+    /// Operator-facing ASCII summary distinguishing Cash capital eligibility from broker valuation.
+    pub message: String,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct EntityReconciliationView {
     pub clean: bool,
     pub invariant_holds: bool,
+    /// Internal capital-tree conservation status: "balanced", "zero_capital_placeholder", or "imbalanced".
+    pub internal_tree_status: String,
+    /// True only when verified internal ledger capital/positions are reconciled with a fresh broker snapshot.
+    pub broker_reconciled: bool,
+    /// Broker reconciliation status: "reconciled", "unverified_funding", "pending_broker_snapshot",
+    /// "stale_broker_snapshot", "discrepancy", or "quarantined".
+    pub broker_status: String,
     pub reason: Option<String>,
     pub external_quarantined: bool,
     pub quarantined_symbols: Vec<String>,
@@ -838,6 +908,8 @@ pub struct EntityAccountView {
     pub currency: String,
     pub portfolio_mode: String,
     pub connection: EntityConnectionView,
+    pub broker_valuation: EntityBrokerValuationView,
+    pub initial_funding: EntityFundingVerificationView,
     pub verified_capital: MoneyText,
     pub allocated_capital: MoneyText,
     pub unallocated_cash: MoneyText,
@@ -1015,6 +1087,46 @@ pub struct UpsertEntityAccountRequest {
     pub preflight_passed: Option<bool>,
     #[serde(default)]
     pub preflight_digest: Option<String>,
+    #[serde(default)]
+    pub initial_funding_verified: Option<bool>,
+    #[serde(default, alias = "initial_funding_unverified_reason")]
+    pub initial_funding_reason: Option<String>,
+    #[serde(default)]
+    pub broker_reconciled: Option<bool>,
+    #[serde(default)]
+    pub broker_valuation: Option<RecordBrokerValuationRequest>,
+}
+
+#[derive(Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RecordBrokerValuationRequest {
+    #[serde(default)]
+    pub account_type: Option<String>,
+    #[serde(default)]
+    pub base_currency: Option<String>,
+    #[serde(default)]
+    pub net_liquidation: Option<MoneyText>,
+    #[serde(default)]
+    pub cash_balance: Option<MoneyText>,
+    #[serde(default)]
+    pub settled_cash: Option<MoneyText>,
+    #[serde(default)]
+    pub available_funds: Option<MoneyText>,
+    #[serde(default)]
+    pub excess_liquidity: Option<MoneyText>,
+    #[serde(default)]
+    pub unrealized_pnl: Option<MoneyText>,
+    #[serde(default)]
+    pub position_count: Option<u64>,
+    #[serde(default)]
+    pub open_order_count: Option<u64>,
+    pub as_of_ms: i64,
+    #[serde(default)]
+    pub max_age_ms: Option<i64>,
+    #[serde(default, alias = "initial_funding_unverified_reason")]
+    pub initial_funding_reason: Option<String>,
+    #[serde(default)]
+    pub broker_reconciled: Option<bool>,
 }
 
 fn default_true() -> bool {
@@ -1850,8 +1962,391 @@ fn open_buy_exposure(
     Ok(pending)
 }
 
+fn initial_funding_unverified_message(reason: &str) -> Option<&'static str> {
+    Some(match reason {
+        "account_type_not_cash" => "Margin account is ineligible for automatic USD cash onboarding",
+        "non_usd_base_currency" => {
+            "Non-USD base currency is ineligible for automatic USD cash onboarding"
+        }
+        "read_only_unverified" => "Gateway read-only API attestation is missing or unverified",
+        "snapshot_missing" => "Broker account valuation snapshot has not been recorded yet",
+        "snapshot_stale" => "Broker account valuation snapshot is stale beyond max age",
+        "snapshot_incomplete" => {
+            "Broker account snapshot is missing required type currency or balance tags"
+        }
+        "account_not_ready" => "Broker reported account not ready during initial funding check",
+        "foreign_currency_balance_present" => {
+            "Foreign currency balance prevents automatic USD cash onboarding"
+        }
+        "existing_positions_present" => {
+            "Pre-existing broker positions prevent automatic cash capital seeding"
+        }
+        "open_orders_present" => {
+            "Open broker orders prevent automatic initial cash capital seeding"
+        }
+        "margin_requirement_present" => {
+            "Non-zero initial margin requirement prevents cash capital seeding"
+        }
+        "zero_cash_balance" => "Broker reported zero cash balance so allocatable capital remains 0",
+        "negative_cash_balance" => {
+            "Broker reported negative cash balance so allocatable capital remains 0"
+        }
+        "cash_balances_unsettled_or_divergent" => {
+            "Net liquidation cash available funds and settled cash do not match"
+        }
+        "unverified_placeholder" => "Initial allocatable cash capital has not been verified yet",
+        _ => return None,
+    })
+}
+
+struct ResolvedBrokerState {
+    broker_valuation: EntityBrokerValuationView,
+    initial_funding: EntityFundingVerificationView,
+    internal_tree_status: String,
+    broker_reconciled: bool,
+    broker_status: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_entity_broker_state(
+    db: &Connection,
+    root: Option<&Path>,
+    account_id: &str,
+    environment: &str,
+    entity_currency: &str,
+    verified_cap: &ScaledDec,
+    entity_cash: &ScaledDec,
+    invariant_holds: bool,
+    rec_clean: bool,
+    rec_reason: Option<&str>,
+    ext_quarantined: bool,
+    quarantined_symbols: &[String],
+    internal_open_symbols: u64,
+    has_active_reservations: bool,
+    current_ns: i64,
+) -> Result<ResolvedBrokerState, ApiError> {
+    #[derive(Default)]
+    struct StoredSnapshotRow {
+        account_type: Option<String>,
+        base_currency: Option<String>,
+        net_liquidation: Option<MoneyText>,
+        cash_balance: Option<MoneyText>,
+        settled_cash: Option<MoneyText>,
+        available_funds: Option<MoneyText>,
+        excess_liquidity: Option<MoneyText>,
+        unrealized_pnl: Option<MoneyText>,
+        position_count: Option<u64>,
+        open_order_count: Option<u64>,
+        as_of_ms: Option<i64>,
+        max_age_ms: Option<i64>,
+        funding_verified: bool,
+        funding_unverified_reason: Option<String>,
+        broker_reconciled: bool,
+    }
+
+    let parse_opt_money = |opt: Option<String>| -> Result<Option<MoneyText>, ApiError> {
+        opt.as_deref().map(parse_db_money).transpose()
+    };
+    let parse_opt_count = |opt: Option<i64>| -> Result<Option<u64>, ApiError> {
+        opt.map(|v| u64::try_from(v).map_err(|_| unavailable()))
+            .transpose()
+    };
+
+    let stored =
+        if read_store::has_table(db, "entity_broker_snapshots").map_err(|_| unavailable())? {
+            db.query_row(
+                "SELECT account_type, base_currency, net_liquidation, cash_balance,
+                    settled_cash, available_funds, excess_liquidity, unrealized_pnl,
+                    position_count, open_order_count, as_of_ms, max_age_ms,
+                    funding_verified, funding_unverified_reason, broker_reconciled
+               FROM entity_broker_snapshots WHERE account_id = ?1",
+                [account_id],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                        r.get::<_, Option<i64>>(8)?,
+                        r.get::<_, Option<i64>>(9)?,
+                        r.get::<_, Option<i64>>(10)?,
+                        r.get::<_, Option<i64>>(11)?,
+                        r.get::<_, i64>(12)? != 0,
+                        r.get::<_, Option<String>>(13)?,
+                        r.get::<_, i64>(14)? != 0,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|_| unavailable())?
+            .map(|row| -> Result<StoredSnapshotRow, ApiError> {
+                let account_type = match row.0.as_deref() {
+                    Some("cash") => Some("cash".to_owned()),
+                    Some("margin") => Some("margin".to_owned()),
+                    Some("unknown") | None => None,
+                    _ => return Err(unavailable()),
+                };
+                if let Some(ccy) = row.1.as_deref()
+                    && !valid_currency(ccy)
+                {
+                    return Err(unavailable());
+                }
+                if let Some(reason) = row.13.as_deref()
+                    && initial_funding_unverified_message(reason).is_none()
+                {
+                    return Err(unavailable());
+                }
+                Ok(StoredSnapshotRow {
+                    account_type,
+                    base_currency: row.1,
+                    net_liquidation: parse_opt_money(row.2)?,
+                    cash_balance: parse_opt_money(row.3)?,
+                    settled_cash: parse_opt_money(row.4)?,
+                    available_funds: parse_opt_money(row.5)?,
+                    excess_liquidity: parse_opt_money(row.6)?,
+                    unrealized_pnl: parse_opt_money(row.7)?,
+                    position_count: parse_opt_count(row.8)?,
+                    open_order_count: parse_opt_count(row.9)?,
+                    as_of_ms: row.10,
+                    max_age_ms: row.11,
+                    funding_verified: row.12,
+                    funding_unverified_reason: row.13,
+                    broker_reconciled: row.14,
+                })
+            })
+            .transpose()?
+            .unwrap_or_default()
+        } else {
+            StoredSnapshotRow::default()
+        };
+
+    let now_ms = current_ns.div_euclid(1_000_000);
+    let polled =
+        root.and_then(|r| super::load_ibkr_account_snapshot(r, account_id, environment, now_ms));
+
+    let mut account_type = stored.account_type;
+    let mut base_currency = stored.base_currency;
+    let mut net_liquidation = stored.net_liquidation;
+    let mut cash_balance = stored.cash_balance;
+    let mut settled_cash = stored.settled_cash;
+    let mut available_funds = stored.available_funds;
+    let mut excess_liquidity = stored.excess_liquidity;
+    let mut unrealized_pnl = stored.unrealized_pnl;
+    let mut position_count = stored.position_count;
+    let mut open_order_count = stored.open_order_count;
+    let mut as_of_ms = stored.as_of_ms;
+    let mut max_age_ms = stored
+        .max_age_ms
+        .filter(|v| (1_000..=86_400_000).contains(v))
+        .unwrap_or(DEFAULT_BROKER_SNAPSHOT_MAX_AGE_MS);
+    let mut force_stale = false;
+    let mut wiped_failure: Option<String> = None;
+
+    if let Some(p) = polled {
+        if let Some(p_stamp) = p.as_of_ms {
+            if as_of_ms.is_none_or(|s| p_stamp > s) {
+                account_type = p.account_type.or(account_type);
+                base_currency = Some(p.base_currency);
+                net_liquidation = p.net_liquidation;
+                cash_balance = p.cash_balance;
+                settled_cash = p.settled_cash;
+                available_funds = p.available_funds;
+                excess_liquidity = p.excess_liquidity;
+                unrealized_pnl = p.unrealized_pnl;
+                position_count = p.position_count;
+                open_order_count = None;
+                as_of_ms = Some(p_stamp);
+                max_age_ms = p.max_age_ms;
+                force_stale = p.stale;
+            } else if as_of_ms == Some(p_stamp) {
+                account_type = account_type.or(p.account_type);
+                base_currency = base_currency.or(Some(p.base_currency));
+                net_liquidation = net_liquidation.or(p.net_liquidation);
+                cash_balance = cash_balance.or(p.cash_balance);
+                settled_cash = settled_cash.or(p.settled_cash);
+                available_funds = available_funds.or(p.available_funds);
+                excess_liquidity = excess_liquidity.or(p.excess_liquidity);
+                unrealized_pnl = unrealized_pnl.or(p.unrealized_pnl);
+                position_count = position_count.or(p.position_count);
+                force_stale = p.stale;
+            }
+        } else if p.wiped_by_failure.is_some() && as_of_ms.is_none_or(|s| p.refreshed_ms > s) {
+            wiped_failure = p.wiped_by_failure;
+            account_type = p.account_type;
+            base_currency = Some(p.base_currency);
+            net_liquidation = None;
+            cash_balance = None;
+            settled_cash = None;
+            available_funds = None;
+            excess_liquidity = None;
+            unrealized_pnl = None;
+            position_count = None;
+            open_order_count = None;
+            as_of_ms = None;
+            max_age_ms = p.max_age_ms;
+        }
+    }
+
+    let freshness = match as_of_ms {
+        None => "missing".to_owned(),
+        Some(stamp)
+            if force_stale
+                || stamp > now_ms + 10_000
+                || now_ms.saturating_sub(stamp) > max_age_ms =>
+        {
+            "stale".to_owned()
+        }
+        Some(_) => "fresh".to_owned(),
+    };
+
+    let mut missing_fields = Vec::new();
+    if !matches!(account_type.as_deref(), Some("cash" | "margin")) {
+        missing_fields.push("account_type".to_owned());
+    }
+    if base_currency.is_none() {
+        missing_fields.push("base_currency".to_owned());
+    }
+    if net_liquidation.is_none() {
+        missing_fields.push("net_liquidation".to_owned());
+    }
+    if cash_balance.is_none() {
+        missing_fields.push("cash_balance".to_owned());
+    }
+    if available_funds.is_none() {
+        missing_fields.push("available_funds".to_owned());
+    }
+    if excess_liquidity.is_none() {
+        missing_fields.push("excess_liquidity".to_owned());
+    }
+    let complete = as_of_ms.is_some() && missing_fields.is_empty();
+
+    let cash_dec_opt = cash_balance
+        .as_ref()
+        .map(ScaledDec::from_money)
+        .transpose()
+        .map_err(|_| unavailable())?;
+
+    let initial_funding_verified = rec_reason != Some("initial_funding_unverified")
+        && (verified_cap.is_positive() || stored.funding_verified);
+
+    let initial_funding = if initial_funding_verified {
+        let message = if entity_currency == "USD" {
+            "Verified USD cash initial capital".to_owned()
+        } else {
+            format!("Verified {entity_currency} initial capital")
+        };
+        EntityFundingVerificationView {
+            status: "verified".to_owned(),
+            verified: true,
+            reason: None,
+            message,
+        }
+    } else {
+        let reason_code: &str = if wiped_failure.as_deref() == Some("read_only_required") {
+            "read_only_unverified"
+        } else if let Some(stored_r) = stored.funding_unverified_reason.as_deref()
+            && !matches!(stored_r, "unverified_placeholder" | "snapshot_missing")
+        {
+            stored_r
+        } else if account_type.as_deref() == Some("margin") {
+            "account_type_not_cash"
+        } else if base_currency.as_deref().is_some_and(|c| c != "USD") {
+            "non_usd_base_currency"
+        } else if freshness == "missing" {
+            "snapshot_missing"
+        } else if !complete {
+            "snapshot_incomplete"
+        } else if freshness == "stale" {
+            "snapshot_stale"
+        } else if cash_dec_opt.as_ref().is_some_and(ScaledDec::is_negative) {
+            "negative_cash_balance"
+        } else if cash_dec_opt.as_ref().is_some_and(ScaledDec::is_zero) {
+            "zero_cash_balance"
+        } else {
+            stored
+                .funding_unverified_reason
+                .as_deref()
+                .unwrap_or("unverified_placeholder")
+        };
+        let msg = initial_funding_unverified_message(reason_code).ok_or_else(unavailable)?;
+        EntityFundingVerificationView {
+            status: "unverified".to_owned(),
+            verified: false,
+            reason: Some(reason_code.to_owned()),
+            message: msg.to_owned(),
+        }
+    };
+
+    let internal_tree_status = if !invariant_holds {
+        "imbalanced".to_owned()
+    } else if !initial_funding_verified {
+        "zero_capital_placeholder".to_owned()
+    } else {
+        "balanced".to_owned()
+    };
+
+    let (broker_reconciled, broker_status) = if ext_quarantined || !quarantined_symbols.is_empty() {
+        (false, "quarantined".to_owned())
+    } else if !initial_funding_verified {
+        (false, "unverified_funding".to_owned())
+    } else if !rec_clean || !invariant_holds {
+        (false, "discrepancy".to_owned())
+    } else if freshness == "missing" {
+        if stored.broker_reconciled && wiped_failure.is_none() {
+            (true, "reconciled".to_owned())
+        } else {
+            (false, "pending_broker_snapshot".to_owned())
+        }
+    } else if freshness == "stale" {
+        (false, "stale_broker_snapshot".to_owned())
+    } else {
+        let cash_mismatch =
+            !has_active_reservations && cash_dec_opt.as_ref().is_some_and(|bc| bc != entity_cash);
+        let pos_mismatch = !has_active_reservations
+            && position_count.is_some_and(|pc| pc != internal_open_symbols);
+        if cash_mismatch || pos_mismatch {
+            (false, "discrepancy".to_owned())
+        } else if !complete && !stored.broker_reconciled {
+            (false, "pending_broker_snapshot".to_owned())
+        } else {
+            (true, "reconciled".to_owned())
+        }
+    };
+
+    let broker_valuation = EntityBrokerValuationView {
+        freshness,
+        complete,
+        missing_fields,
+        account_type,
+        base_currency,
+        as_of_ms,
+        max_age_ms,
+        net_liquidation,
+        cash_balance,
+        settled_cash,
+        available_funds,
+        excess_liquidity,
+        unrealized_pnl,
+        position_count,
+        open_order_count,
+    };
+
+    Ok(ResolvedBrokerState {
+        broker_valuation,
+        initial_funding,
+        internal_tree_status,
+        broker_reconciled,
+        broker_status,
+    })
+}
+
 fn load_entity_view(
     db: &Connection,
+    root: Option<&Path>,
     account_id: &str,
     current_ns: i64,
 ) -> Result<EntityAccountView, ApiError> {
@@ -1982,7 +2477,11 @@ fn load_entity_view(
     let ext_fees = ScaledDec::parse(&ext_fees_s).map_err(|_| unavailable())?;
     let ext_lots = load_bucket_lots(db, account_id, EXTERNAL_BUCKET_ID, &marks)?;
     let mut ext_pos_money = BTreeMap::new();
+    let mut open_symbol_set: BTreeSet<String> = BTreeSet::new();
     for (sym, q) in &ext_lots.qty_by_symbol {
+        if !q.is_zero() {
+            open_symbol_set.insert(sym.clone());
+        }
         ext_pos_money.insert(sym.clone(), q.to_money_text()?);
     }
 
@@ -2036,6 +2535,11 @@ fn load_entity_view(
 
         let child_prof = load_profile_opt(db, c_prof_id.as_deref(), c_prof_ver)?;
         let lots = load_bucket_lots(db, account_id, &sid, &marks)?;
+        for (sym, q) in &lots.qty_by_symbol {
+            if !q.is_zero() {
+                open_symbol_set.insert(sym.clone());
+            }
+        }
         let (sub_daily_orders, sub_daily_buy) =
             load_daily_usage(db, account_id, Some(&sid), &day_key)?;
 
@@ -2247,6 +2751,25 @@ fn load_entity_view(
         .and_then(|eq| eq.drawdown_bps_floor(&ent_peak))
         .map(|d| d.to_money_text())
         .transpose()?;
+    let has_active_reservations = !load_open_reservations(db, Some(account_id), None)?.is_empty();
+
+    let resolved_broker = resolve_entity_broker_state(
+        db,
+        root,
+        account_id,
+        &environment,
+        &currency,
+        &verified_cap,
+        &entity_cash,
+        invariant_holds,
+        rec_clean,
+        rec_reason.as_deref(),
+        ext_quarantined,
+        &quarantined_symbols,
+        open_symbol_set.len() as u64,
+        has_active_reservations,
+        current_ns,
+    )?;
 
     let mut ent_blocks = Vec::new();
     for f in &active_fences {
@@ -2261,7 +2784,11 @@ fn load_entity_view(
         ent_blocks.push("live_authorization_missing".to_owned());
     }
     if !rec_clean {
-        ent_blocks.push("entity_reconciliation_conflict".to_owned());
+        if rec_reason.as_deref() == Some("initial_funding_unverified") {
+            ent_blocks.push("initial_funding_unverified".to_owned());
+        } else {
+            ent_blocks.push("entity_reconciliation_conflict".to_owned());
+        }
     }
     if ext_quarantined {
         ent_blocks.push("external_unassigned_quarantine".to_owned());
@@ -2289,6 +2816,8 @@ fn load_entity_view(
         currency,
         portfolio_mode,
         connection,
+        broker_valuation: resolved_broker.broker_valuation,
+        initial_funding: resolved_broker.initial_funding,
         verified_capital: verified_cap.to_money_text()?,
         allocated_capital: sum_alloc.to_money_text()?,
         unallocated_cash: unalloc_cash.to_money_text()?,
@@ -2337,6 +2866,9 @@ fn load_entity_view(
         reconciliation: EntityReconciliationView {
             clean: rec_clean && invariant_holds && quarantined_symbols.is_empty(),
             invariant_holds,
+            internal_tree_status: resolved_broker.internal_tree_status,
+            broker_reconciled: resolved_broker.broker_reconciled,
+            broker_status: resolved_broker.broker_status,
             reason: rec_reason,
             external_quarantined: ext_quarantined,
             quarantined_symbols,
@@ -2409,7 +2941,7 @@ fn load_entity_detail_sync(
         .ok_or_else(|| not_found("unknown_entity_account", "No subaccount database"))?;
     // Parent legs and reservations must come from the same database snapshot.
     let db = db.unchecked_transaction().map_err(|_| unavailable())?;
-    let entity = load_entity_view(&db, account_id, current_ns)?;
+    let entity = load_entity_view(&db, Some(root), account_id, current_ns)?;
     let active_reservations = load_open_reservations(&db, Some(account_id), None)?;
 
     let mut open_orders = Vec::new();
@@ -2681,7 +3213,7 @@ fn load_overview_sync(
 
     let mut entities = Vec::with_capacity(ids.len());
     for id in ids {
-        entities.push(load_entity_view(&db, &id, current_ns)?);
+        entities.push(load_entity_view(&db, Some(root), &id, current_ns)?);
     }
     let state = if entities.is_empty() {
         "unconfigured".to_owned()
@@ -2732,6 +3264,34 @@ fn upsert_entity_sync(
             "verified_capital must be >= 0",
         ));
     }
+    if let Some(reason) = req.initial_funding_reason.as_deref()
+        && initial_funding_unverified_message(reason).is_none()
+    {
+        return Err(bad_request(
+            "invalid_unverified_reason",
+            "Unknown initial_funding_reason code",
+        ));
+    }
+    let explicit_unverified =
+        req.initial_funding_verified == Some(false) || req.initial_funding_reason.is_some();
+    if cap.is_positive() && explicit_unverified {
+        return Err(bad_request(
+            "contradictory_initial_funding",
+            "Positive verified_capital cannot be marked initial_funding_verified=false",
+        ));
+    }
+    if cap.is_zero() && req.initial_funding_verified == Some(true) {
+        return Err(bad_request(
+            "contradictory_initial_funding",
+            "Zero verified_capital cannot be marked initial_funding_verified=true",
+        ));
+    }
+    if !cap.is_positive() && req.broker_reconciled == Some(true) {
+        return Err(bad_request(
+            "contradictory_broker_reconciliation",
+            "Unverified zero-capital entity cannot be marked broker_reconciled=true",
+        ));
+    }
     let venue = req
         .venue
         .unwrap_or_else(|| format!("ibkr_{}", req.environment));
@@ -2751,18 +3311,19 @@ fn upsert_entity_sync(
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| unavailable())?;
-    let existing: Option<(String, String)> = tx
+    let existing: Option<(String, String, Option<String>)> = tx
         .query_row(
-            "SELECT environment, currency FROM entity_accounts WHERE account_id = ?1",
+            "SELECT environment, currency, reconciliation_reason
+               FROM entity_accounts WHERE account_id = ?1",
             [&req.account_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
         .map_err(|_| unavailable())?;
 
     let cap_str = cap.to_canonical_string();
     let day_key = utc_day_key(ts);
-    if let Some((old_env, old_cur)) = existing {
+    if let Some((old_env, old_cur, old_rec_reason)) = existing {
         if old_env != req.environment || old_cur != req.currency {
             return Err(conflict(
                 "entity_identity_immutable",
@@ -2787,11 +3348,20 @@ fn upsert_entity_sync(
                 "New verified_capital is below total allocated virtual sub-account capital",
             ));
         }
-        let snapshot = load_entity_view(&tx, &req.account_id, ts)?;
-        let (profile_id, version, day_start): (Option<String>,Option<i64>,String) = tx.query_row(
-            "SELECT risk_profile_id,risk_profile_version,day_start_equity FROM entity_accounts WHERE account_id=?1",
-            [&req.account_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
-        ).map_err(|_| unavailable())?;
+        let snapshot = load_entity_view(&tx, Some(root), &req.account_id, ts)?;
+        if snapshot.initial_funding.verified && explicit_unverified {
+            return Err(conflict(
+                "initial_funding_already_verified",
+                "Verified entity account cannot be reverted to unverified initial funding",
+            ));
+        }
+        let (profile_id, version, day_start): (Option<String>, Option<i64>, String) = tx
+            .query_row(
+                "SELECT risk_profile_id,risk_profile_version,day_start_equity FROM entity_accounts WHERE account_id=?1",
+                [&req.account_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|_| unavailable())?;
         if let Some(parent) = load_profile_opt(&tx, profile_id.as_deref(), version)? {
             let mut violations = validate_parent_against_capital(&parent, &cap);
             for child in &snapshot.sub_accounts {
@@ -2828,36 +3398,102 @@ fn upsert_entity_sync(
             .map_err(|_| unavailable())?
             .add(&delta);
         let new_unalloc = cap.sub(&sum_alloc);
-        tx.execute(
-            "UPDATE entity_accounts
-                SET verified_capital = ?1, unallocated_cash = ?2, updated_ns = ?3,
-                    equity_peak = ?5, day_start_equity = ?6
-              WHERE account_id = ?4",
-            params![
-                cap_str,
-                new_unalloc.to_canonical_string(),
-                ts,
-                req.account_id,
-                peak.to_canonical_string(),
-                start.to_canonical_string()
-            ],
-        )
-        .map_err(|_| unavailable())?;
+        let clear_unverified = cap.is_positive()
+            && old_rec_reason.as_deref() == Some("initial_funding_unverified")
+            && !snapshot.reconciliation.external_quarantined;
+        if clear_unverified {
+            tx.execute(
+                "UPDATE entity_accounts
+                    SET verified_capital = ?1, unallocated_cash = ?2, updated_ns = ?3,
+                        equity_peak = ?5, day_start_equity = ?6,
+                        reconciliation_clean = 1, reconciliation_reason = NULL
+                  WHERE account_id = ?4",
+                params![
+                    cap_str,
+                    new_unalloc.to_canonical_string(),
+                    ts,
+                    req.account_id,
+                    peak.to_canonical_string(),
+                    start.to_canonical_string()
+                ],
+            )
+            .map_err(|_| unavailable())?;
+        } else {
+            tx.execute(
+                "UPDATE entity_accounts
+                    SET verified_capital = ?1, unallocated_cash = ?2, updated_ns = ?3,
+                        equity_peak = ?5, day_start_equity = ?6
+                  WHERE account_id = ?4",
+                params![
+                    cap_str,
+                    new_unalloc.to_canonical_string(),
+                    ts,
+                    req.account_id,
+                    peak.to_canonical_string(),
+                    start.to_canonical_string()
+                ],
+            )
+            .map_err(|_| unavailable())?;
+        }
+        if cap.is_positive() {
+            let rec_param = req.broker_reconciled.map(i64::from);
+            tx.execute(
+                "INSERT INTO entity_broker_snapshots (
+                    account_id, funding_verified, funding_unverified_reason, broker_reconciled, updated_ns
+                 ) VALUES (?1, 1, NULL, COALESCE(?2, 0), ?3)
+                 ON CONFLICT(account_id) DO UPDATE SET
+                    funding_verified = 1,
+                    funding_unverified_reason = NULL,
+                    broker_reconciled = COALESCE(?2, entity_broker_snapshots.broker_reconciled),
+                    updated_ns = excluded.updated_ns",
+                params![req.account_id, rec_param, ts],
+            )
+            .map_err(|_| unavailable())?;
+        } else if explicit_unverified {
+            tx.execute(
+                "UPDATE entity_accounts
+                    SET reconciliation_clean = 0,
+                        reconciliation_reason = 'initial_funding_unverified',
+                        updated_ns = ?1
+                  WHERE account_id = ?2",
+                params![ts, req.account_id],
+            )
+            .map_err(|_| unavailable())?;
+            tx.execute(
+                "INSERT INTO entity_broker_snapshots (
+                    account_id, funding_verified, funding_unverified_reason, broker_reconciled, updated_ns
+                 ) VALUES (?1, 0, ?2, 0, ?3)
+                 ON CONFLICT(account_id) DO UPDATE SET
+                    funding_verified = 0,
+                    funding_unverified_reason = COALESCE(excluded.funding_unverified_reason, entity_broker_snapshots.funding_unverified_reason),
+                    broker_reconciled = 0,
+                    updated_ns = excluded.updated_ns",
+                params![req.account_id, req.initial_funding_reason, ts],
+            )
+            .map_err(|_| unavailable())?;
+        }
     } else {
         // Every new entity account strictly defaults to execution_enabled = 0 ("disabled")!
+        let (init_rec_clean, init_rec_reason): (i64, Option<&str>) = if explicit_unverified {
+            (0, Some("initial_funding_unverified"))
+        } else {
+            (1, None)
+        };
         tx.execute(
             "INSERT INTO entity_accounts (
                 account_id, environment, currency, verified_capital, unallocated_cash,
                 execution_enabled, risk_profile_id, risk_profile_version, risk_profile_digest,
                 equity_peak, day_key, day_start_equity, reconciliation_clean,
                 reconciliation_reason, external_quarantined, updated_ns
-             ) VALUES (?1, ?2, ?3, ?4, ?4, 0, NULL, NULL, NULL, ?4, ?5, ?4, 1, NULL, 0, ?6)",
+             ) VALUES (?1, ?2, ?3, ?4, ?4, 0, NULL, NULL, NULL, ?4, ?5, ?4, ?6, ?7, 0, ?8)",
             params![
                 req.account_id,
                 req.environment,
                 req.currency,
                 cap_str,
                 day_key,
+                init_rec_clean,
+                init_rec_reason,
                 ts
             ],
         )
@@ -2870,6 +3506,37 @@ fn upsert_entity_sync(
             params![req.account_id, ts],
         )
         .map_err(|_| unavailable())?;
+        if explicit_unverified || cap.is_positive() {
+            let funded = i64::from(cap.is_positive());
+            let reconciled = i64::from(cap.is_positive() && req.broker_reconciled.unwrap_or(false));
+            tx.execute(
+                "INSERT INTO entity_broker_snapshots (
+                    account_id, funding_verified, funding_unverified_reason, broker_reconciled, updated_ns
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    req.account_id,
+                    funded,
+                    if cap.is_positive() {
+                        None
+                    } else {
+                        req.initial_funding_reason.as_deref()
+                    },
+                    reconciled,
+                    ts
+                ],
+            )
+            .map_err(|_| unavailable())?;
+        }
+    }
+
+    if let Some(mut val_req) = req.broker_valuation {
+        if val_req.initial_funding_reason.is_none() && !cap.is_positive() {
+            val_req.initial_funding_reason = req.initial_funding_reason.clone();
+        }
+        if val_req.broker_reconciled.is_none() {
+            val_req.broker_reconciled = req.broker_reconciled;
+        }
+        apply_broker_valuation_tx(&tx, &req.account_id, val_req, ts)?;
     }
 
     let pf_ok = req.preflight_passed.unwrap_or(false);
@@ -2904,7 +3571,241 @@ fn upsert_entity_sync(
     )
     .map_err(|_| unavailable())?;
 
-    let view = load_entity_view(&tx, &req.account_id, ts)?;
+    let view = load_entity_view(&tx, Some(root), &req.account_id, ts)?;
+    tx.commit().map_err(|_| unavailable())?;
+    Ok(view)
+}
+
+fn apply_broker_valuation_tx(
+    tx: &rusqlite::Transaction<'_>,
+    account_id: &str,
+    req: RecordBrokerValuationRequest,
+    ts: i64,
+) -> Result<(), ApiError> {
+    let norm_account_type = match req.account_type.as_deref() {
+        None | Some("unknown") => None,
+        Some("cash") => Some("cash"),
+        Some("margin") => Some("margin"),
+        Some(_) => {
+            return Err(bad_request(
+                "invalid_account_type",
+                "account_type must be cash, margin, or unknown",
+            ));
+        }
+    };
+    if let Some(ccy) = req.base_currency.as_deref()
+        && !valid_currency(ccy)
+    {
+        return Err(bad_request(
+            "invalid_currency",
+            "Invalid base_currency code",
+        ));
+    }
+    let now_ms = ts.div_euclid(1_000_000);
+    if !(1..super::MAX_AT).contains(&req.as_of_ms) || req.as_of_ms > now_ms + 10_000 {
+        return Err(bad_request(
+            "invalid_as_of_ms",
+            "as_of_ms must be a valid non-future UTC epoch millisecond timestamp",
+        ));
+    }
+    let max_age_ms = req.max_age_ms.unwrap_or(DEFAULT_BROKER_SNAPSHOT_MAX_AGE_MS);
+    if !(1_000..=86_400_000).contains(&max_age_ms) {
+        return Err(bad_request(
+            "invalid_max_age_ms",
+            "max_age_ms must be between 1000 and 86400000",
+        ));
+    }
+    let pos_cnt = match req.position_count {
+        None => None,
+        Some(n) if n <= 1_000_000 => Some(i64::try_from(n).unwrap()),
+        Some(_) => {
+            return Err(bad_request(
+                "invalid_position_count",
+                "position_count exceeds 1000000",
+            ));
+        }
+    };
+    let ord_cnt = match req.open_order_count {
+        None => None,
+        Some(n) if n <= 1_000_000 => Some(i64::try_from(n).unwrap()),
+        Some(_) => {
+            return Err(bad_request(
+                "invalid_open_order_count",
+                "open_order_count exceeds 1000000",
+            ));
+        }
+    };
+    if let Some(reason) = req.initial_funding_reason.as_deref()
+        && initial_funding_unverified_message(reason).is_none()
+    {
+        return Err(bad_request(
+            "invalid_unverified_reason",
+            "Unknown initial_funding_reason code",
+        ));
+    }
+
+    let canon_opt = |opt: &Option<MoneyText>| -> Result<Option<String>, ApiError> {
+        opt.as_ref()
+            .map(|m| {
+                ScaledDec::from_money(m)
+                    .map(|d| d.to_canonical_string())
+                    .map_err(|msg| bad_request("invalid_decimal", msg))
+            })
+            .transpose()
+    };
+    let nlv_s = canon_opt(&req.net_liquidation)?;
+    let cash_s = canon_opt(&req.cash_balance)?;
+    let settled_s = canon_opt(&req.settled_cash)?;
+    let avail_s = canon_opt(&req.available_funds)?;
+    let excess_s = canon_opt(&req.excess_liquidity)?;
+    let unreal_s = canon_opt(&req.unrealized_pnl)?;
+
+    let (verified_cap_s, rec_reason): (String, Option<String>) = tx
+        .query_row(
+            "SELECT verified_capital, reconciliation_reason
+               FROM entity_accounts WHERE account_id = ?1",
+            [account_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| unavailable())?
+        .ok_or_else(|| not_found("unknown_entity_account", "Entity account not found"))?;
+    let verified_cap = ScaledDec::parse(&verified_cap_s).map_err(|_| unavailable())?;
+
+    let existing_snap: Option<(Option<i64>, bool, Option<String>, bool)> = tx
+        .query_row(
+            "SELECT as_of_ms, funding_verified, funding_unverified_reason, broker_reconciled
+               FROM entity_broker_snapshots WHERE account_id = ?1",
+            [account_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get::<_, i64>(1)? != 0,
+                    r.get(2)?,
+                    r.get::<_, i64>(3)? != 0,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|_| unavailable())?;
+
+    if let Some((Some(prev_ms), _, _, _)) = &existing_snap
+        && *prev_ms > req.as_of_ms
+    {
+        return Err(conflict(
+            "regressed_broker_snapshot",
+            "Broker valuation snapshot timestamp is older than current stored snapshot",
+        ));
+    }
+
+    let snap_verified = existing_snap.as_ref().is_some_and(|s| s.1);
+    let already_verified = rec_reason.as_deref() != Some("initial_funding_unverified")
+        && (verified_cap.is_positive() || snap_verified);
+    if already_verified && req.initial_funding_reason.is_some() {
+        return Err(conflict(
+            "initial_funding_already_verified",
+            "Verified initial funding cannot be overwritten by a read-only valuation refresh",
+        ));
+    }
+    if !already_verified && req.broker_reconciled == Some(true) {
+        return Err(conflict(
+            "initial_funding_unverified",
+            "Unverified entity account cannot be marked broker_reconciled=true",
+        ));
+    }
+
+    let eff_reason = if already_verified {
+        None
+    } else {
+        req.initial_funding_reason
+            .or_else(|| existing_snap.as_ref().and_then(|s| s.2.clone()))
+    };
+    let eff_reconciled = if already_verified {
+        req.broker_reconciled
+            .unwrap_or_else(|| existing_snap.as_ref().is_some_and(|s| s.3))
+    } else {
+        false
+    };
+
+    if !already_verified && eff_reason.is_some() && rec_reason.is_none() {
+        tx.execute(
+            "UPDATE entity_accounts
+                SET reconciliation_clean = 0,
+                    reconciliation_reason = 'initial_funding_unverified',
+                    updated_ns = ?1
+              WHERE account_id = ?2",
+            params![ts, account_id],
+        )
+        .map_err(|_| unavailable())?;
+    }
+
+    tx.execute(
+        "INSERT INTO entity_broker_snapshots (
+            account_id, account_type, base_currency,
+            net_liquidation, cash_balance, settled_cash,
+            available_funds, excess_liquidity, unrealized_pnl,
+            position_count, open_order_count, as_of_ms, max_age_ms,
+            funding_verified, funding_unverified_reason, broker_reconciled, updated_ns
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+         ON CONFLICT(account_id) DO UPDATE SET
+            account_type = excluded.account_type,
+            base_currency = excluded.base_currency,
+            net_liquidation = excluded.net_liquidation,
+            cash_balance = excluded.cash_balance,
+            settled_cash = excluded.settled_cash,
+            available_funds = excluded.available_funds,
+            excess_liquidity = excluded.excess_liquidity,
+            unrealized_pnl = excluded.unrealized_pnl,
+            position_count = excluded.position_count,
+            open_order_count = excluded.open_order_count,
+            as_of_ms = excluded.as_of_ms,
+            max_age_ms = excluded.max_age_ms,
+            funding_verified = excluded.funding_verified,
+            funding_unverified_reason = excluded.funding_unverified_reason,
+            broker_reconciled = excluded.broker_reconciled,
+            updated_ns = excluded.updated_ns",
+        params![
+            account_id,
+            norm_account_type,
+            req.base_currency,
+            nlv_s,
+            cash_s,
+            settled_s,
+            avail_s,
+            excess_s,
+            unreal_s,
+            pos_cnt,
+            ord_cnt,
+            req.as_of_ms,
+            max_age_ms,
+            i64::from(already_verified),
+            eff_reason,
+            i64::from(eff_reconciled),
+            ts,
+        ],
+    )
+    .map_err(|_| unavailable())?;
+    Ok(())
+}
+
+fn record_broker_valuation_sync(
+    root: &Path,
+    account_id: &str,
+    req: RecordBrokerValuationRequest,
+    ts: i64,
+) -> Result<EntityAccountView, ApiError> {
+    if !validate::alias(account_id) {
+        return Err(bad_request(
+            "invalid_account_id",
+            "Invalid neutral account alias",
+        ));
+    }
+    let mut db = open_subaccount_db(root, true)?.ok_or_else(unavailable)?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| unavailable())?;
+    apply_broker_valuation_tx(&tx, account_id, req, ts)?;
+    let view = load_entity_view(&tx, Some(root), account_id, ts)?;
     tx.commit().map_err(|_| unavailable())?;
     Ok(view)
 }
@@ -3165,7 +4066,7 @@ fn allocate_subaccounts_sync(
     )
     .map_err(|_| unavailable())?;
 
-    let view = load_entity_view(&tx, account_id, ts)?;
+    let view = load_entity_view(&tx, Some(root), account_id, ts)?;
     tx.commit().map_err(|_| unavailable())?;
     Ok(view)
 }
@@ -3250,7 +4151,7 @@ fn bind_profile_or_strategy_sync(
     let mut dom_violations = Vec::new();
     let mut state_breaches = Vec::new();
     if let Some(profile) = &parsed_prof {
-        let snapshot = load_entity_view(&tx, account_id, ts)?;
+        let snapshot = load_entity_view(&tx, Some(root), account_id, ts)?;
         let utilization = if let Some(sid) = &sid_opt {
             &snapshot
                 .sub_accounts
@@ -3591,9 +4492,15 @@ fn set_execution_mode_sync(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| unavailable())?;
 
-    let (env, p_dig, rec_clean, ext_q): (String, Option<String>, bool, bool) = tx
+    let (env, p_dig, rec_clean, rec_reason, ext_q): (
+        String,
+        Option<String>,
+        bool,
+        Option<String>,
+        bool,
+    ) = tx
         .query_row(
-            "SELECT environment, risk_profile_digest, reconciliation_clean, external_quarantined
+            "SELECT environment, risk_profile_digest, reconciliation_clean, reconciliation_reason, external_quarantined
                FROM entity_accounts WHERE account_id = ?1",
             [account_id],
             |r| {
@@ -3601,7 +4508,8 @@ fn set_execution_mode_sync(
                     r.get(0)?,
                     r.get(1)?,
                     r.get::<_, i64>(2)? != 0,
-                    r.get::<_, i64>(3)? != 0,
+                    r.get(3)?,
+                    r.get::<_, i64>(4)? != 0,
                 ))
             },
         )
@@ -3647,6 +4555,12 @@ fn set_execution_mode_sync(
             return Err(forbidden(
                 "live_authorization_stale_issuance",
                 "Live authorization issuance timestamp is stale or in the future",
+            ));
+        }
+        if rec_reason.as_deref() == Some("initial_funding_unverified") {
+            return Err(conflict(
+                "initial_funding_unverified",
+                "Cannot issue Live grant or enable execution before initial USD Cash funding is verified",
             ));
         }
         let parent_digest = p_dig.as_deref().ok_or_else(|| {
@@ -3709,6 +4623,12 @@ fn set_execution_mode_sync(
     }
 
     if arm {
+        if rec_reason.as_deref() == Some("initial_funding_unverified") {
+            return Err(conflict(
+                "initial_funding_unverified",
+                "Cannot enable execution before initial USD Cash funding is verified",
+            ));
+        }
         if p_dig.is_none() {
             return Err(conflict(
                 "missing_parent_risk_profile",
@@ -3857,7 +4777,7 @@ fn set_execution_mode_sync(
         .map_err(|_| unavailable())?;
     }
 
-    let view = load_entity_view(&tx, account_id, ts)?;
+    let view = load_entity_view(&tx, Some(root), account_id, ts)?;
     tx.commit().map_err(|_| unavailable())?;
     Ok(view)
 }
@@ -4534,6 +5454,41 @@ pub(crate) async fn subaccount_upsert_entity(
 
 #[utoipa::path(
     post,
+    path = "/api/v1/accounts/subaccounts/{account_id}/broker-valuation",
+    operation_id = "subaccount_record_broker_valuation",
+    params(("account_id" = String, Path, description = "Neutral entity account alias")),
+    request_body = RecordBrokerValuationRequest,
+    responses(
+        (status = 200, body = EntityAccountView),
+        (status = 400, body = ErrorBody),
+        (status = 403, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 409, body = ErrorBody),
+        (status = 503, body = ErrorBody)
+    )
+)]
+pub(crate) async fn subaccount_record_broker_valuation(
+    State(state): State<AppState>,
+    Extension(Enabled(enabled)): Extension<Enabled>,
+    headers: HeaderMap,
+    AxumPath(account_id): AxumPath<String>,
+    payload: Result<Json<RecordBrokerValuationRequest>, JsonRejection>,
+) -> Result<Json<EntityAccountView>, ApiError> {
+    guard(&headers)?;
+    if !enabled {
+        return Err(disabled_err());
+    }
+    let Json(req) = payload.map_err(|_| bad_request("invalid_json", "Invalid request body"))?;
+    let ts = now_ns();
+    tokio::task::spawn_blocking(move || {
+        record_broker_valuation_sync(&state.data_root, &account_id, req, ts).map(Json)
+    })
+    .await
+    .map_err(|_| unavailable())?
+}
+
+#[utoipa::path(
+    post,
     path = "/api/v1/accounts/subaccounts/{account_id}/allocations",
     operation_id = "subaccount_allocate",
     params(("account_id" = String, Path, description = "Neutral entity account alias")),
@@ -4712,6 +5667,10 @@ pub(super) fn routes() -> Router<AppState> {
         .route(
             "/api/v1/accounts/subaccounts/{account_id}",
             get(subaccount_entity_detail),
+        )
+        .route(
+            "/api/v1/accounts/subaccounts/{account_id}/broker-valuation",
+            post(subaccount_record_broker_valuation),
         )
         .route(
             "/api/v1/accounts/subaccounts/{account_id}/allocations",

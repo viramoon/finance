@@ -64,6 +64,7 @@ from ..domain.subaccount_ledger import (
     exact_int,
     require_mapping,
     validate_account_alias,
+    validate_currency,
     validate_environment,
     validate_ref,
     validate_strategy_ref,
@@ -106,12 +107,104 @@ PARENT_ACTIVE_STATUSES = frozenset(
         "uncertain_disconnected",
     }
 )
+DEFAULT_BROKER_SNAPSHOT_MAX_AGE_MS = 360_000
+_MAX_BROKER_TIMESTAMP_MS = 4_102_444_800_000
+BROKER_VALUATION_CORE_FIELDS = (
+    "account_type",
+    "base_currency",
+    "net_liquidation",
+    "cash_balance",
+    "available_funds",
+    "excess_liquidity",
+)
+INITIAL_FUNDING_UNVERIFIED_MESSAGES: dict[str, str] = {
+    "account_type_not_cash": (
+        "Margin account is ineligible for automatic USD cash onboarding"
+    ),
+    "non_usd_base_currency": (
+        "Non-USD base currency is ineligible for automatic USD cash onboarding"
+    ),
+    "read_only_unverified": (
+        "Gateway read-only API attestation is missing or unverified"
+    ),
+    "snapshot_missing": "Broker account valuation snapshot has not been recorded yet",
+    "snapshot_stale": "Broker account valuation snapshot is stale beyond max age",
+    "snapshot_incomplete": (
+        "Broker account snapshot is missing required type currency or balance tags"
+    ),
+    "account_not_ready": (
+        "Broker reported account not ready during initial funding check"
+    ),
+    "foreign_currency_balance_present": (
+        "Foreign currency balance prevents automatic USD cash onboarding"
+    ),
+    "existing_positions_present": (
+        "Pre-existing broker positions prevent automatic cash capital seeding"
+    ),
+    "open_orders_present": (
+        "Open broker orders prevent automatic initial cash capital seeding"
+    ),
+    "margin_requirement_present": (
+        "Non-zero initial margin requirement prevents cash capital seeding"
+    ),
+    "zero_cash_balance": (
+        "Broker reported zero cash balance so allocatable capital remains 0"
+    ),
+    "negative_cash_balance": (
+        "Broker reported negative cash balance so allocatable capital remains 0"
+    ),
+    "cash_balances_unsettled_or_divergent": (
+        "Net liquidation cash available funds and settled cash do not match"
+    ),
+    "unverified_placeholder": (
+        "Initial allocatable cash capital has not been verified yet"
+    ),
+}
+INITIAL_FUNDING_UNVERIFIED_REASONS = frozenset(INITIAL_FUNDING_UNVERIFIED_MESSAGES)
+_UNSET = object()
 _HEX64 = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _STRATEGY_ID = re.compile(r"[a-z][a-z0-9_.-]{0,78}", re.ASCII)
 _STRATEGY_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,31}", re.ASCII)
 
 SUBACCOUNTS_PRIVATE_DIR = "private-subaccounts"
 SUBACCOUNTS_DB_FILENAME = "subaccounts.sqlite3"
+
+
+@dataclass(frozen=True)
+class EntityValuationInspection:
+    """Read-only broker valuation snapshot, funding verification, and split reconciliation status."""
+
+    account_id: str
+    environment: str
+    currency: str
+    verified_capital: Decimal
+    allocated_capital: Decimal
+    unallocated_cash: Decimal
+    entity_cash: Decimal
+    execution_enabled: bool
+    freshness: str
+    complete: bool
+    missing_fields: tuple[str, ...]
+    account_type: str | None
+    base_currency: str | None
+    as_of_ms: int | None
+    max_age_ms: int
+    net_liquidation: Decimal | None
+    cash_balance: Decimal | None
+    settled_cash: Decimal | None
+    available_funds: Decimal | None
+    excess_liquidity: Decimal | None
+    unrealized_pnl: Decimal | None
+    position_count: int | None
+    open_order_count: int | None
+    initial_funding_status: str
+    initial_funding_verified: bool
+    initial_funding_reason: str | None
+    initial_funding_message: str
+    invariant_holds: bool
+    internal_tree_status: str
+    broker_reconciled: bool
+    broker_status: str
 
 
 class CoordinatorError(ValueError):
@@ -919,6 +1012,27 @@ CREATE TABLE IF NOT EXISTS entity_connection_status (
     FOREIGN KEY (account_id) REFERENCES entity_accounts(account_id)
 );
 
+CREATE TABLE IF NOT EXISTS entity_broker_snapshots (
+    account_id TEXT PRIMARY KEY,
+    account_type TEXT,
+    base_currency TEXT,
+    net_liquidation TEXT,
+    cash_balance TEXT,
+    settled_cash TEXT,
+    available_funds TEXT,
+    excess_liquidity TEXT,
+    unrealized_pnl TEXT,
+    position_count INTEGER,
+    open_order_count INTEGER,
+    as_of_ms INTEGER,
+    max_age_ms INTEGER NOT NULL DEFAULT 360000,
+    funding_verified INTEGER NOT NULL DEFAULT 0,
+    funding_unverified_reason TEXT,
+    broker_reconciled INTEGER NOT NULL DEFAULT 0,
+    updated_ns INTEGER NOT NULL,
+    FOREIGN KEY (account_id) REFERENCES entity_accounts(account_id)
+);
+
 CREATE TABLE IF NOT EXISTS entity_live_grants (
     account_id TEXT PRIMARY KEY,
     operator TEXT NOT NULL,
@@ -1262,6 +1376,207 @@ class SubAccountCoordinator:
             )
         return ledger
 
+    @staticmethod
+    def _normalize_broker_account_type(account_type: str | None) -> str | None:
+        if account_type is None or account_type == "unknown":
+            return None
+        if account_type in ("cash", "margin"):
+            return account_type
+        raise CoordinatorError("invalid_account_type", str(account_type))
+
+    @staticmethod
+    def _validate_unverified_reason(reason: str | None) -> str | None:
+        if reason is None:
+            return None
+        if (
+            not isinstance(reason, str)
+            or reason not in INITIAL_FUNDING_UNVERIFIED_REASONS
+        ):
+            raise CoordinatorError("invalid_unverified_reason", str(reason))
+        return reason
+
+    def _upsert_broker_snapshot_tx(
+        self,
+        db: sqlite3.Connection,
+        account_id: str,
+        *,
+        account_type: str | None,
+        base_currency: str | None,
+        net_liquidation: Decimal | int | str | None,
+        cash_balance: Decimal | int | str | None,
+        settled_cash: Decimal | int | str | None,
+        available_funds: Decimal | int | str | None,
+        excess_liquidity: Decimal | int | str | None,
+        unrealized_pnl: Decimal | int | str | None,
+        position_count: int | None,
+        open_order_count: int | None,
+        as_of_ms: int | None,
+        max_age_ms: int,
+        funding_verified: bool,
+        funding_unverified_reason: str | None,
+        broker_reconciled: bool | None,
+        update_valuation: bool,
+        ts: int,
+    ) -> None:
+        norm_type = self._normalize_broker_account_type(account_type)
+        norm_ccy = None if base_currency is None else validate_currency(base_currency)
+        norm_reason = (
+            None
+            if funding_verified
+            else self._validate_unverified_reason(funding_unverified_reason)
+        )
+        age_cap = exact_int(
+            max_age_ms, field="max_age_ms", min_value=1_000, max_value=86_400_000
+        )
+
+        def opt_money(value: Decimal | int | str | None, field: str) -> str | None:
+            if value is None:
+                return None
+            parsed = exact_decimal(
+                value, field=field, allow_negative=True, allow_zero=True
+            )
+            return fmt(parsed) or "0"
+
+        nlv_s = opt_money(net_liquidation, "net_liquidation")
+        cash_s = opt_money(cash_balance, "cash_balance")
+        settled_s = opt_money(settled_cash, "settled_cash")
+        avail_s = opt_money(available_funds, "available_funds")
+        excess_s = opt_money(excess_liquidity, "excess_liquidity")
+        unreal_s = opt_money(unrealized_pnl, "unrealized_pnl")
+        pos_cnt = (
+            None
+            if position_count is None
+            else exact_int(
+                position_count,
+                field="position_count",
+                min_value=0,
+                max_value=1_000_000,
+            )
+        )
+        ord_cnt = (
+            None
+            if open_order_count is None
+            else exact_int(
+                open_order_count,
+                field="open_order_count",
+                min_value=0,
+                max_value=1_000_000,
+            )
+        )
+        stamp_ms: int | None = None
+        if as_of_ms is not None:
+            stamp_ms = exact_int(
+                as_of_ms,
+                field="as_of_ms",
+                min_value=1,
+                max_value=_MAX_BROKER_TIMESTAMP_MS - 1,
+            )
+            now_ms = ts // 1_000_000
+            if stamp_ms > now_ms + 10_000:
+                raise CoordinatorError("future_broker_snapshot", str(stamp_ms))
+
+        existing = db.execute(
+            """SELECT as_of_ms, funding_unverified_reason, broker_reconciled
+                 FROM entity_broker_snapshots WHERE account_id = ?""",
+            (account_id,),
+        ).fetchone()
+        if (
+            update_valuation
+            and stamp_ms is not None
+            and existing is not None
+            and existing["as_of_ms"] is not None
+            and int(existing["as_of_ms"]) > stamp_ms
+        ):
+            raise CoordinatorError("regressed_broker_snapshot", str(stamp_ms))
+
+        eff_reason = norm_reason
+        if (
+            not funding_verified
+            and eff_reason is None
+            and existing is not None
+            and existing["funding_unverified_reason"] is not None
+        ):
+            eff_reason = str(existing["funding_unverified_reason"])
+        eff_reconciled = (
+            int(bool(existing["broker_reconciled"]))
+            if broker_reconciled is None and existing is not None
+            else int(bool(broker_reconciled))
+        )
+        if not funding_verified:
+            eff_reconciled = 0
+
+        if update_valuation:
+            db.execute(
+                """
+                INSERT INTO entity_broker_snapshots (
+                    account_id, account_type, base_currency,
+                    net_liquidation, cash_balance, settled_cash,
+                    available_funds, excess_liquidity, unrealized_pnl,
+                    position_count, open_order_count, as_of_ms, max_age_ms,
+                    funding_verified, funding_unverified_reason,
+                    broker_reconciled, updated_ns
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_id) DO UPDATE SET
+                    account_type = excluded.account_type,
+                    base_currency = excluded.base_currency,
+                    net_liquidation = excluded.net_liquidation,
+                    cash_balance = excluded.cash_balance,
+                    settled_cash = excluded.settled_cash,
+                    available_funds = excluded.available_funds,
+                    excess_liquidity = excluded.excess_liquidity,
+                    unrealized_pnl = excluded.unrealized_pnl,
+                    position_count = excluded.position_count,
+                    open_order_count = excluded.open_order_count,
+                    as_of_ms = excluded.as_of_ms,
+                    max_age_ms = excluded.max_age_ms,
+                    funding_verified = excluded.funding_verified,
+                    funding_unverified_reason = excluded.funding_unverified_reason,
+                    broker_reconciled = excluded.broker_reconciled,
+                    updated_ns = excluded.updated_ns
+                """,
+                (
+                    account_id,
+                    norm_type,
+                    norm_ccy,
+                    nlv_s,
+                    cash_s,
+                    settled_s,
+                    avail_s,
+                    excess_s,
+                    unreal_s,
+                    pos_cnt,
+                    ord_cnt,
+                    stamp_ms,
+                    age_cap,
+                    int(bool(funding_verified)),
+                    eff_reason,
+                    eff_reconciled,
+                    ts,
+                ),
+            )
+        else:
+            db.execute(
+                """
+                INSERT INTO entity_broker_snapshots (
+                    account_id, max_age_ms, funding_verified,
+                    funding_unverified_reason, broker_reconciled, updated_ns
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_id) DO UPDATE SET
+                    funding_verified = excluded.funding_verified,
+                    funding_unverified_reason = excluded.funding_unverified_reason,
+                    broker_reconciled = excluded.broker_reconciled,
+                    updated_ns = excluded.updated_ns
+                """,
+                (
+                    account_id,
+                    age_cap,
+                    int(bool(funding_verified)),
+                    eff_reason,
+                    eff_reconciled,
+                    ts,
+                ),
+            )
+
     def onboard_ibkr(
         self,
         *,
@@ -1270,6 +1585,20 @@ class SubAccountCoordinator:
         currency: str,
         verified_capital: Decimal | str | None,
         evidence_digest: str,
+        account_type: str | None = None,
+        base_currency: Any = _UNSET,
+        net_liquidation: Decimal | int | str | None = None,
+        cash_balance: Decimal | int | str | None = None,
+        settled_cash: Decimal | int | str | None = None,
+        available_funds: Decimal | int | str | None = None,
+        excess_liquidity: Decimal | int | str | None = None,
+        unrealized_pnl: Decimal | int | str | None = None,
+        position_count: int | None = None,
+        open_order_count: int | None = None,
+        as_of_ms: int | None = None,
+        max_age_ms: int = DEFAULT_BROKER_SNAPSHOT_MAX_AGE_MS,
+        unverified_reason: str | None = None,
+        now_ns: int | None = None,
     ) -> tuple[str, bool]:
         """Bind a verified broker identity once. A reconnect is never a deposit."""
         if (
@@ -1291,6 +1620,40 @@ class SubAccountCoordinator:
         )
         if capital and currency != "USD":
             raise CoordinatorError("unsupported_funding_currency")
+        ts = (
+            time.time_ns()
+            if now_ns is None
+            else exact_int(now_ns, field="now_ns", min_value=1)
+        )
+        has_valuation = any(
+            v is not None
+            for v in (
+                account_type,
+                net_liquidation,
+                cash_balance,
+                settled_cash,
+                available_funds,
+                excess_liquidity,
+                unrealized_pnl,
+                position_count,
+                open_order_count,
+                as_of_ms,
+            )
+        ) or (base_currency is not _UNSET)
+        snap_ccy: str | None = (
+            (currency if has_valuation else None)
+            if base_currency is _UNSET
+            else base_currency
+        )
+        inferred_reason = unverified_reason
+        if not capital and inferred_reason is None:
+            if account_type == "margin":
+                inferred_reason = "account_type_not_cash"
+            elif snap_ccy is not None and snap_ccy != "USD":
+                inferred_reason = "non_usd_base_currency"
+            elif currency != "USD":
+                inferred_reason = "non_usd_base_currency"
+
         with self.risk_engine._immediate_tx() as db:
             row = db.execute(
                 """SELECT b.account_id,e.environment,e.currency,e.verified_capital,
@@ -1307,6 +1670,7 @@ class SubAccountCoordinator:
                     environment=environment,
                     currency=currency,
                     verified_capital=capital,
+                    now_ns=ts,
                 )
                 db.execute(
                     "INSERT INTO ibkr_entity_bindings VALUES (?,?,?)",
@@ -1318,50 +1682,457 @@ class SubAccountCoordinator:
                            reconciliation_reason='initial_funding_unverified' WHERE account_id=?""",
                         (alias,),
                     )
+                funded = bool(capital > ZERO)
+                ready = funded
+                reconciled_flag: bool | None = funded
             else:
                 alias = row[0]
                 if (row[1], row[2]) != (environment, currency):
                     raise CoordinatorError("broker_identity_changed")
-                if row[6] != "initial_funding_unverified" or not capital:
-                    return alias, bool(
-                        row[4] and not row[5] and exact_decimal(row[3]) > ZERO
+                if row[6] != "initial_funding_unverified":
+                    funded = exact_decimal(row[3]) > ZERO
+                    ready = bool(row[4] and not row[5] and funded)
+                    reconciled_flag = None
+                elif not capital:
+                    funded = False
+                    ready = False
+                    reconciled_flag = False
+                else:
+                    # A later complete snapshot may fund only an untouched placeholder.
+                    amount = fmt(capital)
+                    changed = db.execute(
+                        """UPDATE entity_accounts SET verified_capital=?,unallocated_cash=?,
+                                  day_start_equity=?,equity_peak=?,reconciliation_clean=1,
+                                  reconciliation_reason=NULL,updated_ns=?
+                           WHERE account_id=? AND verified_capital='0' AND unallocated_cash='0'
+                             AND execution_enabled=0 AND external_quarantined=0 AND risk_profile_id IS NULL
+                             AND NOT EXISTS (SELECT 1 FROM virtual_sub_accounts WHERE account_id=?)
+                             AND EXISTS (SELECT 1 FROM external_unassigned_ledger
+                                         WHERE account_id=? AND cash='0' AND events_json='[]')""",
+                        (
+                            amount,
+                            amount,
+                            amount,
+                            amount,
+                            ts,
+                            alias,
+                            alias,
+                            alias,
+                        ),
                     )
-                # A later complete snapshot may fund only an untouched placeholder.
-                amount = fmt(capital)
-                changed = db.execute(
-                    """UPDATE entity_accounts SET verified_capital=?,unallocated_cash=?,
-                              day_start_equity=?,equity_peak=?,reconciliation_clean=1,
-                              reconciliation_reason=NULL,updated_ns=?
-                       WHERE account_id=? AND verified_capital='0' AND unallocated_cash='0'
-                         AND execution_enabled=0 AND external_quarantined=0 AND risk_profile_id IS NULL
-                         AND NOT EXISTS (SELECT 1 FROM virtual_sub_accounts WHERE account_id=?)
-                         AND EXISTS (SELECT 1 FROM external_unassigned_ledger
-                                     WHERE account_id=? AND cash='0' AND events_json='[]')""",
-                    (
-                        amount,
-                        amount,
-                        amount,
-                        amount,
-                        time.time_ns(),
-                        alias,
-                        alias,
-                        alias,
-                    ),
-                )
-                if changed.rowcount != 1:
-                    return alias, False
-                db.execute(
-                    "UPDATE ibkr_entity_bindings SET enrollment_digest=? WHERE subject=?",
-                    (digest, subject),
-                )
-            # Read-only registration is not the separate, operator-initiated Live preflight.
-            now = time.time_ns()
-            db.execute(
-                """UPDATE entity_connection_status SET connection_state='connected_read_only',
-                   last_heartbeat_ns=?,updated_ns=? WHERE account_id=?""",
-                (now, now, alias),
+                    if changed.rowcount != 1:
+                        funded = False
+                        ready = False
+                        reconciled_flag = False
+                    else:
+                        db.execute(
+                            "UPDATE ibkr_entity_bindings SET enrollment_digest=? WHERE subject=?",
+                            (digest, subject),
+                        )
+                        funded = True
+                        ready = True
+                        reconciled_flag = True
+
+            self._upsert_broker_snapshot_tx(
+                db,
+                alias,
+                account_type=account_type,
+                base_currency=snap_ccy,
+                net_liquidation=net_liquidation,
+                cash_balance=cash_balance,
+                settled_cash=settled_cash,
+                available_funds=available_funds,
+                excess_liquidity=excess_liquidity,
+                unrealized_pnl=unrealized_pnl,
+                position_count=position_count,
+                open_order_count=open_order_count,
+                as_of_ms=as_of_ms,
+                max_age_ms=max_age_ms,
+                funding_verified=funded,
+                funding_unverified_reason=None if funded else inferred_reason,
+                broker_reconciled=reconciled_flag,
+                update_valuation=has_valuation,
+                ts=ts,
             )
-            return alias, bool(capital)
+            # Read-only registration is not the separate, operator-initiated Live preflight.
+            db.execute(
+                """UPDATE entity_connection_status
+                      SET connection_state = CASE
+                              WHEN connection_state = 'disconnected' THEN 'connected_read_only'
+                              ELSE connection_state
+                          END,
+                          last_heartbeat_ns = ?,
+                          updated_ns = ?
+                    WHERE account_id = ?""",
+                (ts, ts, alias),
+            )
+            return alias, ready
+
+    def onboard_ibkr_evidence(
+        self,
+        evidence: Any,
+        *,
+        evidence_digest: str,
+        fallback_currency: str = "USD",
+        max_age_ms: int = DEFAULT_BROKER_SNAPSHOT_MAX_AGE_MS,
+        now_ns: int | None = None,
+    ) -> tuple[str, bool]:
+        """Onboard or refresh read-only valuation directly from an `ibkr.Evidence` snapshot."""
+        ccy = evidence.currency if evidence.currency is not None else fallback_currency
+        return self.onboard_ibkr(
+            environment=evidence.mode,
+            subject=evidence.subject,
+            currency=ccy,
+            verified_capital=evidence.verified_capital,
+            evidence_digest=evidence_digest,
+            account_type=evidence.account_type,
+            base_currency=evidence.currency,
+            net_liquidation=evidence.equity,
+            cash_balance=evidence.cash,
+            settled_cash=evidence.settled_cash,
+            available_funds=evidence.available,
+            excess_liquidity=getattr(evidence, "excess_liquidity", None),
+            unrealized_pnl=getattr(evidence, "unrealized_pnl", None),
+            position_count=evidence.position_count,
+            open_order_count=evidence.open_order_count,
+            as_of_ms=evidence.at_ms,
+            max_age_ms=max_age_ms,
+            unverified_reason=getattr(evidence, "unverified_reason", None),
+            now_ns=now_ns,
+        )
+
+    def record_broker_valuation_snapshot(
+        self,
+        account_id: str,
+        *,
+        as_of_ms: int,
+        account_type: str | None = None,
+        base_currency: str | None = None,
+        net_liquidation: Decimal | int | str | None = None,
+        cash_balance: Decimal | int | str | None = None,
+        settled_cash: Decimal | int | str | None = None,
+        available_funds: Decimal | int | str | None = None,
+        excess_liquidity: Decimal | int | str | None = None,
+        unrealized_pnl: Decimal | int | str | None = None,
+        position_count: int | None = None,
+        open_order_count: int | None = None,
+        max_age_ms: int = DEFAULT_BROKER_SNAPSHOT_MAX_AGE_MS,
+        unverified_reason: str | None = None,
+        now_ns: int | None = None,
+    ) -> EntityValuationInspection:
+        """Persist read-only broker valuation without modifying allocations or execution switches."""
+        aid = validate_account_alias(account_id)
+        ts = (
+            time.time_ns()
+            if now_ns is None
+            else exact_int(now_ns, field="now_ns", min_value=1)
+        )
+        with self.risk_engine._immediate_tx() as db:
+            ent = self.risk_engine._require_entity_row_tx(db, aid)
+            verified_cap = exact_decimal(
+                ent["verified_capital"], field="verified_capital"
+            )
+            rec_reason = ent["reconciliation_reason"]
+            existing_snap = db.execute(
+                "SELECT funding_verified FROM entity_broker_snapshots WHERE account_id = ?",
+                (aid,),
+            ).fetchone()
+            snap_verified = (
+                bool(existing_snap["funding_verified"])
+                if existing_snap is not None
+                else False
+            )
+            already_verified = rec_reason != "initial_funding_unverified" and (
+                verified_cap > ZERO or snap_verified
+            )
+            if already_verified and unverified_reason is not None:
+                raise CoordinatorError(
+                    "initial_funding_already_verified",
+                    f"{aid}: verified funding cannot be marked unverified by a read-only refresh",
+                )
+            self._upsert_broker_snapshot_tx(
+                db,
+                aid,
+                account_type=account_type,
+                base_currency=base_currency,
+                net_liquidation=net_liquidation,
+                cash_balance=cash_balance,
+                settled_cash=settled_cash,
+                available_funds=available_funds,
+                excess_liquidity=excess_liquidity,
+                unrealized_pnl=unrealized_pnl,
+                position_count=position_count,
+                open_order_count=open_order_count,
+                as_of_ms=as_of_ms,
+                max_age_ms=max_age_ms,
+                funding_verified=already_verified,
+                funding_unverified_reason=None
+                if already_verified
+                else unverified_reason,
+                broker_reconciled=None,
+                update_valuation=True,
+                ts=ts,
+            )
+            return self._inspect_entity_broker_valuation_tx(db, aid, ts)
+
+    def inspect_entity_broker_valuation(
+        self,
+        account_id: str,
+        *,
+        now_ns: int | None = None,
+    ) -> EntityValuationInspection:
+        """Read-only inspection of broker valuation, funding verification, and reconciliation status."""
+        aid = validate_account_alias(account_id)
+        ts = (
+            time.time_ns()
+            if now_ns is None
+            else exact_int(now_ns, field="now_ns", min_value=1)
+        )
+        with self.risk_engine._immediate_tx() as db:
+            return self._inspect_entity_broker_valuation_tx(db, aid, ts)
+
+    def _inspect_entity_broker_valuation_tx(
+        self,
+        db: sqlite3.Connection,
+        account_id: str,
+        ts: int,
+    ) -> EntityValuationInspection:
+        ent = self.risk_engine._require_entity_row_tx(db, account_id)
+        ledger = self.risk_engine._load_entity_ledger_tx(db, account_id)
+        verified_cap = ledger.verified_capital
+        unalloc_cash = ledger.unallocated_cash
+        sum_alloc = sum(
+            (s.allocated_capital for s in ledger.sub_accounts.values()), ZERO
+        )
+        entity_cash = ledger.entity_cash
+        invariant_holds = (sum_alloc + unalloc_cash) == verified_cap
+        rec_clean = bool(ent["reconciliation_clean"])
+        rec_reason = (
+            None
+            if ent["reconciliation_reason"] is None
+            else str(ent["reconciliation_reason"])
+        )
+        ext_quarantined = bool(ent["external_quarantined"])
+        quarantined_symbols = [
+            str(r["instrument_symbol"])
+            for r in db.execute(
+                """SELECT instrument_symbol FROM symbol_quarantine_fences
+                    WHERE account_id = ? AND active = 1""",
+                (account_id,),
+            ).fetchall()
+        ]
+        active_res_count = int(
+            db.execute(
+                """SELECT COUNT(*) FROM order_reservations
+                    WHERE account_id = ? AND status IN ('reserved', 'submitted_open')""",
+                (account_id,),
+            ).fetchone()[0]
+        )
+        internal_open_symbols = len(
+            {
+                sym
+                for bucket in (
+                    *ledger.sub_accounts.values(),
+                    ledger.external_unassigned,
+                )
+                for sym, pos in bucket.positions.items()
+                if pos.quantity != ZERO
+            }
+        )
+
+        snap = db.execute(
+            "SELECT * FROM entity_broker_snapshots WHERE account_id = ?",
+            (account_id,),
+        ).fetchone()
+
+        def opt_dec(col: str) -> Decimal | None:
+            if snap is None or snap[col] is None:
+                return None
+            return exact_decimal(snap[col], field=col, allow_negative=True)
+
+        account_type = (
+            None
+            if snap is None or snap["account_type"] is None
+            else str(snap["account_type"])
+        )
+        base_currency = (
+            None
+            if snap is None or snap["base_currency"] is None
+            else str(snap["base_currency"])
+        )
+        as_of_ms = (
+            None if snap is None or snap["as_of_ms"] is None else int(snap["as_of_ms"])
+        )
+        max_age_ms = (
+            DEFAULT_BROKER_SNAPSHOT_MAX_AGE_MS
+            if snap is None or snap["max_age_ms"] is None
+            else int(snap["max_age_ms"])
+        )
+        net_liquidation = opt_dec("net_liquidation")
+        cash_balance = opt_dec("cash_balance")
+        settled_cash = opt_dec("settled_cash")
+        available_funds = opt_dec("available_funds")
+        excess_liquidity = opt_dec("excess_liquidity")
+        unrealized_pnl = opt_dec("unrealized_pnl")
+        position_count = (
+            None
+            if snap is None or snap["position_count"] is None
+            else int(snap["position_count"])
+        )
+        open_order_count = (
+            None
+            if snap is None or snap["open_order_count"] is None
+            else int(snap["open_order_count"])
+        )
+        snap_funding_verified = (
+            bool(snap["funding_verified"]) if snap is not None else False
+        )
+        stored_reason = (
+            None
+            if snap is None or snap["funding_unverified_reason"] is None
+            else str(snap["funding_unverified_reason"])
+        )
+        snap_broker_reconciled = (
+            bool(snap["broker_reconciled"]) if snap is not None else False
+        )
+
+        now_ms = ts // 1_000_000
+        if as_of_ms is None:
+            freshness = "missing"
+        elif as_of_ms > now_ms + 10_000 or now_ms - as_of_ms > max_age_ms:
+            freshness = "stale"
+        else:
+            freshness = "fresh"
+
+        present_map = {
+            "account_type": account_type in ("cash", "margin"),
+            "base_currency": base_currency is not None,
+            "net_liquidation": net_liquidation is not None,
+            "cash_balance": cash_balance is not None,
+            "available_funds": available_funds is not None,
+            "excess_liquidity": excess_liquidity is not None,
+        }
+        missing_fields = tuple(
+            name for name in BROKER_VALUATION_CORE_FIELDS if not present_map[name]
+        )
+        complete = (as_of_ms is not None) and (len(missing_fields) == 0)
+
+        initial_funding_verified = (rec_reason != "initial_funding_unverified") and (
+            verified_cap > ZERO or snap_funding_verified
+        )
+        if initial_funding_verified:
+            funding_status = "verified"
+            funding_reason: str | None = None
+            funding_message = (
+                "Verified USD cash initial capital"
+                if ledger.currency == "USD"
+                else f"Verified {ledger.currency} initial capital"
+            )
+        else:
+            funding_status = "unverified"
+            if stored_reason is not None and stored_reason not in (
+                "unverified_placeholder",
+                "snapshot_missing",
+            ):
+                funding_reason = stored_reason
+            elif account_type == "margin":
+                funding_reason = "account_type_not_cash"
+            elif base_currency is not None and base_currency != "USD":
+                funding_reason = "non_usd_base_currency"
+            elif freshness == "missing":
+                funding_reason = "snapshot_missing"
+            elif not complete:
+                funding_reason = "snapshot_incomplete"
+            elif freshness == "stale":
+                funding_reason = "snapshot_stale"
+            elif cash_balance is not None and cash_balance < ZERO:
+                funding_reason = "negative_cash_balance"
+            elif cash_balance is not None and cash_balance == ZERO:
+                funding_reason = "zero_cash_balance"
+            else:
+                funding_reason = stored_reason or "unverified_placeholder"
+            funding_message = INITIAL_FUNDING_UNVERIFIED_MESSAGES[funding_reason]
+
+        if not invariant_holds:
+            internal_tree_status = "imbalanced"
+        elif not initial_funding_verified:
+            internal_tree_status = "zero_capital_placeholder"
+        else:
+            internal_tree_status = "balanced"
+
+        if ext_quarantined or quarantined_symbols:
+            broker_reconciled = False
+            broker_status = "quarantined"
+        elif not initial_funding_verified:
+            broker_reconciled = False
+            broker_status = "unverified_funding"
+        elif not rec_clean or not invariant_holds:
+            broker_reconciled = False
+            broker_status = "discrepancy"
+        elif freshness == "missing":
+            if snap_broker_reconciled:
+                broker_reconciled = True
+                broker_status = "reconciled"
+            else:
+                broker_reconciled = False
+                broker_status = "pending_broker_snapshot"
+        elif freshness == "stale":
+            broker_reconciled = False
+            broker_status = "stale_broker_snapshot"
+        else:
+            cash_mismatch = (
+                active_res_count == 0
+                and cash_balance is not None
+                and cash_balance != entity_cash
+            )
+            pos_mismatch = (
+                active_res_count == 0
+                and position_count is not None
+                and position_count != internal_open_symbols
+            )
+            if cash_mismatch or pos_mismatch:
+                broker_reconciled = False
+                broker_status = "discrepancy"
+            elif not complete and not snap_broker_reconciled:
+                broker_reconciled = False
+                broker_status = "pending_broker_snapshot"
+            else:
+                broker_reconciled = True
+                broker_status = "reconciled"
+
+        return EntityValuationInspection(
+            account_id=account_id,
+            environment=ledger.environment,
+            currency=ledger.currency,
+            verified_capital=verified_cap,
+            allocated_capital=sum_alloc,
+            unallocated_cash=unalloc_cash,
+            entity_cash=entity_cash,
+            execution_enabled=bool(ent["execution_enabled"]),
+            freshness=freshness,
+            complete=complete,
+            missing_fields=missing_fields,
+            account_type=account_type,
+            base_currency=base_currency,
+            as_of_ms=as_of_ms,
+            max_age_ms=max_age_ms,
+            net_liquidation=net_liquidation,
+            cash_balance=cash_balance,
+            settled_cash=settled_cash,
+            available_funds=available_funds,
+            excess_liquidity=excess_liquidity,
+            unrealized_pnl=unrealized_pnl,
+            position_count=position_count,
+            open_order_count=open_order_count,
+            initial_funding_status=funding_status,
+            initial_funding_verified=initial_funding_verified,
+            initial_funding_reason=funding_reason,
+            initial_funding_message=funding_message,
+            invariant_holds=invariant_holds,
+            internal_tree_status=internal_tree_status,
+            broker_reconciled=broker_reconciled,
+            broker_status=broker_status,
+        )
 
     def record_preflight_check(
         self,
@@ -4436,6 +5207,7 @@ class SubAccountCoordinator:
 
 __all__ = [
     "ATTRIBUTION_VENUES",
+    "BROKER_VALUATION_CORE_FIELDS",
     "BrokerDisconnectError",
     "BrokerFillFact",
     "BrokerOpenOrderFact",
@@ -4449,9 +5221,13 @@ __all__ = [
     "CoordinatorError",
     "CycleCoordinationReport",
     "CycleIntentOutcome",
+    "DEFAULT_BROKER_SNAPSHOT_MAX_AGE_MS",
     "EXECUTION_MODES",
+    "EntityValuationInspection",
     "FillSettlementReceipt",
     "HANDOFF_MODES",
+    "INITIAL_FUNDING_UNVERIFIED_MESSAGES",
+    "INITIAL_FUNDING_UNVERIFIED_REASONS",
     "IsolatedBrokerTestDouble",
     "OpenOrderReconcileReport",
     "QuoteSnapshot",

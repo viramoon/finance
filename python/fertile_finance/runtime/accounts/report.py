@@ -540,6 +540,10 @@ def project(
         statistics=stats,
         reconciliation=comparison,
     )
+    if balance.settled_cash is not None:
+        summary["settled_cash"] = fmt(balance.settled_cash)
+    if balance.excess_liquidity is not None:
+        summary["excess_liquidity"] = fmt(balance.excess_liquidity)
     return summary, activity
 
 

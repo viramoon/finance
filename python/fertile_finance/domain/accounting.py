@@ -311,6 +311,8 @@ class Balance:
     used: Decimal | None = None
     available: Decimal | None = None
     unrealized: Decimal | None = None
+    settled_cash: Decimal | None = None
+    excess_liquidity: Decimal | None = None
 
     def __post_init__(self):
         stamp(self.at)
@@ -322,6 +324,8 @@ class Balance:
             self.used,
             self.available,
             self.unrealized,
+            self.settled_cash,
+            self.excess_liquidity,
         ):
             if item is not None:
                 dec(item)

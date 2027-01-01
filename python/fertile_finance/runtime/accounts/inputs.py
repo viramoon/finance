@@ -170,7 +170,16 @@ def from_balance(raw):
         maybe(raw.get("equity")),
         maybe(raw.get("cash")),
         [position(p) for p in raw["positions"]],
-        *(maybe(raw.get(k)) for k in ("used", "available", "unrealized")),
+        *(
+            maybe(raw.get(k))
+            for k in (
+                "used",
+                "available",
+                "unrealized",
+                "settled_cash",
+                "excess_liquidity",
+            )
+        ),
     )
 
 

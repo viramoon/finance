@@ -21,6 +21,7 @@ from ...domain.accounting import (
     maybe,
     ONE,
     Position,
+    ZERO,
     dec,
     derived,
     ensure,
@@ -201,6 +202,9 @@ class Evidence:
     open_order_count: int | None
     read_only: bool
     verified_capital: Decimal | None
+    excess_liquidity: Decimal | None = None
+    unrealized_pnl: Decimal | None = None
+    unverified_reason: str | None = None
 
 
 def _account_type(values):
@@ -216,6 +220,59 @@ def _account_type(values):
             kinds.add("margin")
     ensure(len(kinds) <= 1, "unsupported_margin")
     return next(iter(kinds), None)
+
+
+def _classify_initial_funding(
+    *,
+    readonly: bool,
+    currency: str | None,
+    kind: str | None,
+    equity: Decimal | None,
+    cash: Decimal | None,
+    available: Decimal | None,
+    settled: Decimal | None,
+    positions: int,
+    orders: int | None,
+    foreign: bool,
+    init_margin: Decimal | None,
+    cash_balance: Decimal | None,
+    account_ready: bool,
+) -> str | None:
+    if not readonly:
+        return "read_only_unverified"
+    if currency is None:
+        return "snapshot_incomplete"
+    if currency != "USD":
+        return "non_usd_base_currency"
+    if kind == "margin":
+        return "account_type_not_cash"
+    if kind != "cash":
+        return "snapshot_incomplete"
+    if (
+        equity is None
+        or cash is None
+        or available is None
+        or settled is None
+        or orders is None
+    ):
+        return "snapshot_incomplete"
+    if not account_ready:
+        return "account_not_ready"
+    if foreign:
+        return "foreign_currency_balance_present"
+    if positions > 0:
+        return "existing_positions_present"
+    if orders > 0:
+        return "open_orders_present"
+    if init_margin not in (None, ZERO):
+        return "margin_requirement_present"
+    if cash < ZERO:
+        return "negative_cash_balance"
+    if cash == ZERO:
+        return "zero_cash_balance"
+    if not (equity == cash == available == settled) or cash_balance not in (None, cash):
+        return "cash_balances_unsettled_or_divergent"
+    return None
 
 
 def _evidence(mode, account, values, book, orders, readonly, at):
@@ -245,6 +302,8 @@ def _evidence(mode, account, values, book, orders, readonly, at):
     equity = amount("NetLiquidation")
     available = amount("AvailableFunds")
     settled = amount("SettledCash")
+    excess = amount("ExcessLiquidity")
+    unrealized = amount("UnrealizedPnL")
     positions = sum(dec(str(qty)) != 0 for _, qty, *_ in book)
     foreign = any(
         c not in ("BASE", "", currency)
@@ -256,28 +315,30 @@ def _evidence(mode, account, values, book, orders, readonly, at):
             "TotalCashValue",
             "AvailableFunds",
             "SettledCash",
+            "ExcessLiquidity",
         )
+    )
+    account_ready = all(
+        str(v).lower() == "true" for (k, _), v in values.items() if k == "AccountReady"
     )
     # Initial registration assigns the entire amount to unallocated cash.
     # Never infer cash from net liquidation, margin buying power or account type.
-    verified = (
-        readonly
-        and currency == "USD"
-        and kind == "cash"
-        and not foreign
-        and positions == 0
-        and orders == 0
-        and cash is not None
-        and cash > 0
-        and equity == cash == available == settled
-        and amount("InitMarginReq") in (None, 0)
-        and amount("CashBalance") in (None, cash)
-        and all(
-            str(v).lower() == "true"
-            for (k, _), v in values.items()
-            if k == "AccountReady"
-        )
+    unverified_reason = _classify_initial_funding(
+        readonly=readonly,
+        currency=currency,
+        kind=kind,
+        equity=equity,
+        cash=cash,
+        available=available,
+        settled=settled,
+        positions=positions,
+        orders=orders,
+        foreign=foreign,
+        init_margin=amount("InitMarginReq"),
+        cash_balance=amount("CashBalance"),
+        account_ready=account_ready,
     )
+    verified = unverified_reason is None
     return Evidence(
         mode,
         token("ibkr", account),
@@ -292,6 +353,9 @@ def _evidence(mode, account, values, book, orders, readonly, at):
         orders,
         readonly,
         cash if verified else None,
+        excess,
+        unrealized,
+        unverified_reason,
     )
 
 
@@ -424,6 +488,7 @@ def _capture(plan, account, sdk, timeout, *, registration=False):
                 "TotalCashValue",
                 "InitMarginReq",
                 "AvailableFunds",
+                "ExcessLiquidity",
                 "UnrealizedPnL",
                 "Currency",
                 "CashBalance",
@@ -439,7 +504,7 @@ def _capture(plan, account, sdk, timeout, *, registration=False):
                 return
             if name != account:
                 mark("account_mismatch", False)
-            elif tag in ("AccountType", "SettledCash"):
+            elif tag in ("AccountType", "SettledCash", "ExcessLiquidity"):
                 with condition:
                     summary[tag, currency] = value
 
@@ -565,7 +630,9 @@ def _capture(plan, account, sdk, timeout, *, registration=False):
         if registration:
             # No client association or order takeover, including manual orders.
             reader.reqAllOpenOrders()
-            reader.reqAccountSummary(SUMMARY, "All", "AccountType,SettledCash")
+            reader.reqAccountSummary(
+                SUMMARY, "All", "AccountType,SettledCash,ExcessLiquidity"
+            )
         else:
             f = filter_type()
             f.acctCode = account
@@ -585,7 +652,7 @@ def _capture(plan, account, sdk, timeout, *, registration=False):
                         key not in values
                         or values[key] == value
                         or (
-                            key[0] == "SettledCash"
+                            key[0] in ("SettledCash", "ExcessLiquidity")
                             and _value(values[key]) == _value(value)
                         ),
                         "conflicting_record",
@@ -671,6 +738,8 @@ def read(plan, end, *, account=None, sdk=None, timeout=12):
         value("InitMarginReq"),
         value("AvailableFunds"),
         value("UnrealizedPnL"),
+        value("SettledCash"),
+        value("ExcessLiquidity"),
     )
     items = [_trade(plan, c, x, charges.get(x.execId)) for c, x in executions]
     batch = Snapshot(token("ibkr", account), balance, items, [], warnings)

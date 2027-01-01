@@ -35,7 +35,7 @@ scripts/finance-accounts --follow
 
 - `--managed` 可与 `--check`、`--once` 或 `--follow` 及手工配置组合。清单不存在且无手工计划时，常驻服务等待通道出现。离线检查不要求受管通道已登录或已安装可选 SDK。可用 `FINANCE_ACCOUNTS_SDK` 指向主机安装的专用 Python，按轮次在独立进程中读取 IB。身份通过私有管道传递。任一通道离线、SDK 不可用或身份不符时，其他账户继续刷新。
 - 手工配置已有同通道时，仅在核实为同一账户或有相同别名且无相反身份记录时沿用原配置和附件。币种或已知类型冲突的通道须先核对。两端合计仍限 24 个账户。受管清单可以使用 `unknown` 表示未核实的资金类型，后续获得明确证据才可补齐。手工配置仍须明确选择 `cash` 或 `margin`。
-- [建户核验](../python/fertile_finance/runtime/accounts/ibkr.py)单独使用只读客户端 98，核实唯一账户、只读状态、基币、账户类型、资金、持仓及所有客户端的挂单。账户所有权标签不能证明账户资金类型。仅已核实的美元现金账户、无仓位和挂单、净值与正的总现金、可用和已结算金额完全一致、无异币或保证金冲突时，才提供初始可分配金额。证据不足时留空，等待核对。登录、重连、余额更新均不授予交易权限，也不自动调整已分配的额度。执行账本及授权另见[子账户执行](subaccount-execution.md)。
+- [建户核验](../python/fertile_finance/runtime/accounts/ibkr.py)单独使用只读客户端 98，核实唯一账户、只读状态、基币、账户类型、资金、持仓及所有客户端的挂单；常驻采集（客户端 97）与建户快照同步记录 `NetLiquidation`（保留正值、真实 `"0"` 及负净值，不截断为零）、基币、`TotalCashValue`（保留 Margin 负现金）、`SettledCash`、`AvailableFunds`、`ExcessLiquidity`、未实现盈亏与 UTC `as_of_ms`（`AccountSummary` 同步输出可选十进制字符串 `settled_cash` 与 `excess_liquidity`）。账户所有权标签不能证明账户资金类型。仅已核实的美元现金账户、无仓位和挂单、净值与正的总现金、可用和已结算金额完全一致、无异币或保证金冲突时，才提供初始可分配金额 `verified_capital`。Margin 账户或其他未满足建账条件的账户保持 `verified_capital = "0"`，绝不将 Margin 净清算价值、可用资金或剩余流动性计入策略可分配本金，并输出明确的机器可读未核验原因码（如 `account_type_not_cash`、`snapshot_incomplete`、`non_usd_base_currency`、`read_only_unverified`、`foreign_currency_balance_present`、`existing_positions_present`、`open_orders_present`、`margin_requirement_present`、`negative_cash_balance`、`zero_cash_balance`、`cash_balances_unsettled_or_divergent`、`account_not_ready`）。登录、重连、只读估值刷新均不授予交易权限，也不覆盖已分配的子账户额度。执行账本、估值投影与对账分离另见[子账户执行](subaccount-execution.md)。
 
 ## 来源和边界
 

@@ -24,10 +24,27 @@ const FILE: &str = "private-accounts/ledger.sqlite3";
 const MAX_BODY: i64 = 3_000_000;
 // The worker targets 480 kB per view and caps every view at MAX_BODY.
 const MAX_TOTAL: usize = 24 * MAX_BODY as usize;
-const MAX_AT: i64 = 4_102_444_800_000;
+pub(super) const MAX_AT: i64 = 4_102_444_800_000;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Enabled(bool);
+
+pub(super) struct PolledIbkrSnapshot {
+    pub(super) wiped_by_failure: Option<String>,
+    pub(super) refreshed_ms: i64,
+    pub(super) max_age_ms: i64,
+    pub(super) stale: bool,
+    pub(super) account_type: Option<String>,
+    pub(super) base_currency: String,
+    pub(super) as_of_ms: Option<i64>,
+    pub(super) net_liquidation: Option<MoneyText>,
+    pub(super) cash_balance: Option<MoneyText>,
+    pub(super) settled_cash: Option<MoneyText>,
+    pub(super) available_funds: Option<MoneyText>,
+    pub(super) excess_liquidity: Option<MoneyText>,
+    pub(super) unrealized_pnl: Option<MoneyText>,
+    pub(super) position_count: Option<u64>,
+}
 
 fn unavailable() -> ApiError {
     error(
@@ -161,6 +178,69 @@ fn summary(
         }
     }
     Ok(row)
+}
+
+pub(super) fn load_ibkr_account_snapshot(
+    root: &Path,
+    account_id: &str,
+    mode: &str,
+    now_ms: i64,
+) -> Option<PolledIbkrSnapshot> {
+    let db = open(root).ok()??;
+    let (refreshed, interval, payload): (i64, i64, String) = db
+        .query_row(
+            "SELECT refreshed, interval_sec, CASE WHEN length(CAST(payload AS BLOB))<=?2 THEN payload END
+               FROM account_view WHERE id=?1 AND active=1",
+            params![account_id, MAX_BODY],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .ok()??;
+    let info = summary(account_id, refreshed, interval, &payload, now_ms).ok()?;
+    if info.source != "ibkr" || info.mode != mode {
+        return None;
+    }
+    let max_age_ms = interval.saturating_mul(3000);
+    let account_type = match info.account_type.as_str() {
+        "cash" | "margin" => Some(info.account_type),
+        _ => None,
+    };
+    let Some(stamp) = info.as_of_ms else {
+        return Some(PolledIbkrSnapshot {
+            wiped_by_failure: info.failure,
+            refreshed_ms: refreshed,
+            max_age_ms,
+            stale: false,
+            account_type,
+            base_currency: info.currency,
+            as_of_ms: None,
+            net_liquidation: None,
+            cash_balance: None,
+            settled_cash: None,
+            available_funds: None,
+            excess_liquidity: None,
+            unrealized_pnl: None,
+            position_count: None,
+        });
+    };
+    let last = refreshed.min(stamp);
+    let stale = info.state == "stale" || now_ms.saturating_sub(last) > max_age_ms;
+    Some(PolledIbkrSnapshot {
+        wiped_by_failure: None,
+        refreshed_ms: refreshed,
+        max_age_ms,
+        stale,
+        account_type,
+        base_currency: info.currency,
+        as_of_ms: Some(stamp),
+        net_liquidation: info.equity,
+        cash_balance: info.cash,
+        settled_cash: info.settled_cash,
+        available_funds: info.margin_available,
+        excess_liquidity: info.excess_liquidity,
+        unrealized_pnl: info.unrealized,
+        position_count: Some(info.positions.len() as u64),
+    })
 }
 
 fn load_overview(
