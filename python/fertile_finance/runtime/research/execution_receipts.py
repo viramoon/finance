@@ -548,7 +548,14 @@ def session_records(local, db, kind, since, until):
             purpose = m.get("purpose", "legacy")
             engine = m.get("engine")
             if (
-                purpose not in ("legacy", "validation", "column_sum", "neural_training")
+                purpose
+                not in (
+                    "legacy",
+                    "validation",
+                    "column_sum",
+                    "neural_training",
+                    "matrix_compute",
+                )
                 or engine
                 not in (
                     None,
@@ -570,7 +577,7 @@ def session_records(local, db, kind, since, until):
             )
             proof = (
                 local.get(f"verified-{attempt}.json", 4096)
-                if purpose in ("column_sum", "neural_training")
+                if purpose in ("column_sum", "neural_training", "matrix_compute")
                 else None
             )
             verified = decode(proof) if proof else None
@@ -583,11 +590,10 @@ def session_records(local, db, kind, since, until):
                 and row["program_sha256"]
                 and status == "succeeded"
                 and verified["schema"]
-                == (
-                    "verified-neural.v1"
-                    if purpose == "neural_training"
-                    else "verified-column.v1"
-                )
+                == {
+                    "neural_training": "verified-neural.v1",
+                    "matrix_compute": "verified-matrix.v1",
+                }.get(purpose, "verified-column.v1")
                 and verified["account"] == item["account_digest"]
                 and verified["attempt"] == attempt
                 and verified["simulated"] is False

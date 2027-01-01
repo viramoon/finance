@@ -77,6 +77,7 @@ from ...data_layer.research_drive_snapshot import (
 )
 from .dispatch_views import DispatchProjection
 from .execution_trace import SessionTrace
+from . import matrix_compute as matrix
 from . import neural_shard as neural
 from .storage import Local
 from .shard_compute import ColumnProgram, Computation, SCALE, bind, remote
@@ -645,7 +646,7 @@ class ShardExecutionReceipt:
     bootstrap_receipt: dict[str, Any] | None
     pull_context_audit: dict[str, Any] | None
     completed_at: int
-    computation: Computation | neural.Training | None = None
+    computation: Computation | neural.Training | matrix.MatrixComputation | None = None
     purpose: str = "legacy"
 
     def __post_init__(self) -> None:
@@ -665,7 +666,12 @@ class ShardExecutionReceipt:
                 check_decimal_str(self.rank_ic, field_name="rank_ic", signed=True)
             check_decimal_str(self.net_return, field_name="net_return", signed=True)
             check_decimal_str(self.turnover, field_name="turnover", signed=False)
-        elif self.purpose not in ("validation", "column_sum", neural.PURPOSE) or any(
+        elif self.purpose not in (
+            "validation",
+            "column_sum",
+            neural.PURPOSE,
+            matrix.PURPOSE,
+        ) or any(
             x is not None
             for x in (
                 self.primary_metric_value,
@@ -677,10 +683,12 @@ class ShardExecutionReceipt:
             raise ColabDispatcherError(
                 "computation and validation receipts cannot carry strategy scores"
             )
-        if (self.purpose == "column_sum") != isinstance(
-            self.computation, Computation
-        ) or (self.purpose == neural.PURPOSE) != isinstance(
-            self.computation, neural.Training
+        if (
+            (self.purpose == "column_sum") != isinstance(self.computation, Computation)
+            or (self.purpose == neural.PURPOSE)
+            != isinstance(self.computation, neural.Training)
+            or (self.purpose == matrix.PURPOSE)
+            != isinstance(self.computation, matrix.MatrixComputation)
         ):
             raise ColabDispatcherError("missing or unexpected computation")
         if self.computation and (
@@ -791,7 +799,11 @@ class ShardExecutionReceipt:
             completed_at=int(m["completed_at"]),
             purpose=m.get("purpose", "legacy"),
             computation=(
-                neural.Training if m.get("purpose") == neural.PURPOSE else Computation
+                neural.Training
+                if m.get("purpose") == neural.PURPOSE
+                else matrix.MatrixComputation
+                if m.get("purpose") == matrix.PURPOSE
+                else Computation
             )(**m["computation"])
             if m.get("computation") is not None
             else None,
@@ -857,6 +869,8 @@ class ShardLeaseArbitrator:
                     if self.scope.endswith("validation/v1/")
                     else neural.PURPOSE
                     if isinstance(rec.computation, neural.Training)
+                    else matrix.PURPOSE
+                    if isinstance(rec.computation, matrix.MatrixComputation)
                     else "column_sum"
                 )
                 or rel != self.scope + rec.storage_relpath()
@@ -1092,6 +1106,7 @@ class DispatchReport:
     outputs: tuple[str, ...]
     scale: int = SCALE
     training: dict | None = None
+    matrix: dict | None = None
 
     def validate_against(self, request: StudyRequestV4) -> None:
         if self.plan_digest != request.key or not self.completed_shards:
@@ -1111,6 +1126,19 @@ class DispatchReport:
             check_digest(self.training["model_sha256"])
         elif self.training is not None:
             raise ColabDispatcherError("unexpected neural training")
+        elif self.purpose == matrix.PURPOSE:
+            if (
+                not self.program
+                or not self.matrix
+                or self.observations < 1
+                or self.total_units is not None
+                or self.rejected
+                or self.matrix.get("task") != request.task_type
+                or not self.matrix.get("items")
+            ):
+                raise ColabDispatcherError("incomplete matrix computation")
+        elif self.matrix is not None:
+            raise ColabDispatcherError("unexpected matrix computation")
         elif self.purpose == "column_sum":
             if not self.program or self.observations < 1 or self.total_units is None:
                 raise ColabDispatcherError("missing computation")
@@ -1121,6 +1149,8 @@ class DispatchReport:
         body = asdict(self)
         if self.training is None:
             del body["training"]
+        if self.matrix is None:
+            del body["matrix"]
         return {"schema": "dispatch-report.v1", **body}
 
 
@@ -1219,11 +1249,22 @@ def deduplicate_and_merge_shard_receipts(
         raise ShardDivergenceConflictError("mixed programs")
     training = [v for v in values if isinstance(v, neural.Training)]
     columns = [v for v in values if isinstance(v, Computation)]
+    matrices = [v for v in values if isinstance(v, matrix.MatrixComputation)]
+    try:
+        merged = matrix.merge(request.task_type, matrices) if matrices else None
+    except ValueError as exc:
+        raise ShardDivergenceConflictError(str(exc)) from None
     usage = [r.vram_receipt for r in ordered_winners]
     tiers = [str(r["allocated_tier"]) for r in usage]
     report = DispatchReport(
         request.key,
-        neural.PURPOSE if training else "column_sum" if columns else "validation",
+        neural.PURPOSE
+        if training
+        else matrix.PURPOSE
+        if matrices
+        else "column_sum"
+        if columns
+        else "validation",
         len(ordered_winners),
         next((t for t in tiers if t in GPU_TIERS), "CPU"),
         next(
@@ -1240,12 +1281,17 @@ def deduplicate_and_merge_shard_receipts(
         ),
         max(int(r["wall_seconds"]) for r in usage),
         values[0].program if values else None,
-        training[0].observations if training else sum(r.observations for r in columns),
+        training[0].observations
+        if training
+        else matrices[0].observations
+        if matrices
+        else sum(r.observations for r in columns),
         sum(r.rejected for r in columns),
         sum(r.total_units for r in columns) if columns else None,
         tuple(r.engine for r in values),
         tuple(r.output_digest for r in ordered_winners),
         training=neural.selection(request, training) if training else None,
+        matrix=merged,
     )
     report.validate_against(request)
     return canonical_winners, dedup_count, report
@@ -1337,7 +1383,10 @@ class ParallelColabDispatcher:
         pip_installer: PipInstallerFn | None = None,
         custom_smoke_runner: SmokeRunnerFn | None = None,
         shard_step_kernel: ShardStepKernelFn | None = None,
-        program: ColumnProgram | neural.NeuralProgram | None = None,
+        program: ColumnProgram
+        | neural.NeuralProgram
+        | matrix.MatrixProgram
+        | None = None,
         validation_only: bool = False,
         dispatcher_config: Mapping[str, Any] | None = None,
         injected_env: Mapping[str, str] | None = None,
@@ -1650,6 +1699,8 @@ class ParallelColabDispatcher:
             dict(
                 schema="verified-neural.v1"
                 if isinstance(calc, neural.Training)
+                else "verified-matrix.v1"
+                if isinstance(calc, matrix.MatrixComputation)
                 else "verified-column.v1",
                 account=runtime.account_digest,
                 attempt=calc.attempt,
@@ -1818,6 +1869,8 @@ class ParallelColabDispatcher:
                     if self.validation_only
                     else neural.PURPOSE
                     if isinstance(self.program, neural.NeuralProgram)
+                    else matrix.PURPOSE
+                    if isinstance(self.program, matrix.MatrixProgram)
                     else "column_sum"
                 ),
                 simulated=self.simulation,
@@ -2027,6 +2080,16 @@ class ParallelColabDispatcher:
                         if projection.capture:
                             args["record_training"] = projection.record_training
                         calculation, models = neural.execute(neural_work, **args)
+                    elif isinstance(self.program, matrix.MatrixProgram):
+                        matrix_work = matrix.bind(
+                            self.program,
+                            pulled_by_slot,
+                            experiment=shard.experiment_id,
+                            index=shard.shard_index,
+                            shards=shard.total_shards,
+                        )
+                        trace.inputs = matrix_work.key
+                        calculation = matrix.remote(matrix_work, **args)
                     else:
                         work = bind(
                             self.program,
@@ -2377,16 +2440,22 @@ class ParallelColabDispatcher:
             )
 
         # Bind the controller-approved program before reserving any budget.
+        refused = (
+            matrix.admission(self.program, request, len(shards))
+            if isinstance(self.program, matrix.MatrixProgram)
+            else ()
+        )
         if not self.validation_only and (
             self.program is None
             or self.program.plan_digest != request.key
             or self.program.ref not in shards[0].required_refs
+            or refused
         ):
             return DispatchPlanOutcome(
                 plan_digest=request.key,
                 status="program_required",
                 route="blocked",
-                restriction_reason="missing_or_mismatched_program",
+                restriction_reason=",".join(refused) or "missing_or_mismatched_program",
                 total_shards=len(shards),
                 completed_shards=0,
                 colab_sessions_allocated=0,

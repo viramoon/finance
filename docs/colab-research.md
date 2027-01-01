@@ -18,7 +18,7 @@ PYTHONPATH=python python3 -B -m fertile_finance.runtime.unified \
 ## 投递托管计算
 
 1. 研究者另行登记未过期且明确指定 `execution_venue=hosted_colab` 的 `research.v4` 计划。`ResearchAgentSDK.submit(..., mode="publish")` 返回的 `published` 只确认本地队列登记。用 `ResearchAgentSDK.track(plan.key)` 查询该队列，勿将 v4 计划摘要传给只认本机研究意向的 `ws.neural_status`。由获准发布者将规范计划写入 `research-in/plans/<plan.key>.json`，读回并核对摘要。审批、密钥和执行程序不得随计划上传。
-2. 生产机持有者按[主机准入](https://github.com/viramoon/fertile/blob/main/docs/research-acceptance.md)核对访问范围、数据许可、费用、程序及启用状态。隔离调度器只接受独立绑定的列计算或[受管神经训练](hosted-neural.md)。遇到 `program_required`、许可不足或缺数，记录阻断原因并停止。不得改派常驻节点、旧任务包或手工控制端。
+2. 生产机持有者按[主机准入](https://github.com/viramoon/fertile/blob/main/docs/research-acceptance.md)核对访问范围、数据许可、费用、程序及启用状态。隔离调度器只接受独立绑定的列计算、[受管神经训练](hosted-neural.md)或[受管矩阵程序](managed-gpu-programs.md)。遇到 `program_required`、许可不足或缺数，记录阻断原因并停止。不得改派常驻节点、旧任务包或手工控制端。
 3. 在 `research-out/computations/<program.key>/reports/<plan.key>.json` 核对计算用途和输入，结合全部分片、控制器本机核验凭证和正常释放记录确认 `computation_verified`。计量结算、研究验收和交易授权分别核对。详见[派单、核验与回收](#researchv4-多会话-colab-gpu-并行派单两阶段锁定自举与孤儿会话清道夫)。
 
 ## 旧版 Drive 任务包
@@ -253,6 +253,7 @@ PYTHONPATH=python python3 -B -S -m unittest discover -s tests -p "test_colab_par
 | 模拟主机探测 | 所有输出另加 `simulation/`。兼容旧调用方的 `verified_complete` 仅表示 `route=validation_only` 校验步骤完成，模拟计算返回 `simulation_complete` | 仅联调，不能复用作正式计算 |
 | `program=ColumnProgram(...)` | `computations/<program-digest>/`，须有绑定分片、尝试和输入的规范化计算产物，完整时返回 `computation_verified` | 仅获批的定点列合计、有效条数和排除条数，不生成策略排名或收益 |
 | `program=NeuralProgram(...)` | `approved-neural.v1` 独立绑定探针、程序和数据清单。核查 `purpose=neural_training`、各候选权重、验证损失和本机释放证据 | 仅确认受审程序的训练和选优结果，另查 `meets_threshold` 和未参与选参的后续评估 |
+| `program=MatrixProgram(...)` | `approved-matrix.v1` 从审定计划导出输入、回看期、窗口和抽样比例。核查 `purpose=matrix_compute`、控制器抽样精确重算和本机释放证据，见[受管矩阵程序](managed-gpu-programs.md) | 仅确认获批家族的整数指标和 Decimal 相关系数，不是策略排名或收益 |
 
 分片报告使用 `dispatch-report.v1`。移除默认合成样本和从分片数值猜测的 IC、收益、换手、误差及模型对象。不会写入 `results/<plan>/research-v4-result.v1.json`。旧回执、历史结果和最新报告要分开审阅，原有 v1 文件不能据此追认为真实研究。对旧版本保存原文件和分区依赖，隔离缺乏计算产物的派生物，核对输入并用实算程序另发版本。通过冒烟自检不证明模型已拟合、目标达标或可以晋级。
 
