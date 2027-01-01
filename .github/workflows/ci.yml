@@ -58,7 +58,7 @@ jobs:
           PYTHONPATH=python:tests python -B -S -m unittest -v \
             test_python_layers test_event_returns test_event_predictions test_macro_events \
             test_research_data_contracts test_market_protocol test_option_snapshot_identity \
-            test_nautilus_governance
+            test_nautilus_governance test_book_granularity_alignment
           (umask 022 && PYTHONPATH=python:tests python -B -S -m unittest -v \
             test_distributed_evidence.EvidenceTest.test_cross_language_wire_and_daily_byte_identity \
             test_factor_approval_horizon.PinnedApprovalTests.test_registration_pins_one_horizon_even_after_reversal \

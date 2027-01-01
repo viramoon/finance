@@ -13,6 +13,7 @@ F8 提供 Python 研究接口。调用方显式传入固定快照或合成数据
 - `PointInTimeFactor(definition, observations, membership).snapshot(decision_ts)` 从生效且可见的成分中选择每个标的最新可见的观测期和修订。时间必须携带时区，内部归一为 UTC。恰好在决策时点生效且可见的记录可用。事后修订不会改写先前决策。
 - `validate_factor_snapshot(definition, decision_ts, observations, membership)` 校验提交的单个截面。超出决策时点的披露或成分抛出 `FactorLookaheadError`。完整历史序列则通过 `PointInTimeFactor` 回放，各决策只看当时可见的部分。
 - `missing_policy="exclude"` 将缺观测、已失效（达到 `valid_until_ts`）、缺值或未达预热的标的留在覆盖分母中，其得分为空。`history_sessions` 由调用方按该版得分实际使用的已完成会话填报。历史 Ken French 和 FRED 读取接口继续保留原始日期和版本字段。可见时间未知时须先取得独立的发布时间证据才能构造 PIT 记录。
+- 依赖盘口深度或逐单信息的因子，在因子 DAG 上声明粒度需求，回测前按[盘口粒度预检](book-granularity-alignment.md)逐用途核对历史源和目标实时源，换源后用共同决策时点对照信号。
 
 ## 报告与复算
 
