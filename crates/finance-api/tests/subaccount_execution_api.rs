@@ -2022,3 +2022,610 @@ with SubAccountCoordinator(sys.argv[1]) as coord:
         String::from_utf8_lossy(&py_check.stderr)
     );
 }
+
+#[tokio::test]
+async fn persistent_live_authorization_switch_idempotency_over_8h_and_python_interop() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let api = app(&root, true);
+    let base = "/api/v1/accounts/subaccounts";
+    let now_ns = Utc::now().timestamp_nanos_opt().unwrap();
+    let now_ms = now_ns / 1_000_000;
+
+    // 1. Register isolated Live and Paper entities with verified cash capital.
+    for (aid, env) in [("live_persist", "live"), ("paper_persist", "paper")] {
+        send(
+            &api,
+            Method::POST,
+            &format!("{base}/entities"),
+            Some(json!({
+                "account_id": aid,
+                "environment": env,
+                "currency": "USD",
+                "verified_capital": "100000",
+                "read_only_market_gateway": true,
+                "preflight_passed": env == "live",
+                "preflight_digest": (env == "live").then(|| "f".repeat(64)),
+                "initial_funding_verified": true,
+                "broker_reconciled": true,
+                "broker_valuation": {
+                    "account_type": "cash",
+                    "base_currency": "USD",
+                    "net_liquidation": "100000",
+                    "cash_balance": "100000",
+                    "settled_cash": "100000",
+                    "available_funds": "100000",
+                    "excess_liquidity": "100000",
+                    "as_of_ms": now_ms,
+                    "broker_reconciled": true
+                }
+            })),
+            StatusCode::OK,
+        )
+        .await;
+        send(
+            &api,
+            Method::POST,
+            &format!("{base}/{aid}/allocations"),
+            Some(json!({ "mode": "fixed", "allocations": { "sub_one": "50000" } })),
+            StatusCode::OK,
+        )
+        .await;
+        send(
+            &api,
+            Method::POST,
+            &format!("{base}/{aid}/bindings"),
+            Some(json!({
+                "target": "entity",
+                "risk_profile": {
+                    "risk_profile_id": format!("{aid}-parent"),
+                    "version": 1,
+                    "max_order_notional": "25000",
+                    "max_gross_exposure": "80000",
+                    "max_daily_buy_notional": "60000",
+                    "max_daily_orders": 20,
+                    "max_daily_loss": "5000",
+                    "max_drawdown_bps": "1500",
+                    "max_quote_age_ns": 60_000_000_000_i64,
+                    "max_signal_age_ns": 60_000_000_000_i64,
+                    "max_symbol_notional": "40000",
+                    "max_symbol_weight": "0.50"
+                }
+            })),
+            StatusCode::OK,
+        )
+        .await;
+        send(
+            &api,
+            Method::POST,
+            &format!("{base}/{aid}/bindings"),
+            Some(json!({
+                "target": "sub_account",
+                "sub_account_id": "sub_one",
+                "risk_profile": {
+                    "risk_profile_id": format!("{aid}-child"),
+                    "version": 1,
+                    "max_order_notional": "10000",
+                    "max_gross_exposure": "30000",
+                    "max_daily_buy_notional": "25000",
+                    "max_daily_orders": 10,
+                    "max_daily_loss": "2000",
+                    "max_drawdown_bps": "1000",
+                    "max_quote_age_ns": 30_000_000_000_i64,
+                    "max_signal_age_ns": 30_000_000_000_i64,
+                    "max_symbol_notional": "20000",
+                    "max_symbol_weight": "0.50"
+                },
+                "strategy": {
+                    "strategy_id": "persist.alpha",
+                    "strategy_version": "1.0.0",
+                    "strategy_digest": "a".repeat(64)
+                }
+            })),
+            StatusCode::OK,
+        )
+        .await;
+    }
+
+    // Bind IBKR identity subject to live_persist so non-transferability is verified end-to-end.
+    let db_path = root.join("private-subaccounts/subaccounts.sqlite3");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS ibkr_entity_bindings (
+                subject TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL UNIQUE,
+                enrollment_digest TEXT NOT NULL
+             )",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO ibkr_entity_bindings (subject, account_id, enrollment_digest)
+             VALUES (?1, 'live_persist', ?2)",
+            rusqlite::params!["1".repeat(32), "e".repeat(64)],
+        )
+        .unwrap();
+    }
+
+    // 2. Default closed & legacy temporary validation guards remain strict.
+    let initial = send(
+        &api,
+        Method::GET,
+        &format!("{base}/live_persist"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(initial["entity"]["live_authorized"], false);
+    assert_eq!(initial["entity"]["live_grant_persistent"], false);
+    assert_eq!(initial["entity"]["live_grant_mode"], "none");
+    assert!(initial["entity"]["live_grant_expires_ns"].is_null());
+
+    let missing_ttl = send(
+        &api,
+        Method::POST,
+        "/api/v1/execution/subaccounts/live_persist/mode",
+        Some(json!({
+            "mode": "execution_enabled",
+            "live_grant": {
+                "operator": "owner-admin",
+                "issued_ns": Utc::now().timestamp_nanos_opt().unwrap()
+            }
+        })),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(missing_ttl["error"]["code"], "invalid_ttl_ns");
+
+    let over_8h_temp = send(
+        &api,
+        Method::POST,
+        "/api/v1/execution/subaccounts/live_persist/mode",
+        Some(json!({
+            "mode": "execution_enabled",
+            "live_grant": {
+                "operator": "owner-admin",
+                "issued_ns": Utc::now().timestamp_nanos_opt().unwrap(),
+                "ttl_ns": 9 * 3600 * 1_000_000_000_i64,
+                "persistent": false
+            }
+        })),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(over_8h_temp["error"]["code"], "invalid_ttl_ns");
+
+    // Paper channel strictly rejects live_grant.
+    let paper_grant_err = send(
+        &api,
+        Method::POST,
+        "/api/v1/execution/subaccounts/paper_persist/mode",
+        Some(json!({
+            "mode": "execution_enabled",
+            "live_grant": {
+                "operator": "owner-admin",
+                "issued_ns": Utc::now().timestamp_nanos_opt().unwrap(),
+                "persistent": true
+            }
+        })),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(
+        paper_grant_err["error"]["code"],
+        "live_environment_required"
+    );
+
+    // Enable Paper independently.
+    send(
+        &api,
+        Method::POST,
+        "/api/v1/execution/subaccounts/paper_persist/mode",
+        Some(json!({ "mode": "execution_enabled" })),
+        StatusCode::OK,
+    )
+    .await;
+
+    // 3. Enable persistent Live trade authorization without ttl_ns; verify idempotent repeat.
+    let issued_1 = Utc::now().timestamp_nanos_opt().unwrap();
+    let live_enabled = send(
+        &api,
+        Method::POST,
+        "/api/v1/execution/subaccounts/live_persist/mode",
+        Some(json!({
+            "mode": "execution_enabled",
+            "live_grant": {
+                "operator": "owner-admin",
+                "issued_ns": issued_1,
+                "persistent": true
+            }
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(live_enabled["execution_enabled"], true);
+    assert_eq!(live_enabled["live_authorized"], true);
+    assert_eq!(live_enabled["live_grant_persistent"], true);
+    assert_eq!(live_enabled["live_grant_mode"], "persistent");
+    assert!(live_enabled["live_grant_expires_ns"].is_null());
+
+    // Idempotent repeat enable succeeds and keeps persistent authorization intact.
+    let live_enabled_retry = send(
+        &api,
+        Method::POST,
+        "/api/v1/execution/subaccounts/live_persist/mode",
+        Some(json!({
+            "mode": "execution_enabled",
+            "live_grant": {
+                "operator": "owner-admin",
+                "issued_ns": Utc::now().timestamp_nanos_opt().unwrap(),
+                "persistent": true
+            }
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(live_enabled_retry["live_authorized"], true);
+    assert_eq!(live_enabled_retry["live_grant_persistent"], true);
+    assert_eq!(live_enabled_retry["live_grant_mode"], "persistent");
+    assert!(live_enabled_retry["live_grant_expires_ns"].is_null());
+
+    // 4. Backdate persistent grant by 48 hours (> 8h) and prove it remains valid for reads, subaccount arming, and Python interop!
+    let forty_eight_hours_ns = 48 * 3600 * 1_000_000_000_i64;
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE entity_live_grants SET issued_ns = issued_ns - ?1, armed_ns = armed_ns - ?1 WHERE account_id = 'live_persist'",
+            [forty_eight_hours_ns],
+        )
+        .unwrap();
+    }
+    let after_48h = send(
+        &api,
+        Method::GET,
+        &format!("{base}/live_persist"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(after_48h["entity"]["live_authorized"], true);
+    assert_eq!(after_48h["entity"]["live_grant_persistent"], true);
+    assert_eq!(after_48h["entity"]["live_grant_mode"], "persistent");
+    assert!(after_48h["entity"]["live_grant_expires_ns"].is_null());
+
+    let sub_armed = send(
+        &api,
+        Method::POST,
+        "/api/v1/execution/subaccounts/live_persist/mode",
+        Some(json!({
+            "sub_account_id": "sub_one",
+            "mode": "execution_enabled",
+            "strategy_version_ref": "persist.alpha@v1.0.0",
+            "strategy_digest": "a".repeat(64),
+            "binding_revision": 1
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(sub_armed["sub_accounts"][0]["execution_enabled"], true);
+
+    // Pausing Live entity to signal_only stops execution while preserving persistent authorization choice.
+    let paused = send(
+        &api,
+        Method::POST,
+        "/api/v1/execution/subaccounts/live_persist/mode",
+        Some(json!({ "mode": "signal_only" })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(paused["execution_enabled"], false);
+    assert_eq!(paused["live_authorized"], true);
+    assert_eq!(paused["live_grant_persistent"], true);
+    assert_eq!(paused["live_grant_mode"], "persistent");
+    assert!(
+        paused["block_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "entity_execution_disabled")
+    );
+
+    // Python SubAccountCoordinator sees the exact same persistent grant across process boundary (+72h clock).
+    let py_check = Command::new("python3")
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+        .env("PYTHONPATH", "python")
+        .args([
+            "-B",
+            "-c",
+            r#"
+import sys, time
+from fertile_finance.runtime.subaccount_coordinator import SubAccountCoordinator
+
+with SubAccountCoordinator(sys.argv[1], reset_execution_on_startup=False) as coord:
+    snap = coord.risk_engine.inspect_scope_state(
+        "live_persist", "sub_one", now_ns=time.time_ns() + 72 * 3600 * 10**9
+    )
+    assert snap.live_authorized is True, snap
+    assert snap.live_grant_persistent is True, snap
+    assert snap.live_grant_mode == "persistent", snap
+    assert snap.live_grant_expires_ns is None, snap
+    assert snap.entity_execution_enabled is False, snap
+"#,
+            db_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        py_check.status.success(),
+        "python interop failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&py_check.stdout),
+        String::from_utf8_lossy(&py_check.stderr)
+    );
+
+    // 5. Mutating ibkr_entity_bindings.subject blocks transfer to another account!
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE ibkr_entity_bindings SET subject = ?1 WHERE account_id = 'live_persist'",
+            ["2".repeat(32)],
+        )
+        .unwrap();
+    }
+    let rebound_view = send(
+        &api,
+        Method::GET,
+        &format!("{base}/live_persist"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(rebound_view["entity"]["live_authorized"], false);
+    assert!(
+        rebound_view["entity"]["block_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "live_authorization_account_changed")
+    );
+    let rebound_arm = send(
+        &api,
+        Method::POST,
+        "/api/v1/execution/subaccounts/live_persist/mode",
+        Some(json!({ "mode": "execution_enabled" })),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert_eq!(
+        rebound_arm["error"]["code"],
+        "live_authorization_account_changed"
+    );
+
+    // Restore original subject, then idempotently close authorization via mode="disabled".
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE ibkr_entity_bindings SET subject = ?1 WHERE account_id = 'live_persist'",
+            ["1".repeat(32)],
+        )
+        .unwrap();
+    }
+    let closed_1 = send(
+        &api,
+        Method::POST,
+        "/api/v1/execution/subaccounts/live_persist/mode",
+        Some(json!({ "mode": "disabled" })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(closed_1["live_authorized"], false);
+    assert_eq!(closed_1["live_grant_persistent"], false);
+    assert_eq!(closed_1["live_grant_mode"], "none");
+    assert_eq!(closed_1["execution_enabled"], false);
+    assert_eq!(closed_1["sub_accounts"][0]["execution_enabled"], false);
+
+    // Repeat close is idempotent and leaves Paper completely unaffected.
+    let closed_2 = send(
+        &api,
+        Method::POST,
+        "/api/v1/execution/subaccounts/live_persist/mode",
+        Some(json!({ "mode": "disabled" })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(closed_2["live_authorized"], false);
+    let paper_still_on = send(
+        &api,
+        Method::GET,
+        &format!("{base}/paper_persist"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(paper_still_on["entity"]["execution_enabled"], true);
+
+    // Audit trail recorded authorize_persistent, authorize_persistent_idempotent, revoke, revoke_idempotent.
+    let actions: Vec<String> = {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT action FROM entity_live_grant_history WHERE account_id = 'live_persist' ORDER BY history_id ASC")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+    assert_eq!(
+        actions,
+        vec![
+            "authorize_persistent",
+            "authorize_persistent_idempotent",
+            "revoke",
+            "revoke_idempotent",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn legacy_unmigrated_live_grants_table_is_read_safely_and_never_upgraded() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let api = app(&root, true);
+    let base = "/api/v1/accounts/subaccounts";
+    let now_ns = Utc::now().timestamp_nanos_opt().unwrap();
+
+    for aid in ["live_temp_active", "live_temp_expired"] {
+        send(
+            &api,
+            Method::POST,
+            &format!("{base}/entities"),
+            Some(json!({
+                "account_id": aid,
+                "environment": "live",
+                "currency": "USD",
+                "verified_capital": "100000",
+                "read_only_market_gateway": true,
+                "preflight_passed": true,
+                "preflight_digest": "f".repeat(64)
+            })),
+            StatusCode::OK,
+        )
+        .await;
+        send(
+            &api,
+            Method::POST,
+            &format!("{base}/{aid}/bindings"),
+            Some(json!({
+                "target": "entity",
+                "risk_profile": {
+                    "risk_profile_id": format!("{aid}-p"),
+                    "version": 1,
+                    "max_order_notional": "25000",
+                    "max_gross_exposure": "80000",
+                    "max_daily_buy_notional": "60000",
+                    "max_daily_orders": 20,
+                    "max_daily_loss": "5000",
+                    "max_drawdown_bps": "1500",
+                    "max_quote_age_ns": 60_000_000_000_i64,
+                    "max_signal_age_ns": 60_000_000_000_i64,
+                    "max_symbol_notional": "40000",
+                    "max_symbol_weight": "0.50"
+                }
+            })),
+            StatusCode::OK,
+        )
+        .await;
+    }
+
+    // Replace entity_live_grants with the exact legacy schema (no persistent / account_subject columns).
+    let db_path = root.join("private-subaccounts/subaccounts.sqlite3");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let dig_active: String = conn
+            .query_row(
+                "SELECT risk_profile_digest FROM entity_accounts WHERE account_id = 'live_temp_active'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let dig_expired: String = conn
+            .query_row(
+                "SELECT risk_profile_digest FROM entity_accounts WHERE account_id = 'live_temp_expired'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute("DROP TABLE entity_live_grants", []).unwrap();
+        conn.execute(
+            "CREATE TABLE entity_live_grants (
+                account_id TEXT PRIMARY KEY,
+                operator TEXT NOT NULL,
+                parent_profile_digest TEXT NOT NULL,
+                issued_ns INTEGER NOT NULL,
+                armed_ns INTEGER NOT NULL,
+                expires_ns INTEGER NOT NULL,
+                revoked INTEGER NOT NULL DEFAULT 0,
+                updated_ns INTEGER NOT NULL,
+                FOREIGN KEY (account_id) REFERENCES entity_accounts(account_id)
+            )",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO entity_live_grants VALUES
+             ('live_temp_active', 'legacy-op', ?1, ?2, ?2, ?3, 0, ?2),
+             ('live_temp_expired', 'legacy-op', ?4, ?5, ?5, ?6, 0, ?5)",
+            rusqlite::params![
+                dig_active,
+                now_ns - 1_000,
+                now_ns + 3600 * 1_000_000_000_i64,
+                dig_expired,
+                now_ns - 7200 * 1_000_000_000_i64,
+                now_ns - 3600 * 1_000_000_000_i64,
+            ],
+        )
+        .unwrap();
+    }
+
+    // Read-only overview handles the unmigrated schema gracefully and NEVER treats legacy rows as persistent!
+    let ov = send(&api, Method::GET, base, None, StatusCode::OK).await;
+    let entities = ov["entities"].as_array().unwrap();
+    let active_v = entities
+        .iter()
+        .find(|e| e["account_id"] == "live_temp_active")
+        .unwrap();
+    assert_eq!(active_v["live_authorized"], true);
+    assert_eq!(active_v["live_grant_persistent"], false);
+    assert_eq!(active_v["live_grant_mode"], "temporary");
+    assert!(active_v["live_grant_expires_ns"].is_i64());
+
+    let expired_v = entities
+        .iter()
+        .find(|e| e["account_id"] == "live_temp_expired")
+        .unwrap();
+    assert_eq!(expired_v["live_authorized"], false);
+    assert_eq!(expired_v["live_grant_persistent"], false);
+    assert_eq!(expired_v["live_grant_mode"], "none");
+    assert!(expired_v["live_grant_expires_ns"].is_null());
+    assert!(
+        expired_v["block_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "live_authorization_expired")
+    );
+
+    // Triggering a write request runs idempotent migration and keeps both rows persistent=0!
+    let denied_expired = send(
+        &api,
+        Method::POST,
+        "/api/v1/execution/subaccounts/live_temp_expired/mode",
+        Some(json!({ "mode": "execution_enabled" })),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert_eq!(
+        denied_expired["error"]["code"],
+        "live_authorization_expired"
+    );
+
+    let persisted_flags: Vec<(String, i64)> = {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT account_id, persistent FROM entity_live_grants ORDER BY account_id ASC",
+            )
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+    assert_eq!(
+        persisted_flags,
+        vec![
+            ("live_temp_active".to_owned(), 0),
+            ("live_temp_expired".to_owned(), 0),
+        ]
+    );
+}

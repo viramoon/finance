@@ -1040,9 +1040,26 @@ CREATE TABLE IF NOT EXISTS entity_live_grants (
     issued_ns INTEGER NOT NULL,
     armed_ns INTEGER NOT NULL,
     expires_ns INTEGER NOT NULL,
+    persistent INTEGER NOT NULL DEFAULT 0,
+    account_subject TEXT,
     revoked INTEGER NOT NULL DEFAULT 0,
     updated_ns INTEGER NOT NULL,
     FOREIGN KEY (account_id) REFERENCES entity_accounts(account_id)
+);
+
+CREATE TABLE IF NOT EXISTS entity_live_grant_history (
+    history_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    action TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    environment TEXT NOT NULL,
+    operator TEXT NOT NULL,
+    parent_profile_digest TEXT,
+    account_subject TEXT,
+    persistent INTEGER NOT NULL DEFAULT 0,
+    issued_ns INTEGER,
+    expires_ns INTEGER,
+    reason TEXT NOT NULL,
+    event_ns INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS subaccount_strategy_bindings (
@@ -1206,13 +1223,16 @@ class SubAccountCoordinator:
         """Attach a child to the running owner, without resetting its other channel.
 
         Only the host owns startup/reconnect resets. A child receives no adapter
-        or grant here. A persisted Live grant is never sufficient to restore one.
+        or grant here. A persisted Live grant is never sufficient to restore one
+        without explicit Authority hand-off verification.
         """
         worker = cls.__new__(cls)
         worker.risk_engine = SubAccountRiskEngine.__new__(SubAccountRiskEngine)
         worker.risk_engine._connect(db_path)
         worker._adapters = {}
         worker.risk_engine._conn.executescript(COORDINATOR_SCHEMA_SQL)
+        with worker.risk_engine._immediate_tx() as db:
+            worker.risk_engine._ensure_live_grant_columns_tx(db)
         return worker
 
     def close(self) -> None:
@@ -1230,12 +1250,23 @@ class SubAccountCoordinator:
         with self.risk_engine._lock:
             self.risk_engine._conn.executescript(COORDINATOR_SCHEMA_SQL)
         with self.risk_engine._immediate_tx() as db:
+            self.risk_engine._ensure_live_grant_columns_tx(db)
+            # Re-verify persistent Live grants now that ibkr_entity_bindings exists.
+            for aid in list(self.risk_engine._live_grants):
+                grant = self.risk_engine._live_grants[aid]
+                if not grant.persistent:
+                    continue
+                bound = self.risk_engine._bound_account_subject_tx(db, aid)
+                if (
+                    grant.account_subject is not None and bound != grant.account_subject
+                ) or (grant.account_subject is None and bound is not None):
+                    self.risk_engine._live_grants.pop(aid, None)
             if reset_on_startup:
                 db.execute(
                     """
                     UPDATE entity_live_grants
                        SET revoked = 1, updated_ns = ?
-                     WHERE revoked = 0
+                     WHERE revoked = 0 AND persistent = 0
                     """,
                     (now,),
                 )
@@ -1257,26 +1288,52 @@ class SubAccountCoordinator:
                     """
                     UPDATE entity_live_grants
                        SET revoked = 1, updated_ns = ?
-                     WHERE revoked = 0
+                     WHERE revoked = 0 AND persistent = 0
                     """,
                     (now,),
                 )
-                db.execute(
-                    """
-                    UPDATE subaccount_strategy_bindings
-                       SET execution_mode = CASE
-                               WHEN switch_state != 'steady' THEN 'pausing_old_binding'
-                               WHEN strategy_id IS NOT NULL THEN 'signal_only'
-                               ELSE 'disabled'
-                           END,
-                           updated_ns = ?
-                     WHERE execution_mode = 'execution_enabled'
-                       AND account_id IN (
-                           SELECT account_id FROM entity_accounts WHERE environment = 'live'
-                       )
-                    """,
-                    (now,),
+                loaded_persistent = sorted(
+                    aid
+                    for aid, g in self.risk_engine._live_grants.items()
+                    if g.persistent
                 )
+                if loaded_persistent:
+                    placeholders = ",".join("?" for _ in loaded_persistent)
+                    db.execute(
+                        f"""
+                        UPDATE subaccount_strategy_bindings
+                           SET execution_mode = CASE
+                                   WHEN switch_state != 'steady' THEN 'pausing_old_binding'
+                                   WHEN strategy_id IS NOT NULL THEN 'signal_only'
+                                   ELSE 'disabled'
+                               END,
+                               updated_ns = ?
+                         WHERE execution_mode = 'execution_enabled'
+                           AND account_id IN (
+                               SELECT account_id FROM entity_accounts
+                                WHERE environment = 'live'
+                                  AND account_id NOT IN ({placeholders})
+                           )
+                        """,
+                        (now, *loaded_persistent),
+                    )
+                else:
+                    db.execute(
+                        """
+                        UPDATE subaccount_strategy_bindings
+                           SET execution_mode = CASE
+                                   WHEN switch_state != 'steady' THEN 'pausing_old_binding'
+                                   WHEN strategy_id IS NOT NULL THEN 'signal_only'
+                                   ELSE 'disabled'
+                               END,
+                               updated_ns = ?
+                         WHERE execution_mode = 'execution_enabled'
+                           AND account_id IN (
+                               SELECT account_id FROM entity_accounts WHERE environment = 'live'
+                           )
+                        """,
+                        (now,),
+                    )
 
     def attach_venue_adapter(self, account_id: str, adapter: OrderAdapter) -> None:
         """Bind an isolated venue adapter to one entity account without auto-arming."""
@@ -2514,7 +2571,7 @@ class SubAccountCoordinator:
     def handle_broker_reconnect(
         self, account_id: str | None = None, *, now_ns: int | None = None
     ) -> None:
-        """Handle broker reconnect: disarm Live grants/execution, never auto-enable."""
+        """Handle broker reconnect: revoke temporary grants, preserve persistent choice, disarm Live execution until re-verified."""
         ts = (
             time.time_ns()
             if now_ns is None
@@ -2524,7 +2581,7 @@ class SubAccountCoordinator:
         with self.risk_engine._immediate_tx() as db:
             if account_id is None:
                 db.execute(
-                    "UPDATE entity_live_grants SET revoked = 1, updated_ns = ?",
+                    "UPDATE entity_live_grants SET revoked = 1, updated_ns = ? WHERE revoked = 0 AND persistent = 0",
                     (ts,),
                 )
                 db.execute(
@@ -2545,7 +2602,7 @@ class SubAccountCoordinator:
             else:
                 aid = validate_account_alias(account_id)
                 db.execute(
-                    "UPDATE entity_live_grants SET revoked = 1, updated_ns = ? WHERE account_id = ?",
+                    "UPDATE entity_live_grants SET revoked = 1, updated_ns = ? WHERE account_id = ? AND revoked = 0 AND persistent = 0",
                     (ts, aid),
                 )
                 ent = db.execute(
@@ -2572,10 +2629,11 @@ class SubAccountCoordinator:
         *,
         operator: str,
         issued_ns: int,
-        ttl_ns: int = 3_600 * 10**9,
+        ttl_ns: int | None = 3_600 * 10**9,
+        persistent: bool = False,
         now_ns: int | None = None,
     ) -> LiveExecutionGrant:
-        """Authorize short-lived Live execution after preflight + ReadOnlyApi=yes check."""
+        """Authorize Live execution (temporary or persistent) after preflight + ReadOnlyApi=yes check."""
         aid = validate_account_alias(account_id)
         ts = (
             time.time_ns()
@@ -2595,43 +2653,22 @@ class SubAccountCoordinator:
                 raise CoordinatorError("live_preflight_required", aid)
             if not bool(conn["read_only_market_gateway"]):
                 raise CoordinatorError("read_only_market_gateway_required", aid)
-        grant = self.risk_engine.authorize_live_execution(
-            aid,
-            operator=operator,
-            issued_ns=issued_ns,
-            ttl_ns=ttl_ns,
-            now_ns=ts,
-        )
-        with self.risk_engine._immediate_tx() as db:
-            db.execute(
-                """
-                INSERT INTO entity_live_grants (
-                    account_id, operator, parent_profile_digest,
-                    issued_ns, armed_ns, expires_ns, revoked, updated_ns
-                ) VALUES (?, ?, ?, ?, ?, ?, 0, ?)
-                ON CONFLICT(account_id) DO UPDATE SET
-                    operator = excluded.operator,
-                    parent_profile_digest = excluded.parent_profile_digest,
-                    issued_ns = excluded.issued_ns,
-                    armed_ns = excluded.armed_ns,
-                    expires_ns = excluded.expires_ns,
-                    revoked = 0,
-                    updated_ns = excluded.updated_ns
-                """,
-                (
-                    aid,
-                    grant.operator,
-                    grant.parent_profile_digest,
-                    grant.issued_ns,
-                    grant.armed_ns,
-                    grant.expires_ns,
-                    ts,
-                ),
+            return self.risk_engine.authorize_live_execution(
+                aid,
+                operator=operator,
+                issued_ns=issued_ns,
+                ttl_ns=ttl_ns,
+                persistent=persistent,
+                now_ns=ts,
             )
-        return grant
 
     def revoke_live_execution(
-        self, account_id: str, *, now_ns: int | None = None
+        self,
+        account_id: str,
+        *,
+        operator: str = "operator",
+        reason: str = "operator_revoked",
+        now_ns: int | None = None,
     ) -> None:
         aid = validate_account_alias(account_id)
         ts = (
@@ -2639,11 +2676,9 @@ class SubAccountCoordinator:
             if now_ns is None
             else exact_int(now_ns, field="now_ns", min_value=1)
         )
-        self.risk_engine.revoke_live_execution(aid, now_ns=ts)
         with self.risk_engine._immediate_tx() as db:
-            db.execute(
-                "UPDATE entity_live_grants SET revoked = 1, updated_ns = ? WHERE account_id = ?",
-                (ts, aid),
+            self.risk_engine.revoke_live_execution(
+                aid, operator=operator, reason=reason, now_ns=ts
             )
             db.execute(
                 """

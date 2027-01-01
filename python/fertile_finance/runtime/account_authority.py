@@ -126,32 +126,69 @@ class Authority:
         if channel == "live":
             with self.engine._immediate_tx() as db:
                 row = db.execute(
-                    """SELECT operator,parent_profile_digest,issued_ns,armed_ns,expires_ns
+                    """SELECT operator,parent_profile_digest,issued_ns,armed_ns,
+                              expires_ns,persistent,account_subject
                        FROM entity_live_grants WHERE account_id=? AND revoked=0""",
                     (self.alias,),
                 ).fetchone()
             require(
-                row
-                and grant
-                == dict(
-                    accountId=self.alias,
-                    reference=row[0],
-                    issuedNs=str(row[2]),
-                    expiresNs=str(row[4]),
+                row is not None and isinstance(grant, dict), "authorization_required"
+            )
+            row_subject = row["account_subject"]
+            if row_subject is not None:
+                require(row_subject == token("ibkr", self.account), "binding_changed")
+            if bool(row["persistent"]):
+                require(
+                    set(grant)
+                    <= {"accountId", "reference", "issuedNs", "persistent", "expiresNs"}
+                    and grant.get("persistent") is True
+                    and grant.get("accountId") == self.alias
+                    and grant.get("reference") == row["operator"]
+                    and grant.get("issuedNs") == str(row["issued_ns"])
+                    and grant.get("expiresNs") is None
+                    and row["issued_ns"] <= row["armed_ns"] <= now
+                    and row["issued_ns"] <= self.issued,
+                    "authorization_required",
                 )
-                and self.issued == row[2] <= row[3] <= now < row[4]
-                and row[4] - row[2] <= MAX_LIVE_AUTH_TTL_NS,
-                "authorization_required",
-            )
-            self.live = LiveExecutionGrant(
-                self.alias,
-                row[0],
-                row[1],
-                row[2],
-                row[3],
-                row[4],
-                time.monotonic_ns() + row[4] - now,
-            )
+                self.live = LiveExecutionGrant(
+                    self.alias,
+                    row["operator"],
+                    row["parent_profile_digest"],
+                    row["issued_ns"],
+                    row["armed_ns"],
+                    None,
+                    None,
+                    persistent=True,
+                    account_subject=row_subject,
+                )
+            else:
+                require(
+                    grant
+                    == dict(
+                        accountId=self.alias,
+                        reference=row["operator"],
+                        issuedNs=str(row["issued_ns"]),
+                        expiresNs=str(row["expires_ns"]),
+                    )
+                    and self.issued
+                    == row["issued_ns"]
+                    <= row["armed_ns"]
+                    <= now
+                    < row["expires_ns"]
+                    and row["expires_ns"] - row["issued_ns"] <= MAX_LIVE_AUTH_TTL_NS,
+                    "authorization_required",
+                )
+                self.live = LiveExecutionGrant(
+                    self.alias,
+                    row["operator"],
+                    row["parent_profile_digest"],
+                    row["issued_ns"],
+                    row["armed_ns"],
+                    row["expires_ns"],
+                    time.monotonic_ns() + row["expires_ns"] - now,
+                    persistent=False,
+                    account_subject=row_subject,
+                )
         else:
             require(grant is None, "authorization_required")
         self.route_id = _file_id(self.route)
@@ -196,11 +233,16 @@ class Authority:
         supervisor_alive(self.fd)
         require(self.issued <= now, "authorization_required")
         if self.live is not None:
-            require(
-                self.live.armed_ns <= now < self.live.expires_ns
-                and time.monotonic_ns() < self.live.monotonic_deadline_ns,
-                "expired",
-            )
+            if self.live.persistent:
+                require(self.live.armed_ns <= now, "authorization_required")
+            else:
+                require(
+                    self.live.expires_ns is not None
+                    and self.live.monotonic_deadline_ns is not None
+                    and self.live.armed_ns <= now < self.live.expires_ns
+                    and time.monotonic_ns() < self.live.monotonic_deadline_ns,
+                    "expired",
+                )
 
     def check(self):
         self.guard()
@@ -223,22 +265,42 @@ class Authority:
             live = self.live
             if live is not None:
                 row = db.execute(
-                    """SELECT operator,parent_profile_digest,issued_ns,armed_ns,expires_ns
+                    """SELECT operator,parent_profile_digest,issued_ns,armed_ns,
+                              expires_ns,persistent,account_subject
                     FROM entity_live_grants WHERE account_id=? AND revoked=0""",
                     (self.alias,),
                 ).fetchone()
+                expected_expires = 0 if live.persistent else live.expires_ns
                 require(
                     row
-                    and tuple(row)
+                    and (
+                        row["operator"],
+                        row["parent_profile_digest"],
+                        row["issued_ns"],
+                        row["armed_ns"],
+                        row["expires_ns"],
+                        bool(row["persistent"]),
+                    )
                     == (
                         live.operator,
                         parent[2],
                         live.issued_ns,
                         live.armed_ns,
-                        live.expires_ns,
+                        expected_expires,
+                        live.persistent,
                     ),
                     "authorization_required",
                 )
+                row_subject = row["account_subject"]
+                if row_subject is not None:
+                    require(
+                        bound is not None
+                        and bound[0] == row_subject
+                        and row_subject == token("ibkr", self.account),
+                        "binding_changed",
+                    )
+                elif live.persistent and bound is not None:
+                    require(False, "binding_changed")
         self.guard()
 
     @contextmanager
