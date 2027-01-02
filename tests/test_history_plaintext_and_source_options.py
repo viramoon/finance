@@ -530,6 +530,7 @@ class DatabentoSourceOptionsTests(unittest.TestCase):
                 end=date(2025, 7, 3),
             )
         self.assertIsNotNone(req)
+        assert req is not None
         req_day, req_symbols, req_body = req
         self.assertEqual(req_day, date(2025, 7, 3))
         self.assertEqual(req_symbols, ["EXAMPLE"])

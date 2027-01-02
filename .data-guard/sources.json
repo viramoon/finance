@@ -266,7 +266,7 @@
       "source": "代码与只读采集测试在进程内构造空分钟页、虚构标的和固定递进时钟，验证回补重试、额度和开盘缓冲。运行 cargo test --workspace --locked radar，无真实账户或行情样本。"
     },
     "python/fertile_finance/runtime/accounts/ibkr.py": {
-      "sha256": "35e70a3446794fff9b006ffe80fc8481a56a1661dff82d2614ea0a64f5c8c5c6",
+      "sha256": "5dfb0931c4f2064134eeb6fbaba7100bef003c03de7fd5f1323c0fc7d933df44",
       "generator": "scripts/export-account-review-sources.sh",
       "seed": "fixed",
       "source": "IB API 未提供金额时使用的正负 double 上界哨兵触发数值表检查。此处只有接口实现与常量，不含行情或账户记录。用 sh scripts/export-account-review-sources.sh 导出当前提交的源码。"
@@ -326,7 +326,7 @@
       "source": "用手工 SYN 合约、两日固定时间、人工报价序号及整张数量生成虚构跨日分区。脚本导出源码，PYTHONPATH=python:tests python -B -S -m test_option_slice 对照全读与两次复用，无外部数据。"
     },
     "python/fertile_finance/data_layer/option_history/store.py": {
-      "sha256": "1c422701dfce936f441685106df1ad98006cad85403b329ab6b749610addc2e2",
+      "sha256": "05160767ffd11067b153e6af01a54a95337b9905f378d7ea964dccbeb9c48639",
       "generator": "scripts/export-option-history-review-sources.sh",
       "seed": "fixed",
       "source": "手写的设置范围、交易时钟和本地账本逻辑。与 Python 研究读取器共用采集器根名白名单和映射，无外部数据。用 sh scripts/export-option-history-review-sources.sh 导出审查源码。"

@@ -372,7 +372,28 @@ def onboarding(
     return evidence
 
 
-def _capture(plan, account, sdk, timeout, *, registration=False):
+def equity_contracts(mode, account, symbols, *, sdk=None, timeout: float = 10) -> dict:
+    """Resolve a bounded batch on the account's read-only port, without opening an order session."""
+    ensure(
+        isinstance(symbols, list)
+        and 1 <= len(symbols) <= 32
+        and all(
+            isinstance(s, str) and re.fullmatch(r"[A-Z][A-Z0-9-]{0,15}", s)
+            for s in symbols
+        )
+        and len(set(symbols)) == len(symbols),
+        "invalid_configuration",
+    )
+    ensure(isinstance(account, str) and account, "account_mismatch")
+    plan = Account(
+        "contracts", "ibkr", mode, "unknown", "USD", options={"client_id": 99}
+    )
+    result = _capture(plan, account, sdk, timeout, lookups=symbols)
+    assert isinstance(result, dict)
+    return result
+
+
+def _capture(plan, account, sdk, timeout, *, registration=False, lookups=None):
     account, port = identity(plan, account=account)
     deadline = time.monotonic() + timeout
     wrapper, client, filter_type, config_type = sdk or _native()
@@ -385,6 +406,8 @@ def _capture(plan, account, sdk, timeout, *, registration=False):
     positions = {}
     trades = []
     fees = {}
+    requested = dict(enumerate(lookups or (), start=8200))
+    contracts = {symbol: [] for symbol in requested.values()}
     warnings = {"ibkr_history", "cash_history"}
 
     def mark(value, ok=True):
@@ -463,6 +486,40 @@ def _capture(plan, account, sdk, timeout, *, registration=False):
 
         def nextValidId(self, orderId):
             mark("ready")
+
+        def contractDetails(self, reqId, contractDetails):
+            with condition:
+                symbol = requested.get(reqId)
+                c = contractDetails.contract
+                if (
+                    not symbol
+                    or reqId in done
+                    or c.symbol != symbol
+                    or c.secType != "STK"
+                    or c.currency != "USD"
+                    or getattr(c, "multiplier", "") not in ("", "1")
+                    or type(c.conId) is not int
+                    or not 0 < c.conId < 2**31 - 1
+                    or c.primaryExchange not in {"NYSE", "NASDAQ", "ARCA"}
+                    or len(contracts[symbol]) >= 32
+                ):
+                    mark("invalid_data", False)
+                    return
+                contracts[symbol].append(
+                    dict(
+                        symbol=symbol,
+                        asset="stk",
+                        venue=c.primaryExchange,
+                        currency=c.currency,
+                        con_id=c.conId,
+                    )
+                )
+
+        def contractDetailsEnd(self, reqId):
+            if reqId not in requested or reqId in done:
+                mark("invalid_data", False)
+            else:
+                mark(reqId)
 
         def managedAccounts(self, accountsList):
             if accountsList.rstrip(",") == account:
@@ -627,6 +684,27 @@ def _capture(plan, account, sdk, timeout, *, registration=False):
             # Paper reader is supported there. Live must confirm server-side.
             ensure(plan.mode == "paper", "read_only_required")
             warnings.add("legacy_gateway")
+        if requested:
+            # No balances, positions, orders, subscriptions or account updates.
+            ensure("readonly" in done, "read_only_required")
+            factory = (
+                import_module("ibapi.contract").Contract
+                if sdk is None
+                else SimpleNamespace
+            )
+            for req_id, symbol in requested.items():
+                query = factory()
+                query.symbol, query.secType = symbol, "STK"
+                query.exchange, query.currency = "SMART", "USD"
+                reader.reqContractDetails(req_id, query)
+            wait(lambda: done.issuperset(requested))
+            with condition:
+                ensure(not failures, "gateway_offline")
+                return dict(
+                    mode=plan.mode,
+                    subject=token("ibkr", account),
+                    contracts=contracts,
+                )
         if registration:
             # No client association or order takeover, including manual orders.
             reader.reqAllOpenOrders()
@@ -689,7 +767,7 @@ def _capture(plan, account, sdk, timeout, *, registration=False):
 
 def read(plan, end, *, account=None, sdk=None, timeout=12):
     capture = _capture(plan, account, sdk, timeout)
-    assert not isinstance(capture, Evidence)
+    assert isinstance(capture, tuple)
     account, at, values_snapshot, book, executions, charges, warnings = capture
     if sdk is None:
         end = at

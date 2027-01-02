@@ -439,7 +439,7 @@ class Settings:
         raw_per_dates = obj.pop("per_product_dates", None)
         item_ranges: dict[str, tuple[str | None, str | None]] = {}
 
-        def _parse_item_window(canon: str, entry: dict) -> None:
+        def _parse_item_window(canon: str, entry: object) -> None:
             if not isinstance(entry, dict):
                 raise ValueError("invalid option item configuration")
             allowed_keys = {

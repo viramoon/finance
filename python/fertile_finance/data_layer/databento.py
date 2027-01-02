@@ -498,7 +498,9 @@ def request_plan(base: Path, config: Path) -> dict:
                 if selected[alias].channel == "bars.1d"
                 else "ohlcv-1m",
                 "start": starts[alias].isoformat(),
-                "end": ends[alias].isoformat() if ends.get(alias) else None,
+                "end": end.isoformat()
+                if (end := ends.get(alias)) is not None
+                else None,
                 "end_mode": "fixed" if ends.get(alias) else "continuous",
                 "unmetered_only": bool(cfg.get("unmetered_only")),
             }
