@@ -216,28 +216,48 @@ def _parse_ticks(cfg: dict) -> dict[str, bool]:
     return {k: bool(v) for k, v in resolved.items()}
 
 
-def _live_symbols_from_definitions(path: Path) -> list[str]:
-    today = str(datetime.fromtimestamp(time_ns() // SECOND, NY).date())
-    active: set[str] = set()
-    all_symbols: set[str] = set()
+def _live_symbols_from_definitions(
+    path: Path, *, now_ns: int | None = None
+) -> list[str]:
+    """Return only point-in-time active live symbols; fail closed to empty."""
+    now = time_ns() if now_ns is None else now_ns
+    today = datetime.fromtimestamp(now // SECOND, NY).date()
+    latest: dict[tuple[str, date], tuple[int, date | None, bool]] = {}
     try:
         with table(path) as rows:
             for row in rows:
                 symbol = (row.get("symbol") or "").strip()
                 if not SYMBOL.fullmatch(symbol):
                     continue
-                all_symbols.add(symbol)
-                since = (row.get("since") or "").strip()
-                until = (row.get("until") or "").strip()
-                if (not since or since <= today) and (not until or today <= until):
-                    active.add(symbol)
-    except (OSError, ValueError, KeyError):
-        return ["ALL_SYMBOLS"]
-    if active:
-        return sorted(active)
-    if all_symbols:
-        return sorted(all_symbols)
-    return ["ALL_SYMBOLS"]
+                since_raw = (row.get("since") or "").strip()
+                until_raw = (row.get("until") or "").strip()
+                if not since_raw:
+                    continue
+                since = _iso_day(since_raw, "definition since")
+                until = _iso_day(until_raw, "definition until") if until_raw else None
+                if until is not None and until < since:
+                    continue
+                avail_raw = (row.get("available_ns") or "").strip()
+                if avail_raw:
+                    available = integer(avail_raw)
+                    if available <= 0 or available > now:
+                        continue
+                else:
+                    available = 0
+                key = (symbol, since)
+                prev = latest.get(key)
+                if prev is None or available > prev[0]:
+                    latest[key] = (available, until, False)
+                elif available == prev[0] and until != prev[1]:
+                    latest[key] = (available, prev[1], True)
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+    active = {
+        symbol
+        for (symbol, since), (_, until, conflict) in latest.items()
+        if not conflict and since <= today and (until is None or today <= until)
+    }
+    return sorted(active)
 
 
 def _parse_history_windows(
@@ -333,30 +353,47 @@ def _settings(base: Path, config: Path, guard: _Guard, *, require_sdk: bool = Tr
         raise ValueError("select one immutable version per product and schema")
     ticks = _parse_ticks(cfg)
     starts, ends = _parse_history_windows(cfg, selected, mini_mode)
+    active_symbols = _live_symbols_from_definitions(Path(cfg["definitions"]))
+    active_set = set(active_symbols)
 
     live: dict | None = None
     if "live" in cfg:
         raw_live = cfg["live"]
-        if (
-            not isinstance(raw_live, dict)
-            or not isinstance(raw_live.get("schemas"), list)
-            or raw_live.get("series") not in selected
-        ):
-            raise ValueError("invalid live equity grant")
-        schemas = list(raw_live["schemas"])
-        if ticks["trades_live"] and "trades" not in schemas:
-            schemas.append("trades")
-        if ticks["mbp1_live"] and "mbp-1" not in schemas and "tbbo" not in schemas:
-            schemas.append("mbp-1")
-        live = {**raw_live, "schemas": schemas}
-        feed.live_config(selected[live["series"]], live)
-        if mini_mode in ("off", "history_only") and "ohlcv-1m" in live["schemas"]:
-            raise ValueError("invalid Databento configuration")
-        if "trades" in live["schemas"]:
-            ticks["trades_live"] = True
-        if "mbp-1" in live["schemas"] or "tbbo" in live["schemas"]:
-            ticks["mbp1_live"] = True
-    elif ticks["trades_live"] or ticks["mbp1_live"]:
+        if raw_live is not None:
+            if (
+                not isinstance(raw_live, dict)
+                or set(raw_live) != {"series", "schemas", "symbols"}
+                or not isinstance(raw_live.get("schemas"), list)
+                or not isinstance(raw_live.get("symbols"), list)
+                or raw_live.get("series") not in selected
+                or selected[raw_live["series"]].product != MINI
+            ):
+                raise ValueError("invalid live equity grant")
+            schemas = list(raw_live["schemas"])
+            if ticks["trades_live"] and "trades" not in schemas:
+                schemas.append("trades")
+            if ticks["mbp1_live"] and "mbp-1" not in schemas and "tbbo" not in schemas:
+                schemas.append("mbp-1")
+            if mini_mode in ("off", "history_only") and "ohlcv-1m" in schemas:
+                raise ValueError("invalid Databento configuration")
+            raw_symbols = list(raw_live["symbols"])
+            if raw_symbols == ["ALL_SYMBOLS"]:
+                effective_symbols = ["ALL_SYMBOLS"] if active_symbols else []
+            else:
+                if len(set(raw_symbols)) != len(raw_symbols) or any(
+                    not isinstance(s, str) or not SYMBOL.fullmatch(s)
+                    for s in raw_symbols
+                ):
+                    raise ValueError("invalid live equity grant")
+                effective_symbols = [s for s in raw_symbols if s in active_set]
+            if effective_symbols:
+                live = {**raw_live, "schemas": schemas, "symbols": effective_symbols}
+                feed.live_config(selected[live["series"]], live)
+                if "trades" in live["schemas"]:
+                    ticks["trades_live"] = True
+                if "mbp-1" in live["schemas"] or "tbbo" in live["schemas"]:
+                    ticks["mbp1_live"] = True
+    elif (ticks["trades_live"] or ticks["mbp1_live"]) and active_symbols:
         mini_aliases = [
             alias for alias, series in selected.items() if series.product == MINI
         ]
@@ -376,7 +413,7 @@ def _settings(base: Path, config: Path, guard: _Guard, *, require_sdk: bool = Tr
             schemas.append("trades")
         live = dict(
             series=mini_aliases[0],
-            symbols=_live_symbols_from_definitions(Path(cfg["definitions"])),
+            symbols=active_symbols,
             schemas=schemas,
         )
         feed.live_config(selected[live["series"]], live)
@@ -405,6 +442,9 @@ def _settings(base: Path, config: Path, guard: _Guard, *, require_sdk: bool = Tr
     resolved = dict(cfg)
     if live is not None:
         resolved["live"] = live
+    else:
+        resolved.pop("live", None)
+    resolved["_active_live_symbols"] = active_symbols
     resolved["_history_starts"] = starts
     resolved["_history_ends"] = ends
     resolved["_ticks"] = ticks
@@ -417,6 +457,7 @@ def request_plan(base: Path, config: Path) -> dict:
     guard = _Guard()
     cfg, _, selected, _, _ = _settings(base, config, guard, require_sdk=False)
     live = cfg.get("live")
+    active_symbols: list[str] = cfg["_active_live_symbols"]
     starts: dict[str, date] = cfg["_history_starts"]
     ends: dict[str, date | None] = cfg["_history_ends"]
     ticks: dict[str, bool] = cfg["_ticks"]
@@ -434,11 +475,22 @@ def request_plan(base: Path, config: Path) -> dict:
         if mini_hist
         else "off"
     )
+    unsupported_history_ticks: list[str] = []
+    if ticks["trades_history"]:
+        unsupported_history_ticks.append("trades")
+    if ticks["mbp1_history"]:
+        unsupported_history_ticks.append("mbp-1")
     return {
         "series": list(cfg["series"]),
         "mini_mode": resolved_mini_mode,
+        "active_live_symbols": list(active_symbols),
         "live": dict(live) if live is not None else None,
         "ticks": dict(ticks),
+        "tick_capabilities": {
+            "trades": {"live": True, "history": False},
+            "mbp-1": {"live": True, "history": False},
+        },
+        "unsupported_history_ticks": unsupported_history_ticks,
         "history": {
             alias: {
                 "product": selected[alias].product,

@@ -37,13 +37,168 @@ def _input(path: Path):
     return json.loads(path.read_bytes())
 
 
-def _grant_ends(grants, account, api, specs, now, monitors):
+def _supported_root(root: Any) -> bool:
+    return isinstance(root, str) and (
+        root in INDEXES or bool(FUTURES.get(root, {}).get("depth"))
+    )
+
+
+def _root_kind(root: str) -> str:
+    return "index" if root in INDEXES else "futures"
+
+
+def _iso_day(value: Any) -> date:
+    require(isinstance(value, str), "invalid_history_scope")
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError:
+        raise Unverified("invalid_history_scope") from None
+    require(parsed.isoformat() == value, "invalid_history_scope")
+    return parsed
+
+
+def _parse_class_bounds(entry: dict) -> tuple[date | None, date | None]:
+    raw_start = (
+        entry["history_start"] if "history_start" in entry else entry.get("start")
+    )
+    raw_end = entry["history_end"] if "history_end" in entry else entry.get("end")
+    raw_end_mode = (
+        entry["history_end_mode"]
+        if "history_end_mode" in entry
+        else entry.get("end_mode")
+    )
+    if raw_end_mode is not None and raw_end_mode != "":
+        require(
+            isinstance(raw_end_mode, str) and raw_end_mode in ("continuous", "fixed"),
+            "invalid_history_scope",
+        )
+    start_date = None if raw_start in (None, "") else _iso_day(raw_start)
+    if raw_end_mode == "continuous":
+        end_date = None
+    elif raw_end in (None, "", "continuous"):
+        require(raw_end_mode != "fixed", "invalid_history_scope")
+        end_date = None
+    else:
+        end_date = _iso_day(raw_end)
+    if start_date is not None and end_date is not None:
+        require(start_date <= end_date, "invalid_history_scope")
+    return start_date, end_date
+
+
+def _parse_intent_scope(
+    intent: dict,
+) -> tuple[
+    list[str],
+    list[str],
+    set[str] | None,
+    dict[str, tuple[date | None, date | None]],
+]:
+    """Parse structured live/history/class date scope with legacy intent fallback."""
+    require(isinstance(intent.get("roots"), list), "invalid_intent")
+    raw_roots = sorted({r for r in intent["roots"] if _supported_root(r)})
+    default_bounds: dict[str, tuple[date | None, date | None]] = {
+        "index": (None, None),
+        "futures": (None, None),
+    }
+    has_structured = any(
+        k in intent for k in ("live_roots", "history_roots", "classes")
+    )
+    if not has_structured:
+        return raw_roots, raw_roots, None, default_bounds
+
+    cls_live: dict[str, bool] = {}
+    cls_history: dict[str, bool] = {}
+    cls_roots: dict[str, list[str]] = {}
+    bounds = dict(default_bounds)
+
+    if "classes" in intent and intent["classes"] is not None:
+        raw_classes = intent["classes"]
+        require(isinstance(raw_classes, dict), "invalid_intent")
+        for kind, aliases in (
+            ("index", ("index", "indexes", "indi")),
+            ("futures", ("futures", "future")),
+        ):
+            entry = next((raw_classes[a] for a in aliases if a in raw_classes), None)
+            if entry is None:
+                continue
+            require(isinstance(entry, dict), "invalid_intent")
+            enabled = entry.get("enabled", True)
+            require(type(enabled) is bool, "invalid_intent")
+            live_flag = entry.get("live", True)
+            history_flag = entry.get("history", True)
+            require(
+                type(live_flag) is bool and type(history_flag) is bool,
+                "invalid_intent",
+            )
+            cls_live[kind] = bool(enabled and live_flag)
+            cls_history[kind] = bool(enabled and history_flag)
+            if "roots" in entry and entry["roots"] is not None:
+                require(isinstance(entry["roots"], list), "invalid_intent")
+                cls_roots[kind] = sorted(
+                    {
+                        r
+                        for r in entry["roots"]
+                        if _supported_root(r) and _root_kind(r) == kind
+                    }
+                )
+            if cls_history[kind]:
+                bounds[kind] = _parse_class_bounds(entry)
+
+    if "live_roots" in intent and intent["live_roots"] is not None:
+        require(isinstance(intent["live_roots"], list), "invalid_intent")
+        live_set = {
+            r
+            for r in intent["live_roots"]
+            if _supported_root(r) and cls_live.get(_root_kind(r), True)
+        }
+    else:
+        live_set = set()
+        for kind in ("index", "futures"):
+            if not cls_live.get(kind, True):
+                continue
+            kind_roots = (
+                cls_roots[kind]
+                if kind in cls_roots
+                else [r for r in raw_roots if _root_kind(r) == kind]
+            )
+            live_set.update(kind_roots)
+
+    if "history_roots" in intent and intent["history_roots"] is not None:
+        require(isinstance(intent["history_roots"], list), "invalid_intent")
+        history_set = {
+            r
+            for r in intent["history_roots"]
+            if _supported_root(r) and cls_history.get(_root_kind(r), True)
+        }
+    else:
+        history_set = set()
+        for kind in ("index", "futures"):
+            if not cls_history.get(kind, True):
+                continue
+            kind_roots = (
+                cls_roots[kind]
+                if kind in cls_roots
+                else [r for r in raw_roots if _root_kind(r) == kind]
+            )
+            history_set.update(kind_roots)
+
+    all_roots = sorted(set(raw_roots) | live_set | history_set)
+    return all_roots, sorted(live_set), history_set, bounds
+
+
+def _grant_ends(grants, account, api, specs, now, monitors, live_roots=None):
     result = {}
+    live_set = None if live_roots is None else set(live_roots)
     for purpose in ("realtime", "monitor"):
         eligible = authorized(specs, grants, account, api, now, purpose)
         for s in specs:
             uid = s.contract_id
-            if uid in eligible and (purpose == "realtime" or uid in monitors):
+            if uid not in eligible:
+                continue
+            if purpose == "realtime" and (live_set is None or s.root in live_set):
+                checks = [g for g in grants if g.permits(s, account, api, purpose, now)]
+                result[uid] = max(checks, key=lambda g: g.observed_ns).expires_ns
+            elif purpose == "monitor" and uid in monitors:
                 checks = [g for g in grants if g.permits(s, account, api, purpose, now)]
                 result[uid] = max(checks, key=lambda g: g.observed_ns).expires_ns
     return result
@@ -136,7 +291,18 @@ def _promotions(ledger: Path, now: int):
     return result
 
 
-def _history(evidence, scope, queue, selection, grants, now, ledger):
+def _history(
+    evidence,
+    scope,
+    queue,
+    selection,
+    grants,
+    now,
+    ledger,
+    *,
+    allowed_roots: set[str] | None = None,
+    bounds: dict[str, tuple[date | None, date | None]] | None = None,
+):
     account, api = evidence["account"], evidence["api"]
     all_specs = {s.contract_id: s for s in queue.catalog.find(now, source="ibkr")}
     allowed = authorized(all_specs.values(), grants, account, api, now, "history")
@@ -144,6 +310,12 @@ def _history(evidence, scope, queue, selection, grants, now, ledger):
     permitted = []
     blocked = {}
     for uid, params in evidence.get("history", {}).items():
+        if allowed_roots is not None:
+            if not allowed_roots:
+                continue
+            spec_candidate = all_specs.get(uid)
+            if spec_candidate is not None and spec_candidate.root not in allowed_roots:
+                continue
         if uid not in all_specs or uid not in allowed:
             blocked[uid] = "no_permission"
             continue
@@ -153,19 +325,42 @@ def _history(evidence, scope, queue, selection, grants, now, ledger):
                 (g for g in grants if g.permits(spec, account, api, "history", now)),
                 key=lambda g: g.observed_ns,
             )
+            dates = {
+                key: date.fromisoformat(params[key])
+                for key in (
+                    "listing",
+                    "permitted",
+                    "earliest",
+                    "requested",
+                    "last",
+                )
+            }
+            kind = "index" if spec.asset == "index" else "futures"
+            start_bound, end_bound = (bounds or {}).get(kind, (None, None))
+            if start_bound is not None:
+                dates["requested"] = max(dates["requested"], start_bound)
+            if end_bound is not None:
+                dates["last"] = min(dates["last"], end_bound)
+            if (start_bound is not None or end_bound is not None) and (
+                max(
+                    date(2007, 1, 3),
+                    dates["listing"],
+                    dates["permitted"],
+                    dates["earliest"],
+                    dates["requested"],
+                )
+                > min(
+                    dates["last"],
+                    date.fromisoformat(spec.name.split("-")[1])
+                    if spec.asset == "future"
+                    else dates["last"],
+                )
+            ):
+                continue
             terms = HistoryScope(
                 **(
                     params
-                    | {
-                        key: date.fromisoformat(params[key])
-                        for key in (
-                            "listing",
-                            "permitted",
-                            "earliest",
-                            "requested",
-                            "last",
-                        )
-                    }
+                    | dates
                     | {"valid_until": min(g.expires_ns, params["valid_until"])}
                 )
             )
@@ -240,9 +435,7 @@ def refresh(path: Path, intent: dict, evidence: dict, now: int) -> dict[str, Any
         "missing_account_evidence",
     )
     account, api = evidence["account"], evidence["api"]
-    roots = sorted(
-        {r for r in intent["roots"] if r in INDEXES or FUTURES.get(r, {}).get("depth")}
-    )
+    roots, live_roots, history_roots, history_bounds = _parse_intent_scope(intent)
     catalog = ContractCatalog(path)
     controller = Controller(catalog)
     previous = controller.current()
@@ -290,16 +483,19 @@ def refresh(path: Path, intent: dict, evidence: dict, now: int) -> dict[str, Any
         and type(terms.get("query_until")) is int
         and terms["query_until"] > now
     }
-    discovery = sorted(
-        set(roots)
-        | {
-            root
-            for root, calendars in evidence.get("calendars", {}).items()
-            if calendars
-            and (root in INDEXES or FUTURES.get(root, {}).get("depth"))
-            and (INDEXES.get(root) or FUTURES[root]["venue"]) in historical
-        }
-    )
+    if history_roots is None:
+        discovery = sorted(
+            set(roots)
+            | {
+                root
+                for root, calendars in evidence.get("calendars", {}).items()
+                if calendars
+                and _supported_root(root)
+                and (INDEXES.get(root) or FUTURES[root]["venue"]) in historical
+            }
+        )
+    else:
+        discovery = sorted(set(live_roots) | history_roots)
     verified = set()
     for root in discovery:
         if root not in details:
@@ -346,7 +542,9 @@ def refresh(path: Path, intent: dict, evidence: dict, now: int) -> dict[str, Any
         or s.contract_id in active
         or s.contract_id in monitors
     ]
-    ends = _grant_ends(grants, account, api, specs, now, monitors)
+    ends = _grant_ends(
+        grants, account, api, specs, now, monitors, live_roots=live_roots
+    )
     # In absence of measurements count each finite page as one shared line.
     capacity = Capacity(
         min(intent["lines"], evidence["total"]),
@@ -356,6 +554,8 @@ def refresh(path: Path, intent: dict, evidence: dict, now: int) -> dict[str, Any
     slots = min(3, max(0, capacity.total - capacity.other_peak - capacity.physical))
     if evidence.get("history_lines") == "independent" and evidence.get("measurement"):
         slots = 3
+    if history_roots is not None and not history_roots:
+        slots = 0
     liquid = [
         uid
         for uid, q in evidence.get("liquid", {}).items()
@@ -364,7 +564,7 @@ def refresh(path: Path, intent: dict, evidence: dict, now: int) -> dict[str, Any
         and now - 90 * SECOND <= q["observed_ns"] <= now
     ]
     selection = select(
-        roots=roots,
+        roots=live_roots,
         specs=specs,
         grants=grants,
         account=account,
@@ -384,6 +584,8 @@ def refresh(path: Path, intent: dict, evidence: dict, now: int) -> dict[str, Any
         grants,
         now,
         path.with_name("minutes-v1.sqlite"),
+        allowed_roots=history_roots,
+        bounds=history_bounds,
     )
     plan = controller.step(
         selection,
