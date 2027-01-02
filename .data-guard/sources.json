@@ -266,7 +266,7 @@
       "source": "代码与只读采集测试在进程内构造空分钟页、虚构标的和固定递进时钟，验证回补重试、额度和开盘缓冲。运行 cargo test --workspace --locked radar，无真实账户或行情样本。"
     },
     "python/fertile_finance/runtime/accounts/ibkr.py": {
-      "sha256": "35e70a3446794fff9b006ffe80fc8481a56a1661dff82d2614ea0a64f5c8c5c6",
+      "sha256": "5dfb0931c4f2064134eeb6fbaba7100bef003c03de7fd5f1323c0fc7d933df44",
       "generator": "scripts/export-account-review-sources.sh",
       "seed": "fixed",
       "source": "IB API 未提供金额时使用的正负 double 上界哨兵触发数值表检查。此处只有接口实现与常量，不含行情或账户记录。用 sh scripts/export-account-review-sources.sh 导出当前提交的源码。"
@@ -302,7 +302,7 @@
       "source": "用 1 万个虚构标的、固定交易时钟和精确合成分钟验证队列。日历摘要由 history_partitions.sessions 在 2007 至 2035 年逐日输出日期和收盘分钟后计算。运行 cargo test --locked -p finance-api --lib radar::minute_sync。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。"
     },
     "docs/integrations/market-ingest.md": {
-      "sha256": "a14076ec35d8ee7d873b6d6b2ec91eaa07291a581b133be5707db1db5914d4e1",
+      "sha256": "e9b376c171637157377142c6fee29ca16818fcf8f5402a5ff04fb6be70e4b1c3",
       "generator": "scripts/export-ingest-review-sources.sh",
       "seed": "fixed",
       "source": "说明文档只列出 OHLCV 文件的字段名、固定演示日期和虚构标的，不含行情样本。用 scripts/finance-ingest --help 核对参数。用 sh scripts/export-ingest-review-sources.sh 导出审查源码。示例起点取自产品公告，按两种原生频率分别列示。"
@@ -326,7 +326,7 @@
       "source": "用手工 SYN 合约、两日固定时间、人工报价序号及整张数量生成虚构跨日分区。脚本导出源码，PYTHONPATH=python:tests python -B -S -m test_option_slice 对照全读与两次复用，无外部数据。"
     },
     "python/fertile_finance/data_layer/option_history/store.py": {
-      "sha256": "4bf27642baf7f80181968de32a7f8faaa9d37fb38b42a25763f45bf85b918220",
+      "sha256": "05160767ffd11067b153e6af01a54a95337b9905f378d7ea964dccbeb9c48639",
       "generator": "scripts/export-option-history-review-sources.sh",
       "seed": "fixed",
       "source": "手写的设置范围、交易时钟和本地账本逻辑。与 Python 研究读取器共用采集器根名白名单和映射，无外部数据。用 sh scripts/export-option-history-review-sources.sh 导出审查源码。"

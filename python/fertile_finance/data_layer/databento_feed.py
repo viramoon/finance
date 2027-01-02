@@ -133,15 +133,29 @@ def _records(client, data, series, schema, request, rejected):
             yield decode(msg, meta.dataset, schema, symbol)
 
 
-def _next_request(db, secret: bytes, series: Series, start: date, now: int):
+def _next_request(
+    db,
+    secret: bytes,
+    series: Series,
+    start: date,
+    now: int,
+    *,
+    end: date | None = None,
+):
     """Only operator-scheduled history. Research can change order, never scope."""
     check(series)
     if start < START[series.product]:
         raise ValueError("before Databento history boundary")
     today = datetime.fromtimestamp(now // SECOND, NY).date()
-    if start > today:
+    if end is not None:
+        if end < start:
+            raise ValueError("history end precedes start")
+        upper = min(today, end)
+    else:
+        upper = today
+    if start > upper:
         return None
-    days = sessions(start, today, allow_empty=True)
+    days = sessions(start, upper, allow_empty=True)
     # MINI can replay a fully closed session. SUMMARY is unavailable until T+1.
     days = [
         s for s in days if s.day < today or (series.product == MINI and s.closes <= now)
@@ -262,6 +276,7 @@ def collect(
     credential: bytes,
     *,
     unmetered_only: bool,
+    end: date | None = None,
     authorize=None,
     realtime=None,
 ):
@@ -270,7 +285,7 @@ def collect(
         raise ValueError("metered equity downloads disabled")
     backfill.check("databento")
     with store(base) as db:
-        pending = _next_request(db, secret, series, start, time_ns())
+        pending = _next_request(db, secret, series, start, time_ns(), end=end)
     if not pending:
         return 0
     sdk()  # fail before the first request when the decoder is missing
@@ -360,7 +375,7 @@ def live_config(series: Series, config: dict):
         series.product != MINI
         or set(config) != {"series", "schemas", "symbols"}
         or not isinstance(schemas, list)
-        or "ohlcv-1m" not in schemas
+        or not schemas
         or len(set(schemas)) != len(schemas)
         or not set(schemas) <= L1 | {"ohlcv-1m"}
         or {"mbp-1", "tbbo"} <= set(schemas)

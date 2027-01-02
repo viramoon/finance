@@ -64,12 +64,21 @@ def run(python, plan, *, check=False):
 def main(argv):
     logging.disable(logging.CRITICAL)
     try:
-        ensure(argv in ([], ["--onboard"]), "invalid_configuration")
+        ensure(
+            argv in ([], ["--onboard"], ["--equity-contracts"]), "invalid_configuration"
+        )
         limit = 4096 if argv else inputs.MAX_FILE
         raw = sys.stdin.buffer.read(limit + 1)
         ensure(0 < len(raw) <= limit, "invalid_size")
         request = inputs.unpack(raw)
-        if argv:
+        if argv == ["--equity-contracts"]:
+            ensure(
+                set(request) == {"mode", "account", "symbols"}, "invalid_configuration"
+            )
+            result = ibkr.equity_contracts(
+                request["mode"], request["account"], request["symbols"]
+            )
+        elif argv:
             ensure(set(request) == {"mode", "account"}, "invalid_configuration")
             result = asdict(ibkr.onboarding(request["mode"], request["account"]))
         else:

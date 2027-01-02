@@ -72,6 +72,140 @@ def check_managed_grants():
     raise RuntimeError("option configuration changed. Rebuild the service plan")
 
 
+THETA_TIER_FLOORS = {
+    "value": "2020-01-01",
+    "standard": "2016-01-01",
+    "pro": "2012-06-01",
+}
+THETA_TIER_ITEMS = {
+    "value": frozenset({"chain", "daily_oi", "minute_ohlcv"}),
+    "standard": frozenset(
+        {
+            "chain",
+            "daily_oi",
+            "minute_ohlcv",
+            "historical_trades_quotes",
+            "eod_greeks",
+        }
+    ),
+    "pro": frozenset(
+        {
+            "chain",
+            "daily_oi",
+            "minute_ohlcv",
+            "historical_trades_quotes",
+            "eod_greeks",
+            "minute_greeks",
+            "live_trades",
+        }
+    ),
+}
+THETA_HISTORICAL_ITEMS = (
+    "chain",
+    "daily_oi",
+    "minute_ohlcv",
+    "historical_trades_quotes",
+    "eod_greeks",
+    "minute_greeks",
+)
+THETA_ALL_ITEMS = (*THETA_HISTORICAL_ITEMS, "live_trades")
+_ITEM_ALIASES = {
+    "chain": "chain",
+    "daily_oi": "daily_oi",
+    "minute_ohlcv": "minute_ohlcv",
+    "historical_trades_quotes": "historical_trades_quotes",
+    "historical_trade_quote": "historical_trades_quotes",
+    "trade_quotes": "historical_trades_quotes",
+    "eod_greeks": "eod_greeks",
+    "daily_greeks": "eod_greeks",
+    "minute_greeks": "minute_greeks",
+    "minutes": "minute_greeks",
+    "live_trades": "live_trades",
+}
+_ITEM_TO_FIELD = {
+    "chain": "chain",
+    "daily_oi": "daily_oi",
+    "minute_ohlcv": "minute_ohlcv",
+    "historical_trades_quotes": "trade_quotes",
+    "eod_greeks": "daily_greeks",
+    "minute_greeks": "minutes",
+    "live_trades": "live_trades",
+}
+_KIND_TO_ITEM = {
+    "chain": "chain",
+    "oi": "daily_oi",
+    "ohlc": "minute_ohlcv",
+    "eod": "eod_greeks",
+    "minute": "minute_greeks",
+    "ordered": "historical_trades_quotes",
+    "strict": "historical_trades_quotes",
+    "inclusive": "historical_trades_quotes",
+}
+_ALL_WORK_KINDS = (
+    "quotes",
+    "trades",
+    "oi",
+    "chain",
+    "eod",
+    "minute",
+    "ohlc",
+    "ohlc_live",
+    "ordered",
+    "strict",
+    "inclusive",
+)
+
+
+def _option_day(value, label: str = "subscription history date") -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"invalid {label}")
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError:
+        raise ValueError(f"invalid {label}") from None
+    if parsed.isoformat() != value or not date(2012, 6, 1) <= parsed <= date(
+        2100, 12, 31
+    ):
+        raise ValueError(f"invalid {label}")
+    return value
+
+
+def _pop_consistent(obj: dict, names: tuple[str, ...], label: str):
+    found = False
+    value = None
+    for name in names:
+        if name in obj:
+            current = obj.pop(name)
+            if found and current != value:
+                raise ValueError(f"conflicting {label}")
+            found = True
+            value = current
+    return found, value
+
+
+def _resolve_end_date(
+    raw_end, raw_mode, *, default_end: str | None = None
+) -> tuple[str | None, str]:
+    if raw_mode is not None and (
+        not isinstance(raw_mode, str) or raw_mode not in ("continuous", "fixed")
+    ):
+        raise ValueError("invalid subscription history end mode")
+    if raw_end is None or raw_end == "" or raw_end == "continuous":
+        parsed_end = None
+    else:
+        parsed_end = _option_day(raw_end, "subscription history end")
+    if raw_mode == "continuous":
+        return None, "continuous"
+    if raw_mode == "fixed":
+        eff = parsed_end if parsed_end is not None else default_end
+        if eff is None:
+            raise ValueError("fixed history end mode requires an end date")
+        return eff, "fixed"
+    if parsed_end is not None:
+        return parsed_end, "fixed"
+    return default_end, ("fixed" if default_end is not None else "continuous")
+
+
 @dataclass(frozen=True)
 class Settings:
     license: str
@@ -101,6 +235,120 @@ class Settings:
     # None is the old in-memory replay format. File-loaded plans are always strict,
     # even when an older host did not provide a terms database.
     contract_catalog: str | None = field(default=None, compare=False)
+    chain: bool = True
+    daily_oi: bool = True
+    minute_ohlcv: bool | None = None
+    live_trades: bool = False
+    tier: str | None = None
+    history_end: str | None = None
+    history_end_mode: str = "continuous"
+    item_ranges: dict[str, tuple[str | None, str | None]] = field(default_factory=dict)
+
+    def __post_init__(self):
+        if self.history_end is not None and self.history_end_mode == "continuous":
+            object.__setattr__(self, "history_end_mode", "fixed")
+        elif self.history_end is None and self.history_end_mode == "fixed":
+            object.__setattr__(self, "history_end_mode", "continuous")
+
+    @property
+    def historical_trades_quotes(self) -> bool:
+        return self.trade_quotes
+
+    @property
+    def eod_greeks(self) -> bool:
+        return self.daily_greeks
+
+    @property
+    def minute_greeks(self) -> bool:
+        return self.minutes
+
+    def item_enabled(self, item: str) -> bool:
+        canon = _ITEM_ALIASES.get(item)
+        if canon is None:
+            raise ValueError("unknown option item")
+        if canon == "minute_ohlcv":
+            if self.minute_ohlcv is None:
+                return self.ohlc != "off"
+            return bool(self.minute_ohlcv) and self.ohlc != "off"
+        return bool(getattr(self, _ITEM_TO_FIELD[canon]))
+
+    def kind_enabled(self, kind: str) -> bool:
+        if kind == "ohlc_live":
+            return self.item_enabled("minute_ohlcv")
+        if kind in ("quotes", "trades"):
+            return self.all_roots and any(
+                self.item_enabled(item) for item in THETA_HISTORICAL_ITEMS
+            )
+        item = _KIND_TO_ITEM.get(kind)
+        if item is None:
+            return False
+        return self.item_enabled(item)
+
+    def kind_bounds(self, kind: str) -> tuple[str | None, str | None]:
+        if kind == "ohlc_live":
+            return self.history_start, None
+        if kind in ("quotes", "trades"):
+            return self.effective_history_window()
+        item = _KIND_TO_ITEM.get(kind)
+        if item is not None and item in self.item_ranges:
+            return self.item_ranges[item]
+        return self.history_start, self.history_end
+
+    def effective_history_window(self) -> tuple[str | None, str | None]:
+        enabled_items = [
+            item for item in THETA_HISTORICAL_ITEMS if self.item_enabled(item)
+        ]
+        if not enabled_items:
+            return self.history_start, self.history_end
+        starts = []
+        ends = []
+        unbounded = False
+        for item in enabled_items:
+            lo, hi = self.item_ranges.get(item, (self.history_start, self.history_end))
+            if lo is not None:
+                starts.append(lo)
+            if hi is None:
+                unbounded = True
+            else:
+                ends.append(hi)
+        eff_start = min(starts) if starts else self.history_start
+        eff_end = None if unbounded else (max(ends) if ends else self.history_end)
+        return eff_start, eff_end
+
+    def allows_day(self, kind: str, day: date | str) -> bool:
+        if not self.kind_enabled(kind):
+            return False
+        lo, hi = self.kind_bounds(kind)
+        text = str(day)
+        if lo is not None and text < lo:
+            return False
+        if hi is not None and text > hi:
+            return False
+        return True
+
+    def history_plan(self) -> dict:
+        items = {}
+        for item in THETA_HISTORICAL_ITEMS:
+            lo, hi = self.item_ranges.get(item, (self.history_start, self.history_end))
+            items[item] = {
+                "enabled": self.item_enabled(item),
+                "history_start": lo,
+                "history_end": hi,
+                "end_mode": "fixed" if hi is not None else "continuous",
+            }
+        items["live_trades"] = {
+            "enabled": self.live_trades,
+            "live_only": True,
+            "history_start": None,
+            "history_end": None,
+        }
+        return {
+            "tier": self.tier,
+            "history_start": self.history_start,
+            "history_end": self.history_end,
+            "history_end_mode": self.history_end_mode,
+            "items": items,
+        }
 
     def multiplier(self, root: str):
         if self.contract_catalog is not None:
@@ -148,16 +396,169 @@ class Settings:
         if not isinstance(hot, list):
             raise ValueError("expected intraday option roots")
         obj["intraday_ohlc"] = tuple(root_name(x) for x in hot)
+
+        # Normalize #310 shared history dates & per-item aliases while staying backward compatible.
+        has_start, raw_start = _pop_consistent(
+            obj, ("history_start", "start_date"), "history_start"
+        )
+        if has_start:
+            obj["history_start"] = (
+                None
+                if raw_start in (None, "")
+                else _option_day(raw_start, "subscription history start")
+            )
+        _, raw_end = _pop_consistent(obj, ("history_end", "end_date"), "history_end")
+        _, raw_end_mode = _pop_consistent(
+            obj, ("history_end_mode", "end_mode"), "history_end_mode"
+        )
+        eff_end, eff_end_mode = _resolve_end_date(raw_end, raw_end_mode)
+        obj["history_end"] = eff_end
+        obj["history_end_mode"] = eff_end_mode
+
+        explicit_switches: dict[str, bool] = {}
+        for canon, names in (
+            ("chain", ("chain",)),
+            ("daily_oi", ("daily_oi",)),
+            ("minute_ohlcv", ("minute_ohlcv",)),
+            (
+                "historical_trades_quotes",
+                ("trade_quotes", "historical_trades_quotes", "historical_trade_quote"),
+            ),
+            ("eod_greeks", ("daily_greeks", "eod_greeks")),
+            ("minute_greeks", ("minutes", "minute_greeks")),
+            ("live_trades", ("live_trades",)),
+        ):
+            found, val = _pop_consistent(obj, names, canon)
+            if found:
+                if type(val) is not bool:
+                    raise ValueError("invalid switches")
+                explicit_switches[canon] = val
+                obj[_ITEM_TO_FIELD[canon]] = val
+
+        raw_items = obj.pop("items", None)
+        raw_per_dates = obj.pop("per_product_dates", None)
+        item_ranges: dict[str, tuple[str | None, str | None]] = {}
+
+        def _parse_item_window(canon: str, entry: object) -> None:
+            if not isinstance(entry, dict):
+                raise ValueError("invalid option item configuration")
+            allowed_keys = {
+                "enabled",
+                "history_start",
+                "start_date",
+                "history_end",
+                "end_date",
+                "history_end_mode",
+                "end_mode",
+                "eligible",
+                "live_only",
+                "label",
+            }
+            if set(entry) - allowed_keys:
+                raise ValueError("invalid option item configuration")
+            copy = dict(entry)
+            if "enabled" in copy:
+                flag = copy.pop("enabled")
+                if type(flag) is not bool:
+                    raise ValueError("invalid switches")
+                if canon in explicit_switches and explicit_switches[canon] != flag:
+                    raise ValueError("conflicting option item switch")
+                explicit_switches[canon] = flag
+                obj[_ITEM_TO_FIELD[canon]] = flag
+            has_is, raw_is = _pop_consistent(
+                copy, ("history_start", "start_date"), f"{canon} history_start"
+            )
+            has_ie, raw_ie = _pop_consistent(
+                copy, ("history_end", "end_date"), f"{canon} history_end"
+            )
+            has_im, raw_im = _pop_consistent(
+                copy, ("history_end_mode", "end_mode"), f"{canon} history_end_mode"
+            )
+            if canon == "live_trades":
+                if (
+                    (has_is and raw_is not in (None, ""))
+                    or (has_ie and raw_ie not in (None, ""))
+                    or (has_im and raw_im == "fixed")
+                ):
+                    raise ValueError(
+                        "live_trades does not accept historical date bounds"
+                    )
+                return
+            if not (has_is or has_ie or has_im):
+                return
+            item_start = (
+                obj.get("history_start")
+                if (not has_is or raw_is in (None, ""))
+                else _option_day(raw_is, f"{canon} history start")
+            )
+            item_end, _ = _resolve_end_date(
+                raw_ie if has_ie else None,
+                raw_im if has_im else None,
+                default_end=None if has_ie else obj.get("history_end"),
+            )
+            if (
+                item_start is not None
+                and item_end is not None
+                and item_end < item_start
+            ):
+                raise ValueError("invalid subscription history range")
+            bounds = (item_start, item_end)
+            if canon in item_ranges and item_ranges[canon] != bounds:
+                raise ValueError("conflicting per-product option dates")
+            item_ranges[canon] = bounds
+
+        if raw_items is not None:
+            if not isinstance(raw_items, dict):
+                raise ValueError("invalid option items")
+            for raw_key, entry in raw_items.items():
+                canon = _ITEM_ALIASES.get(raw_key)
+                if canon is None:
+                    raise ValueError("unknown option item")
+                _parse_item_window(canon, entry)
+
+        if raw_per_dates is not None:
+            if not isinstance(raw_per_dates, dict):
+                raise ValueError("invalid per_product_dates")
+            for raw_key, entry in raw_per_dates.items():
+                canon = _ITEM_ALIASES.get(raw_key)
+                if canon is None:
+                    raise ValueError("unknown option item")
+                _parse_item_window(canon, entry)
+
+        if item_ranges:
+            obj["item_ranges"] = item_ranges
+
+        if "minute_ohlcv" in explicit_switches:
+            enabled = explicit_switches["minute_ohlcv"]
+            if "ohlc" not in obj:
+                obj["ohlc"] = (
+                    ("all" if obj.get("all_roots") else "focus") if enabled else "off"
+                )
+            elif enabled != (obj["ohlc"] != "off"):
+                raise ValueError("invalid OHLC selection")
+
         cfg = cls(**obj)
         if cfg.archive_config is not None:
             external(Path(cfg.archive_config))
-        if cfg.history_start is not None and (
-            not isinstance(cfg.history_start, str)
-            or not date(2012, 6, 1)
-            <= date.fromisoformat(cfg.history_start)
-            <= date(2100, 12, 31)
-        ):
-            raise ValueError("invalid subscription history start")
+        if cfg.history_start is not None:
+            _option_day(cfg.history_start, "subscription history start")
+        if cfg.history_end is not None:
+            _option_day(cfg.history_end, "subscription history end")
+            if cfg.history_start is not None and cfg.history_end < cfg.history_start:
+                raise ValueError("invalid subscription history range")
+        if cfg.tier is not None:
+            if not isinstance(cfg.tier, str) or cfg.tier not in THETA_TIER_FLOORS:
+                raise ValueError("invalid option tier")
+            allowed_items = THETA_TIER_ITEMS[cfg.tier]
+            for item in THETA_ALL_ITEMS:
+                if cfg.item_enabled(item) and item not in allowed_items:
+                    raise ValueError("option item exceeds subscription tier")
+            floor = THETA_TIER_FLOORS[cfg.tier]
+            if cfg.history_start is not None and cfg.history_start < floor:
+                raise ValueError("invalid subscription history start")
+            for item_start, _ in cfg.item_ranges.values():
+                if item_start is not None and item_start < floor:
+                    raise ValueError("invalid subscription history start")
         if type(cfg.all_details) is not bool or (cfg.all_details and not cfg.all_roots):
             raise ValueError("market detail requires daily directories")
         if not TOKEN.fullmatch(cfg.license) or len(set(roots)) != len(roots):
@@ -170,8 +571,16 @@ class Settings:
         integer(cfg.backfill_batch_days, 1, 30)
         if any(
             type(b) is not bool
-            for b in (cfg.all_roots, cfg.minutes, cfg.daily_greeks, cfg.trade_quotes)
-        ):
+            for b in (
+                cfg.all_roots,
+                cfg.minutes,
+                cfg.daily_greeks,
+                cfg.trade_quotes,
+                cfg.chain,
+                cfg.daily_oi,
+                cfg.live_trades,
+            )
+        ) or (cfg.minute_ohlcv is not None and type(cfg.minute_ohlcv) is not bool):
             raise ValueError("invalid switches")
         if (
             cfg.ohlc not in ("off", "focus", "all")
@@ -202,6 +611,21 @@ class Settings:
             identity.append("all-details")
         if self.history_start:
             identity.append(self.history_start)
+        extras: dict[str, object] = {}
+        if not self.chain:
+            extras["chain"] = False
+        if not self.daily_oi:
+            extras["daily_oi"] = False
+        if self.live_trades:
+            extras["live_trades"] = True
+        if self.history_end is not None:
+            extras["history_end"] = self.history_end
+        if self.item_ranges:
+            extras["item_ranges"] = {
+                k: list(v) for k, v in sorted(self.item_ranges.items())
+            }
+        if extras:
+            identity.append(extras)
         return canonical(identity)
 
     def projection_version(self):
@@ -273,7 +697,22 @@ def selected_scope(db, cfg):
     db.execute("CREATE TEMP TABLE IF NOT EXISTS hot(root TEXT PRIMARY KEY)")
     db.execute("DELETE FROM hot")
     db.executemany("INSERT INTO hot VALUES(?)", ((r,) for r in cfg.intraday_ohlc))
-    allowed = """day >= ?8 AND CASE
+    db.execute(
+        """CREATE TEMP TABLE IF NOT EXISTS kind_bounds(
+           kind TEXT PRIMARY KEY, enabled INTEGER NOT NULL, lo TEXT NOT NULL, hi TEXT NOT NULL)"""
+    )
+    db.execute("DELETE FROM kind_bounds")
+    bound_rows = []
+    for kind in _ALL_WORK_KINDS:
+        lo, hi = cfg.kind_bounds(kind)
+        bound_rows.append(
+            (kind, int(cfg.kind_enabled(kind)), lo or "", hi or "9999-12-31")
+        )
+    db.executemany("INSERT INTO kind_bounds VALUES(?,?,?,?)", bound_rows)
+    allowed = """EXISTS (
+        SELECT 1 FROM kind_bounds kb
+        WHERE kb.kind=work.kind AND kb.enabled=1 AND work.day>=kb.lo AND work.day<=kb.hi
+    ) AND CASE
         WHEN kind IN ('quotes','trades') THEN ?1
         WHEN kind IN ('oi','chain') THEN ?1 OR root IN selected
         WHEN kind='eod' THEN ?2 AND (?1 OR root IN selected)
@@ -289,7 +728,6 @@ def selected_scope(db, cfg):
         cfg.ohlc != "off",
         cfg.trade_quotes,
         cfg.all_details,
-        cfg.history_start or "",
     )
 
 

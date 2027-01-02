@@ -1,6 +1,6 @@
 # 分钟历史的来源能力与分区计划
 
-按[实际合约](../market-contracts.md)逐合约、账户、交易所、用途核准 IB 参考分钟。常驻名单、历史登记、请求节流和研究授权独立判定。
+按[实际合约](../market-contracts.md)逐合约、账户、交易所、用途及 `intent.json` 分类启停与历史起止日核准 IB 参考分钟。常驻名单、历史登记、请求节流和研究授权独立判定。
 
 新研究草稿可声明[逐标的行情需求](research-market-requirements.md)。在数据持有机核验覆盖和口径，齐备后按原有 v4 协议冻结引用。
 
@@ -19,10 +19,10 @@
 | Databento underlying | ohlcv-1m，未复权，成交量覆盖未知 | 股票、ETF 正常时段 1m，历史研究和回测 | 只读既有种子 |
 | Databento equs.summary | 仅 ohlcv-1d，未复权综合量 | T+1，价格限常规时段，成交量含盘前盘后（`volume_hours=extended`） | 2018 起，按授权回补和研究 |
 | Databento equs.mini | ohlcv-1m，未复权观测量 | 常规时段 1m | 2023-03-28 起，实盘和日内回测同源 |
-| Databento equs.mini | mbp-1、tbbo、trades | 实时和近 12 个月 L1 历史计划 | 实时按需，历史仅 hot_cache |
+| Databento equs.mini | mbp-1、tbbo、trades | 活跃标的实时流及本地 `hot_cache`；远程历史适配器仅支持 OHLCV | 实时按需（退市/空清单 fail-closed），远程历史 Tick 不可用并在 `request_plan` 显式标明 |
 | Databento equs.mini | ohlcv-1s | 受限本地历史 | hot_cache，禁止远端和默认回测 |
 | IBKR underlying | TRADES，拆股调整 | 股票与 ETF 旧分区 | 仅读取 |
-| IBKR underlying | L1、TRADES，native | 期货跨夜、参考指数常规时段 | 显式授权、独立交易日历 |
+| IBKR underlying | L1、TRADES，native | 期货跨夜、参考指数常规时段 | 显式授权、独立交易日历，按类别/用途与历史起止日裁剪 |
 | ThetaData options | open_interest、chain，原始口径 | 期权正常时段按日历史，研究和回测 | 复用已实现的期权采集与归档 |
 | ThetaData options | trade_quote、observed_trades，实收 | 正常时段逐事件采集和历史，实收成交 1m 历史 | 复用期权写入器，断流保持缺口 |
 | ThetaData options | ohlc、greeks_eod、greeks_second_order | 历史 1m OHLC、日终与分钟 Greeks | 原 Terminal 写入器，独立授权 |
@@ -51,7 +51,9 @@
 
 ## ThetaData 期权需求与验收
 
-使用 `option:SPXW:OPRA` 这样的上市根身份，来源为 `thetadata`，产品为 `options`。审批同时核对历史读取、补采、交付目标、版本、许可、历史起日和适用的 Terminal 流开关。允许全根时，临时需求不要求把根加入长期焦点 CSV。已知上市区间仍生效。
+使用 `option:SPXW:OPRA` 这样的上市根身份，来源为 `thetadata`，产品为 `options`。审批同时核对历史读取、补采、交付目标、版本、许可、历史起止日和适用的 Terminal 流开关。允许全根时，临时需求不要求把根加入长期焦点 CSV。已知上市区间仍生效。
+
+`option_history.store.Settings.load` 同时兼容旧版 `options.json` 与新版 7 项独立开关（`chain`、`daily_oi`、`minute_ohlcv`、`historical_trades_quotes` / `trade_quotes`、`eod_greeks` / `daily_greeks`、`minute_greeks` / `minutes`、`live_trades`），支持按 `tier`（`value` / `standard` / `pro`）校验权限与最早历史起点（Pro 档位关闭 `live_trades` 后保留获准历史能力），以及共享或按项覆盖的 `history_start` / `history_end` / `history_end_mode`（`fixed` 含截止当日，`continuous` 持续更新）。固定截止日真实截断历史回补队列、日常调度与按需补数请求，绝不套用于 `live_trades`。
 
 | dataset | frequency | 原生证据 |
 | --- | --- | --- |

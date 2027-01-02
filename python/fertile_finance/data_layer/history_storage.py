@@ -192,7 +192,7 @@ class Mounted:
 
 @dataclass(frozen=True)
 class Drive:
-    """Dedicated rclone crypt remote. Never echo credentials or transport logs."""
+    """Dedicated rclone remote (plaintext Drive or legacy crypt). Never echo credentials or transport logs."""
 
     config: Path
     remote: str
@@ -266,7 +266,7 @@ class Drive:
             raise ValueError("oversized history object")
 
     def checksum(self, name: str) -> str:
-        # Hash decrypted bytes, not an ETag, native hash or local upload buffer.
+        # Hash remote object bytes, not an ETag, native hash or local upload buffer.
         rows = self._call(
             "hashsum", "SHA256", self.remote + _name(name), "--download"
         ).splitlines()
@@ -290,8 +290,126 @@ def bind_volume(db, volume: Replica) -> Replica:
     return Mounted(volume.root, (int(dev), int(inode)))
 
 
-def replicas(settings: dict, root: Path) -> tuple[Replica, Replica]:
-    if set(settings) == {"primary", "backup"}:
+_FOLDER_ID = re.compile(r"[A-Za-z0-9_-]{10,160}")
+_DRIVE_KEYS = {
+    "type",
+    "token",
+    "client_id",
+    "client_secret",
+    "scope",
+    "root_folder_id",
+    "team_drive",
+}
+_CRYPT_KEYS = {
+    "type",
+    "remote",
+    "password",
+    "password2",
+    "filename_encryption",
+    "directory_name_encryption",
+    "no_data_encryption",
+}
+
+
+def _check_drive_section(section) -> str:
+    folder = section["root_folder_id"]
+    if (
+        section["type"] != "drive"
+        or not _FOLDER_ID.fullmatch(folder)
+        or set(section) - _DRIVE_KEYS
+    ):
+        raise ValueError
+    return folder
+
+
+def _parse_rclone_remotes(
+    config: Path, root: Path | None = None
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Validate legacy dual-crypt Drive or #310 plaintext Drive / constrained local alias."""
+    parser = ConfigParser(interpolation=None)
+    parser.read_string(private(config).decode())
+    if parser.defaults():
+        raise ValueError
+    sections = set(parser.sections())
+    legacy_roles = ("history", "history-backup")
+    if sections == {
+        "history",
+        "history-drive",
+        "history-backup",
+        "history-backup-drive",
+    }:
+        folders: list[str] = []
+        for role in legacy_roles:
+            crypt, drive = parser[role], parser[role + "-drive"]
+            if (
+                crypt["type"] != "crypt"
+                or crypt["remote"] != role + "-drive:"
+                or crypt.get("filename_encryption", "standard") != "standard"
+                or crypt.get("no_data_encryption", "false") != "false"
+                or not crypt["password"]
+                or set(crypt) - _CRYPT_KEYS
+            ):
+                raise ValueError
+            folders.append(_check_drive_section(drive))
+        if len(set(folders)) != 2:
+            raise ValueError
+        return legacy_roles, tuple(folders)
+
+    if sections in ({"history"}, {"history", "history-backup"}):
+        roles = (
+            ("history", "history-backup")
+            if "history-backup" in sections
+            else ("history",)
+        )
+        folders = []
+        local_paths: list[Path] = []
+        for role in roles:
+            section = parser[role]
+            kind = section["type"]
+            if kind == "drive":
+                folders.append(_check_drive_section(section))
+            elif kind == "alias":
+                if set(section) != {"type", "remote"}:
+                    raise ValueError
+                target = external(Path(section["remote"]))
+                if root is not None and (
+                    target.is_relative_to(root) or root.is_relative_to(target)
+                ):
+                    raise ValueError
+                for other in local_paths:
+                    if target.is_relative_to(other) or other.is_relative_to(target):
+                        raise ValueError
+                local_paths.append(target)
+            else:
+                raise ValueError
+        if len(set(folders)) != len(folders):
+            raise ValueError
+        return roles, tuple(folders)
+
+    raise ValueError
+
+
+def drive_folders(config: Path) -> tuple[str, ...]:
+    """Return validated Google Drive root_folder_id values from a history rclone config."""
+    try:
+        _, folders = _parse_rclone_remotes(config)
+    except (KeyError, ValueError, ConfigError):
+        raise ValueError(
+            "expected dedicated Drive or legacy encrypted history remotes"
+        ) from None
+    return folders
+
+
+def replicas(settings: dict, root: Path) -> tuple[Replica, ...]:
+    if set(settings) <= {"primary", "backup"} and "primary" in settings:
+        backup = settings.get("backup")
+        if backup is None:
+            a = external(Path(settings["primary"]))
+            if root.is_relative_to(a) or a.is_relative_to(root):
+                raise ValueError("history volumes must be independent")
+            if a.exists():
+                directory(a)
+            return (Mounted(a),)
         a, b = (external(Path(settings[k])) for k in ("primary", "backup"))
         for x, y in ((a, b), (root, a), (root, b)):
             if x.is_relative_to(y) or y.is_relative_to(x):
@@ -307,46 +425,10 @@ def replicas(settings: dict, root: Path) -> tuple[Replica, Replica]:
     timeout = settings["timeout_seconds"]
     if type(timeout) is not int or not 1 <= timeout <= 3600:
         raise ValueError("invalid history timeout")
-    parser = ConfigParser(interpolation=None)
-    roles = ("history", "history-backup")
     try:
-        parser.read_string(private(config).decode())
-        folders = set()
-        for role in roles:
-            crypt, drive = parser[role], parser[role + "-drive"]
-            if (
-                crypt["type"] != "crypt"
-                or crypt["remote"] != role + "-drive:"
-                or crypt.get("filename_encryption", "standard") != "standard"
-                or crypt.get("no_data_encryption", "false") != "false"
-                or not crypt["password"]
-                or drive["type"] != "drive"
-                or not re.fullmatch(r"[A-Za-z0-9_-]{10,160}", drive["root_folder_id"])
-                or set(crypt)
-                - {
-                    "type",
-                    "remote",
-                    "password",
-                    "password2",
-                    "filename_encryption",
-                    "directory_name_encryption",
-                    "no_data_encryption",
-                }
-                or set(drive)
-                - {
-                    "type",
-                    "token",
-                    "client_id",
-                    "client_secret",
-                    "scope",
-                    "root_folder_id",
-                    "team_drive",
-                }
-            ):
-                raise ValueError
-            folders.add(drive["root_folder_id"])
-        if parser.defaults() or len(parser.sections()) != 4 or len(folders) != 2:
-            raise ValueError
+        roles, _ = _parse_rclone_remotes(config, root)
     except (KeyError, ValueError, ConfigError):
-        raise ValueError("expected two dedicated encrypted Drive folders") from None
-    return Drive(config, "history:", timeout), Drive(config, "history-backup:", timeout)
+        raise ValueError(
+            "expected dedicated Drive or legacy encrypted history remotes"
+        ) from None
+    return tuple(Drive(config, role + ":", timeout) for role in roles)

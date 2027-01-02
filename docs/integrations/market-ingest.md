@@ -47,15 +47,18 @@ sudo ./install.sh production
 {
   "credential": "/private/databento-key",
   "unmetered_only": true,
+  "mini_mode": "live_and_history",
   "history_start": {"daily":"2018-01-01","mini":"2023-03-28"},
-  "live": {"series":"mini","symbols":["ALL_SYMBOLS"],"schemas":["ohlcv-1m","tbbo"]},
+  "history_end": {"mini":"2025-12-31"},
+  "ticks": {"trades":"live","mbp1":"off"},
+  "live": {"series":"mini","symbols":["ALL_SYMBOLS"],"schemas":["ohlcv-1m","trades"]},
   "hot": {"symbols":["TEST"],"hot_sessions":2,"max_bytes":536870912,"protected":[]}
 }
 ```
 
-若只回补日线，在 `history_start` 中只保留 `daily`，仍可用 `live` 订阅 MINI，完整分钟分区照常封存。实时信号匹配兼容 XNYS/NYSE、XNAS/NASDAQ、ARCX/ARCA 的双向别名，名录和分区保留原场所。
+若只回补日线，将 MINI 设为 `live_only` 并在 `history_start` 中只保留 `daily`，仍可用 `live` 订阅 MINI 实时分钟且绝不生成 MINI 历史回补请求，完整分钟分区照常封存。`history_end`（及可选 `history_end_mode`：`fixed` / `continuous`）按产品分别截断历史回补上限（含截止当日，缺省或 `null` 表示持续更新），仅限制该产品的历史回补，绝不关闭 MINI 实时流。实时信号匹配兼容 XNYS/NYSE、XNAS/NASDAQ、ARCX/ARCA 的双向别名，名录和分区保留原场所。
 
-实时必选 ohlcv-1m，可选 trades 及 mbp-1、tbbo 二选一。全市场实时范围不授予全市场细粒度落盘权限。保留供应商原生 side。启用 live 后可通过私有 `databento-l1.sock` 调用 `data_layer.databento.latest(base, history.series["mini"], "TEST", "tbbo", max_age_ms=5000)`。最多保留十万条各标的各流的最新值。重连清空，接收或事件过期、系列不符均无可用值。研究回放通过 `equity_dataset` 固定产品，旧 IB 拆股调整数据只读。
+实时订阅支持 `ohlcv-1m`、`trades` 以及 `mbp-1` / `tbbo`（后二者互斥），可经 `ticks`（`trades` / `mbp1` 独立设为 `off`、`live`、`history`、`live_and_history`，亦兼容 `trades_live` / `mbp1_live` / `l1` 等平铺开关）或直接在 `live.schemas` 中声明。`Trades` 与 `MBP-1` 严格独立、互不替代；仅启用 `Trades` 实时时，实时订阅请求计划中真实包含 `trades` schema（无需强绑 `ohlcv-1m`）。活跃实时标的按时点版本从 `definitions.csv` 解析并严格区分「历史已有定义」与「当前允许实时采集」：全部标的退市、未到上市生效日、名录为空或文件读取失败时均 fail-closed 为空集，绝不回退历史代码或扩大为 `ALL_SYMBOLS`，同时完整保留既有历史 OHLCV 回补计划；新增有效上市标的后仅对活跃标的建流。历史适配器当前仅支持 OHLCV（`ohlcv-1m` / `ohlcv-1d`）回补，不支持远程历史 `trades` / `mbp-1` 请求；可用 `data_layer.databento.request_plan(base, config)` 离线检查 `active_live_symbols`、`live`、`history`、`tick_capabilities` 与 `unsupported_history_ticks`。全市场实时范围不授予全市场细粒度落盘权限。保留供应商原生 side。启用 live 后可通过私有 `databento-l1.sock` 调用 `data_layer.databento.latest(base, history.series["mini"], "TEST", "tbbo", max_age_ms=5000)`。最多保留十万条各标的各流的最新值。重连清空，接收或事件过期、系列不符均无可用值。研究回放通过 `equity_dataset` 固定产品，旧 IB 拆股调整数据只读。
 
 实时分钟写入先校验价格和数量，单帧失败回滚身份写入。封存遇到已退市、定义冲突或上市记录不唯一的分区时，将原因记入本机 `archive_review`，其余标的继续封存。修订对应定义后该分区重新进入核验，未通过时继续保留本机原始数据。
 
@@ -63,7 +66,7 @@ sudo ./install.sh production
 
 ## 指数和按到期日指定的波动率期货
 
-受管 IB 从[独立队列](../market-contracts.md)领取有限窗口。旧版从 `ib.full_market.references` 逐合约起始日生成任务。许可、交易所、实际到期及乘数必须匹配。指数按 XNYS。期货用扩展时段，按收盘交易日分区，常规窗口从纽约前日 18 时到当日 17 时，提前收盘按期货日历。各到期月独立，不以自动换月填空。历史截止到期日前，到期超过 24 个月返回 `outside_lifecycle`。
+受管 IB 从[独立队列](../market-contracts.md)领取有限窗口。`reference_owner.refresh` 解析 `intent.json` 中的 `live_roots`、`history_roots` 及按 `index` / `futures` 分类的 `live`、`history`、`history_start` / `start`、`history_end` / `end`、`end_mode`（缺省时向后兼容旧版 `intent.json`）：仅实时模式不生成历史窗口，仅历史模式不占用常驻实时行情线（同时保留确有需要的已有持仓监控线），固定截止日真实裁剪最终历史回补窗口且绝不越界请求。旧版从 `ib.full_market.references` 逐合约起始日生成任务。许可、交易所、实际到期及乘数必须匹配。指数按 XNYS。期货用扩展时段，按收盘交易日分区，常规窗口从纽约前日 18 时到当日 17 时，提前收盘按期货日历。各到期月独立，不以自动换月填空。历史截止到期日前，到期超过 24 个月返回 `outside_lifecycle`。
 
 一次性离线交接示例（仅限已获授权的旧合约）。CSV 用 `symbol,ts_event,open,high,low,close,volume` 和 UTC 起始纳秒。DBN 或 DBN.ZST 须另传 `--dbn-symbol`、`--instrument-id` 并使用 fixed-1e9。
 
