@@ -212,7 +212,10 @@ class NbboHistory:
             cfg = self.terminal.cfg
             if cfg.license != grant.license_id:
                 return Read("permission_denied", key)
-            if cfg.history_start and job.day < date.fromisoformat(cfg.history_start):
+            lo_day, hi_day = cfg.kind_bounds("strict")
+            if (lo_day and job.day < date.fromisoformat(lo_day)) or (
+                hi_day and job.day > date.fromisoformat(hi_day)
+            ):
                 return Read("retention_denied", key)
             start, end = cfg.bounds(job.day, job.contract.root)
             if not start <= job.lo < job.hi <= end:

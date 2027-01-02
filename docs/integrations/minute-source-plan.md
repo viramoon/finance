@@ -51,7 +51,9 @@
 
 ## ThetaData 期权需求与验收
 
-使用 `option:SPXW:OPRA` 这样的上市根身份，来源为 `thetadata`，产品为 `options`。审批同时核对历史读取、补采、交付目标、版本、许可、历史起日和适用的 Terminal 流开关。允许全根时，临时需求不要求把根加入长期焦点 CSV。已知上市区间仍生效。
+使用 `option:SPXW:OPRA` 这样的上市根身份，来源为 `thetadata`，产品为 `options`。审批同时核对历史读取、补采、交付目标、版本、许可、历史起止日和适用的 Terminal 流开关。允许全根时，临时需求不要求把根加入长期焦点 CSV。已知上市区间仍生效。
+
+`option_history.store.Settings.load` 同时兼容旧版 `options.json` 与新版 7 项独立开关（`chain`、`daily_oi`、`minute_ohlcv`、`historical_trades_quotes` / `trade_quotes`、`eod_greeks` / `daily_greeks`、`minute_greeks` / `minutes`、`live_trades`），支持按 `tier`（`value` / `standard` / `pro`）校验权限与最早历史起点（Pro 档位关闭 `live_trades` 后保留获准历史能力），以及共享或按项覆盖的 `history_start` / `history_end` / `history_end_mode`（`fixed` 含截止当日，`continuous` 持续更新）。固定截止日真实截断历史回补队列、日常调度与按需补数请求，绝不套用于 `live_trades`。
 
 | dataset | frequency | 原生证据 |
 | --- | --- | --- |

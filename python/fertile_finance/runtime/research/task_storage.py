@@ -1,7 +1,6 @@
 """One-way task inbox, plaintext partition store and immutable outbox."""
 
 from collections import Counter
-from configparser import ConfigParser
 from copy import copy
 import json
 from pathlib import Path
@@ -10,7 +9,7 @@ from tempfile import NamedTemporaryFile
 
 from ...core.market_policy import FUTURES
 from ...data_layer.history_archive import History
-from ...data_layer.history_storage import Drive as Crypt, private
+from ...data_layer.history_storage import Drive as HistoryDrive, drive_folders
 from ...data_layer.research_pool import Object
 from .storage import Drive, Local, _name
 
@@ -139,20 +138,19 @@ def folders(local: Local, config: Path, history: History):
         TaskDrive(local, config, name)
         for name in ("research-in", "research-data", "research-out")
     )
-    # History validated both crypt definitions. Deployment requires those
-    # actual encrypted remotes even though tests can mount synthetic replicas.
+    # Deployment requires dedicated Drive remotes even though tests can mount synthetic replicas.
     config_paths = {
-        volume.config for volume in history.volumes if isinstance(volume, Crypt)
+        volume.config for volume in history.volumes if isinstance(volume, HistoryDrive)
     }
-    if len(config_paths) != 1 or not all(isinstance(v, Crypt) for v in history.volumes):
-        raise ValueError("Drive requires encrypted History replicas")
-    parser = ConfigParser(interpolation=None)
-    parser.read_string(private(next(iter(config_paths))).decode())
-    roots = {
-        parser[name]["root_folder_id"]
-        for name in ("history-drive", "history-backup-drive")
-    }
+    if len(config_paths) != 1 or not all(
+        isinstance(v, HistoryDrive) for v in history.volumes
+    ):
+        raise ValueError("Drive requires dedicated Drive History replicas")
+    history_roots = drive_folders(next(iter(config_paths)))
+    if not history_roots:
+        raise ValueError("Drive requires dedicated Drive History replicas")
+    roots = set(history_roots)
     roots.update(remote.folder_id for remote in remotes)
-    if len(roots) != 5:
+    if len(roots) != len(history_roots) + len(remotes):
         raise ValueError("use disjoint Drive roots")
     return remotes

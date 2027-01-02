@@ -74,20 +74,24 @@ def plan_root(db, cfg, day, root, now, *, focus=True, daily_only=False):
     def after(ms):
         return day_start + ms * MS
 
-    enqueue(db, day, root, "oi", due=after(405 * 60000))
-    if cfg.daily_greeks:
+    if cfg.allows_day("oi", day):
+        enqueue(db, day, root, "oi", due=after(405 * 60000))
+    if cfg.daily_greeks and cfg.allows_day("eod", day):
         enqueue(db, day, root, "eod", due=after(1040 * 60000))
     if daily_only:
         return
     start, end = cfg.bounds(day, root)
     if cfg.ohlc == "all" or (focus and cfg.ohlc == "focus"):
-        settle_bars(db, cfg, day, root)
+        if cfg.allows_day("ohlc", day):
+            settle_bars(db, cfg, day, root)
         if focus and root in cfg.intraday_ohlc and now < after(end - 1 + bars.LAG):
             for lo in range(start, end - 1, bars.MINUTE):
                 hi = lo + bars.MINUTE
                 if now < after(hi + bars.LAG):
                     enqueue(db, day, root, "ohlc_live", lo, hi, after(hi) + 3 * SECOND)
-    if not (focus or cfg.all_details) or not (cfg.trade_quotes or cfg.minutes):
+    allow_tq = cfg.trade_quotes and cfg.allows_day("strict", day)
+    allow_min = cfg.minutes and cfg.allows_day("minute", day)
+    if not (focus or cfg.all_details) or not (allow_tq or allow_min):
         return
     next_day = day_start + DAY * MS
     step = cfg.slice_minutes * 60000
@@ -96,17 +100,18 @@ def plan_root(db, cfg, day, root, now, *, focus=True, daily_only=False):
         hi = min(lo + step, end)
         if hi == end - 1:
             hi = end
-        if cfg.trade_quotes:
+        if allow_tq:
             if now < next_day:
                 enqueue(db, day, root, "ordered", lo, hi, after(hi) + 60 * SECOND)
             for variant in ("strict", "inclusive"):
                 enqueue(db, day, root, variant, lo, hi, next_day + 90 * 60 * SECOND)
-        if cfg.minutes:
+        if allow_min:
             enqueue(db, day, root, "minute", lo, hi, after(hi) + 60 * SECOND)
 
 
 def plan(db, cfg, start, end, now, *, daily_only=False):
-    if cfg.history_start and str(start) < cfg.history_start:
+    eff_start, eff_end = cfg.effective_history_window()
+    if eff_start and str(start) < eff_start:
         raise ValueError("session precedes subscription history")
     if end > datetime.fromtimestamp(now // SECOND, NY).date():
         raise ValueError("future session")
@@ -116,28 +121,32 @@ def plan(db, cfg, start, end, now, *, daily_only=False):
     with db:
         for s in sessions(start, end):
             writable(db, cfg)
-            if cfg.all_roots:
+            if cfg.all_roots and cfg.allows_day("quotes", s.day):
                 for kind in ("quotes", "trades"):
                     enqueue(db, s.day, "*", kind, due=s.closes + 3600 * SECOND)
                 if (cfg.ohlc == "all" or cfg.all_details) and not daily_only:
-                    before += db.execute(
-                        "INSERT OR IGNORE INTO ohlc_discovery VALUES(?)", (str(s.day),)
-                    ).rowcount
+                    if cfg.allows_day("ohlc", s.day) or cfg.all_details:
+                        before += db.execute(
+                            "INSERT OR IGNORE INTO ohlc_discovery VALUES(?)",
+                            (str(s.day),),
+                        ).rowcount
                     # Reuse an already fetched daily directory on upgrade.
                     for (symbol,) in db.execute(
                         "SELECT root FROM work WHERE day=? AND kind='oi'", (str(s.day),)
                     ).fetchall():
                         if cfg.all_details:
                             plan_root(db, cfg, s.day, symbol, now, focus=False)
-                        else:
+                        elif cfg.allows_day("ohlc", s.day):
                             settle_bars(db, cfg, s.day, symbol)
-                if cfg.daily_greeks:
+                if cfg.daily_greeks and cfg.allows_day("eod", s.day):
                     # Reuse a completed directory when the EOD tier is added.
                     db.execute(
                         """INSERT OR IGNORE INTO work(day,root,kind,lo,hi,next_ns)
                         SELECT day,root,'eod',0,?,? FROM work WHERE day=? AND kind='oi'""",
                         (DAY, midnight(s.day) + 1040 * 60000 * MS, str(s.day)),
                     )
+            if eff_end is not None and str(s.day) > eff_end:
+                continue
             for root in cfg.focus:
                 plan_root(db, cfg, s.day, root, now, daily_only=daily_only)
     return (
@@ -150,6 +159,8 @@ def plan(db, cfg, start, end, now, *, daily_only=False):
 def since_listing(db, cfg, terminal, through, now):
     # Union dates by expiry, then ask the bulk per-root endpoints just once per day.
     # Last night's directory can omit a new listing. The live scheduler adds today.
+    eff_start, eff_end = cfg.effective_history_window()
+    upper = min(through, date.fromisoformat(eff_end)) if eff_end else through
     total = 0
     for root in cfg.focus:
         with terminal.rows("list/expirations", {"symbol": root}) as (items, _):
@@ -166,7 +177,7 @@ def since_listing(db, cfg, terminal, through, now):
             with terminal.rows("list/dates/trade", params) as (items, _):
                 days.update(date.fromisoformat(x["date"]) for x in items)
         for d in sorted(days):
-            if d <= through and (not cfg.history_start or str(d) >= cfg.history_start):
+            if d <= upper and (not eff_start or str(d) >= eff_start):
                 writable(db, cfg)
                 with db:
                     plan_root(db, cfg, d, root, now)

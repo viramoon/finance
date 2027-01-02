@@ -130,7 +130,7 @@ class Index:
                     present[0].fetch(name, path, MAX_INDEX + 65536)
                     raw = path.read_bytes()
                     batch = self.decode(raw, n + 1, prior)
-                    if len(present) != 2 and not repair:
+                    if len(present) != len(copies) and not repair:
                         raise ValueError("incomplete coverage replicas")
                 elif owner is not None:
                     changes = [

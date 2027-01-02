@@ -110,17 +110,21 @@ def schedule(db, cfg, today, now):
     if start > today:
         raise ValueError("clock reversed")
     through = recent[-1].day
-    if cfg.history_start:
-        start = max(start, date.fromisoformat(cfg.history_start))
-        if start > through:
-            return []
+    eff_start, eff_end = cfg.effective_history_window()
+    if eff_end:
+        through = min(through, date.fromisoformat(eff_end))
+    if eff_start:
+        start = max(start, date.fromisoformat(eff_start))
+    if start > through:
+        return []
     plan(db, cfg, min(start, through), through, now)
     with db:
         db.execute("INSERT OR REPLACE INTO schedules VALUES(?,?)", (key, str(through)))
     return [
         x.day
         for x in recent
-        if not cfg.history_start or str(x.day) >= cfg.history_start
+        if (not eff_start or str(x.day) >= eff_start)
+        and (not eff_end or str(x.day) <= eff_end)
     ]
 
 
@@ -148,24 +152,28 @@ def backfill_progress(db, cfg, today: date) -> dict[str, object]:
            )""",
         (str(today), MAX_BACKFILL_PENDING + 1),
     ).fetchone()[0]
-    if not cfg.history_start:
+    eff_start, eff_end = cfg.effective_history_window()
+    if not eff_start:
         return {
             "enabled": False,
             "history_start": None,
+            "history_end": eff_end,
             "next_day": None,
             "complete": True,
             "pending_historical": pending,
         }
-    floor = date.fromisoformat(cfg.history_start)
+    floor = date.fromisoformat(eff_start)
+    ceiling = min(today, date.fromisoformat(eff_end)) if eff_end else today
     key = "before:" + sha256(cfg.scope()).hexdigest()
     old = db.execute(
         "SELECT through_day FROM schedules WHERE identity=?", (key,)
     ).fetchone()
-    cursor = min(today, date.fromisoformat(old[0])) if old else today
+    cursor = min(ceiling, date.fromisoformat(old[0])) if old else ceiling
     next_day = _latest_session_on_or_before(floor, cursor) if cursor >= floor else None
     return {
         "enabled": True,
-        "history_start": cfg.history_start,
+        "history_start": eff_start,
+        "history_end": eff_end,
         "next_day": str(next_day) if next_day is not None else None,
         "complete": next_day is None,
         "pending_historical": pending,
@@ -174,7 +182,8 @@ def backfill_progress(db, cfg, today: date) -> dict[str, object]:
 
 def backfill(db, cfg, today, now, *, batch_days: int = 1):
     """Extend the same work queue backwards. Never enqueue decades in one pass."""
-    if not cfg.history_start:
+    eff_start, eff_end = cfg.effective_history_window()
+    if not eff_start:
         return 0
     if type(batch_days) is not int or batch_days < 1:
         raise ValueError("invalid backfill batch window")
@@ -182,8 +191,9 @@ def backfill(db, cfg, today, now, *, batch_days: int = 1):
     old = db.execute(
         "SELECT through_day FROM schedules WHERE identity=?", (key,)
     ).fetchone()
-    floor = date.fromisoformat(cfg.history_start)
-    cursor = min(today, date.fromisoformat(old[0])) if old else today
+    floor = date.fromisoformat(eff_start)
+    ceiling = min(today, date.fromisoformat(eff_end)) if eff_end else today
+    cursor = min(ceiling, date.fromisoformat(old[0])) if old else ceiling
     if cursor < floor:
         return 0
     if db.execute(

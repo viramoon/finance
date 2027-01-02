@@ -731,7 +731,7 @@ class _Archive:
             return {
                 "status": "published",
                 "checkpoint": checkpoint,
-                "replicas": 2,
+                "replicas": len(self.stores),
                 **_counts(item),
                 "changed": True,
             }
@@ -759,7 +759,7 @@ class _Archive:
         return {
             "status": "verified",
             "checkpoint": chain[-1]["checkpoint"],
-            "replicas": 2,
+            "replicas": len(self.stores),
             **_counts(*chain),
             "changed": False,
         }

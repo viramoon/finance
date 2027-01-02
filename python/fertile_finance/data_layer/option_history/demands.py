@@ -14,16 +14,10 @@ MINUTE = 60_000
 def bounds(cfg, day, root, kind):
     """Return the half-open native window and earliest complete response."""
     root_name(root)
-    if not cfg.history_start or not {
-        "oi": True,
-        "chain": True,
-        "eod": cfg.daily_greeks,
-        "minute": cfg.minutes,
-        "strict": cfg.trade_quotes,
-        "ohlc": cfg.ohlc != "off",
-    }.get(kind):
+    lo_day, hi_day = cfg.kind_bounds(kind)
+    if not lo_day or not cfg.kind_enabled(kind):
         raise Blocked("permission")
-    if str(day) < cfg.history_start:
+    if str(day) < lo_day or (hi_day is not None and str(day) > hi_day):
         raise Blocked("outside_lifecycle")
     lo, hi = cfg.bounds(day, root)
     due_ms = {

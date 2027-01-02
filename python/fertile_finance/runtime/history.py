@@ -114,7 +114,11 @@ def _run(args):
         (part,) = history.window(args.series, args.instrument, args.day, args.day)
         with _input(args.input) as stream:
             receipt = history.publish(part, stream)
-        return {"rows": receipt.rows, "bytes": receipt.size, "replicas": 2}
+        return {
+            "rows": receipt.rows,
+            "bytes": receipt.size,
+            "replicas": len(history.volumes),
+        }
     if args.command == "split-replay":
         return _split(history, args)
     if args.command == "import-ibkr":
